@@ -62,7 +62,7 @@ def check_inner(group, init, guest, name, ceiling):
             if len(ns) == depth + 2 and ns[depth] == target:
                 check_identity(pid, "busybox", 1, ceiling)
                 # Check the real namespaces and the guest view independently.
-                for kind in ("uts", "cgroup"):
+                for kind in ("uts", "cgroup", "ipc"):
                     assert os.readlink(f"/proc/{pid}/ns/{kind}") == os.readlink(f"/proc/{init}/ns/{kind}")
                     nested = guest("readlink", f"/proc/{target}/ns/{kind}")
                     assert nested != guest("readlink", f"/proc/1/ns/{kind}")
@@ -80,7 +80,7 @@ def check_helpers(pid):
                   if line.startswith("PPid:"))
     expected = {"rb-route": 0x1000, "rb-sysctl": 0x201000,
                 "rb-fsctx": 0x200000, "rb-nsfs": 0x200000, "rb-cgns": 0x200000,
-                "rb-mqueue": 0x2000CA, "rb-layers": 0x20001B,
+                "rb-mqueue": 0x2000CA, "rb-shm": 0, "rb-layers": 0x20001B,
                 "rb-mntattr": 0x240000, "rb-move": 0x240000,
                 "rb-umount": 0x240000, "rb-pivot": 0x240000}
     children = Path(f"/proc/{parent}/task/{parent}/children").read_text().split()
@@ -334,6 +334,101 @@ def exercise(binary, rootfs, base, online):
                 call(66, $othersem, 0, 0, 0);
                 call(71, $othermsg, 0, 0);
                 call(308, $handles{ipc}, 0);
+                my $adjust = call(64, 0, 1, 0600);
+                my $increment = pack("s<3", 0, 1, 4096);
+                call(65, $adjust, $increment, 1);
+                my $sharing = call(56, 0x40000 | 17, 0, 0, 0, 0);
+                if (!$sharing) {
+                    call(65, $adjust, $increment, 1);
+                    call(272, 0x40000);
+                    die "premature undo" unless call(66, $adjust, 0, 12, 0) == 2;
+                    exit 0;
+                }
+                die "undo child" unless waitpid($sharing, 0) == $sharing && $? == 0;
+                die "shared undo list" unless call(66, $adjust, 0, 12, 0) == 2;
+                call(272, 0x40000);
+                die "last undo" unless call(66, $adjust, 0, 12, 0) == 0;
+                call(65, $adjust, $increment, 1);
+                call(272, $kinds{ipc});
+                call(308, $handles{ipc}, 0);
+                die "unshare undo" unless call(66, $adjust, 0, 12, 0) == 0;
+                call(65, $adjust, $increment, 1);
+                call(308, $handles{ipc}, 0);
+                die "setns undo" unless call(66, $adjust, 0, 12, 0) == 0;
+                call(66, $adjust, 0, 0, 0);
+                my $sharedkey = 1320621;
+                my $mem = call(29, $sharedkey, 4096, 03600);
+                my $base = call(30, $mem, 0, 0);
+                my $marker = "shared";
+                # A pipe copies known bytes into the attached mapping.
+                pipe(my $in, my $out) or die "pipe: $!";
+                call(1, fileno($out), $marker, 6);
+                die "copy" if call(0, fileno($in), $base, 6) != 6;
+                die "segment" unless table("shm", $sharedkey) == 1;
+                die "SHM_INFO" unless unpack("x16Q<", info(31, 0, 14)) >= 1;
+                die "IPC_STAT" unless unpack("x48Q<", info(31, $mem, 2)) == 4096;
+                deny(29, $sharedkey, 0, 03600);
+                my $space = readlink("/proc/self/ns/ipc");
+                my $combined = $kinds{ipc} | $both;
+                deny(56, 0x40000 | $kinds{ipc} | 17, 0, 0, 0, 0);
+                deny(56, $combined | 0x811, 0, 0, 0, 0);
+                die "failed clone changed IPC" unless readlink("/proc/self/ns/ipc") eq $space;
+                my $shmchild = call(56, $combined | 17, 0, 0, 0, 0);
+                if (!$shmchild) {
+                    die "shared clone" if readlink("/proc/self/ns/ipc") eq $space;
+                    deny(29, $sharedkey, 0, 0);
+                    deny(30, $mem, 0, 0);
+                    deny(31, $mem, 0, 0);
+                    deny(31, $mem, 2, $buf);
+                    deny(31, $mem % 256, 15, $buf);
+                    die "foreign segment" if table("shm", $sharedkey) || unpack("L<", info(31, 0, 14)) != 0;
+                    die "inherited mapping" unless unpack("P6", pack("Q<", $base)) eq $marker;
+                    my $private = call(29, $sharedkey, 4096, 03600);
+                    my $own = call(30, $private, 0, 0);
+                    die "new memory" if unpack("P6", pack("Q<", $own)) ne "\0" x 6;
+                    call(31, $private, 0, 0);
+                    deny(29, $sharedkey, 0, 0);
+                    die "still attached" unless unpack("x88Q<", info(31, $private, 2)) == 1;
+                    call(67, $own);
+                    deny(31, $private, 2, $buf);
+                    call(308, $peer, $combined);
+                    die "pidfd IPC join" unless readlink("/proc/self/ns/ipc") eq $space;
+                    my $again = call(30, $mem, 0, 4096);
+                    die "read-only mapping" unless unpack("P6", pack("Q<", $again)) eq $marker;
+                    call(67, $again);
+                    call(67, $base);
+                    call(116, 0, 0);
+                    call(106, 65534);
+                    call(105, 65534);
+                    deny(30, $mem, 0, 0);
+                    deny(31, $mem, 0, 0);
+                    my $user = call(29, 0, 4096, 0600);
+                    my $ownbase = call(30, $user, 0, 0);
+                    my $stats = info(31, $user, 2);
+                    die "shm owner" unless unpack("x4L<", $stats) == 65534 && unpack("x12L<", $stats) == 65534;
+                    call(31, $user, 0, 0);
+                    call(67, $ownbase);
+                    exit 0;
+                }
+                die "SHM child" unless waitpid($shmchild, 0) == $shmchild && $? == 0;
+                die "lost IPC" if call(29, $sharedkey, 0, 0) != $mem;
+                my $updated = info(31, $mem, 2);
+                substr($updated, 20, 4) = pack("L<", 0400);
+                call(31, $mem, 1, $updated);
+                deny(30, $mem, 0, 0);
+                call(31, $mem, 0, 0);
+                call(67, $base);
+                deny(31, $mem, 2, $buf);
+                close($in);
+                close($out);
+                for (1..300) {
+                    my $id = call(29, $sharedkey, 1, 03600);
+                    deny(30, $mem, 0, 0);
+                    my $ptr = call(30, $id, 0, 0);
+                    call(31, $id, 0, 0);
+                    call(67, $ptr);
+                }
+                die "orphaned segment" if table("shm", $sharedkey);
                 my $mqname = "bvisor.test";
                 my $mq = call(240, $mqname, 0302, 0600, 0);
                 call(242, $mq, "base", 4, 0, 0);
@@ -648,7 +743,7 @@ def exercise(binary, rootfs, base, online):
         """)
         check_inner(group.parent, pid, guest, "worker", 0x405FB)
         check_inner(group.parent, pid, guest, "dropped", 0)
-        # Use the system guest's perl-base to seed a queue and semaphore
+        # Use the system guest's perl-base to seed all three IPC tables
         # inside each container without giving either container any rights.
         for inner, key in (("worker", 1234001), ("dropped", 1234002)):
             target = guest("docker", "inspect", "--format", "{{.State.Pid}}", inner)
@@ -656,20 +751,23 @@ def exercise(binary, rootfs, base, online):
                 my $key = int($ARGV[0]);
                 die "semget: $!" if syscall(64, $key, 1, 03600) < 0;
                 die "msgget: $!" if syscall(68, $key, 03600) < 0;
+                die "shmget: $!" if syscall(29, $key, 4096, 03600) < 0;
             """, str(key))
         for inner, key in (("worker", 1234001), ("dropped", 1234002)):
             target = guest("docker", "inspect", "--format", "{{.State.Pid}}", inner)
-            for kind in ("msg", "sem"):
+            for kind in ("msg", "sem", "shm"):
                 listing = guest("docker", "exec", inner, "/bin/busybox", "cat", "/proc/sysvipc/" + kind)
                 assert [int(line.split()[0]) for line in listing.splitlines()[1:]] == [key], listing
             guest("nsenter", "--ipc", "--target", target, "perl", "-e", r"""
                 my $key = int($ARGV[0]);
                 my $sem = syscall(64, $key, 1, 0);
                 my $msg = syscall(68, $key, 0);
+                my $shm = syscall(29, $key, 0, 0);
+                die "shmctl: $!" if $shm < 0 || syscall(31, $shm, 0, 0) < 0;
                 die "semctl: $!" if $sem < 0 || syscall(66, $sem, 0, 0, 0) < 0;
                 die "msgctl: $!" if $msg < 0 || syscall(71, $msg, 0, 0) < 0;
             """, str(key))
-        print("IPC namespaces, permissions and private Docker queues and semaphores passed.")
+        print("IPC namespaces, permissions, queues, semaphores and shared memory passed.")
         shell("""
             docker stop -t 1 worker dropped
             docker run --rm -v data:/data local:probe /bin/sh -c 'echo nested >/data/check'

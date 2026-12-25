@@ -9,6 +9,7 @@ const SEM_UNDO: u16 = 4096
 struct SemOp { number: u64, delta: i32, flags: u16 }
 
 struct SemBatch {
+    undo_id: u64 = 0
     request: Request
     ops: Vec<SemOp> = []
     host: i32
@@ -21,6 +22,7 @@ struct SemBatch {
 // One pidfd per thread group with outstanding SEM_UNDO adjustments.
 // PID reuse cannot accidentally apply an old adjustment to a new task.
 struct Adjustment {
+    undo_id: u64 = 0
     host: i32
     guest: u32
     fd: i32
@@ -42,6 +44,7 @@ struct SemSet {
 }
 
 struct SemDomain {
+    owners: UndoOwners = UndoOwners {}
     limits: SemLimits = SemLimits {}
     sets: Vec<SemSet> = []
     generation: u64 = 0
@@ -85,7 +88,12 @@ fn attempt_sem(mut s: SemSet, mut batch: SemBatch, now: u64) -> bool needs { Lin
     let r = batch.request
     if !r.valid() { return true }
     let owner = 0u64
-    while owner < s.undo.len() && s.undo[owner].host != batch.host { owner = owner + 1 }
+    while owner < s.undo.len() {
+        let matches = if batch.undo_id == 0 { s.undo[owner].host == batch.host }
+            else { s.undo[owner].undo_id == batch.undo_id }
+        if matches { break }
+        owner = owner + 1
+    }
     let journal = stage_sem(s, mut batch, owner)
     if journal.blocked {
         if batch.deadline != 0 && now >= batch.deadline { r.respond(0, 11); return true }
@@ -93,13 +101,14 @@ fn attempt_sem(mut s: SemSet, mut batch: SemBatch, now: u64) -> bool needs { Lin
     }
     if journal.errno != 0 { r.respond(0, journal.errno); return true }
     let fd = -1i32
-    if journal.undo.len() > 0 && owner == s.undo.len() {
+    let create = journal.undo.len() > 0 && owner == s.undo.len()
+    if create && batch.undo_id == 0 {
         let handle = Linux.pidfd(434, batch.host.to_i64(), 0) ?? -1
         if handle < 0 { r.respond(0, 12); return true }
         fd = handle.to_i32()
     }
     if !r.complete(0, 0) { close(fd); return true }
-    if fd >= 0 { s.undo.push(Adjustment { host: batch.host, guest: batch.guest, fd }) }
+    if create { s.undo.push(Adjustment { host: batch.host, guest: batch.guest, fd, undo_id: batch.undo_id }) }
     for i in journal.values.keys_view() {
         s.values[i] = journal.values.lookup(i) ?? 0
         s.pids[i] = batch.guest
@@ -134,7 +143,11 @@ fn wake_sem(mut s: SemSet, now: u64) needs { Linux } {
 fn wait_sem(domain: SemDomain, mut poll: Vec<u64>, timeout: i32) -> i32 needs { std.sys.Clock } {
     let deadline = 0u64
     for s in domain.sets {
-        for action in s.undo { poll.push(watch(action.fd)) }
+        for action in s.undo {
+            // A tracer event wakes the poller when the last user leaves.
+            // Keep one slot per adjustment so the snapshot stays aligned.
+            poll.push(if action.fd < 0 { 0xffffffff } else { watch(action.fd) })
+        }
         for key in s.pending.keys_view() {
             let .Some(b) = s.pending.get_view(key) else { continue }
             if b.deadline != 0 && (deadline == 0 || b.deadline < deadline) { deadline = b.deadline }
@@ -174,7 +187,9 @@ fn service_sem(mut domain: SemDomain, poll: Vec<u64>, base: u64) needs { Linux, 
         let end = offset + i
         while i > 0 {
             i = i - 1
-            if ready(poll[offset + i]) { apply_exit(mut set, i) }
+            let token = set.undo[i].undo_id
+            let done = if token == 0 { ready(poll[offset + i]) } else { !domain.owners.users.contains(token) }
+            if done { apply_exit(mut set, i) }
         }
         offset = end
         wake_sem(mut set, now)
@@ -217,12 +232,12 @@ fn sem_get(mut domain: SemDomain, scope: IpcScope, r: Request) needs { Linux } {
     r.respond(id, 0)
 }
 
-fn sem_op(mut s: SemSet, r: Request, access: u32, now: u64) needs { Linux } {
+fn sem_op(mut s: SemSet, r: Request, access: u32, now: u64, undo_id: u64) needs { Linux } {
     if r.c == 0 { r.respond(0, 22); return }
     let data = r.input(r.b, r.c * 6) ?? { r.respond(0, 14); return }
     let host = request_group(r)
     if host == 0 { r.respond(0, 3); return }
-    let batch = SemBatch { request: r, host, guest: queue_pid(r) }
+    let batch = SemBatch { request: r, host, guest: queue_pid(r), undo_id }
     if r.nr == 220 && r.d != 0 {
         let spec = r.input(r.d, 16) ?? { r.respond(0, 14); return }
         let sec = std.bytes.load_u64_le(spec, 0)
@@ -388,7 +403,11 @@ fn sem_call(mut domain: SemDomain, scope: IpcScope, r: Request, uid: u32, gid: u
         let shift = if cmd == 0 || cmd == 1 || cmd == 20 { 0u32 }
             else { owner.shift(scope, r) ?? { r.respond(0, 13); return } }
         let access = (domain.sets[i].mode >> shift) & 7
-        if r.nr != 66 { sem_op(mut domain.sets[i], r, access, now); return }
+        if r.nr != 66 {
+            let token = if scope.uid == 0xffffffff { 0u64 } else { domain.owners.of_task(r.tid.to_i32()) }
+            sem_op(mut domain.sets[i], r, access, now, token)
+            return
+        }
         if cmd == 0 {
             let old = domain.sets.swap_remove(i) ?? { r.respond(0, 22); return }
             close(old.scope.pin)

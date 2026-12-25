@@ -99,6 +99,24 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32)
         let _ = Linux.trace(101, if native { 24 } else { 7 }, pid, 0, 0)?
         return
     }
+    if event[0] == 30 && kernel.system_guest {
+        let original = regs.clone()
+        let physical = try { system_shm_attach(kernel, tid, regs)? } catch {
+            std.os.Errno { code } => {
+                regs.put_u64_le(120, 0xffffffffffffffff)
+                regs.put_u64_le(80, 0xffffffffffffffff - code.to_u64() + 1)
+                platform_set(tid, mut regs)?
+                let _ = Linux.trace(101, 7, pid, 0, 0)?
+                return
+            },
+        }
+        kernel.shm.attaching.insert(tid, physical)
+        tracer.calls.insert(tid, PendingTranslation { original, tid_output: 0 })
+        regs.put_u64_le(112, physical.to_u64())
+        platform_set(tid, mut regs)?
+        let _ = Linux.trace(101, 24, pid, 0, 0)?
+        return
+    }
     if event[0] == 126 && kernel.system_guest {
         let original = regs.clone()
         if !system_capset(tid, mut regs) {
@@ -195,7 +213,13 @@ priv fn store_clone_tid(parent: i32, child: i32, address: u64) needs { Linux } f
 priv fn traced_child(mut tracer: CloneTracer, mut kernel: Kernel, parent: i32, forked: bool) needs { Linux } fails { Error, std.os.Errno } {
     tracer.only_init = false
     let pid = trace_event_id(parent)?
-    if kernel.system_guest { commit_membership(mut kernel, parent, pid) }
+    if kernel.system_guest {
+        let regs = platform_regs(parent)?
+        if std.bytes.load_u64_le(regs, 120) == 56 && (std.bytes.load_u32_le(regs, 112) & SHARE_UNDO) != 0 {
+            kernel.sems.owners.share(parent, pid)
+        }
+        commit_membership(mut kernel, parent, pid)
+    }
     inherit_policies(mut kernel, parent, pid)?
     if forked { tracer.siglog.inherit(parent, pid) }
     if tracer.grants.enabled {
@@ -238,7 +262,13 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, sta
     } else if event == 4 {
         // A non-leader exec assumes its thread group leader's TID.
         let old = trace_event_id(tid)?
-        if kernel.system_guest { kernel.system_names.exec(old, tid); kernel.system_groups.exec(old, tid) }
+        if kernel.system_guest {
+            kernel.system_names.exec(old, tid)
+            kernel.system_groups.exec(old, tid)
+            kernel.system_ipc.exec(old, tid)
+            kernel.sems.owners.exec(old, tid)
+            let _ = kernel.shm.attaching.remove(old)
+        }
         exec_policies(mut kernel, old, tid)?
         let inherited = tracer.grants.of_task(old)
         let issuer = tracer.indices.issuers.lookup(old) ?? 0
@@ -250,10 +280,14 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, sta
     } else if event == 0 && sig == 133 {
         let call = tracer.calls.remove(tid) ?? { fail Error { message: "unexpected syscall stop" } }
         let nr = std.bytes.load_u64_le(call.original, 120)
-        if kernel.system_guest && nr == 272 {
+        if kernel.system_guest && nr == 30 {
+            let _ = kernel.shm.attaching.remove(tid)
+        } else if kernel.system_guest && nr == 272 {
             let regs = platform_regs(tid)?
-            if std.bytes.load_u64_le(regs, 80) == 0 { commit_membership(mut kernel, tid, tid) }
-            else { cancel_membership(mut kernel, tid) }
+            if std.bytes.load_u64_le(regs, 80) == 0 {
+                commit_membership(mut kernel, tid, tid)
+                if (std.bytes.load_u32_le(call.original, 112) & SHARE_UNDO) != 0 { kernel.sems.owners.leave(tid) }
+            } else { cancel_membership(mut kernel, tid) }
         } else if kernel.system_guest && nr == 56 {
             // A successful clone consumed its reservation at the child event.
             cancel_membership(mut kernel, tid)
@@ -354,7 +388,13 @@ fn service_tracer(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Task>)
         }
         if tid == 0 { return }
         if (status[0] & 255) != 127 {
-            if kernel.system_guest { kernel.system_names.leave(tid); kernel.system_groups.leave(tid) }
+            if kernel.system_guest {
+                kernel.system_names.leave(tid)
+                kernel.system_groups.leave(tid)
+                kernel.system_ipc.leave(tid)
+                kernel.sems.owners.leave(tid)
+                let _ = kernel.shm.attaching.remove(tid)
+            }
             detach_ring_memory(mut kernel.io_rings, tid)
             forget_policies(mut kernel, tid)
             trace_forget(mut tracer, tid)

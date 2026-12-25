@@ -1,0 +1,424 @@
+namespace bvisor
+
+// System containers keep the key space, object IDs and ownership in
+// Blood. Only this helper allocates backing segments in the original
+// private IPC namespace. After setup it cannot attach them or open files.
+const SYSTEM_SHM_MAX: u64 = 256
+const SHM_ALLOCATE: u32 = 29
+const SHM_REPORT: u32 = 15
+
+@derive(Copy)
+struct SystemSegment {
+    id: u64
+    physical: u32
+    key: u32
+    mode: u32
+    bytes: u64
+    creator: i32
+    scope: IpcScope
+    removed: bool = false
+}
+
+struct SystemMemory {
+    channel: i32 = -1
+    meter: i32 = -1
+    segments: Vec<SystemSegment> = []
+    attaching: Map<i32, u32> = Map.new<i32, u32>()
+    generation: u64 = 0
+}
+
+// The control packet is fixed-size. No guest pointer is interpreted by
+// the helper. Start with mode 000 until the supervisor checks the ID.
+priv fn backing_operation(req: [u8], mut out: std.bytes.Bytes) needs { Linux } fails { std.os.Errno } {
+    let cmd = std.bytes.load_u32_le(req, 0)
+    let id = std.bytes.load_u32_le(req, 4)
+    if cmd == SHM_ALLOCATE {
+        let size = std.bytes.load_u64_le(req, 8)
+        if size == 0 || size > 0x7fffffffffffffff || (id != 0 && id != 4096) { fail std.os.Errno { code: 22 } }
+        let actual = Linux.shm_create(29, 0, size.to_i64(), id.to_i64())?
+        out.put_u32_le(0, actual.to_u32())
+        return
+    }
+    if cmd == 1 {
+        let mode = std.bytes.load_u32_le(req, 16)
+        let uid = std.bytes.load_u32_le(req, 20)
+        let gid = std.bytes.load_u32_le(req, 24)
+        if mode > 511 || uid >= DOCKER_ID_COUNT || gid >= DOCKER_ID_COUNT { fail std.os.Errno { code: 22 } }
+        out.put_u32_le(4, uid)
+        out.put_u32_le(8, gid)
+        out.put_u32_le(20, mode)
+    } else if cmd != 0 && cmd != SHM_REPORT { fail std.os.Errno { code: 22 } }
+    let got = Linux.shm_info(31, id.to_i64(), cmd.to_i64(), mut out.slice_mut(0, 112))?
+    // SHM_STAT_ANY indexes a slot and returns the full ID. Never use
+    // the result of an index lookup for a different sequence number.
+    if cmd == SHM_REPORT && got != id.to_i64() { fail std.os.Errno { code: 43 } }
+}
+
+fn shm_loop(channel: i32) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let _ = Linux.prctl(15, c"rb-shm".as_ptr(), 0, 0, 0)?
+    let _ = Linux.dup(channel, 0)?
+    let _ = Linux.close_range(1, 0xffffffff, 0)?
+    let setup = receive_binary_fds(0, 1)?
+    if setup.body.view_of() != b"+" || setup.fds.len() != 2 { fail std.os.Errno { code: 22 } }
+    let _ = Linux.setns(setup.fds[0], 0x10000000)?
+    let _ = Linux.setns(setup.fds[1], 0x08000000)?
+    close_all(setup.fds)
+    let _ = Linux.prctl(28, 3, 0, 0, 0)?
+    for cap in 0..(LAST_CAPABILITY + 1) { let _ = Linux.prctl(24, cap, 0, 0, 0)? }
+    let _ = Linux.caps([0x20080522, 0], [0, 0, 0, 0, 0, 0])?
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let table = open("/proc/sysvipc/shm", CLOEXEC, 0)?
+    send_binary_rights(0, b"P", [table])?
+    close(table)
+    confine_network_worker()?
+    confine_worker(.SharedMemory)?
+    send(0, "+")?
+    let req = std.bytes.Bytes.zeroed(28)
+    while true {
+        let n = Linux.recv(0, mut req.slice_mut(0, 28), 0x20)?
+        if n == 0 { return }
+        if n != 28 { fail std.os.Errno { code: 22 } }
+        let out = std.bytes.Bytes.zeroed(116)
+        try { backing_operation(req, mut out)? } catch {
+            std.os.Errno { code } => out.put_u32_le(112, code.to_u32()),
+        }
+        if Linux.send(0, out, 0x4000)? != 116 { fail std.os.Errno { code: 5 } }
+    }
+}
+
+priv fn shm_exchange(channel: i32, cmd: u32, id: u32, size: u64, mode: u32, uid: u32, gid: u32)
+    -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    let request = std.bytes.Bytes.new()
+    request.push_u32_le(cmd)
+    request.push_u32_le(id)
+    request.push_u64_le(size)
+    request.push_u32_le(mode)
+    request.push_u32_le(uid)
+    request.push_u32_le(gid)
+    let received = false
+    defer { if !received { let _ = Linux.shutdown(channel, 2) } }
+    let out = std.bytes.Bytes.zeroed(116)
+    if Linux.send(channel, request, 0x4040)? != 28 || !readable(channel, 1000) ||
+        Linux.recv(channel, mut out.slice_mut(0, 116), 0x20)? != 116 { fail std.os.Errno { code: 5 } }
+    let err = std.bytes.load_u32_le(out, 112)
+    if err > 4095 { fail std.os.Errno { code: 5 } }
+    received = true
+    if err != 0 { fail std.os.Errno { code: err.to_i32() } }
+    out.resize(112, 0)
+    out
+}
+
+fn SystemMemory.release(d: SystemMemory) needs { Linux } {
+    close(d.meter)
+    for seg in d.segments { close(seg.scope.pin) }
+}
+
+priv fn forget_segment(mut d: SystemMemory, i: u64) needs { Linux } {
+    let seg = d.segments.swap_remove(i) ?? { return }
+    close(seg.scope.pin)
+}
+
+// Linux destroys a removed segment after the last mapping goes away,
+// including an implicit detach on exec. Never guess based on a guest
+// detach count. Verify the full ID, anonymous key and size.
+priv fn backing_stat(channel: i32, seg: SystemSegment) -> Option<std.bytes.Bytes> needs { Linux } fails { std.os.Errno } {
+    let stat = try { shm_exchange(channel, SHM_REPORT, seg.physical, 0, 0, 0, 0)? } catch {
+        std.os.Errno { code: 22 } | std.os.Errno { code: 43 } if seg.removed => return .None,
+        _ => ?,
+    }
+    if std.bytes.load_u32_le(stat, 0) != 0 || std.bytes.load_u64_le(stat, 48) != seg.bytes ||
+        std.bytes.load_u32_le(stat, 4) != seg.scope.uid || std.bytes.load_u32_le(stat, 8) != seg.scope.gid {
+        fail std.os.Errno { code: 5 }
+    }
+    .Some(stat)
+}
+
+priv fn collect_segments(mut d: SystemMemory) needs { Linux } fails { std.os.Errno } {
+    let i = d.segments.len()
+    while i > 0 {
+        i = i - 1
+        if d.segments[i].removed && backing_stat(d.channel, d.segments[i])?.is_none() { forget_segment(mut d, i) }
+    }
+}
+
+priv fn set_backing(channel: i32, id: u32, scope: IpcScope, mode: u32) needs { Linux } fails { std.os.Errno } {
+    let _ = shm_exchange(channel, 1, id, 0, mode, scope.uid, scope.gid)?
+}
+
+fn segment_bytes(size: u64) -> u64 fails { std.os.Errno } {
+    if size == 0 || size > 0x7ffffffffffff000 { fail std.os.Errno { code: 22 } }
+    (size + 4095) & 0xfffffffffffff000
+}
+
+priv fn system_shm_get(mut d: SystemMemory, scope: IpcScope, r: Request, budget: u64) needs { Linux } fails { std.os.Errno } {
+    if (r.c & 0xffffe800) != 0 { fail std.os.Errno { code: 1 } }
+    let key = (r.a & 0xffffffff).to_u32()
+    let mode = (r.c & 511).to_u32()
+    if key != 0 {
+        for seg in d.segments {
+            if seg.scope.id != scope.id || seg.removed || seg.key != key { continue }
+            if (r.c & 1536) == 1536 { fail std.os.Errno { code: 17 } }
+            if r.b > seg.bytes { fail std.os.Errno { code: 22 } }
+            let want = (mode | (mode >> 3) | (mode >> 6)) & 7
+            if ((seg.mode >> seg.scope.shift(scope, r)?) & want) != want { fail std.os.Errno { code: 13 } }
+            r.respond(seg.id, 0)
+            return
+        }
+        if (r.c & IPC_CREATE) == 0 { fail std.os.Errno { code: 2 } }
+    }
+    let total = segment_bytes(r.b)?
+    if total > budget { fail std.os.Errno { code: 28 } }
+    collect_segments(mut d)?
+    if d.segments.len() >= SYSTEM_SHM_MAX { fail std.os.Errno { code: 28 } }
+    let used = std.bytes.Bytes.zeroed(SYSTEM_SHM_MAX)
+    for seg in d.segments {
+        let bytes = segment_bytes(seg.bytes)?
+        if bytes > budget - total { fail std.os.Errno { code: 28 } }
+        total = total + bytes
+        used.set(seg.id % SYSTEM_SHM_MAX, 1)
+    }
+    let creator = request_group(r)
+    if creator <= 0 || !r.valid() { fail std.os.Errno { code: 3 } }
+    let held = scope.retain()?
+    let published = false
+    defer { if !published { close(held.pin) } }
+    let data = shm_exchange(d.channel, SHM_ALLOCATE, (r.c & 4096).to_u32(), r.b, 0, 0, 0)?
+    let physical = std.bytes.load_u32_le(data, 0)
+    defer {
+        if !published { let _ = try shm_exchange(d.channel, 0, physical, 0, 0, 0, 0) }
+    }
+    // A concurrent attach may already have passed the policy check.
+    // Keep this slot inaccessible even if a native sequence wraps.
+    for tid in d.attaching.keys_view() {
+        if d.attaching.lookup(tid) == .Some(physical) { fail std.os.Errno { code: 11 } }
+    }
+    let index = 0u64
+    while index < d.segments.len() {
+        if d.segments[index].physical != physical { index = index + 1; continue }
+        if !d.segments[index].removed { fail std.os.Errno { code: 5 } }
+        forget_segment(mut d, index)
+    }
+    set_backing(d.channel, physical, scope, mode)?
+    let slot = std.bytes.find_byte(used, 0, SYSTEM_SHM_MAX, 0)
+    let id = slot + (d.generation << 15)
+    if !r.complete(id, 0) { return }
+    d.generation = (d.generation + 1) & 65535
+    d.segments.push(SystemSegment { id, physical, key, mode, bytes: r.b, creator, scope: held })
+    published = true
+}
+
+priv fn scoped_shm_stat(channel: i32, seg: SystemSegment, ns: i32) -> Option<std.bytes.Bytes> needs { Linux } fails { std.os.Errno } {
+    let .Some(stat) = backing_stat(channel, seg)? else { return .None }
+    stat.put_u32_le(0, if seg.removed { 0 } else { seg.key })
+    stat.put_u32_le(12, seg.scope.uid)
+    stat.put_u32_le(16, seg.scope.gid)
+    stat.put_u16_le(24, (seg.id >> 15).to_u16())
+    let last = std.bytes.load_u32_le(stat, 84)
+    let owner = seg.creator
+    stat.put_u32_le(80, (ipc_guest_pid(ns, "$owner") ?? 0).to_u32())
+    stat.put_u32_le(84, (ipc_guest_pid(ns, "$last") ?? 0).to_u32())
+    .Some(stat)
+}
+
+// Capture the accounting table once, inside the original guest IPC
+// namespace. The worker closes its copy before entering its syscall
+// filter. Reads use a bounded snapshot of that same file description.
+fn shm_meter(channel: i32) -> i32 needs { Linux } fails { std.os.Errno } {
+    if !readable(channel, 5000) { fail std.os.Errno { code: 5 } }
+    let msg = receive_binary_fds(channel, 1)?
+    errdefer close_all(msg.fds)
+    if msg.body.view_of() != b"P" || msg.fds.len() != 1 { fail std.os.Errno { code: 5 } }
+    let fd = msg.fds[0]
+    if fs_type(fd)? != 0x9fa0 || node_kind(stat_words(fd)?) != 0x8000 ||
+        (Linux.fcntl(fd, 3, 0)? & 3) != 0 { fail std.os.Errno { code: 5 } }
+    fd
+}
+
+priv fn shm_usage(fd: i32) -> Map<u32, (u64, u64)> needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.seek(fd, 0, 0)?
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let text = read_proc_records(fd, mut buf, 131072, false) ?? { fail std.os.Errno { code: 5 } }
+    let usage = Map.new<u32, (u64, u64)>()
+    let first = true
+    for row in text.lines() {
+        if row.is_empty() { continue }
+        let fields = ipc_fields(row)
+        if fields.len() != 16 { fail std.os.Errno { code: 5 } }
+        if first {
+            if fields != ipc_fields(ipc_layout(.Memory).header.trim()) { fail std.os.Errno { code: 5 } }
+            first = false
+            continue
+        }
+        let id = id_number(fields[1]) ?? { fail std.os.Errno { code: 5 } }
+        let rss = number(fields[14]) ?? { fail std.os.Errno { code: 5 } }
+        let swap = number(fields[15]) ?? { fail std.os.Errno { code: 5 } }
+        usage.insert(id.to_u32(), (rss, swap))
+    }
+    if first { fail std.os.Errno { code: 5 } }
+    usage
+}
+
+priv fn system_shm_info(d: SystemMemory, space: u64, r: Request, budget: u64, live: bool) needs { Linux } fails { std.os.Errno } {
+    let usage = if live { shm_usage(d.meter)? } else { Map.new<u32, (u64, u64)>() }
+    let rss = 0u64
+    let swap = 0u64
+    let high = 0u64
+    let pages = 0u64
+    let count = 0u32
+    for seg in d.segments {
+        if seg.scope.id != space { continue }
+        if usage.lookup(seg.physical) is .Some(pair) {
+            rss = rss + pair.0 / 4096
+            swap = swap + pair.1 / 4096
+        }
+        high = std.num.max(high, seg.id % SYSTEM_SHM_MAX)
+        pages = pages + (seg.bytes + 4095) / 4096
+        count = count + 1
+    }
+    let buf = std.bytes.Bytes.zeroed(if live { 48 } else { 72 })
+    if live {
+        buf.put_u32_le(0, count)
+        buf.put_u64_le(8, pages)
+        buf.put_u64_le(16, rss)
+        buf.put_u64_le(24, swap)
+    } else {
+        buf.put_u64_le(0, budget)
+        buf.put_u64_le(8, 1)
+        buf.put_u64_le(16, SYSTEM_SHM_MAX)
+        buf.put_u64_le(24, SYSTEM_SHM_MAX)
+        buf.put_u64_le(32, budget / 4096)
+    }
+    r.respond(high, r.copy_out(r.c, buf))
+}
+
+fn system_shm_call(mut k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
+    if !k.system_guest || k.shm.channel < 0 { fail std.os.Errno { code: 1 } }
+    let scope = ipc_scope(k, r)?
+    if r.nr == 29 { system_shm_get(mut k.shm, scope, r, k.memory)?; return }
+    let cmd = r.b & 0xffffffff
+    if cmd == 3 || cmd == 14 {
+        collect_segments(mut k.shm)?
+        system_shm_info(k.shm, scope.id, r, k.memory, cmd == 14)?
+        return
+    }
+    let id = r.a & 0xffffffff
+    let indexed = cmd == 13 || cmd == 15
+    let channel = k.shm.channel
+    for i in 0..k.shm.segments.len() {
+        let seg = k.shm.segments[i]
+        if seg.scope.id != scope.id || (if indexed { seg.id % SYSTEM_SHM_MAX } else { seg.id }) != id { continue }
+        if cmd == 0 || cmd == 1 {
+            if !seg.scope.controls(scope, r) { fail std.os.Errno { code: 1 } }
+            if cmd == 0 {
+                if !r.valid() { return }
+                let _ = shm_exchange(channel, 0, seg.physical, 0, 0, 0, 0)?
+                k.shm.segments[i].removed = true
+                k.shm.segments[i].key = 0
+            } else {
+                let stat = r.input(r.c, 112)?
+                if std.bytes.load_u32_le(stat, 4) != seg.scope.uid || std.bytes.load_u32_le(stat, 8) != seg.scope.gid {
+                    fail std.os.Errno { code: 1 }
+                }
+                let mode = std.bytes.load_u32_le(stat, 20) & 511
+                if !r.valid() { return }
+                set_backing(channel, seg.physical, seg.scope, mode)?
+                k.shm.segments[i].mode = mode
+            }
+            r.respond(0, 0)
+            return
+        }
+        if cmd != 2 && !indexed { fail std.os.Errno { code: 1 } }
+        if cmd != 15 && ((seg.mode >> seg.scope.shift(scope, r)?) & 4) == 0 { fail std.os.Errno { code: 13 } }
+        let ns = ipc_reader(k.init_pid, .Some(r)) ?? { fail std.os.Errno { code: 3 } }
+        defer close(ns)
+        let .Some(data) = scoped_shm_stat(channel, seg, ns)? else {
+            forget_segment(mut k.shm, i)
+            fail std.os.Errno { code: 22 }
+        }
+        r.respond(if indexed { seg.id } else { 0 }, r.copy_out(r.c, data))
+        return
+    }
+    fail std.os.Errno { code: 22 }
+}
+
+fn system_shm_table(k: Kernel, r: Request) -> str needs { Linux } fails { std.os.Errno } {
+    let scope = ipc_scope(k, r)?
+    let ns = ipc_reader(k.init_pid, .Some(r)) ?? { fail std.os.Errno { code: 3 } }
+    defer close(ns)
+    let usage = shm_usage(k.shm.meter)?
+    let text = ipc_layout(.Memory).header
+    for seg in k.shm.segments {
+        if seg.scope.id != scope.id { continue }
+        let .Some(data) = scoped_shm_stat(k.shm.channel, seg, ns)? else { continue }
+        let mode = std.bytes.load_u32_le(data, 20)
+        let uid = seg.scope.uid
+        let gid = seg.scope.gid
+        let key = if seg.key <= 0x7fffffff { seg.key.to_i64() } else { seg.key.to_i64() - 4294967296 }
+        let prefix = if mode > 511 { "1" } else { "" }
+        text.push("$key ${seg.id} $prefix${(mode >> 6) & 7}${(mode >> 3) & 7}${mode & 7} ${seg.bytes} ")
+        text.push("${std.bytes.load_u32_le(data, 80)} ${std.bytes.load_u32_le(data, 84)} ${std.bytes.load_u64_le(data, 88)} ")
+        text.push("$uid $gid $uid $gid ")
+        for pos in [56u64, 64, 72] { text.push("${std.bytes.load_u64_le(data, pos)} ") }
+        let pair = usage.lookup(seg.physical) ?? (0u64, 0u64)
+        text.push("${pair.0} ${pair.1}\n")
+    }
+    text
+}
+
+// Only the final mapping uses the calling task's address space. At the
+// seccomp stop, check the Blood ID and immutable flags before replacing
+// the first argument with the backing ID. Linux applies the caller's
+// real IPC permissions as well. shmdt is local to the same address space.
+fn system_shm_attach(k: Kernel, tid: i32, regs: [u8]) -> u32 needs { Linux } fails { std.os.Errno } {
+    let space = k.system_ipc.group(tid)
+    let id = std.bytes.load_u32_le(regs, 112).to_u64()
+    let flags = std.bytes.load_u32_le(regs, 96)
+    if (flags & 0xf000) != flags { fail std.os.Errno { code: 22 } }
+    let needed = if (flags & 4096) != 0 { 4u32 } else { 6u32 }
+    if (flags & 32768) != 0 { needed = needed | 1 }
+    for seg in k.shm.segments {
+        if seg.id != id || seg.scope.id != space { continue }
+        let status = proc_numeric("/proc/$tid/status")
+        let uid = ipc_identity(status, "Uid:", 1)?
+        let shift = if uid == seg.scope.uid { 6u32 } else { ipc_group_shift(seg.scope, status)? }
+        if ((seg.mode >> shift) & needed) != needed { fail std.os.Errno { code: 13 } }
+        return seg.physical
+    }
+    fail std.os.Errno { code: 22 }
+}
+
+test "shared memory rounds charges up without unsigned wrap" {
+    assert segment_bytes(1)? == 4096 && segment_bytes(4096)? == 4096
+    assert segment_bytes(4097)? == 8192
+    for n in [0u64, 0x8000000000000000, 0xffffffffffffffff] { assert (try segment_bytes(n)).is_err() }
+}
+
+test "shared memory worker can only create inaccessible anonymous segments" {
+    let role = worker_policy(.SharedMemory)
+    let guest = workload_filter(FilterConfig { backend: .Systrap, system_guest: true })
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [2u32, 30, 41, 56, 59, 67, 101, 117, 119, 126, 165, 240, 257, 272, 308, 435, 438] {
+        data.put_u32_le(0, nr)
+        assert evaluate(role, data)? == EPERM
+        if nr == 30 { assert evaluate(guest, data)? == (TRACE_SCALAR | 30) }
+    }
+    data.put_u32_le(0, 29)
+    assert evaluate(guest, data)? == NOTIFY
+    for key in [0u32, 1, 65535] {
+        data.put_u32_le(16, key)
+        for mode in [0u32, 1, 384, 511, 2048, 4096] {
+            data.put_u32_le(32, mode)
+            assert (evaluate(role, data)? == ALLOW) == (key == 0 && (mode == 0 || mode == 4096))
+        }
+    }
+    data.put_u32_le(0, 31)
+    assert evaluate(guest, data)? == NOTIFY
+    for cmd in 0..18 {
+        data.put_u32_le(24, cmd.to_u32())
+        assert (evaluate(role, data)? == ALLOW) == (cmd == 0 || cmd == 1 || cmd == 15)
+    }
+}
