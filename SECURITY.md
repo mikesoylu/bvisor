@@ -136,6 +136,24 @@ For standalone bundles, `linux.cgroupsPath` requires a caller-selected `--cgroup
 
 For Docker’s systemd driver the shim validates the default cgroup parent and exact task ID. It generates the scope name internally. Rootless Docker authenticates to the login user’s manager using the kernel UID map. Rootful Docker and root launches with generated scope names contact `/run/systemd/private` to request a scope in `system.slice`. Both paths verify the peer, submit only the supervisor PID and check its resulting cgroup membership before creating subgroups. An explicit shim delegation disables automatic scope creation.
 
+## Host kernel requirements
+
+Keep the running host kernel current. Default direct filesystem access and writable overlays expose Linux filesystem code. A disposable upper layer limits persistence and disk use. Linux still performs copy-up, including when `--directfs=false` serves the lower layer via the [read-only filesystem worker](#proxied-filesystems). A read-only root with separate writable tmpfs mounts avoids copy-up on that root. Review each writable mount separately.
+
+On Debian 13 the security tracker lists fixes for the [OverlayFS copy-up issue](https://security-tracker.debian.org/tracker/CVE-2026-99419), [POSIX CPU timer issue](https://security-tracker.debian.org/tracker/CVE-2026-98260) and [Unix socket garbage collection issue](https://security-tracker.debian.org/tracker/CVE-2026-80521) in the 6.12.122-1 kernel package. Check the vendor’s updates and boot into a fixed kernel before running workloads. The runtime does not infer patch status from a release string. The following restrictions apply independently of the host patch level.
+
+## Socket message transfers
+
+The [base filter](src/filter.blood) always notifies on `sendmsg` and `sendmmsg`, including Docker, exec and workloads without virtual netlink. Neither syscall can [continue natively](src/continuation.blood). The supervisor pins the sending socket, takes a [private snapshot](src/guest_message.blood) of the message and pins each permitted descriptor from the requesting thread. A [capability-free worker](src/completion.blood) builds a fresh message with its own descriptor numbers and sends with `MSG_DONTWAIT | MSG_NOSIGNAL`. It never uses a guest pointer or forwards a raw control header. Ordinary `write` and `sendto` retain their existing paths.
+
+* Connected Unix sockets must belong to the sandbox network namespace. The caller’s UID and GID must match the worker’s. Explicit Unix destination addresses and credential controls are refused. Receivers requesting automatic credentials can observe the worker as sender, so applications cannot rely on the original sender PID.
+* A single `SCM_RIGHTS` record can carry up to 16 regular files, pipes, FIFOs, `/dev/null` descriptions, virtual FUSE devices or live compatibility-mode FUSE handles. Ordinary sockets and directories are rejected. The opposite ends of the virtual endpoints remain private to the runtime. The virtual endpoints cannot themselves be used as the sending socket for `sendmsg` or `sendmmsg`.
+* Each message has at most 64 buffers and 131,088 data bytes. A batch processes up to 64 entries. The worker supports numeric IPv4 and IPv6 destinations, IPv4 packet info and NOP/EOL-only IPv4 option padding. Unsupported controls and flags are rejected. A full send queue can return `EAGAIN` even for a blocking socket.
+
+## POSIX timer creation
+
+The [workload filter](src/filter.blood) permits only real-time, monotonic, boottime and TAI clocks for POSIX timer creation. The [notification handler](src/continuation.blood) independently enforces the same list. Calls using process or thread CPU clocks, including encoded clock IDs, return `EPERM` in both Docker and standalone workloads. The runtime preserves multithreaded exec and CPU time queries. TAI timers cannot be checkpointed.
+
 ## Guest FUSE
 
 By default, a guest process can serve one [virtual filesystem](ARCHITECTURE.md#guest-fuse). The [supervisor](src/guest_fuse.blood) creates a private packet queue. It checks the connection identity against the caller’s open descriptor and validates the mountpoint under the caller’s root with symlinks disabled. Guest `mount` and `umount2` requests never invoke host mount operations. The feature needs neither a host FUSE device nor additional guest capabilities. OCI seccomp restrictions still apply.
@@ -177,9 +195,9 @@ The base policy in this build classifies 375 named x86-64 syscalls. These are fi
 
 | Decision from `./runb help syscalls` | Count | Behavior |
 | --- | ---: | --- |
-| Linux | 122 | The base filter allows the operation directly. |
-| conditional | 56 | The filter checks scalar arguments, including socket tuples, memory flags and the descriptor range reserved for fast guest FUSE dispatch. Tracing and optional features change the selected paths. |
-| supervisor | 103 | The filter sends a notification for every request. |
+| Linux | 120 | The base filter allows the operation directly. |
+| conditional | 57 | The filter checks scalar arguments, including socket tuples, memory flags and the descriptor range reserved for fast guest FUSE dispatch. Tracing and optional features change the selected paths. |
+| supervisor | 104 | The filter sends a notification for every request. |
 | EPERM | 48 | The base policy explicitly denies the call. |
 | ENOSYS | 46 | The call is unavailable. Unrecognized numbers also receive ENOSYS. |
 
@@ -223,7 +241,7 @@ The base filter notifies on [UDP multicast membership](src/multicast.blood) and 
 
 With `--netlink-route`, the [dispatcher](src/route_socket.blood) creates one-way Unix sequenced-packet pairs inside the private network namespace. It injects the read end and identifies duplicates using [SO_COOKIE](https://github.com/torvalds/linux/blob/v6.12/net/core/sock.c). [Guest requests](src/route_io.blood) are copied into private buffers and parsed in Blood. Only the fixed loopback and sandbox link are described. Link statistics use the same [private counters](src/sysfs.blood) as the sysfs projection. [Network configuration queries](src/route_netconf.blood) use an allowlist of six IPv4 and four IPv6 per-interface controls in the private namespace. Values are sampled once per request batch. The supervisor supplies the procfs path and interface names. The supervisor never passes guest route messages or `SOL_NETLINK` options to kernel netlink. [Membership state](src/route_options.blood) is local to a single socket. A batch of at most 16 requests receives at most one 16 KiB packet. Error acknowledgments can echo the guest’s own request bytes and fixed diagnostic strings. Private setup still uses fixed kernel operations to configure the link. Up to 128 virtual endpoints and 128 pending receives share a supervisor. The [event loop](src/route_wait.blood) monitors peer closure and expires waits. Ordinary socket traffic uses the same Linux permissions as before. Enabling this feature adds supervisor processing for socket operations, including on other socket types.
 
-Enabling any virtual netlink protocol also intercepts [sendmmsg and recvmmsg](src/route_batch.blood). The [launch stub](src/guest.blood) sends auxiliary descriptors before installing the filter. It then writes the listener number to its private control socket and waits for the start signal. The supervisor [duplicates it using the launch stub’s pidfd](https://man7.org/linux/man-pages/man2/pidfd_getfd.2.html). This avoids granting a special `sendmsg` or `sendmmsg` exception to the workload. Virtual sockets use the same validation on each datagram of a batch. Only one message header and vector table per blocked receive are retained between polls. No virtual netlink payload or guest control buffer is passed to a Linux netlink socket.
+The [launch stub](src/guest.blood) transfers auxiliary handles and reserves the lowest free listener slot before installing the filter. A private socket hangup signals readiness. The supervisor [duplicates the listener using the launch stub’s pidfd](https://man7.org/linux/man-pages/man2/pidfd_getfd.2.html). This avoids a syscall exception for any workload descriptor. Virtual netlink additionally intercepts [recvmmsg](src/route_batch.blood). Virtual sockets use the same validation on each datagram of a batch. Only one message header and vector table per blocked receive are retained between polls. No virtual netlink payload or guest control buffer is passed to a Linux netlink socket.
 
 `--netlink-uevent` provides a [device monitor](src/netlink_uevent.blood) with no kernel subscription. The only response is an acknowledgment of an explicit guest request. Names and data from host hotplug events are unavailable. On virtual netlink endpoints the supervisor handles `NETLINK_PKTINFO` and `SO_PASSCRED` locally. It writes bounded records for `recvmsg` and `recvmmsg`, with group zero and optional `SCM_CREDENTIALS`. Its zero PID, UID and GID describe the virtual kernel. Do not treat these records as host authentication.
 

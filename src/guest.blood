@@ -18,24 +18,28 @@ priv fn gate_message(fd: i32, text: str) needs { Linux } fails { std.os.Errno } 
     }
 }
 
-// With both FUSE and virtual netlink, any write or send operation can
-// require the listener. Announce a reserved slot before installing the
+// After installation, sendmsg needs a live listener and even writes
+// can be intercepted. Announce a reserved slot before installing the
 // filter, then signal readiness by closing a private socket peer. No
 // permanent exception for a guest descriptor number is needed.
 priv fn publish_listener(gate: i32, mut handles: Vec<i32>, program: [u8])
     -> i32 needs { Linux } fails { Error, std.os.Errno } {
     let signal = socket_pair()?
-    let slot = signal.0
+    // A single-threaded socketpair takes the two lowest free slots.
+    // Keep all other handles open until the filter occupies the first.
+    // Duplicating a listener after installation can deadlock when the
+    // restored descriptor table reaches the FUSE notification range.
+    let slot = std.num.min(signal.0, signal.1)
+    let wake = std.num.max(signal.0, signal.1)
     handles.push(slot)
     send_fds(gate, "listener:$slot", handles)?
-    close_all(handles)
+    close(slot)
     let listener = install_filter(program)?
-    if listener != slot {
-        // The launcher is single-threaded and slot was just closed.
-        ensure(Linux.fcntl(listener, 1030, slot)? == slot, "listener slot changed")?
-        let _ = Linux.close_range(listener.to_u32(), listener.to_u32(), 0)?
+    ensure(listener == slot, "listener slot changed")?
+    for fd in handles {
+        if fd != slot { let _ = Linux.close_range(fd.to_u32(), fd.to_u32(), 0)? }
     }
-    let _ = Linux.close_range(signal.1.to_u32(), signal.1.to_u32(), 0)?
+    let _ = Linux.close_range(wake.to_u32(), wake.to_u32(), 0)?
     slot
 }
 
@@ -209,32 +213,19 @@ fn guest(root: str, c: Config, p: Process, group: str, gate: i32, files: Files, 
     // different proc mount from init. Never substitute the supervisor's.
     let net = guest_net_directory(c)
     let handles = Vec.new<i32>()
-    // Exec stubs inherit the supervisor's non-dumpable flag. Before
-    // execve, their mm still belongs to the outer user namespace. Let
-    // the parent collect the listener via pidfd_getfd or attach the
-    // tracer only after pivot, privilege drop and Landlock confinement.
-    if files.startup < 0 && (files.netlink || files.trace_nested) {
+    // Exec stubs inherit the supervisor's non-dumpable flag. A Docker
+    // UID/GID switch also resets it on init. Until exec, the mm belongs
+    // to the outer user namespace. Permit pidfd_getfd only after pivot,
+    // credential setup and Landlock, before running any guest code.
+    if files.startup < 0 || (files.docker && (p.user.uid != 0 || p.user.gid != 0)) {
         let _ = Linux.prctl(4, 1, 0, 0, 0)?
     }
-    if !files.netlink { handles.push(install_filter(program.base)?) }
     if files.new_pidns {
         let me = Linux.pidfd(434, Linux.pid().to_i64(), 0)?.to_i32()
         handles.push(me)
     }
     if net >= 0 { handles.push(net) }
-    let notify = -1i32
-    if files.netlink && files.guest_fuse {
-        notify = publish_listener(gate, mut handles, program.base)?
-    } else {
-        // With virtual netlink, transfer auxiliary handles before the
-        // filter starts mediating sendmsg, then publish the listener.
-        send_fds(gate, if files.netlink { "handles" } else { "ready" }, handles)?
-        close_all(handles)
-        if files.netlink {
-            notify = install_filter(program.base)?
-            gate_message(gate, "$notify")?
-        }
-    }
+    let notify = publish_listener(gate, mut handles, program.base)?
     // recv without a source address stays direct even with virtual
     // netlink and read tracing. The guest OCI profile is not yet active.
     let message = std.bytes.Bytes.zeroed(6)
@@ -352,19 +343,12 @@ fn spawn_task(root: str, c: Config, p: Process, group: str, files: Files, progra
 
 priv fn launch_packet(t: Task, nested: bool) -> Message needs { Linux } fails { std.os.Errno, Error, std.Malformed } {
     let msg = receive_fds(t.gate, 4096)?
-    let reserved = msg.body.starts_with("listener:")
-    if msg.body != "handles" && !reserved { return msg }
+    if !msg.body.starts_with("listener:") { return msg }
     errdefer close_all(msg.fds)
-    let number = if reserved {
-        let signal = msg.fds.pop() ?? { fail Error { message: "missing listener signal" } }
-        defer close(signal)
-        ensure(readable(signal, 10000), "timed out waiting for the guest filter")?
-        id_number(msg.body[9..msg.body.len()].clone())?
-    } else {
-        ensure(readable(t.gate, 10000), "timed out waiting for the guest filter")?
-        let reply = recv(t.gate)?
-        id_number(reply) ?? { fail Error { message: if reply.is_empty() { "guest filter installation failed" } else { reply.clone() } } }
-    }
+    let signal = msg.fds.pop() ?? { fail Error { message: "missing listener signal" } }
+    defer close(signal)
+    ensure(readable(signal, 10000), "timed out waiting for the guest filter")?
+    let number = id_number(msg.body[9..msg.body.len()].clone())?
     let required = if nested { 1u64 } else { 0u64 }
     ensure(msg.fds.len() == required || msg.fds.len() == required + 1, "unexpected launch descriptors")?
     let owner = if nested { msg.fds[0] } else { t.pidfd }
@@ -489,8 +473,6 @@ struct Files {
     docker: bool = false
     device_dir: i32 = -1
     thp_disable: u32 = 0
-    netlink: bool = false
-    guest_fuse: bool = false
     trace_nested: bool = false
     launch_mask: Vec<u64> = []
     inherited: HostFiles = HostFiles {}

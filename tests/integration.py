@@ -2898,6 +2898,61 @@ os.write(1, b'packets ok\\n')
             path.write_bytes(image[:8] + len(header).to_bytes(8, "little") + header + image[16 + n:])
             self.call("statefile", path, code=1)
 
+    def test_message_passing_policy(self):
+        program = r"""
+import ctypes as c, errno, os, socket, struct
+lib = c.CDLL(None, use_errno=True)
+left, right = socket.socketpair(type=socket.SOCK_DGRAM)
+right.settimeout(1)
+fd = os.memfd_create("payload")
+os.write(fd, b"body")
+null = os.open("/dev/null", os.O_RDONLY)
+pipe, writer = os.pipe()
+os.write(writer, b"pipe")
+socket.send_fds(left, [b"one", b"two"], [fd, null, pipe])
+data, received, _, _ = socket.recv_fds(right, 6, 3)
+assert data == b"onetwo" and len(received) == 3
+assert os.pread(received[0], 4, 0) == b"body"
+assert os.read(received[1], 1) == b""
+assert os.read(received[2], 4) == b"pipe"
+for f in received:
+    os.close(f)
+# A separate, unconnected socket must never be transferable, even as
+# part of a list of otherwise permitted files or through an alias.
+other = socket.socket(socket.AF_UNIX)
+alias = os.dup(other.fileno())
+for files in ([other.fileno()], [fd, alias], [os.open("/", os.O_RDONLY)], [fd] * 17):
+    try:
+        socket.send_fds(left, [b"refused"], files)
+        assert False
+    except OSError as exc:
+        assert exc.errno in (errno.EPERM, errno.EINVAL), exc
+data = c.create_string_buffer(b"ok")
+vec = struct.pack("QQ", c.addressof(data), 2)
+iov = c.create_string_buffer(vec)
+rights = c.create_string_buffer(struct.pack("QIII", 20, 1, 1, alias), 24)
+def entry(control, size):
+    return struct.pack("=8Q", 0, 0, c.addressof(iov), 1, control, size, 0, 0)
+good = entry(0, 0)
+bad = entry(c.addressof(rights), 24)
+batch = c.create_string_buffer(good + bad)
+assert lib.sendmmsg(left.fileno(), batch, 2, 0) == 1
+assert struct.unpack_from("I", batch, 56)[0] == 2 and right.recv(20) == b"ok"
+assert lib.sendmmsg(left.fileno(), bad, 1, 0) == -1 and c.get_errno() == errno.EPERM
+right.setblocking(False)
+try:
+    right.recv(100)
+    assert False
+except BlockingIOError:
+    pass
+assert left.sendmsg([b"still ", b"live"]) == 10 and right.recv(32) == b"still live"
+"""
+        for flags in ([], ["--fuse=false"], ["--netlink-route"]):
+            self.call(*flags, "do", "python3", "-ISB", "-c", program)
+        self.configure("sleep", "30")
+        self.launch()
+        self.call("exec", "test", "python3", "-ISB", "-c", program)
+
     def test_checkpoint_packet_limits(self):
         proc = self.checkpoint_guest("""
 import socket
@@ -7948,13 +8003,16 @@ os.write(1, b"timer reset\n")
 
     def test_checkpoint_interval_refusal(self):
         source = self.checkpoint_guest(r"""
-import ctypes as c
-lib = c.CDLL(None)
+import ctypes as c, errno
+lib = c.CDLL(None, use_errno=True)
 signal.setitimer(signal.ITIMER_VIRTUAL, 60)
 barrier()
 signal.setitimer(signal.ITIMER_VIRTUAL, 0)
 timer = c.c_int()
-assert lib.syscall(222, 2, None, c.byref(timer)) == 0  # CLOCK_PROCESS_CPUTIME_ID
+for clock in (2, 3, -6, -2, -1):
+    assert lib.syscall(222, clock, None, c.byref(timer)) == -1 and c.get_errno() == errno.EPERM
+# CLOCK_TAI is a valid native timer but cannot be checkpointed.
+assert lib.syscall(222, 11, None, c.byref(timer)) == 0
 barrier()
 assert lib.syscall(226, timer) == 0
 assert signal.alarm(20) == 0
