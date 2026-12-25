@@ -216,6 +216,19 @@ def exercise(binary, rootfs, base, online):
                 die "leaked child hostname" unless qx(hostname) eq "saved\n";
                 call(308, $original, $uts);
                 die "failed to restore UTS" unless uts($original) eq $first;
+                my %kinds = (mnt => 0x20000, cgroup => 0x02000000, uts => $uts,
+                             ipc => 0x08000000, pid => 0x20000000, net => 0x40000000);
+                my %handles;
+                for my $name (keys %kinds) {
+                    $handles{$name} = call(257, -100, "/proc/self/ns/$name", 0, 0);
+                }
+                deny(308, $handles{net}, $uts);
+                deny(308, $handles{uts}, $kinds{mnt});
+                deny(308, call(257, -100, "/proc/self/ns/user", 0, 0), 0);
+                deny(308, call(257, -100, "/proc/self/ns/time", 0, 0), 0);
+                call(308, $handles{net}, 0);
+                call(308, $handles{net}, $kinds{net});
+                deny(272, 0x100020000);
                 my $dot = ".";
                 die "initial namespace must be pinned" if syscall(155, $dot, $dot) >= 0 || $! != 1;
                 call(272, 0x20000); # private mount namespace
@@ -252,10 +265,15 @@ def exercise(binary, rootfs, base, online):
                 if (!$child) {
                     # An open handle must not outlive the caller's authority.
                     call(157, 24, 21, 0, 0, 0);
-                    deny(272, $uts);
-                    deny(308, $current, 0);
-                    deny(308, $current, $uts);
-                    deny(308, $peer, $uts);
+                    for my $name (keys %kinds) {
+                        my $kind = $kinds{$name};
+                        deny(272, $kind);
+                        deny(308, $handles{$name}, 0);
+                        deny(308, $handles{$name}, $kind);
+                        deny(308, $peer, $kind);
+                        die "clone after drop" if syscall(56, $kind | 17, 0, 0, 0, 0) >= 0 || $! != 1;
+                    }
+                    call(272, 0x600); # CLONE_FS | CLONE_FILES
                     deny(430, "tmpfs", 1);
                     deny(432, $pending, 1, 0);
                     deny(428, -100, $other, 0x80001);
