@@ -17201,6 +17201,7 @@ time.sleep(30)
         supervisor = int(next(row.split()[1] for row in status if row.startswith("PPid:")))
         children = Path(f"/proc/{supervisor}/task/{supervisor}/children").read_text().split()
         workers = [int(pid) for pid in children if int(pid) != guest and
+                   Path(f"/proc/{pid}/comm").read_text().strip() != "rb-fuse-parser" and
                    (Path(f"/proc/{pid}/comm").read_text().strip() == "rb-completion") == completion]
         self.assertEqual(len(workers), 1)
         worker = os.pidfd_open(workers[0])
@@ -17226,7 +17227,7 @@ time.sleep(30)
         supervisor = int(next(row.split()[1] for row in status if row.startswith("PPid:")))
         children = Path(f"/proc/{supervisor}/task/{supervisor}/children").read_text().split()
         workers = [int(pid) for pid in children if int(pid) != guest]
-        self.assertEqual(len(workers), 2)
+        self.assertEqual(len(workers), 3)
 
         def soft(pid):
             rows = Path(f"/proc/{pid}/limits").read_text().splitlines()
@@ -17234,7 +17235,8 @@ time.sleep(30)
 
         self.assertEqual(soft(supervisor), 64)
         for worker in workers:
-            self.assertEqual(soft(worker), 64)
+            decoder = Path(f"/proc/{worker}/comm").read_text().strip() == "rb-fuse-parser"
+            self.assertEqual(soft(worker), 2 if decoder else 64)
         self.assertEqual(soft(guest), 1024)
         self.assertEqual(self.call("exec", "test", "sh", "-c", "ulimit -n"), "1024\n")
         self.call("exec", "test", "python3", "-c", """
@@ -23645,6 +23647,60 @@ with socket.socket(2, 2, 1) as ping:
             with conn:
                 self.assertEqual(conn.recv(5), b"hello")
 
+    def test_guest_fuse_decoder_exit(self):
+        proc = self.checkpoint_guest(r"""
+import errno, ctypes, struct, threading
+libc = ctypes.CDLL(None, use_errno=True)
+path = b"/tmp/guest"
+os.mkdir(path)
+fd = os.open("/dev/fuse", os.O_RDWR)
+opts = f"fd={fd},rootmode=40000,user_id=0,group_id=0".encode()
+assert libc.mount(b"demo", path, b"fuse", 6, opts) == 0
+_, op, unique = struct.unpack_from("<IIQ", os.read(fd, 8192))
+assert op == 26
+os.write(fd, struct.pack("<IiQIIIIHHI", 40, 0, unique, 7, 31, 0, 0, 0, 0, 4096))
+errors = []
+def lookup():
+    try:
+        os.stat(path)
+    except OSError as exc:
+        errors.append(exc.errno)
+thread = threading.Thread(target=lookup)
+thread.start()
+assert struct.unpack_from("<II", os.read(fd, 8192))[1] == 3
+barrier()
+thread.join(2)
+assert errors == [errno.ENOTCONN], errors
+try:
+    os.open(path + b"/covered", os.O_CREAT | os.O_WRONLY)
+    assert False
+except OSError as exc:
+    assert exc.errno == errno.ENOTCONN
+assert libc.umount2(path, 0) == 0
+assert os.listdir(path) == []
+with open("/tmp/unrelated", "w") as f:
+    f.write("ok")
+""")
+        guest = self.state("source")["pid"]
+        status = Path(f"/proc/{guest}/status").read_text().splitlines()
+        parent = int(next(row.split()[1] for row in status if row.startswith("PPid:")))
+        children = Path(f"/proc/{parent}/task/{parent}/children").read_text().split()
+        decoder, = [int(pid) for pid in children if Path(f"/proc/{pid}/comm").read_text().strip() == "rb-fuse-parser"]
+        status = Path(f"/proc/{decoder}/status").read_text().splitlines()
+        for key in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"):
+            self.assertIn(f"{key}:\t0000000000000000", status)
+        self.assertIn("NoNewPrivs:\t1", status)
+        self.assertIn("Seccomp:\t2", status)
+        self.assertEqual(Path(f"/proc/{decoder}/cgroup").read_text(), Path(f"/proc/{parent}/cgroup").read_text())
+        handle = os.pidfd_open(decoder)
+        try:
+            signal.pidfd_send_signal(handle, signal.SIGKILL)
+        finally:
+            os.close(handle)
+        proc.stdin.write("r")
+        proc.stdin.flush()
+        self.assertEqual(json.loads(self.call("wait", "source"))["exitStatus"], 0)
+
     def test_guest_fuse_parallel(self):
         program = Path(__file__).with_name("guest_fuse.py").read_text()
         log = self.dir / "fuse-audit.jsonl"
@@ -23656,6 +23712,46 @@ with socket.socket(2, 2, 1) as ping:
         self.assertEqual((report["skipped"], report["suspected"]), (0, 0))
         self.assertEqual(self.call("--fuse=compat", "do", "python3", "-ISB", "-c", program, "--compat"),
                          "parallel FUSE passed\n")
+
+    def test_guest_fuse_descriptor_sequences(self):
+        # Exercise real notification injection and cookie lookup. Keep an
+        # independent model of each slot, including close and reuse.
+        for mode in ([], ["--fuse=compat"]):
+            self.call(*mode, "do", "python3", "-ISB", "-c", r"""
+import errno, fcntl, os, random, resource, stat
+rng = random.Random(0xF053)
+limit = min(1024, resource.getrlimit(resource.RLIMIT_NOFILE)[0])
+device = os.open("/dev/fuse", os.O_RDWR)
+zero = os.open("/dev/zero", os.O_RDONLY)
+live = {device: True, zero: False}
+for step in range(512):
+    fd = rng.choice(list(live))
+    op = rng.randrange(5)
+    if op == 0 or len(live) >= min(60, limit // 2):
+        if fd != device and fd != zero:
+            os.close(fd)
+            del live[fd]
+        continue
+    if op == 1:
+        new = os.dup(fd)
+    elif op == 2:
+        new = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, rng.randrange(limit // 2))
+    else:
+        new = rng.randrange(max(10, limit - 64), limit)
+        if new in (device, zero, fd):
+            continue
+        os.dup2(fd, new, inheritable=False)
+    live[new] = live[fd]
+    assert not os.get_inheritable(new)
+    info = os.fstat(new)
+    assert stat.S_ISCHR(info.st_mode)
+    expected = os.makedev(10, 229) if live[new] else os.makedev(1, 5)
+    assert info.st_rdev == expected, (step, fd, new)
+    if not live[new]:
+        assert os.read(new, 2) == bytes(2)
+for fd in live:
+    os.close(fd)
+""")
 
     def test_guest_fuse_descriptors(self):
         self.call("do", "python3", "-ISB", "-c", r"""
@@ -23754,11 +23850,25 @@ assert mount(target=b"/proc") == errno.EPERM
 assert mount(slot=1) == errno.EBADF
 os.symlink(path, "/tmp/alias")
 assert mount(target=b"/tmp/alias") == errno.ELOOP
+for candidate in [b"/tmp/../tmp/guest", b"/tmp//guest", b"/tmp/./guest", b"guest", b"/tmp/guest/.."]:
+    assert mount(target=candidate) != 0, candidate
+for mode in (0o600, 0o500, 0o300, 0o077):
+    os.chmod(path, mode)
+    assert mount() == errno.EACCES, mode
+os.chmod(path, 0o700)
 with open("/tmp/guest/under", "w") as f:
     f.write("lower")
 assert mount() == errno.ENOTEMPTY
 os.unlink("/tmp/guest/under")
+os.mkfifo("/tmp/guest/pipe")
+os.unlink("/tmp/guest/pipe")
+backing = os.open(path, os.O_DIRECTORY | os.O_RDONLY)
 assert mount(flags=7 | 32768) == 0  # BusyBox sets MS_SILENT
+for nr, args in [(133, (path+b"/node", 0o10600)), (259, (backing, b"via-dir", 0o100600))]:
+    assert libc.syscall(nr, *args, 0) == -1 and ctypes.get_errno() == errno.EOPNOTSUPP
+    assert libc.syscall(nr, *args[:-1], 0o20600, 0) == -1 and ctypes.get_errno() == errno.EPERM
+assert not os.listdir(backing)
+os.close(backing)
 assert mount() == errno.EBUSY
 assert libc.umount2(b"/tmp", 0) < 0 and ctypes.get_errno() == errno.EPERM
 assert select.select([fd], [], [], 1)[0] == [fd]

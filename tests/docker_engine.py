@@ -448,7 +448,14 @@ CHECKS = r"""
     [ "$status" = 17 ]
     grep -qxF 'guest pid 1' /tmp/pid
     timeout 45 docker run --rm --runtime=runb-no-fuse --network=none local/busybox:demo sh -ec 'test ! -e /dev/fuse'
-    guest sh -ec 'test -c /dev/fuse; exec 3<>/dev/fuse; echo "guest FUSE device opened"'
+    guest sh -ec '
+        test -c /dev/fuse
+        exec 3<>/dev/fuse
+        /bin/busybox mkdir /tmp/guest
+        if /bin/busybox mount -i -t fuse -o fd=3,rootmode=40000,user_id=0,group_id=0 demo /tmp/guest; then exit 1; fi
+        if /bin/busybox umount /tmp/guest; then exit 1; fi
+        echo "guest FUSE device opened, stock profile refused mount"
+    '
     # The Docker default profile filters mount. Use a narrow allowlist
     # for this static BusyBox probe. All capabilities stay dropped.
     cat >/tmp/fuse.json <<'EOF'
@@ -473,7 +480,7 @@ EOF
             set -- $(/bin/busybox od -An -tu4 -N16 /tmp/frame)
             echo "FUSE request $2 id $3"
             test "$2" = "$expected"
-            test "$3" = "$id"
+            test "$3" -eq "$((256 * id + expected))"
             /bin/busybox dd bs=8192 count=1 if="/fuse-probe/$id" >&3 2>/dev/null
         }
         exchange 26 1
@@ -518,8 +525,8 @@ def fuse_probe(folder):
     struct.pack_into("<II", entry, 100, 0o100444, 1)
     attr = bytes(16) + entry[40:]
     replies = [init, entry, struct.pack("<QII", 42, 0, 0), attr, b"hello", b"", b""]
-    for i, body in enumerate(replies, 1):
-        (folder / str(i)).write_bytes(struct.pack("<IiQ", 16 + len(body), 0, i) + body)
+    for i, (op, body) in enumerate(zip([26, 1, 14, 3, 15, 25, 18], replies, strict=True), 1):
+        (folder / str(i)).write_bytes(struct.pack("<IiQ", 16 + len(body), 0, 256 * i + op) + body)
 
 
 def build_image(args, tmp):

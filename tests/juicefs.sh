@@ -5,6 +5,25 @@
 set -euo pipefail
 
 if [[ $# == 0 || $# == 1 && $1 == --benchmark ]]; then
+    # The manager isn't visible in the test's PID namespace. Request a
+    # delegated parent while still outside it, or use the caller's.
+    if [[ -z ${RB_CGROUP_ROOT:-} && -S /run/user/$UID/systemd/private ]]; then
+        # Type=oneshot waits for completion even without a session bus.
+        log=$(mktemp)
+        trap 'cat "$log"; rm -f "$log"' EXIT
+        systemd-run --user --service-type=oneshot --collect --quiet --same-dir \
+            -p Delegate=yes -p DelegateSubgroup=driver -p TimeoutStartSec=30min \
+            -p "StandardOutput=file:$log" -p StandardError=inherit \
+            -E "PATH=$PATH" -E "RUNB=${RUNB:-./runb}" -E "RUNB_BASELINE=${RUNB_BASELINE:-}" \
+            bash -ec '
+                leaf=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+                test "$(basename "$leaf")" = driver
+                export RB_CGROUP_ROOT="$(dirname "$leaf")"
+                echo +memory +pids +cpu > "$RB_CGROUP_ROOT/cgroup.subtree_control"
+                exec bash "$@"
+            ' bash "$0" "$@"
+        exit 0
+    fi
     exec unshare --user --map-root-user --mount --net --pid --fork --mount-proc \
         bash "$0" "$(realpath "${RUNB:-./runb}")" "$(command -v juicefs)" \
         "$(command -v rclone)" "$(command -v fusermount3)" "${1:-test}"
@@ -55,6 +74,7 @@ for phase in "${phases[@]}"; do
     binary=$runtime
     flags=()
     if [[ $phase == base ]]; then binary=$baseline; flags=(--fuse); fi
+    if [[ -n ${RB_CGROUP_ROOT:-} ]]; then flags+=(--cgroup-root "$RB_CGROUP_ROOT"); fi
     # The runtime runs unprivileged inside the test's private network.
     # shellcheck disable=SC2016 # Variables inside the script belong to the guest.
     timeout -k 5 90 unshare --user --map-user=1001 --map-group=1001 \

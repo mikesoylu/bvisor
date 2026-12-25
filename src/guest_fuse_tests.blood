@@ -1,0 +1,148 @@
+namespace bvisor
+
+// These test only the pure decoders. The tape can be replayed without
+// opening a device, creating a mount or starting a privileged process.
+test "FUSE parser frames and transfer limits" (seed: u64, mut t: std.Tape) {
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(t.bytes(224))
+    let size = t.uint_span(0, 180)
+    if wire.len() >= 16 {
+        if t.bool() { wire.put_u32_le(0, wire.len().to_u32()) }
+        if t.bool() { wire.put_u32_le(4, 0) }
+    }
+    assert (try fuse_result(wire.view_range(0, std.num.min(15, wire.len())))).is_err()
+    if (try fuse_result(wire)) is .Ok(code) {
+        assert wire.len() >= 16 && std.bytes.load_u32_le(wire, 0).to_u64() == wire.len()
+        assert code == 0 || (code <= 4095 && wire.len() == 16)
+    }
+    let op = (seed % 49).to_u32()
+    if (try fuse_validate_reply(op, size, wire)) is .Ok(_) {
+        let n = wire.len()
+        match op {
+            15 | 28 => { assert n <= size },
+            16 => { assert n == 8 && std.bytes.load_u32_le(wire, 0).to_u64() <= size },
+            5 => { assert n > 0 && n < 4096 && std.bytes.find_byte(wire, 0, n, 0) == n },
+            10 | 11 | 12 | 18 | 20 | 25 | 29 | 30 | 45 => { assert n == 0 },
+            1 | 6 | 9 => { assert n == 128 },
+            3 | 4 => { assert n == 104 },
+            14 | 27 => { assert n == 16 },
+            17 => { assert n == 80 },
+            35 => { assert n == 144 },
+            _ => { assert false },
+        }
+    }
+}
+
+test "FUSE parser directory records" (seed: u64, mut t: std.Tape) {
+    let name = t.bytes(265)
+    let record = std.bytes.Bytes.zeroed(24)
+    record.put_u64_le(8, seed)
+    let n = if t.bool() { name.len() } else { t.uint_span(0, 300) }
+    record.put_u32_le(16, n.to_u32())
+    record.put_u32_le(20, t.uint_span(0, 0xffffffff).to_u32())
+    record.push_bytes(name)
+    record.resize((record.len() + 7) / 8 * 8, 0)
+    if t.bool() { record.push_bytes(t.bytes(48)) }
+    let end = if t.bool() { record.len() } else { t.uint_span(0, record.len()) }
+    let short = std.bytes.Bytes.new()
+    assert (try fuse_entries(record.view_range(0, 23), false, mut short)).is_err()
+    for legacy in [false, true] {
+        let out = std.bytes.Bytes.new()
+        if (try fuse_entries(record.view_range(0, end), legacy, mut out)) is .Ok(_) {
+            assert out.len() <= end && out.len() % 8 == 0
+            if end > 0 {
+                assert n > 0 && n <= 255 && n + 24 <= end
+                let len = std.bytes.load_u16_le(out, 16).to_u64()
+                let start = if legacy { 18u64 } else { 19u64 }
+                assert len <= out.len() && len > start + n && out.view_of()[start + n] == 0
+                for byte in out.view_range(start, start + n) { assert byte != 0 && byte != 47 }
+            }
+        }
+    }
+}
+
+test "FUSE parser links and mount options" (seed: u64, mut t: std.Tape) {
+    let fragments: Vec<str> = ["..", ".", "", "data", "/tmp/m", "/tmp/more", "\0", t.utf8(40)]
+    let input = ""
+    for i in 0..t.uint_span(1, 10) {
+        if i > 0 { input.push("/") }
+        input.push(fragments[t.uint_span(0, fragments.len() - 1)])
+    }
+    if (try fuse_link_target("/tmp/m", ["sub", "link", "file"], 2, std.bytes.of_str(input))) is .Ok(path) {
+        assert path.starts_with("/tmp/m/") && path.ends_with("/file") && path.len() < 4096
+        assert !path.contains("/../") && !path.contains("/./") && !has_nul(path)
+    }
+    let options = "fd=${seed % 1024},user_id=${t.uint_span(0, 1)},group_id=0"
+    for item in ["allow_other", "default_permissions", "rootmode=40000", "fd=3", "max_read=4096", t.ascii(64)] {
+        if t.bool() { options.push(","); options.push(item) }
+    }
+    assert (try fuse_options("$options,fd=1234")).is_err()
+    if (try fuse_options(options)) is .Ok(parsed) {
+        assert parsed.slot == seed % 1024 && parsed.gid == 0 && parsed.uid <= 1
+        assert parsed.max_read <= FUSE_BLOCK && parsed.max_read >= 4096
+        assert !parsed.allow_other || (parsed.uid == 0 && parsed.permissions)
+    }
+}
+
+test "FUSE parser can only return results and read the virtual device" {
+    let policy = worker_policy(.FuseDecoder)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [0u32, 1, 2, 16, 32, 33, 41, 42, 46, 48, 53, 56, 59, 62, 72, 101, 157, 165,
+        166, 257, 272, 288, 299, 307, 310, 311, 317, 425, 437, 438] {
+        data.put_u32_le(0, nr)
+        assert evaluate(policy, data)? == EPERM
+    }
+    for fd in 0..4 {
+        data.put_u32_le(16, fd.to_u32())
+        data.put_u32_le(0, 47)
+        data.put_u32_le(32, 0x40000000)
+        assert (evaluate(policy, data)? == ALLOW) == (fd == 0)
+        data.put_u32_le(32, 0)
+        assert evaluate(policy, data)? == EPERM
+        for nr in [44u32, 45] {
+            data.put_u32_le(0, nr)
+            data.put_u32_le(40, if nr == 44 { 0x4000 } else { 0x20 })
+            assert (evaluate(policy, data)? == ALLOW) == (fd == (if nr == 44 { 0 } else { 1 }))
+            data.put_u32_le(48, 1)
+            assert evaluate(policy, data)? == EPERM
+            data.put_u32_le(48, 0)
+        }
+    }
+}
+
+test "FUSE parser results have independently bounded transfer and metadata shapes" {
+    assert fuse_check_result(15, 4, 0, 4, 0, 4)
+    assert !fuse_check_result(15, 4, 0, 5, 0, 5)
+    assert !fuse_check_result(15, 4, 0, 4, 0, 3)
+    assert !fuse_check_result(16, 4, 0, 8, 5, 0)
+    assert !fuse_check_result(28, 24, 0, 32, 55, 24)
+    assert !fuse_check_result(28, 64, 0, 32, 55, 40)
+    assert !fuse_check_result(35, 0, 0, 144, 5, 0)
+    assert !fuse_check_result(1, 0, 0, 128, 5, 87)
+    assert !fuse_check_result(1, 0, 1, 0, 0, 88)
+    assert !fuse_check_result(1, 0, 4096, 0, 0, 0)
+}
+
+test "FUSE parser accepts only complete frames for the selected format" (seed: u64, mut t: std.Tape) {
+    let op = t.uint_span(1, 50)
+    let unique = (seed & 0xffffffffffffff00) | op | (if t.bool() { 128 } else { 0 })
+    let wire = std.bytes.Bytes.zeroed(16)
+    wire.put_u64_le(8, unique)
+    wire.push_bytes(t.bytes(156))
+    wire.put_u32_le(0, wire.len().to_u32())
+    if t.bool() { wire.put_u32_le(4, t.uint_span(0xffffe000, 0xffffffff).to_u32()) }
+    let out = std.bytes.Bytes.new()
+    if (try fuse_decode(seed, wire, mut out)) is .Ok(_) {
+        assert out.len() >= 32 && out.len() <= FUSE_RESULT
+        assert std.bytes.load_u64_le(out, 0) == seed && std.bytes.load_u64_le(out, 8) == unique
+        let code = std.bytes.load_u32_le(out, 16)
+        let size = std.bytes.load_u32_le(out, 20).to_u64()
+        assert size == wire.len() - 16
+        if op != 26 {
+            assert fuse_check_result(op.to_u32(), FUSE_BLOCK, code, size, std.bytes.load_u64_le(out, 24), out.len() - 32)
+        }
+    }
+    wire.put_u32_le(0, wire.len().to_u32() + 1)
+    assert (try fuse_decode(seed, wire, mut out)).is_err()
+}
