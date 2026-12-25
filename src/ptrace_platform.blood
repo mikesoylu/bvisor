@@ -178,11 +178,15 @@ priv fn trace_event_id(pid: i32) -> i32 needs { Linux } fails { Error, std.os.Er
     event[0].to_i32()
 }
 
-priv fn begin_child(mut tracer: CloneTracer, pid: i32, regs: [u8], sig: u32) needs { Linux } fails { Error, std.os.Errno } {
+priv fn begin_child(mut tracer: CloneTracer, mut kernel: Kernel, pid: i32, regs: [u8], sig: u32) needs { Linux } fails { Error, std.os.Errno } {
     ensure(sig == 5 || (sig >= 19 && sig <= 22), "unexpected child stop")?
     if !regs.is_empty() { finish_translation(pid, regs)? }
     tracer.active.insert(pid, true)
     if sig != 5 { tracer.listening.insert(pid, true) }
+    if kernel.system_guest && kernel.root_changes.contains(pid) {
+        root_stop(mut kernel, pid, 0, 0)?
+        return
+    }
     let _ = Linux.trace(101, if sig == 5 { 7 } else { 0x4208 }, pid.to_i64(), 0, 0)?
 }
 
@@ -231,7 +235,7 @@ priv fn traced_child(mut tracer: CloneTracer, mut kernel: Kernel, parent: i32, f
         call.original.clone()
     } else { std.bytes.Bytes.new() }
     if tracer.early.remove(pid) is .Some(sig) {
-        begin_child(mut tracer, pid, original, sig)?
+        begin_child(mut tracer, mut kernel, pid, original, sig)?
     } else {
         ensure(!tracer.newborn.contains(pid), "duplicate child event")?
         tracer.newborn.insert(pid, original)
@@ -256,6 +260,7 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, sta
     let pid = tid.to_i64()
     let event = status >> 8
     let sig = status & 255
+    if switching_root(kernel, tid) { root_stop(mut kernel, tid, event, sig)?; return }
     if event == 7 { platform_syscall(mut tracer, mut kernel, tid)?; return }
     if event == 1 || event == 2 || event == 3 {
         traced_child(mut tracer, mut kernel, tid, event == 1)?
@@ -267,6 +272,7 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, sta
             kernel.system_groups.exec(old, tid)
             kernel.system_ipc.exec(old, tid)
             kernel.routes.space.exec(old, tid)
+            kernel.mount_space.exec(old, tid)
             kernel.sems.owners.exec(old, tid)
             let _ = kernel.shm.attaching.remove(old)
         }
@@ -283,20 +289,24 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, sta
         let nr = std.bytes.load_u64_le(call.original, 120)
         if kernel.system_guest && nr == 30 {
             let _ = kernel.shm.attaching.remove(tid)
-        } else if kernel.system_guest && nr == 272 {
+        } else if kernel.system_guest && (nr == 272 || nr == 308) {
             let regs = platform_regs(tid)?
             if std.bytes.load_u64_le(regs, 80) == 0 {
                 commit_membership(mut kernel, tid, tid)
-                if (std.bytes.load_u32_le(call.original, 112) & SHARE_UNDO) != 0 { kernel.sems.owners.leave(tid) }
+                if nr == 272 && (std.bytes.load_u32_le(call.original, 112) & SHARE_UNDO) != 0 { kernel.sems.owners.leave(tid) }
             } else { cancel_membership(mut kernel, tid) }
         } else if kernel.system_guest && nr == 56 {
             // A successful clone consumed its reservation at the child event.
             cancel_membership(mut kernel, tid)
         }
         finish_translation(tid, call.original)?
+        if kernel.system_guest && kernel.root_changes.contains(tid) {
+            root_stop(mut kernel, tid, 0, 0)?
+            return
+        }
     } else if event == 128 {
         if tracer.newborn.remove(tid) is .Some(original) {
-            begin_child(mut tracer, tid, original, sig)?
+            begin_child(mut tracer, mut kernel, tid, original, sig)?
             return
         }
         if !tracer.active.contains(tid) {
@@ -395,6 +405,8 @@ fn service_tracer(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Task>)
                 kernel.system_groups.leave(tid)
                 kernel.system_ipc.leave(tid)
                 kernel.routes.space.leave(tid)
+                kernel.mount_space.leave(tid)
+                discard_root_switch(mut kernel, tid)
                 kernel.sems.owners.leave(tid)
                 let _ = kernel.shm.attaching.remove(tid)
             }

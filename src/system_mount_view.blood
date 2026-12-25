@@ -1,0 +1,199 @@
+namespace bvisor
+
+const MOUNT_NAMESPACE: u32 = 0x20000
+const PIDFD_GET_MNT_NAMESPACE: u32 = 0xff03
+
+// A worker enters a pinned namespace and waits for the supervisor to
+// open a live proc table. It can export O_PATH handles for the copied
+// root and cwd. It cannot open files for reading or attach mounts.
+// Require that the calling root is the root of this exact namespace.
+// This prevents exposing a parent tree to a process inside a chroot.
+fn select_mount_view(msg: BinaryMessage) needs { Linux } fails { std.os.Errno } {
+    let fresh = msg.body.view_of() == b"C"
+    let joining = msg.body.view_of() == b"J"
+    let count = if fresh { 3u64 } else if joining { 1u64 }
+        else if msg.body.view_of() == b"V" { 2u64 } else { fail std.os.Errno { code: 22 } }
+    if msg.fds.len() != count { fail std.os.Errno { code: 22 } }
+    for i in 0..count { if msg.fds[i] != i.to_i32() + 2 { fail std.os.Errno { code: 22 } } }
+    let _ = Linux.setns(2, MOUNT_NAMESPACE.to_i32())?
+    if !joining {
+        let _ = Linux.fchdir(3)?
+        let cwd = std.bytes.Bytes.zeroed(2)
+        if Linux.cwd_raw(79, mut cwd.slice_mut(0, 2), 2)? != 2 || cwd.view_of() != b"/\0" {
+            fail std.os.Errno { code: 1 }
+        }
+        if fresh {
+            let _ = Linux.fchdir(4)?
+            let _ = Linux.unshare(MOUNT_NAMESPACE.to_i32())?
+        }
+    }
+    let identity = Linux.ioctl_arg(6, PIDFD_GET_MNT_NAMESPACE.to_u64(), 0)?
+    if fresh || joining {
+        defer close(identity)
+        let root = Linux.clone_tree(428, -100, c"/", 0x80000)?.to_i32()
+        defer close(root)
+        let current = Linux.clone_tree(428, -100, c".", 0x80000)?.to_i32()
+        defer close(current)
+        send_binary_rights(0, b"\0\0\0\0", [identity, root, current])?
+        return
+    }
+    context_reply(identity)?
+    let done = receive_binary_fds(0, 1)?
+    if done.body.view_of() != b"-" || !done.fds.is_empty() { worker_exit(1) }
+}
+
+priv fn capture_mount_view(broker: Broker, name: str, ns: i32, identity: i32) -> i32 needs { Linux } fails { std.os.Errno } {
+    if !same_namespace(ns, identity)? { fail std.os.Errno { code: 5 } }
+    let file = match name {
+        "mounts" => "mounts",
+        "mountinfo" => "mountinfo",
+        "mountstats" => "mountstats",
+        _ => fail std.os.Errno { code: 22 },
+    }
+    // Linux pins both root and mount namespace at open. systemd
+    // rewinds this description as it adds mounts during service setup.
+    let fd = open("/proc/${broker.pid}/$file", CLOEXEC, 0)?
+    errdefer close(fd)
+    if fs_type(fd)? != 0x9fa0 || node_kind(stat_words(fd)?) != 0x8000 { fail std.os.Errno { code: 5 } }
+    fd
+}
+
+// A second acknowledgement is mandatory after acquisition. A dead
+// worker or stale PID can never provide a replacement proc handle.
+fn release_mount_view(channel: i32) needs { Linux } fails { std.os.Errno } {
+    errdefer { let _ = Linux.shutdown(channel, 2) }
+    if Linux.send(channel, b"-", 0x4040)? != 1 { fail std.os.Errno { code: 5 } }
+    let _ = context_result(channel, false)?
+}
+
+fn system_mount_table(k: Kernel, r: Request, path: str) -> Option<i32> needs { Linux } fails { std.os.Errno } {
+    let name = if path.ends_with("/mounts") { "mounts" } else if path.ends_with("/mountinfo") { "mountinfo" }
+        else if path.ends_with("/mountstats") { "mountstats" } else { return .None }
+    let tid = r.tid.to_i32()
+    if path != "/proc/mounts" {
+        if path.len() <= 7 + name.len() { return .None }
+        tid = proc_ns_thread(r, path[6..path.len() - name.len() - 1].clone())
+        if tid <= 0 { return .None }
+        if tid != r.tid.to_i32() && tid != request_group(r) && !system_admin(r) { return .None }
+    }
+    if !r.valid() { fail std.os.Errno { code: 3 } }
+    if path != "/proc/mounts" && !k.mount_space.members.contains(tid) { return .None }
+    let ns = k.mount_space.descriptor(tid, "mnt")?
+    defer close(ns)
+    check_system_namespace(r, ns, MOUNT_NAMESPACE)?
+    let root = open("/proc/$tid/root", O_PATH | DIRECTORY | CLOEXEC, 0)?
+    defer close(root)
+    if !r.valid() { fail std.os.Errno { code: 3 } }
+    let broker = k.mount_view
+    send_binary_rights(broker.channel, b"V", [ns, root])?
+    let identity = context_result(broker.channel, true)?
+    defer close(identity)
+    let fd = try { capture_mount_view(broker, name, ns, identity)? } catch {
+        std.os.Errno { code } => {
+            release_mount_view(broker.channel)?
+            fail std.os.Errno { code }
+        },
+    }
+    errdefer close(fd)
+    release_mount_view(broker.channel)?
+    .Some(fd)
+}
+
+// A private mount root stays in a worker-created namespace. These
+// handles are never selected from a guest pathname. A joining task
+// starts at the root. Namespace creation also copies its current
+// directory, as Linux unshare(CLONE_NEWNS) would.
+@derive(Copy)
+struct MountRoots {
+    ns: i32
+    root: i32
+    cwd: i32
+}
+
+fn MountRoots.release(roots: MountRoots) needs { Linux } {
+    for fd in [roots.ns, roots.root, roots.cwd] { close(fd) }
+}
+
+fn same_directory(left: i32, right: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    if !same_namespace(left, right)? { return false }
+    let a = descriptor_info(proc_numeric("/proc/self/fdinfo/$left"), "mnt_id:") ?? { fail std.os.Errno { code: 5 } }
+    let b = descriptor_info(proc_numeric("/proc/self/fdinfo/$right"), "mnt_id:") ?? { fail std.os.Errno { code: 5 } }
+    !a.is_empty() && a == b
+}
+
+priv fn root_directory(fd: i32) -> i32 needs { Linux } fails { std.os.Errno } {
+    if !is_dir(fd)? || (Linux.fcntl(fd, 3, 0)? & O_PATH) == 0 { fail std.os.Errno { code: 5 } }
+    let copy = open("/proc/self/fd/$fd", CLOEXEC | DIRECTORY, 0)?
+    errdefer close(copy)
+    if !same_directory(copy, fd)? { fail std.os.Errno { code: 5 } }
+    copy
+}
+
+fn prepare_mount_roots(broker: Broker, tid: i32, ns: i32, fresh: bool)
+    -> MountRoots needs { Linux } fails { std.os.Errno } {
+    check_owned_namespace(tid, ns, MOUNT_NAMESPACE)?
+    if fresh {
+        let root = open("/proc/$tid/root", CLOEXEC | O_PATH | DIRECTORY, 0)?
+        defer close(root)
+        let cwd = open("/proc/$tid/cwd", CLOEXEC | O_PATH | DIRECTORY, 0)?
+        defer close(cwd)
+        send_binary_rights(broker.channel, b"C", [ns, root, cwd])?
+    } else { send_binary_rights(broker.channel, b"J", [ns])? }
+    let fds = descriptor_result(broker.channel, 3)?
+    errdefer close(fds[0])
+    defer { close(fds[1]); close(fds[2]) }
+    if same_namespace(fds[0], ns)? == fresh { fail std.os.Errno { code: 5 } }
+    check_owned_namespace(tid, fds[0], MOUNT_NAMESPACE)?
+    let root = root_directory(fds[1])?
+    errdefer close(root)
+    // A bind can have the same inode as the root on a distinct mount.
+    let cwd = if fresh && !same_directory(fds[1], fds[2])? { root_directory(fds[2])? } else { -1i32 }
+    MountRoots { ns: fds[0], root, cwd }
+}
+
+test "mount view worker cannot open, pivot or alter a mount" {
+    let policy = worker_policy(.MountView)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [0u32, 1, 2, 16, 41, 56, 59, 101, 126, 155, 161, 165, 166, 257, 272, 428, 429, 430,
+        431, 432, 435, 437, 438, 442] {
+        data.put_u32_le(0, nr)
+        assert evaluate(policy, data)? == EPERM
+    }
+    for fd in 0..8 {
+        data.put_u32_le(0, 16)
+        data.put_u32_le(16, fd.to_u32())
+        for cmd in [PIDFD_GET_UTS_NAMESPACE, PIDFD_GET_MNT_NAMESPACE, PIDFD_GET_IPC_NAMESPACE, PIDFD_GET_NET_NAMESPACE] {
+            data.put_u32_le(24, cmd)
+            assert (evaluate(policy, data)? == ALLOW) == (fd == 6 && cmd == PIDFD_GET_MNT_NAMESPACE)
+        }
+        data.put_u32_le(0, 46)
+        data.put_u32_le(32, 0x4000)
+        assert (evaluate(policy, data)? == ALLOW) == (fd == 0)
+        data.put_u32_le(32, 0)
+        data.put_u32_le(16, fd.to_u32())
+        data.put_u32_le(0, 81)
+        assert (evaluate(policy, data)? == ALLOW) == (fd == 3 || fd == 4)
+        data.put_u32_le(0, 272)
+        for flags in [0u32, 0x200, 0x20000, 0x20200, 0x20000000, 0x10000000] {
+            data.put_u32_le(16, flags)
+            assert (evaluate(policy, data)? == ALLOW) == (flags == MOUNT_NAMESPACE)
+        }
+        data.put_u32_le(16, fd.to_u32())
+        data.put_u32_le(0, 428)
+        for base in [0u32, 3, 4, 0xffffff9c] {
+            data.put_u32_le(16, base)
+            for flags in [0u32, 1, 0x80000, 0x80001, 0x81000, 0x89001] {
+                data.put_u32_le(32, flags)
+                assert (evaluate(policy, data)? == ALLOW) == (base == 0xffffff9c && flags == 0x80000)
+            }
+        }
+        data.put_u32_le(16, fd.to_u32())
+        data.put_u32_le(32, 0)
+        data.put_u32_le(0, 308)
+        data.put_u32_le(24, MOUNT_NAMESPACE)
+        assert (evaluate(policy, data)? == ALLOW) == (fd == 1 || fd == 2)
+        data.put_u32_le(24, NET_NAMESPACE)
+        assert evaluate(policy, data)? == EPERM
+    }
+}

@@ -32,6 +32,7 @@ fn commit_membership(mut k: Kernel, parent: i32, tid: i32) needs { Linux } {
     if parent == tid && k.system_ipc.pending.contains(tid) { k.sems.owners.leave(tid) }
     k.system_ipc.child(parent, tid, b"")
     k.routes.space.child(parent, tid, b"")
+    commit_mount(mut k, parent, tid)
 }
 
 fn cancel_membership(mut k: Kernel, tid: i32) needs { Linux } {
@@ -39,10 +40,13 @@ fn cancel_membership(mut k: Kernel, tid: i32) needs { Linux } {
     k.system_groups.cancel(tid)
     k.system_ipc.cancel(tid)
     k.routes.space.cancel(tid)
+    k.mount_space.cancel(tid)
+    discard_root_switch(mut k, tid)
 }
 
 priv fn reserve_membership(mut k: Kernel, tid: i32, flags: u32) needs { Linux } fails { std.os.Errno } {
     errdefer cancel_membership(mut k, tid)
+    if (flags & MOUNT_NAMESPACE) != 0 { reserve_mount(mut k, tid, -1)? }
     if (flags & UTS_NAMESPACE) != 0 {
         k.system_names.check_slot(tid)?
         if Linux.send(k.nodes_worker, b"U", 0x4040)? != 1 { fail std.os.Errno { code: 5 } }
@@ -93,6 +97,15 @@ fn system_transition(mut k: Kernel, tid: i32, nr: u64, mut regs: std.bytes.Bytes
         if fs_type(fd)? == 0x50494446 {
             if flags == 0 { fail std.os.Errno { code: 22 } }
             let who = namespace_task(tid, fd)?
+            if (flags & MOUNT_NAMESPACE) != 0 {
+                if flags != MOUNT_NAMESPACE { fail std.os.Errno { code: 22 } }
+                let ns = k.mount_space.descriptor(who, "mnt")?
+                defer close(ns)
+                reserve_mount(mut k, tid, ns)?
+                regs.put_u64_le(120, 272)
+                regs.put_u64_le(112, 0x200)
+                return true
+            }
             if (flags & BLOOD_NAMESPACES) == 0 { return true }
             if (flags & BLOOD_NAMESPACES) != flags { fail std.os.Errno { code: 22 } }
             if (flags & UTS_NAMESPACE) != 0 {
@@ -117,6 +130,12 @@ fn system_transition(mut k: Kernel, tid: i32, nr: u64, mut regs: std.bytes.Bytes
         let kind = namespace_type(fd) ?? { fail std.os.Errno { code: 22 } }
         if (kind & SYSTEM_NAMESPACES) == 0 || (flags != 0 && flags != kind) { fail std.os.Errno { code: 22 } }
         check_owned_namespace(tid, fd, kind)?
+        if kind == MOUNT_NAMESPACE {
+            reserve_mount(mut k, tid, fd)?
+            regs.put_u64_le(120, 272)
+            regs.put_u64_le(112, 0x200)
+            return true
+        }
         if kind == UTS_NAMESPACE { join_namespace(mut k.system_names, tid, fd, k.uts)? }
         else if kind == IPC_NAMESPACE {
             join_namespace(mut k.system_ipc, tid, fd, b"")?
@@ -134,10 +153,12 @@ fn system_transition(mut k: Kernel, tid: i32, nr: u64, mut regs: std.bytes.Bytes
     // CLONE_SYSVSEM shares an undo list and cannot be combined with
     // creation of an IPC namespace, even after removing virtual flags.
     if nr == 56 && (first & 0x08040000) == 0x08040000 { fail std.os.Errno { code: 22 } }
-    let managed = first & (BLOOD_NAMESPACES | (if private_undo { SHARE_UNDO } else { 0 })).to_u64()
+    if nr == 56 && (first & 0x20200) == 0x20200 { fail std.os.Errno { code: 22 } }
+    let managed = first & (BLOOD_NAMESPACES | MOUNT_NAMESPACE | (if private_undo { SHARE_UNDO } else { 0 })).to_u64()
     if managed == 0 { return true }
     reserve_membership(mut k, tid, managed.to_u32())?
     let remaining = first ^ managed
+    if nr == 272 && (managed & MOUNT_NAMESPACE.to_u64()) != 0 { remaining = remaining | 0x200 }
     if nr == 272 && remaining == 0 {
         commit_membership(mut k, tid, tid)
         if private_undo { k.sems.owners.leave(tid) }
@@ -173,13 +194,15 @@ fn system_ns_entry(k: Kernel, r: Request, path: str) -> i32 needs { Linux } {
     let uts = path.ends_with("/ns/uts")
     let ipc = path.ends_with("/ns/ipc")
     let network = path.ends_with("/ns/net")
-    let tail = if uts || ipc || network { 7u64 } else if path.ends_with("/ns/cgroup") { 10u64 } else { return -1 }
+    let mount = path.ends_with("/ns/mnt")
+    let tail = if uts || ipc || network || mount { 7u64 } else if path.ends_with("/ns/cgroup") { 10u64 } else { return -1 }
     if path.len() <= 6 + tail { return -1 }
     let tid = proc_ns_thread(r, path[6..path.len() - tail].clone())
     if tid <= 0 || (tid != r.tid.to_i32() && tid != request_group(r) && !system_admin(r)) || !r.valid() {
         return -1
     }
     if uts { k.system_names.pins.lookup(k.system_names.group(tid)) ?? -1 }
+    else if mount { k.mount_space.pins.lookup(k.mount_space.group(tid)) ?? -1 }
     else if network { k.routes.space.pins.lookup(k.routes.space.group(tid)) ?? -1 }
     else if ipc { k.system_ipc.pins.lookup(k.system_ipc.group(tid)) ?? -1 }
     else { k.system_groups.pins.lookup(k.system_groups.group(tid)) ?? -1 }

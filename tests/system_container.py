@@ -62,7 +62,7 @@ def check_inner(group, init, guest, name, ceiling):
             if len(ns) == depth + 2 and ns[depth] == target:
                 check_identity(pid, "busybox", 1, ceiling)
                 # Check the real namespaces and the guest view independently.
-                for kind in ("uts", "cgroup", "ipc", "net"):
+                for kind in ("uts", "cgroup", "ipc", "net", "mnt"):
                     assert os.readlink(f"/proc/{pid}/ns/{kind}") == os.readlink(f"/proc/{init}/ns/{kind}")
                     nested = guest("readlink", f"/proc/{target}/ns/{kind}")
                     assert nested != guest("readlink", f"/proc/1/ns/{kind}")
@@ -82,7 +82,7 @@ def check_helpers(pid):
                 "rb-fsctx": 0x200000, "rb-nsfs": 0x200000, "rb-cgns": 0x200000,
                 "rb-netview": 0x200000, "rb-socket": 0x2000C0, "rb-mqueue": 0x2000CA, "rb-shm": 0, "rb-layers": 0x20001B,
                 "rb-mntattr": 0x240000, "rb-move": 0x240000,
-                "rb-umount": 0x240000, "rb-pivot": 0x240000}
+                "rb-umount": 0x240000, "rb-pivot": 0x240000, "rb-mntview": 0x240000}
     children = Path(f"/proc/{parent}/task/{parent}/children").read_text().split()
     for child in children:
         try:
@@ -539,7 +539,53 @@ def exercise(binary, rootfs, base, online):
                 for my $fd ($mq, $reader, $nested) { call(3, $fd); }
                 my $dot = ".";
                 die "initial namespace must be pinned" if syscall(155, $dot, $dot) >= 0 || $! != 1;
-                call(272, 0x20000); # private mount namespace
+                mkdir("/tmp/working-directory", 0700) or die $!;
+                chdir("/tmp/working-directory") or die $!;
+                my $mnt = $kinds{mnt};
+                my $origin = readlink("/proc/self/ns/mnt");
+                deny(56, $mnt | 0x211, 0, 0, 0, 0); # CLONE_FS
+                deny(56, $mnt | 0x811, 0, 0, 0, 0); # invalid after reservation
+                die "failed mount clone" unless readlink("/proc/self/ns/mnt") eq $origin;
+                my $mntchild = call(56, $mnt | 17, 0, 0, 0, 0);
+                if (!$mntchild) {
+                    die "mount clone" if readlink("/proc/self/ns/mnt") eq $origin;
+                    die "clone cwd" unless qx(pwd) eq "/tmp/working-directory\n";
+                    call(308, $peer, $mnt);
+                    die "pidfd mount join" unless readlink("/proc/self/ns/mnt") eq $origin && qx(pwd) eq "/\n";
+                    exit 0;
+                }
+                die "mount clone failed" unless waitpid($mntchild, 0) == $mntchild && $? == 0;
+                my $confined = fork();
+                die $! unless defined $confined;
+                if (!$confined) {
+                    call(157, 24, 18, 0, 0, 0); # SYS_CHROOT
+                    deny(272, $mnt);
+                    deny(308, $handles{mnt}, 0);
+                    exit 0;
+                }
+                die "missing SYS_CHROOT" unless waitpid($confined, 0) == $confined && $? == 0;
+                my $limited = fork();
+                die $! unless defined $limited;
+                if (!$limited) {
+                    # Force the internal directory transfer to fail after
+                    # CLONE_FS. A partial transition must never return.
+                    call(160, 7, pack("Q<2", 0, 0));
+                    syscall(272, $mnt);
+                    exit 1;
+                }
+                die "partial root switch" unless waitpid($limited, 0) == $limited && ($? & 127) == 9;
+                call(272, $mnt);
+                die "lost cwd" unless qx(pwd) eq "/tmp/working-directory\n";
+                my $joined = call(257, -100, "/proc/self/ns/mnt", 0, 0);
+                my $mntid = readlink("/proc/self/ns/mnt");
+                die "private mount identity" unless $mntid ne $origin &&
+                    $mntid eq readlink("/proc/self/fd/$joined") &&
+                    $mntid eq "mnt:[" . (stat "/proc/thread-self/ns/mnt")[1] . "]";
+                call(308, $handles{mnt}, 0);
+                die "join cwd" unless qx(pwd) eq "/\n";
+                call(308, $joined, $kinds{mnt});
+                call(3, $joined);
+                rmdir("/tmp/working-directory") or die $!;
                 deny(155, ".", "../old");
                 call(165, 0, "/", 0, 0x44000, 0); # MS_PRIVATE | MS_REC
                 deny(165, 0, "/", 0, 0xc0000, 0); # multiple propagation modes
@@ -560,9 +606,25 @@ def exercise(binary, rootfs, base, online):
                 deny(429, $tree, "", -100, $path, 0x104);
                 deny(429, $tree, "", -100, $path, 0x204);
                 deny(429, $tree, "", -100, $path, 0);
+                open(my $info, "<", "/proc/self/mountinfo") or die $!;
+                die "mount present too early" if grep { / \Q$path\E / } <$info>;
                 call(429, $tree, "", -100, $path, 4);
+                seek($info, 0, 0) or die $!;
+                die "stale mountinfo" unless grep { / \Q$path\E / } <$info>;
+                close $info;
+                die "private mount view" unless qx(cat /proc/mounts) =~ /\Q$path\E tmpfs /;
                 open(my $f, ">", "$path/probe") or die $!;
                 close $f;
+                my $outside = fork();
+                die $! unless defined $outside;
+                if (!$outside) {
+                    call(308, $handles{mnt}, 0);
+                    die "private mount leaked" if -f "$path/probe" || qx(cat /proc/mounts) =~ /\Q$path\E tmpfs /;
+                    call(308, $peer, $mnt);
+                    die "lost private mount" unless -f "$path/probe" && readlink("/proc/self/ns/mnt") eq $mntid;
+                    exit 0;
+                }
+                die "private mount join" unless waitpid($outside, 0) == $outside && $? == 0;
                 my $other = "$path-next";
                 mkdir($other, 0700) or die $!;
                 my $dest = call(257, -100, $other, 0x280000, 0); # O_PATH | O_CLOEXEC

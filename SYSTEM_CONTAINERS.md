@@ -63,6 +63,10 @@ System V queues, semaphores and shared memory follow the caller's IPC namespace.
 
 POSIX queues use a single name of up to 255 bytes. Opening and unlinking a queue requires matching real, effective, saved and filesystem IDs and up to 512 supplementary groups. Open descriptors continue working after a namespace change or unlink.
 
+Blood supports up to 256 active or pending private mount namespaces. Creating one preserves the current directory. Joining one with `setns` starts at `/`. Read the current mount list through `/proc/mounts` or `/proc/self/mountinfo`. An open table continues to follow that namespace when you rewind it.
+
+Use a normal amd64 syscall instruction, leave a free descriptor and allow `openat`, `fchdir`, `close` and `chroot` through any additional filters during a mount namespace change. The [root switch](SECURITY.md#rootless-system-containers) requires `SYS_CHROOT` and a writable stack. Failure after the switch begins terminates the process.
+
 Blood handles filesystem contexts for tmpfs, mqueue and cgroup2. It supports bind mounts, moves, additive bind remounts and ordinary or lazy unmounts. Use a real mount point for unmounting. The final component cannot be a symlink. Set propagation through legacy `mount` with one mode at a time. The [mount workers](SECURITY.md#rootless-system-containers) reject filesystem reconfiguration, ID mapping, forced unmount and expiry.
 
 Use `fsmount` with `FSMOUNT_CLOEXEC`, or `open_tree` with `OPEN_TREE_CLONE`, to prepare a detached mount. Its bVisor handle works with `move_mount`, `mount_setattr` and other mount operations. It supports duplication and inheritance. It appears as a socket, so attach the tree before using it for regular directory operations such as `openat`. Up to 128 live handles can coexist in a system sandbox.

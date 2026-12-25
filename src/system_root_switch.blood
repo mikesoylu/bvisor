@@ -1,0 +1,186 @@
+namespace bvisor
+
+// The task has no need to create or enter a Linux mount namespace.
+// Install the worker's root using the caller's own SYS_CHROOT. No
+// additional permission is granted for any step in this transition.
+struct RootSwitch {
+    roots: MountRoots
+    original: std.bytes.Bytes = std.bytes.Bytes.new()
+    scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    phase: u32 = 0
+    mask: u64 = 0
+    entered: bool = false
+    handle: u64 = 0
+    call: u64 = 0
+    first: u64 = 0
+}
+
+fn discard_root_switch(mut k: Kernel, tid: i32) needs { Linux } {
+    if k.root_changes.remove(tid) is .Some(change) { change.roots.release() }
+}
+
+fn reserve_mount(mut k: Kernel, tid: i32, target: i32) needs { Linux } fails { std.os.Errno } {
+    if k.root_changes.contains(tid) || !task_authority(tid, 0x240000) { fail std.os.Errno { code: 1 } }
+    let fresh = target < 0
+    if fresh || !k.mount_space.pins.contains(stat_words(target)?[1]) { k.mount_space.check_slot(tid)? }
+    let ns = if fresh { k.mount_space.descriptor(tid, "mnt")? } else { target }
+    defer { if fresh { close(ns) } }
+    let roots = prepare_mount_roots(k.mount_view, tid, ns, fresh)?
+    errdefer roots.release()
+    let id = stat_words(roots.ns)?[1]
+    if fresh && (id == k.mount_space.root || k.mount_space.pins.contains(id)) { fail std.os.Errno { code: 5 } }
+    k.mount_space.pending.insert(tid, (id, Linux.fcntl(roots.ns, 1030, 3)?))
+    k.root_changes.insert(tid, RootSwitch { roots })
+}
+
+fn commit_mount(mut k: Kernel, parent: i32, tid: i32) needs { Linux } {
+    if k.mount_space.pending.remove(parent) is .Some(item) {
+        if item.0 != k.mount_space.root && !k.mount_space.pins.contains(item.0) {
+            k.mount_space.pins.insert(item.0, item.1)
+        } else { close(item.1) }
+        k.mount_space.join(tid, item.0, parent, b"", false)
+        if tid != parent && k.root_changes.remove(parent) is .Some(change) {
+            k.root_changes.insert(tid, change)
+        }
+    } else if tid != parent { k.mount_space.child(parent, tid, b"") }
+}
+
+// Fixed steps only. A task can open its approved directory, make it
+// current, close that descriptor, and chroot to ".". For creation, the
+// last three steps restore the copied working directory. The root and
+// cwd are checked against the worker handles before returning.
+fn switching_root(k: Kernel, tid: i32) -> bool {
+    if !k.system_guest { return false }
+    if k.root_changes.get_view(tid) is .Some(change) { return change.phase != 0 }
+    false
+}
+
+fn switch_directory(k: Kernel, r: Request) -> bool needs { Linux } {
+    if !k.system_guest || r.nr != 257 || r.b != 0 { return false }
+    let .Some(change) = k.root_changes.get_view(r.tid.to_i32()) else { return false }
+    if !change.entered || (change.phase != 1 && change.phase != 5) || r.a != change.first ||
+        r.c != 0x90000 || r.d != 0 { return false }
+    let fd = if change.phase == 1 { change.roots.root } else { change.roots.cwd }
+    r.inject(fd, 0x80000)
+    true
+}
+
+priv fn switch_stack(tid: i32, at: u64, data: [u8]) needs { Linux } fails { std.os.Errno } {
+    if at < 4096 || at >= 0x8000000000000000 || data.len() != 2 { fail std.os.Errno { code: 14 } }
+    let ptr = copy_in(data)?
+    defer Linux.free(ptr)
+    if Linux.write_init(tid, [ptr, 2], 1, [at, 2], 1, 0)? != 2 { fail std.os.Errno { code: 14 } }
+}
+
+priv fn switch_target(tid: i32, name: str, expected: i32) needs { Linux } fails { std.os.Errno } {
+    let curr = open("/proc/$tid/$name", O_PATH | DIRECTORY | CLOEXEC, 0)?
+    defer close(curr)
+    if !same_directory(curr, expected)? { fail std.os.Errno { code: 5 } }
+}
+
+priv fn set_switch_call(tid: i32, mut change: RootSwitch) needs { Linux } fails { std.os.Errno } {
+    let regs = change.original.clone()
+    let site = std.bytes.load_u64_le(regs, 128)
+    if site < 2 { fail std.os.Errno { code: 14 } }
+    let op = stopped_bytes(tid, site - 2, 2) ?? { fail std.os.Errno { code: 14 } }
+    if op.view_of() != b"\x0f\x05" { fail std.os.Errno { code: 14 } }
+    let call = match change.phase {
+        1 | 5 => (257u64, 0xffffffffffffff9cu64),
+        2 | 6 => (81u64, change.handle),
+        3 | 7 => (3u64, change.handle),
+        4 => {
+            let sp = std.bytes.load_u64_le(regs, 152)
+            if sp < 4352 { fail std.os.Errno { code: 14 } }
+            let temp = sp - 160
+            change.scratch = stopped_bytes(tid, temp, 2) ?? { fail std.os.Errno { code: 14 } }
+            switch_stack(tid, temp, b".\0")?
+            (161u64, temp)
+        },
+        _ => fail std.os.Errno { code: 22 },
+    }
+    change.call = call.0
+    change.first = call.1
+    change.entered = false
+    regs.put_u64_le(120, 0xffffffffffffffff)
+    regs.put_u64_le(128, site - 2)
+    regs.put_u64_le(80, call.0)
+    regs.put_u64_le(112, call.1)
+    regs.put_u64_le(104, 0)
+    regs.put_u64_le(96, if call.0 == 257 { 0x90000 } else { 0 })
+    regs.put_u64_le(56, 0)
+    platform_set(tid, mut regs)?
+    let _ = Linux.trace(101, 24, tid.to_i64(), 0, 0)?
+}
+
+// Signals remain pending until the original registers and signal
+// mask are restored. An unexpected stop cannot advance another task's
+// transition. No step grants a Linux capability to the task.
+priv fn move_root(tid: i32, mut change: RootSwitch, event: u32, sig: u32)
+    -> bool needs { Linux } fails { std.os.Errno } {
+    let regs = platform_regs(tid)?
+    if change.phase == 0 {
+        change.original = regs
+        let mask = [0u64]
+        let _ = Linux.trace_vec(101, 0x420a, tid.to_i64(), 8, mut mask)?
+        change.mask = mask[0]
+        mask[0] = 0xfffffffffffbfeff
+        let _ = Linux.trace_vec(101, 0x420b, tid.to_i64(), 8, mut mask)?
+        change.phase = 1
+        set_switch_call(tid, mut change)?
+        return false
+    }
+    if event == 7 && change.entered && change.call == 3 && std.bytes.load_u64_le(regs, 120) == 3 {
+        // Ordinary close is also a trace point under --strace.
+        let _ = Linux.trace(101, 24, tid.to_i64(), 0, 0)?
+        return false
+    }
+    if event != 0 || sig != 133 || std.bytes.load_u64_le(regs, 120) != change.call ||
+        std.bytes.load_u64_le(regs, 128) != std.bytes.load_u64_le(change.original, 128) ||
+        std.bytes.load_u64_le(regs, 112) != change.first { fail std.os.Errno { code: 5 } }
+    if !change.entered {
+        change.entered = true
+        let _ = Linux.trace(101, 24, tid.to_i64(), 0, 0)?
+        return false
+    }
+    let value = std.bytes.load_u64_le(regs, 80)
+    if change.call == 257 {
+        if value > 0x7fffffff { fail std.os.Errno { code: 9 } }
+        change.handle = value
+    } else if value != 0 { fail std.os.Errno { code: 1 } }
+    if change.phase == 2 { switch_target(tid, "cwd", change.roots.root)? }
+    if change.phase == 4 {
+        switch_stack(tid, change.first, change.scratch)?
+        switch_target(tid, "root", change.roots.root)?
+    }
+    if change.phase == 7 || (change.phase == 4 && change.roots.cwd < 0) {
+        let cwd = if change.roots.cwd >= 0 { change.roots.cwd } else { change.roots.root }
+        switch_target(tid, "cwd", cwd)?
+        let original = change.original.clone()
+        platform_set(tid, mut original)?
+        let mask = [change.mask]
+        let _ = Linux.trace_vec(101, 0x420b, tid.to_i64(), 8, mut mask)?
+        let _ = Linux.trace(101, 7, tid.to_i64(), 0, 0)?
+        return true
+    }
+    change.phase = change.phase + 1
+    set_switch_call(tid, mut change)?
+    false
+}
+
+fn root_stop(mut k: Kernel, tid: i32, event: u32, sig: u32) needs { Linux } fails { std.os.Errno } {
+    let change = k.root_changes.remove(tid) ?? { fail std.os.Errno { code: 5 } }
+    let done = try { move_root(tid, mut change, event, sig)? } catch {
+        std.os.Errno { .. } => {
+            // Never resume a task with a partially switched root. Pin
+            // the thread, then recheck that it is still our stopped task.
+            defer change.roots.release()
+            let task = Linux.pidfd(434, tid.to_i64(), 128)?
+            defer close(task.to_i32())
+            let _ = platform_regs(tid)?
+            let _ = Linux.signal_fd(424, task, 9, 0, 0)?
+            return
+        },
+    }
+    if done { change.roots.release() }
+    else { k.root_changes.insert(tid, change) }
+}
