@@ -23,7 +23,7 @@ Median time from launch through teardown. Lower is better.
 
 ## Install
 
-Use a [compatible Linux host](ARCHITECTURE.md#build-and-try-it) with an x86-64-v3 CPU, Linux 6.11+, Landlock ABI 5+, unprivileged user namespaces and cgroup v2. Run as a regular user with a systemd user manager or [delegate CPU, memory and PID controllers](ARCHITECTURE.md#resources-and-inspection).
+Use a [compatible Linux host](ARCHITECTURE.md#build-and-try-it) with an x86-64-v3 CPU, Linux 6.11+, Landlock ABI 5+, unprivileged user namespaces and cgroup v2. The default [systrap backend](ARCHITECTURE.md#process-creation) needs permission to trace its own children. It runs without KVM. Run as a regular user with a systemd user manager or [delegate CPU, memory and PID controllers](ARCHITECTURE.md#resources-and-inspection).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mikesoylu/bvisor/main/install.sh | bash

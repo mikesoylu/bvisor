@@ -237,6 +237,17 @@ CHECKS = r"""
     cat /tmp/release
     grep -qxF '6.1.0-bvisor' /tmp/release
     test "$(guest /bin/busybox id -G)" = "0 1 10"
+    # First taskset runs in a child targeting the shell. The second
+    # replaces that same shell, so its explicit PID now selects itself.
+    # Reapply the existing mask so neither path changes the allocation.
+    affinity='
+        status=$(/bin/busybox taskset -p $$)
+        mask=${status##* }
+        if /bin/busybox taskset -p "$mask" $$ >/tmp/affinity 2>&1; then exit 1; fi
+        /bin/busybox grep -qi "operation not permitted" /tmp/affinity
+        exec /bin/busybox taskset -p "$mask" $$
+    '
+    guest sh -ec "$affinity"
     # Check real Linux credentials on a file belonging to an unrelated
     # UID. In the rootless VM create it before changing to the login UID.
     cap_mask() {
@@ -380,6 +391,8 @@ CHECKS = r"""
     test "$manager" -gt 0
     test "$(awk '/^TracerPid:/ {print $2}' /proc/"$pid"/status)" = "$manager"
     echo 'Docker default systrap checks passed'
+    docker exec "$task" sh -ec "$affinity"
+    echo 'Docker init and exec process control checks passed'
     if [ "$(id -u)" = 0 ]; then
         launcher=
         decoder=

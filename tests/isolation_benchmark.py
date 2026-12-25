@@ -1,4 +1,4 @@
-"""Compare default launch, filesystem and loopback costs between two runb builds."""
+"""Compare launch, credential, filesystem and loopback costs between runb builds."""
 import argparse
 import json
 from pathlib import Path
@@ -12,9 +12,23 @@ import time
 # One sender, one receiver and a single outstanding message keep the test
 # independent of guest thread scheduling. A TCP read can return fewer bytes.
 GUEST = r"""
-import json, os, socket, time
+import ctypes, errno, json, os, socket, time
 clock = time.perf_counter_ns
 times = {}
+uid = os.getuid()
+lib = ctypes.CDLL(None, use_errno=True)
+for name, call, argument, result in (
+    ('setuid, unchanged', lib.setuid, uid, 0),
+    ('setuid, unmapped', lib.setuid, uid ^ 1, -1),
+    ('setfsuid, query', lib.setfsuid, -1, uid),
+):
+    start = clock()
+    for _ in range(2048):
+        assert call(argument) == result
+    times[name] = (clock() - start) / 2048
+    if result < 0:
+        assert ctypes.get_errno() == errno.EINVAL
+assert os.getuid() == uid
 block = b'x' * 4096
 fd = os.open('/tmp/data', os.O_CREAT | os.O_RDWR, 0o600)
 assert os.write(fd, block) == len(block)

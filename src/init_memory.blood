@@ -1,28 +1,21 @@
 namespace bvisor
 
-// Cache only the init process. The traced platforms invalidate both
-// handles on successful exec. With notifications, reuse only the
-// read-only maps handle until the first post-launch exec attempt.
+// Only the read-only maps handle for init may outlive a dispatch.
+// Traced platforms retire it on successful exec. Notify retires it
+// before the first exec attempt. Never cache a writable memory handle.
 
 @derive(Copy)
 struct InitMemory {
     traced: bool = false
     changed: bool = false
-    use_vm: bool = true
     owner: i32 = -1
-    directory: i32 = -1
-    memory: i32 = -1
     maps: i32 = -1
 }
 
 fn InitMemory.invalidate(mut window: InitMemory) needs { Linux } {
-    close(window.memory)
     close(window.maps)
-    close(window.directory)
     window.owner = -1
-    window.memory = -1
     window.maps = -1
-    window.directory = -1
 }
 
 // The notification precedes the image replacement and has no matching
@@ -44,10 +37,40 @@ struct InlineAccess {
     use_vm: bool = false
 }
 
-fn InitMemory.access(window: InitMemory, init: Task, r: Request) -> InlineAccess {
-    if init.pid <= 1 || init.notify != r.fd || init.pid != r.tid.to_i32() ||
-        init.runner != init.pid || init.pidfd < 0 { return InlineAccess {} }
-    InlineAccess { pidfd: init.pidfd, use_vm: window.use_vm }
+fn Task.inline_access(task: Task, r: Request) -> InlineAccess {
+    if task.pid <= 1 || task.notify < 0 || task.notify != r.fd || task.pid != r.tid.to_i32() ||
+        task.runner != task.pid || task.pidfd < 0 { return InlineAccess {} }
+    InlineAccess { pidfd: task.pidfd, use_vm: true }
+}
+
+// Exec launchers use CLONE_PARENT, so the supervisor is the sole
+// reaper for their direct children too. A nested PID namespace uses
+// a separate reaper. Never infer ownership from a traced TID alone.
+priv fn output_access(tasks: Vec<Task>, r: Request) -> InlineAccess {
+    for task in tasks {
+        if task.notify == r.fd { return task.inline_access(r) }
+    }
+    InlineAccess {}
+}
+
+test "only the unreaped direct leader on its own listener has inline access" {
+    let init = Task { pid: 30, runner: 30, pidfd: 3, notify: 4, gate: -1 }
+    let job = Task { pid: 40, runner: 40, pidfd: 5, notify: 6, gate: -1 }
+    let nested = Task { pid: 51, runner: 50, pidfd: 7, notify: 8, gate: -1 }
+    let tasks: Vec<Task> = [init, job, nested]
+    let r = Request { tid: 30, fd: 4, id: 1, nr: 63, a: 0, b: 0, c: 0 }
+    assert output_access(tasks, r).pidfd == 3
+    r.tid = 40
+    assert !output_access(tasks, r).use_vm
+    r.fd = 6
+    assert output_access(tasks, r).pidfd == 5
+    r.tid = 41
+    assert !output_access(tasks, r).use_vm
+    r.tid = 51
+    r.fd = 8
+    assert !output_access(tasks, r).use_vm
+    r.fd = 9
+    assert !output_access(tasks, r).use_vm
 }
 
 // A single page needs one writable pin. Linux checks the current
@@ -93,54 +116,33 @@ priv fn write_validated(mut access: InlineAccess, r: Request, address: u64, sour
     .Some(if n == size.to_i64() { 0u32 } else { 14u32 })
 }
 
-// Only use this from a synchronous dispatch. No queued request receives
-// a borrowed descriptor. Each transfer still validates its notification
-// and queries current permissions on every affected mapping.
-fn InitMemory.output(mut window: InitMemory, init: Task, r: Request, address: u64, data: [u8])
+// Synchronous syscall results only. An outer policy denying the
+// permission-checked write must never select a force-capable fallback.
+// Other tasks need a pinned address space to prevent TID reuse.
+fn InitMemory.output(mut window: InitMemory, tasks: Vec<Task>, r: Request, address: u64, data: [u8])
     -> u32 needs { Linux } {
-    if init.notify != r.fd || init.pid != r.tid.to_i32() || init.runner != init.pid {
-        return r.copy_out(address, data)
+    let access = output_access(tasks, r)
+    if !access.use_vm { return r.copy_out(address, data) }
+    if address == 0 || address >= 0x8000000000000000 { return 14 }
+    if data.is_empty() { return 0 }
+    if data.len() <= 4096 - (address & 4095) {
+        return access.write_page(r, address, data) ?? 14
     }
-    let access = window.access(init, r)
-    if access.write_page(r, address, data) is .Some(code) { return code }
-    window.use_vm = access.use_vm
-    if window.owner == init.pid && window.memory >= 0 {
-        return r.write_memory(window.memory, window.maps, address, data)
-    }
-    if window.directory < 0 {
-        window.directory = open("/proc/${r.tid}", O_PATH | DIRECTORY, 0) ?? -1
-        if window.directory < 0 { return 14 }
-        window.owner = init.pid
-    }
-    // Reuse the descriptor only, never a previous permission check.
-    let maps = if window.maps >= 0 { window.maps }
-        else { Linux.openat(window.directory, c"maps", CLOEXEC, 0) ?? -1 }
-    if maps < 0 {
+    if !r.valid() { return 2 }
+    // Query every page before writing across a boundary. Never lend
+    // init's maps to an exec job, or retain the job's mapping handles.
+    let retain = tasks[0].notify == r.fd && (window.traced || !window.changed)
+    let maps = if retain && window.owner == r.tid.to_i32() && window.maps >= 0 { window.maps }
+        else { open("/proc/${r.tid}/maps", 0, 0) ?? -1 }
+    if maps < 0 { return 14 }
+    if retain && maps != window.maps {
         window.invalidate()
-        return r.copy_out(address, data)
+        window.owner = r.tid.to_i32()
+        window.maps = maps
     }
-    let retain_maps = window.traced || !window.changed
-    if retain_maps { window.maps = maps }
-    defer { if !retain_maps { close(maps) } }
-    // Validate the entire range before a multi-page write. Use the
-    // same permission-checked transfer as for single-page outputs.
-    if access.use_vm && !data.is_empty() && data.len() > 4096 - (address & 4095) {
-        if !r.valid() { return 2 }
-        if !writable_region(maps, address, data.len()) { return 14 }
-        if (try copy_in(data)) is .Ok(source) {
-            defer Linux.free(source)
-            if write_validated(mut access, r, address, source, data.len()) is .Some(code) { return code }
-            window.use_vm = access.use_vm
-        }
-    }
-    let mem = Linux.openat(window.directory, c"mem", CLOEXEC | 1, 0) ?? -1
-    if mem < 0 {
-        window.invalidate()
-        return r.copy_out(address, data)
-    }
-    // /proc/pid/mem can force writes, so retain it only on platforms
-    // that observe successful image replacement before resuming.
-    if window.traced { window.memory = mem }
-    defer { if !window.traced { close(mem) } }
-    r.write_memory(mem, maps, address, data)
+    defer { if !retain { close(maps) } }
+    if !writable_region(maps, address, data.len()) { return 14 }
+    let source = copy_in(data) ?? { return 14 }
+    defer Linux.free(source)
+    write_validated(mut access, r, address, source, data.len()) ?? 14
 }

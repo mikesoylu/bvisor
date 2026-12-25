@@ -163,17 +163,28 @@ fn read_open_how(data: [u8]) -> Option<(u64, u64)> {
 }
 
 fn Request.string_bytes(r: Request, addr: u64, limit: u64) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
-    r.request_string(addr, limit, false)?
+    r.request_string(addr, limit, .Full)?
 }
 
-// For metadata only, an empty result means to continue in the guest.
+@derive(Copy)
+enum PathRead { Full, Metadata, Open }
+
+// For short lookups an empty result means to continue in the guest.
 // Recognize an ordinary absolute path from its prefix before allocating
 // a Blood string. Keep all relative names and noncanonical proc aliases.
 priv fn guest_metadata(head: [u8]) -> bool {
     head.len() >= 2 && head[0] == 47 && head[1] != 112 && head[1] != 100 && head[1] != 47 && head[1] != 46
 }
 
-priv fn Request.request_string(r: Request, addr: u64, limit: u64, metadata: bool) -> std.bytes.Bytes
+// An open can select synthetic sysfs as well as procfs. A normalized
+// path ending in fuse or a slash may name the virtual device even when
+// its first component isn't dev. Only inspect a complete private copy.
+priv fn ordinary_open(head: [u8], tail: [u8]) -> bool {
+    guest_metadata(head) && head[1] != 115 && tail.len() == 4 && tail[3] != 47 &&
+        std.bytes.load_u32_le(tail, 0) != std.bytes.load_u32_le("fuse", 0)
+}
+
+priv fn Request.request_string(r: Request, addr: u64, limit: u64, mode: PathRead) -> std.bytes.Bytes
     needs { Linux } fails { std.os.Errno } {
     if limit < 128 || limit > 4096 { fail std.os.Errno { code: 22 } }
     if addr == 0 || addr >= 0x8000000000000000 { fail std.os.Errno { code: 14 } }
@@ -188,12 +199,17 @@ priv fn Request.request_string(r: Request, addr: u64, limit: u64, metadata: bool
     let remote: [u64; 2] = [addr, 128]
     let n = Linux.peek(r.tid.to_i32(), local, 1, remote, 1, 0)?
     if !r.valid() { fail std.os.Errno { code: 2 } }
-    if metadata && n >= 2 {
+    let len = Linux.prefix(buf, n.to_u64())
+    if !(mode is .Full) && n >= 2 {
         let head: [u8; 2] = [0, 0]
         let _ = Linux.get(mut head, buf, 2)
-        if guest_metadata(head) { return std.bytes.Bytes.new() }
+        if mode is .Metadata && guest_metadata(head) { return std.bytes.Bytes.new() }
+        if mode is .Open && len >= 4 && len < n.to_u64() {
+            let tail: [u8; 4] = [0, 0, 0, 0]
+            let _ = Linux.get(mut tail, buf + len - 4, 4)
+            if ordinary_open(head, tail) { return std.bytes.Bytes.new() }
+        }
     }
-    let len = Linux.prefix(buf, n.to_u64())
     if n == 128 && len == 128 && limit > 128 {
         let full = checked_alloc(limit)?
         defer Linux.free(full)
@@ -464,7 +480,7 @@ fn serve_metadata(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitM
     // The abbreviated name cannot represent AT_EMPTY_PATH while a
     // device or a file description might supply that metadata.
     let shortcut = k.fuse.target.is_empty() && k.fuse.peer < 0 && k.fuse.files.is_empty()
-    let path = if addr == 0 { "" } else { r.request_string(addr, 4096, shortcut)?.to_str()? }
+    let path = if addr == 0 { "" } else { r.request_string(addr, 4096, if shortcut { .Metadata } else { .Full })?.to_str()? }
     if shortcut && path.is_empty() { r.direct(); return }
     if k.fuse.enabled && fuse_path_call(mut k.fuse, r, if legacy { 0xffffff9c } else { r.a & 0xffffffff }, path)? { return }
     if !k.proc { r.direct(); return }
@@ -477,7 +493,7 @@ fn serve_metadata(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitM
             let mode = (if legacy { r.b } else { r.c }) & 0xffffffff
             metadata_access(r, mode, false)
         } else {
-            file_metadata(r, tasks[0], mut window, backing.fd, false, false, legacy)?
+            file_metadata(r, tasks, mut window, backing.fd, false, false, legacy)?
         }
         return
     }
@@ -508,7 +524,7 @@ fn serve_metadata(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitM
         else { virtual_descriptor(mut k, candidate, text, 0, true)? }
     let file = handle.fd
     defer { if !handle.borrowed { close(file) } }
-    file_metadata(r, tasks[0], mut window, file, link, notice, legacy)?
+    file_metadata(r, tasks, mut window, file, link, notice, legacy)?
 }
 
 priv fn metadata_access(r: Request, mode: u64, executable: bool) needs { Linux } {
@@ -518,7 +534,7 @@ priv fn metadata_access(r: Request, mode: u64, executable: bool) needs { Linux }
     else { r.respond(0, 0) }
 }
 
-priv fn file_metadata(r: Request, init: Task, mut window: InitMemory, file: i32, link: bool, notice: bool, legacy: bool)
+priv fn file_metadata(r: Request, tasks: Vec<Task>, mut window: InitMemory, file: i32, link: bool, notice: bool, legacy: bool)
     needs { Linux } fails { std.os.Errno } {
     if r.nr == 332 {
         let buf = std.bytes.Bytes.zeroed(256)
@@ -530,7 +546,7 @@ priv fn file_metadata(r: Request, init: Task, mut window: InitMemory, file: i32,
         } else if notice {
             buf.put_u16_le(28, 0x1124) // FIFO, 0444
         }
-        r.respond(0, window.output(init, r, r.e, buf))
+        r.respond(0, window.output(tasks, r, r.e, buf))
     } else {
         let buf = std.bytes.Bytes.zeroed(144)
         let _ = Linux.attributes(file, mut buf.slice_mut(0, 144))?
@@ -540,7 +556,7 @@ priv fn file_metadata(r: Request, init: Task, mut window: InitMemory, file: i32,
         } else if notice {
             buf.put_u32_le(24, 0x1124)
         }
-        r.respond(0, window.output(init, r, if legacy { r.b } else { r.c }, buf))
+        r.respond(0, window.output(tasks, r, if legacy { r.b } else { r.c }, buf))
     }
 }
 
@@ -550,7 +566,15 @@ fn serve_open(mut k: Kernel, r: Request, tasks: Vec<Task>) needs { Linux, std.sy
     let addr = if r.nr == 2 { r.a } else { r.b }
     let path = ""
     if k.fuse.enabled {
-        path = r.path(addr)?
+        let simple = k.broker < 0 && r.nr != 437 && k.fuse.target.is_empty() &&
+            k.fuse.peer < 0 && k.fuse.files.is_empty()
+        let name = r.request_string(addr, 4096, if simple { .Open } else { .Full })?
+        if simple && name.is_empty() {
+            if broker_flags(if r.nr == 2 { r.b } else { r.c }) { k.opens = k.opens + 1 }
+            r.direct()
+            return
+        }
+        path = name.to_str()?
         if fuse_path_call(mut k.fuse, r, if r.nr == 2 { 0xffffff9c } else { r.a & 0xffffffff }, path)? { return }
     }
     let resolve = 0u64
@@ -630,9 +654,8 @@ fn serve_open(mut k: Kernel, r: Request, tasks: Vec<Task>) needs { Linux, std.sy
         r.direct()
         return
     }
-    // Proxy mounts already mediate their own lookups. Docker can have
-    // several different filesystem identities in a single container.
-    // Neither may substitute the broker's credentials for the caller's.
+    // The supervisor makes no authorization decision from this copy.
+    // Even a different path must pass the task's own kernel checks.
     if k.broker < 0 {
         k.opens = k.opens + 1
         r.direct()
@@ -675,4 +698,13 @@ test "ordinary metadata shortcut preserves synthetic proc and device paths" {
     for name in ["/", "/proc/version", "/dev/fuse", "//proc", "/./proc", "./version", "version", ""] {
         assert !guest_metadata(name)
     }
+}
+
+test "short ordinary opens retain device aliases and synthetic sysfs" {
+    assert ordinary_open("/usr/lib", "/lib") && ordinary_open("/tmp/file", "file")
+    for path in ["/proc/stat", "/sys/kernel", "/dev/null", "/./proc", "//dev", "relative", ""] {
+        assert !ordinary_open(path, "file")
+    }
+    assert !ordinary_open("/tmp/../dev/fuse", "fuse")
+    assert !ordinary_open("/tmp/../dev/fuse/", "use/")
 }

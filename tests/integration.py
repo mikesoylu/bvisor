@@ -17207,6 +17207,8 @@ else:
         self.assertEqual([json.loads(s)["exitStatus"] for s in results], [23] * 3)
 
     def test_filesystem_worker_exit_stops_guest(self):
+        if not PROXY:
+            self.cmd.append("--gofer-network-namespace=new")
         self.check_worker_exit(completion=False)
 
     def test_completion_worker_exit_stops_guest(self):
@@ -17319,7 +17321,8 @@ time.sleep(30)
         supervisor = int(next(row.split()[1] for row in status if row.startswith("PPid:")))
         children = Path(f"/proc/{supervisor}/task/{supervisor}/children").read_text().split()
         workers = [int(pid) for pid in children if int(pid) != guest]
-        self.assertEqual(len(workers), 4)
+        # Direct opens in the default profile need no filesystem worker.
+        self.assertEqual(len(workers), 4 if PROXY else 3)
 
         def soft(pid):
             rows = Path(f"/proc/{pid}/limits").read_text().splitlines()
@@ -17590,6 +17593,27 @@ finally:
         self.launch()
         for opts in ([], ["--new-pidns"]):
             self.call("exec", *opts, "test", "python3", "-ISB", "-c", script)
+
+    def test_mapping_flag_width(self):
+        self.call("do", "python3", "-ISB", "-c", """
+import ctypes as c, errno, mmap
+lib = c.CDLL(None, use_errno=True)
+call = lib.syscall
+call.restype = c.c_long
+page = mmap.PAGESIZE
+rw = mmap.PROT_READ | mmap.PROT_WRITE
+flags = mmap.MAP_ANONYMOUS | mmap.MAP_PRIVATE
+addr = call(9, None, page, rw, flags, -1, 0)
+assert addr > 0
+ptr = c.c_void_p(addr)
+for bit in (1 << 32, 1 << 63):
+    assert call(9, None, page, rw, c.c_ulong(flags | bit), -1, 0) == -1
+    assert c.get_errno() == errno.EPERM
+    assert call(25, ptr, page, page, c.c_ulong(bit), None) == -1
+    assert c.get_errno() == errno.EPERM
+assert call(25, ptr, page, page, 0, None) == addr
+assert lib.munmap(ptr, page) == 0
+""")
 
     def test_self_memory_transfers(self):
         script = """
@@ -22332,7 +22356,7 @@ os.write(1, b'aio restored\\n')
         self.call("do", "python3", "-", "guest", stdin=script)
 
     def test_syscall_output_permissions(self):
-        self.call("do", "python3", "-c", """
+        script = """
 import ctypes as c, errno, mmap, os
 lib = c.CDLL(None, use_errno=True)
 page = mmap.PAGESIZE
@@ -22359,7 +22383,44 @@ previous = memory[:]
 assert lib.uname(result) == -1 and c.get_errno() == errno.EFAULT
 assert memory[:] == previous
 assert lib.uname(None) == -1 and c.get_errno() == errno.EFAULT
-""")
+"""
+        self.call("do", "python3", "-c", script)
+        self.configure("sleep", "30")
+        self.launch()
+        for opts in ([], ["--new-pidns"]):
+            self.call("exec", *opts, "test", "python3", "-ISB", "-c", script)
+
+    def test_direct_output_policy(self):
+        # Simulate an outer filter denying process_vm_writev to the
+        # runtime. Direct replies must not retry with a proc memory fd.
+        wrapper = """
+import ctypes as c, os, sys, struct
+lib = c.CDLL(None, use_errno=True)
+code = b''.join(struct.pack('HBBI', *x) for x in (
+    (0x20, 0, 0, 0), (0x15, 0, 1, 311), (6, 0, 0, 0x50001), (6, 0, 0, 0x7fff0000)))
+program = (c.c_ulong * 2)(4, c.cast(c.c_char_p(code), c.c_void_p).value)
+assert lib.prctl(38, 1, 0, 0, 0) == 0
+assert lib.prctl(22, 2, program, 0, 0) == 0
+os.execv(sys.argv[1], sys.argv[1:])
+"""
+        script = """
+import ctypes as c, errno, mmap
+lib = c.CDLL(None, use_errno=True)
+buf = mmap.mmap(-1, 8192)
+base = c.addressof(c.c_char.from_buffer(buf))
+for offset in (8, 4080):
+    assert lib.uname(c.c_void_p(base + offset)) == -1 and c.get_errno() == errno.EFAULT
+    assert buf[:] == bytes(8192)
+"""
+        self.configure("sleep", "30")
+        cmd = self.cmd
+        try:
+            self.cmd = ["python3", "-ISB", "-c", wrapper, *cmd]
+            self.call("do", "python3", "-ISB", "-c", script)
+            self.launch()
+        finally:
+            self.cmd = cmd
+        self.call("exec", "test", "python3", "-ISB", "-c", script)
 
     def test_ignored_child_exit_in_launcher(self):
         # The supervisor needs an explicit wait until the end of each
@@ -22950,6 +23011,69 @@ print(os.getpid())
                                                           "2001:db8::1"))[0]["dst"], "2001:db8::/64")
                     self.assertEqual(json.loads(self.call(*args, "-6", "route", "get",
                                                           "2001:db8::1"))[0]["dev"], "eth0")
+
+    def test_native_dispatch_counts(self):
+        # Read the live counters from outside a foreground container.
+        # Startup tracing, coverage and final metrics deliberately change
+        # the installed filter. None is required to inspect these counters.
+        self.configure("python3", "-ISB", "-c", """
+import ctypes as c, errno, os, resource, socket
+lib = c.CDLL(None, use_errno=True)
+fd = os.memfd_create("native")
+mask = os.sched_getaffinity(0)
+limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+left, right = socket.socketpair()
+def pause():
+    os.write(1, b"ready\\n")
+    assert os.read(0, 1) == b"r"
+def step():
+    assert os.pwrite(fd, b"ordinary", 0) == 8 and os.pread(fd, 8, 0) == b"ordinary"
+    os.sched_setaffinity(0, mask)
+    resource.prlimit(0, resource.RLIMIT_NOFILE, limits)
+    assert left.send(b"x") == 1 and right.recv(1) == b"x"
+    os.close(lib.socket(1, 1, 0))
+    assert lib.socket(2, 3, 6) == -1 and c.get_errno() == errno.EAFNOSUPPORT
+step()
+pause()
+for _ in range(64):
+    step()
+pause()
+for _ in range(16):
+    os.close(lib.socket(2, 1, 6))
+    os.close(lib.socket(10, 2, 17))
+pause()
+assert os.uname().release == "6.1.0-bvisor"
+pause()
+""")
+        for network in ("none", "host"):
+            cmd = [*self.cmd, "--network=" + network, "run", "-b", self.bundle, network]
+            with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as guest:
+                def counters():
+                    self.assertTrue(select.select([guest.stdout], [], [], 8)[0])
+                    self.assertEqual(guest.stdout.readline(), b"ready\n")
+                    rows = self.call("export-metrics", network).splitlines()
+                    return tuple(next(int(row.split()[-1]) for row in rows if row.startswith(key))
+                                 for key in ("bvisor_syscalls_emulated_total", "bvisor_socket_requests_total"))
+
+                def resume():
+                    guest.stdin.write(b"r")
+                    guest.stdin.flush()
+
+                try:
+                    before = counters()
+                    resume()
+                    self.assertEqual(counters(), before)
+                    resume()
+                    calls, sockets = counters()
+                    count = 32 if network == "host" else 0
+                    self.assertEqual((calls, sockets), (before[0] + count, before[1] + count))
+                    resume()
+                    self.assertEqual(counters(), (calls + 1, sockets))
+                    resume()
+                    self.assertEqual(guest.wait(timeout=8), 0)
+                finally:
+                    if guest.poll() is None:
+                        self.call("delete", "-f", network, code=None)
 
     def test_supervised_socket_policy_and_tracing(self):
         self.configure("sleep", "30")
@@ -24426,7 +24550,7 @@ time.sleep(18)
         self.assertIn(b"heap_mapped", gzip.decompress(heap.read_bytes()))
         trace = json.loads(self.call("profile", "trace", "--duration", "120ms", "test"))["traceEvents"]
         guests = [e for e in trace if e["pid"] == 1]
-        self.assertEqual({e["pid"] for e in trace}, {0, 1, 0xffffffff})
+        self.assertEqual({e["pid"] for e in trace}, {0, 1, 0xffffffff} if PROXY else {0, 1})
         self.assertGreater(guests[-1]["ts"], guests[0]["ts"])
         self.assertGreater(guests[-1]["args"]["user_ns"], guests[0]["args"]["user_ns"])
         self.call("profile", "cpu", "--duration=invalid", "test", code=1)
@@ -27167,7 +27291,8 @@ done
         (root / "two").write_text("second\n")
         for limit in (0, 1, 2, -1):
             metrics = self.dir / f"results{limit}"
-            self.call(f"--dcache={limit}", "--final-metrics-log", metrics, "run", "-b", self.bundle, "test")
+            self.call("--gofer-network-namespace=new", f"--dcache={limit}", "--final-metrics-log",
+                      metrics, "run", "-b", self.bundle, "test")
             hits, = [int(row.split()[-1]) for row in metrics.read_text().splitlines()
                      if row.startswith("bvisor_open_probe_skips_total{")]
             if PROXY or limit == 0:
@@ -27261,8 +27386,7 @@ echo "$v"
             self.call("exec", "test", "/bin/cat", path, code=1)
         metrics = self.call("export-metrics", "test")
         self.assertRegex(metrics, r'bvisor_open_requests_total\{container="test"\} [1-9]')
-        cached = "0\n" if PROXY else "[1-9]"
-        self.assertRegex(metrics, r'bvisor_cached_opens_total\{container="test"\} ' + cached)
+        self.assertIn('bvisor_cached_opens_total{container="test"} 0\n', metrics)
 
     @unittest.skipUnless(os.access("/dev/fuse", os.R_OK | os.W_OK), "requires FUSE")
     def test_proxy_recursive_file(self):
