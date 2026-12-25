@@ -6,6 +6,7 @@ struct Limit { r#type: str, hard: u64, soft: u64 }
 struct User { uid: u32 = 0, gid: u32 = 0, additionalGids: Vec<u32> = [], umask: Option<u32> = .None }
 @derive(std.Json)
 struct Process {
+    apparmorProfile: Option<str> = .None
     args: Vec<str>
     capabilities: Option<OciCapabilities> = .None
     env: Vec<str> = []
@@ -77,16 +78,20 @@ fn resource(name: str) -> i32 fails { Error } {
     fail Error { message: "unknown rlimit $name" }
 }
 
-fn validate_process(p: Process) fails { Error } {
+fn validate_process(p: Process, docker: bool) fails { Error } {
+    ensure(p.apparmorProfile.is_none() || (docker && p.apparmorProfile == .Some("docker-default")),
+        "unsupported process.apparmorProfile")?
     ensure(!p.args.is_empty() && !p.args[0].is_empty(), "process.args must include an executable")?
     ensure(absolute(p.cwd), "process.cwd must be absolute")?
     if p.user.umask is .Some(mask) { ensure(mask <= 511, "invalid umask")? }
     ensure(p.user.uid != 0xffffffff && p.user.gid != 0xffffffff, "invalid UID or GID")?
-    // Some image managers include the primary GID in additionalGids.
-    // It already participates in every access check. No new group can
-    // be mapped or installed in this one-GID namespace.
+    if docker {
+        ensure(p.user.uid < DOCKER_ID_COUNT && p.user.gid < DOCKER_ID_COUNT, "unmapped Docker UID or GID")?
+        ensure(p.user.additionalGids.len() <= DOCKER_ID_COUNT.to_u64(), "too many supplementary groups")?
+    }
     for gid in p.user.additionalGids {
-        ensure(gid == p.user.gid, "supplementary groups need additional ID mappings")?
+        if docker { ensure(gid < DOCKER_ID_COUNT, "unmapped Docker supplementary GID")? }
+        ensure(docker || gid == p.user.gid, "supplementary groups need additional ID mappings")?
     }
     for arg in p.args { ensure(!has_nul(arg), "NUL in argument")? }
     for entry in p.env {
@@ -146,7 +151,7 @@ fn validate_mount(m: Mount) fails { Error } {
     }
 }
 
-fn process_fields(proc: std.json.Cursor) fails { Error, std.json.Bad } {
+fn process_fields(proc: std.json.Cursor, docker: bool) fails { Error, std.json.Bad } {
     if proc.opt_field("scheduler")? is .Some(s) {
         check_keys(s, ["policy", "nice", "priority", "flags", "runtime", "deadline", "period"])?
     }
@@ -154,8 +159,9 @@ fn process_fields(proc: std.json.Cursor) fails { Error, std.json.Bad } {
     if proc.opt_field("cpuAffinity")? is .Some(cpu) {
         check_keys(cpu, ["createRuntime", "createContainer", "startContainer", "execRuntime", "execContainer"])?
     }
-    for k in ["apparmorProfile", "selinuxLabel"] {
-        ensure(proc.opt_field(k)?.is_none(), "unsupported process.$k")?
+    ensure(proc.opt_field("selinuxLabel")?.is_none(), "unsupported process.selinuxLabel")?
+    if proc.opt_field("apparmorProfile")? is .Some(profile) {
+        ensure(docker && profile.as_str()? == "docker-default", "unsupported process.apparmorProfile")?
     }
 }
 
@@ -205,8 +211,8 @@ fn parse_bundle(raw: str, o: Options) -> Config fails { Error, std.json.Bad } {
     ensure(c.domainname.len() <= 64 && !has_nul(c.domainname), "invalid UTS domain name")?
     if doc.opt_field("process")? is .Some(p) {
         if c.process.cpuAffinity.is_some() { c.process.execCPUAffinity = .None }
-        validate_process(c.process)?
-        process_fields(p)?
+        validate_process(c.process, o.shim_docker)?
+        process_fields(p, o.shim_docker)?
     }
     if !c.linux.sysctl.is_empty() { c.linux.sysctl = normalize_sysctls(c.linux.sysctl)? }
     validate_platform(c.linux)?
@@ -216,7 +222,7 @@ fn parse_bundle(raw: str, o: Options) -> Config fails { Error, std.json.Bad } {
             c.annotations.get_view("dev.gvisor.flag.in-sandbox-cgroup") == .Some("v2"))
         bundle_mounts(mut c.mounts, doc.field("mounts")?, unified)?
     }
-    c.linux.device_access = resources(raw)?.devices
+    c.linux.device_access = resources(raw, o.shim_docker)?.devices
     if doc.opt_field("hooks")? is .Some(h) {
         check_keys(h, ["prestart", "createRuntime", "createContainer", "startContainer", "poststart", "poststop"])?
         validate_hooks(c.hooks)?
@@ -235,7 +241,8 @@ fn parse_bundle(raw: str, o: Options) -> Config fails { Error, std.json.Bad } {
             ensure(!name.is_empty() && c.linux.cgroupsPath == name, "invalid linux.cgroupsPath")?
             if !o.shim_group.is_empty() {
                 c.linux.cgroupsPath = shim_cgroup_path(o, c, name)?
-                shim_defaults(mut c)
+                // Docker maps the tty group, even for a nonmember.
+                if !o.shim_docker { shim_defaults(mut c) }
             } else {
                 ensure(o.systemd || (!o.cgroup_root.is_empty() && !o.ignore_cgroups), "linux.cgroupsPath requires --cgroup-root or --systemd-cgroup")?
                 if o.systemd { let _ = scope_name(name, 0, 0)? }

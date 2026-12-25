@@ -1,0 +1,180 @@
+namespace bvisor
+
+// Keep the device selectable with an ordinary fd_set. These numbers
+// are a dispatch hint, never authority to use the virtual filesystem.
+// Ordinary descriptors may occupy the same slots.
+const FUSE_FIRST: u32 = 512
+const FUSE_END: u32 = 1024
+
+fn fuse_small_table(p: Process, inherited: HostFiles) -> bool needs { Linux } fails { std.os.Errno } {
+    for lim in p.rlimits {
+        if lim.r#type == "RLIMIT_NOFILE" { return lim.soft < FUSE_END.to_u64() }
+    }
+    if inherited.soft != 0 { return inherited.soft < FUSE_END.to_u64() }
+    let bounds: Vec<u64> = [0, 0]
+    let _ = Linux.get_limit(7, mut bounds)?
+    bounds[0] < FUSE_END.to_u64()
+}
+
+fn fuse_observed(config: FilterConfig, nr: u32) -> bool {
+    if nr == 78 || nr == 217 { return config.proc_listings || config.trace_io }
+    if nr == 138 { return config.images || config.trace_io }
+    if nr == 32 || nr == 33 || nr == 292 { return (trace_bit(nr) & config.trace_calls) != 0 }
+    config.trace_io
+}
+
+// All members of this group were already unconditionally delegated.
+// Check the fd argument once, at the very start of the program, keeping
+// ordinary data transfers out of the supervisor even during a mount.
+fn fuse_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
+    if config.fuse_compat {
+        for nr in guest_fuse_calls() { rule(mut b, nr, NOTIFY) }
+        return
+    }
+    // A fixed target in the same range also competes with placement
+    // of a new file. Route these assignments through the same event
+    // loop. Other targets fall through to the source check below.
+    for nr in [33u32, 292] {
+        let fixed = std.bytes.Bytes.new()
+        insn(mut fixed, 0x20, 0, 0, 24)
+        insn(mut fixed, 0x35, 0, 2, FUSE_FIRST)
+        insn(mut fixed, 0x35, 1, 0, FUSE_END)
+        ret(mut fixed, NOTIFY)
+        insn(mut fixed, 0x20, 0, 0, 0)
+        guarded(mut b, nr, fixed)
+    }
+    let calls = fuse_descriptor_calls()
+    for nr in [32u32, 33, 292] { calls.push(nr) }
+    let group = Vec.new<u32>()
+    for nr in calls {
+        if fuse_observed(config, nr) { rule(mut b, nr, NOTIFY) }
+        else { group.push(nr) }
+    }
+    if !group.is_empty() {
+        for i in 0..group.len() {
+            let skip = group.len() - 1 - i
+            insn(mut b, 0x15, skip.to_u8(), if skip == 0 { 5 } else { 0 }, group[i])
+        }
+        insn(mut b, 0x20, 0, 0, 16)
+        insn(mut b, 0x35, 0, 2, FUSE_FIRST)
+        insn(mut b, 0x35, 1, 0, FUSE_END)
+        ret(mut b, NOTIFY)
+        ret(mut b, ALLOW)
+    }
+    // Interpose only F_DUPFD and F_DUPFD_CLOEXEC from the dispatch
+    // range. All other requests still go through the fcntl allowlist.
+    let dup = std.bytes.Bytes.new()
+    insn(mut dup, 0x20, 0, 0, 16)
+    insn(mut dup, 0x35, 0, 6, FUSE_FIRST)
+    insn(mut dup, 0x35, 5, 0, FUSE_END)
+    insn(mut dup, 0x20, 0, 0, 24)
+    rule(mut dup, 0, NOTIFY)
+    rule(mut dup, 1030, NOTIFY)
+    insn(mut dup, 0x20, 0, 0, 0)
+    guarded(mut b, 72, dup)
+    for nr in fuse_path_calls() { rule(mut b, nr, NOTIFY) }
+}
+
+// Probe the notifying thread's actual file table, including O_PATH
+// entries and inherited descriptors. Only EBADF denotes an empty slot.
+// Check RLIMIT_NOFILE again here as the guest may lower it after exec.
+fn Request.fuse_inject(r: Request, fd: i32, flags: u32, used: u64) needs { Linux } fails { std.os.Errno } {
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let task = Linux.pidfd(434, r.tid.to_i64(), 128)?
+    defer close(task.to_i32())
+    let bounds: Vec<u64> = [0, 0]
+    let _ = Linux.read_limit(302, r.tid.to_i64(), 7, 0, mut bounds)?
+    let minimum = if r.nr == 72 { r.c & 0xffffffff } else { 0u64 }
+    if minimum >= bounds[0] && r.nr == 72 { fail std.os.Errno { code: 22 } }
+    let first = std.num.max(minimum, FUSE_FIRST.to_u64())
+    let end = std.num.min(bounds[0], FUSE_END.to_u64())
+    if first >= end { fail std.os.Errno { code: 24 } }
+    // The kernel allocates ordinary descriptors from the bottom. Start
+    // at the opposite end and vary the starting point across requests
+    // so opening N virtual files does not require N² pidfd_getfd calls.
+    // F_DUPFD still searches in increasing order from its minimum.
+    let count = end - first
+    for i in 0..count {
+        let n = if r.nr == 72 { first + i } else { end - 1 - ((used + i) % count) }
+        let held = try { Linux.get_task_fd(438, task, n.to_i64(), 0)? } catch {
+            std.os.Errno { code: 9 } => -1i64,
+            _ => ?,
+        }
+        if held >= 0 { close(held.to_i32()); continue }
+        r.inject_at(fd, n.to_u32(), flags)?
+        return
+    }
+    fail std.os.Errno { code: 24 }
+}
+
+fn fuse_dup(d: GuestFuse, r: Request) -> bool needs { Linux } fails { std.os.Errno } {
+    if d.peer < 0 && d.detached == 0 && d.files.is_empty() { return false }
+    if r.nr == 33 || r.nr == 292 {
+        let slot = (r.b & 0xffffffff).to_u32()
+        if slot >= FUSE_FIRST && slot < FUSE_END {
+            // Let the kernel handle same-fd and invalid-flag semantics.
+            if (r.a & 0xffffffff) == slot.to_u64() || (r.nr == 292 && (r.c & 0xfff7ffff) != 0) { return false }
+            r.duplicate_to(slot)?
+            return true
+        }
+    }
+    let held = r.held_file() ?? { return false }
+    defer close(held)
+    let cookie = route_cookie(held) ?? { return false }
+    if cookie == 0 { return false }
+    let device = cookie == d.cookie || cookie == d.detached
+    if !device && fuse_file_index(d, cookie).is_none() { return false }
+    if r.nr == 33 || r.nr == 292 {
+        // Device aliases can use the packet transport directly, e.g.
+        // when a shell or fusermount forwards the device to its server.
+        if device { return false }
+        fail std.os.Errno { code: 95 }
+    }
+    let cloexec = r.nr == 72 && (r.b & 0xffffffff) == 1030
+    r.fuse_inject(held, if cloexec { 0x80000 } else { 0 }, d.files.len() + 1)?
+    true
+}
+
+test "guest FUSE routes data by slot without weakening existing filters" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    let fast = workload_filter(FilterConfig { guest_fuse: true })
+    let traced = workload_filter(FilterConfig { guest_fuse: true, trace_io: true, trace_calls: 0xffffffff })
+    let off = workload_filter(FilterConfig {})
+    for nr in fuse_path_calls() {
+        data.put_u32_le(0, nr)
+        assert evaluate(fast, data)? == NOTIFY
+    }
+    let calls = fuse_descriptor_calls()
+    for nr in [32u32, 33, 292, 72] { calls.push(nr) }
+    for nr in calls {
+        data.put_u32_le(0, nr)
+        for fd in [0u32, 1, 3, FUSE_FIRST - 1, FUSE_FIRST, FUSE_END - 1, FUSE_END, 65535] {
+            data.put_u64_le(16, 0xaa00000000 | fd.to_u64())
+            let in_range = fd >= FUSE_FIRST && fd < FUSE_END
+            data.put_u32_le(24, 0)
+            assert evaluate(fast, data)? == (if in_range { NOTIFY } else { ALLOW })
+            if nr == 72 {
+                for cmd in [1u32, 2, 3, 4, 8, 36, 1024, 1027, 1032, 1035] {
+                    data.put_u32_le(24, cmd)
+                    assert evaluate(fast, data)? == evaluate(off, data)?
+                }
+                data.put_u32_le(24, 1030)
+                assert evaluate(fast, data)? == (if in_range { NOTIFY } else { ALLOW })
+            } else { assert evaluate(traced, data)? == NOTIFY }
+        }
+    }
+    let proc = workload_filter(FilterConfig { guest_fuse: true, proc_listings: true, images: true })
+    data.put_u32_le(16, 4)
+    for nr in [33u32, 292] {
+        data.put_u32_le(0, nr)
+        data.put_u32_le(24, FUSE_FIRST)
+        assert evaluate(fast, data)? == NOTIFY
+        data.put_u32_le(24, FUSE_END)
+        assert evaluate(fast, data)? == ALLOW
+    }
+    for nr in [78u32, 217, 138] {
+        data.put_u32_le(0, nr)
+        assert evaluate(proc, data)? == NOTIFY
+    }
+}

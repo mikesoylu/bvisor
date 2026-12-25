@@ -43,6 +43,56 @@ fn descriptor_ops(task: TaskImage, batch: bool) -> Vec<DescriptorOp> {
 
 const DESCRIPTOR_ENTRY: u64 = 22
 
+// The replay code runs before the supervisor's normal poll loop. Query
+// the actual base filter once at restore, including any tracing options.
+@derive(Copy)
+struct RestoreTraps {
+    chdir: bool = false
+    close: bool = false
+    close_range: bool = false
+    dup3: bool = false
+    dup3_range: bool = false
+}
+
+fn restore_traps(program: [u8]) -> RestoreTraps fails { Error } {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 80)
+    let traps = RestoreTraps { chdir: evaluate(program, data)? == NOTIFY }
+    for fd in [0u32, FUSE_FIRST] {
+        data.put_u32_le(16, fd)
+        data.put_u32_le(0, 3)
+        let closing = evaluate(program, data)? == NOTIFY
+        data.put_u32_le(0, 292)
+        let dup = evaluate(program, data)? == NOTIFY
+        if fd == 0 { traps.close = closing; traps.dup3 = dup }
+        else { traps.close_range = closing; traps.dup3_range = dup }
+    }
+    traps
+}
+
+// The caller has validated this exact entry stop against the sealed
+// loader. Match the notification to its registers before continuing it.
+fn replay_result(t: Task, regs: [u8]) -> std.bytes.Bytes needs { Linux } fails { Error, std.os.Errno } {
+    let nr = std.bytes.load_u64_le(regs, 120)
+    let first = std.bytes.load_u64_le(regs, 112)
+    let second = std.bytes.load_u64_le(regs, 104)
+    let band = first >= FUSE_FIRST.to_u64() && first < FUSE_END.to_u64()
+    let traps = t.restore_traps
+    let notify = match nr {
+        80 => traps.chdir,
+        3 => if band { traps.close_range } else { traps.close },
+        292 => if band || (second >= FUSE_FIRST.to_u64() && second < FUSE_END.to_u64()) {
+            traps.dup3_range
+        } else { traps.dup3 },
+        _ => false,
+    }
+    if !notify { return entry_stop(t)? }
+    continue_setup(t, std.bytes.load_u64_le(regs, 128), nr.to_u32(), first,
+        second, std.bytes.load_u64_le(regs, 96), std.bytes.load_u64_le(regs, 56))?
+    setup_stop(t)?
+}
+
 fn emit_descriptor_ops(mut code: std.bytes.Bytes, ops: Vec<DescriptorOp>) {
     for op in ops {
         code.push_byte(0xbf); code.push_u32_le(op.first)
@@ -61,7 +111,7 @@ fn complete_descriptor_ops(t: Task, ip: u64, ops: Vec<DescriptorOp>) -> u64 need
         ensure(std.bytes.load_u64_le(regs, 128) == next && std.bytes.load_u64_le(regs, 120) == op.call.to_u64() &&
             std.bytes.load_u64_le(regs, 112) == op.first.to_u64() && std.bytes.load_u64_le(regs, 104) == op.second.to_u64() &&
             std.bytes.load_u64_le(regs, 96) == op.flags.to_u64(), "invalid descriptor setup operation")?
-        let done = entry_stop(t)?
+        let done = replay_result(t, regs)?
         let expected = if op.call == 292 { op.second.to_u64() } else { 0u64 }
         ensure(std.bytes.load_u64_le(done, 128) == next && std.bytes.load_u64_le(done, 80) == expected,
             "failed to restore descriptor state")?
@@ -244,7 +294,7 @@ fn complete_closes(t: Task, ip: u64, handles: Vec<i32>) -> u64 needs { Linux } f
         let call = entry_stop(t)?
         ensure(std.bytes.load_u64_le(call, 128) == next && std.bytes.load_u64_le(call, 120) == 3 &&
             std.bytes.load_u64_le(call, 112) == handle.to_u64(), "invalid restore descriptor cleanup")?
-        ensure(std.bytes.load_u64_le(entry_stop(t)?, 80) == 0, "cannot close restored descriptor")?
+        ensure(std.bytes.load_u64_le(replay_result(t, call)?, 80) == 0, "cannot close restored descriptor")?
     }
     next
 }

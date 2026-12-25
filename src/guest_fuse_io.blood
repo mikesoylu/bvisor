@@ -1,0 +1,210 @@
+namespace bvisor
+
+fn fuse_seek(mut d: GuestFuse, c: FuseCall, end: u64) needs { Linux } fails { std.os.Errno } {
+    let i = fuse_file_index(d, c.cookie) ?? { fail std.os.Errno { code: 9 } }
+    let base = match c.r.c & 0xffffffff {
+        0 => 0u64,
+        1 => d.files[i].position,
+        2 => end,
+        _ => fail std.os.Errno { code: 22 },
+    }
+    let delta = c.r.b
+    if base > 0x7fffffffffffffff { fail std.os.Errno { code: 75 } }
+    if delta > 0x7fffffffffffffff {
+        let sub = (0xffffffffffffffff - delta) + 1
+        if sub > base { fail std.os.Errno { code: 22 } }
+        base = base - sub
+    } else {
+        if delta > 0x7fffffffffffffff - base { fail std.os.Errno { code: 22 } }
+        base = base + delta
+    }
+    if c.r.complete(base, 0) { d.files[i].position = base }
+}
+
+fn fuse_buffers(mut c: FuseCall, limit: u64) needs { Linux } fails { std.os.Errno } {
+    let r = c.r
+    if r.nr == 19 || r.nr == 20 || r.nr == 295 || r.nr == 296 || r.nr == 327 || r.nr == 328 {
+        if r.c > 1024 { fail std.os.Errno { code: 22 } }
+        if r.c == 0 { return }
+        let vectors = r.input(r.b, r.c * 16)?
+        for i in 0..r.c {
+            let n = std.num.min(limit - c.size, std.bytes.load_u64_le(vectors, i * 16 + 8))
+            if n == 0 { continue }
+            c.buffers.push(AioSlice { address: std.bytes.load_u64_le(vectors, i * 16), size: n })
+            c.size = c.size + n
+            if c.size == limit { break }
+        }
+    } else {
+        c.size = std.num.min(limit, r.c)
+        c.buffers.push(AioSlice { address: r.b, size: c.size })
+    }
+}
+
+// A single snapshot for all source vectors. Copy straight into the
+// outgoing packet, avoiding a temporary Blood buffer for each segment.
+priv fn fuse_write_packet(mut d: GuestFuse, mut c: FuseCall, header: [u8]) needs { Linux } fails { std.os.Errno } {
+    let sources = Vec.with_capacity<u64>(c.buffers.len() * 2)
+    for part in c.buffers {
+        if part.address == 0 || part.address > 0x8000000000000000 - part.size { fail std.os.Errno { code: 14 } }
+        sources.push(part.address)
+        sources.push(part.size)
+    }
+    if !c.r.valid() { fail std.os.Errno { code: 2 } }
+    let ptr = checked_alloc(c.size)?
+    defer Linux.free(ptr)
+    let bytes = Linux.peek(c.r.tid.to_i32(), [ptr, c.size], 1, sources, c.buffers.len(), 0)?
+    if bytes != c.size.to_i64() || !c.r.valid() { fail std.os.Errno { code: 14 } }
+    d.unique = d.unique + 1
+    let packet = fuse_packet(16, d.unique, c.node, c.actor.uid, c.actor.gid, c.actor.pid, header)
+    let start = packet.len()
+    packet.resize(start + c.size, 0)
+    packet.put_u32_le(0, (start + c.size).to_u32())
+    let _ = Linux.get(mut packet.slice_mut(start, start + c.size), ptr, c.size)
+    c.op = 16
+    c.unique = fuse_deliver_packet(mut d, 16, move packet)?
+}
+
+// Pin the requesting address space once per readv. Validate the
+// notification and writable mappings independently for each segment.
+fn fuse_copy_buffers(c: FuseCall, data: [u8]) needs { Linux } fails { std.os.Errno } {
+    if data.is_empty() { return }
+    let base = "/proc/${c.r.tid}"
+    let mem = open("$base/mem", 1, 0)?
+    defer close(mem)
+    let maps = open("$base/maps", 0, 0)?
+    defer close(maps)
+    let done = 0u64
+    for part in c.buffers {
+        let end = done + std.num.min(data.len() - done, part.size)
+        if c.r.write_memory(mem, maps, part.address, data[done..end]) != 0 { fail std.os.Errno { code: 14 } }
+        if end == data.len() { return }
+        done = end
+    }
+    fail std.os.Errno { code: 14 }
+}
+
+fn fuse_fd_call(mut d: GuestFuse, mut c: FuseCall) needs { Linux } fails { std.os.Errno } {
+    let r = c.r
+    let i = fuse_file_index(d, c.cookie) ?? { fail std.os.Errno { code: 9 } }
+    c.node = d.files[i].node
+    let fh = d.files[i].fh
+    let directory = d.files[i].directory
+    let flags = d.files[i].flags
+    let body = std.bytes.Bytes.zeroed(16)
+    body.put_u64_le(0, fh)
+    match r.nr {
+        3 => {
+            if directory { r.direct(); return }
+            body.resize(24, 0)
+            fuse_submit(mut d, mut c, 25, body)?
+        },
+        74 | 75 => {
+            body.put_u32_le(8, if r.nr == 75 { 1 } else { 0 })
+            fuse_submit(mut d, mut c, if directory { 30 } else { 20 }, body)?
+        },
+        77 => {
+            if (flags & 3) == 0 || directory { fail std.os.Errno { code: 22 } }
+            fuse_truncate(mut d, mut c, fh, r.b)?
+        },
+        138 => fuse_submit(mut d, mut c, 17, b"")?,
+        5 | 8 | 91 | 262 | 280 | 332 => {
+            if r.nr == 8 && r.c != 2 { fuse_seek(mut d, c, 0)?; return }
+            if fuse_setattr_call(r.nr) {
+                if d.readonly { fail std.os.Errno { code: 30 } }
+                if (flags & 0x200000) != 0 { fail std.os.Errno { code: 9 } }
+                if r.nr == 280 && r.d != 0 { fail std.os.Errno { code: 22 } }
+            }
+            body.put_u64_le(0, if directory { 0 } else { 1 })
+            body.put_u64_le(8, fh)
+            fuse_submit(mut d, mut c, 3, body)?
+        },
+        0 | 1 | 17 | 18 | 19 | 20 | 78 | 217 | 295 | 296 | 327 | 328 => {
+            if directory != (r.nr == 78 || r.nr == 217) {
+                fail std.os.Errno { code: if directory { 21 } else { 20 } }
+            }
+            let write = fuse_write_call(r.nr)
+            if (r.nr == 327 || r.nr == 328) && r.flags6 != 0 { fail std.os.Errno { code: 95 } }
+            if write && d.readonly { fail std.os.Errno { code: 30 } }
+            if (flags & 0x200000) != 0 || (flags & 3) == (if write { 0 } else { 1 }) { fail std.os.Errno { code: 9 } }
+            if write && (flags & 1024) != 0 {
+                if c.op != 3 {
+                    body.put_u64_le(0, 1)
+                    body.put_u64_le(8, fh)
+                    fuse_submit(mut d, mut c, 3, body)?
+                    return
+                }
+            } else { c.offset = if fuse_positioned(r) { r.d } else { d.files[i].position } }
+            fuse_buffers(mut c, if write { d.max_write } else { d.max_read })?
+            if c.size == 0 { r.respond(0, 0); return }
+            if c.offset > 0x7fffffffffffffff - c.size { fail std.os.Errno { code: 22 } }
+            body.resize(40, 0)
+            body.put_u64_le(8, c.offset)
+            body.put_u32_le(16, c.size.to_u32())
+            body.put_u32_le(32, flags & 0x7dc03)
+            if write { fuse_write_packet(mut d, mut c, body)? }
+            else { fuse_submit(mut d, mut c, if directory { 28 } else { 15 }, body)? }
+        },
+        _ => fail std.os.Errno { code: 95 },
+    }
+}
+
+// Translate fuse_dirent to linux_dirent or linux_dirent64, retaining
+// the daemon's opaque next-entry offset only for records copied in full.
+fn fuse_entries(data: [u8], legacy: bool, mut output: std.bytes.Bytes) -> u64 fails { std.os.Errno } {
+    let at = 0u64
+    let next = 0u64
+    while at < data.len() {
+        if data.len() - at < 24 { fail std.os.Errno { code: 71 } }
+        let len = std.bytes.load_u32_le(data, at + 16).to_u64()
+        let stride = 24 + (len + 7) / 8 * 8
+        if len == 0 || len > 255 || stride > data.len() - at { fail std.os.Errno { code: 71 } }
+        let name = data[at+24..at+24+len]
+        for b in name { if b == 0 || b == 47 { fail std.os.Errno { code: 71 } } }
+        next = std.bytes.load_u64_le(data, at + 8)
+        let record = ((20 + len + 7) / 8) * 8
+        let start = output.len()
+        output.push_u64_le(std.bytes.load_u64_le(data, at))
+        output.push_u64_le(next)
+        output.push_u16_le(record.to_u16())
+        if !legacy { output.push_byte(data[at + 20] & 15) }
+        output.push_bytes(name)
+        output.resize(start + record, 0)
+        if legacy { output.set(start + record - 1, data[at + 20] & 15) }
+        at = at + stride
+    }
+    next
+}
+
+fn fuse_transferred(mut d: GuestFuse, c: FuseCall, data: [u8]) needs { Linux } fails { std.os.Errno } {
+    let i = fuse_file_index(d, c.cookie) ?? { fail std.os.Errno { code: 9 } }
+    let n = data.len()
+    let next = c.offset
+    if c.op == 16 {
+        if n != 8 { fail std.os.Errno { code: 71 } }
+        n = std.bytes.load_u32_le(data, 0).to_u64()
+        if n == 0 { fail std.os.Errno { code: 5 } }
+        if n > c.size { fail std.os.Errno { code: 71 } }
+        next = next + n
+    } else {
+        if n > c.size { fail std.os.Errno { code: 71 } }
+        if c.op == 28 && n > 0 {
+            let listing = std.bytes.Bytes.new()
+            next = fuse_entries(data, c.r.nr == 78, mut listing)?
+            n = listing.len()
+            if n > c.size || c.r.copy_out(c.r.b, listing) != 0 { fail std.os.Errno { code: 14 } }
+        } else {
+            fuse_copy_buffers(c, data)?
+            next = next + n
+        }
+    }
+    if c.r.complete(n, 0) && !fuse_positioned(c.r) { d.files[i].position = next }
+}
+
+fn fuse_positioned(r: Request) -> bool {
+    r.nr == 17 || r.nr == 18 || r.nr == 295 || r.nr == 296 ||
+        ((r.nr == 327 || r.nr == 328) && r.d != 0xffffffffffffffff)
+}
+
+fn fuse_write_call(nr: u32) -> bool {
+    nr == 1 || nr == 18 || nr == 20 || nr == 296 || nr == 328
+}

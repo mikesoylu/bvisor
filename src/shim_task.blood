@@ -7,6 +7,7 @@ struct ShimProcess {
     name: str = ""
     spec: str = ""
     io: ShimIO
+    private_pty: bool = false
     pid: i32 = 0
     guest: i32 = 0
     status: u64 = 1
@@ -29,7 +30,7 @@ struct Shim {
     closing: bool = false
 }
 
-// containerd's default devpts uses the tty group (5). When the one-ID
+// containerd's default devpts uses the tty group (5). When the GID
 // mapping lacks it, keep new slaves private to their owner. Never give
 // group-write permission to a different group.
 fn shim_defaults(mut c: Config) {
@@ -99,7 +100,8 @@ fn shim_create(mut s: Shim, m: RpcMessage) -> i32 needs { Linux, std.sys.Fs, std
     let io = shim_io(m, 4)?
     let image = m.string(8)?
     ensure(image.is_empty() || absolute(image), "invalid checkpoint path")?
-    ensure(m.string(9)?.is_empty() && m.bytes(10)?.is_empty(), "unsupported parent image or runtime options")?
+    ensure(m.string(9)?.is_empty(), "unsupported parent image")?
+    let guest_fuse = docker_fuse(c.docker, m.bytes(10)?)?
     let options = Options {
         root: c.root.clone(), command: if image.is_empty() { "create" } else { "restore" },
         checkpoint: image.clone(), bundle: c.bundle.clone(), detach: true, cgroup_root: c.cgroup.clone(), systemd: c.systemd,
@@ -114,17 +116,22 @@ fn shim_create(mut s: Shim, m: RpcMessage) -> i32 needs { Linux, std.sys.Fs, std
         netlink_uevent: c.network.uevent,
         shim_terminal: io.terminal, deferred_restore: !image.is_empty(),
         display_owner: "${Linux.uid()}", directfs: c.proxy.is_empty(), backend: c.backend,
+        guest_fuse: guest_fuse.0, fuse_compat: guest_fuse.1,
         root_access: c.proxy.clone(), mount_access: c.proxy.clone(),
+    }
+    if c.docker && Linux.uid() == 0 && Linux.gid() == 0 {
+        options.rootless_uid = docker_rootless_uid(proc_text("/proc/self/uid_map"))
     }
     let source = m.bytes(3)?
     shim_snapshot(mut options, source)?
     if !c.overlay.is_empty() { overlay_mode(mut options, c.overlay)? }
-    let init = ShimProcess { io }
+    let init = ShimProcess { private_pty: c.docker && io.terminal, io }
     errdefer { close(init.keeper); init.pty.release() }
     let fds = shim_streams(mut init)?
     defer close_all(fds)
     shim_launch(mut options, c.id, fds)?
     errdefer shim_rollback(c)
+    if init.private_pty { init.pty.accept_console(init.window)? }
     let record = current(c.task_dir())?
     ensure(record.state.status == "created" && record.state.pid > 0, "shim task failed during setup")?
     init.pid = record.state.pid
@@ -149,12 +156,12 @@ fn shim_exec(mut s: Shim, m: RpcMessage) fails { Error, std.json.Bad } {
     let name = m.string(2)?
     ensure(valid_id(name) && name != s.config.id && s.processes.len() < 64, "invalid exec ID or too many processes")?
     let process = m.oci(7, "Process")?
-    process_fields(std.json.Cursor.new(process))?
+    process_fields(std.json.Cursor.new(process), s.config.docker)?
     let p = std.json.decode<Process>(process)?
-    validate_process(p)?
+    validate_process(p, s.config.docker)?
     let io = shim_io(m, 3)?
     ensure(p.terminal == io.terminal, "exec process terminal mismatch")?
-    s.processes.push(ShimProcess { name, spec: process, io, window: p.consoleSize })
+    s.processes.push(ShimProcess { name, spec: process, private_pty: s.config.docker && io.terminal, io, window: p.consoleSize })
 }
 
 fn shim_start_process(mut task: ShimProcess, dir: str) needs { Linux, std.sys.Clock }
@@ -172,6 +179,7 @@ fn shim_start_process(mut task: ShimProcess, dir: str) needs { Linux, std.sys.Cl
         ensure(cmd.len() <= MAX_REQUEST, "exec process too large")?
         send_fds(fd, cmd, fds)?
         let ack = response(fd)?
+        if task.private_pty { task.pty.accept_console(task.window)? }
         task.pid = ack.pid
         task.guest = ack.internal
         task.completion = fd
@@ -238,6 +246,6 @@ test "shim accepts only its generated group and restricts unmapped devpts" {
     assert c.mounts[0].options.contains("mode=0600")
     let p = c.process.clone()
     p.user.additionalGids.push(0)
-    let different = try validate_process(p)
+    let different = try validate_process(p, false)
     assert different.is_err()
 }

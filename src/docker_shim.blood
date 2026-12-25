@@ -3,6 +3,44 @@ namespace bvisor
 // The Docker entry point is a dedicated symlink. The native containerd
 // entry point and the OCI CLI keep their usual hook and cgroup policies.
 const DOCKER_SHIM: str = "io.containerd.runb.v1"
+const DOCKER_FUSE: str = "io.containerd.runb.v1.Fuse"
+const DOCKER_NO_FUSE: str = "io.containerd.runb.v1.NoFuse"
+const DOCKER_FUSE_COMPAT: str = "io.containerd.runb.v1.FuseCompat"
+
+// Docker passes a custom shim's options as runtimeoptions.v1.Options
+// inside a protobuf Any. Accept named, empty profiles. Never open a
+// configuration path or interpret a caller-supplied TOML blob.
+fn docker_fuse(docker: bool, raw: [u8]) -> (bool, bool) fails { Error } {
+    if raw.is_empty() { return (true, false) }
+    let wrapper = rpc_message(raw)?
+    wrapper.only(2)?
+    ensure(docker && wrapper.string(1)? == "runtimeoptions.v1.Options", "unsupported shim runtime options")?
+    let profile = rpc_message(wrapper.bytes(2)?)?
+    profile.only(1)?
+    let name = profile.string(1)?
+    if name == DOCKER_FUSE { return (true, false) }
+    if name == DOCKER_NO_FUSE { return (false, false) }
+    ensure(name == DOCKER_FUSE_COMPAT, "unsupported Docker runtime profile")?
+    (true, true)
+}
+
+test "Docker defaults to guest FUSE and accepts only named profiles" {
+    let fields = std.bytes.Bytes.new()
+    embedded(mut fields, 1, DOCKER_FUSE)
+    let opts = rpc_any("runtimeoptions.v1.Options", fields)
+    assert docker_fuse(true, b"")? == (true, false)
+    assert docker_fuse(true, opts)? == (true, false)
+    for name in [DOCKER_FUSE_COMPAT, DOCKER_NO_FUSE] {
+        let config = std.bytes.Bytes.new()
+        embedded(mut config, 1, name)
+        let result = docker_fuse(true, rpc_any("runtimeoptions.v1.Options", config))?
+        assert result.0 == result.1 && result.0 == (name == DOCKER_FUSE_COMPAT)
+    }
+    assert (try docker_fuse(false, opts)).is_err()
+    assert (try docker_fuse(true, rpc_any("unknown", fields))).is_err()
+    embedded(mut fields, 2, "/tmp/config")
+    assert (try docker_fuse(true, rpc_any("runtimeoptions.v1.Options", fields))).is_err()
+}
 
 fn docker_shim_name() -> bool needs { std.sys.Env } {
     let .Some(path) = std.os.argv0_bytes() else { return false }
@@ -22,16 +60,63 @@ fn docker_hex(s: str, size: u64) -> bool {
     true
 }
 
+// Docker 26 supplies the default device list once or twice and relies
+// on the runtime to supply private PTYs. Recognize that exact sequence
+// only. Custom rules (including explicit PTY denial) stay authoritative.
+fn docker_default_devices(list: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let it = list
+    let pairs: Vec<(u64, u64)> = [(0, 0), (1, 5), (1, 3), (1, 9), (1, 8), (5, 0), (5, 1), (10, 229)]
+    let count = 0u64
+    while it.next_elem()? is .Some(rule) {
+        let i = count % pairs.len()
+        if rule.str_or("access", "")? != "rwm" || rule.field("allow")?.as_bool()? != (i != 0 && i != 7) { return false }
+        if i == 0 {
+            if rule.str_or("type", "a")? != "a" || rule.opt_u64("major")?.is_some() || rule.opt_u64("minor")?.is_some() { return false }
+        } else if rule.str_or("type", "")? != "c" || rule.opt_u64("major")? != .Some(pairs[i].0) ||
+            rule.opt_u64("minor")? != .Some(pairs[i].1) { return false }
+        count = count + 1
+    }
+    count == pairs.len() || count == 2 * pairs.len()
+}
+
+// RootlessKit maps the login UID alone to namespace root, followed by
+// subordinate IDs. Derive the runtime directory from the kernel, never
+// from the bundle, XDG_RUNTIME_DIR or a hook argument.
+fn docker_rootless_uid(map: str) -> Option<u32> {
+    let owner = 0u32
+    let subordinate = false
+    for line in map.lines() {
+        let fields = line.split(" ")
+        fields.retain { field => !field.is_empty() }
+        if fields.len() != 3 { return .None }
+        let inside = std.num.parse_u64(fields[0]) ?? { return .None }
+        let outside = std.num.parse_u64(fields[1]) ?? { return .None }
+        let count = std.num.parse_u64(fields[2]) ?? { return .None }
+        if outside == 0 || outside >= 0xffffffff || count == 0 { return .None }
+        if inside == 0 {
+            if count != 1 || owner != 0 { return .None }
+            owner = outside.to_u32()
+        } else if inside == 1 { subordinate = true }
+    }
+    if owner > 0 && subordinate { .Some(owner) } else { .None }
+}
+
+priv fn docker_exec_root(arg: str, owner: Option<u32>) -> bool {
+    if arg == "-exec-root=/var/run/docker" || arg == "-exec-root=/run/docker" { return true }
+    if owner is .Some(uid) { return arg == "-exec-root=/run/user/$uid/docker" }
+    false
+}
+
 // Docker Engine supplies a prestart call even for --network=none. Accept
 // only the standard libnetwork registration of this particular task.
 // The bundle cannot provide a shell, environment, socket or extra flags.
-fn docker_network_hook(hooks: Hooks, id: str) -> Hook fails { Error } {
+fn docker_network_hook(hooks: Hooks, id: str, owner: Option<u32>) -> Hook fails { Error } {
     ensure(hooks.prestart.len() == 1 && hooks.createRuntime.is_empty() && hooks.createContainer.is_empty() &&
         hooks.startContainer.is_empty() && hooks.poststart.is_empty() && hooks.poststop.is_empty(),
         "unexpected Docker hooks")?
     let hook = hooks.prestart[0]
     ensure(hook.env.is_empty() && hook.args.len() == 4 && hook.args[0] == "libnetwork-setkey" &&
-        (hook.args[1] == "-exec-root=/var/run/docker" || hook.args[1] == "-exec-root=/run/docker") &&
+        docker_exec_root(hook.args[1], owner) &&
         docker_hex(id, 64) && hook.args[2] == id && docker_hex(hook.args[3], 12),
         "unexpected Docker network hook arguments")?
     let parts = hook.path.split("/")
@@ -40,9 +125,48 @@ fn docker_network_hook(hooks: Hooks, id: str) -> Hook fails { Error } {
     hook.clone()
 }
 
-fn docker_prestart(mut hooks: Hooks, id: str) needs { Linux, std.sys.Fs }
+// Host root is unmapped in RootlessKit. An overflow UID alone is
+// ambiguous. Require the running daemon to be namespace root in our
+// user namespace and the exact executable to sit under a protected
+// system directory, with no intervening symlink or mount substitution.
+priv fn protected_system_node(fd: i32, overflow: u64) -> bool needs { Linux } fails { std.os.Errno } {
+    let st = stat_words(fd)?
+    if (st[3] >> 32) != overflow || (st[3] & 18) != 0 { return false }
+    try { let _ = Linux.access_target(439, fd.to_i64(), c"", 2, 0x1200)? } catch {
+        std.os.Errno { code: 13 } | std.os.Errno { code: 30 } => return true,
+        _ => ?,
+    }
+    false
+}
+
+priv fn rootless_daemon(path: str, daemon: str, file: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    let proc = path[0..path.len()-4]
+    let own = open("/proc/self/ns/user", O_PATH, 0)?
+    defer close(own)
+    let other = open("$proc/ns/user", O_PATH, 0)?
+    defer close(other)
+    if !same_namespace(own, other)? { return false }
+    if !proc_numeric("$proc/status").contains("\nUid:\t0\t0\t0\t0\n") { return false }
+    if (stat_words(file)?[3] >> 32) == 0 { return true }
+    let overflow = std.num.parse_u64(proc_text("/proc/sys/kernel/overflowuid").trim()) ?? { return false }
+    let usr = open("/usr", O_PATH | DIRECTORY | NOFOLLOW, 0)?
+    defer close(usr)
+    let bin = if daemon == "/usr/bin/dockerd" { "bin" } else { "sbin" }
+    let dir = provide { std.mem.Arena } {
+        Linux.open_in(437, usr.to_i64(), cstr(bin)?, [0x290000, 0, 13], 24)?.to_i32()
+    }
+    defer close(dir)
+    let pinned = Linux.open_in(437, dir.to_i64(), c"dockerd", [0x280000, 0, 13], 24)?.to_i32()
+    defer close(pinned)
+    let node = stat_words(pinned)?
+    let executable = stat_words(file)?
+    node[0] == executable[0] && node[1] == executable[1] &&
+        protected_system_node(usr, overflow)? && protected_system_node(dir, overflow)? && protected_system_node(file, overflow)?
+}
+
+fn docker_prestart(mut hooks: Hooks, id: str, owner: Option<u32>) needs { Linux, std.sys.Fs }
     fails { Error, std.os.Errno, std.sys.IoError } {
-    let hook = docker_network_hook(hooks, id)?
+    let hook = docker_network_hook(hooks, id, owner)?
     let daemon = std.sys.Fs.read_link(hook.path)?
     ensure(daemon == "/usr/bin/dockerd" || daemon == "/usr/sbin/dockerd",
         "expected the system Docker daemon")?
@@ -52,7 +176,9 @@ fn docker_prestart(mut hooks: Hooks, id: str) needs { Linux, std.sys.Fs }
     defer close(file)
     let expected = stat_words(file)?
     let active = stat_words(process)?
-    ensure((expected[3] >> 32) == 0 && (expected[3] & 0xf012) == 0x8000 &&
+    let trusted = if owner.is_some() { rootless_daemon(hook.path, daemon, file)? }
+        else { (expected[3] >> 32) == 0 }
+    ensure(trusted && (expected[3] & 0xf012) == 0x8000 &&
         expected[0] == active[0] && expected[1] == active[1], "untrusted Docker daemon executable")?
     // Do not follow the process link again. Use the fixed system path.
     hooks.prestart[0].path = daemon
@@ -63,20 +189,108 @@ test "only Docker network registration for the current task is allowed" {
     let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     let h = Hook { path: "/proc/100/exe", args: ["libnetwork-setkey", "-exec-root=/var/run/docker", id.clone(), "deadbeef1234"] }
     let hooks = Hooks { prestart: [h.clone()] }
-    assert docker_network_hook(hooks, id)?.path == h.path
-    assert (try docker_network_hook(hooks, "other")).is_err()
+    assert docker_network_hook(hooks, id, .None)?.path == h.path
+    assert (try docker_network_hook(hooks, "other", .None)).is_err()
     hooks.poststop.push(h.clone())
-    assert (try docker_network_hook(hooks, id)).is_err()
+    assert (try docker_network_hook(hooks, id, .None)).is_err()
     hooks.poststop.clear()
     hooks.prestart[0].env = ["EXTRA=1"]
-    assert (try docker_network_hook(hooks, id)).is_err()
+    assert (try docker_network_hook(hooks, id, .None)).is_err()
     hooks.prestart[0] = h.clone()
     hooks.prestart[0].path = "/bin/true"
-    assert (try docker_network_hook(hooks, id)).is_err()
+    assert (try docker_network_hook(hooks, id, .None)).is_err()
     hooks.prestart[0] = h
     hooks.prestart[0].args[1] = "-exec-root=/tmp/untrusted"
-    assert (try docker_network_hook(hooks, id)).is_err()
+    assert (try docker_network_hook(hooks, id, .None)).is_err()
+    hooks.prestart[0].args[1] = "-exec-root=/run/user/1000/docker"
+    assert (try docker_network_hook(hooks, id, .None)).is_err()
+    assert (try docker_network_hook(hooks, id, .Some(1001))).is_err()
+    assert docker_network_hook(hooks, id, .Some(1000))?.path == "/proc/100/exe"
+    hooks.prestart[0].args[1] = "-exec-root=/run/user/1000/../1000/docker"
+    assert (try docker_network_hook(hooks, id, .Some(1000))).is_err()
+}
+
+test "Docker systemd scopes require the default parent and matching task" {
+    let id = "abcdefffabcdefffabcdefffabcdefffabcdefffabcdefffabcdefffabcdefff"
     let o = Options { root: "/state", shim_group: "/moby/$id", shim_docker: true }
-    assert shim_cgroup_path(o, Config { ociVersion: "1.1.0", root: Root { path: "/" } }, "/docker/$id")? == ""
-    assert (try shim_cgroup_path(o, Config { ociVersion: "1.1.0", root: Root { path: "/" } }, "/docker/other")).is_err()
+    let c = Config { ociVersion: "1.1.0", root: Root { path: "/" } }
+    assert shim_cgroup_path(o, c, "/docker/$id")? == ""
+    assert (try shim_cgroup_path(o, c, "/docker/other")).is_err()
+    assert (try shim_cgroup_path(o, c, "system.slice:docker:other")).is_err()
+    assert (try shim_cgroup_path(o, c, "user.slice:docker:$id")).is_err()
+    assert shim_cgroup_path(o, c, "system.slice:docker:$id")? == "system.slice:docker:$id"
+    o.rootless_uid = .Some(1000)
+    assert shim_cgroup_path(o, c, "user.slice:docker:$id")? == "user.slice:docker:$id"
+    o.cgroup_root = "/sys/fs/cgroup/delegated"
+    assert shim_cgroup_path(o, c, "user.slice:docker:$id")? == ""
+    assert (try shim_cgroup_path(o, c, "user.slice:docker:other")).is_err()
+    assert (try shim_cgroup_path(o, c, "other.slice:docker:$id")).is_err()
+    o.cgroup_root = ""
+    o.ignore_cgroups = true
+    assert shim_cgroup_path(o, c, "system.slice:docker:$id")? == ""
+}
+
+test "Docker rootless runtime directories require a mapped login and subordinate range" {
+    assert docker_rootless_uid("         0       1000          1\n         1     100000      65536\n") == .Some(1000)
+    for map in ["", "0 0 4294967295\n", "0 1000 1\n", "0 0 1\n1 100000 65536\n",
+        "0 2000 20\n1 100000 65536\n", "0 1000 1\n1 0 100\n", "0 1000 1\n1 12345 bad\n"] {
+        assert docker_rootless_uid(map).is_none()
+    }
+}
+
+test "only Docker's stock device rules supply private terminal access" {
+    let rules = r#"{"allow":false,"access":"rwm"},
+        {"allow":true,"type":"c","major":1,"minor":5,"access":"rwm"},
+        {"allow":true,"type":"c","major":1,"minor":3,"access":"rwm"},
+        {"allow":true,"type":"c","major":1,"minor":9,"access":"rwm"},
+        {"allow":true,"type":"c","major":1,"minor":8,"access":"rwm"},
+        {"allow":true,"type":"c","major":5,"minor":0,"access":"rwm"},
+        {"allow":true,"type":"c","major":5,"minor":1,"access":"rwm"},
+        {"allow":false,"type":"c","major":10,"minor":229,"access":"rwm"}"#
+    let deny = r#"{"allow":false,"type":"c","major":136,"access":"rwm"}"#
+    for text in [rules.clone(), "$rules,$rules"] {
+        let res = std.json.Cursor.new("{\"devices\":[$text]}")
+        assert task_resources(res, .None, false)?.devices == 47
+        assert task_resources(res, .Some(239), true)?.devices == 239
+        assert !docker_default_devices(std.json.Cursor.new("[$text,$deny]"))?
+        assert !docker_default_devices(std.json.Cursor.new("[$deny,$text]"))?
+    }
+}
+
+test "Docker process IDs are bounded and only requested capabilities survive" {
+    let init = Process { args: ["/bin/sh"], user: User { additionalGids: [0, 0, 10] } }
+    validate_process(init, true)?
+    assert (try validate_process(init, false)).is_err()
+    let child = Control { op: "exec", process: r#"{"args":["id"],"user":{"uid":42,"gid":65534,"additionalGids":[65535]}}"# }
+    assert exec_process(init, child, true)?.user.uid == 42
+    child.process = child.process.replace("[65535]", "[65536]")
+    let extra: Option<Process> = try exec_process(init, child, true)
+    assert extra.is_none()
+    assert docker_caps(init) == 0
+    init.capabilities = .Some(OciCapabilities {
+        bounding: ["CAP_SETUID", "CAP_CHOWN", "CAP_SYS_ADMIN"],
+        effective: ["CAP_SETUID", "CAP_SETGID", "CAP_SYS_ADMIN"],
+        permitted: ["CAP_SETUID", "CAP_SETGID", "CAP_SYS_ADMIN"],
+    })
+    assert docker_caps(init) == 128
+}
+
+test "only the Docker shim can request docker-default, exec cannot introduce a profile" {
+    let raw = r#"{"ociVersion":"1.2.1","root":{"path":"/"},"process":{"args":["sh"],"apparmorProfile":"docker-default"}}"#
+    let o = Options { root: "/state", shim_docker: true }
+    let init = parse_bundle(raw, o)?.process
+    assert init.apparmorProfile == .Some("docker-default")
+    let ordinary: Option<Config> = try parse_config(raw)
+    assert ordinary.is_none()
+    for profile in ["other", "unconfined", "docker-default\n", ""] {
+        let bad: Option<Config> = try parse_bundle(raw.replace("docker-default", profile), o)
+        assert bad.is_none()
+    }
+    let cmd = Control { op: "exec", process: r#"{"args":["id"],"apparmorProfile":"docker-default"}"# }
+    assert exec_process(init, cmd, true)?.apparmorProfile == init.apparmorProfile
+    let introduced: Option<Process> = try exec_process(Process { args: ["sh"] }, cmd, true)
+    assert introduced.is_none()
+    cmd.process = r#"{"args":["id"],"selinuxLabel":"unsupported"}"#
+    let other: Option<Process> = try exec_process(init, cmd, true)
+    assert other.is_none()
 }

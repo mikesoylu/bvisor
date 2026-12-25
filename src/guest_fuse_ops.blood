@@ -1,0 +1,272 @@
+namespace bvisor
+
+fn fuse_file_index(d: GuestFuse, cookie: u64) -> Option<u64> {
+    if cookie != 0 {
+        for i in 0..d.files.len() { if d.files[i].cookie == cookie { return .Some(i) } }
+    }
+    .None
+}
+
+fn fuse_under(target: str, path: str) -> bool {
+    !target.is_empty() && (path == target || (path.starts_with(target) && path.len() > target.len() && path.byte(target.len()) == 47))
+}
+
+fn fuse_absolute(d: GuestFuse, r: Request, slot: u64, path: str) -> str needs { Linux, std.sys.Fs } fails { std.os.Errno } {
+    if path.is_empty() { return "" }
+    if path.starts_with("/") {
+        if !path.ends_with("/") && !path.contains("//") && !path.contains("/.") { return path.clone() }
+        return std.path.normalize(path)
+    }
+    let base = r
+    base.nr = 257
+    base.a = slot
+    if slot != 0xffffff9c && !d.files.is_empty() {
+        if fuse_file_index(d, fuse_cookie(r, slot)) is .Some(index) {
+            if d.files[index].stale { fail std.os.Errno { code: 107 } }
+            if !d.files[index].directory { fail std.os.Errno { code: 20 } }
+            return std.path.normalize("${d.files[index].path}/$path")
+        }
+    }
+    let parent = virtual_base(base)
+    if parent.is_empty() { return "" }
+    std.path.normalize("$parent/$path")
+}
+
+fn fuse_path_parts(target: str, path: str) -> Vec<str> fails { std.os.Errno } {
+    let parts = Vec.new<str>()
+    if path.len() > target.len() {
+        for part in path[target.len()+1..path.len()].clone().split("/") {
+            if part.len() > 255 || parts.len() >= 128 { fail std.os.Errno { code: 36 } }
+            if part.is_empty() || part == "." || part == ".." { fail std.os.Errno { code: 22 } }
+            parts.push(part.clone())
+        }
+    }
+    parts
+}
+
+fn fuse_is_open(nr: u32) -> bool { nr == 2 || nr == 85 || nr == 257 || nr == 437 }
+
+fn fuse_open_flags(r: Request) -> (u32, u32) needs { Linux } fails { std.os.Errno } {
+    if r.nr == 85 { return (0x241, (r.b & 511).to_u32()) }
+    if r.nr == 437 {
+        if r.d != 24 { fail std.os.Errno { code: 22 } }
+        let how = r.input(r.c, 24)?
+        if std.bytes.load_u64_le(how, 16) != 0 || std.bytes.load_u32_le(how, 4) != 0 {
+            fail std.os.Errno { code: 95 }
+        }
+        return (std.bytes.load_u32_le(how, 0), std.bytes.load_u32_le(how, 8) & 511)
+    }
+    let flags = if r.nr == 2 { r.b } else { r.c }
+    let mode = if r.nr == 2 { r.c } else { r.d }
+    ((flags & 0xffffffff).to_u32(), (mode & 511).to_u32())
+}
+
+fn fuse_dispatch_call(mut d: GuestFuse, r: Request) -> bool needs { Linux, std.sys.Fs, std.sys.Clock } fails { std.os.Errno } {
+    let at = 0xffffff9cu64
+    let spec = match r.nr {
+        76 | 80 | 82 | 83 | 84 | 85 | 86 | 87 | 89 | 90 | 92 | 94 | 132 | 137 |
+            188 | 189 | 191 | 192 | 194 | 195 | 197 | 198 | 235 => (at, r.a),
+        88 => (at, r.b),
+        258 | 260 | 261 | 263 | 264 | 265 | 267 | 268 | 280 | 316 | 452 => (r.a & 0xffffffff, r.b),
+        266 => (r.b & 0xffffffff, r.c),
+        0 | 1 | 3 | 5 | 8 | 17 | 18 | 19 | 20 | 74 | 75 | 77 | 78 | 91 | 93 | 138 | 190 | 193 | 196 | 199 | 217 |
+            295 | 296 | 327 | 328 => {
+            if d.peer < 0 && d.detached == 0 && d.files.is_empty() { return false }
+            // Inspect a single pinned description. A second lookup may
+            // race replacement of the slot and costs another pidfd_getfd.
+            let held = r.held_file() ?? { return false }
+            defer close(held)
+            let cookie = route_cookie(held) ?? { return false }
+            if cookie == 0 { return false }
+            if cookie == d.detached {
+                if r.nr == 0 || r.nr == 19 { r.respond(0, 19); return true }
+                if r.nr == 1 || r.nr == 20 { r.respond(0, 2); return true }
+            }
+            if cookie == d.cookie {
+                if r.nr == 5 { fuse_device_stat(r)?; return true }
+                if r.nr == 0 || r.nr == 19 { fuse_read_device(mut d, r, held)?; return true }
+                return false
+            }
+            let i = fuse_file_index(d, cookie) ?? { return false }
+            if d.files[i].stale {
+                if r.nr == 3 { r.direct(); return true }
+                fail std.os.Errno { code: 107 }
+            }
+            if r.nr == 93 || (r.nr >= 188 && r.nr <= 199) { fail std.os.Errno { code: 95 } }
+            if r.nr == 3 {
+                // Never strand a descriptor when the FLUSH queue is
+                // saturated. The final peer hangup still drives RELEASE.
+                try { fuse_enqueue(mut d, FuseCall { r, cookie })? }
+                catch { std.os.Errno { .. } => r.direct() }
+            } else { fuse_enqueue(mut d, FuseCall { r, cookie })? }
+            return true
+        },
+        _ => return false,
+    }
+    if r.nr == 280 && r.b == 0 && !d.files.is_empty() {
+        let cookie = fuse_cookie(r, r.a)
+        let i = fuse_file_index(d, cookie) ?? { return false }
+        if d.files[i].stale { fail std.os.Errno { code: 107 } }
+        fuse_enqueue(mut d, FuseCall { r, cookie })?
+        return true
+    }
+    if d.target.is_empty() && r.nr != 85 { return false }
+    fuse_path_call(mut d, r, spec.0, r.path(spec.1) ?? "")?
+}
+
+fn fuse_path_call(mut d: GuestFuse, r: Request, slot: u64, raw: str) -> bool
+    needs { Linux, std.sys.Fs, std.sys.Clock } fails { std.os.Errno } {
+    if (r.nr == 262 || r.nr == 332) && (d.peer >= 0 || !d.files.is_empty()) && raw.is_empty() {
+        let flags = if r.nr == 262 { r.d } else { r.c }
+        if (flags & 0x1000) == 0 { return false }
+        let cookie = fuse_cookie(r, r.a)
+        if cookie != 0 && cookie == d.cookie { fuse_device_stat(r)?; return true }
+        let i = fuse_file_index(d, cookie) ?? { return false }
+        if d.files[i].stale { fail std.os.Errno { code: 107 } }
+        fuse_enqueue(mut d, FuseCall { r, cookie })?
+        return true
+    }
+    if d.target.is_empty() && !raw.ends_with("fuse") && !raw.ends_with("/") { return false }
+    let path = fuse_absolute(d, r, slot, raw)?
+    if path == "/dev/fuse" {
+        if fuse_is_open(r.nr) { fuse_device(mut d, r, fuse_open_flags(r)?.0)? }
+        else if r.nr == 4 || r.nr == 6 || r.nr == 21 || r.nr == 262 || r.nr == 269 || r.nr == 332 || r.nr == 439 {
+            fuse_device_stat(r)?
+        } else { fail std.os.Errno { code: 1 } }
+        return true
+    }
+    let inside = fuse_under(d.target, path)
+    let dest = ""
+    if r.nr == 82 || r.nr == 86 || r.nr == 264 || r.nr == 265 || r.nr == 316 {
+        dest = if r.nr == 82 || r.nr == 86 { fuse_absolute(d, r, 0xffffff9c, r.path(r.b) ?? "")? }
+            else { fuse_absolute(d, r, r.c & 0xffffffff, r.path(r.d) ?? "")? }
+        if !d.target.is_empty() && (fuse_under(path, d.target) || fuse_under(dest, d.target)) {
+            fail std.os.Errno { code: 16 }
+        }
+        if inside != fuse_under(d.target, dest) { fail std.os.Errno { code: 18 } }
+    }
+    if (r.nr == 84 || r.nr == 263) && fuse_under(path, d.target) { fail std.os.Errno { code: 16 } }
+    if !inside { return false }
+    if d.failed { fail std.os.Errno { code: 107 } }
+    match r.nr {
+        80 | 86 | 92 | 94 | 132 | 188 | 189 | 191 | 192 | 194 | 195 | 197 | 198 |
+        235 | 260 | 261 | 265 => fail std.os.Errno { code: 95 },
+        _ => {},
+    }
+    let parts = fuse_path_parts(d.target, path)?
+    let call = FuseCall { r, path, parts, dest, directory_suffix: directory_suffix(raw) }
+    if fuse_is_open(r.nr) {
+        let options = fuse_open_flags(r)?
+        call.flags = options.0
+        call.mode = options.1
+        if (call.flags & 3) == 3 || (call.flags & 0x400000) != 0 { fail std.os.Errno { code: 95 } }
+        if d.readonly && (call.flags & 0x243) != 0 { fail std.os.Errno { code: 30 } }
+    } else if fuse_setattr_call(r.nr) {
+        if d.readonly { fail std.os.Errno { code: 30 } }
+        if (r.nr == 280 || r.nr == 452) && (r.d & 0xfffffeff) != 0 { fail std.os.Errno { code: 22 } }
+    } else if fuse_mutating(r.nr) {
+        if d.readonly { fail std.os.Errno { code: 30 } }
+        if call.parts.is_empty() || (!call.dest.is_empty() && call.dest == d.target) { fail std.os.Errno { code: 16 } }
+        if r.nr == 88 || r.nr == 266 { call.dest = r.path(r.a) ?? { fail std.os.Errno { code: 14 } } }
+    }
+    fuse_enqueue(mut d, move call)?
+    true
+}
+
+fn fuse_mutating(nr: u32) -> bool {
+    nr == 76 || nr == 82 || nr == 83 || nr == 84 || nr == 87 || nr == 88 ||
+        nr == 258 || nr == 263 || nr == 264 || nr == 266 || nr == 316
+}
+
+fn fuse_release_file(mut d: GuestFuse, file: FuseFile) needs { Linux } {
+    let body = std.bytes.Bytes.zeroed(24)
+    body.put_u64_le(0, file.fh)
+    body.put_u32_le(8, file.flags)
+    try { let _ = fuse_send(mut d, if file.directory { 29 } else { 18 }, file.node, FuseActor {}, body)? }
+    catch { std.os.Errno { .. } => return }
+}
+
+fn fuse_enqueue(mut d: GuestFuse, move call: FuseCall) needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if d.failed { fail std.os.Errno { code: 107 } }
+    if d.unmount.is_some() { fail std.os.Errno { code: 107 } }
+    if d.pending.len() + d.active.len() >= 64 { fail std.os.Errno { code: 11 } }
+    if fuse_is_open(call.r.nr) && d.files.len() >= 256 { fail std.os.Errno { code: 24 } }
+    call.actor = fuse_actor(d, call.r)?
+    call.deadline = std.sys.Clock.now() + 30000000000
+    d.pending.push(move call)
+    fuse_pump(mut d)
+}
+
+// Parallel reads and metadata queries may finish out of order. Writes
+// and namespace changes are barriers. Sequential I/O on aliases of the
+// same description shares a single position, pread has its own offset.
+fn fuse_parallel(nr: u32) -> bool {
+    match nr {
+        0 | 4 | 5 | 6 | 17 | 19 | 21 | 89 | 137 | 138 | 262 | 267 | 269 | 295 | 332 | 439 => true,
+        _ => false,
+    }
+}
+
+fn fuse_runnable(active: Vec<FuseCall>, next: FuseCall) -> bool {
+    if active.is_empty() { return true }
+    if !fuse_parallel(next.r.nr) { return false }
+    for call in active {
+        if !fuse_parallel(call.r.nr) { return false }
+        if call.cookie == next.cookie && (call.r.nr == 0 || call.r.nr == 19) &&
+            (next.r.nr == 0 || next.r.nr == 19) { return false }
+    }
+    true
+}
+
+fn fuse_pump(mut d: GuestFuse) needs { Linux } {
+    while d.initialized && d.active.len() < FUSE_WINDOW && d.pending.prepare() {
+        if !fuse_runnable(d.active, d.pending.ready[d.pending.ready.len() - 1]) { return }
+        let call = d.pending.ready.pop() ?? { return }
+        if !call.r.valid() { continue }
+        try {
+            if call.cookie != 0 { fuse_fd_call(mut d, mut call)? }
+            else { fuse_walk(mut d, mut call)? }
+        } catch {
+            std.os.Errno { code } => {
+                if call.r.nr == 3 { call.r.direct() } else { call.r.respond(0, code.to_u32()) }
+            },
+        }
+        if call.unique != 0 { d.active.push(call) }
+        else { fuse_drop_lookups(mut d, call) }
+    }
+}
+
+fn fuse_complete(mut d: GuestFuse, index: u64, error: u32, data: [u8]) needs { Linux } {
+    let call = d.active.swap_remove(index) ?? { return }
+    call.unique = 0
+    if call.r.valid() {
+        try { fuse_advance(mut d, mut call, error, data)? }
+        catch { std.os.Errno { code } => call.r.respond(0, code.to_u32()) }
+    } else if error == 0 {
+        // A signal or client exit can race a successful server reply.
+        // Balance its lookup and handle even though no fd can be injected.
+        let entry = call.op == 1 || call.op == 6 || call.op == 9 || call.op == 35
+        let node = if entry { std.bytes.load_u64_le(data, 0) } else { call.node }
+        if call.op == 14 || call.op == 27 || call.op == 35 {
+            let offset = if call.op == 35 { 128u64 } else { 0u64 }
+            fuse_release_file(mut d, FuseFile { peer: -1, cookie: 0, path: "", node, flags: call.flags,
+                directory: call.op == 27, fh: std.bytes.load_u64_le(data, offset) })
+        }
+        if entry { fuse_forget_node(mut d, node) }
+    }
+    if call.unique != 0 { d.active.push(call) }
+    else { fuse_drop_lookups(mut d, call) }
+    fuse_pump(mut d)
+}
+
+fn fuse_drop_lookups(mut d: GuestFuse, c: FuseCall) needs { Linux } {
+    if c.cookie != 0 { return }
+    fuse_forget_node(mut d, c.node)
+    if c.op == 12 || c.op == 45 { fuse_forget_node(mut d, c.parent) }
+    else { fuse_forget_node(mut d, c.previous) }
+}
+
+fn fuse_submit(mut d: GuestFuse, mut c: FuseCall, op: u32, body: [u8]) needs { Linux } fails { std.os.Errno } {
+    c.op = op
+    c.unique = fuse_send(mut d, op, c.node, c.actor, body)?
+}

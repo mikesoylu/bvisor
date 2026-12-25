@@ -1,0 +1,471 @@
+namespace bvisor
+
+// Bounded by the classic 32-page Linux FUSE request size. The largest
+// write includes an input header and a fuse_write_in of 40 bytes each.
+const FUSE_BLOCK: u64 = 131072
+const FUSE_REQUEST: u64 = 131152
+const FUSE_RESPONSE: u64 = 131088
+const FUSE_WINDOW: u64 = 16
+
+// The guest is the FUSE server. Its device is a private packet queue,
+// never a descriptor for Linux /dev/fuse. Only Blood consumes its replies.
+// SO_COOKIE follows a description across dup, fork and SCM_RIGHTS.
+struct FuseFile {
+    peer: i32
+    cookie: u64
+    path: str
+    node: u64
+    fh: u64
+    flags: u32
+    directory: bool
+    position: u64 = 0
+    stale: bool = false
+}
+
+struct FuseCall {
+    r: Request
+    actor: FuseActor = FuseActor {}
+    checking_root: bool = false
+    links: u32 = 0
+    following: bool = false
+    directory_suffix: bool = false
+    parent_write: bool = true
+    unique: u64 = 0
+    deadline: u64 = 0
+    op: u32 = 0
+    node: u64 = 1
+    parent: u64 = 1
+    path: str = ""
+    parts: Vec<str> = []
+    index: u64 = 0
+    dest: str = ""
+    name: str = ""
+    previous: u64 = 0
+    attr: std.bytes.Bytes = std.bytes.Bytes.new()
+    flags: u32 = 0
+    mode: u32 = 0
+    cookie: u64 = 0
+    size: u64 = 0
+    offset: u64 = 0
+    buffers: Vec<AioSlice> = []
+}
+
+struct GuestFuse {
+    enabled: bool = false
+    compat: bool = false
+    uid: u32 = 0
+    gid: u32 = 0
+    peer: i32 = -1
+    cookie: u64 = 0
+    target: str = ""
+    detached: u64 = 0
+    failed: bool = false
+    output: FuseQueue<std.bytes.Bytes> = FuseQueue {}
+    queued: u64 = 0
+    incoming: std.bytes.Bytes = std.bytes.Bytes.new()
+    readers: FuseQueue<Request> = FuseQueue {}
+    releases: Set<u64> = Set.new<u64>()
+    unmount: Option<Request> = .None
+    readonly: bool = false
+    permissions: bool = false
+    allow_other: bool = false
+    initialized: bool = false
+    max_write: u64 = 4096
+    max_read: u64 = FUSE_BLOCK
+    unique: u64 = 0
+    init: u64 = 0
+    deadline: u64 = 0
+    active: Vec<FuseCall> = []
+    pending: FuseQueue<FuseCall> = FuseQueue {}
+    files: Vec<FuseFile> = []
+}
+
+fn fuse_descriptor_calls() -> Vec<u32> {
+    [0, 1, 3, 5, 8, 17, 18, 19, 20, 74, 75, 77, 78, 91, 93, 138, 217, 295, 296, 327, 328]
+}
+
+fn fuse_path_calls() -> Vec<u32> {
+    [76, 80, 82, 83, 84, 85, 86, 87, 88, 90, 92, 94, 132, 137, 165, 166, 235, 258, 260,
+        261, 263, 264, 265, 266, 268, 280, 316, 452]
+}
+
+fn guest_fuse_calls() -> Vec<u32> {
+    let calls = fuse_descriptor_calls()
+    for nr in fuse_path_calls() { calls.push(nr) }
+    calls
+}
+
+fn fuse_cookie(r: Request, slot: u64) -> u64 needs { Linux } {
+    let req = r
+    req.a = slot
+    let fd = req.held_file() ?? { return 0 }
+    defer close(fd)
+    route_cookie(fd) ?? 0
+}
+
+fn fuse_packet(op: u32, unique: u64, node: u64, uid: u32, gid: u32, pid: u32, data: [u8]) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.with_capacity(40 + data.len())
+    packet.push_u32_le((40 + data.len()).to_u32())
+    packet.push_u32_le(op)
+    packet.push_u64_le(unique)
+    packet.push_u64_le(node)
+    packet.push_u32_le(uid)
+    packet.push_u32_le(gid)
+    packet.push_u32_le(pid)
+    packet.push_u32_le(0)
+    packet.push_bytes(data)
+    packet
+}
+
+// Never block the supervisor on a full socket. Keep FIFO packet order,
+// cap both bytes and count, and request POLLOUT only during backpressure.
+priv fn fuse_try_send(fd: i32, packet: [u8]) -> bool needs { Linux } fails { std.os.Errno } {
+    let n = try { Linux.send(fd, packet, 0x4040)? } catch {
+        std.os.Errno { code: 11 } => return false,
+        _ => ?,
+    }
+    if n.to_u64() != packet.len() { fail std.os.Errno { code: 5 } }
+    true
+}
+
+fn fuse_send(mut d: GuestFuse, op: u32, node: u64, actor: FuseActor, body: [u8])
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    if d.peer < 0 { fail std.os.Errno { code: 107 } }
+    d.unique = d.unique + 1
+    let data = fuse_packet(op, d.unique, node, actor.uid, actor.gid, actor.pid, body)
+    fuse_deliver_packet(mut d, op, move data)?
+}
+
+fn fuse_deliver_packet(mut d: GuestFuse, op: u32, move data: std.bytes.Bytes)
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    if !d.output.is_empty() || (!fuse_deliver_waiter(mut d, data) && !fuse_try_send(d.peer, data)?) {
+        if d.output.len() >= 256 || d.queued + data.len() > 2097152 { fail std.os.Errno { code: 11 } }
+        d.queued = d.queued + data.len()
+        d.output.push(move data)
+    }
+    if (op == 18 || op == 29) && d.releases.len() < 256 {
+        let _ = d.releases.insert(d.unique)
+    }
+    d.unique
+}
+
+priv fn fuse_drain(mut d: GuestFuse) needs { Linux } fails { std.os.Errno } {
+    while d.output.prepare() {
+        let i = d.output.ready.len() - 1
+        if !fuse_try_send(d.peer, d.output.ready[i])? { break }
+        d.queued = d.queued - d.output.ready[i].len()
+        let _ = d.output.ready.pop() ?? { return }
+    }
+}
+
+fn fuse_disconnect(mut d: GuestFuse) needs { Linux } {
+    close(d.peer)
+    // Keep the cookies of surviving aliases until their last close.
+    // Otherwise a read on a stale file would look like a successful EOF.
+    let files = std.mem.replace(mut d.files, Vec.new<FuseFile>())
+    for file in mut files { file.stale = true }
+    while d.pending.prepare() {
+        let call = d.pending.ready.pop() ?? { break }
+        if call.r.nr == 3 { call.r.direct() } else { call.r.respond(0, 107) }
+    }
+    for call in d.active { if call.r.nr == 3 { call.r.direct() } else { call.r.respond(0, 107) } }
+    while d.readers.prepare() {
+        let reader = d.readers.ready.pop() ?? { break }
+        reader.respond(0, 19)
+    }
+    if d.unmount is .Some(r) { r.respond(0, 0) }
+    // A crashed or timed-out server leaves a disconnected mount. A
+    // retry must not silently write to the covered directory.
+    let failed = d.unmount.is_none() && !d.target.is_empty()
+    let target = if failed { d.target.clone() } else { "" }
+    let detached = if d.cookie != 0 { d.cookie } else { d.detached }
+    d = GuestFuse { enabled: d.enabled, compat: d.compat, uid: d.uid, gid: d.gid, detached, failed, target, files }
+}
+
+fn forget_guest_fuse(mut d: GuestFuse, fd: i32) needs { Linux } {
+    d.readers.ready.retain { reader => reader.fd != fd }
+    d.readers.backlog.retain { reader => reader.fd != fd }
+    if d.unmount is .Some(r) { if r.fd == fd { fuse_disconnect(mut d); return } }
+    // A departing exec client cannot disconnect unrelated clients.
+    // Mark active requests orphaned so a recycled listener number cannot
+    // receive the response. Still release server-side lookup references.
+    for i in 0..d.active.len() {
+        if d.active[i].r.fd == fd { d.active[i].r.fd = -1 }
+    }
+    d.pending.ready.retain { item => item.r.fd != fd }
+    d.pending.backlog.retain { item => item.r.fd != fd }
+}
+
+fn fuse_device(mut d: GuestFuse, r: Request, flags: u32) needs { Linux } fails { std.os.Errno } {
+    if d.peer >= 0 || d.failed { fail std.os.Errno { code: 16 } }
+    let _ = fuse_actor(d, r)?
+    if (flags & 3) != 2 || (flags & 0x210000) != 0 { fail std.os.Errno { code: 22 } }
+    let pair = socket_pair()?
+    defer close(pair.0)
+    errdefer close(pair.1)
+    if (flags & 0x800) != 0 { let _ = Linux.fcntl(pair.0, 4, 0x800)? }
+    let cookie = route_cookie(pair.0)?
+    if d.compat { r.inject(pair.0, flags) } else { r.fuse_inject(pair.0, flags, 0)? }
+    d.cookie = cookie
+    d.peer = pair.1
+}
+
+priv fn fuse_mount(mut d: GuestFuse, r: Request) needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if r.nr == 166 {
+        if d.target.is_empty() || (r.b & 0xfffffff5) != 0 || (r.path(r.a) ?? "") != d.target {
+            fail std.os.Errno { code: 1 }
+        }
+        let _ = fuse_actor(d, r)?
+        if d.unmount.is_some() { fail std.os.Errno { code: 16 } }
+        let lazy = (r.b & 2) != 0
+        if !lazy {
+            if !d.active.is_empty() || !d.pending.is_empty() { fail std.os.Errno { code: 16 } }
+            for f in d.files { if !f.stale { fail std.os.Errno { code: 16 } } }
+        }
+        d.unmount = .Some(r)
+        if !lazy && !d.releases.is_empty() {
+            d.deadline = std.sys.Clock.now() + 250000000
+            return
+        }
+        fuse_disconnect(mut d)
+        return
+    }
+    let kind = r.path(r.c) ?? ""
+    let allowed = 0x208c0fu64
+    if d.peer < 0 || (kind != "fuse" && !(kind.starts_with("fuse.") && kind.len() > 5)) ||
+        (r.d & allowed) != r.d { fail std.os.Errno { code: 1 } }
+    if !d.target.is_empty() { fail std.os.Errno { code: 16 } }
+    let target = r.path(r.b) ?? ""
+    if !absolute(target) || !(target.starts_with("/tmp/") || target.starts_with("/mnt/")) ||
+        target != std.path.normalize(target) { fail std.os.Errno { code: 1 } }
+    let opt = fuse_options(r.path(r.e) ?? "")?
+    let actor = fuse_actor(d, r)?
+    if opt.uid != actor.uid.to_u64() || opt.gid != actor.gid.to_u64() { fail std.os.Errno { code: 1 } }
+    if d.cookie == 0 || fuse_cookie(r, opt.slot) != d.cookie { fail std.os.Errno { code: 9 } }
+    let base = open("/proc/${r.tid}/root", O_PATH | DIRECTORY, 0)?
+    defer close(base)
+    if !r.valid() { return }
+    let dir = Linux.anchored(437, base.to_i64(), "$target\0", [(DIRECTORY | CLOEXEC | 0x800).to_u64(), 0, 0x16], 24)?.to_i32()
+    defer close(dir)
+    check_fuse_dir(dir, actor.uid)?
+    if !r.valid() { return }
+    let init = std.bytes.Bytes.new()
+    init.push_u32_le(7)
+    init.push_u32_le(31)
+    init.push_u32_le(FUSE_BLOCK.to_u32())
+    init.push_u32_le(0x400021) // MAX_PAGES, ASYNC_READ, BIG_WRITES. No splice or backing files.
+    d.init = fuse_send(mut d, 26, 0, actor, init)?
+    d.deadline = std.sys.Clock.now() + 30000000000
+    d.target = target
+    d.readonly = (r.d & 1) != 0
+    d.max_read = opt.max_read
+    d.permissions = opt.permissions
+    d.allow_other = opt.allow_other
+    if !r.complete(0, 0) { d.unmount = .Some(r); fuse_disconnect(mut d) }
+}
+
+fn fuse_deadline(d: GuestFuse) -> u64 {
+    let deadline = d.deadline
+    for call in d.active {
+        if deadline == 0 || call.deadline < deadline { deadline = call.deadline }
+    }
+    deadline
+}
+
+fn watch_guest_fuse(d: GuestFuse, mut fds: Vec<u64>, timeout: i32) -> i32 needs { std.sys.Clock } {
+    if d.peer < 0 && d.files.is_empty() { return timeout }
+    let write = if d.output.is_empty() { 0u64 } else { 4u64 << 32 }
+    fds.push(if d.peer < 0 { 0xffffffff } else { watch(d.peer) | write })
+    for file in d.files { fds.push(file.peer.to_u64()) }
+    let deadline = fuse_deadline(d)
+    if deadline == 0 { return timeout }
+    deadline_ms(deadline, std.sys.Clock.now(), if timeout < 0 { 30000 } else { timeout })
+}
+
+fn fuse_result(reply: [u8]) -> u32 fails { std.os.Errno } {
+    if reply.len() < 16 || std.bytes.load_u32_le(reply, 0).to_u64() != reply.len() {
+        fail std.os.Errno { code: 71 }
+    }
+    let value = std.bytes.load_u32_le(reply, 4).to_u64()
+    if value == 0 { return 0 }
+    if value < 0xfffff001 || reply.len() != 16 { fail std.os.Errno { code: 71 } }
+    (0x100000000 - value).to_u32()
+}
+
+priv fn fuse_receive(mut d: GuestFuse, packet: [u8]) needs { Linux } fails { std.os.Errno } {
+    if packet.len() < 16 || packet.len() > FUSE_RESPONSE { fail std.os.Errno { code: 71 } }
+    let unique = std.bytes.load_u64_le(packet, 8)
+    if unique == 0 { return } // No userspace page or attribute cache to invalidate.
+    if d.releases.remove(unique) {
+        let _ = fuse_result(packet)?
+        if packet.len() != 16 { fail std.os.Errno { code: 71 } }
+        if d.unmount.is_some() && d.releases.is_empty() { fuse_disconnect(mut d) }
+        return
+    }
+    if !d.initialized {
+        if unique != d.init || d.init == 0 { return }
+        if fuse_result(packet)? != 0 || packet.len() < 40 || packet.len() > 80 ||
+            std.bytes.load_u32_le(packet, 16) != 7 || std.bytes.load_u32_le(packet, 20) < 23 {
+            fail std.os.Errno { code: 71 }
+        }
+        let requested = std.bytes.load_u32_le(packet, 36).to_u64()
+        d.max_write = std.num.min(FUSE_BLOCK, std.num.max(4096, requested))
+        if (std.bytes.load_u32_le(packet, 28) & 0x400000) != 0 {
+            if packet.len() < 46 { fail std.os.Errno { code: 71 } }
+            let pages = std.num.max(1, std.bytes.load_u16_le(packet, 44).to_u64())
+            d.max_write = std.num.min(d.max_write, pages * 4096)
+            d.max_read = std.num.min(d.max_read, pages * 4096)
+        }
+        d.init = 0
+        d.deadline = 0
+        d.initialized = true
+        fuse_pump(mut d)
+        return
+    }
+    for i in 0..d.active.len() {
+        if d.active[i].unique == unique {
+            let error = fuse_result(packet)?
+            if error == 0 { fuse_validate_reply(d.active[i], packet[16..packet.len()])? }
+            fuse_complete(mut d, i, error, packet[16..packet.len()])
+            return
+        }
+    }
+}
+
+// No decoder may consume trailing garbage, overreport a transfer, or
+// reinterpret a short response as a different type of kernel object.
+fn fuse_validate_reply(c: FuseCall, data: [u8]) fails { std.os.Errno } {
+    let n = data.len()
+    let valid = match c.op {
+        1 | 6 | 9 => n == 128,
+        3 | 4 => n == 104,
+        5 => n > 0 && n < 4096 && std.bytes.find_byte(data, 0, n, 0) == n,
+        10 | 11 | 12 | 20 | 25 | 30 | 45 => n == 0,
+        14 | 27 => n == 16,
+        15 | 28 => n <= c.size,
+        16 => n == 8 && std.bytes.load_u32_le(data, 0).to_u64() <= c.size,
+        17 => n == 80,
+        35 => n == 144,
+        _ => false,
+    }
+    if !valid { fail std.os.Errno { code: 71 } }
+}
+
+// Keep the response buffer on this connection. A small GETATTR or
+// RELEASE reply should not require zeroing a large read buffer again.
+priv fn fuse_service_packets(mut d: GuestFuse, events: u64) needs { Linux } fails { std.os.Errno } {
+    if (events & 4) != 0 { fuse_drain(mut d)? }
+    if (events & 0x39) == 0 { return }
+    if d.incoming.is_empty() { d.incoming = std.bytes.Bytes.zeroed(FUSE_RESPONSE) }
+    // Temporarily transfer ownership to avoid aliasing a mutable GuestFuse.
+    let packet = std.mem.replace(mut d.incoming, std.bytes.Bytes.new())
+    for _ in 0..16 {
+        let n = try { Linux.recv(d.peer, mut packet.slice_mut(0, FUSE_RESPONSE), 0x60)?.to_u64() } catch {
+            std.os.Errno { code: 11 } => break,
+            _ => ?,
+        }
+        if n < 16 || n > FUSE_RESPONSE { fail std.os.Errno { code: 71 } }
+        fuse_receive(mut d, packet.view_range(0, n))?
+        if d.peer < 0 { return }
+        if d.active.is_empty() && d.releases.is_empty() { break }
+    }
+    d.incoming = packet
+}
+
+fn service_guest_fuse(mut d: GuestFuse, fds: [u64], start: u64) needs { Linux, std.sys.Clock } {
+    let deadline = fuse_deadline(d)
+    if deadline != 0 && std.sys.Clock.now() >= deadline { fuse_disconnect(mut d); return }
+    let i = d.files.len()
+    while i > 0 {
+        i = i - 1
+        if ready(fds[start + 1 + i]) {
+            let file = d.files.swap_remove(i) ?? { continue }
+            close(file.peer)
+            if !file.stale {
+                fuse_release_file(mut d, file)
+                fuse_forget_node(mut d, file.node)
+            }
+        }
+    }
+    if ready(fds[start]) {
+        try { fuse_service_packets(mut d, fds[start] >> 48)? } catch { std.os.Errno { .. } => fuse_disconnect(mut d) }
+    }
+}
+
+fn serve_guest_fuse(mut d: GuestFuse, r: Request, restricted: bool) -> bool
+    needs { Linux, std.sys.Fs, std.sys.Clock } {
+    let handled = try {
+        if r.nr == 165 || r.nr == 166 {
+            if restricted { fail std.os.Errno { code: 1 } }
+            fuse_mount(mut d, r)?
+            return true
+        }
+        if restricted { false }
+        else if !d.compat && (r.nr == 32 || r.nr == 33 || r.nr == 72 || r.nr == 292) {
+            fuse_dup(d, r)?
+        } else { fuse_dispatch_call(mut d, r)? }
+    } catch {
+        std.os.Errno { code } => { r.respond(0, code.to_u32()); true },
+    }
+    handled
+}
+
+test "guest mount notifications never delegate mount" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    let disabled = workload_filter(FilterConfig {})
+    let enabled = workload_filter(FilterConfig { guest_fuse: true, fuse_compat: true })
+    for nr in guest_fuse_calls() {
+        data.put_u32_le(0, nr)
+        assert evaluate(enabled, data)? == NOTIFY
+        if nr == 165 || nr == 166 { assert evaluate(disabled, data)? == EPERM }
+    }
+    let opts = fuse_options("rootmode=40000,fd=12,user_id=0,group_id=0,max_read=1048576,default_permissions")?
+    assert opts.slot == 12 && opts.permissions && opts.max_read == FUSE_BLOCK
+    for data in ["", "fd=-1", "fd=2,fd=1", "fd=2147483648", "notfd=5", "fd=3", "user_id=0,group_id=0,fd=3,extra"] {
+        assert (try fuse_options(data)).is_err()
+    }
+    assert fuse_under("/tmp/a", "/tmp/a/b") && !fuse_under("/tmp/a", "/tmp/ab")
+}
+
+test "guest FUSE messages preserve identities and bound error payloads" {
+    let raw = fuse_packet(1, 123, 99, 42, 43, 5, b"hi\0")
+    assert raw.len() == 43 && std.bytes.load_u32_le(raw, 0) == 43
+    assert std.bytes.load_u32_le(raw, 4) == 1
+    assert std.bytes.load_u64_le(raw, 8) == 123 && std.bytes.load_u64_le(raw, 16) == 99
+    assert std.bytes.load_u32_le(raw, 24) == 42 && std.bytes.load_u32_le(raw, 28) == 43
+    assert std.bytes.load_u32_le(raw, 32) == 5 && raw.view_range(40, 43) == b"hi\0"
+    let reply = std.bytes.Bytes.zeroed(16)
+    reply.put_u32_le(0, 16)
+    assert fuse_result(reply)? == 0
+    reply.put_u32_le(4, 0xfffffffe)
+    assert fuse_result(reply)? == 2
+    reply.put_u32_le(4, 1)
+    assert (try fuse_result(reply)).is_err()
+    reply.put_u32_le(4, 0xfffffffe)
+    reply.put_u32_le(0, 17)
+    assert (try fuse_result(reply)).is_err()
+    reply.push_byte(0)
+    assert (try fuse_result(reply)).is_err()
+    assert (try fuse_result(b"")).is_err()
+}
+
+test "guest FUSE directory records cannot inject path components or overrun a read" {
+    let entry = std.bytes.Bytes.zeroed(32)
+    entry.put_u64_le(8, 5)
+    entry.put_u32_le(16, 3)
+    entry.put_u32_le(20, 8)
+    entry.copy_from_slice(24, b"foo", 0, 3)
+    for legacy in [false, true] {
+        let out = std.bytes.Bytes.new()
+        assert fuse_entries(entry, legacy, mut out)? == 5
+        assert out.len() == 24 && std.bytes.load_u16_le(out, 16) == 24
+        assert out.view_of()[if legacy { 23u64 } else { 18u64 }] == 8
+    }
+    let out = std.bytes.Bytes.new()
+    entry.set(25, 47)
+    assert (try fuse_entries(entry, false, mut out)).is_err()
+    entry.put_u32_le(16, 300)
+    assert (try fuse_entries(entry, false, mut out)).is_err()
+    assert (try fuse_entries(b"bad", false, mut out)).is_err()
+}

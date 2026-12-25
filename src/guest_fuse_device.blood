@@ -1,0 +1,61 @@
+namespace bvisor
+
+// A waiting read is already sleeping in seccomp. Deliver the packet
+// straight to that reader without an intermediate send/peek/recv cycle.
+// Only consume a request once Linux accepts the notification response.
+priv fn fuse_copy_request(r: Request, data: [u8]) needs { Linux } fails { std.os.Errno } {
+    if r.nr == 0 {
+        if r.c < data.len() { fail std.os.Errno { code: 22 } }
+        if r.copy_out(r.b, data) != 0 { fail std.os.Errno { code: 14 } }
+    } else {
+        let call = FuseCall { r }
+        fuse_buffers(mut call, data.len())?
+        if call.size < data.len() { fail std.os.Errno { code: 22 } }
+        fuse_copy_buffers(call, data)?
+    }
+}
+
+fn fuse_deliver_waiter(mut d: GuestFuse, data: [u8]) -> bool needs { Linux } {
+    while d.readers.prepare() {
+        let r = d.readers.ready.pop() ?? { return false }
+        if !r.valid() { continue }
+        if fuse_cookie(r, r.a) != d.cookie { r.respond(0, 9); continue }
+        try {
+            fuse_copy_request(r, data)?
+            if r.complete(data.len(), 0) { return true }
+        } catch { std.os.Errno { code } => r.respond(0, code.to_u32()) }
+    }
+    false
+}
+
+// No waiting reader at send time. Leave the packet in the kernel's
+// queue so poll and epoll see actual readiness. Size before allocating.
+fn fuse_read_device(mut d: GuestFuse, r: Request, reader: i32) needs { Linux } fails { std.os.Errno } {
+    if d.target.is_empty() { fail std.os.Errno { code: 1 } }
+    if r.nr == 0 && r.c < 8192 { fail std.os.Errno { code: 22 } }
+    let head = [0u8]
+    let n = try { Linux.recv(reader, mut head, 0x62)?.to_u64() } catch {
+        std.os.Errno { code: 11 } => {
+            if (Linux.fcntl(reader, 3, 0)? & 0x800) != 0 { fail std.os.Errno { code: 11 } }
+            if d.readers.len() >= 64 {
+                d.readers.ready.retain { item => item.valid() }
+                d.readers.backlog.retain { item => item.valid() }
+                if d.readers.len() >= 64 { fail std.os.Errno { code: 11 } }
+            }
+            d.readers.push(r)
+            return
+        },
+        _ => ?,
+    }
+    if n < 40 || n > FUSE_REQUEST { fail std.os.Errno { code: 5 } }
+    let packet = std.bytes.Bytes.zeroed(n)
+    if Linux.recv(reader, mut packet.slice_mut(0, n), 0x62)?.to_u64() != n { fail std.os.Errno { code: 5 } }
+    fuse_copy_request(r, packet)?
+    // Dequeue before waking the guest. Otherwise a second poll can
+    // report the packet just returned, then block on an empty socket.
+    if Linux.recv(reader, mut head, 0x60)?.to_u64() != n { fail std.os.Errno { code: 5 } }
+    if !r.complete(n, 0) {
+        // Interrupted after the dequeue. Keep the original unique ID.
+        let _ = fuse_deliver_packet(mut d, 0, move packet)?
+    }
+}

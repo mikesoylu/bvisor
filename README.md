@@ -47,16 +47,38 @@ runb run --bundle ./my-oci-bundle demo
 
 ## Use with Docker
 
-On a Linux host with rootful Docker Engine and cgroup v2, [register the shim](ARCHITECTURE.md#docker-configuration) once. Docker keeps its default runtime.
+On Linux with cgroup v2, put the shim on the Docker service’s PATH.
 
 ```sh
 sudo install -m 0755 "$(command -v runb)" /usr/local/bin/runb
-sudo ln -s /usr/local/bin/runb /usr/local/bin/containerd-shim-runb-v1
-sudo /usr/local/bin/runb install --shim
-sudo systemctl reload docker
+sudo ln -sfn /usr/local/bin/runb /usr/local/bin/containerd-shim-runb-v1
+```
 
-docker run --rm --runtime=runb --network=none busybox:1.37 uname -r
+Choose the engine you use. `--default` makes runb the default for new containers on that engine. Omit it to [select runb per container](ARCHITECTURE.md#docker-configuration).
+
+**Rootful Docker**
+
+```sh
+sudo mkdir -p /etc/docker
+sudo /usr/local/bin/runb install --shim --default
+sudo systemctl reload docker
+```
+
+**Rootless Docker**
+
+```sh
+config="${XDG_CONFIG_HOME:-$HOME/.config}/docker"
+mkdir -p "$config"
+/usr/local/bin/runb install --shim --default --config_file "$config/daemon.json"
+systemctl --user reload docker
+```
+
+With runb as your default, try an interactive shell.
+
+```sh
+docker run --rm alpine uname -r
 # 6.1.0-bvisor
+docker run --rm -it alpine /bin/sh
 ```
 
 [Architecture](ARCHITECTURE.md) · [OCI walkthrough](ARCHITECTURE.md#oci-lifecycle) · [containerd](ARCHITECTURE.md#containerd-shim) · [Compatibility](COMPATIBILITY.md) · [Benchmarks](ARCHITECTURE.md#three-way-runtime-comparison)

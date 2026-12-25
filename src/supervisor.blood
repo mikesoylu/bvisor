@@ -15,6 +15,7 @@ struct Supervisor {
     check_memory: bool = false
     memlock: MemlockBudget = MemlockBudget {}
     shim_group: str = ""
+    shim_docker: bool = false
     shim_sandboxes: bool = false
     pod_memory: i32 = -1
     tracer: CloneTracer = CloneTracer {}
@@ -101,7 +102,7 @@ fn freeze(mut s: Supervisor) needs { Linux, std.sys.Clock, std.sys.Fs }
     fail Error { message: "timed out waiting for tasks to freeze" }
 }
 
-fn exec_process(init: Process, r: Control) -> Process fails { Error, std.json.Bad } {
+fn exec_process(init: Process, r: Control, docker: bool) -> Process fails { Error, std.json.Bad } {
     let p = if r.process.is_empty() {
         let process = init.clone()
         process.args = r.args.clone()
@@ -118,12 +119,14 @@ fn exec_process(init: Process, r: Control) -> Process fails { Error, std.json.Ba
     } else {
         ensure(r.args.is_empty(), "--process and a command are mutually exclusive")?
         ensure(r.cwd.is_empty() && r.user.is_empty() && r.env.is_empty(), "--process cannot be combined with --cwd, --env or --user")?
-        process_fields(std.json.Cursor.new(r.process))?
+        process_fields(std.json.Cursor.new(r.process), init.apparmorProfile == .Some("docker-default"))?
         std.json.decode<Process>(r.process)?
     }
-    validate_process(p)?
+    validate_process(p, docker)?
     ensure(p.terminal == r.terminal, "exec terminal requires --console-socket and vice versa")?
-    ensure(p.user.uid == init.user.uid && p.user.gid == init.user.gid, "exec requires the mapped uid and gid")?
+    if !docker {
+        ensure(p.user.uid == init.user.uid && p.user.gid == init.user.gid, "exec requires the mapped uid and gid")?
+    }
     p
 }
 
@@ -186,7 +189,7 @@ fn handle(mut s: Supervisor, fd: i32, r: Control, fds: Vec<i32>) -> bool
         },
         "strace" => {
             ensure(s.kernel.trace, "stderr was detached, start with --strace or use trace create")?
-            s.kernel.trace_filter = strace_filter(r.path, s.tracer.backend)?
+            s.kernel.trace_filter = strace_filter(r.path, s.tracer.backend, s.kernel.fuse.enabled)?
         },
         "trace-delete" => remove_trace(mut s.kernel.sessions, r.path)?,
         "network-pause" | "network-resume" => external_network(mut s, r.op == "network-pause")?,
@@ -212,15 +215,18 @@ fn handle(mut s: Supervisor, fd: i32, r: Control, fds: Vec<i32>) -> bool
             ensure(!s.record.infrastructure, "sandbox has no root container")?
             ensure(status == "running", "cannot exec in a $status container")?
             ensure(fds.len() == 3 + r.targets.len(), "exec descriptor count mismatch")?
-            let p = exec_process(s.config.process, r)?
+            let p = exec_process(s.config.process, r, s.shim_docker)?
             s.memlock.exec_limit(mut p)?
             s.tracer.only_init = false
             let files = Files { netlink: s.kernel.routes.enabled(), inherited: s.inherited, new_pidns: r.new_pidns,
+                guest_fuse: s.kernel.fuse.enabled,
+                docker: s.shim_docker,
                 device_dir: s.device_dir, thp_disable: s.kernel.thp_disable,
                 fds: fds.clone(), launch_mask: s.tracer.mask.clone(),
                 targets: r.targets.clone(), exec_path: r.exec_path.clone(), trace_nested: s.tracer.signals >= 0 }
             let t = spawn_task("${s.dir}/fs", s.config, p, s.group, files, s.filter)?
             errdefer { terminate(t.runner); release(t) }
+            if files.docker && p.terminal { provision_console("${s.dir}/fs", s.kernel.devpts, t, files, p.consoleSize)? }
             ready_task(mut t, s.config, files)?
             start_task(mut t, s.kernel.launch)?
             s.tracer.grants.start(t.pid, p)
@@ -269,7 +275,7 @@ fn handle(mut s: Supervisor, fd: i32, r: Control, fds: Vec<i32>) -> bool
         "update" => {
             let doc = std.json.Cursor.new(r.process)
             let limits = if s.shim_group.is_empty() { parse_limits(doc)? }
-                else { task_resources(doc, .Some(s.config.linux.device_access))? }
+                else { task_resources(doc, .Some(s.config.linux.device_access), s.shim_docker)? }
             s.memlock.check_update(limits.pids, limits.memory)?
             if limits.check_memory.is_none() { limits.check_memory = .Some(s.check_memory) }
             apply_limits(s.group, limits)?
@@ -280,6 +286,8 @@ fn handle(mut s: Supervisor, fd: i32, r: Control, fds: Vec<i32>) -> bool
         "checkpoint" => {
             ensure(fds.len() == 1, "missing process image descriptor")?
             errdefer finish_notices(mut s.kernel.notices, "error\n")
+            ensure(s.kernel.fuse.peer < 0 && s.kernel.fuse.target.is_empty() && s.kernel.fuse.files.is_empty(),
+                "checkpoint requires unmounted guest FUSE devices and closed handles")?
             checkpoint_process(mut s, fds[0], fd, r)?
             finish_notices(mut s.kernel.notices, if r.leave_running { "resume\n" } else { "" })
             complete_wait(mut s.waiters, WAIT_PROCESS, result)
@@ -444,7 +452,7 @@ priv fn simple_wait(s: Supervisor) -> bool {
     for q in s.kernel.io_rings { if q.needs_service() { return false } }
     for q in s.kernel.aio { if !q.waiting.is_empty() || !q.polls.is_empty() { return false } }
     s.pending.is_empty() && s.exporter.fd < 0 && s.ports.bindings.is_empty() &&
-        s.kernel.peer_waiting.is_empty() &&
+        s.kernel.peer_waiting.is_empty() && s.kernel.fuse.peer < 0 && s.kernel.fuse.files.is_empty() &&
         s.kernel.sems.sets.is_empty() &&
         s.kernel.routes.sockets.is_empty() && s.kernel.routes.waiting.is_empty() &&
         !s.tracer.more && s.tracer.reaped.is_empty()
@@ -492,7 +500,7 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
         fds.push(s.kernel.completions.to_u64())
         let workers = fds.len()
         if s.proxy_pidfd >= 0 { fds.push(watch(s.proxy_pidfd)) }
-        else { fds.push(s.kernel.broker.to_u64()) }
+        else if s.kernel.broker >= 0 { fds.push(s.kernel.broker.to_u64()) }
         for relay in s.relays { fds.push(relay.channel.to_u64()) }
         let watchdog = fds.len()
         if s.watchdog >= 0 { fds.push(watch(s.watchdog)) }
@@ -525,6 +533,8 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
         if s.diagnostics.signals >= 0 { fds.push(watch(s.diagnostics.signals)) }
         let tracing = fds.len()
         if s.tracer.signals >= 0 { fds.push(watch(s.tracer.signals)) }
+        let fuse = fds.len()
+        timeout = watch_guest_fuse(s.kernel.fuse, mut fds, timeout)
         let routes = fds.len()
         if !s.kernel.routes.sockets.is_empty() || !s.kernel.routes.waiting.is_empty() {
             timeout = watch_routes(s.kernel.routes, mut fds, timeout)
@@ -551,6 +561,7 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
         }
         expire_aio(mut s.kernel.aio)
         if !s.ports.bindings.is_empty() { s.ports.service(fds, ports) }
+        if fuse < routes { service_guest_fuse(mut s.kernel.fuse, fds, fuse) }
         if routes < count { service_routes(mut s.kernel.routes, fds, routes) }
         if !s.events.clients.is_empty() {
             service_observers(mut s.events, s.record.state.id, fds, event_base)
@@ -648,6 +659,7 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
                 forget_aio(mut s.kernel.aio, fd)
                 forget_io_rings(mut s.kernel.io_rings, fd, s.kernel.completions)?
                 forget_routes(mut s.kernel.routes, fd)
+                forget_guest_fuse(mut s.kernel.fuse, fd)
                 forget_peer_waits(mut s.kernel.peer_waiting, fd)
                 let _ = s.kernel.restricted.remove(fd)
                 detach_listener(s.kernel.broker, fd)
@@ -698,7 +710,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     if o.core_tags { tag_supervisor()? }
     if o.command != "create" && !o.detach { let _ = Linux.prctl(1, 9, 0, 0, 0)? }
     check_memory_api()?
-    prepare_groups(o.require_empty_groups)?
+    prepare_groups(o.require_empty_groups || o.shim_docker)?
     ensure(mapping_allowed(c.linux.uidMappings, Linux.uid(), c.process.user.uid), "expected one uid mapping to caller")?
     ensure(mapping_allowed(c.linux.gidMappings, Linux.gid(), c.process.user.gid), "expected one gid mapping to caller")?
     let filter = compile_profile(c.linux.seccomp)?
@@ -735,7 +747,9 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     if o.diagnostics.references != "disabled" {
         kernel.audit = RefAudit { fd: o.diagnostics.fd, trace: o.diagnostics.references == "log-traces" }
     }
-    if o.trace || !o.trace_calls.is_empty() { kernel.trace_filter = strace_filter(o.trace_calls, o.backend)? }
+    if o.trace || !o.trace_calls.is_empty() {
+        kernel.trace_filter = strace_filter(o.trace_calls, o.backend, o.guest_fuse)?
+    }
     if m.owner >= 0 { kernel.boot = m.boot }
     kernel.queues = QueueDomain { uid: c.process.user.uid, gid: c.process.user.gid, shared: !sandbox.is_empty() }
     if !kernel.queues.shared && !c.linux.sysctl.is_empty() {
@@ -743,7 +757,8 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         kernel.queues.limits = ipc.0
         kernel.sems.limits = ipc.1
     }
-    let group = if o.systemd { systemd_group(c.linux.cgroupsPath)? }
+    let docker_scope = o.shim_docker && !c.linux.cgroupsPath.is_empty()
+    let group = if o.systemd || docker_scope { systemd_group(c.linux.cgroupsPath, o)? }
         else if o.ignore_cgroups { "" }
         else { cgroup_leaf(o.cgroup_root, c.linux.cgroupsPath)? }
     let identity = remember_group(lock, group)?
@@ -788,11 +803,12 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     if !o.execution.ports.is_empty() { ports = bind_ports(o.execution.ports, 0, PodIPv6 {})? }
     try {
         if m.owner < 0 {
-            isolate(c)?
+            isolate(c, o.shim_docker)?
             if kernel.queues.shared && !c.linux.sysctl.is_empty() { configure_shared_ipc(c.linux.sysctl)? }
         } else { join_sandbox(m)? }
     } catch {
         std.os.Errno { code } => fail Error { message: "namespace setup failed (errno $code), check user namespace support" },
+        _ => ?,
     }
     boot_trace.mark("namespaces configured")
     let pod_memory = if o.shim_shm.is_some() { stage_pod_memory(dir, m.owner >= 0, m.memory)? } else { -1 }
@@ -845,9 +861,11 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         kernel.filesystems = sync_domain(root, o, config, mounts)?
         restore_attributes(mut kernel.attrs, root, o.attribute_sources)?
     }
-    // FUSE already mediates the complete lower tree. Avoid a second
-    // worker and a descriptor transfer on every read-only open.
-    let broker = if o.directfs { start_broker(root, c, worker_plan)? } else { Broker { pid: -1, channel: -1 } }
+    // A fixed-identity worker cannot perform access checks for Docker
+    // processes that switch users. Keep those opens in the caller's
+    // mounted tree under its current credentials and Landlock rules.
+    let broker = if o.directfs && !o.shim_docker { start_broker(root, c, worker_plan)? }
+        else { Broker { pid: -1, channel: -1 } }
     defer stop_broker(broker)
     kernel.broker = broker.channel
     if o.netlink_diag {
@@ -891,7 +909,11 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     // credential calls from tracing and coverage selected at launch.
     let inline_ids = o.backend is .Systrap && !o.trace && o.coverage_fd < 0 &&
         o.startup_trace.is_none() && c.linux.seccomp.is_none() && Linux.prctl(21, 0, 0, 0, 0)? == 0
+    let fuse_compat = o.guest_fuse && (o.fuse_compat || fuse_small_table(config.process, host_limits)?)
+    kernel.fuse = GuestFuse { enabled: o.guest_fuse, compat: fuse_compat, uid: kernel.queues.uid, gid: kernel.queues.gid }
     filter.base = workload_filter(FilterConfig { install_flags: filter.install_flags, images: kernel.image_device != 0,
+        docker: o.shim_docker,
+        guest_fuse: o.guest_fuse, fuse_compat,
         lock_memory: memlock.hard != 0,
         fixed_ids: if inline_ids { .Some((kernel.queues.uid, kernel.queues.gid)) } else { .None },
         trace_io, trace_calls,
@@ -904,7 +926,9 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         setup: if resume.stack.is_some() { resume.setup } else { 0 } })
     let state = State { id: id.clone(), status: "creating", pid: 0, bundle: o.bundle.clone(), annotations: c.annotations.clone() }
     let files = Files {
+        docker: o.shim_docker,
         device_dir: guard.dir, netlink: kernel.routes.enabled(), inherited: host_limits,
+        guest_fuse: o.guest_fuse,
         thp_disable: kernel.thp_disable,
         fds: inherited(o, [0, 1, 2]), targets: o.targets.clone(), exec_path: o.exec_path.clone(),
         infrastructure: o.infrastructure, startup, state: .Some(state.clone()),
@@ -943,6 +967,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     kernel.init_pid = task.pid
     task.peer_signals = o.peer_signals
     errdefer terminate(task.runner)
+    if files.saved_task.is_some() { task.restore_traps = restore_traps(filter.base)? }
     while next < config.mounts.len() {
         ensure(readable(task.gate, 10000), "timed out waiting for procfs")?
         let result = recv(task.gate)?
@@ -960,6 +985,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         }
         send(task.gate, "ok")?
     }
+    if files.docker && c.process.terminal { provision_console(root, kernel.devpts, task, files, c.process.consoleSize)? }
     ready_task(mut task, c, files)?
     // No gate opens on a failed transition. The normal error path
     // terminates the blocked loader and removes the leaf.
@@ -981,7 +1007,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     // Only anonymous page replay still needs the sealed image. In
     // deferred shim restores the pending Resume owns it until Start.
     if resume.plan.anonymous.is_empty() { close(resume.fd); resume.fd = -1 }
-    let direct_net = if o.directfs { pivot_broker(broker, worker_plan)? } else { -1 }
+    let direct_net = if broker.channel >= 0 { pivot_broker(broker, worker_plan)? } else { -1 }
     defer close(direct_net)
     let worker = if o.directfs { broker.pid } else { proxy.pid }
     let worker_net = if o.directfs { direct_net } else { proxy.worker_net }
@@ -1001,7 +1027,10 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     // Retain KILL, SETPCAP, SYS_PTRACE and SYS_ADMIN in the private
     // user namespace for exec setup and supervision. In particular the
     // supervisor has no DAC override when opening ordinary guest files.
-    let _ = Linux.caps([0x20080522, 0], [0x280120, 0x280120, 0, 0, 0, 0])?
+    // Docker exec stubs can install only the container's requested
+    // capabilities and identities in its private user namespace.
+    let permitted = if o.shim_docker { SUPERVISOR_CAPS | DOCKER_SETUP_CAPS | docker_caps(c.process) } else { SUPERVISOR_CAPS }
+    let _ = Linux.caps([0x20080522, 0], [SUPERVISOR_CAPS, permitted, 0, 0, 0, 0])?
     if o.directfs && c.root.readonly && c.root.path != "/" {
         kernel.root_fd = open(root, O_PATH | DIRECTORY | NOFOLLOW, 0)?
     }
@@ -1067,7 +1096,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         control_grace: o.control_grace,
         tar_nanos: o.tar_nanos,
         check_memory: limits.check_memory ?? false, memlock,
-        shim_group: o.shim_group.clone(), shim_sandboxes: o.shim_sandboxes, pod_memory,
+        shim_group: o.shim_group.clone(), shim_sandboxes: o.shim_sandboxes, shim_docker: o.shim_docker, pod_memory,
         tracer,
         dir: dir.clone(), group: group.clone(), record: rec, config, kernel, listener, filter, owners,
         pending_resume: if deferred { .Some(resume) } else { .None }, ports,

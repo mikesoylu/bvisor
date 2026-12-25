@@ -41,7 +41,7 @@ For example, `./runb bwrap --ro-bind / / --ro-bind "$PWD" /project -- pwd` print
 
 ### Release channels
 
-The [release workflow](.github/workflows/release.yml) builds the Linux amd64 binary with Blood 0.0.19. It tests the package and installer before publishing `runb-linux-amd64` and `runb-linux-amd64.sha256`. A push to `main` publishes a stable release tagged `main-<full commit SHA>`. A push to `dev` publishes a GitHub prerelease tagged `dev-<full commit SHA>`. A superseded build cannot promote itself over a newer branch head. To identify an installed build, use `runb --version`.
+The [release workflow](.github/workflows/release.yml) runs on pushes to `main` or `dev` that change files under `src/` or the root `Makefile`. It tests the package and installer, builds the Linux amd64 binary with Blood 0.0.19, and publishes `runb-linux-amd64` and `runb-linux-amd64.sha256`. Builds from `main` get a stable `main-<full commit SHA>` release. Builds from `dev` get a `dev-<full commit SHA>` prerelease. A later push that changes those build inputs supersedes a pending release. Documentation-only pushes leave it running. Use `runb --version` to identify an installed build.
 
 The [installer](install.sh) puts `runb` in `$HOME/.local/bin` by default. To inspect it first or change the destination, use the following commands.
 
@@ -67,6 +67,54 @@ Use `./runb --host-settings=check do true` to [check this host](src/host_setting
 `--enable-core-tags` requests [Linux core scheduling](https://docs.kernel.org/admin-guide/hw-vuln/core-scheduling.html) for the new supervisor and its descendants. The supervisor creates a fresh cookie and verifies it before starting workers or guest tasks. An unavailable kernel feature or a failed verification stops launch. This option is off by default. Core scheduling can add overhead and provides only partial protection against cross-thread side channels.
 
 `./runb mitigate --dryrun` reads the kernel's [MDS status](https://docs.kernel.org/admin-guide/hw-vuln/mds.html) and reports the proposed change to simultaneous multithreading (SMT). Add `--reverse` to preview enabling SMT. **Without `--dryrun`, the command can change CPU availability and security settings for the entire host.** It requires root for changes and verifies the [sysfs control](https://github.com/torvalds/linux/blob/v6.12/Documentation/ABI/testing/sysfs-devices-system-cpu#L492-L513) afterward. Container launch never runs this command. Tests exercise only the decision logic and dry runs. The values a virtual machine reports can differ from the physical host.
+
+### Guest FUSE
+
+Guest FUSE is enabled by default. The [Blood client](src/guest_fuse.blood) implements the [Linux FUSE protocol](https://www.kernel.org/doc/html/latest/filesystems/fuse/fuse.html) over a private packet queue. One daemon per supervisor can open `/dev/fuse` and mount `fuse` or `fuse.<subtype>` on an empty directory it owns below `/tmp/` or `/mnt/`. The host can lack `/dev/fuse` entirely. Use `--fuse=false` to disable the device, including through [Docker configuration](#docker-configuration).
+
+The [default filter](src/guest_fuse_fds.blood) sends descriptor I/O to the supervisor only for slots 512 through 1023. Linux handles reads, writes and closes outside that range even while a filesystem is mounted. Tracing, proc directory emulation and image statistics can independently request notifications. Path operations such as `mkdir`, `rename` and `unlink` still notify. `mount` and `umount2` never reach the host mount implementation.
+
+The supervisor looks for an unused slot within the caller’s current file limit. An ordinary descriptor in this range still works. The supervisor checks the socket cookie on a pinned description before treating it as a FUSE handle. `dup`, `F_DUPFD`, `F_DUPFD_CLOEXEC` and `fork` preserve shared file offsets. A full range returns `EMFILE`. If the initial descriptor limit is below 1024, the runtime automatically selects compatibility mode.
+
+Use **`--fuse=compat`** for shell redirection of FUSE files, sending open files over Unix sockets, concurrent allocation near the descriptor limit or programs that need arbitrary descriptor numbers. It uses kernel-selected slots and intercepts descriptor I/O across the table. In default mode `dup2` and `dup3` of a virtual file outside the range return `EOPNOTSUPP`. A file received outside it by `SCM_RIGHTS` cannot be used for data I/O. The daemon’s packet endpoint can still be handed to a mount helper. See [placement limits](SECURITY.md#guest-fuse).
+
+For a quick check, run `./runb do /bin/sh -ec 'test -c /dev/fuse; exec 3<>/dev/fuse; echo ready'`. To exercise JuiceFS with a disposable S3 server, put `juicefs`, `fusermount3`, `rclone` and the usual Linux command-line tools on PATH, then run the following from the repository.
+
+```sh
+make build
+bash tests/juicefs.sh
+bash tests/juicefs.sh --benchmark
+python3 -B tests/fuse_overhead.py --mounted
+./runb do python3 -ISB - --stress < tests/guest_fuse.py
+```
+
+The [test](tests/juicefs.sh) creates private user, mount, network and PID namespaces. It hides the host FUSE device, serves S3 on isolated loopback and formats a temporary JuiceFS volume using SQLite metadata. Only the test network is available to `--network=host` here. JuiceFS runs inside the sandbox with its disk cache disabled. The first guest creates, syncs, renames and reads a file, verifies symlink handling, permissions, timestamps, append and concurrent positional reads, then unmounts. A second guest starts a fresh daemon and verifies the entire file. The default payload is 10 MiB plus three bytes. The benchmark uses 128 MiB and five additional fresh mounts. Each timed interval covers opening the file, reading it and computing SHA-256 inside the guest. Launch and mount time are excluded. To compare two builds against the same data, set `RUNB_BASELINE=/path/to/older/runb` for `--benchmark`. The benchmark alternates the order of five pairs. The [ordinary I/O benchmark](tests/fuse_overhead.py) also accepts `--baseline`. Add `--mounted` to include a third condition with an idle guest mount. The test completes a FUSE attribute request before timing ordinary I/O.
+
+On 2026-12-25, reading and hashing **128 MiB on guest JuiceFS** took **0.895 s** at the median with the new default, compared with 1.171 s for the previous build with `--fuse` enabled. That is a 23.6% reduction in elapsed time. Five alternating pairs used JuiceFS 1.4.2, the same SQLite volume and a loopback S3 server running rclone 1.76.1. Times ranged from 0.810 to 0.947 s for the new build and 0.955 to 1.292 s for the previous one. All ten SHA-256 digests matched. The host FUSE device was hidden. The local release binaries had SHA-256 prefixes `bb3a851d` (previous) and `43191d59` (new).
+
+The [ordinary I/O benchmark](tests/fuse_overhead.py) compares the previous and new release builds on the same Linux/amd64 host. Each cell shows the median time per iteration over 15 runs of 4,096 iterations in Python, excluding interpreter startup. Reads use `/dev/zero`, writes and open/close use `/dev/null`, and stat uses `/bin/sh`. The previous build required `--fuse` to enable the device. The mounted columns use an idle guest daemon. None of the timed files lives on the mount.
+
+| Operation | Previous, enabled | Previous, mounted | New, disabled | New default | New, mounted |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 KiB read | 7.90 µs | 15.67 µs | 1.30 µs | 1.19 µs | 1.27 µs |
+| 4 KiB write | 7.81 µs | 15.34 µs | 1.02 µs | 1.00 µs | 1.03 µs |
+| 4 KiB readv | 8.58 µs | 15.43 µs | 1.32 µs | 1.27 µs | 1.29 µs |
+| 4 KiB writev | 7.64 µs | 15.84 µs | 1.11 µs | 1.18 µs | 1.20 µs |
+| 128 KiB readv | 17.42 µs | 23.16 µs | 9.05 µs | 8.66 µs | 8.69 µs |
+| stat | 12.76 µs | 13.10 µs | 12.71 µs | 12.66 µs | 13.26 µs |
+| open and close | 21.45 µs | 30.57 µs | 14.63 µs | 15.11 µs | 15.24 µs |
+
+Small differences vary between runs. The descriptor check still runs in the kernel. The [coverage test](tests/integration.py) verifies that ordinary positional and vectored transfers bypass the supervisor during a live mount and reach it in compatibility mode.
+
+On the same host, `runb do /bin/true` took 16.11 ms with the new default, 17.10 ms with `--fuse=false`, and 17.48 ms with the previous default. These are medians of 32 launches per mode after four warmups, including startup and teardown. Both binaries and the state directory were on the same tmpfs.
+
+For a filesystem already mounted on the host, use `runb do --volume /mnt/juicefs:/data /bin/ls /data`. This read-only bind is the setup used for the [three-runtime comparison](#three-way-runtime-comparison). Add `:rw` only when the guest should modify the host mount.
+
+The [device](src/guest_fuse_device.blood) advertises [FUSE 7.31](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/fuse.h). The supervisor handles [lookups, create, rename, unlink, directories and symlinks](src/guest_fuse_walk.blood), [stat, statx, chmod, utimensat and filesystem statistics](src/guest_fuse_stat.blood) and [file I/O](src/guest_fuse_io.blood) including positional and vectored reads and writes, seek, truncate, append, flush and fsync. Use `fsync` to detect writeback errors. `close` releases the guest descriptor even if the daemon rejects `FLUSH`.
+
+The [scheduler](src/guest_fuse_ops.blood) allows 16 independent reads or metadata queries in flight. Replies match by request ID. Sequential reads through duplicates share an offset. Writes and namespace changes wait for earlier requests. The negotiated transfer limit is at most 128 KiB per request. The supervisor accepts 64 outstanding calls and tracks 256 open file descriptions. A full request queue returns `EAGAIN`. A daemon that stalls an active request for 30 seconds is disconnected. Unmount the disconnected tree before starting a replacement. Old file descriptors remain disconnected. The [stress test](tests/guest_fuse.py) exercises backpressure and intentionally waits for that timeout.
+
+Use a dedicated private mountpoint and absolute UTF-8 paths. Symlinks can resolve within the same virtual tree, with a limit of 40 links. Cross-mount links return `EXDEV`. This experimental subset lacks virtual mount table entries, general `chdir` into the tree, hard links, ownership changes, file-backed `mmap`, execution, xattrs, locking, splice, device cloning and checkpointing of active connections. Other operations and unrecognized aliases can see the underlying directory. Keep sensitive files outside it. See the [security model](SECURITY.md#guest-fuse).
 
 ### Serving files through a Blood worker
 
@@ -299,7 +347,9 @@ With `--character-device-policy=emulated-only`, [device binds](src/device_binds.
 
 ### Docker configuration
 
-Follow the [Docker quickstart](README.md#use-with-docker) to register `runb` as an optional runtime. Docker sends tasks to the native containerd shim using `runtimeType: io.containerd.runb.v1`. Put the root-owned `runb` binary and its `containerd-shim-runb-v1` symlink on the containerd service's PATH. A systemd service with a writable cgroup v2 directory can create a private leaf for each task. If containerd runs at the hierarchy root, configure a writable delegated parent using `BVISOR_SHIM_CGROUP_ROOT` in the service environment.
+The [Docker quickstart](README.md#use-with-docker) shows how to make `runb` the default for either the system daemon or a [rootless Docker daemon](https://docs.docker.com/engine/security/rootless/). Docker sends tasks to the native containerd shim using `runtimeType: io.containerd.runb.v1`. Put the root-owned `runb` binary and its `containerd-shim-runb-v1` symlink on the containerd service's PATH.
+
+When Docker uses its systemd cgroup driver, the shim requests a [delegated scope](https://systemd.io/CGROUP_DELEGATION/) for each container under `system.slice` for rootful Docker or the user manager’s `app.slice` for rootless Docker. The `guest` leaf supports launch limits, `docker stats` and `docker update` even for containers started without limits. The cgroupfs driver uses the existing delegation. Set `BVISOR_SHIM_CGROUP_ROOT` in containerd’s environment to select an explicit writable parent instead.
 
 The [Docker helpers](src/docker.blood) edit the [daemon runtime configuration](https://docs.docker.com/reference/cli/dockerd/#configure-runtimes-using-daemonjson). To preview the change with a temporary file, run the following commands.
 
@@ -310,11 +360,52 @@ cat "$config"
 ./runb uninstall --config_file "$config" runb
 ```
 
-The default path is `/etc/docker/daemon.json`. Its parent directory must exist. An existing, different entry requires `--clobber`. The command preserves unrelated values and writes atomically. Reload Docker after changing the live file. To remove the registration, run `sudo /usr/local/bin/runb uninstall runb` and reload Docker. Without `--shim`, the helper writes a legacy path and runtime arguments for clients that invoke the OCI binary directly.
+The default path is `/etc/docker/daemon.json`. For rootless Docker, pass `--config_file "${XDG_CONFIG_HOME:-$HOME/.config}/docker/daemon.json"` to both commands as the daemon user. The parent directory must exist. An existing, different runtime entry requires `--clobber`. The command preserves unrelated values and writes atomically. Reload the selected daemon after changing the live file.
 
-Use trusted images and `--network=none`. The [Docker entry point](src/docker_shim.blood) checks the `moby` namespace, full task ID, cgroup path and [daemon hook](SECURITY.md). It supports the default Docker cgroup path conventions. A custom cgroup parent, additional OCI hooks, nonstandard daemon paths and alternate networking setups can fail. Docker Desktop, rootless Docker and bridge networking are unverified.
+With `install --shim`, select the runtime explicitly with `docker run --rm -it --runtime=runb alpine /bin/sh`. Adding `--default` sets `default-runtime` to the registered name. You can still use `--runtime=runc` for workloads that require it. Change or remove `default-runtime` before uninstalling its runtime. Without `--shim`, the helper writes a legacy path and runtime arguments for clients that invoke the OCI binary directly.
 
-The [Docker Engine test](tests/docker_engine.py) boots a diskless VM with no network adapter. It uses Docker Engine 26.1.5, containerd 1.7.24, cgroupfs, the vfs storage driver and Docker's default seccomp profile. It imports a local BusyBox image, checks the guest kernel release, PID 1, a nonzero exit status and container removal. To reproduce it, put trusted Linux amd64 binaries for `docker`, `dockerd`, `containerd`, `containerd-shim-runc-v2` and `runc` on PATH. Install QEMU, GNU cpio and static BusyBox, then run `python3 -B tests/docker_engine.py --kernel /path/to/vmlinuz --busybox /path/to/busybox`. The test never contacts the host daemon.
+Docker resolves users and supplementary groups from the image. The [Docker credential setup](src/credentials.blood) maps IDs 0 through 65535 relative to the engine's user namespace. [RootlessKit](https://docs.docker.com/engine/security/rootless/) supplies the login user and subordinate ranges. The shim rejects IDs outside this range and explicit remapping. Both init and `docker exec -u` select real Linux credentials. Ordinary file opens use the calling task's identity under Landlock, including after switching users.
+
+For UID 0, the runtime keeps a [subset of Docker's default capabilities](SECURITY.md#docker-credentials) in the container's own user namespace. For example, Debian APT can change directory ownership and drop to `_apt` for downloads. `--cap-drop=ALL` removes these privileges. The shim still sets no-new-privileges, applies the OCI seccomp filter and loads [Docker's default AppArmor profile](https://docs.docker.com/engine/security/apparmor/) when requested. Custom profiles and explicit `unconfined` requests are rejected. Raw sockets remain blocked, so Alpine’s BusyBox `ping` fails even when HTTP and HTTPS work.
+
+For interactive Docker tasks the supervisor allocates the [PTY](src/console.blood) on the guest's private devpts mount. The shim receives the master and relays input, output and resize requests. Each interactive exec gets a separate PTY. The shell sees its own slave under `/dev/pts`, and `/dev/console` stays bound to the init terminal.
+
+The standard shim includes [guest FUSE](#guest-fuse). To disable it for selected containers, register a second runtime with the same shim.
+
+```sh
+sudo /usr/local/bin/runb install --shim --runtime=runb-no-fuse --fuse=false
+sudo systemctl reload docker
+docker run --rm --runtime=runb-no-fuse --network=none busybox:1.37 sh -ec 'test ! -e /dev/fuse'
+```
+
+The equivalent entries in `daemon.json` use [Docker shim options](https://docs.docker.com/reference/cli/dockerd/#configure-runtimes-using-daemonjson). The [shim](src/docker_shim.blood) accepts the empty profiles `io.containerd.runb.v1.NoFuse`, `io.containerd.runb.v1.FuseCompat` and `io.containerd.runb.v1.Fuse`. These correspond to `--fuse=false`, `--fuse=compat` and `--fuse=true` in path-based `runtimeArgs`.
+
+```json
+{
+  "runtimes": {
+    "runb": {"runtimeType": "io.containerd.runb.v1"},
+    "runb-no-fuse": {
+      "runtimeType": "io.containerd.runb.v1",
+      "options": {"TypeUrl": "io.containerd.runb.v1.NoFuse"}
+    }
+  }
+}
+```
+
+The device check works with Docker's default profile. To **mount** a filesystem, the container's [seccomp profile](https://docs.docker.com/engine/security/seccomp/) must also allow `mount` and `umount2`. Apply a workload-specific profile with `--security-opt seccomp=/path/to/profile.json` and keep the rest of the restrictions. The supervisor handles both calls in Blood. The [offline Docker test](tests/docker_engine.py) reads a file from a minimal guest daemon with `--cap-drop=ALL`. No `--privileged`, `--cap-add=SYS_ADMIN` or `--device=/dev/fuse` is needed. The runtime option grants no networking or storage credentials.
+
+Use trusted images. The [Docker entry point](src/docker_shim.blood) checks the `moby` namespace, full task ID, cgroup path and [daemon hook](SECURITY.md). It accepts Docker's systemd and cgroupfs defaults. The rootless path supports the standard `user.slice` and `/run/user/<uid>/docker` without changing the daemon's cgroup parent, exec root or executable. A custom cgroup parent, additional OCI hooks, nonstandard daemon paths and alternate networking setups can fail. Both test engines resolved DNS and made outbound HTTP and HTTPS requests through Docker's default bridge. Both also served a TCP echo over a port published on the daemon host’s loopback interface. Docker Desktop remains unverified. Use `--network=none` for explicitly isolated workloads.
+
+The [Docker CLI test](tests/docker_cli.py) ran against separate rootful and rootless Docker Engine 26.1.5 daemons on Debian 13 with containerd 1.7.24, overlay2 and systemd cgroup v2. It compares group membership, non-root users and resource limits with runc. It exercises interactive Alpine init and exec, resizing, Ctrl-Z, foreground resume, Ctrl-C, group-based file access, a writable tmpfs on a read-only root, capability drops, AppArmor, PID enforcement and live resource updates. The optional Debian check installs curl in a disposable container and fetches the headers of Debian’s HTTPS mirror.
+
+Use a trusted local `alpine:latest` image, `runb` as the default and `runc` for comparison. The Debian check also needs a local `debian:trixie` image and network access. Select the matching Docker context or socket for each invocation.
+
+```sh
+python3 -B tests/docker_cli.py rootful --debian
+python3 -B tests/docker_cli.py rootless --debian
+```
+
+The [Docker Engine test](tests/docker_engine.py) boots a diskless VM with no network adapter. It uses Docker Engine 26.1.5, containerd 1.7.24, cgroupfs, the vfs storage driver and Docker's default seccomp profile. It registers runb as the default, imports a local BusyBox image and checks group membership for init and exec, the guest kernel release, PID 1, a nonzero exit status and container removal. It verifies that the default runtime exposes the virtual FUSE device and a second runtime registered with `--fuse=false` hides it. A BusyBox probe with a narrow seccomp allowlist and all capabilities dropped reads a file through the guest daemon and checks the FUSE request sequence. To reproduce it, put trusted Linux amd64 binaries for `docker`, `dockerd`, `containerd`, `containerd-shim-runc-v2` and `runc` on PATH. Install QEMU, GNU cpio and static BusyBox, then run `python3 -B tests/docker_engine.py --kernel /path/to/vmlinuz --busybox /path/to/busybox`. The test never contacts the host daemon.
 
 ### containerd shim
 
@@ -444,9 +535,9 @@ The test starts a sandbox process and two members using the CRI plugin. It check
 ## How execution works
 
 1. The client validates the bundle and creates a locked state directory with a Unix control socket. The supervisor owns the lock through the final atomic state update. Controllers transfer descriptors with SCM_RIGHTS.
-2. The supervisor maps one UID and GID to the invoking user, sets up private namespaces and stages mounts. The filesystem and [completion notification](src/completion.blood) workers fork before the guest PID namespace is created. Init mounts a PID-only procfs for the workload and applies path restrictions. Each task pivots into the prepared root, detaches the old root, drops capabilities, sets no-new-privileges and installs a [Landlock filesystem policy](src/confinement.blood) and classic BPF syscall filter. The supervisor compiles the optional [OCI seccomp profile](src/policy.blood) once for init and exec. The `features` command lists supported actions, comparison operators and filter flags. [Each worker role](src/workers.blood) has a separate syscall allowlist.
+2. The supervisor maps one UID and GID for the standalone CLI or a bounded range for the [Docker shim](#docker-configuration), sets up private namespaces and stages mounts. The required workers fork before the guest PID namespace is created. Init mounts a PID-only procfs and applies path restrictions. Each task pivots into the prepared root, detaches the old root, applies its credential policy, sets no-new-privileges and installs a [Landlock filesystem policy](src/confinement.blood) and classic BPF syscall filter. The supervisor compiles the optional [OCI seccomp profile](src/policy.blood) once for init and exec. The `features` command lists supported actions, comparison operators and filter flags. [Each worker role](src/workers.blood) has a separate syscall allowlist.
 3. The event loop polls pidfds, worker connections, the control socket, cgroup notifications and seccomp listeners. Filter lifetimes extend across fork and exec. The supervisor handles notifications for 81 syscall numbers in the default configuration and 90 with guest Landlock and io_uring enabled. The latter count includes three exec and vfork notifications in notify mode. The ptrace platform handles these through tracing and adds three capability and UTS notifications. Both counts include `shutdown(SHUT_WR)` and isolated UDP `getsockopt` and `setsockopt` in `--network=none`. EROFS adds two for filesystem statistics. These cover opens, file metadata, link targets, extended attributes, access checks, guest filesystem synchronization, socket creation, [PTY controls](src/pty_control.blood), a record of thread, signal, interval timer and POSIX timer registrations for checkpoints, system identity, [single-ID credential operations and parent-death signals](src/credentials.blood), self pidfd duplication, same-process memory transfers, native AIO, [guest scheduling attributes](src/guest_schedule.blood), CPU and [NUMA](src/numa.blood) queries, [session keyrings](src/keyrings.blood), System V message queues and semaphores. `help syscalls` describes the base filter. Linux handles CPU scheduling, virtual memory, most file operations, signals, futexes, descriptor tables and other listed operations directly.
-4. For ordinary absolute read-only opens in direct mode the supervisor copies a pathname and checks that the request is live. On a read-only bundle it attempts a cached `O_PATH` lookup confined to the pinned root mount. A regular file hit lets the calling task finish the open under its own filesystem restrictions. A [bounded list of names](src/probe_cache.blood) lets repeated reads skip the probe. Linux resolves the path afresh and checks permissions on every open. Mount crossings and misses go to an unprivileged worker inside the guest root. It can inject explicit directory opens. For other names, it uses [`O_PATH`](https://man7.org/linux/man-pages/man2/open.2.html) and sends successful lookups and symlinks back to the guest for the actual open. This keeps the worker from waking [FIFO writers](https://man7.org/linux/man-pages/man7/fifo.7.html) or opening devices. Writes and most relative opens continue in Linux. When a relative filename contains characters absent from all synthetic names, the supervisor skips the lookup of the caller’s working directory or directory descriptor. With `--directfs=false`, the [proxy](src/proxy.blood) serves the configured lower filesystems through FUSE for both relative and absolute paths. The supervisor skips direct descriptor injection for these paths. Selected procfs and sysfs reads use sealed, non-executable memfds. Immutable endpoints such as the kernel version reuse sealed backing files, with a fresh file offset for each reader. Synthetic proc files support path metadata and access checks. Directory listings and alternate path resolution are incomplete.
+4. Outside Docker, for ordinary absolute read-only opens in direct mode the supervisor copies a pathname and checks that the request is live. On a read-only bundle it attempts a cached `O_PATH` lookup confined to the pinned root mount. A regular file hit lets the calling task finish the open under its own filesystem restrictions. A [bounded list of names](src/probe_cache.blood) lets repeated reads skip the probe. Linux resolves the path afresh and checks permissions on every open. Mount crossings and misses go to an unprivileged worker inside the guest root. It can inject explicit directory opens. For other names, it uses [`O_PATH`](https://man7.org/linux/man-pages/man2/open.2.html) and sends successful lookups and symlinks back to the guest for the actual open. This keeps the worker from waking [FIFO writers](https://man7.org/linux/man-pages/man7/fifo.7.html) or opening devices. Writes and most relative opens continue in Linux. When a relative filename contains characters absent from all synthetic names, the supervisor skips the lookup of the caller’s working directory or directory descriptor. With `--directfs=false`, the [proxy](src/proxy.blood) serves the configured lower filesystems through FUSE for both relative and absolute paths. The supervisor skips direct descriptor injection for these paths. Selected procfs and sysfs reads use sealed, non-executable memfds. Immutable endpoints such as the kernel version reuse sealed backing files, with a fresh file offset for each reader. Synthetic proc files support path metadata and access checks. Directory listings and alternate path resolution are incomplete.
 5. Standalone sandboxes have Blood implementations of [System V message queues](src/messages.blood) and [semaphores](src/semaphores.blood). Blocking operations remain in the event loop. The supervisor handles interrupted waits, timed operations, atomic batches, exit-time undo adjustments and IPC removal. Shared sandboxes use their Linux IPC namespace so processes served by different supervisors see the same objects. System V shared memory runs in Linux. The [procfs view](src/shm_proc.blood) reports `shmmax`, `shmall`, `shmmni` and a standalone `/proc/sysvipc/shm` table with guest PIDs.
 6. Guests can create ordinary files and FIFOs in writable guest trees. The runtime restricts `copy_file_range`, `splice`, `tee` and `sync_file_range` by flags. Linux performs the transfers on existing guest descriptors, preserving file offsets, access modes and file-size limits. The [supervisor](src/sync.blood) handles `sync` and `syncfs` for supported volatile filesystems. These calls cannot flush a host filesystem. Use `fsync` on the relevant file for persistent storage. Guest scheduling changes target the calling thread only. The [compatibility notes](COMPATIBILITY.md#syscall-behavior) list the supported selectors.
 7. Blood presents a single memory node, including `/sys/devices/system/node/node0`. Guests can set per-thread defaults and policies for mapped address ranges. These settings affect the reported policy only. They never move host pages. Empty session keyrings are private to each supervisor. Guests can create, join, describe and change permissions on them. The runtime provides no key payload storage.
@@ -721,7 +812,7 @@ The [shim](src/shim_events.blood) returns [containerd cgroups v2 metrics](https:
 
 ### User systemd scopes
 
-Use `./runb --systemd-cgroup do cat /proc/self/cgroup` on a unified cgroup v2 system with a running user manager. This [rootless implementation](src/systemd.blood) requests a [transient scope](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.systemd1.html) with delegation. It talks directly to the current user's manager. It never contacts the system manager or creates persistent unit files.
+Use `./runb --systemd-cgroup do cat /proc/self/cgroup` on a unified cgroup v2 system with a running user manager. This [standalone CLI mode](src/systemd.blood) requests a [transient scope](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.systemd1.html) with delegation. It talks directly to the current user's manager. It never contacts the system manager or creates persistent unit files.
 
 Omitting the OCI path selects an automatically named scope under `app.slice`. For a fixed name, use the three-part OCI convention. For example, `"cgroupsPath":"app.slice:worker:batch42"` selects `worker-batch42.scope`. The slice can be `app.slice`, `background.slice`, or empty for `app.slice`. An existing unit or a missing delegation fails launch. The flag conflicts with `--cgroup-root` and `--ignore-cgroups`.
 
@@ -1086,7 +1177,7 @@ Independently launched exec tasks, other socket types, guest Landlock restrictio
 See the [command and OCI field matrix](COMPATIBILITY.md) for individual behaviors.
 
 * This is a hybrid runtime. It has no complete userspace Linux kernel, independent virtual memory manager, full VFS, KVM platform or general process checkpoint/restore. Missing features include full CRI integration, hardware acceleration and parts of the runsc command and option set.
-* OCI parsing supports a subset of 1.x. Unsupported sections include arbitrary namespace joins, extra ID mappings, arbitrary host devices, security labels and arbitrary cgroup paths. The launch stub drops every Linux capability. A [virtual UTS grant](#guest-hostname-and-domain-name) is available in ptrace and systrap modes. For non-root callers, supplementary host groups can remain effective despite the single GID mapping. Unknown extension fields may be ignored. Do not rely on a successful launch as verification of an arbitrary OCI policy.
+* OCI parsing supports a subset of 1.x. Unsupported sections include arbitrary namespace joins, custom ID ranges, arbitrary host devices, custom security labels and arbitrary cgroup paths. Outside the Docker shim the launch stub drops every Linux capability. A [virtual UTS grant](#guest-hostname-and-domain-name) is available in ptrace and systrap modes. For non-root callers, supplementary host groups can remain effective despite the single GID mapping. Unknown extension fields may be ignored. Do not rely on a successful launch as verification of an arbitrary OCI policy.
 * The kernel version reported by the guest is synthetic. CPU, memory, task and procfs views are incomplete. Process accounting and statistics have different precision depending on delegated controllers. Untrusted callers, hostile images and adversarial guests are outside the tested use case.
 
 ## Verification
@@ -1370,7 +1461,7 @@ The `--split-gaps` option gives each child a different page in every interval. `
 
 ### Three-way runtime comparison
 
-The README reports the following [benchmark](tests/benchmark.py) from 2026-12-25 on Linux 6.12.113, x86-64, with four virtual CPUs. The runtimes were a local release build of bVisor 0.1.0, gVisor `runsc release-20261222.0` and upstream `runc 1.6.1`. The benchmark invokes each OCI runtime directly, without a Docker daemon or VM.
+The following [benchmark](tests/benchmark.py) ran on 2026-12-25 under Linux 6.12.113, x86-64, with four virtual CPUs. The runtimes were a local release build of bVisor 0.1.0, gVisor `runsc release-20261222.0` and upstream `runc 1.6.1`. The benchmark invokes each OCI runtime directly, without a Docker daemon or VM.
 
 ```sh
 make build
@@ -1390,6 +1481,11 @@ The Git case runs `git clone --quiet --no-local /source.git /tmp/checkout` insid
 | 1,024 shell file reads | 42.210 / 79.622 | 127.330 / 159.251 | 66.928 / 83.178 |
 | 4,096 shell file reads | 119.002 / 130.558 | 339.351 / 386.237 | 104.438 / 134.967 |
 | Local Git clone (128 MiB) | 2111.077 / 2498.064 | 6437.450 / 7925.456 | 2002.544 / 2413.786 |
+| Host-mounted JuiceFS read + SHA-256 (128 MiB) | 578.133 / 699.694 | 953.714 / 1316.492 | 599.832 / 753.217 |
+
+The JuiceFS case gives all three runtimes the same read-only file bind from a host-side JuiceFS 1.4.2 mount. A local rclone 1.76.1 S3 server and SQLite metadata backed the volume. The fixture contained 128 MiB of random data in 32 objects. The test remounted the volume with `--cache-size 0`, requested page-cache eviction before each run and verified every digest against a host reference. Kernel and server caches can still affect timing. These numbers measure local S3 and include container startup and teardown. The [guest daemon test](#guest-fuse) measures a separate path.
+
+To repeat the comparison with a 128 MiB file on an existing JuiceFS mount, add `--juicefs-file /mnt/juicefs/sample` to the benchmark command above. The driver checks the filesystem type and file size before timing.
 
 ### Measured wall time
 

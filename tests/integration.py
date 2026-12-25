@@ -19194,7 +19194,7 @@ for path in ["/proc", "/./proc", "//proc", "/tmp/../proc", "/proc/"]:
             self.call("exec", *flags, "test", "python3", "-ISB", "-c", code)
 
     def test_proc_root(self):
-        for opts, expected in (([], "Linux"), (["--proc-listings"], "supervisor"),
+        for opts, expected in (([], "conditional"), (["--fuse=false"], "Linux"), (["--proc-listings"], "supervisor"),
                                (["--override-procs=version"], "supervisor")):
             calls = self.call(*opts, "help", "syscalls")
             for nr, name in ((78, "getdents"), (217, "getdents64")):
@@ -22421,6 +22421,13 @@ os.write(1,b'diag restored\n')
         self.call("--netlink-route", "do", "python3", "-", stdin=source)
 
     def test_netlink_listener(self):
+        self.check_netlink_listener()
+
+    def test_guest_fuse_netlink_listener(self):
+        self.cmd.append("--fuse")
+        self.check_netlink_listener()
+
+    def check_netlink_listener(self):
         self.cmd.append("--netlink-route")
         c = self.configure("sleep", "60")
         c["hooks"] = {"startContainer": [{"path": "/bin/true", "args": ["true"], "timeout": 3}]}
@@ -23400,6 +23407,195 @@ with socket.socket(2, 2, 1) as ping:
             with conn:
                 self.assertEqual(conn.recv(5), b"hello")
 
+    def test_guest_fuse_parallel(self):
+        program = Path(__file__).with_name("guest_fuse.py").read_text()
+        log = self.dir / "fuse-audit.jsonl"
+        self.assertEqual(self.call("--fuse", "--panic-log", log, "--ref-leak-mode=log-traces",
+                                   "do", "python3", "-ISB", "-c", program),
+                         "parallel FUSE passed\n")
+        report, = map(json.loads, log.read_text().splitlines())
+        self.assertEqual(report["event"], "ref-check")
+        self.assertEqual((report["skipped"], report["suspected"]), (0, 0))
+        self.assertEqual(self.call("--fuse=compat", "do", "python3", "-ISB", "-c", program, "--compat"),
+                         "parallel FUSE passed\n")
+
+    def test_guest_fuse_descriptors(self):
+        self.call("do", "python3", "-ISB", "-c", r"""
+import errno, fcntl, os, resource, stat
+if resource.getrlimit(resource.RLIMIT_NOFILE)[0] < 1024:
+    assert os.open("/dev/fuse", os.O_RDWR) < 512
+    raise SystemExit
+source = os.open("/dev/zero", os.O_RDONLY)
+path = os.open("/bin/sh", os.O_PATH)
+for slot in (512, 1023):
+    os.dup2(path, slot)
+    os.dup2(source, slot + (1 if slot == 512 else -1))
+device = os.open("/dev/fuse", os.O_RDWR)
+assert 512 <= device < 1024 and not os.get_inheritable(device)
+target = 700 if device != 700 else 701
+os.dup2(path, target, inheritable=False)
+assert not os.get_inheritable(target)
+assert os.fstat(target).st_ino == os.fstat(path).st_ino
+os.dup2(source, target)
+assert os.get_inheritable(target) and os.read(target, 2) == bytes(2)
+os.dup2(target, target)
+try:
+    os.dup2(400, target)
+except OSError as exc:
+    assert exc.errno == errno.EBADF
+else:
+    raise AssertionError("invalid dup2 succeeded")
+assert os.read(target, 2) == bytes(2)
+for slot in (512, 1023):
+    assert os.fstat(slot).st_ino == os.fstat(path).st_ino
+    assert os.read(slot + (1 if slot == 512 else -1), 7) == bytes(7)
+for op in (fcntl.F_DUPFD, fcntl.F_DUPFD_CLOEXEC):
+    alias = fcntl.fcntl(device, op, 690)
+    assert 690 <= alias < 1024
+    assert os.get_inheritable(alias) == (op == fcntl.F_DUPFD)
+    assert stat.S_ISCHR(os.fstat(alias).st_mode)
+    os.close(alias)
+    os.dup2(source, alias)
+    assert os.read(alias, 4) == bytes(4)
+    os.close(alias)
+regular = os.dup(513)
+assert regular < 512 and os.read(regular, 4) == bytes(4)
+os.close(regular)
+for slot in range(512, 1024):
+    if slot != device:
+        os.dup2(source, slot)
+try:
+    os.dup(device)
+except OSError as exc:
+    assert exc.errno == errno.EMFILE, exc
+else:
+    raise AssertionError("overwrote a live descriptor")
+assert all(os.read(slot, 2) == bytes(2) for slot in range(512, 1024) if slot != device)
+os.close(device)
+""")
+        config = self.configure("python3", "-ISB", "-c",
+                                "import os; assert os.open('/dev/fuse', os.O_RDWR) < 96")
+        config["process"]["rlimits"] = [{"type": "RLIMIT_NOFILE", "soft": 96, "hard": 96}]
+        self.save(config)
+        self.call("run", "-b", self.bundle, "small")
+
+    def test_guest_fuse_launch(self):
+        for flags in ([], ["--netlink-route"]):
+            self.call("--fuse", *flags, "do", "/bin/true")
+            result = subprocess.run([*self.cmd, "--fuse", *flags, "do", "/bin/does-not-exist"],
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("guest setup/exec /bin/does-not-exist: errno 2", result.stderr)
+
+    def test_guest_fuse(self):
+        self.call("do", "/bin/sh", "-ec", "test -c /dev/fuse")
+        self.call("--fuse=false", "do", "/bin/sh", "-ec", "test ! -e /dev/fuse")
+        self.call("do", "python3", "-ISB", "-c", r"""
+import ctypes, errno, os, select, signal, stat, struct, threading
+libc = ctypes.CDLL(None, use_errno=True)
+path = b"/tmp/guest"
+os.mkdir(path)
+fd = os.open("/dev/fuse", os.O_RDWR)
+for st in os.stat("/dev/fuse"), os.fstat(fd):
+    assert stat.S_ISCHR(st.st_mode) and st.st_rdev == os.makedev(10, 229)
+def mount(target=path, kind=b"fuse.demo", slot=fd, flags=7):
+    opts = f"fd={slot},rootmode=40000,user_id=0,group_id=0".encode()
+    rc = libc.mount(b"demo", target, kind, flags, opts)
+    return ctypes.get_errno() if rc else 0
+def error(code, fn, *args):
+    try:
+        fn(*args)
+    except OSError as exc:
+        assert exc.errno == code, exc
+    else:
+        raise AssertionError(fn)
+error(errno.EPERM, os.read, fd, 8192)
+assert mount(kind=b"tmpfs") == errno.EPERM
+assert mount(flags=4096) == errno.EPERM
+assert mount(target=b"/proc") == errno.EPERM
+assert mount(slot=1) == errno.EBADF
+os.symlink(path, "/tmp/alias")
+assert mount(target=b"/tmp/alias") == errno.ELOOP
+with open("/tmp/guest/under", "w") as f:
+    f.write("lower")
+assert mount() == errno.ENOTEMPTY
+os.unlink("/tmp/guest/under")
+assert mount(flags=7 | 32768) == 0  # BusyBox sets MS_SILENT
+assert mount() == errno.EBUSY
+assert libc.umount2(b"/tmp", 0) < 0 and ctypes.get_errno() == errno.EPERM
+assert select.select([fd], [], [], 1)[0] == [fd]
+error(errno.EINVAL, os.read, fd, 1)
+def request(op):
+    data = os.read(fd, 131072)
+    length, got, unique, node = struct.unpack_from("<IIQQ", data)
+    assert length == len(data) and got == op and unique
+    return unique, node, data[40:]
+def reply(unique, data):
+    header = struct.pack("<IiQ", len(data)+16, 0, unique)
+    assert os.writev(fd, [header, data]) == len(data)+16
+unique, _, init = request(26)
+major, minor = struct.unpack_from("<II", init)
+assert (major, minor) == (7, 31)
+reply(unique, struct.pack("<IIIIHHI", 7, 31, 0, 0, 0, 0, 65536) + bytes(40))
+def interrupt(*args):
+    raise TimeoutError
+signal.signal(signal.SIGALRM, interrupt)
+signal.setitimer(signal.ITIMER_REAL, .03)
+try:
+    os.read(fd, 131072)
+    raise AssertionError("interrupted read returned")
+except TimeoutError:
+    pass
+error(errno.EROFS, os.open, path+b"/new", os.O_CREAT | os.O_WRONLY)
+result = []
+worker = threading.Thread(target=lambda: result.append(os.stat(path).st_ino))
+worker.start()
+unique, node, _ = request(3)
+assert node == 1
+attr = bytearray(104)
+struct.pack_into("<Q", attr, 16, 101)
+struct.pack_into("<II", attr, 76, 0o40755, 2)
+reply(unique+3, attr)
+reply(unique, attr)
+worker.join(1)
+assert result == [101], result
+assert libc.umount2(path, 0) == 0
+error(errno.ENODEV, os.read, fd, 131072)
+os.close(fd)
+for malformed in False, True:
+    fd = os.open("/dev/fuse", os.O_RDWR | os.O_NONBLOCK)
+    alias = os.dup(fd)
+    assert mount(slot=alias) == 0
+    os.close(alias)
+    unique, _, _ = request(26)
+    error(errno.EAGAIN, os.read, fd, 131072)
+    os.set_blocking(fd, True)
+    reply(unique, struct.pack("<IIIIHHI", 7, 31, 0, 0, 0, 0, 65536) + bytes(40))
+    failures = []
+    def waiting_client():
+        try:
+            os.stat(path)
+        except OSError as exc:
+            failures.append(exc.errno)
+    worker = threading.Thread(target=waiting_client)
+    worker.start()
+    unique, _, _ = request(3)
+    if malformed:
+        os.write(fd, struct.pack("<IiQ", 99, 0, unique))
+    else:
+        os.close(fd)
+    worker.join(1)
+    assert failures == [errno.ENOTCONN], failures
+    if malformed:
+        os.close(fd)
+    # A server failure cannot route retries to the covered directory.
+    error(errno.ENOTCONN, os.stat, path)
+    error(errno.ENOTCONN, os.open, path+b"/leak", os.O_WRONLY | os.O_CREAT)
+    assert libc.umount2(path, 0) == 0
+    assert not os.path.exists(path+b"/leak")
+os.rmdir(path)
+""")
+
     def test_docker_config(self):
         path = self.dir / "daemon.json"
         original = {"exec-opts": ["old", "native.cgroupdriver=cgroupfs"],
@@ -23431,8 +23627,28 @@ with socket.socket(2, 2, 1) as ping:
         self.call(*shim)
         self.assertEqual(json.loads(other.read_text())["runtimes"]["runb"],
                          {"runtimeType": "io.containerd.runb.v1"})
+        self.call(*shim, "--runtime=runb-fuse", "--fuse")
+        self.assertEqual(json.loads(other.read_text())["runtimes"]["runb-fuse"],
+                         {"runtimeType": "io.containerd.runb.v1",
+                          "options": {"TypeUrl": "io.containerd.runb.v1.Fuse"}})
+        for flag, profile in (("false", "NoFuse"), ("compat", "FuseCompat")):
+            self.call(*shim, "--runtime=runb-alt", "--clobber", f"--fuse={flag}")
+            self.assertEqual(json.loads(other.read_text())["runtimes"]["runb-alt"],
+                             {"runtimeType": "io.containerd.runb.v1",
+                              "options": {"TypeUrl": f"io.containerd.runb.v1.{profile}"}})
+        self.call(*install, "--fuse")
+        self.assertEqual(json.loads(path.read_text())["runtimes"]["bvisor"],
+                         {"path": BIN, "runtimeArgs": ["--fuse"]})
         self.call("uninstall", "--config_file", other, "runb")
         self.assertNotIn("runb", json.loads(other.read_text()).get("runtimes", {}))
+        self.call("install", "--default", "--config_file", other, code=1)
+        self.assertNotIn("default-runtime", json.loads(other.read_text()))
+        self.call(*shim, "--default")
+        self.call(*shim, "--default")
+        self.assertEqual(json.loads(other.read_text())["default-runtime"], "runb")
+        self.call("uninstall", "--config_file", other, "runb", code=1)
+        self.call(*shim, "--default", "--runtime=alternate")
+        self.assertEqual(json.loads(other.read_text())["default-runtime"], "alternate")
         path.unlink()
         path.symlink_to(other)
         self.call(*install, code=1)
@@ -23821,6 +24037,32 @@ for n in range(10000, 10300):
         self.assertNotIn(positions[numbers[425]], lines)
         self.assertEqual(len(lines), len(set(lines)))
         self.assertTrue(set(lines) <= set(positions.values()))
+        # Check the live kernel filter, independently of noisy timing
+        # assertions. The same I/O must reach the dispatcher in compat
+        # mode and bypass it in the default mode with a real guest mount.
+        from fuse_overhead import MOUNT, UNMOUNT
+        ordinary = """
+fd = os.memfd_create("ordinary")
+assert fd < 512
+assert os.pwrite(fd, b"abc", 0) == 3
+assert os.pread(fd, 3, 0) == b"abc"
+assert os.readv(fd, [bytearray(3)]) == 3
+# Exercise both ABIs regardless of the Python build's preadv2 support.
+data = ctypes.create_string_buffer(b"de")
+vec = (ctypes.c_ulong * 2)(ctypes.addressof(data), 2)
+for read, write in [(295, 296), (327, 328)]:
+    assert libc.syscall(write, fd, vec, 1, 3, 0, 0) == 2
+    assert libc.syscall(read, fd, vec, 1, 3, 0, 0) == 2
+os.close(fd)
+"""
+        for flags in ([], ["--fuse=compat"]):
+            report = self.dir / ("mounted-compat" if flags else "mounted-default")
+            self.call(*flags, "--coverage-report", report, "do", "python3", "-ISB", "-c",
+                      MOUNT + ordinary + UNMOUNT)
+            hits = set(report.read_text().splitlines())
+            self.assertIn(positions[numbers[165]], hits)
+            for nr in (17, 18, 19, 295, 296, 327, 328):
+                self.assertEqual(positions[numbers[nr]] in hits, bool(flags), nr)
         self.call("--coverage-report", path, "do", "uname", code=1)
         self.assertEqual(lines, path.read_text().splitlines())
         self.call("--coverage-fd=1", "do", "uname", code=1)
@@ -25240,7 +25482,8 @@ print("checked")
     def test_cli_diagnostics(self):
         log = self.dir / "errors.jsonl"
         self.assertIn("257\topenat\tsupervisor", self.call("help", "syscalls"))
-        self.assertIn("165\tmount\tEPERM", self.call("help", "syscalls"))
+        self.assertIn("165\tmount\tsupervisor", self.call("help", "syscalls"))
+        self.assertIn("165\tmount\tEPERM", self.call("--fuse=false", "help", "syscalls"))
         self.assertEqual(json.loads(self.call("features"))["annotations"]["bvisor.experimental"], "true")
         for arg in ("bad/id", "missing"):
             self.call("--log", log, "--log-format=json", "state", arg, code=1)
@@ -25646,7 +25889,8 @@ os.write(1,b'ok\n')
             self.assertNotEqual(error.returncode, 0)
             self.assertNotIn("timed out", error.stderr)
             self.assertIn("missing-guest-io", error.stderr)
-        self.assertIn("0\tread\tlinux", self.call("help", "syscalls").lower())
+        self.assertIn("0\tread\tconditional", self.call("help", "syscalls"))
+        self.assertIn("0\tread\tLinux", self.call("--fuse=false", "help", "syscalls"))
 
     def test_strace_log_size(self):
         self.configure("python3", "-ISB", "-c", r"""
@@ -25876,7 +26120,7 @@ print("ok")
         self.call("--host-settings=check", "flags")
 
     def test_retired_flags(self):
-        self.assertEqual(self.call("--vfs2=false", "--fuse", "--cgroupfs=true",
+        self.assertEqual(self.call("--vfs2=false", "--cgroupfs=true",
                                    "--lisafs=false", "--buffer-pooling",
                                    "--save-restore-netstack=false", "--mount-cgroup-v2",
                                    "--sidecar-usage-policy=sTrIcT",
@@ -26384,6 +26628,12 @@ os.removexattr('/tmp/file','user.key')
         self.save(config)
         self.call("run", "-b", self.bundle, "bad", code=1)
         self.assertFalse((self.dir / "escape").exists())
+        # Staging missing mountpoints in a Docker container layer must
+        # never enable writes into a standalone read-only bundle.
+        config["mounts"][-1] = {"type": "tmpfs", "destination": "/work"}
+        self.save(config)
+        self.call("run", "-b", self.bundle, "missing-target", code=1)
+        self.assertFalse((self.bundle / "rootfs/work").exists())
 
     @unittest.skipUnless(os.access("/dev/fuse", os.R_OK | os.W_OK), "requires FUSE")
     def test_inode_number_modes(self):
@@ -29594,6 +29844,10 @@ else:
     assert sys.argv[1] == 'allowed' and os.isatty(fd)
 assert os.get_terminal_size(fd) == (81, 32)
 if sys.argv[1] == 'allowed':
+    controlling = os.open('/dev/tty', os.O_RDWR | os.O_NOCTTY)
+    assert os.tcgetpgrp(controlling) == os.getpgrp()
+    os.tcsetpgrp(controlling, os.getpgrp())
+    os.close(controlling)
     termios.tcsetwinsize(0, (36, 103))
     assert os.get_terminal_size(fd) == (103, 36)
 else:

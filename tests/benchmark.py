@@ -1,5 +1,6 @@
 """Compare installed runtimes on exactly the same OCI bundles, without a daemon."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -108,6 +109,21 @@ def git_clone_case(root):
     return "git clone (128 MiB)", ["/bin/sh", "-ec", script], head
 
 
+def juicefs_case(root, path):
+    """Check the mount and compute the reference digest before timing."""
+    fs = subprocess.check_output(["findmnt", "-n", "-o", "FSTYPE", "-T", path], text=True).strip()
+    if fs != "fuse.juicefs" or not path.is_file() or path.stat().st_size != 128 * 2**20:
+        raise ValueError("--juicefs-file requires a 128 MiB regular file on a JuiceFS FUSE mount")
+    install_binary(root, "/usr/bin/sha256sum")
+    (root / "sample").touch()
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(2**20), b""):
+            digest.update(block)
+    return ("JuiceFS read + SHA-256 (128 MiB)", ["/usr/bin/sha256sum", "/sample"],
+            f"{digest.hexdigest()}  /sample\n".encode())
+
+
 def sample(cmd, expected):
     start = time.perf_counter_ns()
     result = subprocess.run(cmd, capture_output=True, timeout=30)
@@ -123,6 +139,7 @@ def main():
     p.add_argument("--runsc", default="runsc")
     p.add_argument("--runc", help="include vanilla runc with a common OCI user namespace")
     p.add_argument("--git-clone", action="store_true", help="also clone a local 128 MiB Git repository")
+    p.add_argument("--juicefs-file", type=Path, help="also read and hash a 128 MiB JuiceFS file")
     p.add_argument("--iterations", type=int, default=30)
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument("--erofs", action="store_true", help="prepare a shared read-only EROFS root image")
@@ -170,14 +187,24 @@ def main():
             linux["uidMappings"] = [dict(containerID=0, hostID=os.getuid(), size=1)]
             linux["gidMappings"] = [dict(containerID=0, hostID=os.getgid(), size=1)]
         (base / "rootfs" / "marker").write_bytes(b"ready\n")
+        juicefs = None
+        if args.juicefs_file:
+            source = args.juicefs_file.resolve(strict=True)
+            juicefs = juicefs_case(base / "rootfs", source)
+            cases.append(juicefs)
         clone = git_clone_case(base / "rootfs") if args.git_clone else None
         if clone:
             cases.append(clone)
         if args.erofs:
             erofs_root(base, bundle)
+        mounts = bundle["mounts"]
         for case in cases:
             label, cmd, output = case
-            if case is clone:
+            bundle["mounts"] = mounts.copy()
+            if case is juicefs:
+                bundle["mounts"].append(dict(type="bind", source=str(source), destination="/sample",
+                                             options=["bind", "ro", "nodev", "nosuid"]))
+            elif case is clone:
                 bundle["mounts"].append(dict(type="tmpfs", source="tmpfs", destination="/tmp",
                                              options=["mode=1777", "size=512m"]))
             bundle["process"]["args"] = cmd
@@ -186,11 +213,15 @@ def main():
             for n in range(-args.warmup, args.iterations):
                 for offset in range(len(programs)):
                     pos = (n + offset) % len(programs)
+                    if case is juicefs:
+                        # Best effort for the Linux page cache. Configure JuiceFS caching separately.
+                        with source.open("rb") as f:
+                            os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
                     value = sample(commands[pos], output)
                     if n >= 0:
                         results[pos].append(value)
-                if case is clone and n >= 0 and (n + 1) % 5 == 0:
-                    print(f"  Verified {n + 1}/{args.iterations} timed clones per runtime", flush=True)
+                if (case is clone or case is juicefs) and n >= 0 and (n + 1) % 5 == 0:
+                    print(f"  {label} verified {n + 1}/{args.iterations} runs per runtime", flush=True)
             medians = list(map(statistics.median, results))
             print(f"{label} (n={args.iterations}, ms, including create and teardown)")
             for program, data, median in zip(programs, results, medians):

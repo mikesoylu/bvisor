@@ -57,13 +57,19 @@ fn loopback() needs { Linux } fails { std.os.Errno } {
 
 // The supervisor remains in its original PID namespace. Its children see
 // only the new PID namespace, and cannot signal or inspect the supervisor.
-fn isolate(c: Config) needs { Linux } fails { std.os.Errno } {
+fn isolate(c: Config, docker: bool) needs { Linux } fails { Error, std.os.Errno } {
     let uid = Linux.uid()
     let gid = Linux.gid()
-    let _ = Linux.unshare(0x10000000)?
-    write_file("/proc/self/setgroups", "deny")?
-    write_file("/proc/self/uid_map", "${c.process.user.uid} $uid 1\n")?
-    write_file("/proc/self/gid_map", "${c.process.user.gid} $gid 1\n")?
+    if docker {
+        ensure(uid == 0 && gid == 0 && c.linux.uidMappings.is_empty() && c.linux.gidMappings.is_empty(),
+            "Docker requires engine namespace root and implicit mappings")?
+        docker_user_namespace()?
+    } else {
+        let _ = Linux.unshare(0x10000000)?
+        write_file("/proc/self/setgroups", "deny")?
+        write_file("/proc/self/uid_map", "${c.process.user.uid} $uid 1\n")?
+        write_file("/proc/self/gid_map", "${c.process.user.gid} $gid 1\n")?
+    }
     // CLONE_NEWNS | NEWUTS | NEWIPC | NEWNET. Defer NEWPID until the
     // filesystem worker has forked so only the workload is guest-visible.
     let _ = Linux.unshare(0x4c020000)?
@@ -264,10 +270,10 @@ fn private_bind(root: str, o: Options, layer: str, index: u64, m: Mount, mut mou
 }
 
 fn mount_one(root: str, bundle: str, m: Mount) needs { Linux } fails { std.os.Errno, Error } {
-    mount_for_platform(root, bundle, m, Platform {}, false, false)?
+    mount_for_platform(root, bundle, m, Platform {}, false, false, false)?
 }
 
-priv fn mount_for_platform(root: str, bundle: str, m: Mount, p: Platform, terminal: bool, restoring: bool)
+priv fn mount_for_platform(root: str, bundle: str, m: Mount, p: Platform, terminal: bool, docker: bool, restoring: bool)
     needs { Linux } fails { std.os.Errno, Error } {
     let kind = m.r#type
     let dest = m.destination
@@ -335,7 +341,16 @@ priv fn mount_for_platform(root: str, bundle: str, m: Mount, p: Platform, termin
         }
         if devices {
             device_tree(root, p)?
-            if terminal { bind_console(root, p.device_access)? }
+            if docker {
+                // The nodes originate outside the container. Device I/O
+                // remains available, but their metadata must stay immutable.
+                for name in default_device_names() { restrict_target(root, "/dev/$name", 1, false)? }
+                for d in p.devices {
+                    if d.slot().is_some() { restrict_target(root, d.path, 1, false)? }
+                }
+            }
+            if terminal && docker { close(target(root, "/dev/console", true)?) }
+            else if terminal { bind_console(root, p.device_access)? }
             if m.read_only() {
                 // Later mounts need existing targets once /dev is read-only.
                 for leaf in ["pts", "shm", "mqueue"] {
@@ -394,9 +409,14 @@ fn filesystem(root: str, o: Options, c: Config, mut mounts: Map<str, PinnedMount
         }
     } else {
         mount("/proc/self/fd/$src", root, "", BIND, "")?
-        // Missing mountpoints must never cause writes into a read-only
-        // bundle. Writable child mounts can still create their own nodes.
-        if c.root.readonly { restrict_mount(root, NOSUID | NODEV | 1)? }
+        // Docker supplies a private container filesystem and expects the
+        // runtime to create missing mountpoints even with --read-only.
+        // The last mount_segment seals the root before guest execution.
+        // Never stage writes in read-only snapshots or standalone bundles.
+        if c.root.readonly {
+            let stage = o.shim_docker && o.directfs && !o.snapshot_ro
+            restrict_mount(root, NOSUID | NODEV | (if stage { 0 } else { 1 }))?
+        }
     }
 }
 
@@ -419,7 +439,7 @@ fn mount_segment(root: str, o: Options, c: Config, cpu: CpuView, mut mounts: Map
             if !shared && private_volume(o, m) { private_bind(root, o, layer, i, m, mut mounts)? }
             else {
                 let restoring = tmpfs_mount(m) && o.restored.contains(std.path.normalize(m.destination))
-                mount_for_platform(root, o.bundle, m, c.linux, c.process.terminal, restoring)?
+                mount_for_platform(root, o.bundle, m, c.linux, c.process.terminal, o.shim_docker, restoring)?
                 note_devpts(mut devpts, root, m)?
             }
             if m.system_view() { system_tree(root, cpu, c.annotations.lookup(PRODUCT_NAME) ?? "")? }

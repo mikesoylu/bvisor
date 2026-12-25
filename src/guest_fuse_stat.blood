@@ -1,0 +1,126 @@
+namespace bvisor
+
+// ABI conversion from fuse_attr to amd64 stat or statx. All sizes and
+// offsets are local constants. Device numbers in daemon replies are ignored.
+priv fn fuse_stat_bytes(a: [u8], extended: bool, device: bool) -> std.bytes.Bytes fails { std.os.Errno } {
+    if a.len() < 88 { fail std.os.Errno { code: 71 } }
+    let ino = std.bytes.load_u64_le(a, 0)
+    let mode = std.bytes.load_u32_le(a, 60) & 0xf3ff
+    let size = std.bytes.load_u64_le(a, 8)
+    let blocks = std.bytes.load_u64_le(a, 16)
+    let links = std.bytes.load_u32_le(a, 64)
+    let uid = std.bytes.load_u32_le(a, 68)
+    let gid = std.bytes.load_u32_le(a, 72)
+    let block = std.bytes.load_u32_le(a, 80)
+    if size > 0x7fffffffffffffff { fail std.os.Errno { code: 75 } }
+    let stat = std.bytes.Bytes.zeroed(if extended { 256 } else { 144 })
+    if extended {
+        stat.put_u32_le(0, 0x7ff)
+        stat.put_u32_le(4, block)
+        stat.put_u32_le(16, links)
+        stat.put_u32_le(20, uid)
+        stat.put_u32_le(24, gid)
+        stat.put_u16_le(28, mode.to_u16())
+        stat.put_u64_le(32, ino)
+        stat.put_u64_le(40, size)
+        stat.put_u64_le(48, blocks)
+        if device { stat.put_u32_le(128, 10); stat.put_u32_le(132, 229) }
+        stat.put_u32_le(140, 254)
+    } else {
+        stat.put_u64_le(0, 254)
+        stat.put_u64_le(8, ino)
+        stat.put_u64_le(16, links.to_u64())
+        stat.put_u32_le(24, mode)
+        stat.put_u32_le(28, uid)
+        stat.put_u32_le(32, gid)
+        if device { stat.put_u64_le(40, 0xae5) }
+        stat.put_u64_le(48, size)
+        stat.put_u64_le(56, block.to_u64())
+        stat.put_u64_le(64, blocks)
+    }
+    for i in 0..3 {
+        let at = if !extended { 72 + i * 16 } else if i == 0 { 64u64 } else if i == 1 { 112u64 } else { 96u64 }
+        stat.put_u64_le(at, std.bytes.load_u64_le(a, 24 + i * 8))
+        stat.put_u32_le(at + 8, std.bytes.load_u32_le(a, 48 + i * 4))
+    }
+    stat
+}
+
+fn fuse_metadata(r: Request, a: [u8], kind: FuseMetadata) needs { Linux } fails { std.os.Errno } {
+    let device = kind is .Device
+    if r.nr == 21 || r.nr == 269 || r.nr == 439 {
+        let mask = (if r.nr == 21 { r.b } else { r.c }) & 0xffffffff
+        if mask > 7 { fail std.os.Errno { code: 22 } }
+        if kind is .ReadOnly && (mask & 2) != 0 { fail std.os.Errno { code: 30 } }
+        if device && (mask & 1) != 0 { fail std.os.Errno { code: 13 } }
+        r.respond(0, 0)
+        return
+    }
+    let stat = fuse_stat_bytes(a, r.nr == 332, device)?
+    let addr = if r.nr == 332 { r.e } else if r.nr == 262 { r.c } else { r.b }
+    r.respond(0, r.copy_out(addr, stat))
+}
+
+@derive(Copy)
+enum FuseMetadata { Device, ReadOnly, Writable }
+
+fn fuse_device_stat(r: Request) needs { Linux } fails { std.os.Errno } {
+    let attr = std.bytes.Bytes.zeroed(88)
+    attr.put_u64_le(0, 229)
+    attr.put_u32_le(60, 0x21b6)
+    attr.put_u32_le(64, 1)
+    attr.put_u32_le(80, 4096)
+    fuse_metadata(r, attr, .Device)?
+}
+
+fn fuse_capacity(r: Request, data: [u8], readonly: bool) needs { Linux } fails { std.os.Errno } {
+    if data.len() < 52 { fail std.os.Errno { code: 71 } }
+    let info = std.bytes.Bytes.zeroed(120)
+    info.put_u64_le(0, 0x65735546)
+    info.put_u64_le(8, std.bytes.load_u32_le(data, 40).to_u64())
+    info.copy_from_slice(16, data, 0, 40)
+    info.put_u64_le(64, std.bytes.load_u32_le(data, 44).to_u64())
+    info.put_u64_le(72, std.bytes.load_u32_le(data, 48).to_u64())
+    info.put_u64_le(80, if readonly { 0x102f } else { 0x102e })
+    r.respond(0, r.copy_out(r.b, info))
+}
+
+fn fuse_setattr_call(nr: u32) -> bool { nr == 90 || nr == 91 || nr == 268 || nr == 280 || nr == 452 }
+
+// SETATTR never modifies a backing socket or the directory under a
+// virtual mount. Preserve file type and omit set-ID bits under nosuid.
+fn fuse_setattr(mut d: GuestFuse, mut c: FuseCall, attr: [u8])
+    needs { Linux } fails { std.os.Errno } {
+    let r = c.r
+    let owner = std.bytes.load_u32_le(attr, 68)
+    let body = std.bytes.Bytes.zeroed(88)
+    let valid = 0u32
+    if r.nr == 280 {
+        let times = if r.c == 0 { std.bytes.Bytes.zeroed(32) } else { r.input(r.c, 32)? }
+        for i in 0..2 {
+            let ns = if r.c == 0 { 1073741823u64 } else { std.bytes.load_u64_le(times, i * 16 + 8) }
+            if ns == 1073741822 { continue } // UTIME_OMIT
+            valid = valid | (16u32 << i.to_u32())
+            if ns == 1073741823 { valid = valid | (128u32 << i.to_u32()); continue }
+            if ns >= 1000000000 { fail std.os.Errno { code: 22 } }
+            body.put_u64_le(32 + i * 8, std.bytes.load_u64_le(times, i * 16))
+            body.put_u32_le(56 + i * 4, ns.to_u32())
+        }
+        if valid == 0 { r.respond(0, 0); return }
+        if owner != c.actor.uid && (valid != 432 || (fuse_mode_bits(c.actor, attr) & 2) == 0) {
+            fail std.os.Errno { code: 1 }
+        }
+    } else {
+        if owner != c.actor.uid { fail std.os.Errno { code: 1 } }
+        let mode = if r.nr == 90 || r.nr == 91 { r.b } else { r.c }
+        body.put_u32_le(68, (std.bytes.load_u32_le(attr, 60) & 0xf000) | (mode & 1023).to_u32())
+        valid = 1
+    }
+    if c.cookie != 0 {
+        let i = fuse_file_index(d, c.cookie) ?? { fail std.os.Errno { code: 9 } }
+        body.put_u64_le(8, d.files[i].fh)
+        valid = valid | 64
+    }
+    body.put_u32_le(0, valid)
+    fuse_submit(mut d, mut c, 4, body)?
+}

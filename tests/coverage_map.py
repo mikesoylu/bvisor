@@ -18,13 +18,15 @@ def source_map():
     body = source.index("    match r.nr {", source.index("fn service_call("))
     end = source.index("\n    }\n}", body)
     sites = {}
-    for case in re.finditer(r"^        (\d+(?: \| \d+)*) =>", source[body:end], re.M):
+    for case in re.finditer(r"^        (\d+(?: \|\s+\d+)*) =>", source[body:end], re.M):
         start = body + case.start(1)
-        line = source.count("\n", 0, start) + 1
         for label in re.finditer(r"\d+", case.group(1)):
             nr = int(label.group())
             assert nr not in sites and nr < 512
-            sites[nr] = f"{path}:{line}.{9 + label.start()},{line}.{9 + label.end()}"
+            position = start + label.start()
+            line = source.count("\n", 0, position) + 1
+            column = position - source.rfind("\n", 0, position)
+            sites[nr] = f"{path}:{line}.{column},{line}.{column + len(label.group())}"
     result = [
         "namespace bvisor", "",
         f"// Generated from the service_call dispatch in {path}.",

@@ -1,0 +1,171 @@
+namespace bvisor
+
+// Snapshot the calling thread's identity while its notification is live.
+// Docker tasks can drop privileges, including within a single process.
+// Never substitute the container init's UID for the client of a daemon.
+struct FuseActor {
+    uid: u32 = 0
+    gid: u32 = 0
+    pid: u32 = 0
+    mask: u32 = 0
+    groups: Vec<u32> = []
+}
+
+fn fuse_actor_from(text: str) -> FuseActor fails { Error } {
+    let ids = descriptor_info(text, "Uid:")?.split("\t")
+    let groups = descriptor_info(text, "Gid:")?.split("\t")
+    let pids = descriptor_info(text, "NSpid:")?.split("\t")
+    let mask = descriptor_info(text, "Umask:")?
+    ensure(ids.len() == 4 && groups.len() == 4 && pids.len() >= 2 && mask.len() == 4, "invalid FUSE identity")?
+    let uid = number(ids[3])?
+    let gid = number(groups[3])?
+    let pid = number(pids[1])?
+    ensure(uid < 0xffffffff && gid < 0xffffffff && pid > 0 && pid <= 0x7fffffff, "invalid FUSE IDs")?
+    for i in 0..3 {
+        ensure(ids[i] == ids[3] && groups[i] == groups[3], "mixed FUSE process credentials")?
+    }
+    let actor = FuseActor { uid: uid.to_u32(), gid: gid.to_u32(), pid: pid.to_u32(), mask: read_oct(mask, 0, 4)?.to_u32() }
+    let extra = descriptor_info(text, "Groups:") ?? ""
+    if !extra.is_empty() {
+        for name in extra.split(" ") {
+            if name.is_empty() { continue }
+            let group = number(name)?
+            ensure(group < 0xffffffff, "invalid FUSE group")?
+            actor.groups.push(group.to_u32())
+        }
+    }
+    actor
+}
+
+fn fuse_actor(d: GuestFuse, r: Request) -> FuseActor needs { Linux } fails { std.os.Errno } {
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let actor = fuse_actor_from(proc_numeric("/proc/${r.tid}/status")) ?? { fail std.os.Errno { code: 13 } }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    if (!d.allow_other || r.nr == 165 || r.nr == 166) && (actor.uid != d.uid || actor.gid != d.gid) {
+        fail std.os.Errno { code: 13 }
+    }
+    actor
+}
+
+@derive(Copy)
+struct FuseOptions {
+    slot: u64 = 0xffffffff
+    uid: u64 = 0xffffffff
+    gid: u64 = 0xffffffff
+    max_read: u64 = FUSE_BLOCK
+    permissions: bool = false
+    allow_other: bool = false
+}
+
+fn fuse_options(data: str) -> FuseOptions fails { std.os.Errno } {
+    let opt = FuseOptions {}
+    let seen = Set.new<str>()
+    for item in data.split(",") {
+        let field = item.split("=")
+        if field.len() > 2 || !seen.insert(field[0].clone()) { fail std.os.Errno { code: 22 } }
+        if item == "default_permissions" { opt.permissions = true; continue }
+        if item == "allow_other" { opt.allow_other = true; continue }
+        if item == "rootmode=40000" || item == "rootmode=040000" { continue }
+        if field.len() != 2 { fail std.os.Errno { code: 22 } }
+        let value = std.num.parse_u64(field[1]) ?? { fail std.os.Errno { code: 22 } }
+        match field[0] {
+            "fd" => opt.slot = value,
+            "user_id" => opt.uid = value,
+            "group_id" => opt.gid = value,
+            "max_read" if value >= 4096 => opt.max_read = std.num.min(value, FUSE_BLOCK),
+            _ => fail std.os.Errno { code: 22 },
+        }
+    }
+    if opt.slot > 0x7fffffff || opt.uid >= 0xffffffff || opt.gid >= 0xffffffff {
+        fail std.os.Errno { code: 22 }
+    }
+    if opt.allow_other && (opt.uid != 0 || !opt.permissions) { fail std.os.Errno { code: 1 } }
+    opt
+}
+
+// A virtual mount is never a mechanism to obscure a host directory.
+// The supervisor inspects the pinned directory without following links.
+fn check_fuse_dir(fd: i32, owner: u32) needs { Linux } fails { std.os.Errno } {
+    let info = stat_words(fd)?
+    if info[3] >> 32 != owner.to_u64() || (info[3] & 0x1c0) != 0x1c0 {
+        fail std.os.Errno { code: 13 }
+    }
+    let buf = std.bytes.Bytes.zeroed(1024)
+    loop {
+        let n = Linux.getdents(217, fd.to_i64(), mut buf.slice_mut(0, 1024), 1024)?.to_u64()
+        if n == 0 { return }
+        let at = 0u64
+        while at < n {
+            if n - at < 20 { fail std.os.Errno { code: 5 } }
+            let size = std.bytes.load_u16_le(buf, at + 16).to_u64()
+            if size < 20 || size > n - at { fail std.os.Errno { code: 5 } }
+            let end = std.bytes.find_byte(buf, at + 19, at + size, 0)
+            let name = buf.view_range(at + 19, end)
+            if name != b"." && name != b".." { fail std.os.Errno { code: 39 } }
+            at = at + size
+        }
+    }
+}
+
+test "guest FUSE credentials use the calling thread inside the guest" {
+    let text = "Uid:\t42\t42\t42\t42\nGid:\t51\t51\t51\t51\nNSpid:\t384\t21\t1\nUmask:\t0027\n"
+    let who = fuse_actor_from(text)?
+    assert who.uid == 42 && who.gid == 51 && who.pid == 21 && who.mask == 23
+    assert (try fuse_actor_from(text.replace("42\t42", "0\t42"))).is_err()
+    assert (try fuse_actor_from("")).is_err()
+}
+
+
+// Do not grant a blanket DAC override to guest UID zero. The returned
+// mode is the daemon's policy for this virtual inode.
+fn fuse_mode_bits(actor: FuseActor, attr: [u8]) -> u32 {
+    let mode = std.bytes.load_u32_le(attr, 60)
+    let gid = std.bytes.load_u32_le(attr, 72)
+    if std.bytes.load_u32_le(attr, 68) == actor.uid { return (mode >> 6) & 7 }
+    if gid == actor.gid || actor.groups.contains(gid) { return (mode >> 3) & 7 }
+    mode & 7
+}
+
+fn fuse_check_parent(mut c: FuseCall, attr: [u8], permissions: bool) fails { std.os.Errno } {
+    let mode = std.bytes.load_u32_le(attr, 60)
+    if (mode & 0xf000) != 0x4000 { fail std.os.Errno { code: 20 } }
+    if !permissions { return }
+    let bits = fuse_mode_bits(c.actor, attr)
+    if (bits & 1) == 0 { fail std.os.Errno { code: 13 } }
+    if c.index + 1 != c.parts.len() { return }
+    c.parent_write = (bits & 2) != 0
+    if fuse_mutating(c.r.nr) && c.r.nr != 76 {
+        if !c.parent_write { fail std.os.Errno { code: 13 } }
+        // Conservatively deny replacement or removal in a sticky directory
+        // owned by another user. There is no atomic target ownership check.
+        if (mode & 512) != 0 && std.bytes.load_u32_le(attr, 68) != c.actor.uid {
+            fail std.os.Errno { code: 1 }
+        }
+    }
+}
+
+fn fuse_check_access(c: FuseCall, attr: [u8]) fails { std.os.Errno } {
+    let needed = 0u32
+    if fuse_is_open(c.r.nr) && (c.flags & 0x200000) == 0 {
+        needed = match c.flags & 3 { 0 => 4u32, 1 => 2u32, _ => 6u32 }
+        if (c.flags & 512) != 0 { needed = needed | 2 }
+    } else if c.r.nr == 76 { needed = 2 }
+    else if c.r.nr == 21 || c.r.nr == 269 || c.r.nr == 439 {
+        needed = ((if c.r.nr == 21 { c.r.b } else { c.r.c }) & 7).to_u32()
+    }
+    if (fuse_mode_bits(c.actor, attr) & needed) != needed { fail std.os.Errno { code: 13 } }
+}
+
+test "FUSE checks owner, group and other independently" {
+    let attr = std.bytes.Bytes.zeroed(88)
+    attr.put_u32_le(68, 100)
+    attr.put_u32_le(72, 101)
+    attr.put_u32_le(60, 0x81a0)
+    assert fuse_mode_bits(FuseActor { uid: 100 }, attr) == 6
+    assert fuse_mode_bits(FuseActor { groups: [101] }, attr) == 4
+    assert fuse_mode_bits(FuseActor { gid: 101 }, attr) == 4
+    assert fuse_mode_bits(FuseActor {}, attr) == 0
+    for opt in ["fd=3,allow_other,user_id=0,group_id=0", "fd=3,allow_other,user_id=2,group_id=2,default_permissions"] {
+        assert (try fuse_options(opt)).is_err()
+    }
+}

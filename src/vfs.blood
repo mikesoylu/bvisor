@@ -34,7 +34,7 @@ fn broker_loop(root: str, c: Config, channel: i32, plan: WorkerNetwork) needs { 
     isolate_worker_network(plan, channel)?
     enter_root(root, c, true)?
     drop_privileges()?
-    confine_fs(c, -1, true, -1)?
+    confine_fs(c, -1, .Worker, -1)?
     let _ = Linux.prctl(4, 0, 0, 0, 0)? // PR_SET_DUMPABLE
     let _ = Linux.dup(channel, 0)?
     let _ = Linux.close_range(1, 0xffffffff, 0)?
@@ -168,7 +168,7 @@ fn Request.string_bytes(r: Request, addr: u64, limit: u64) -> std.bytes.Bytes ne
 // Recognize an ordinary absolute path from its prefix before allocating
 // a Blood string. Keep all relative names and noncanonical proc aliases.
 priv fn guest_metadata(head: [u8]) -> bool {
-    head.len() >= 2 && head[0] == 47 && head[1] != 112 && head[1] != 47 && head[1] != 46
+    head.len() >= 2 && head[0] == 47 && head[1] != 112 && head[1] != 100 && head[1] != 47 && head[1] != 46
 }
 
 priv fn Request.request_string(r: Request, addr: u64, limit: u64, metadata: bool) -> std.bytes.Bytes
@@ -455,10 +455,10 @@ priv fn cached_proc(k: Kernel, path: str) -> bool {
 // open, including its read-only mode. An fd-based query stays in Linux.
 fn serve_metadata(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitMemory)
     needs { Linux, std.sys.Fs, std.sys.Clock } fails { std.os.Errno, std.Malformed } {
-    if !k.proc { r.direct(); return }
+    if !k.proc && !k.fuse.enabled { r.direct(); return }
     let legacy = r.nr == 4 || r.nr == 6 || r.nr == 21
     let addr = if legacy { r.a } else { r.b }
-    if addr == 0 { r.direct(); return }
+    if addr == 0 && !k.fuse.enabled { r.direct(); return }
     // Preserve the kernel's argument validation on calls with unknown
     // flags. statx and newfstatat have different argument orders.
     if (r.nr == 262 && (r.d & 0xffffe6ff) != 0) ||
@@ -467,7 +467,13 @@ fn serve_metadata(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitM
         r.direct()
         return
     }
-    let path = r.request_string(addr, 4096, true)?.to_str()?
+    // The abbreviated name cannot represent AT_EMPTY_PATH while a
+    // device or a file description might supply that metadata.
+    let shortcut = k.fuse.target.is_empty() && k.fuse.peer < 0 && k.fuse.files.is_empty()
+    let path = if addr == 0 { "" } else { r.request_string(addr, 4096, shortcut)?.to_str()? }
+    if shortcut && path.is_empty() { r.direct(); return }
+    if k.fuse.enabled && fuse_path_call(mut k.fuse, r, if legacy { 0xffffff9c } else { r.a & 0xffffffff }, path)? { return }
+    if !k.proc { r.direct(); return }
     if path.is_empty() || (path.starts_with("/") && !path.starts_with("/proc/") && !path.starts_with("//") && !path.starts_with("/./")) {
         r.direct()
         return
@@ -545,6 +551,14 @@ priv fn file_metadata(r: Request, init: Task, mut window: InitMemory, file: i32,
 }
 
 fn serve_open(mut k: Kernel, r: Request, tasks: Vec<Task>) needs { Linux, std.sys.Fs, std.sys.Clock } fails { std.os.Errno, std.Malformed } {
+    // Copy the name at most once. A virtual writable open is handled
+    // before applying the read-only broker's narrower flag policy.
+    let addr = if r.nr == 2 { r.a } else { r.b }
+    let path = ""
+    if k.fuse.enabled {
+        path = r.path(addr)?
+        if fuse_path_call(mut k.fuse, r, if r.nr == 2 { 0xffffff9c } else { r.a & 0xffffffff }, path)? { return }
+    }
     let resolve = 0u64
     let flags = if r.nr == 437 {
         // Only a read-only open_how with known resolution flags and
@@ -555,7 +569,7 @@ fn serve_open(mut k: Kernel, r: Request, tasks: Vec<Task>) needs { Linux, std.sy
         how.0
     } else if r.nr == 2 { r.b } else { r.c }
     if !broker_flags(flags) { r.direct(); return }
-    let path = r.path(if r.nr == 2 { r.a } else { r.b })?
+    if !k.fuse.enabled { path = r.path(addr)? }
     if resolve == 0 && cached_proc(k, path) && k.static_files.get_view(path) is .Some(backing) {
         if (flags & 0x10000) != 0 { r.respond(0, 20); return }
         let file = backing.reader(mut k.static_dir, flags, false)?
@@ -622,10 +636,10 @@ fn serve_open(mut k: Kernel, r: Request, tasks: Vec<Task>) needs { Linux, std.sy
         r.direct()
         return
     }
-    // On the proxy platform every host-backed path, including relative
-    // lookups and symlinks, must pass through the read-only FUSE mount.
-    // Let the calling task perform lookup under its own Landlock policy.
-    if k.proxied {
+    // Proxy mounts already mediate their own lookups. Docker can have
+    // several different filesystem identities in a single container.
+    // Neither may substitute the broker's credentials for the caller's.
+    if k.broker < 0 {
         k.opens = k.opens + 1
         r.direct()
         return
@@ -659,11 +673,11 @@ test "broker excludes mutations and path handles" {
     assert !broker_flags(0x200)
 }
 
-test "ordinary absolute metadata queries exclude every synthetic proc spelling" {
-    for name in ["/a", "/usr/lib", "/tmp/../tmp/file", "/sys", "/dev/zero"] {
+test "ordinary metadata shortcut preserves synthetic proc and device paths" {
+    for name in ["/a", "/usr/lib", "/tmp/../tmp/file", "/sys"] {
         assert guest_metadata(name)
     }
-    for name in ["/", "/proc/version", "//proc", "/./proc", "./version", "version", ""] {
+    for name in ["/", "/proc/version", "/dev/fuse", "//proc", "/./proc", "./version", "version", ""] {
         assert !guest_metadata(name)
     }
 }
