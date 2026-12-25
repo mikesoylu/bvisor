@@ -1,0 +1,244 @@
+namespace bvisor
+
+// The new mount API separates filesystem selection and configuration
+// from attaching a mount. Keep all path-bearing, binary, descriptor and
+// reconfiguration requests out of the backend. The worker receives a
+// typed operation and at most one checked short scalar. A real context
+// descriptor preserves kernel lifetime, dup and close semantics.
+fn context_kind(name: str) -> u8 fails { std.os.Errno } {
+    match name {
+        "tmpfs" => 1,
+        "mqueue" => 2,
+        "cgroup2" => 3,
+        _ => fail std.os.Errno { code: 19 },
+    }
+}
+
+fn context_option(key: str, value: str) -> u8 fails { std.os.Errno } {
+    if key == "source" {
+        let type_id = context_kind(value) ?? { fail std.os.Errno { code: 22 } }
+        return 5 + type_id
+    }
+    if value.is_empty() || value.len() > 16 { fail std.os.Errno { code: 22 } }
+    let mode = key == "mode"
+    let limit = if mode { 55u8 } else { 57u8 }
+    let n = value.len()
+    if mode && (n > 4 || (n == 4 && value.byte(0) > 49)) { fail std.os.Errno { code: 22 } }
+    if !mode && key != "size" && key != "nr_inodes" { fail std.os.Errno { code: 22 } }
+    for i in 0..n {
+        let c = value.byte(i)
+        if c >= 48 && c <= limit { continue }
+        if i == 0 || i + 1 != n || key != "size" ||
+            (c != 75 && c != 107 && c != 77 && c != 109 && c != 71 && c != 103) {
+            fail std.os.Errno { code: 22 }
+        }
+    }
+    if mode { 9 } else if key == "size" { 10 } else { 11 }
+}
+
+priv fn context_request(r: Request) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    let data = std.bytes.Bytes.new()
+    if r.nr == 430 {
+        if r.b > 1 { fail std.os.Errno { code: 22 } }
+        let name = r.path(r.a) ?? { fail std.os.Errno { code: 14 } }
+        data.push_byte(context_kind(name)?)
+        return data
+    }
+    if r.e != 0 { fail std.os.Errno { code: 22 } }
+    match r.b {
+        0 => {
+            if r.d != 0 || (r.path(r.c) ?? "") != "memory_recursiveprot" { fail std.os.Errno { code: 22 } }
+            data.push_byte(12)
+        },
+        1 => {
+            let key = r.path(r.c) ?? { fail std.os.Errno { code: 14 } }
+            let value = r.path(r.d) ?? { fail std.os.Errno { code: 14 } }
+            let op = context_option(key, value)?
+            data.push_byte(op)
+            if op >= 9 { data.push_str(value) }
+        },
+        6 | 8 => {
+            if r.c != 0 || r.d != 0 { fail std.os.Errno { code: 22 } }
+            data.push_byte(if r.b == 6 { 4 } else { 5 })
+        },
+        _ => fail std.os.Errno { code: 22 },
+    }
+    data
+}
+
+// No context can be created for a different IPC or cgroup namespace.
+// The worker joined both initial namespaces while init was stopped.
+fn system_context(k: Kernel, r: Request) needs { Linux, std.sys.Fs } fails { std.os.Errno } {
+    if !k.system_guest || k.context_worker < 0 || k.restricted.contains(r.fd) || !system_admin(r) {
+        fail std.os.Errno { code: 1 }
+    }
+    let data = context_request(r)?
+    let channel = k.context_worker
+    if r.nr == 430 {
+        let op = data.byte(0)
+        if op != 1 {
+            let kind = if op == 2 { "ipc" } else { "cgroup" }
+            let target = open("/proc/${r.tid}/ns/$kind", CLOEXEC, 0)?
+            defer close(target)
+            let expected = if op == 2 { k.system_ipc } else { k.system_cgroup }
+            if stat_words(target)?[1] != expected { fail std.os.Errno { code: 1 } }
+        }
+        if !r.valid() { return }
+        if Linux.send(channel, data, 0x4040)? != 1 { fail std.os.Errno { code: 5 } }
+    } else {
+        let fd = r.held_file()?
+        defer close(fd)
+        if fs_type(fd)? != 0x09041934 || (std.sys.Fs.read_link("/proc/self/fd/$fd") ?? "") != "anon_inode:[fscontext]" {
+            fail std.os.Errno { code: 22 }
+        }
+        if !r.valid() { return }
+        send_binary_rights(channel, data, [fd])?
+    }
+    if !readable(channel, 1000) {
+        let _ = Linux.shutdown(channel, 2)
+        fail std.os.Errno { code: 5 }
+    }
+    let reply = receive_binary_fds(channel, 4)?
+    defer close_all(reply.fds)
+    if reply.body.len() != 4 { fail std.os.Errno { code: 5 } }
+    let code = std.bytes.load_u32_le(reply.body, 0)
+    if code > 4095 { fail std.os.Errno { code: 5 } }
+    if code != 0 { r.respond(0, code); return }
+    if r.nr == 430 {
+        if reply.fds.len() != 1 { fail std.os.Errno { code: 5 } }
+        r.inject(reply.fds[0], if r.b == 1 { 0x80000 } else { 0 })
+    } else { r.respond(0, 0) }
+}
+
+priv fn configure_context(msg: BinaryMessage) -> i32 needs { Linux } fails { std.os.Errno } {
+    let op = msg.body.byte(0)
+    if (op < 9 || op > 11) && msg.body.len() != 1 { fail std.os.Errno { code: 22 } }
+    if op >= 1 && op <= 3 {
+        if !msg.fds.is_empty() { fail std.os.Errno { code: 22 } }
+        let fs = match op {
+            1 => Linux.fs_context(430, c"tmpfs", 1)?,
+            2 => Linux.fs_context(430, c"mqueue", 1)?,
+            _ => Linux.fs_context(430, c"cgroup2", 1)?,
+        }
+        return fs.to_i32()
+    }
+    if msg.fds.len() != 1 || msg.fds[0] != 1 { fail std.os.Errno { code: 22 } }
+    let _ = match op {
+        4 | 5 => Linux.fs_create(431, 1, if op == 4 { 6 } else { 8 }, 0, 0, 0)?,
+        6 => Linux.fs_string(431, 1, 1, c"source", c"tmpfs", 0)?,
+        7 => Linux.fs_string(431, 1, 1, c"source", c"mqueue", 0)?,
+        8 => Linux.fs_string(431, 1, 1, c"source", c"cgroup2", 0)?,
+        9 | 10 | 11 => {
+            let key = if op == 9 { "mode" } else if op == 10 { "size" } else { "nr_inodes" }
+            let value = msg.body.to_str_range(1, msg.body.len()) ?? { fail std.os.Errno { code: 22 } }
+            if context_option(key, value)? != op { fail std.os.Errno { code: 22 } }
+            provide { std.mem.Arena } { Linux.fs_string(431, 1, 1, cstr(key)?, cstr(value)?, 0)? }
+        },
+        12 => Linux.fs_create(431, 1, 0, c"memory_recursiveprot".as_ptr(), 0, 0)?,
+        _ => fail std.os.Errno { code: 22 },
+    }
+    0
+}
+
+fn context_loop(channel: i32) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let _ = Linux.prctl(15, c"rb-fsctx".as_ptr(), 0, 0, 0)?
+    let _ = Linux.dup(channel, 0)?
+    let _ = Linux.close_range(1, 0xffffffff, 0)?
+    let setup = receive_binary_fds(0, 1)?
+    if setup.body.len() != 1 || setup.body.byte(0) != 43 || setup.fds.len() != 4 { fail std.os.Errno { code: 22 } }
+    for (index, kind) in [(0u64, 0x10000000i32), (1, 0x20000), (2, 0x08000000), (3, 0x02000000)] {
+        let _ = Linux.setns(setup.fds[index], kind)?
+    }
+    close_all(setup.fds)
+    let _ = Linux.chdir(c"/")?
+    let _ = Linux.prctl(28, 3, 0, 0, 0)?
+    for cap in 0..(LAST_CAPABILITY + 1) { let _ = Linux.prctl(24, cap, 0, 0, 0)? }
+    let _ = Linux.caps([0x20080522, 0], [0x200000, 0x200000, 0, 0, 0, 0])?
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    confine_network_worker()?
+    let _ = Linux.limit(7, [3, 3])?
+    confine_worker(.MountContext)?
+    send(0, "+")?
+    while true {
+        let msg = receive_binary_fds(0, 17)?
+        if msg.body.is_empty() { return }
+        defer close_all(msg.fds)
+        let result = try { configure_context(msg)? } catch { std.os.Errno { code } => 0 - code }
+        let out = std.bytes.Bytes.new()
+        if result > 0 {
+            defer close(result)
+            out.push_u32_le(0)
+            send_binary_rights(0, out, [result])?
+        } else {
+            out.push_u32_le((0 - result).to_u32())
+            if Linux.send(0, out, 0x4000)? != 4 { return }
+        }
+    }
+}
+
+fn prepare_system_contexts(mut k: Kernel, helper: Broker, pid: i32) needs { Linux } fails { Error, std.os.Errno } {
+    let namespaces = Vec.new<i32>()
+    defer close_all(namespaces)
+    for kind in ["user", "mnt", "ipc", "cgroup"] { namespaces.push(open("/proc/$pid/ns/$kind", CLOEXEC, 0)?) }
+    k.system_ipc = stat_words(namespaces[2])?[1]
+    k.system_cgroup = stat_words(namespaces[3])?[1]
+    k.context_worker = helper.channel
+    send_fds(helper.channel, "+", namespaces)?
+    let ack = std.bytes.Bytes.zeroed(1)
+    ensure(readable(helper.channel, 5000) && Linux.recv(helper.channel, mut ack.slice_mut(0, 1), 0x20)? == 1 &&
+        ack.byte(0) == 43, "mount context worker failed to start")?
+}
+
+test "mount contexts admit bounded scalar options and no paths or foreign filesystems" {
+    assert context_kind("tmpfs")? == 1 && context_kind("mqueue")? == 2 && context_kind("cgroup2")? == 3
+    for name in ["", "overlay", "proc", "sysfs", "fuse", "/dev/null"] {
+        assert (try context_kind(name)).is_err()
+        assert (try context_option("source", name)).is_err()
+    }
+    assert context_option("mode", "1777")? == 9
+    assert context_option("size", "128k")? == 10
+    assert context_option("nr_inodes", "256")? == 11
+    for key in ["fd", "dev", "path", "lowerdir", "user_id"] {
+        assert (try context_option(key, "1")).is_err()
+    }
+    for value in ["", "2000", "01777", "888", "755\0", "/755"] {
+        assert (try context_option("mode", value)).is_err()
+    }
+    for value in ["-1", "k", "10kk", "2M,dev", "1/2", "01234567891234567"] {
+        assert (try context_option("size", value)).is_err()
+    }
+}
+
+test "only the context worker may construct a kernel filesystem context" {
+    let system = FilterConfig { backend: .Systrap, system_guest: true }
+    let guest = workload_filter(system)
+    let supervisor = supervisor_filter(system)
+    let worker = worker_policy(.MountContext)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [430u32, 431] {
+        data.put_u32_le(0, nr)
+        data.put_u32_le(16, 1)
+        data.put_u32_le(24, 1)
+        assert evaluate(guest, data)? == NOTIFY
+        assert evaluate(supervisor, data)? == EPERM
+        assert evaluate(worker, data)? == ALLOW
+    }
+    for cmd in [2u32, 3, 4, 5, 7, 9] {
+        data.put_u32_le(24, cmd)
+        assert evaluate(worker, data)? == EPERM
+    }
+    for n in [2u32, 41, 56, 59, 155, 165, 166, 257, 272, 308, 428, 429, 432, 433, 437, 442] {
+        data.put_u32_le(0, n)
+        assert evaluate(worker, data)? == EPERM
+    }
+    data.put_u32_le(0, 432)
+    data.put_u32_le(24, 1)
+    data.put_u32_le(32, 14)
+    assert evaluate(guest, data)? == ALLOW
+    data.put_u32_le(32, 0x100000)
+    assert evaluate(guest, data)? == EPERM
+}

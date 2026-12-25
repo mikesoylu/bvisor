@@ -72,7 +72,8 @@ def exercise(binary, rootfs, base, online):
     log = base / "boot.log"
     try:
         with log.open("w") as output:
-            run(*system, "run", "--detach", "--bundle", bundle, name, stderr=output)
+            run(*system, "--strace", "--strace-syscalls=fsopen,fsconfig",
+                "run", "--detach", "--bundle", bundle, name, stderr=output)
         shell('timeout 30 sh -c "until test -S /run/systemd/private; do sleep 0.1; done"')
         assert guest("systemctl", "is-system-running", "--wait") == "running"
         shell("""
@@ -99,6 +100,17 @@ def exercise(binary, rootfs, base, online):
             touch /etc/bvisor-private-change
         """)
         assert not (rootfs / "etc/bvisor-private-change").exists()
+        shell("""
+            mkdir /tmp/system-tmp
+            mount -t tmpfs -o nosuid,nodev,mode=0700,size=1m tmpfs /tmp/system-tmp
+            mountpoint /tmp/system-tmp
+            test "$(stat -c %a /tmp/system-tmp)" = 700
+            touch /tmp/system-tmp/inside
+            umount /tmp/system-tmp
+            test ! -e /tmp/system-tmp/inside
+        """)
+        trace = log.read_text()
+        assert "name=fsopen" in trace and "name=fsconfig" in trace, trace
         state = json.loads(run(*cmd, "state", name))
         pid = state["pid"]
         check_identity(pid, "systemd", 1)
