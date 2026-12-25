@@ -79,7 +79,8 @@ def check_helpers(pid):
     parent = next(line.split()[1] for line in Path(f"/proc/{pid}/status").read_text().splitlines()
                   if line.startswith("PPid:"))
     expected = {"rb-route": 0x1000, "rb-sysctl": 0x201000,
-                "rb-fsctx": 0x200000, "rb-nsfs": 0x200000, "rb-cgns": 0x200000, "rb-layers": 0x20001B,
+                "rb-fsctx": 0x200000, "rb-nsfs": 0x200000, "rb-cgns": 0x200000,
+                "rb-mqueue": 0x2000CA, "rb-layers": 0x20001B,
                 "rb-mntattr": 0x240000, "rb-move": 0x240000,
                 "rb-umount": 0x240000, "rb-pivot": 0x240000}
     children = Path(f"/proc/{parent}/task/{parent}/children").read_text().split()
@@ -129,7 +130,7 @@ def exercise(binary, rootfs, base, online):
     log = base / "boot.log"
     try:
         with log.open("w") as output:
-            run(*system, "--strace", "--strace-syscalls=fsopen,fsconfig,fsmount,open_tree,move_mount,mount_setattr,mount,umount2,pivot_root",
+            run(*system, "--strace", "--strace-syscalls=mq_open,mq_unlink,fsopen,fsconfig,fsmount,open_tree,move_mount,mount_setattr,mount,umount2,pivot_root",
                 "run", "--detach", "--bundle", bundle, name, stderr=output)
         shell('timeout 30 sh -c "until test -S /run/systemd/private; do sleep 0.1; done"')
         assert guest("systemctl", "is-system-running", "--wait") == "running"
@@ -333,6 +334,51 @@ def exercise(binary, rootfs, base, online):
                 call(66, $othersem, 0, 0, 0);
                 call(71, $othermsg, 0, 0);
                 call(308, $handles{ipc}, 0);
+                my $mqname = "bvisor.test";
+                my $mq = call(240, $mqname, 0302, 0600, 0);
+                call(242, $mq, "base", 4, 0, 0);
+                call(272, $kinds{ipc});
+                deny(240, $mqname, 0, 0, 0);
+                deny(241, $mqname);
+                for my $bad ("", ".", "..", "/tmp/file", "bad/name", "z" x 256) {
+                    deny(240, $bad, 0302, 0600, 0);
+                    deny(241, $bad);
+                }
+                my $attr = pack("Q<8", 0, 2, 32, 0, 0, 0, 0, 0);
+                my $nested = call(240, $mqname, 0302, 0600, $attr);
+                die "mq CLOEXEC" unless call(72, $nested, 1, 0) == 1;
+                call(242, $nested, "child", 5, 0, 0);
+                my $reader = call(240, $mqname, 04000, 0, 0);
+                my $client = fork();
+                die "fork: $!" unless defined $client;
+                if (!$client) {
+                    call(116, 0, 0);
+                    call(106, 65534);
+                    call(105, 65534);
+                    deny(240, $mqname, 0, 0, 0);
+                    deny(241, $mqname);
+                    umask(0077);
+                    my $own = call(240, "own", 0302, 0666, $attr);
+                    my @st = stat("/proc/self/fd/$own");
+                    die "mq owner" unless @st && $st[4] == 65534 && $st[5] == 65534 && ($st[2] & 0777) == 0600;
+                    call(241, "own");
+                    my $limit = pack("Q<2", 0, 0);
+                    call(160, 12, $limit);
+                    deny(240, "limit", 0302, 0600, $attr);
+                    exit 0;
+                }
+                die "mq client" unless waitpid($client, 0) == $client && $? == 0;
+                call(241, $mqname);
+                deny(240, $mqname, 0, 0, 0);
+                my $payload = "\0" x 32;
+                die "private mq: $!" unless syscall(243, $reader, $payload, 32, 0, 0) == 5 &&
+                    substr($payload, 0, 5) eq "child";
+                $payload = "\0" x 8192;
+                die "inherited mq: $!" unless syscall(243, $mq, $payload, 8192, 0, 0) == 4 &&
+                    substr($payload, 0, 4) eq "base";
+                call(308, $handles{ipc}, 0);
+                call(241, $mqname);
+                for my $fd ($mq, $reader, $nested) { call(3, $fd); }
                 my $dot = ".";
                 die "initial namespace must be pinned" if syscall(155, $dot, $dot) >= 0 || $! != 1;
                 call(272, 0x20000); # private mount namespace
@@ -517,7 +563,7 @@ def exercise(binary, rootfs, base, online):
             """)
         trace = log.read_text()
         names = {word for word in trace.split() if word.startswith("name=")}
-        for operation in ("fsopen", "fsconfig", "fsmount", "open_tree", "move_mount", "mount_setattr", "mount", "umount2", "pivot_root"):
+        for operation in ("mq_open", "mq_unlink", "fsopen", "fsconfig", "fsmount", "open_tree", "move_mount", "mount_setattr", "mount", "umount2", "pivot_root"):
             assert f"name={operation}" in names, trace
         print("Private tmpfs, bind, move, remount, unmount, pivot and rejection checks passed.")
         state = json.loads(run(*cmd, "state", name))

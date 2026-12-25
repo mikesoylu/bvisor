@@ -1,0 +1,217 @@
+namespace bvisor
+
+// mq_open and mq_unlink select objects in the calling IPC namespace.
+// Once open, a descriptor carries its access mode and queue identity
+// across setns and SCM_RIGHTS. Data transfers stay on the native path.
+const MQ_GROUPS: u64 = 512
+const MQ_HEADER: u64 = 56
+const MQ_OPEN_FLAGS: u32 = 0x808c3
+const MQ_WORKER_CAPS: u32 = 0x2000ca // SYS_ADMIN, SETUID/GID, DAC_OVERRIDE, FOWNER
+
+priv fn mq_component(name: [u8]) fails { std.os.Errno } {
+    if name.len() > 255 { fail std.os.Errno { code: 36 } }
+    if name.is_empty() || name == b"." || name == b".." { fail std.os.Errno { code: 13 } }
+    for ch in name { if ch == 0 || ch == 47 { fail std.os.Errno { code: 13 } } }
+}
+
+priv fn mq_packet(r: Request) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    let name = r.string_bytes(r.a, 256)?
+    mq_component(name)?
+    let opening = r.nr == 240
+    let flags = if opening { (r.b & 0xffffffff).to_u32() } else { 0u32 }
+    if (flags & MQ_OPEN_FLAGS) != flags || (flags & 3) == 3 { fail std.os.Errno { code: 22 } }
+    let status = proc_numeric("/proc/${r.tid}/status")
+    // Use the same checked credential snapshot as virtual filesystem
+    // requests. Never guess omitted groups or borrow the worker's UID.
+    if !status.contains("\nNStgid:") { fail std.os.Errno { code: 13 } }
+    let actor = fuse_actor_from(status) ?? { fail std.os.Errno { code: 13 } }
+    if actor.groups.len() > MQ_GROUPS { fail std.os.Errno { code: 7 } }
+    let caps = if actor.uid == 0 {
+        let permitted = system_capabilities(status, "CapEff:") ?? 0
+        let bound = system_capabilities(status, "CapBnd:") ?? 0
+        (permitted & bound & 10).to_u32()
+    } else { 0u32 }
+    let limits: [u64; 2] = [0, 0]
+    let _ = Linux.read_limit(302, r.tid.to_i64(), 12, 0, mut limits)?
+    let out = std.bytes.Bytes.zeroed(MQ_HEADER)
+    out.put_u32_le(0, r.nr)
+    out.put_u32_le(4, flags)
+    out.put_u32_le(8, (r.c & 511).to_u32() & (511 ^ actor.mask))
+    out.put_u32_le(12, actor.uid)
+    out.put_u32_le(16, actor.gid)
+    out.put_u32_le(20, actor.groups.len().to_u32())
+    out.put_u32_le(24, caps)
+    out.put_u64_le(32, limits[0])
+    if opening && r.d != 0 {
+        let attr = r.input(r.d, 64)?
+        out.put_u32_le(28, 1)
+        out.put_u64_le(40, std.bytes.load_u64_le(attr, 8))
+        out.put_u64_le(48, std.bytes.load_u64_le(attr, 16))
+    }
+    for gid in actor.groups { out.push_u32_le(gid) }
+    out.push_bytes(name)
+    out
+}
+
+fn system_mqueue(k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
+    if !k.system_guest || k.mq_worker < 0 || !r.valid() { fail std.os.Errno { code: 1 } }
+    let ns = open("/proc/${r.tid}/ns/ipc", CLOEXEC, 0)?
+    defer close(ns)
+    check_system_namespace(r, ns, 0x08000000)?
+    let packet = mq_packet(r)?
+    if !r.valid() { return }
+    // Pin the root of this namespace's internal mqueue filesystem.
+    // This tree is used solely for a Landlock rule in the worker.
+    let mount = std.bytes.Bytes.new()
+    mount.push_byte(TREE_MQUEUE)
+    mount.push_u32_le(14)
+    send_binary_rights(k.nodes_worker, mount, [ns])?
+    let tree = context_result(k.nodes_worker, true)?
+    defer close(tree)
+    if fs_type(tree)? != MQUEUE_FS || !is_dir(tree)? { fail std.os.Errno { code: 5 } }
+    if !r.valid() { return }
+    send_binary_rights(k.mq_worker, packet, [ns, tree])?
+    let fd = context_result(k.mq_worker, r.nr == 240)?
+    defer close(fd)
+    if r.nr == 241 { r.respond(0, 0); return }
+    // A worker response cannot introduce an unrelated descriptor.
+    if fs_type(fd)? != MQUEUE_FS || stat_words(fd)?[0] != stat_words(tree)?[0] ||
+        (Linux.fcntl(fd, 3, 0)? & 3).to_u64() != (r.b & 3) {
+        fail std.os.Errno { code: 5 }
+    }
+    r.inject(fd, 0x80000)
+}
+
+// The child has one IPC handle and one reply socket. Establish the
+// caller's credentials, limits and umask before touching a queue.
+priv fn run_mqueue(data: [u8]) -> i32 needs { Linux } fails { std.os.Errno } {
+    if data.len() <= MQ_HEADER { fail std.os.Errno { code: 22 } }
+    let nr = std.bytes.load_u32_le(data, 0)
+    let flags = std.bytes.load_u32_le(data, 4)
+    let mode = std.bytes.load_u32_le(data, 8)
+    let uid = std.bytes.load_u32_le(data, 12)
+    let gid = std.bytes.load_u32_le(data, 16)
+    let groups = std.bytes.load_u32_le(data, 20).to_u64()
+    let caps = std.bytes.load_u32_le(data, 24)
+    let has_attr = std.bytes.load_u32_le(data, 28)
+    let limit = std.bytes.load_u64_le(data, 32)
+    let at = MQ_HEADER + groups * 4
+    if (nr != 240 && nr != 241) || flags != (flags & MQ_OPEN_FLAGS) || (flags & 3) == 3 ||
+        mode > 511 || uid >= DOCKER_ID_COUNT || gid >= DOCKER_ID_COUNT || (caps & 10) != caps ||
+        (uid != 0 && caps != 0) || groups > MQ_GROUPS || at >= data.len() || has_attr > 1 {
+        fail std.os.Errno { code: 22 }
+    }
+    mq_component(data[at..data.len()])?
+    let name = std.bytes.Bytes.new()
+    name.push_bytes(data[at..data.len()])
+    name.push_byte(0)
+    for i in 0..groups {
+        if std.bytes.load_u32_le(data, MQ_HEADER + 4 * i) >= DOCKER_ID_COUNT { fail std.os.Errno { code: 22 } }
+    }
+    let _ = Linux.setns(1, 0x08000000)?
+    let rules = Linux.landlock_new(444, [FILE_RIGHTS], 8, 0)?
+    permit_tree(rules, 2, FILE_READ | WRITE_DATA)?
+    let _ = Linux.landlock_enter(446, rules, 0)?
+    close(rules.to_i32())
+    close(2)
+    close(1)
+    let _ = Linux.limit(12, [limit, limit])?
+    if groups == 0 { let _ = Linux.groups(0, 0)? }
+    else {
+        let ptr = copy_in(data[MQ_HEADER..at])?
+        defer Linux.free(ptr)
+        let _ = Linux.groups(groups, ptr)?
+    }
+    let _ = Linux.set_ids(119, gid.to_i64(), gid.to_i64(), gid.to_i64())?
+    let _ = Linux.set_ids(117, uid.to_i64(), uid.to_i64(), uid.to_i64())?
+    let _ = Linux.caps([0x20080522, 0], [caps, caps, 0, 0, 0, 0])?
+    if nr == 241 { return Linux.queue_unlink(241, name)?.to_i32() }
+    let attr = 0u64
+    if has_attr == 1 {
+        let buf = std.bytes.Bytes.zeroed(64)
+        buf.put_u64_le(8, std.bytes.load_u64_le(data, 40))
+        buf.put_u64_le(16, std.bytes.load_u64_le(data, 48))
+        attr = copy_in(buf)?
+    }
+    defer { if attr != 0 { Linux.free(attr) } }
+    Linux.queue_open(240, name, flags.to_i64(), mode.to_i64(), attr)?.to_i32()
+}
+
+fn mqueue_loop(channel: i32) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let _ = Linux.prctl(15, c"rb-mqueue".as_ptr(), 0, 0, 0)?
+    let _ = Linux.dup(channel, 0)?
+    let _ = Linux.close_range(1, 0xffffffff, 0)?
+    let setup = receive_binary_fds(0, 1)?
+    if setup.body.view_of() != b"+" || setup.fds.len() != 2 { fail std.os.Errno { code: 22 } }
+    let _ = Linux.setns(setup.fds[0], 0x10000000)?
+    let _ = Linux.setns(setup.fds[1], 0x08000000)?
+    close_all(setup.fds)
+    let _ = Linux.mask(0)
+    let _ = Linux.prctl(28, 3, 0, 0, 0)?
+    for cap in 0..(LAST_CAPABILITY + 1) { let _ = Linux.prctl(24, cap, 0, 0, 0)? }
+    let _ = Linux.caps([0x20080522, 0], [MQ_WORKER_CAPS, MQ_WORKER_CAPS, 0, 0, 0, 0])?
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    // Ordinary pathname opens are always denied by seccomp. Reserve
+    // only read/write for the child's per-namespace Landlock rule.
+    let abi = Linux.landlock_version(444, 0, 0, 1)?
+    let rights = FILE_RIGHTS ^ (FILE_READ | WRITE_DATA)
+    let rules = if abi >= 6 { Linux.landlock_new(444, [rights, 0, 3], 24, 0)? }
+        else { Linux.landlock_new(444, [rights], 8, 0)? }
+    let _ = Linux.landlock_enter(446, rules, 0)?
+    close(rules.to_i32())
+    confine_worker(.MessageQueue)?
+    send(0, "+")?
+    while true {
+        let msg = receive_binary_fds(0, MQ_HEADER + MQ_GROUPS * 4 + 255)?
+        defer close_all(msg.fds)
+        if msg.body.is_empty() { return }
+        if msg.fds.len() != 2 || msg.fds[0] != 1 || msg.fds[1] != 2 { fail std.os.Errno { code: 22 } }
+        let child = try { Linux.fork_peer(56, 17, 0, 0, 0, 0)?.to_i32() } catch {
+            std.os.Errno { code } => { context_reply(0 - code)?; continue },
+        }
+        if child == 0 {
+            let result = try { run_mqueue(msg.body)? } catch { std.os.Errno { code } => 0 - code }
+            try { context_reply(result)? } catch { std.os.Errno { .. } => worker_exit(1) }
+            worker_exit(0)
+        }
+        wait_namespace_child(child)
+    }
+}
+
+test "queue names are single byte components with no path traversal" {
+    mq_component(b"events")?
+    mq_component([255u8, 128, 1])?
+    for bad in ["", ".", "..", "a/b", "bad\0name"] { assert (try mq_component(bad)).is_err() }
+    assert (try mq_component(std.bytes.Bytes.zeroed(256))).is_err()
+}
+
+test "system queue policy mediates only name operations and confines descriptor handoff" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    let system = workload_filter(FilterConfig { backend: .Systrap, system_guest: true })
+    let app = workload_filter(FilterConfig { backend: .Systrap })
+    let worker = worker_policy(.MessageQueue)
+    for nr in [240u32, 241, 242, 243, 245] {
+        data.put_u32_le(0, nr)
+        assert evaluate(app, data)? == ALLOW
+        assert evaluate(system, data)? == (if nr < 242 { NOTIFY } else { ALLOW })
+        assert evaluate(worker, data)? == (if nr < 242 { ALLOW } else { EPERM })
+    }
+    for nr in [2u32, 29, 30, 31, 41, 59, 101, 155, 165, 166, 257, 272, 430, 435, 437, 438] {
+        data.put_u32_le(0, nr)
+        assert evaluate(worker, data)? == EPERM
+    }
+    for fd in [0u32, 1, 2] {
+        data.put_u32_le(16, fd)
+        data.put_u32_le(0, 46)
+        assert (evaluate(worker, data)? == ALLOW) == (fd == 0)
+        data.put_u32_le(0, 308)
+        for ns in [0u32, 0x20000, 0x08000000, 0x10000000] {
+            data.put_u32_le(24, ns)
+            assert (evaluate(worker, data)? == ALLOW) == (fd == 1 && ns == 0x08000000)
+        }
+    }
+}
