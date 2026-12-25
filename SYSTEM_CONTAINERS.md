@@ -75,7 +75,9 @@ System mode requires the default systrap platform. It rejects host binds, hooks,
 
 ## Verify
 
-Run the [acceptance test](tests/system_container.py) as your unprivileged login with the prepared rootfs. It uses Debian's perl-base to exercise the mount syscalls and verify that unsupported controls fail. It checks the host identities and capability sets of PID 1 and dockerd, starts a service as nobody, and tests nested Docker networks, hostnames, resource limits and interactive terminals. It also checks restart, shutdown, cleanup and a second boot. Set `RB_CGROUP_ROOT` to a dedicated delegated parent to test direct subtree cleanup, including leftover groups with non-UTF-8 names. The optional online test pulls public images and fetches a file over HTTPS from inside an Alpine container.
+Run the [acceptance test](tests/system_container.py) as your unprivileged login with the prepared rootfs. It uses Debian's perl-base to exercise the mount syscalls and verify that unsupported controls fail. From the host it checks the credentials of PID 1, dockerd, the workers and two nested containers, including one launched with `--cap-drop ALL`.
+
+The test starts a service as nobody and exercises Docker networks, hostnames, resource limits, interactive terminals, read-only roots and volumes with a writable tmpfs. It also checks restart, shutdown, cleanup and a second boot. Set `RB_CGROUP_ROOT` to a dedicated delegated parent to test direct subtree cleanup, including leftover groups with non-UTF-8 names. The optional online test pulls public images and fetches a file over HTTPS from inside an Alpine container.
 
 ```sh
 python3 -B tests/system_container.py "$bundle/rootfs" --runtime ./runb

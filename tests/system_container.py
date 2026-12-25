@@ -21,7 +21,7 @@ def run(*argv, **kw):
     return result.stdout.strip()
 
 
-def check_identity(pid, name, guest_pid):
+def check_identity(pid, name, guest_pid, ceiling=0x2405FB):
     proc = Path(f"/proc/{pid}")
     assert (proc / "comm").read_text().strip() == name
     status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines())
@@ -39,7 +39,30 @@ def check_identity(pid, name, guest_pid):
         except (FileNotFoundError, ProcessLookupError):
             continue
         for key in ("CapBnd", "CapEff", "CapPrm", "CapInh", "CapAmb"):
-            assert int(fields[key], 16) & ~0x2405FB == 0, (thread, key, fields[key])
+            assert int(fields[key], 16) & ~ceiling == 0, (thread, key, fields[key])
+
+
+def check_inner(group, init, guest, name, ceiling):
+    # Docker reports its PID in systemd's PID namespace. Locate that PID
+    # in the delegated tree, then check the host's view of its credentials.
+    init_status = Path(f"/proc/{init}/status").read_text().splitlines()
+    depth = next(len(line.split()) - 2 for line in init_status if line.startswith("NSpid:"))
+    target = guest("docker", "inspect", "--format", "{{.State.Pid}}", name)
+    for procs in group.rglob("cgroup.procs"):
+        try:
+            pids = procs.read_text().split()
+        except FileNotFoundError:
+            continue
+        for pid in pids:
+            try:
+                lines = Path(f"/proc/{pid}/status").read_text().splitlines()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            ns = next((line.split()[1:] for line in lines if line.startswith("NSpid:")), [])
+            if len(ns) == depth + 2 and ns[depth] == target:
+                check_identity(pid, "busybox", 1, ceiling)
+                return
+    raise AssertionError(f"missing nested Docker process {name}")
 
 
 def check_helpers(pid):
@@ -186,6 +209,11 @@ def exercise(binary, rootfs, base, online):
                 die "capability drop failed" if waitpid($child, 0) != $child || $? != 0;
                 call(429, $tree, "", -100, $path, 4);
                 rmdir($other) or die $!;
+                my $attr = pack("Q<4", 8, 0, 0, 0);
+                deny(442, -100, "/proc/self/fd/$tree", 0x8100, $attr, 32);
+                deny(442, -100, "/proc/self/fd/$tree/..", 0x8000, $attr, 32);
+                call(442, -100, "/proc/self/fd/$tree", 0x8000, $attr, 32);
+                call(442, -100, "/proc/thread-self/fd/$tree", 0x8000, $attr, 32);
                 call(442, $tree, "", 0x9000, pack("Q<4", 8, 0, 0, 0), 32);
                 deny(442, $tree, "", 0x1000, pack("Q<4", 0, 8, 0, 0), 32);
                 deny(442, $tree, "", 0x1000, pack("Q<4", 0x100000, 0, 0, 0), 32);
@@ -320,12 +348,23 @@ def exercise(binary, rootfs, base, online):
             test "$(hostname)" = bvisor
             test "$(docker exec -u 123:456 worker /bin/busybox id -u)" = 123
             test "$(docker exec -u 123:456 worker /bin/busybox id -g)" = 456
-            docker stop -t 1 worker
+            docker run --rm -d --network none --cap-drop ALL --name dropped local:probe /bin/busybox sleep 90
+        """)
+        check_inner(group.parent, pid, guest, "worker", 0x405FB)
+        check_inner(group.parent, pid, guest, "dropped", 0)
+        shell("""
+            docker stop -t 1 worker dropped
             docker run --rm -v data:/data local:probe /bin/sh -c 'echo nested >/data/check'
+            docker run --rm --read-only -v data:/data:ro --tmpfs /tmp:rw,nosuid,nodev,size=512k local:probe /bin/sh -ec '
+                test "$(/bin/busybox cat /data/check)" = nested
+                if /bin/busybox touch /forbidden 2>/dev/null; then exit 1; fi
+                if /bin/busybox touch /data/forbidden 2>/dev/null; then exit 1; fi
+                /bin/busybox touch /tmp/allowed
+            '
             systemctl restart docker
             test "$(docker run --rm --network none -v data:/data local:probe /bin/busybox cat /data/check)" = nested
         """)
-        print("Docker import, bridge, PID and cgroup limits, PTY, exec, restart and volume checks passed.")
+        print("Docker bridge, limits, PTY, exec, capability drops, read-only mounts, restart and volumes passed.")
         if online:
             assert "Hello from Docker!" in guest("docker", "run", "--rm", "hello-world")
             # The daemon pulls on the system link. A process behind
