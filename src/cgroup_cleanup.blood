@@ -11,6 +11,7 @@ struct GroupIdentity {
     directory: u64
     leaf: u64
     marker: str = ""
+    system_guest: bool = false
 }
 
 priv fn GroupIdentity.valid(g: GroupIdentity) -> bool {
@@ -41,7 +42,7 @@ priv fn mark_group(g: GroupIdentity, lock: i32, entry: i32, key: str) -> str nee
     marked.marker
 }
 
-fn remember_group(lock: i32, group: str, key: str) needs { Linux } fails { Error, std.os.Errno } {
+fn remember_group(lock: i32, group: str, key: str, system_guest: bool) needs { Linux } fails { Error, std.os.Errno } {
     let parent = std.path.parent(group) ?? { fail std.os.Errno { code: 22 } }
     let name = group[parent.len() + 1..group.len()].clone()
     let dir = group_handle(-100, parent)?
@@ -51,12 +52,44 @@ fn remember_group(lock: i32, group: str, key: str) needs { Linux } fails { Error
     let a = stat_words(dir)?
     let b = stat_words(entry)?
     if a[0] != b[0] { fail std.os.Errno { code: 18 } }
-    let g = GroupIdentity { parent, name, device: a[0], directory: a[1], leaf: b[1] }
+    let g = GroupIdentity { parent, name, device: a[0], directory: a[1], leaf: b[1], system_guest }
     g.marker = mark_group(g, lock, entry, key) ?? ""
     if g.marker.is_empty() {
         drop_group(g)
         fail Error { message: "delegated cgroup cleanup needs user xattrs on the state lock and cgroup" }
     }
+}
+
+// Walk only the child delegated to a system guest, beneath the verified
+// cgroup2 leaf. No path concatenation, symlinks, mount crossings or
+// conversion of arbitrary directory entries to UTF-8. Bound the walk by
+// the same ceilings enforced above the guest's cgroup namespace.
+priv fn remove_system_tree(parent: i32, name: [u8], depth: u64, mut remaining: u64) needs { Linux } fails { std.os.Errno } {
+    if depth > SYSTEM_DEPTH || remaining == 0 { fail std.os.Errno { code: 7 } }
+    remaining = remaining - 1
+    let dir = try { Linux.anchored(437, parent.to_i64(), name, [0xb0000, 0, 15], 24)?.to_i32() }
+        catch { std.os.Errno { code: 2 } => return, _ => ? }
+    defer close(dir)
+    let buf = std.bytes.Bytes.zeroed(4096)
+    loop {
+        let n = Linux.getdents(217, dir.to_i64(), mut buf.slice_mut(0, 4096), 4096)?.to_u64()
+        if n == 0 { break }
+        let at = 0u64
+        while at < n {
+            if n - at < 20 { fail std.os.Errno { code: 5 } }
+            let len = std.bytes.load_u16_le(buf, at + 16).to_u64()
+            if len < 20 || len > n - at { fail std.os.Errno { code: 5 } }
+            let start = at + 19
+            at = at + len
+            if buf.byte(start - 1) != 4 { continue } // DT_DIR
+            let end = std.bytes.find_byte(buf, start, at, 0)
+            if start >= end || end >= at { fail std.os.Errno { code: 5 } }
+            let child = buf.view_range(start, end + 1)
+            if child == b".\0" || child == b"..\0" { continue }
+            remove_system_tree(dir, child, depth + 1, mut remaining)?
+        }
+    }
+    let _ = Linux.remove_leaf(263, parent.to_i64(), name, 0x200)?
 }
 
 priv fn remove_group_leaf(g: GroupIdentity) needs { Linux } fails { std.os.Errno } {
@@ -79,6 +112,11 @@ priv fn remove_group_leaf(g: GroupIdentity) needs { Linux } fails { std.os.Errno
                 Linux.getxattr(cstr("/proc/self/fd/$entry")?, c"user.bvisor.owner", mut value.slice_mut(0, 36))?
             }
             if n != 36 || value.view_of() != std.bytes.of_str(g.marker) { return }
+        }
+        if g.system_guest && !g.marker.is_empty() {
+            let remaining = SYSTEM_GROUPS
+            try { remove_system_tree(entry, b"system\0", 1, mut remaining)? }
+            catch { std.os.Errno { code: 16 } | std.os.Errno { code: 39 } => continue, _ => ? }
         }
         // The caller must retain exclusive control of the delegation.
         // Linux has no unlink-by-open-descriptor operation.

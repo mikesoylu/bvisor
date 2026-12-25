@@ -139,6 +139,10 @@ fn handle(mut s: Supervisor, fd: i32, r: Control, fds: Vec<i32>) -> bool
         if r.op == "delete" { success(fd, Response {}); return false }
         ensure(r.op == "wait", "container has stopped")?
     }
+    if s.config.system_guest {
+        ensure(r.op != "checkpoint" && r.op != "snapshot" && r.op != "wait-image",
+            "system containers do not support checkpoints")?
+    }
     let result = Response {}
     match r.op {
         "join" => {
@@ -211,6 +215,7 @@ fn handle(mut s: Supervisor, fd: i32, r: Control, fds: Vec<i32>) -> bool
         },
         "exec" => {
             ensure(!s.record.infrastructure, "sandbox has no root container")?
+            if s.config.system_guest { validate_system_exec(r)? }
             ensure(status == "running", "cannot exec in a $status container")?
             ensure(fds.len() == 3 + r.targets.len(), "exec descriptor count mismatch")?
             let p = exec_process(s.config.process, r, s.shim_docker)?
@@ -705,11 +710,12 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     if o.core_tags { tag_supervisor()? }
     if o.command != "create" && !o.detach { let _ = Linux.prctl(1, 9, 0, 0, 0)? }
     check_memory_api()?
-    prepare_groups(o.require_empty_groups || o.shim_docker)?
+    prepare_groups(o.require_empty_groups || o.shim_docker || o.system_guest)?
     ensure(mapping_allowed(c.linux.uidMappings, Linux.uid(), c.process.user.uid), "expected one uid mapping to caller")?
     ensure(mapping_allowed(c.linux.gidMappings, Linux.gid(), c.process.user.gid), "expected one gid mapping to caller")?
     let filter = compile_profile(c.linux.seccomp)?
     let sandbox = sandbox_id(id, o, c)?
+    ensure(!o.system_guest || sandbox.is_empty(), "--system requires a standalone container")?
     ensure(o.command != "restore" || sandbox.is_empty(), "restore requires a standalone container")?
     // Reserve supervisor-only stdio under the launcher's device policy.
     // The delegated parent can itself deny later opens of /dev/null.
@@ -730,6 +736,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     kernel.numa.initial = launch_policy(c.linux.memoryPolicy)?
     kernel.linux32 = domain32(c.linux)
     kernel.stubs = o.stubs.clone()
+    kernel.system_guest = o.system_guest
     kernel.proc_listings = o.proc_listings
     kernel.gvisor_marker = o.gvisor_marker
     if o.guest_landlock != 0 {
@@ -762,6 +769,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     kernel.group = group.clone()
     let budget = launch_limits(group, limits, o.allow_mlock, o.inherited_cpus)?
     apply_limits(group, budget)?
+    if o.system_guest { system_subtree(group)? }
     let memlock = if o.allow_mlock { prepare_memlock(group, c.process, resume.task)? } else { MemlockBudget {} }
     kernel.memory = group_memory(group)
     kernel.cpu.from_quota = o.cpu_quota
@@ -801,7 +809,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     try {
         if m.owner < 0 {
             let host = if o.shim_docker || o.sandbox_network { host_addresses()? } else { HostAddresses {} }
-            isolate(c, o.shim_docker, host)?
+            isolate(c, o.shim_docker || o.system_guest, host)?
             if kernel.queues.shared && !c.linux.sysctl.is_empty() { configure_shared_ipc(c.linux.sysctl)? }
         } else { join_sandbox(m)? }
     } catch {
@@ -816,11 +824,11 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         mono: c.linux.timeOffsets.lookup("monotonic") ?? TimeOffset {},
         boot: c.linux.timeOffsets.lookup("boottime") ?? TimeOffset {},
     }
-    if o.sandbox_network && m.owner < 0 {
-        // Captures and byte shaping operate on each original packet.
-        let mode = o.checksums
-        if capture.channel >= 0 || o.qdisc.rate != 0 { mode.gso = false }
-        configure_nic(net, mode)?
+    // Captures and byte shaping operate on each original packet.
+    let mode = o.checksums
+    if capture.channel >= 0 || o.qdisc.rate != 0 { mode.gso = false }
+    if o.sandbox_network && m.owner < 0 && !o.system_guest {
+        configure_nic("/dev/net/tun", net, mode)?
         if o.netgofer == "proxy-loopback" { route_loopback_aliases()? }
         for p in o.cni_ports {
             if !p.ipv6 { continue }
@@ -916,13 +924,13 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         else { 0u32 }
     // Never compete with an inherited or OCI filter's errno or hide
     // credential calls from tracing and coverage selected at launch.
-    let inline_ids = o.backend is .Systrap && !o.shim_docker && !o.trace && o.coverage_fd < 0 &&
+    let inline_ids = o.backend is .Systrap && !o.shim_docker && !o.system_guest && !o.trace && o.coverage_fd < 0 &&
         o.startup_trace.is_none() && c.linux.seccomp.is_none() && Linux.prctl(21, 0, 0, 0, 0)? == 0
     let fuse_compat = o.guest_fuse && (o.fuse_compat || fuse_small_table(config.process, host_limits)?)
     kernel.fuse = GuestFuse { enabled: o.guest_fuse, parser: decoder.channel, compat: fuse_compat,
         uid: kernel.queues.uid, gid: kernel.queues.gid }
     let policy = FilterConfig { install_flags: filter.install_flags, images: kernel.image_device != 0,
-        docker: o.shim_docker,
+        docker: o.shim_docker, system_guest: o.system_guest,
         guest_fuse: o.guest_fuse, fuse_compat,
         lock_memory: memlock.hard != 0,
         fixed_ids: if inline_ids { .Some((kernel.queues.uid, kernel.queues.gid)) } else { .None },
@@ -943,6 +951,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     let _ = Linux.unshare(0x20000000)? // first child becomes the container init
     let state = State { id: id.clone(), status: "creating", pid: 0, bundle: o.bundle.clone(), annotations: c.annotations.clone() }
     let files = Files {
+        system_links: if o.system_guest { net.clone() } else { [] }, system_checksums: mode,
         docker: o.shim_docker,
         device_dir: guard.dir, inherited: host_limits,
         thp_disable: kernel.thp_disable,
@@ -1060,7 +1069,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     try { supervisor_root(dir, group)? } catch {
         std.os.Errno { code } => fail Error { message: "cannot isolate supervisor filesystem (errno $code)" },
     }
-    configure_launcher(launcher, guard.dir)?
+    configure_launcher(launcher, guard.dir, if o.system_guest { task.pid } else { 0 })?
     // The dispatcher never needs to mount, change identities, or start
     // another task. Keep only task supervision in the private userns.
     let _ = Linux.prctl(28, 3, 0, 0, 0)?

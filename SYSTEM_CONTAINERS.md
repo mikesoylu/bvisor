@@ -1,0 +1,77 @@
+# Run systemd and Docker inside bVisor
+
+`runb --system` boots a **trusted** Linux system as a regular host user. systemd runs as PID 1. Docker runs inside that system with its own socket, containerd, images, volumes and networks. Guest root maps to your login on the host. The runtime needs neither KVM nor a host Docker socket.
+
+Use the [ordinary profile](SECURITY.md#default-protections) for applications that do not need to manage services and containers. System mode gives the guest [additional kernel access](SECURITY.md#rootless-system-containers), including mount and network administration inside its namespaces.
+
+## Prepare a guest
+
+Start with the [normal host requirements](ARCHITECTURE.md#build-and-try-it), plus the following.
+
+* Use a non-root Linux login with a systemd user manager or a [delegated cgroup v2 parent](ARCHITECTURE.md#resources-and-inspection) with CPU, memory and PID controllers.
+* Install util-linux with `unshare --map-auto`, and `newuidmap` and `newgidmap` from `uidmap`. Your login needs a contiguous allocation of at least 65,535 subordinate IDs in each of `/etc/subuid` and `/etc/subgid`. A standard 65,536-ID allocation works.
+* Use a dedicated rootfs with systemd, D-Bus and an enabled Docker service. The examples were tested on Debian 13 amd64 with Docker 26.1.5 and kernel 6.12. Use an empty `/etc/machine-id` in a reusable image.
+
+From a source checkout, the [fixture builder](tests/system_rootfs.sh) can prepare this tree using an existing Docker engine with runc. It installs packages in a temporary container, exports files with mapped ownership and removes the temporary container.
+
+```sh
+bundle=$(mktemp -d)
+bash tests/system_rootfs.sh "$bundle/rootfs"
+runb --system spec --bundle "$bundle"
+```
+
+To use your own image, unpack a trusted rootfs tar **as the same login** into a new directory in place of the builder step.
+
+```sh
+mkdir "$bundle/rootfs"
+unshare --map-root-user --map-auto --mount --fork \
+  tar --numeric-owner -xpf rootfs.tar -C "$bundle/rootfs"
+```
+
+Configure Docker in the guest's `/etc/docker/daemon.json`. The builder already writes these settings.
+
+```json
+{"iptables":false,"ip6tables":false,"storage-driver":"overlay2"}
+```
+
+The generated spec gives `/var/lib/docker` a separate tmpfs for overlay2. Keep this mount when using overlay2. The guest root has a disposable memory layer. **Stopping the sandbox discards all changes**, including Docker images and named volumes. A Docker service restart within the same sandbox preserves that data.
+
+## Boot and run a container
+
+The default is offline. Add `--network=sandbox` at launch to pull public images. This requires a usable host `/dev/net/tun` and a reachable public nameserver in the guest's `/etc/resolv.conf`. The example builder sets `1.1.1.1`.
+
+```sh
+runb --system --network=sandbox run --bundle "$bundle" --detach lab
+runb exec lab sh -ec 'timeout 30 sh -c "until test -S /run/systemd/private; do sleep 0.1; done"
+  systemctl is-system-running --wait'
+runb exec lab systemctl is-active docker
+runb exec lab docker run --rm hello-world
+runb exec lab docker run --rm --memory 64m --pids-limit 12 alpine id
+```
+
+Use `--system` only on `spec`, `run`, `create` or `do`. Control commands use the existing container's policy. You can pass a different command after `spec --bundle "$bundle" --` or launch one directly with `runb --system do --root "$bundle/rootfs" /bin/sh`. To use a predelegated hierarchy, place `--cgroup-root DIR` before `run` or `create`.
+
+The inner Docker bridge can route IPv4 TCP and UDP through the sandbox relay. Inner `--network=host` refers to the system guest. Docker firewall rules, port publishing to the physical host, external network helpers and host loopback access are outside this profile. Treat the inner containers as one trust domain.
+
+## Stop and inspect
+
+```sh
+runb exec lab systemctl --failed
+runb exec lab journalctl -u docker --no-pager -n 20
+runb exec lab systemctl poweroff
+runb wait lab
+runb delete lab
+```
+
+Use `runb delete --force lab` if init fails. A boot message about setting `RLIMIT_CORE` can occur because the runtime keeps the core file limit at zero. Check `systemctl is-system-running` for the actual startup result.
+
+System mode requires the default systrap platform. It rejects host binds, hooks, descriptor donation, custom OCI capabilities, additional path masks, shared sandboxes and checkpoint operations. The outer exec command accepts a command in the existing namespaces. Run services as other UIDs with `systemd-run --wait --pipe --uid=nobody id` or use Docker's `--user` inside the guest.
+
+## Verify
+
+Run the [acceptance test](tests/system_container.py) as your unprivileged login with the prepared rootfs. It verifies the host identities of PID 1 and dockerd, starts a service as nobody, imports a local image, checks nested resource limits and interactive terminals, restarts Docker and checks shutdown, cleanup and a second boot. Set `RB_CGROUP_ROOT` to a dedicated delegated parent to test direct subtree cleanup, including leftover groups with non-UTF-8 names. The optional online test pulls public images and fetches a file over HTTPS from inside an Alpine container.
+
+```sh
+python3 -B tests/system_container.py "$bundle/rootfs" --runtime ./runb
+python3 -B tests/system_container.py "$bundle/rootfs" --runtime ./runb --online
+```

@@ -45,6 +45,10 @@ runb run --bundle ./my-oci-bundle demo
 
 `do` uses the host’s system tools read-only. `run` uses your own bundle. To build from source, install [Blood](https://github.com/anomalyco/blood#get-started) 0.0.19 and run `make` to produce `./runb`.
 
+## Run Docker inside bVisor
+
+Boot a [rootless system container](SYSTEM_CONTAINERS.md) with systemd as PID 1 and its own Docker daemon. Use `runb --system` with a trusted guest image and subordinate IDs. This mode grants [extra permissions](SECURITY.md#rootless-system-containers) inside the sandbox.
+
 ## Use with Docker
 
 On Linux with cgroup v2, put the shim on the Docker service’s PATH.

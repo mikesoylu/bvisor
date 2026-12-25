@@ -17,6 +17,7 @@ struct Tuple {
     high: u64 = 0
     low: u64 = 0
     ip: u32 = 0
+    source: u32 = GUEST_IP
     local: u16
     remote: u16
 }
@@ -74,7 +75,7 @@ fn pseudo(k: Tuple, length: u64) -> u32 {
         }
         return sum
     }
-    (GUEST_IP >> 16) + (GUEST_IP & 65535) + (k.ip >> 16) + (k.ip & 65535) + sum
+    (k.source >> 16) + (k.source & 65535) + (k.ip >> 16) + (k.ip & 65535) + sum
 }
 
 fn maximum_segment(options: [u8], ipv6: bool) -> u64 {
@@ -117,7 +118,14 @@ fn window_scale(options: [u8]) -> Option<u8> {
     scale
 }
 
-fn parse_network(pkt: [u8]) -> Option<(Tuple, u64)> {
+// On a system link, a guest bridge can route private IPv4 clients to
+// eth0. Their addresses distinguish flows and select the TUN reply
+// destination only. The relay never uses a guest-selected host source.
+fn relay_source(ip: u32, bridged: bool) -> bool {
+    ip == GUEST_IP || (bridged && (ip >> 24 == 10 || ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8))
+}
+
+fn parse_network(pkt: [u8], bridged: bool) -> Option<(Tuple, u64)> {
     if pkt.len() < 28 || pkt.len() > 65575 { return .None }
     if pkt[0] >> 4 == 6 {
         if pkt.len() < 48 || std.bytes.load_u16_be(pkt, 4).to_u64() + 40 != pkt.len() || pkt[7] == 0 { return .None }
@@ -132,8 +140,9 @@ fn parse_network(pkt: [u8]) -> Option<(Tuple, u64)> {
     let pos = ipv4_header(pkt) ?? { return .None }
     if pos + 8 > pkt.len() || std.bytes.load_u16_be(pkt, 2).to_u64() != pkt.len() { return .None }
     if (std.bytes.load_u16_be(pkt, 6) & 0x3fff) != 0 || pkt[8] == 0 { return .None }
-    if std.bytes.load_u32_be(pkt, 12) != GUEST_IP { return .None }
-    let key = Tuple { protocol: pkt[9], ip: std.bytes.load_u32_be(pkt, 16),
+    let source = std.bytes.load_u32_be(pkt, 12)
+    if !relay_source(source, bridged) { return .None }
+    let key = Tuple { source, protocol: pkt[9], ip: std.bytes.load_u32_be(pkt, 16),
         local: std.bytes.load_u16_be(pkt, pos), remote: std.bytes.load_u16_be(pkt, pos + 2) }
     .Some((key, pos))
 }
@@ -143,7 +152,11 @@ fn parse_packet(pkt: [u8]) -> Option<Segment> {
 }
 
 fn parse_checked(pkt: [u8], partial: u32) -> Option<Segment> {
-    let network = parse_network(pkt) ?? { return .None }
+    parse_relay_packet(pkt, partial, false)
+}
+
+fn parse_relay_packet(pkt: [u8], partial: u32, bridged: bool) -> Option<Segment> {
+    let network = parse_network(pkt, bridged) ?? { return .None }
     checked_transport(pkt, network.0, network.1, partial)
 }
 
@@ -205,7 +218,7 @@ priv fn network_frame(k: Tuple, length: u64, prefix: u64) -> std.bytes.Bytes {
         p.set(prefix + 8, 64)
         p.set(prefix + 9, k.protocol)
         p.put_u32_be(prefix + 12, k.ip)
-        p.put_u32_be(prefix + 16, GUEST_IP)
+        p.put_u32_be(prefix + 16, k.source)
         p.put_u16_be(prefix + 10, internet_checksum(p.view_range(prefix, prefix + 20), 0))
     }
     p
@@ -354,4 +367,21 @@ test "checksum handles unaligned input and the maximum carry" {
         data.set(offset + 31, 255)
     }
     assert internet_checksum(data, 0xffffffff) == 255
+}
+
+test "routed clients use distinct system flows and cannot change relay destination policy" {
+    for protocol in [6u8, 17] {
+        let packet = reply_packet(Tuple { protocol, ip: 0xac110002, source: 0x08080808, local: 53, remote: 4012 }, 2, 0, SYN, "abcd")
+        assert parse_packet(packet).is_none()
+        let s = parse_relay_packet(packet, 0, true) ?? { fail Error { message: "missing routed segment" } }
+        assert s.key.source == 0xac110002 && s.key.ip == 0x08080808
+        let reply = reply_packet(s.key, 23, 3, ACK, "abc")
+        assert std.bytes.load_u32_be(reply, 16) == 0xac110002
+        let peer = s.key
+        peer.source = 0xac110003
+        assert !peer.same(s.key)
+        peer.ip = 0xa9fea9fe
+        assert upstream_address(peer, RelayPolicy { bridged: true }).is_empty()
+        assert !relay_source(0x08080808, true) && !relay_source(0x7f000001, true)
+    }
 }

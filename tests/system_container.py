@@ -1,0 +1,171 @@
+"""Boot a real systemd and Docker in a standalone rootless system container.
+
+The guest is a trusted Debian tree prepared with tests/system_rootfs.sh.
+No host Docker socket, root or Internet access is required to run the tests.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+
+
+def run(*argv, **kw):
+    result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            text=True, check=True, timeout=90, **kw)
+    return result.stdout.strip()
+
+
+def check_identity(pid, name, guest_pid):
+    proc = Path(f"/proc/{pid}")
+    assert (proc / "comm").read_text().strip() == name
+    status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines())
+    assert int(status["NSpid"].split()[-1]) == guest_pid
+    assert set(map(int, status["Uid"].split())) == {os.getuid()}
+    assert set(map(int, status["Gid"].split())) == {os.getgid()}
+    assert status["NoNewPrivs"].strip() == "1"
+    assert status["Seccomp"].strip() == "2"
+
+
+def wait_removed(leaf):
+    for _ in range(100):
+        if not leaf.exists():
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"stale cgroup {leaf}")
+
+
+def exercise(binary, rootfs, base, online):
+    bundle = base / "bundle"
+    bundle.mkdir()
+    (bundle / "rootfs").symlink_to(rootfs)
+    cmd = [binary, "--root", base / "state"]
+    system = [*cmd, "--system"]
+    if os.environ.get("RB_CGROUP_ROOT"):
+        system.extend(["--cgroup-root", os.environ["RB_CGROUP_ROOT"]])
+    if online:
+        system.append("--network=sandbox")
+    run(*system, "spec", "--bundle", bundle)
+    name = "system"
+
+    def guest(*args):
+        return run(*cmd, "exec", name, *args)
+
+    def shell(script):
+        return guest("/bin/sh", "-ec", script)
+
+    log = base / "boot.log"
+    try:
+        with log.open("w") as output:
+            run(*system, "run", "--detach", "--bundle", bundle, name, stderr=output)
+        shell('timeout 30 sh -c "until test -S /run/systemd/private; do sleep 0.1; done"')
+        assert guest("systemctl", "is-system-running", "--wait") == "running"
+        shell("""
+            for unit in docker containerd systemd-journald systemd-logind; do
+                systemctl is-active --quiet "$unit"
+            done
+            test "$(cat /proc/1/comm)" = systemd
+            test "$(cat /run/systemd/container)" = bvisor
+            test ! -e /dev/net/tun
+            test ! -e /sys/firmware
+            if unshare -U true 2>/dev/null; then exit 1; fi
+            if mknod /tmp/forbidden c 1 1 2>/dev/null; then exit 1; fi
+            touch /etc/bvisor-private-change
+        """)
+        assert not (rootfs / "etc/bvisor-private-change").exists()
+        state = json.loads(run(*cmd, "state", name))
+        pid = state["pid"]
+        check_identity(pid, "systemd", 1)
+        group = Path("/sys/fs/cgroup" + Path(f"/proc/{pid}/cgroup").read_text().strip().split("::")[1])
+        assert group.parts[-2:] == ("system", "init.scope")
+        leaf = group.parent.parent
+        assert (leaf / "cgroup.max.depth").read_text().strip() == "32"
+        assert (leaf / "cgroup.max.descendants").read_text().strip() == "1024"
+        daemon_pid = int(guest("systemctl", "show", "-p", "MainPID", "--value", "docker"))
+        docker = group.parent / "system.slice/docker.service"
+        pids = (docker / "cgroup.procs").read_text().split()
+        host_daemon = next(p for p in pids if Path(f"/proc/{p}/comm").read_text().strip() == "dockerd")
+        check_identity(host_daemon, "dockerd", daemon_pid)
+        assert guest("systemd-run", "--quiet", "--wait", "--pipe", "--uid=nobody", "id", "-u") == "65534"
+        print(f"systemd and dockerd run as host UID {os.getuid()}. Guest service UID 65534 passed.")
+        assert guest("docker", "info", "--format", "{{.Driver}}") == "overlay2"
+        shell("""
+            mkdir -p /tmp/image/bin
+            cp /bin/busybox /tmp/image/bin
+            ln -s busybox /tmp/image/bin/sh
+            tar -C /tmp/image -cf /tmp/image.tar .
+            docker import /tmp/image.tar local:probe
+            docker run --rm --memory 64m --pids-limit 12 local:probe /bin/sh -ec '
+                test "$$" = 1
+                test "$(/bin/busybox cat /proc/self/cgroup)" = "0::/"
+                test "$(/bin/busybox cat /sys/fs/cgroup/pids.max)" = 12
+                test "$(/bin/busybox cat /sys/fs/cgroup/memory.max)" = 67108864
+                test ! -e /sys/firmware
+            '
+            # The client has an outer private PTY and runc allocates a
+            # separate inner devpts. No controlling host terminal is used.
+            script -qec 'docker run --rm -it local:probe /bin/busybox tty' /dev/null | grep -q /dev/pts/
+            docker run --rm -d --network none --name worker local:probe /bin/busybox sleep 90
+            test "$(docker exec -u 123:456 worker /bin/busybox id -u)" = 123
+            test "$(docker exec -u 123:456 worker /bin/busybox id -g)" = 456
+            docker stop -t 1 worker
+            docker run --rm -v data:/data local:probe /bin/sh -c 'echo nested >/data/check'
+            systemctl restart docker
+            test "$(docker run --rm --network none -v data:/data local:probe /bin/busybox cat /data/check)" = nested
+        """)
+        print("Docker import, bridge, PID and cgroup limits, PTY, exec, restart and volume checks passed.")
+        if online:
+            assert "Hello from Docker!" in guest("docker", "run", "--rm", "hello-world")
+            # The daemon pulls on the system link. A process behind
+            # docker0 must also be able to resolve a name and use HTTPS.
+            guest("docker", "run", "--rm", "alpine", "wget", "-q", "-T", "20", "-O", "/dev/null",
+                  "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/latest-releases.yaml")
+            print("Public registry pull, bridge DNS and HTTPS passed.")
+        guest("systemctl", "poweroff")
+        assert json.loads(run(*cmd, "wait", name))["exitStatus"] == 0
+        run(*cmd, "delete", name)
+        wait_removed(leaf)
+        print("Graceful shutdown and cgroup cleanup passed.")
+        # A separate create/start exercises the pinned handles before PID 1
+        # runs. No writable data survives the previous sandbox.
+        with log.open("a") as output:
+            # A created init keeps its configured stdout through start.
+            subprocess.run([*system, "create", "--bundle", bundle, name], stdin=subprocess.DEVNULL,
+                           stdout=output, stderr=output, timeout=30, check=True)
+        assert json.loads(run(*cmd, "state", name))["status"] == "created"
+        run(*cmd, "start", name)
+        shell(r"""
+            test ! -e /etc/bvisor-private-change
+            mkdir -p /sys/fs/cgroup/leftover/child /sys/fs/cgroup/"$(printf '\377')"
+        """)
+        pid = json.loads(run(*cmd, "state", name))["pid"]
+        membership = Path(f"/proc/{pid}/cgroup").read_text().strip().split("::")[1]
+        # Init can be in system/ or system/init.scope at this point.
+        leaf = Path("/sys/fs/cgroup" + membership).parent
+        if leaf.name == "system":
+            leaf = leaf.parent
+        assert (leaf / "system/leftover/child").is_dir()
+        run(*cmd, "delete", "--force", name)
+        wait_removed(leaf)
+        print("Create, start, clean overlay and forced deletion passed.")
+    except BaseException:
+        print(log.read_text() if log.exists() else "No boot log")
+        subprocess.run([*cmd, "delete", "--force", name], timeout=20)
+        raise
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("rootfs", type=Path)
+    parser.add_argument("--runtime", type=Path, default=Path("./runb"))
+    parser.add_argument("--online", action="store_true", help="also test Docker Hub and outbound HTTPS")
+    args = parser.parse_args()
+    if os.getuid() == 0:
+        parser.error("run as a regular user")
+    if not __debug__:
+        parser.error("this test requires Python assertions")
+    with tempfile.TemporaryDirectory(prefix="bvisor-system-") as tmp:
+        exercise(args.runtime.resolve(strict=True), args.rootfs.resolve(strict=True), Path(tmp), args.online)

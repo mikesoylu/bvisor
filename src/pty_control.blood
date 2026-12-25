@@ -36,7 +36,20 @@ fn ioctl_filter(mut b: std.bytes.Bytes, docker: bool) {
     guarded(mut b, 16, block)
 }
 
-priv fn terminal_fd(devices: Set<u64>, tasks: Vec<Task>, r: Request, fd: i32) -> bool needs { Linux }
+// A nested runtime mounts a new devpts instance in each container.
+// Confirm the pinned slave belongs to the devpts directory under the
+// requester's current root. An inherited terminal cannot supply that
+// directory. Never follow symlinks or accept a file bind in its place.
+priv fn nested_terminal(r: Request, device: u64) -> bool needs { Linux } fails { std.os.Errno } {
+    let root = open("/proc/${r.tid}/root", O_PATH | DIRECTORY, 0)?
+    defer close(root)
+    if !r.valid() { return false }
+    let pts = Linux.anchored(437, root.to_i64(), b"dev/pts\0", [0x290000, 0, 14], 24)?.to_i32()
+    defer close(pts)
+    fs_type(pts)? == 0x1cd1 && stat_words(pts)?[0] == device
+}
+
+priv fn terminal_fd(devices: Set<u64>, system: bool, tasks: Vec<Task>, r: Request, fd: i32) -> bool needs { Linux }
     fails { std.os.Errno } {
     let st = stat_words(fd)?
     if (st[3] & 0xf000) != 0x2000 { fail std.os.Errno { code: 25 } }
@@ -45,6 +58,10 @@ priv fn terminal_fd(devices: Set<u64>, tasks: Vec<Task>, r: Request, fd: i32) ->
     let master = major == 5 && device_minor(st[5]) == 2
     if !master && (major < 136 || major > 143) { fail std.os.Errno { code: 1 } }
     if devices.contains(st[0]) { return master }
+    // check_stream rejects donated masters, and system mode has no
+    // external device mounts. The shim may hold a nested master after
+    // the inner runtime has already left the setup mount namespace.
+    if system && (master || nested_terminal(r, st[0])?) { return master }
     if !master {
         for task in tasks {
             if task.notify == r.fd && task.console >= 0 && Linux.fcntl(task.console, 1027, fd)? == 1 { return false }
@@ -53,7 +70,7 @@ priv fn terminal_fd(devices: Set<u64>, tasks: Vec<Task>, r: Request, fd: i32) ->
     fail std.os.Errno { code: 1 }
 }
 
-priv fn peer_open(devices: Set<u64>, r: Request, fd: i32) needs { Linux } fails { std.os.Errno } {
+priv fn peer_open(r: Request, fd: i32) needs { Linux } fails { std.os.Errno } {
     // O_NOCTTY is mandatory when opening the peer in the supervisor.
     // Accept only the supported modes and NONBLOCK/CLOEXEC.
     let flags = r.c & 0xffffffff
@@ -66,28 +83,28 @@ priv fn peer_open(devices: Set<u64>, r: Request, fd: i32) needs { Linux } fails 
     let peer = Linux.ioctl_arg(fd, 0x5441, (flags.to_i32() & 0x803) | 0x100)?
     defer close(peer)
     let _ = Linux.fcntl(peer, 2, 1)?
-    if !console_slave(peer)? || !devices.contains(stat_words(peer)?[0]) { fail std.os.Errno { code: 1 } }
+    if !console_slave(peer)? || stat_words(peer)?[0] != stat_words(fd)?[0] { fail std.os.Errno { code: 1 } }
     r.inject(peer, flags.to_u32())
 }
 
-fn descriptor_control(devices: Set<u64>, tasks: Vec<Task>, r: Request) needs { Linux } fails { std.os.Errno } {
+fn descriptor_control(devices: Set<u64>, system: bool, tasks: Vec<Task>, r: Request) needs { Linux } fails { std.os.Errno } {
     let fd = r.held_file()?
     defer close(fd)
     let op = r.b & 0xffffffff
     if op == NS_GET_NSTYPE.to_u64() { r.respond(namespace_type(fd)?.to_u64(), 0); return }
-    let master = terminal_fd(devices, tasks, r, fd)?
+    let master = terminal_fd(devices, system, tasks, r, fd)?
     if op == 0x540e {
         // APT and other nested session leaders attach their own PTY.
         // No force argument, master or inherited console. Only the
         // calling session can acquire a tty, so Linux must apply its
         // controlling-terminal checks in that task, never the broker.
-        if master || r.c != 0 || !devices.contains(stat_words(fd)?[0]) { fail std.os.Errno { code: 1 } }
+        if master || r.c != 0 || (!system && !devices.contains(stat_words(fd)?[0])) { fail std.os.Errno { code: 1 } }
         if r.valid() { r.direct() }
         return
     }
     if op == 0x40045431 || op == 0x5420 || op == 0x5441 {
         if !master { fail std.os.Errno { code: 25 } }
-        if op == 0x5441 { peer_open(devices, r, fd)?; return }
+        if op == 0x5441 { peer_open(r, fd)?; return }
     }
     if op == 0x540b {
         if r.c > 2 { fail std.os.Errno { code: 22 } }

@@ -39,6 +39,16 @@ For a minimal filesystem built from an empty tmpfs, try this on a system with th
 
 For example, `./runb bwrap --ro-bind / / --ro-bind "$PWD" /project -- pwd` prints `/project`. The launcher translates the current directory or an explicit `--chdir` using the first matching bind source, including a relative source. Matching uses whole path components and does not resolve symlink aliases. Host `/` is excluded from translation. An unmatched launcher directory defaults to guest `/`. An unmatched absolute `--chdir` names a guest directory. For custom `--uid` or `--gid`, include `--unshare-user` or `--unshare-all`.
 
+### Rootless system containers
+
+The [system container guide](SYSTEM_CONTAINERS.md) covers creating a bundle, starting systemd and running Docker inside it. This mode is separate from using runb as the [runtime for a host Docker engine](#docker-configuration).
+
+The [system profile](src/system_container.blood) starts with a mapped login namespace, then gives the supervisor and the workload separate levels of authority. After staging mounts and detaching the old root, init enters a child user namespace and creates private mount, cgroup, IPC, UTS and network namespaces. It mounts cgroup v2 from inside the delegated subtree and brings up loopback. The supervisor pins the namespace descriptors before opening the startup gate. For later execs the [launcher](src/exec_launcher.blood) joins those namespaces using the pinned descriptors. A guest cannot substitute a path to another namespace.
+
+Nested runc asks for a read-only sysfs mount. The [tracer](src/ptrace_platform.blood) handles the corresponding mount flags and filesystem type by substituting a bind of the guest's synthetic `/sys` in the stopped task. The caller supplies the destination and Linux enforces the guest's permissions for the bind. The tracer restores the caller's registers at syscall exit. Ordinary launches retain their existing mount policy.
+
+With sandbox networking the loader pins the TUN device before pivot, creates queues inside the final guest namespace and hands them to the confined relay. The [packet parser](src/packet.blood) accepts private IPv4 bridge sources only on this profile. Both source and destination distinguish flows and fragment queues. The host relay opens ordinary TCP or UDP sockets and directs replies back to the correct inner address. See the [security tradeoffs](SECURITY.md#rootless-system-containers).
+
 ### Release channels
 
 The [release workflow](.github/workflows/release.yml) runs on pushes to `main` or `dev` that change files under `src/` or the root `Makefile`. It tests the package and installer, builds the Linux amd64 binary with Blood 0.0.19, and publishes `runb-linux-amd64` and `runb-linux-amd64.sha256`. Builds from `main` get a stable `main-<full commit SHA>` release. Builds from `dev` get a `dev-<full commit SHA>` prerelease. A later push that changes those build inputs supersedes a pending release. Documentation-only pushes leave it running. Use `runb --version` to identify an installed build.

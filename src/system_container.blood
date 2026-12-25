@@ -1,0 +1,379 @@
+namespace bvisor
+
+// A system container manages its own service accounts, child mounts and
+// cgroups. Only the operator can select this profile. In particular a bundle
+// cannot request it through linux.capabilities, annotations or a mount.
+fn system_config(mut o: Options, mut c: Config) needs { Linux } fails { Error } {
+    ensure(Linux.uid() == 0 && Linux.gid() == 0, "--system needs unshare --map-auto --map-root-user --mount")?
+    let owner = docker_rootless_uid(proc_text("/proc/self/uid_map"))
+    ensure(owner.is_some() && docker_rootless_uid(proc_text("/proc/self/gid_map")).is_some() &&
+        proc_text("/proc/self/setgroups").trim() == "allow", "--system requires a rootless login and 65535 subordinate UIDs and GIDs")?
+    o.rootless_uid = owner
+    system_policy(mut o, mut c)?
+}
+
+fn system_policy(mut o: Options, mut c: Config) fails { Error } {
+    ensure(!o.shim_docker && o.shim_group.is_empty() && !o.infrastructure && o.sandbox.is_empty() &&
+        !o.ignore_cgroups && o.device_cgroup == "skip" && !c.hooks.any() && !o.hooks &&
+        c.linux.uidMappings.is_empty() && c.linux.gidMappings.is_empty() && c.linux.sysctl.is_empty() &&
+        c.process.user.uid == 0 && c.process.user.gid == 0 && c.process.capabilities.is_none() &&
+        c.linux.devices.is_empty() && c.linux.device_access == 255 && !c.process.terminal &&
+        c.linux.rootfsPropagation == "private" && c.linux.cgroupsPath.is_empty(),
+        "--system requires standalone namespace root, private namespaces and delegated cgroup v2")?
+    ensure(!o.host_network && !o.shim_cni && !o.host_loopback && o.execution.ports.is_empty() &&
+        o.network_proxy.is_empty() && o.passt.is_empty() && o.netgofer == "off" && !o.netlink_route &&
+        o.targets.is_empty() && o.sources.is_empty() && o.exec_path.is_empty() && o.directfs && !o.separate_gofer_net &&
+        !o.overlay_disabled && !o.allow_upper_tar && o.images.is_empty() && o.erofs.is_empty() && o.restore.is_empty() && c.root.path != "/" &&
+        o.backend is .Systrap && !o.iouring && o.guest_landlock == 0,
+        "--system needs systrap, private networking and a dedicated memory-backed rootfs without donated descriptors")?
+    ensure(!c.root.readonly, "--system requires a writable guest root, use runb --system spec")?
+    ensure(c.linux.maskedPaths.is_empty() && c.linux.readonlyPaths.is_empty(),
+        "--system does not support additional path masks")?
+    if !o.overlay { overlay_mode(mut o, "root:memory")? }
+    let paths = Set.new<str>()
+    for m in c.mounts {
+        let path = m.destination
+        let ok = match path {
+            "/proc" => m.r#type == "proc" && !m.read_only(),
+            "/dev" | "/dev/shm" | "/run" | "/tmp" | "/var/lib/docker" => m.r#type == "tmpfs" && !m.read_only(),
+            "/dev/pts" => m.r#type == "devpts",
+            "/dev/mqueue" => m.r#type == "mqueue",
+            "/sys" => m.system_view() && m.read_only(),
+            _ => false,
+        }
+        ensure(ok && paths.insert(path.clone()), "unsupported system mount: $path")?
+    }
+    for path in ["/dev", "/dev/pts", "/sys", "/proc"] {
+        ensure(paths.contains(path), "missing system mount: $path")?
+    }
+    if !paths.contains("/run") { c.mounts.push(Mount { destination: "/run", r#type: "tmpfs", options: ["mode=755"] }) }
+    if !paths.contains("/tmp") { c.mounts.push(Mount { destination: "/tmp", r#type: "tmpfs", options: ["mode=1777"] }) }
+    c.mounts.push(Mount { destination: "/sys/fs/cgroup", r#type: "cgroup2" })
+    merge_env(mut c.process, ["container=bvisor"])?
+    o.netlink_uevent = true
+    c.system_guest = true
+}
+
+fn validate_system_exec(r: Control) fails { Error } {
+    ensure(!r.new_pidns && r.targets.is_empty() && !r.terminal && r.process.is_empty(),
+        "system exec requires a command in the existing PID namespace without donated descriptors")?
+}
+
+const SYSTEM_DEPTH: u64 = 32
+const SYSTEM_GROUPS: u64 = 1024
+
+// Keep the real budgets and the descendant limits one level above the
+// namespace root. The supervisor and all helpers remain in sibling groups.
+fn system_subtree(group: str) needs { Linux } fails { std.os.Errno } {
+    write_file("$group/cgroup.max.depth", "$SYSTEM_DEPTH")?
+    write_file("$group/cgroup.max.descendants", "$SYSTEM_GROUPS")?
+    write_file("$group/cgroup.subtree_control", "+memory +cpu +pids")?
+    let dir = open(group, O_PATH | DIRECTORY | NOFOLLOW, 0)?
+    defer close(dir)
+    let _ = Linux.mkdirat(dir, c"system", 493)?
+}
+
+fn system_membership(group: str, exec: bool) needs { Linux } fails { std.os.Errno } {
+    try { write_file("$group/system/cgroup.procs", "0")? } catch {
+        // PID 1 moves to init.scope before enabling domain controllers.
+        std.os.Errno { code: 16 } if exec => write_file("$group/system/init.scope/cgroup.procs", "0")?,
+        _ => ?,
+    }
+    check_guest_pids(group)?
+}
+
+// Unshare after the staging tree and all host paths have been detached.
+// The less privileged mount namespace inherits locked mount restrictions.
+// The guest never holds CAP_SYS_ADMIN over the launcher's namespaces.
+fn system_namespaces() needs { Linux } fails { Error, std.os.Errno } {
+    docker_user_namespace()?
+    let _ = Linux.unshare(0x4e020000)? // mount, cgroup, UTS, IPC, network
+    // A new cgroup mount must not become a locked child of /sys. Nested
+    // runtimes bind /sys without carrying the parent's cgroup delegation.
+    mount("none", "/sys/fs/cgroup", "cgroup2", NOSUID | NODEV | NOEXEC, "")?
+    loopback()?
+}
+
+fn system_namespace_types() -> Vec<(str, i32)> {
+    [("user", 0x10000000), ("mnt", 0x20000), ("cgroup", 0x02000000),
+        ("uts", 0x04000000), ("ipc", 0x08000000), ("net", 0x40000000)]
+}
+
+// All handles were pinned while PID 1 was still behind the launch gate.
+// No pathname supplied by an exec client is resolved before switching.
+fn join_system_guest(ns: Vec<i32>) needs { Linux } fails { std.os.Errno } {
+    let kinds = system_namespace_types()
+    if ns.len() != kinds.len() { fail std.os.Errno { code: 22 } }
+    for i in 0..ns.len() {
+        let _ = Linux.setns(ns[i], kinds[i].1)?
+        close(ns[i])
+    }
+    let _ = Linux.chdir(c"/")?
+}
+
+// Namespaced service and container administration only. Drop the rest
+// from the bounding set before any guest program can run.
+// The inner OCI runtime applies Docker's bounding set. The MKNOD
+// capability does not authorize device creation through our base filter.
+const SYSTEM_CAPS: u32 = 0xa80425fb | 0x201000 // Docker + SYS_ADMIN and NET_ADMIN
+
+fn system_credentials() needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.prctl(38, 1, 0, 0, 0)?
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    for cap in 0..(LAST_CAPABILITY + 1) {
+        if (SYSTEM_CAPS.to_u64() & (1u64 << cap.to_u32())) == 0 { let _ = Linux.prctl(24, cap, 0, 0, 0)? }
+    }
+    let _ = Linux.caps([0x20080522, 0], [SYSTEM_CAPS, SYSTEM_CAPS, 0, 0, 0, 0])?
+}
+
+// This selects emulation, never authority. Every native mount, including
+// a raced argument, is subject to the guest's own namespace permissions.
+// The virtual device is a socket and no host FUSE device is present.
+fn virtual_system_mount(d: GuestFuse, r: Request) -> bool needs { Linux } {
+    if r.nr == 166 { return !d.target.is_empty() && (r.path(r.a) ?? "") == d.target }
+    if d.peer < 0 { return false }
+    let kind = r.path(r.c) ?? ""
+    kind == "fuse" || kind.starts_with("fuse.")
+}
+
+const SYSTEM_NAMESPACES: u32 = 0x6e020000 // no time or further user namespaces
+
+// Match selected controls and leave other options to the base policy.
+priv fn system_options(mut b: std.bytes.Bytes, level: u32, keys: Vec<u32>, action: u32) {
+    insn(mut b, 0x15, 0, (keys.len() * 2 + 2).to_u8(), level)
+    insn(mut b, 0x20, 0, 0, 32)
+    for key in keys { rule(mut b, key, action) }
+    insn(mut b, 0x20, 0, 0, 24)
+}
+
+fn system_filter(mut b: std.bytes.Bytes, config: FilterConfig, launcher: bool) {
+    // An inner runc uses scalar clone, unshare, pivot_root and setns.
+    // Force the libc clone3 fallback even when the outer backend traces.
+    rule(mut b, 435, ENOSYS)
+    let clone = std.bytes.Bytes.new()
+    require_scalar(mut clone, 20, 0)
+    insn(mut clone, 0x20, 0, 0, 16)
+    insn(mut clone, 0x45, 0, 1, 0xffffffff ^ (SAFE_CLONE_FLAGS | SYSTEM_NAMESPACES | 0x40807f))
+    ret(mut clone, EPERM)
+    ret(mut clone, ALLOW)
+    guarded(mut b, 56, clone)
+    scalar_flags(mut b, 272, 16, SYSTEM_NAMESPACES | 0x600)
+    scalar_flags(mut b, 308, 24, SYSTEM_NAMESPACES | (if launcher { 0x10000000 } else { 0 }))
+    for nr in [155u32, 161, 170, 171, 428, 429, 430, 431, 432, 442] { rule(mut b, nr, ALLOW) }
+    if !launcher {
+        // runc asks for a read-only sysfs. Bind the synthetic guest tree
+        // on this exact mount signature instead of exposing real sysfs.
+        let sys = std.bytes.Bytes.new()
+        insn(mut sys, 0x20, 0, 0, 40)
+        rule(mut sys, 15, TRACE_SCALAR | 165)
+        insn(mut sys, 0x20, 0, 0, 0)
+        guarded(mut b, 165, sys)
+    }
+    if launcher || !config.guest_fuse {
+        rule(mut b, 165, ALLOW)
+        rule(mut b, 166, ALLOW)
+    }
+    // Service credentials require real POSIX ACLs. Everything writable
+    // lives on private mounts. The read-only devices have no metadata grant.
+    for nr in 188..200 { rule(mut b, nr.to_u32(), ALLOW) }
+    for nr in [54u32, 55] {
+        let options = std.bytes.Bytes.new()
+        insn(mut options, 0x20, 0, 0, 24)
+        system_options(mut options, 270, [3, 8, 10, 11, 12], ALLOW)
+        if nr == 54 && !launcher { system_options(mut options, 1, [26, 27], NOTIFY) } // virtual uevent filter
+        system_options(mut options, 1, [6, 29, 31, 34, 59, 63, 76, 77], ALLOW)
+        insn(mut options, 0x20, 0, 0, 0)
+        guarded(mut b, nr, options)
+    }
+    let query = std.bytes.Bytes.new()
+    insn(mut query, 0x20, 0, 0, 24)
+    for code in [0x8912u32, 0x8913, 0x8915, 0x891b, 0x8921, 0x8927, 0x8942] { rule(mut query, code, ALLOW) }
+    insn(mut query, 0x20, 0, 0, 0)
+    guarded(mut b, 16, query)
+    // An anonymous login session cannot import a host user keyring.
+    // runc can still create its own empty named session in Blood.
+    let key = std.bytes.Bytes.new()
+    insn(mut key, 0x20, 0, 0, 16)
+    insn(mut key, 0x15, 0, 5, 1)
+    insn(mut key, 0x20, 0, 0, 24)
+    insn(mut key, 0x15, 0, 3, 0)
+    insn(mut key, 0x20, 0, 0, 28)
+    rule(mut key, 0, EPERM)
+    insn(mut key, 0x20, 0, 0, 0)
+    guarded(mut b, 250, key)
+    let ctl = std.bytes.Bytes.new()
+    insn(mut ctl, 0x20, 0, 0, 16)
+    for opt in [4u32, 8, 22, 23, 24, 28, 47, 65, 66] { rule(mut ctl, opt, ALLOW) }
+    insn(mut ctl, 0x20, 0, 0, 0)
+    guarded(mut b, 157, ctl)
+    let sec = std.bytes.Bytes.new()
+    insn(mut sec, 0x20, 0, 0, 16)
+    rule(mut sec, 0, ALLOW) // libseccomp probes strict mode with invalid flags
+    rule(mut sec, 2, ALLOW)
+    rule(mut sec, 3, ALLOW)
+    require_scalar(mut sec, 16, 1)
+    insn(mut sec, 0x20, 0, 0, 24)
+    insn(mut sec, 0x45, 0, 1, 0xffffffec) // TSYNC, LOG, TSYNC_ESRCH
+    ret(mut sec, EPERM)
+    ret(mut sec, ALLOW)
+    if !launcher { guarded(mut b, 317, sec) }
+    // The only network is private. Systemd and runc transfer namespace
+    // handles, credentials and listening sockets over their Unix channels.
+    for nr in [46u32, 47, 299, 307] { rule(mut b, nr, ALLOW) }
+    let net = std.bytes.Bytes.new()
+    insn(mut net, 0x20, 0, 0, 16)
+    let route = std.bytes.Bytes.new()
+    insn(mut route, 0x20, 0, 0, 32)
+    insn(mut route, 0x15, 0, 7, 0)
+    insn(mut route, 0x20, 0, 0, 24)
+    insn(mut route, 0x54, 0, 0, 0xfff7f7ff)
+    rule(mut route, 2, ALLOW)
+    rule(mut route, 3, ALLOW)
+    ret(mut route, EAFNOSUPPORT)
+    guarded(mut net, 16, route)
+    insn(mut net, 0x20, 0, 0, 0)
+    guarded(mut b, 41, net)
+}
+
+test "only the operator can select a system guest and its private subtree" {
+    let raw = spec(["/sbin/init"], "/")
+    let bad = "{\"system_guest\":true,${raw[1..raw.len()]}"
+    let invalid: Option<Config> = try parse_config(bad)
+    assert invalid.is_none()
+    for cmd in ["exec", "restore", "bwrap", "install"] {
+        assert (try options(["--system", cmd.clone()], "/state")).is_err()
+    }
+    let c = parse_config(raw)?
+    let o = options(["--system", "run"], "/state")?
+    assert o.system_guest && !c.system_guest
+    assert (try system_policy(mut o, mut c)).is_err()
+    c = parse_config(launch_spec([], "/", true))?
+    assert c.process.args[0] == "/sbin/init" && !c.root.readonly
+    for mode in ["--network=host", "--ignore-cgroups", "--overlay2=none"] {
+        let incompatible = options(["--system", mode.clone(), "run"], "/state")?
+        assert (try system_policy(mut incompatible, mut c)).is_err()
+    }
+    let hooks = options(["--system", "run", "--allow-hooks"], "/state")?
+    assert (try system_policy(mut hooks, mut c)).is_err()
+    let relay = options(["--system", "--network=sandbox", "run"], "/state")?
+    relay.host_loopback = true
+    assert (try system_policy(mut relay, mut c)).is_err()
+    let attached = c.clone()
+    attached.mounts.push(Mount { destination: "/host", r#type: "bind", source: "/var" })
+    assert (try system_policy(mut o, mut attached)).is_err()
+    system_policy(mut o, mut c)?
+    assert c.system_guest && o.overlay && c.process.env.contains("container=bvisor")
+    assert c.mounts[c.mounts.len() - 1].destination == "/sys/fs/cgroup"
+}
+
+test "system namespace operations are confined to the system workload" {
+    let system = FilterConfig { backend: .Systrap, system_guest: true, guest_fuse: true }
+    let profile = workload_filter(system)
+    let launcher = runtime_policy(system, true)
+    let supervisor = supervisor_filter(system)
+    let standard = workload_filter(FilterConfig { backend: .Systrap })
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [155u32, 161, 165, 166, 272] {
+        data.put_u32_le(0, nr)
+        data.put_u64_le(16, 0x20000)
+        assert evaluate(profile, data)? == (if nr == 165 || nr == 166 { NOTIFY } else { ALLOW })
+        assert evaluate(launcher, data)? == ALLOW
+        assert evaluate(standard, data)? == EPERM
+        assert evaluate(supervisor, data)? == EPERM
+    }
+    for nr in [56u32, 272] {
+        data.put_u32_le(0, nr)
+        for mask in [0x20000u64, 0x20000000u64, 0x40000000u64] {
+            data.put_u64_le(16, mask)
+            assert evaluate(profile, data)? == ALLOW
+            assert evaluate(standard, data)? == EPERM
+        }
+        for mask in [0x10000000u64, 0x800000u64] {
+            data.put_u64_le(16, mask)
+            assert evaluate(profile, data)? == EPERM
+        }
+    }
+    data.put_u64_le(16, 0)
+    for nr in [101u32, 175, 176, 246, 304, 321] {
+        data.put_u32_le(0, nr)
+        assert evaluate(profile, data)? == EPERM
+    }
+    data.put_u32_le(0, 259)
+    data.put_u32_le(32, 0x21ff)
+    assert evaluate(profile, data)? == EPERM
+}
+
+// No supervisor mount or host path lookup. Like the clone translator,
+// change only registers on a stopped task, then restore them at syscall
+// exit. Use five bytes of caller scratch space below the amd64 red zone.
+// Even a concurrent modification selects only a guest bind source. All
+// permission, propagation and locked mount checks stay with Linux.
+fn system_sysfs(tid: i32, mut regs: std.bytes.Bytes) -> bool needs { Linux } {
+    if std.bytes.load_u64_le(regs, 56) != 15 { return false }
+    let kind = std.bytes.load_u64_le(regs, 96)
+    let sp = std.bytes.load_u64_le(regs, 152)
+    if kind == 0 || sp < 256 || sp >= 0x8000000000000000 { return false }
+    let p = checked_alloc(6) ?? { return false }
+    defer Linux.free(p)
+    if (Linux.peek(tid, [p, 6], 1, [kind, 6], 1, 0) ?? -1) != 6 { return false }
+    let name = std.bytes.Bytes.zeroed(6)
+    let _ = Linux.get(mut name.slice_mut(0, 6), p, 6)
+    if name.view_of() != b"sysfs\0" { return false }
+    let src = copy_in(b"/sys\0") ?? { return false }
+    defer Linux.free(src)
+    if (Linux.write_init(tid, [src, 5], 1, [sp - 144, 5], 1, 0) ?? -1) != 5 { return false }
+    regs.put_u64_le(112, sp - 144)
+    regs.put_u64_le(56, BIND)
+    true
+}
+
+// util-linux resolves delegated ranges for the actual login and invokes
+// newuidmap/newgidmap. Do this before reading a bundle or starting any
+// helpers. Re-validate the resulting kernel maps in system_config. Keep
+// the caller's state directory so unwrapped exec/kill/delete find it.
+fn system_reexec(words: Vec<str>, state: str) needs { Linux, std.sys.Fs, std.sys.Env }
+    fails { Error, std.os.Errno, std.sys.IoError } {
+    ensure(Linux.uid() != 0 && full_engine_map(proc_text("/proc/self/uid_map")) &&
+        full_engine_map(proc_text("/proc/self/gid_map")),
+        "--system needs an unprivileged login with subordinate UIDs and GIDs")?
+    for path in ["/usr/bin/unshare", "/usr/bin/newuidmap", "/usr/bin/newgidmap"] {
+        ensure(std.sys.Fs.exists(path)?, "--system needs util-linux and uidmap, missing $path")?
+    }
+    let binary = std.sys.Fs.read_link("/proc/self/exe")?
+    ensure(absolute(binary), "cannot locate runtime executable")?
+    let argv: Vec<str> = ["unshare", "--map-auto", "--map-root-user", "--mount", "--", binary, "--root", state.clone()]
+    for word in words { argv.push(word.clone()) }
+    let env: Vec<str> = ["PATH=/usr/bin:/bin"]
+    for key in ["XDG_RUNTIME_DIR", "USER"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    provide { std.mem.Arena } {
+        let _ = Linux.exec(c"/usr/bin/unshare", pointers(argv)?, pointers(env)?)?
+    }
+}
+
+test "system services can only stack filters and acquire private terminals" {
+    let profile = workload_filter(FilterConfig { backend: .Systrap, system_guest: true, guest_fuse: true })
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 317)
+    data.put_u32_le(16, 1)
+    assert evaluate(profile, data)? == ALLOW
+    data.put_u32_le(24, 8) // SECCOMP_FILTER_FLAG_NEW_LISTENER
+    assert evaluate(profile, data)? == EPERM
+    data.put_u32_le(0, 54)
+    data.put_u32_le(24, 1)
+    data.put_u32_le(32, 26)
+    assert evaluate(profile, data)? == NOTIFY
+    data.put_u32_le(32, 50) // SO_ATTACH_BPF
+    assert evaluate(profile, data)? == EPERM
+    data.put_u32_le(0, 16)
+    data.put_u32_le(24, 0x540e)
+    assert evaluate(profile, data)? == NOTIFY
+    data.put_u32_le(24, 0x5412)
+    assert evaluate(profile, data)? == EPERM
+    data.put_u32_le(0, 165)
+    data.put_u32_le(40, 15)
+    assert evaluate(profile, data)? == (TRACE_SCALAR | 165)
+}
