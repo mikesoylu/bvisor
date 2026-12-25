@@ -2,7 +2,7 @@
 
 `runb --system` boots a **trusted** Linux system as a regular host user. systemd runs as PID 1. Docker runs inside that system with its own socket, containerd, images, volumes and networks. Guest root maps to your login on the host. The runtime needs neither KVM nor a host Docker socket.
 
-Use the [ordinary profile](SECURITY.md#default-protections) for applications that do not need to manage services and containers. System mode gives the guest [additional kernel access](SECURITY.md#rootless-system-containers), including mount and network administration inside its namespaces.
+Use the [ordinary profile](SECURITY.md#default-protections) for applications that do not need to manage services and containers. System mode still grants [additional kernel access](SECURITY.md#rootless-system-containers) for mounts, namespaces and service credentials.
 
 ## Prepare a guest
 
@@ -51,7 +51,7 @@ runb exec lab docker run --rm --memory 64m --pids-limit 12 alpine id
 
 Use `--system` only on `spec`, `run`, `create` or `do`. Control commands use the existing container's policy. You can pass a different command after `spec --bundle "$bundle" --` or launch one directly with `runb --system do --root "$bundle/rootfs" /bin/sh`. To use a predelegated hierarchy, place `--cgroup-root DIR` before `run` or `create`.
 
-The inner Docker bridge can route IPv4 TCP and UDP through the sandbox relay. Inner `--network=host` refers to the system guest. Docker firewall rules, port publishing to the physical host, external network helpers and host loopback access are outside this profile. Treat the inner containers as one trust domain.
+The inner Docker bridge can route IPv4 TCP and UDP through the sandbox relay. Inner `--network=host` refers to the system guest. Docker runs without `NET_ADMIN`. Blood handles the bridge, virtual Ethernet pairs, interface addresses, routes and selected network settings that Docker uses. The supported operations cover the default IPv4 bridge and a separate Docker bridge with one container interface named `eth0`. Arbitrary netlink commands, Docker firewall rules, port publishing to the physical host, external network helpers and host loopback access are outside this profile. Treat the inner containers as one trust domain.
 
 ## Stop and inspect
 

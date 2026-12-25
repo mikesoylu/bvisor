@@ -1,7 +1,7 @@
 namespace bvisor
 
 @derive(Copy)
-enum Worker { Filesystem, Transport, ShapedTransport, PacketLink, ShapedPacketLink, Factory, Proxy, FuseDecoder, Completion, RingCompletion, LogWriter, PacketWriter, LogWatchdog, PanicWatchdog }
+enum Worker { Filesystem, Transport, ShapedTransport, PacketLink, ShapedPacketLink, Factory, Proxy, FuseDecoder, RouteControl, NetControl, Completion, RingCompletion, LogWriter, PacketWriter, LogWatchdog, PanicWatchdog }
 
 // Use the same exit_group operation as libc _exit. Instrumented libc
 // wrappers can query the alternate signal stack first, which workers
@@ -11,7 +11,15 @@ fn worker_exit(code: i32) needs { Linux } {
     Linux.exit(code)
 }
 
-// After initialization workers retain a single private control channel
+priv fn worker_receive(mut b: std.bytes.Bytes) {
+    let pass = std.bytes.Bytes.new()
+    require_scalar(mut pass, 16, 0)
+    require_scalar(mut pass, 32, 0x40000000)
+    ret(mut pass, ALLOW)
+    guarded(mut b, 47, pass)
+}
+
+// After initialization workers use a single private control channel
 // as fd 0. Only the supervisor can supply another descriptor over it.
 fn worker_policy(role: Worker) -> std.bytes.Bytes {
     let b = filter_header()
@@ -24,14 +32,45 @@ fn worker_policy(role: Worker) -> std.bytes.Bytes {
     scalar_flags(mut b, 9, 32, 3)
     scalar_flags(mut b, 10, 32, 3)
     match role {
+        .NetControl | .RouteControl => {
+            worker_receive(mut b)
+            let ack = std.bytes.Bytes.new()
+            require_scalar(mut ack, 40, 0x4000)
+            for word in [48u32, 52, 56, 60] { require_scalar(mut ack, word, 0) }
+            ret(mut ack, ALLOW)
+            let output = std.bytes.Bytes.new()
+            insn(mut output, 0x20, 0, 0, 16)
+            insn(mut output, 0x15, 0, (ack.len() / 8).to_u8(), 0)
+            output.push_bytes(ack)
+            if role is .NetControl {
+                // fd 1 is the proc directory, 2 the initial guest netns,
+                // 3 a pinned guest netns, 4 the selected control.
+                scalar_choices(mut b, 1, 16, [4], EPERM)
+                let net = std.bytes.Bytes.new()
+                require_scalar(mut net, 24, 0x40000000)
+                insn(mut net, 0x20, 0, 0, 16)
+                rule(mut net, 2, ALLOW)
+                rule(mut net, 3, ALLOW)
+                ret(mut net, EPERM)
+                guarded(mut b, 308, net)
+                scalar_choices(mut b, 437, 16, [1], EPERM)
+                ret(mut output, EPERM)
+            } else {
+                require_scalar(mut output, 16, 1)
+                require_scalar(mut output, 36, 0)
+                insn(mut output, 0x20, 0, 0, 32)
+                insn(mut output, 0x25, 0, 1, SYSTEM_ROUTE_SIZE.to_u32())
+                ret(mut output, EPERM)
+                require_scalar(mut output, 40, 0x4040)
+                require_scalar(mut output, 56, 12)
+                ret(mut output, ALLOW)
+            }
+            guarded(mut b, 44, output)
+        },
         .FuseDecoder => {
             // Only the supervisor can pass a descriptor. recvfrom on
             // the untrusted device drops any ancillary data.
-            let pass = std.bytes.Bytes.new()
-            require_scalar(mut pass, 16, 0)
-            require_scalar(mut pass, 32, 0x40000000)
-            ret(mut pass, ALLOW)
-            guarded(mut b, 47, pass)
+            worker_receive(mut b)
             for nr in [44u32, 45u32] {
                 let transfer = std.bytes.Bytes.new()
                 require_scalar(mut transfer, 16, if nr == 44 { 0 } else { 1 })
@@ -445,5 +484,35 @@ test "ring worker can shut down only its received socket in one of the three dir
             assert (evaluate(ring, data)? == ALLOW) == (fd == 1 && how <= 2)
             assert evaluate(normal, data)? == EPERM
         }
+    }
+}
+
+test "network administration workers cannot create sockets, change credentials or mount" {
+    let route = worker_policy(.RouteControl)
+    let controls = worker_policy(.NetControl)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for n in [2u32, 16, 41, 46, 56, 59, 101, 126, 155, 165, 166, 257, 272, 321, 435] {
+        data.put_u32_le(0, n)
+        assert evaluate(route, data)? == EPERM
+        assert evaluate(controls, data)? == EPERM
+    }
+    data.put_u32_le(0, 308)
+    for handle in 0..5 {
+        data.put_u32_le(16, handle.to_u32())
+        for kind in [0u32, 0x10000000, 0x40000000, 0x20000] {
+            data.put_u32_le(24, kind)
+            assert evaluate(route, data)? == EPERM
+            assert (evaluate(controls, data)? == ALLOW) == (kind == 0x40000000 && (handle == 2 || handle == 3))
+        }
+    }
+    data.put_u32_le(0, 44)
+    data.put_u32_le(16, 1)
+    data.put_u32_le(40, 0x4040)
+    data.put_u32_le(56, 12)
+    for n in [512u32, 513, 65535] {
+        data.put_u32_le(32, n)
+        assert (evaluate(route, data)? == ALLOW) == (n == 512)
+        assert evaluate(controls, data)? == EPERM
     }
 }

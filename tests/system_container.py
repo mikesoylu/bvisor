@@ -28,6 +28,18 @@ def check_identity(pid, name, guest_pid):
     assert set(map(int, status["Gid"].split())) == {os.getgid()}
     assert status["NoNewPrivs"].strip() == "1"
     assert status["Seccomp"].strip() == "2"
+    # Read the real kernel sets from outside the guest. In particular,
+    # no thread can regain NET_ADMIN, NET_RAW, MKNOD, AUDIT_WRITE or
+    # SETFCAP on exec. Check the ceiling even for inactive permissions.
+    for thread in (proc / "task").iterdir():
+        try:
+            fields = dict(line.split(":", 1) for line in (thread / "status").read_text().splitlines())
+        except ProcessLookupError:
+            continue
+        except FileNotFoundError:
+            continue
+        for key in ("CapBnd", "CapEff", "CapPrm", "CapInh", "CapAmb"):
+            assert int(fields[key], 16) & ~0x2405FB == 0, (thread, key, fields[key])
 
 
 def wait_removed(leaf):
@@ -89,6 +101,15 @@ def exercise(binary, rootfs, base, online):
         pids = (docker / "cgroup.procs").read_text().split()
         host_daemon = next(p for p in pids if Path(f"/proc/{p}/comm").read_text().strip() == "dockerd")
         check_identity(host_daemon, "dockerd", daemon_pid)
+        shell("""
+            test "$(cat /proc/sys/net/ipv4/ip_forward)" = 1
+            # Dropping SYS_ADMIN must also disable virtual network controls.
+            if printf 0 | setpriv --bounding-set=-sys_admin -- tee /proc/sys/net/ipv4/ip_forward >/dev/null 2>&1; then
+                exit 1
+            fi
+            if printf 9 | tee /proc/sys/net/ipv4/ip_forward >/dev/null 2>&1; then exit 1; fi
+            test "$(cat /proc/sys/net/ipv4/ip_forward)" = 1
+        """)
         assert guest("systemd-run", "--quiet", "--wait", "--pipe", "--uid=nobody", "id", "-u") == "65534"
         print(f"systemd and dockerd run as host UID {os.getuid()}. Guest service UID 65534 passed.")
         assert guest("docker", "info", "--format", "{{.Driver}}") == "overlay2"
@@ -104,7 +125,17 @@ def exercise(binary, rootfs, base, online):
                 test "$(/bin/busybox cat /sys/fs/cgroup/pids.max)" = 12
                 test "$(/bin/busybox cat /sys/fs/cgroup/memory.max)" = 67108864
                 test ! -e /sys/firmware
+                test "$(/bin/busybox cat /proc/sys/net/ipv6/conf/eth0/disable_ipv6)" = 1
+                test "$(/bin/busybox cat /proc/sys/net/ipv4/ip_unprivileged_port_start)" = 0
+                /bin/busybox grep -q "^CapBnd:.*00000000000405fb$" /proc/self/status
+                if /bin/busybox ip link set eth0 down 2>/dev/null; then exit 1; fi
             '
+            docker network create extra
+            docker run --rm --network extra --cap-drop ALL local:probe /bin/sh -ec '
+                /bin/busybox grep -q "^CapEff:.*0000000000000000$" /proc/self/status
+                /bin/busybox ip route | /bin/busybox grep -q "^default via "
+            '
+            docker network rm extra
             # The client has an outer private PTY and runc allocates a
             # separate inner devpts. No controlling host terminal is used.
             script -qec 'docker run --rm -it local:probe /bin/busybox tty' /dev/null | grep -q /dev/pts/

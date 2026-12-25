@@ -1,0 +1,315 @@
+namespace bvisor
+
+// The system guest has no NET_ADMIN. Only a small set of rtnetlink
+// operations needed for Docker bridges can reach the route worker.
+// Parse one complete message. Never allow batches, unknown attributes,
+// arbitrary link types, process IDs or file numbers in the worker.
+const SYSTEM_ROUTE_SIZE: u64 = 512
+
+priv fn route_check(ok: bool) fails { std.os.Errno } {
+    if !ok { fail std.os.Errno { code: 1 } }
+}
+
+priv fn link_label(name: [u8]) -> bool {
+    if name.is_empty() || name.len() > 16 { return false }
+    let end = if name[name.len() - 1] == 0 { name.len() - 1 } else { name.len() }
+    if end == 0 || end > 15 { return false }
+    for i in 0..end {
+        let b = name[i]
+        if (b < 48 || b > 57) && (b < 65 || b > 90) && (b < 97 || b > 122) &&
+            b != 45 && b != 95 && b != 46 { return false }
+    }
+    true
+}
+
+// The nested link information layout is deliberately finite. A bridge
+// has no options. A veth has one peer with its own name and queue size.
+priv fn link_info(data: [u8]) fails { std.os.Errno } {
+    if data == b"\x0a\0\x01\0bridge\0\0\x04\0\x02\0" { return }
+    route_check(data.len() >= 36 && data[0..8] == b"\x08\0\x01\0veth" &&
+        std.bytes.load_u16_le(data, 8).to_u64() == data.len() - 8 &&
+        std.bytes.load_u16_le(data, 10) == 2 &&
+        std.bytes.load_u16_le(data, 12).to_u64() == data.len() - 12 &&
+        std.bytes.load_u16_le(data, 14) == 1)?
+    for i in 16..32 { route_check(data[i] == 0)? }
+    let length = std.bytes.load_u16_le(data, 32).to_u64()
+    route_check(length >= 6 && 32 + length <= data.len() && std.bytes.load_u16_le(data, 34) == 3 &&
+        link_label(data[36..32 + length]))?
+    let at = 32 + ((length + 3) & 0xfffffffc)
+    route_check(at == data.len() || (at + 8 == data.len() && std.bytes.load_u32_le(data, at) == 0xd0008 &&
+        std.bytes.load_u32_le(data, at + 4) <= 10000))?
+}
+
+priv fn bridge_attribute(kind: u16, value: [u8], create: bool) fails { std.os.Errno } {
+    match kind {
+        1 => route_check(value.len() == 6 && (value[0] & 1) == 0)?,
+        3 => route_check(link_label(value))?,
+        4 => route_check(value.len() == 4 && std.bytes.load_u32_le(value, 0) >= 68 &&
+            std.bytes.load_u32_le(value, 0) <= 65536)?,
+        10 | 28 => route_check(!create && value.len() == 4)?,
+        13 => route_check(value.len() == 4 && std.bytes.load_u32_le(value, 0) <= 10000)?,
+        18 => { route_check(create)?; link_info(value)? },
+        _ => fail std.os.Errno { code: 1 },
+    }
+}
+
+// Zero denotes no namespace transfer. Otherwise the return value points
+// at the one IFLA_NET_NS_FD that must be translated into a pinned handle.
+fn system_route_layout(packet: [u8]) -> u64 fails { std.os.Errno } {
+    let size = packet.len()
+    route_check(size >= 24 && size <= SYSTEM_ROUTE_SIZE && std.bytes.load_u32_le(packet, 0).to_u64() == size &&
+        std.bytes.load_u32_le(packet, 12) == 0)?
+    let op = std.bytes.load_u16_le(packet, 4)
+    let flags = std.bytes.load_u16_le(packet, 6)
+    route_check(flags == 5 || ((op == 16 || op == 20 || op == 24) &&
+        (flags == 0x605 || flags == 0x505 || flags == 0x405)))?
+    let create = op == 16 && flags != 5
+    let length = if packet[16] == 2 { 4u64 } else if packet[16] == 10 { 16u64 } else { 0u64 }
+    let pos = match op {
+        16 | 17 | 19 => {
+            route_check(size >= 32 && std.bytes.load_u32_le(packet, 16) == 0 &&
+                std.bytes.load_u32_le(packet, 24) <= 1 && std.bytes.load_u32_le(packet, 28) <= 1 &&
+                (std.bytes.load_u32_le(packet, 20) == 0) == create)?
+            32u64
+        },
+        20 | 21 => {
+            route_check(length != 0 && packet[17].to_u64() <= length * 8 &&
+                std.bytes.load_u32_le(packet, 20) != 0)?
+            24u64
+        },
+        24 | 25 => {
+            // Unicast routes in the guest's main routing table only.
+            route_check(size >= 28 && length != 0 && packet[17].to_u64() <= length * 8 &&
+                packet[18] == 0 && packet[19] == 0 && packet[20] == 254 && packet[23] == 1 &&
+                std.bytes.load_u32_le(packet, 24) == 0)?
+            28u64
+        },
+        _ => fail std.os.Errno { code: 1 },
+    }
+    let seen = 0u64
+    let target = 0u64
+    while pos < size {
+        route_check(size - pos >= 4)?
+        let n = std.bytes.load_u16_le(packet, pos).to_u64()
+        let kind = std.bytes.load_u16_le(packet, pos + 2)
+        route_check(n >= 4 && n <= size - pos && kind < 64 && (seen & (1u64 << kind.to_u32())) == 0)?
+        seen = seen | (1u64 << kind.to_u32())
+        let value = packet[pos + 4..pos + n]
+        if op < 20 {
+            bridge_attribute(kind, value, create)?
+            if kind == 28 { target = pos + 4 }
+        } else if op < 24 {
+            route_check(((kind == 1 || kind == 2 || kind == 4) && value.len() == length) ||
+                (kind == 8 && value.len() == 4))?
+        } else {
+            route_check(((kind == 1 || kind == 5 || kind == 7) && value.len() == length) ||
+                ((kind == 4 || kind == 6) && value.len() == 4))?
+        }
+        pos = pos + ((n + 3) & 0xfffffffc)
+    }
+    route_check(pos == size && (!create || (seen & 0x40008) == 0x40008))?
+    target
+}
+
+// Only the guest network namespace can own the held AF_NETLINK socket.
+// The worker has no descriptors for host or supervisor namespaces. The
+// kernel queues its ACK on the caller's original socket, so recvmsg and
+// epoll work unchanged, including for Go's nonblocking netlink client.
+priv fn apply_system_route(mut msg: BinaryMessage) needs { Linux } fails { std.os.Errno } {
+    let at = system_route_layout(msg.body)?
+    route_check(msg.fds.len() == (if at == 0 { 1 } else { 2 }) && msg.fds[0] == 1)?
+    if at != 0 {
+        route_check(msg.fds[1] == 2)?
+        msg.body.put_u32_le(at, 2)
+    }
+    let peer = std.bytes.Bytes.zeroed(12)
+    peer.put_u16_le(0, 16)
+    let n = Linux.send_to(1, msg.body, 0x4040, peer, 12)?
+    route_check(n.to_u64() == msg.body.len())?
+}
+
+priv fn system_route_loop(channel: i32, controls: bool) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let _ = Linux.prctl(15, if controls { c"rb-sysctl".as_ptr() } else { c"rb-route".as_ptr() }, 0, 0, 0)?
+    let _ = Linux.dup(channel, 0)?
+    let _ = Linux.close_range(1, 0xffffffff, 0)?
+    let ns = receive_binary_fds(0, 1)?
+    route_check(ns.body.len() == 1 && ns.body.byte(0) == 43 && ns.fds.len() == 2)?
+    if controls { route_check(open("/proc/sys/net", O_PATH | DIRECTORY | NOFOLLOW, 0)? == 3)? }
+    let _ = Linux.setns(ns.fds[0], 0x10000000)?
+    let _ = Linux.setns(ns.fds[1], 0x40000000)?
+    if controls {
+        // Keep only the system network as fd 2. Return there after each
+        // write so this worker cannot keep a stopped container alive.
+        route_check(ns.fds[0] == 1 && ns.fds[1] == 2)?
+        let _ = Linux.dup(3, 1)?
+        close(3)
+    } else { close_all(ns.fds) }
+    let _ = Linux.prctl(28, 3, 0, 0, 0)?
+    for cap in 0..(LAST_CAPABILITY + 1) { let _ = Linux.prctl(24, cap, 0, 0, 0)? }
+    let caps = if controls { 0x201000u32 } else { 0x1000u32 }
+    let _ = Linux.caps([0x20080522, 0], [caps, caps, 0, 0, 0, 0])?
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    if controls { confine_control_worker()? } else { confine_network_worker()? }
+    if controls { let _ = Linux.limit(7, [5, 5])? }
+    else { let _ = Linux.limit(7, [3, 3])? }
+    confine_worker(if controls { .NetControl } else { .RouteControl })?
+    send(0, "+")?
+    while true {
+        let msg = receive_binary_fds(0, SYSTEM_ROUTE_SIZE)?
+        if msg.body.is_empty() { return }
+        defer close_all(msg.fds)
+        let code = try {
+            if controls { apply_system_control(msg)? } else { apply_system_route(mut msg)? }
+            0u32
+        } catch {
+            std.os.Errno { code } => code.to_u32(),
+        }
+        if controls { let _ = Linux.setns(2, 0x40000000)? }
+        let out = std.bytes.Bytes.new()
+        out.push_u32_le(code)
+        if Linux.send(0, out, 0x4000)? != 4 { return }
+    }
+}
+
+fn start_system_routes(enabled: bool, role: Worker) -> Broker needs { Linux } fails { std.os.Errno } {
+    if !enabled { return Broker { pid: -1, channel: -1 } }
+    route_check(role is .RouteControl || role is .NetControl)?
+    let pair = socket_pair()?
+    errdefer close(pair.0)
+    errdefer close(pair.1)
+    let pid = Linux.fork()?
+    if pid == 0 {
+        try { system_route_loop(pair.1, role is .NetControl)? } catch { std.os.Errno { code } => worker_exit(code) }
+        worker_exit(0)
+    }
+    close(pair.1)
+    Broker { pid, channel: pair.0 }
+}
+
+fn configure_system_routes(worker: Broker, pid: i32) needs { Linux } fails { std.os.Errno, Error } {
+    let user = open("/proc/$pid/ns/user", CLOEXEC, 0)?
+    defer close(user)
+    let network = open("/proc/$pid/ns/net", CLOEXEC, 0)?
+    defer close(network)
+    send_fds(worker.channel, "+", [user, network])?
+    let ack = std.bytes.Bytes.zeroed(1)
+    ensure(readable(worker.channel, 5000) && Linux.recv(worker.channel, mut ack.slice_mut(0, 1), 0x20)? == 1 &&
+        ack.byte(0) == 43, "system route worker failed to start")?
+}
+
+priv fn route_namespace(r: Request, target: u32) -> i32 needs { Linux } fails { std.os.Errno } {
+    let request = r
+    request.a = target.to_u64()
+    let fd = request.held_file()?
+    errdefer close(fd)
+    check_route_namespace(r, fd)?
+    fd
+}
+
+fn check_route_namespace(r: Request, fd: i32) needs { Linux } fails { std.os.Errno } {
+    route_check(namespace_type(fd)? == 0x40000000)?
+    let owner = Linux.ioctl_arg(fd, 0xb701, 0)?
+    defer close(owner)
+    let user = open("/proc/${r.tid}/ns/user", CLOEXEC, 0)?
+    defer close(user)
+    route_check(same_namespace(owner, user)?)?
+}
+
+// A real capability drop in a service or inner container must disable
+// bridge administration too. Check the kernel's task status between
+// notification validity checks, never guest-supplied credentials.
+fn system_admin(r: Request) -> bool needs { Linux } {
+    if !r.valid() { return false }
+    let status = proc_numeric("/proc/${r.tid}/status")
+    let effective = system_capabilities(status, "CapEff:") ?? 0
+    let bounding = system_capabilities(status, "CapBnd:") ?? 0
+    (effective & bounding & 0x200000) != 0 && r.valid()
+}
+
+fn system_route_send(channel: i32, fd: i32, r: Request, sixth: u64) -> bool needs { Linux } fails { std.os.Errno } {
+    if channel < 0 || r.nr != 44 || r.c < 24 || r.c > SYSTEM_ROUTE_SIZE || r.d != 0 || r.e == 0 ||
+        sixth != 12 || (socket_scalar(fd, 39) ?? 0) != 16 || socket_scalar(fd, 38)? != 0 { return false }
+    let packet = r.input(r.b, r.c)?
+    let kind = std.bytes.load_u16_le(packet, 4)
+    match kind {
+        16 | 17 | 19 | 20 | 21 | 24 | 25 => {},
+        _ => return false,
+    }
+    let dest = route_destination(r, r.e, sixth)?
+    route_check(dest.0 == 0 && dest.1 == 0 && system_admin(r))?
+    let at = system_route_layout(packet)?
+    let handles: Vec<i32> = [fd]
+    if at != 0 { handles.push(route_namespace(r, std.bytes.load_u32_le(packet, at))?) }
+    defer { if handles.len() == 2 { close(handles[1]) } }
+    route_exchange(channel, packet, handles, r)?
+    true
+}
+
+fn route_exchange(channel: i32, packet: [u8], handles: Vec<i32>, r: Request) needs { Linux } fails { std.os.Errno } {
+    route_check(r.valid())?
+    send_binary_rights(channel, packet, handles)?
+    let out = std.bytes.Bytes.zeroed(4)
+    if !readable(channel, 1000) || (Linux.recv(channel, mut out.slice_mut(0, 4), 0x20) ?? -1) != 4 {
+        let _ = Linux.shutdown(channel, 2)
+        fail std.os.Errno { code: 5 }
+    }
+    let code = std.bytes.load_u32_le(out, 0)
+    route_check(code <= 4095)?
+    r.respond(if code == 0 { r.c } else { 0 }, code)
+}
+
+test "system route messages are single requests without hidden namespace references" {
+    let transfer = std.bytes.Bytes.new()
+    let _ = route_start(mut transfer, 19, 5, 1, 0)
+    transfer.resize(32, 0)
+    transfer.put_u32_le(20, 3)
+    route_number(mut transfer, 28, 20)
+    route_end(mut transfer, 0)
+    assert system_route_layout(transfer)? == 36
+    for n in 0..transfer.len() { assert (try system_route_layout(transfer.view_range(0, n))).is_err() }
+    for kind in [15u16, 19, 37, 46, 0x801c, 0xffff] {
+        let other = transfer.clone()
+        other.put_u16_le(34, kind)
+        assert (try system_route_layout(other)).is_err()
+    }
+    let batch = transfer.clone()
+    batch.push_bytes(transfer)
+    assert (try system_route_layout(batch)).is_err()
+    route_number(mut transfer, 28, 23)
+    route_end(mut transfer, 0)
+    assert (try system_route_layout(transfer)).is_err()
+    let link = std.bytes.Bytes.new()
+    let _ = route_start(mut link, 16, 0x605, 2, 0)
+    link.resize(32, 0)
+    route_attr(mut link, 3, b"docker0\0")
+    route_attr(mut link, 18, b"\x0a\0\x01\0bridge\0\0\x04\0\x02\0")
+    route_end(mut link, 0)
+    assert system_route_layout(link)? == 0
+    for n in 0..link.len() {
+        let short = link.clone()
+        short.put_u32_le(0, n.to_u32())
+        assert (try system_route_layout(short.view_range(0, n))).is_err()
+    }
+    link.set(52, 0)
+    assert (try system_route_layout(link)).is_err()
+    assert link_label(b"eth0") && link_label(b"eth0\0")
+    assert !link_label(b"eth0\0junk") && !link_label(b"a/b")
+}
+
+test "a nested veth pair accepts only a label and bounded queue" {
+    let peer = std.bytes.Bytes.zeroed(16)
+    route_attr(mut peer, 3, b"veth123\0")
+    route_number(mut peer, 13, 0)
+    let info = std.bytes.Bytes.new()
+    route_attr(mut info, 1, b"veth")
+    let config = std.bytes.Bytes.new()
+    route_attr(mut config, 1, peer)
+    route_attr(mut info, 2, config)
+    link_info(info)?
+    for i in 0..info.len() { assert (try link_info(info.view_range(0, i))).is_err() }
+    info.put_u16_le(info.len() - 6, 28)
+    assert (try link_info(info)).is_err()
+}

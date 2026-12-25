@@ -111,11 +111,10 @@ fn join_system_guest(ns: Vec<i32>) needs { Linux } fails { std.os.Errno } {
     let _ = Linux.chdir(c"/")?
 }
 
-// Namespaced service and container administration only. Drop the rest
-// from the bounding set before any guest program can run.
-// The inner OCI runtime applies Docker's bounding set. The MKNOD
-// capability does not authorize device creation through our base filter.
-const SYSTEM_CAPS: u32 = 0xa80425fb | 0x201000 // Docker + SYS_ADMIN and NET_ADMIN
+// Never put NET_ADMIN, NET_RAW, MKNOD, AUDIT_WRITE or SETFCAP in any guest set.
+// runc still requests the last four in its default OCI list.
+const SYSTEM_DOCKER_CAPS: u32 = 0xa80425fb
+const SYSTEM_CAPS: u32 = 0x405fb | 0x200000
 
 fn system_credentials() needs { Linux } fails { std.os.Errno } {
     let _ = Linux.prctl(38, 1, 0, 0, 0)?
@@ -147,6 +146,18 @@ priv fn system_options(mut b: std.bytes.Bytes, level: u32, keys: Vec<u32>, actio
 }
 
 fn system_filter(mut b: std.bytes.Bytes, config: FilterConfig, launcher: bool) {
+    if !launcher {
+        rule(mut b, 126, TRACE_SCALAR | 126)
+        if !config.guest_fuse {
+            let write = std.bytes.Bytes.new()
+            insn(mut write, 0x20, 0, 0, 16)
+            insn(mut write, 0x35, 0, 2, FUSE_FIRST)
+            insn(mut write, 0x35, 1, 0, FUSE_END)
+            ret(mut write, NOTIFY)
+            insn(mut write, 0x20, 0, 0, 0)
+            guarded(mut b, 1, write)
+        }
+    }
     // An inner runc uses scalar clone, unshare, pivot_root and setns.
     // Force the libc clone3 fallback even when the outer backend traces.
     rule(mut b, 435, ENOSYS)
@@ -233,6 +244,82 @@ fn system_filter(mut b: std.bytes.Bytes, config: FilterConfig, launcher: bool) {
     guarded(mut net, 16, route)
     insn(mut net, 0x20, 0, 0, 0)
     guarded(mut b, 41, net)
+}
+
+// Translate a Docker-style self capset to the supported subset. Do not
+// change other requests (including attempts to grant unrelated rights).
+// Linux must apply the actual drop, including any SETUID/GID changes.
+// A racing writer still cannot exceed the task's real permitted set.
+fn system_cap_mask(data: [u8]) -> Option<u32> {
+    if data.len() != 24 { return .None }
+    let mask = std.bytes.load_u32_le(data, 0)
+    if (mask & SYSTEM_DOCKER_CAPS) != mask || (mask & SYSTEM_CAPS) == mask ||
+        std.bytes.load_u32_le(data, 4) != mask { return .None }
+    for i in 8..24 { if data[i] != 0 { return .None } }
+    .Some(mask & SYSTEM_CAPS)
+}
+
+fn system_capabilities(status: str, field: str) -> u64 fails { Error } {
+    image_number(descriptor_info(status, field)?)?
+}
+
+// Only the transition from the system profile to an inner container
+// may narrow an OCI list. runc drops SYS_ADMIN from the bounding set
+// first. Ordinary capset requests must retain Linux's EPERM behavior.
+fn entering_container(status: str) -> bool {
+    let permitted = system_capabilities(status, "CapPrm:") ?? { return false }
+    let bound = system_capabilities(status, "CapBnd:") ?? { return false }
+    (permitted & 0x200000) != 0 && (bound & 0x200000) == 0
+}
+
+priv fn stopped_bytes(tid: i32, addr: u64, size: u64) -> Option<std.bytes.Bytes> needs { Linux } {
+    if addr == 0 || addr >= 0x8000000000000000 { return .None }
+    let p = checked_alloc(size) ?? { return .None }
+    defer Linux.free(p)
+    if (Linux.peek(tid, [p, size], 1, [addr, size], 1, 0) ?? -1) != size.to_i64() { return .None }
+    let data = std.bytes.Bytes.zeroed(size)
+    let _ = Linux.get(mut data.slice_mut(0, size), p, size)
+    .Some(data)
+}
+
+fn system_capset(tid: i32, mut regs: std.bytes.Bytes) -> bool needs { Linux } {
+    let sp = std.bytes.load_u64_le(regs, 152)
+    if sp < 256 || sp >= 0x8000000000000000 { return false }
+    let .Some(header) = stopped_bytes(tid, std.bytes.load_u64_le(regs, 112), 8) else { return false }
+    if std.bytes.load_u64_le(header, 0) != 0x20080522 { return false }
+    let .Some(data) = stopped_bytes(tid, std.bytes.load_u64_le(regs, 104), 24) else { return false }
+    let .Some(mask) = system_cap_mask(data) else { return false }
+    if !entering_container(proc_numeric("/proc/$tid/status")) { return false }
+    data.put_u32_le(0, mask)
+    data.put_u32_le(4, mask)
+    let src = copy_in(data) ?? { return false }
+    defer Linux.free(src)
+    if (Linux.write_init(tid, [src, 24], 1, [sp - 160, 24], 1, 0) ?? -1) != 24 { return false }
+    regs.put_u64_le(104, sp - 160)
+    true
+}
+
+test "Docker capability narrowing only removes unsupported rights at the inner boundary" {
+    let status = "CapPrm:\t00000000002405fb\nCapBnd:\t00000000000405fb\n"
+    assert entering_container(status)
+    assert !entering_container("CapPrm:\t200000\nCapBnd:\t200000")
+    assert !entering_container("CapPrm:\t0\nCapBnd:\t0")
+    assert !entering_container("CapPrm:\t200000")
+    assert !entering_container("Name:\tCapPrm:\t200000\nCapBnd:\t0")
+    let data = std.bytes.Bytes.zeroed(24)
+    assert system_cap_mask(data).is_none()
+    data.put_u32_le(0, SYSTEM_DOCKER_CAPS)
+    assert system_cap_mask(data).is_none()
+    data.put_u32_le(4, SYSTEM_DOCKER_CAPS)
+    assert system_cap_mask(data) == .Some(0x405fb)
+    for i in 8..24 {
+        data.set(i, 1)
+        assert system_cap_mask(data).is_none()
+        data.set(i, 0)
+    }
+    data.put_u32_le(0, 0xffffffff)
+    data.put_u32_le(4, 0xffffffff)
+    assert system_cap_mask(data).is_none()
 }
 
 test "only the operator can select a system guest and its private subtree" {
