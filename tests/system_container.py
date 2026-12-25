@@ -62,7 +62,7 @@ def check_inner(group, init, guest, name, ceiling):
             if len(ns) == depth + 2 and ns[depth] == target:
                 check_identity(pid, "busybox", 1, ceiling)
                 # Check the real namespaces and the guest view independently.
-                for kind in ("uts", "cgroup", "ipc"):
+                for kind in ("uts", "cgroup", "ipc", "net"):
                     assert os.readlink(f"/proc/{pid}/ns/{kind}") == os.readlink(f"/proc/{init}/ns/{kind}")
                     nested = guest("readlink", f"/proc/{target}/ns/{kind}")
                     assert nested != guest("readlink", f"/proc/1/ns/{kind}")
@@ -80,7 +80,7 @@ def check_helpers(pid):
                   if line.startswith("PPid:"))
     expected = {"rb-route": 0x1000, "rb-sysctl": 0x201000,
                 "rb-fsctx": 0x200000, "rb-nsfs": 0x200000, "rb-cgns": 0x200000,
-                "rb-mqueue": 0x2000CA, "rb-shm": 0, "rb-layers": 0x20001B,
+                "rb-netview": 0x200000, "rb-socket": 0x2000C0, "rb-mqueue": 0x2000CA, "rb-shm": 0, "rb-layers": 0x20001B,
                 "rb-mntattr": 0x240000, "rb-move": 0x240000,
                 "rb-umount": 0x240000, "rb-pivot": 0x240000}
     children = Path(f"/proc/{parent}/task/{parent}/children").read_text().split()
@@ -257,6 +257,69 @@ def exercise(binary, rootfs, base, online):
                 deny(308, call(257, -100, "/proc/self/ns/time", 0, 0), 0);
                 call(308, $handles{net}, 0);
                 call(308, $handles{net}, $kinds{net});
+                my $net = $kinds{net};
+                my $netid = readlink("/proc/self/ns/net");
+                my $addr = pack("S<a*", 1, "\0bvisor.bind.$$");
+                my $basefd = call(41, 1, 2, 0);
+                call(49, $basefd, $addr, length($addr));
+                deny(56, $net | 0x811, 0, 0, 0, 0);
+                die "partial net" unless readlink("/proc/self/ns/net") eq $netid;
+                my $netpid = call(56, $net | 17, 0, 0, 0, 0);
+                if (!$netpid) {
+                    my $name = readlink("/proc/self/ns/net");
+                    die "network" if $name eq $netid;
+                    my $savednet = call(257, -100, "/proc/thread-self/ns/net", 0, 0);
+                    die "network identity" unless readlink("/proc/self/fd/$savednet") eq $name;
+                    my $privatefd = call(41, 1, 0x80802, 0);
+                    die "socket flags" unless call(72, $privatefd, 1, 0) == 1 && (call(72, $privatefd, 3, 0) & 0x800);
+                    call(49, $privatefd, $addr, length($addr));
+                    my $pair = "\0" x 8;
+                    deny(53, 1, 2, 0, 0);
+                    deny(53, 2, 2, 0, $pair);
+                    die "socketpair" if syscall(53, 1, 0x80802, 0, $pair) < 0;
+                    my ($left, $right) = unpack("L<2", $pair);
+                    die "pair flags" unless call(72, $left, 1, 0) == 1 && (call(72, $right, 3, 0) & 0x800);
+                    call(44, $left, "p", 1, 0, $addr, length($addr));
+                    my $pairbyte = "?";
+                    die "pair network" unless syscall(0, $privatefd, $pairbyte, 1) == 1 && $pairbyte eq "p";
+                    call(3, $left);
+                    call(3, $right);
+                    my $otherfd = call(41, 1, 2, 0);
+                    deny(49, $otherfd, $addr, length($addr));
+                    deny(41, 17, 3, 0);
+                    deny(41, 2, 3, 1);
+                    for my $family (2, 10) {
+                        for my $pair ([1,0],[0x80801,6],[2,0],[0x80002,17]) {
+                            call(3, call(41, $family, @$pair));
+                        }
+                    }
+                    call(3, call(41, 16, 3, 0));
+                    call(3, call(41, 16, 2, 0));
+                    call(308, $peer, $net);
+                    die "pidfd network" unless readlink("/proc/self/ns/net") eq $netid;
+                    # The sender remains in the private network after rejoining.
+                    call(44, $otherfd, "m", 1, 0, $addr, length($addr));
+                    my $byte = "?";
+                    die "lost private socket" unless syscall(0, $privatefd, $byte, 1) == 1 && $byte eq "m";
+                    call(308, $savednet, 0);
+                    die "rejoin" unless readlink("/proc/self/ns/net") eq $name;
+                    my $table = qx(cat /proc/self/net/unix);
+                    die "unix view" unless scalar(grep { /bvisor\.bind\./ } split("\n", $table)) == 1;
+                    call(272, $net);
+                    die "unshare" if readlink("/proc/self/ns/net") eq $name;
+                    call(3, call(41, 1, 2, 0)); # warm the worker before dropping credentials
+                    call(116, 0, 0);
+                    call(119, 65534, 65534, 65534);
+                    call(117, 65534, 65534, 65534);
+                    my $sock = call(41, 1, 2, 0);
+                    call(49, $sock, $addr, length($addr));
+                    my @info = stat "/proc/self/fd/$sock";
+                    die "worker identity" unless $info[4] == 65534 && $info[5] == 65534;
+                    deny(308, $handles{net}, 0);
+                    exit 0;
+                }
+                die "network child" unless waitpid($netpid, 0) == $netpid && $? == 0;
+                call(3, $basefd);
                 deny(272, 0x100020000);
                 sub table {
                     my ($kind, $key) = @_;

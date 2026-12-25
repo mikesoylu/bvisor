@@ -13,7 +13,9 @@ priv fn stopped_nsfd(tid: i32, slot: u64) -> i32 needs { Linux } fails { std.os.
 
 const IPC_NAMESPACE: u32 = 0x08000000
 const PIDFD_GET_IPC_NAMESPACE: u32 = 0xff02
-const BLOOD_NAMESPACES: u32 = UTS_NAMESPACE | CGROUP_NAMESPACE | IPC_NAMESPACE
+const NET_NAMESPACE: u32 = 0x40000000
+const PIDFD_GET_NET_NAMESPACE: u32 = 0xff04
+const BLOOD_NAMESPACES: u32 = UTS_NAMESPACE | CGROUP_NAMESPACE | IPC_NAMESPACE | NET_NAMESPACE
 
 priv fn join_namespace(mut table: SystemSpace, tid: i32, fd: i32, base: [u8]) needs { Linux } fails { std.os.Errno } {
     let id = stat_words(fd)?[1]
@@ -29,12 +31,14 @@ fn commit_membership(mut k: Kernel, parent: i32, tid: i32) needs { Linux } {
     k.system_groups.child(parent, tid, b"")
     if parent == tid && k.system_ipc.pending.contains(tid) { k.sems.owners.leave(tid) }
     k.system_ipc.child(parent, tid, b"")
+    k.routes.space.child(parent, tid, b"")
 }
 
 fn cancel_membership(mut k: Kernel, tid: i32) needs { Linux } {
     k.system_names.cancel(tid)
     k.system_groups.cancel(tid)
     k.system_ipc.cancel(tid)
+    k.routes.space.cancel(tid)
 }
 
 priv fn reserve_membership(mut k: Kernel, tid: i32, flags: u32) needs { Linux } fails { std.os.Errno } {
@@ -48,6 +52,11 @@ priv fn reserve_membership(mut k: Kernel, tid: i32, flags: u32) needs { Linux } 
         k.system_ipc.check_slot(tid)?
         if Linux.send(k.nodes_worker, b"I", 0x4040)? != 1 { fail std.os.Errno { code: 5 } }
         k.system_ipc.reserve(tid, context_result(k.nodes_worker, true)?)?
+    }
+    if (flags & NET_NAMESPACE) != 0 {
+        k.routes.space.check_slot(tid)?
+        if Linux.send(k.nodes_worker, b"N", 0x4040)? != 1 { fail std.os.Errno { code: 5 } }
+        k.routes.space.reserve(tid, context_result(k.nodes_worker, true)?)?
     }
     if (flags & CGROUP_NAMESPACE) != 0 {
         k.system_groups.check_slot(tid)?
@@ -95,6 +104,10 @@ fn system_transition(mut k: Kernel, tid: i32, nr: u64, mut regs: std.bytes.Bytes
                 let id = k.system_ipc.group(who)
                 k.system_ipc.join(tid, id, tid, b"", false)
             }
+            if (flags & NET_NAMESPACE) != 0 {
+                let id = k.routes.space.group(who)
+                k.routes.space.join(tid, id, tid, b"", false)
+            }
             if (flags & CGROUP_NAMESPACE) != 0 {
                 let id = k.system_groups.group(who)
                 k.system_groups.join(tid, id, tid, b"", false)
@@ -109,6 +122,7 @@ fn system_transition(mut k: Kernel, tid: i32, nr: u64, mut regs: std.bytes.Bytes
             join_namespace(mut k.system_ipc, tid, fd, b"")?
             k.sems.owners.leave(tid)
         }
+        else if kind == NET_NAMESPACE { join_namespace(mut k.routes.space, tid, fd, b"")? }
         else if kind == CGROUP_NAMESPACE { join_namespace(mut k.system_groups, tid, fd, b"")? }
         else {
             regs.put_u64_le(104, kind.to_u64())
@@ -158,18 +172,20 @@ fn system_ns_entry(k: Kernel, r: Request, path: str) -> i32 needs { Linux } {
     if !k.system_guest || !path.starts_with("/proc/") { return -1 }
     let uts = path.ends_with("/ns/uts")
     let ipc = path.ends_with("/ns/ipc")
-    let tail = if uts || ipc { 7u64 } else if path.ends_with("/ns/cgroup") { 10u64 } else { return -1 }
+    let network = path.ends_with("/ns/net")
+    let tail = if uts || ipc || network { 7u64 } else if path.ends_with("/ns/cgroup") { 10u64 } else { return -1 }
     if path.len() <= 6 + tail { return -1 }
     let tid = proc_ns_thread(r, path[6..path.len() - tail].clone())
     if tid <= 0 || (tid != r.tid.to_i32() && tid != request_group(r) && !system_admin(r)) || !r.valid() {
         return -1
     }
     if uts { k.system_names.pins.lookup(k.system_names.group(tid)) ?? -1 }
+    else if network { k.routes.space.pins.lookup(k.routes.space.group(tid)) ?? -1 }
     else if ipc { k.system_ipc.pins.lookup(k.system_ipc.group(tid)) ?? -1 }
     else { k.system_groups.pins.lookup(k.system_groups.group(tid)) ?? -1 }
 }
 
-test "only the namespace worker may request a UTS or IPC handle from its pinned pidfd" {
+test "only the namespace worker may request a UTS, IPC or network handle from its pinned pidfd" {
     let data = std.bytes.Bytes.zeroed(64)
     data.put_u32_le(4, 0xc000003e)
     let nodes = worker_policy(.MountNodes)
@@ -179,14 +195,14 @@ test "only the namespace worker may request a UTS or IPC handle from its pinned 
     data.put_u32_le(0, 272)
     for kind in [0u32, 0x20000, 0x4000000, 0x4020000, 0x8000000, 0x10000000, 0x20000000, 0x40000000] {
         data.put_u32_le(16, kind)
-        assert (evaluate(nodes, data)? == ALLOW) == (kind == UTS_NAMESPACE || kind == IPC_NAMESPACE)
+        assert (evaluate(nodes, data)? == ALLOW) == (kind == UTS_NAMESPACE || kind == IPC_NAMESPACE || kind == NET_NAMESPACE)
     }
     data.put_u32_le(0, 16)
     for fd in [0u32, 1, 2, 3, 4, 5, 6, 7] {
         data.put_u32_le(16, fd)
-        for cmd in [0u32, 0xb703, 0xff02, 0xff03, 0xff05, 0xff09, PIDFD_GET_UTS_NAMESPACE] {
+        for cmd in [0u32, 0xb703, 0xff02, 0xff03, 0xff04, 0xff05, 0xff09, PIDFD_GET_UTS_NAMESPACE] {
             data.put_u32_le(24, cmd)
-            let supported = cmd == PIDFD_GET_UTS_NAMESPACE || cmd == PIDFD_GET_IPC_NAMESPACE
+            let supported = cmd == PIDFD_GET_UTS_NAMESPACE || cmd == PIDFD_GET_IPC_NAMESPACE || cmd == PIDFD_GET_NET_NAMESPACE
             assert (evaluate(nodes, data)? == ALLOW) == (fd == 6 && supported)
             if supported {
                 assert evaluate(guest, data)? == EPERM

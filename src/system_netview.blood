@@ -1,0 +1,140 @@
+namespace bvisor
+
+// Descriptor 1 is /proc/sys/net. Descriptor 2 is /proc/self/net in
+// this single-threaded worker. Linux selects the network at lookup.
+// Neither the guest nor the worker can supply a directory to traverse.
+fn network_leaf(path: str) -> Option<(i32, str)> {
+    if path.starts_with("/proc/sys/net/") {
+        let key = path[10..path.len()].clone().replace("/", ".")
+        if !network_visible(key) && system_control_op(path) == 0 { return .None }
+        let fixed = key.replace(".", "/")
+        if path != "/proc/sys/$fixed" || fixed.len() <= 4 { return .None }
+        return .Some((1, fixed[4..fixed.len()].clone()))
+    }
+    if !path.starts_with("/proc/net/") { return .None }
+    let name = match path {
+        "/proc/net/tcp" | "/proc/net/tcp6" | "/proc/net/udp" | "/proc/net/udp6" |
+        "/proc/net/icmp" | "/proc/net/icmp6" | "/proc/net/raw" | "/proc/net/raw6" |
+        "/proc/net/unix" => path[10..path.len()].clone(),
+        _ => network_record_name(path) ?? { return .None },
+    }
+    .Some((2, name))
+}
+
+priv fn private_net_file(msg: BinaryMessage) -> i32 needs { Linux } fails { std.os.Errno } {
+    if msg.fds.len() != 1 || msg.fds[0] != 4 { fail std.os.Errno { code: 22 } }
+    let path = msg.body.to_str() ?? { fail std.os.Errno { code: 22 } }
+    let leaf = network_leaf(path) ?? { fail std.os.Errno { code: 1 } }
+    let _ = Linux.setns(4, NET_NAMESPACE.to_i32())?
+    defer { if (Linux.setns(3, NET_NAMESPACE.to_i32()) ?? -1) != 0 { worker_exit(1) } }
+    provide { std.mem.Arena } {
+        Linux.open_in(437, leaf.0.to_i64(), cstr(leaf.1)?, [0xa0000, 0, 0x0f], 24)?.to_i32()
+    }
+}
+
+fn net_view_loop(channel: i32) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let _ = Linux.prctl(15, c"rb-netview".as_ptr(), 0, 0, 0)?
+    let _ = Linux.dup(channel, 0)?
+    let _ = Linux.close_range(1, 0xffffffff, 0)?
+    let ns = receive_binary_fds(0, 1)?
+    if ns.body.view_of() != b"+" || ns.fds.len() != 2 { fail std.os.Errno { code: 22 } }
+    let _ = Linux.setns(ns.fds[0], 0x10000000)?
+    let _ = Linux.setns(ns.fds[1], NET_NAMESPACE.to_i32())?
+    let _ = Linux.dup(ns.fds[1], 3)?
+    close_all(ns.fds)
+    if open("/proc/sys/net", O_PATH | DIRECTORY | NOFOLLOW, 0)? != 1 ||
+        open("/proc/self/net", O_PATH | DIRECTORY | NOFOLLOW, 0)? != 2 { fail std.os.Errno { code: 5 } }
+    let _ = Linux.prctl(28, 3, 0, 0, 0)?
+    for cap in 0..(LAST_CAPABILITY + 1) { let _ = Linux.prctl(24, cap, 0, 0, 0)? }
+    let _ = Linux.caps([0x20080522, 0], [0x200000, 0x200000, 0, 0, 0, 0])?
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let rules = Linux.landlock_new(444, [FILE_RIGHTS], 8, 0)?
+    permit_tree(rules, 1, FILE_READ)?
+    permit_tree(rules, 2, FILE_READ)?
+    let _ = Linux.landlock_enter(446, rules, 0)?
+    close(rules.to_i32())
+    confine_worker(.NetworkView)?
+    send(0, "+")?
+    while true {
+        let msg = receive_binary_fds(0, 128)?
+        defer close_all(msg.fds)
+        if msg.body.is_empty() { return }
+        let result = try { private_net_file(msg)? } catch { std.os.Errno { code } => 0 - code }
+        context_reply(result)?
+    }
+}
+
+// Check the response type and take a bounded snapshot. No worker file
+// descriptor reaches the guest, even on a failed read or malformed row.
+fn system_net_view(d: RouteDomain, r: Request, path: str, resolve: u64)
+    -> Option<str> needs { Linux } fails { std.os.Errno } {
+    let canonical = path
+    let tid = r.tid.to_i32()
+    let owner = ""
+    if !path.starts_with("/proc/sys/net/") && !path.starts_with("/proc/net/") {
+        if !path.starts_with("/proc/") { return .None }
+        let suffix = path[6..path.len()].clone()
+        let parts = suffix.split("/net/")
+        if parts.len() != 2 { return .None }
+        owner = parts[0].clone()
+        canonical = "/proc/net/${parts[1]}"
+    }
+    let leaf = network_leaf(canonical) ?? { return .None }
+    if (resolve & 4) != 0 && (path.starts_with("/proc/net/") || owner == "self" || owner == "thread-self") {
+        fail std.os.Errno { code: 40 }
+    }
+    if !r.valid() { fail std.os.Errno { code: 3 } }
+    if !owner.is_empty() {
+        tid = proc_ns_thread(r, owner)
+        if tid <= 0 { fail std.os.Errno { code: 2 } }
+        if d.space.group(tid) != d.space.group(r.tid.to_i32()) && !system_admin(r) { fail std.os.Errno { code: 13 } }
+    }
+    let ns = d.space.descriptor(tid, "net")?
+    defer close(ns)
+    check_system_namespace(r, ns, NET_NAMESPACE)?
+    if d.reader < 0 || !r.valid() { fail std.os.Errno { code: 3 } }
+    send_binary_rights(d.reader, canonical, [ns])?
+    let fd = context_result(d.reader, true)?
+    defer close(fd)
+    if fs_type(fd)? != 0x9fa0 || node_kind(stat_words(fd)?) != 0x8000 ||
+        (Linux.fcntl(fd, 3, 0)? & 3) != 0 { fail std.os.Errno { code: 5 } }
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let text = read_proc_records(fd, mut buf, 1048576, true) ?? { fail std.os.Errno { code: 5 } }
+    if leaf.0 == 2 && network_record_name(canonical).is_none() {
+        let rows = socket_rows(text, leaf.1 == "unix", d.hidden) ?? { fail std.os.Errno { code: 5 } }
+        return .Some(rows)
+    }
+    .Some(text)
+}
+
+test "network worker restricts lookup to known per-network records" {
+    for name in ["/proc/sys/net/ipv4/ip_forward", "/proc/sys/net/ipv6/conf/eth0/disable_ipv6",
+        "/proc/net/route", "/proc/net/unix", "/proc/net/dev_snmp6/lo"] {
+        assert network_leaf(name).is_some()
+    }
+    for name in ["/proc/sys/net/ipv4.ip_forward", "/proc/sys/net/ipv4/tcp_fastopen_key",
+        "/proc/net/../stat", "/proc/net/netlink", "/proc/net/tcp/../udp", "/proc/net/dev\0", "/proc/net/sockstat"] {
+        assert network_leaf(name).is_none()
+    }
+    let policy = worker_policy(.NetworkView)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [0u32, 1, 2, 16, 41, 56, 59, 101, 126, 165, 257, 272, 435, 438] {
+        data.put_u32_le(0, nr)
+        assert evaluate(policy, data)? == EPERM
+    }
+    for fd in 0..7 {
+        data.put_u32_le(16, fd.to_u32())
+        data.put_u32_le(0, 437)
+        data.put_u32_le(40, 24)
+        assert (evaluate(policy, data)? == ALLOW) == (fd == 1 || fd == 2)
+        data.put_u32_le(0, 308)
+        data.put_u32_le(24, NET_NAMESPACE)
+        assert (evaluate(policy, data)? == ALLOW) == (fd == 3 || fd == 4)
+        data.put_u32_le(24, IPC_NAMESPACE)
+        assert evaluate(policy, data)? == EPERM
+    }
+}

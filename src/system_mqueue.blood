@@ -3,7 +3,6 @@ namespace bvisor
 // mq_open and mq_unlink select objects in the calling IPC namespace.
 // Once open, a descriptor carries its access mode and queue identity
 // across setns and SCM_RIGHTS. Data transfers stay on the native path.
-const MQ_GROUPS: u64 = 512
 const MQ_HEADER: u64 = 56
 const MQ_OPEN_FLAGS: u32 = 0x808c3
 const MQ_WORKER_CAPS: u32 = 0x2000ca // SYS_ADMIN, SETUID/GID, DAC_OVERRIDE, FOWNER
@@ -25,7 +24,7 @@ priv fn mq_packet(r: Request) -> std.bytes.Bytes needs { Linux } fails { std.os.
     // requests. Never guess omitted groups or borrow the worker's UID.
     if !status.contains("\nNStgid:") { fail std.os.Errno { code: 13 } }
     let actor = fuse_actor_from(status) ?? { fail std.os.Errno { code: 13 } }
-    if actor.groups.len() > MQ_GROUPS { fail std.os.Errno { code: 7 } }
+    if actor.groups.len() > ACTOR_GROUPS { fail std.os.Errno { code: 7 } }
     let caps = if actor.uid == 0 {
         let permitted = system_capabilities(status, "CapEff:") ?? 0
         let bound = system_capabilities(status, "CapBnd:") ?? 0
@@ -84,30 +83,24 @@ fn system_mqueue(k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
 
 // The child has one IPC handle and one reply socket. Establish the
 // caller's credentials, limits and umask before touching a queue.
-priv fn run_mqueue(data: [u8]) -> i32 needs { Linux } fails { std.os.Errno } {
+fn run_mqueue(data: [u8]) -> i32 needs { Linux } fails { std.os.Errno } {
     if data.len() <= MQ_HEADER { fail std.os.Errno { code: 22 } }
     let nr = std.bytes.load_u32_le(data, 0)
     let flags = std.bytes.load_u32_le(data, 4)
     let mode = std.bytes.load_u32_le(data, 8)
-    let uid = std.bytes.load_u32_le(data, 12)
-    let gid = std.bytes.load_u32_le(data, 16)
     let groups = std.bytes.load_u32_le(data, 20).to_u64()
     let caps = std.bytes.load_u32_le(data, 24)
     let has_attr = std.bytes.load_u32_le(data, 28)
     let limit = std.bytes.load_u64_le(data, 32)
     let at = MQ_HEADER + groups * 4
     if (nr != 240 && nr != 241) || flags != (flags & MQ_OPEN_FLAGS) || (flags & 3) == 3 ||
-        mode > 511 || uid >= DOCKER_ID_COUNT || gid >= DOCKER_ID_COUNT || (caps & 10) != caps ||
-        (uid != 0 && caps != 0) || groups > MQ_GROUPS || at >= data.len() || has_attr > 1 {
+        mode > 511 || groups > ACTOR_GROUPS || at >= data.len() || has_attr > 1 {
         fail std.os.Errno { code: 22 }
     }
     mq_component(data[at..data.len()])?
     let name = std.bytes.Bytes.new()
     name.push_bytes(data[at..data.len()])
     name.push_byte(0)
-    for i in 0..groups {
-        if std.bytes.load_u32_le(data, MQ_HEADER + 4 * i) >= DOCKER_ID_COUNT { fail std.os.Errno { code: 22 } }
-    }
     let _ = Linux.setns(1, 0x08000000)?
     let rules = Linux.landlock_new(444, [FILE_RIGHTS], 8, 0)?
     permit_tree(rules, 2, FILE_READ | WRITE_DATA)?
@@ -116,15 +109,7 @@ priv fn run_mqueue(data: [u8]) -> i32 needs { Linux } fails { std.os.Errno } {
     close(2)
     close(1)
     let _ = Linux.limit(12, [limit, limit])?
-    if groups == 0 { let _ = Linux.groups(0, 0)? }
-    else {
-        let ptr = copy_in(data[MQ_HEADER..at])?
-        defer Linux.free(ptr)
-        let _ = Linux.groups(groups, ptr)?
-    }
-    let _ = Linux.set_ids(119, gid.to_i64(), gid.to_i64(), gid.to_i64())?
-    let _ = Linux.set_ids(117, uid.to_i64(), uid.to_i64(), uid.to_i64())?
-    let _ = Linux.caps([0x20080522, 0], [caps, caps, 0, 0, 0, 0])?
+    apply_actor(data, MQ_HEADER, caps)?
     if nr == 241 { return Linux.queue_unlink(241, name)?.to_i32() }
     let attr = 0u64
     if has_attr == 1 {
@@ -135,50 +120,6 @@ priv fn run_mqueue(data: [u8]) -> i32 needs { Linux } fails { std.os.Errno } {
     }
     defer { if attr != 0 { Linux.free(attr) } }
     Linux.queue_open(240, name, flags.to_i64(), mode.to_i64(), attr)?.to_i32()
-}
-
-fn mqueue_loop(channel: i32) needs { Linux } fails { std.os.Errno } {
-    let _ = Linux.prctl(1, 9, 0, 0, 0)?
-    let _ = Linux.prctl(4, 0, 0, 0, 0)?
-    let _ = Linux.prctl(15, c"rb-mqueue".as_ptr(), 0, 0, 0)?
-    let _ = Linux.dup(channel, 0)?
-    let _ = Linux.close_range(1, 0xffffffff, 0)?
-    let setup = receive_binary_fds(0, 1)?
-    if setup.body.view_of() != b"+" || setup.fds.len() != 2 { fail std.os.Errno { code: 22 } }
-    let _ = Linux.setns(setup.fds[0], 0x10000000)?
-    let _ = Linux.setns(setup.fds[1], 0x08000000)?
-    close_all(setup.fds)
-    let _ = Linux.mask(0)
-    let _ = Linux.prctl(28, 3, 0, 0, 0)?
-    for cap in 0..(LAST_CAPABILITY + 1) { let _ = Linux.prctl(24, cap, 0, 0, 0)? }
-    let _ = Linux.caps([0x20080522, 0], [MQ_WORKER_CAPS, MQ_WORKER_CAPS, 0, 0, 0, 0])?
-    let _ = Linux.prctl(1, 9, 0, 0, 0)?
-    let _ = Linux.prctl(4, 0, 0, 0, 0)?
-    // Ordinary pathname opens are always denied by seccomp. Reserve
-    // only read/write for the child's per-namespace Landlock rule.
-    let abi = Linux.landlock_version(444, 0, 0, 1)?
-    let rights = FILE_RIGHTS ^ (FILE_READ | WRITE_DATA)
-    let rules = if abi >= 6 { Linux.landlock_new(444, [rights, 0, 3], 24, 0)? }
-        else { Linux.landlock_new(444, [rights], 8, 0)? }
-    let _ = Linux.landlock_enter(446, rules, 0)?
-    close(rules.to_i32())
-    confine_worker(.MessageQueue)?
-    send(0, "+")?
-    while true {
-        let msg = receive_binary_fds(0, MQ_HEADER + MQ_GROUPS * 4 + 255)?
-        defer close_all(msg.fds)
-        if msg.body.is_empty() { return }
-        if msg.fds.len() != 2 || msg.fds[0] != 1 || msg.fds[1] != 2 { fail std.os.Errno { code: 22 } }
-        let child = try { Linux.fork_peer(56, 17, 0, 0, 0, 0)?.to_i32() } catch {
-            std.os.Errno { code } => { context_reply(0 - code)?; continue },
-        }
-        if child == 0 {
-            let result = try { run_mqueue(msg.body)? } catch { std.os.Errno { code } => 0 - code }
-            try { context_reply(result)? } catch { std.os.Errno { .. } => worker_exit(1) }
-            worker_exit(0)
-        }
-        wait_namespace_child(child)
-    }
 }
 
 test "queue names are single byte components with no path traversal" {

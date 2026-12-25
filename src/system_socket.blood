@@ -1,0 +1,212 @@
+namespace bvisor
+
+// Socket creation selects the caller's network. Connect, accept and
+// data transfer use the descriptor even after a namespace switch.
+const NET_SOCKET_CAPS: u32 = 0x2000c0
+const NET_SOCKET_HEADER: u64 = 24
+
+fn private_socket(family: u64, kind: u64, proto: u64) -> bool {
+    let ty = kind & 0xfffffffffff7f7ff
+    socket_allowed(family, kind, proto) || ping_socket(family, kind, proto) ||
+        (family == 16 && proto == 0 && (ty == 2 || ty == 3))
+}
+
+// At most one unprivileged socket child per system sandbox. It has no
+// handle to the parent worker channel. Close the private channel on any
+// change of identity or when the namespace loses its last member.
+struct SocketActor {
+    channel: i32 = -1
+    space: u64 = 0
+    identity: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn SocketActor.reset(mut actor: SocketActor) needs { Linux } {
+    if actor.channel >= 0 {
+        close(actor.channel)
+        actor.channel = -1
+    }
+}
+
+fn RouteDomain.expire_actor(mut d: RouteDomain) needs { Linux } {
+    if d.actor.channel >= 0 && d.actor.space != d.space.root && !d.space.pins.contains(d.actor.space) {
+        d.actor.reset()
+    }
+}
+
+priv fn socket_channel(mut d: RouteDomain, r: Request, id: u64) -> i32 needs { Linux } fails { std.os.Errno } {
+    if d.factory < 0 || !r.valid() { fail std.os.Errno { code: 1 } }
+    let status = proc_numeric("/proc/${r.tid}/status")
+    if !status.contains("\nNStgid:") { fail std.os.Errno { code: 13 } }
+    let actor = fuse_actor_from(status) ?? { fail std.os.Errno { code: 13 } }
+    if actor.groups.len() > ACTOR_GROUPS { fail std.os.Errno { code: 7 } }
+    let key = std.bytes.Bytes.zeroed(12)
+    key.push_u32_le(actor.uid)
+    key.push_u32_le(actor.gid)
+    key.push_u32_le(actor.groups.len().to_u32())
+    for gid in actor.groups { key.push_u32_le(gid) }
+    if !r.valid() { fail std.os.Errno { code: 3 } }
+    if d.actor.channel >= 0 && d.actor.space == id && d.actor.identity.view_of() == key.view_of() {
+        return d.actor.channel
+    }
+    let ns = pin_control_network(d, r)?
+    defer close(ns)
+    let pair = socket_pair()?
+    errdefer close(pair.0)
+    defer close(pair.1)
+    d.actor.reset()
+    send_binary_rights(d.factory, key, [ns, pair.1])?
+    d.actor = SocketActor { channel: pair.0, space: id, identity: key }
+    pair.0
+}
+
+fn datagram_pair(family: u64, kind: u64, proto: u64) -> bool {
+    family == 1 && proto == 0 && (kind & 0xfffffffffff7f7ff) == 2
+}
+
+fn system_datagram_pair(mut d: RouteDomain, r: Request) needs { Linux } fails { std.os.Errno } {
+    if d.factory < 0 || !datagram_pair(r.a, r.b, r.c) { fail std.os.Errno { code: 1 } }
+    let id = d.space.group(r.tid.to_i32())
+    if id == d.space.root { r.direct(); return }
+    let base = "/proc/${r.tid}"
+    let mem = open("$base/mem", 1, 0)?
+    defer close(mem)
+    let maps = open("$base/maps", 0, 0)?
+    defer close(maps)
+    if !r.valid() || r.d == 0 || r.d >= 0x7ffffffffffffff8 || !writable_region(maps, r.d, 8) {
+        fail std.os.Errno { code: 14 }
+    }
+    let pair = socket_reply(mut d, r, id)?
+    defer close_all(pair)
+    for fd in pair {
+        if socket_scalar(fd, 39)? != 1 || socket_scalar(fd, 3)? != 2 || socket_scalar(fd, 38)? != 0 ||
+            (Linux.fcntl(fd, 3, 0)? & 0x800) != (r.b & 0x800).to_i32() { fail std.os.Errno { code: 5 } }
+    }
+    // ADDFD is one descriptor at a time. An interrupted request may
+    // leave a descriptor in the caller, just like a racing close. Never
+    // undo an install by number after another thread can reuse it.
+    let flags = (r.b & 0x80000) << 32
+    let buf = std.bytes.Bytes.new()
+    for fd in pair {
+        let slot = Linux.ioctl_in(r.fd, 0x40182103, [r.id, fd.to_u64() << 32, flags])?
+        buf.push_u32_le(slot.to_u32())
+    }
+    r.respond(0, r.write_memory(mem, maps, r.d, buf))
+}
+
+priv fn socket_pair_reply(flags: u32) needs { Linux } fails { std.os.Errno } {
+    let fds: [i32; 2] = [-1, -1]
+    try { let _ = Linux.pair(1, flags.to_i32() | CLOEXEC, 0, mut fds)? } catch {
+        std.os.Errno { code } => { context_reply(0 - code)?; return },
+    }
+    defer { close(fds[0]); close(fds[1]) }
+    try { send_binary_rights(0, b"\0\0\0\0", [fds[0], fds[1]])? } catch {
+        std.os.Errno { code } => context_reply(0 - code)?,
+    }
+}
+
+priv fn socket_reply(mut d: RouteDomain, r: Request, id: u64) -> Vec<i32> needs { Linux } fails { std.os.Errno } {
+    let channel = socket_channel(mut d, r, id)?
+    errdefer d.actor.reset()
+    let packet = std.bytes.Bytes.new()
+    for word in [r.nr, r.a.to_u32(), r.b.to_u32(), r.c.to_u32()] { packet.push_u32_le(word) }
+    if Linux.send(channel, packet, 0x4040)? != 16 { fail std.os.Errno { code: 5 } }
+    descriptor_result(channel, if r.nr == 53 { 2 } else { 1 })?
+}
+
+fn system_socket(mut d: RouteDomain, r: Request) needs { Linux } fails { std.os.Errno } {
+    if !private_socket(r.a, r.b, r.c) { fail std.os.Errno { code: 97 } }
+    let id = d.space.group(r.tid.to_i32())
+    if id == d.space.root && r.a != 16 {
+        // Initial system services already run in the correct namespace.
+        r.direct()
+        return
+    }
+    let result = socket_reply(mut d, r, id)?
+    let fd = result[0]
+    defer close(fd)
+    let kind = (r.b & 15).to_u32()
+    let proto = if (r.a == 2 || r.a == 10) && r.c == 0 { if kind == 1 { 6u32 } else { 17u32 } }
+        else { r.c.to_u32() }
+    if socket_scalar(fd, 39)? != r.a.to_u32() || socket_scalar(fd, 3)? != kind || socket_scalar(fd, 38)? != proto ||
+        (Linux.fcntl(fd, 3, 0)? & 0x800) != (r.b & 0x800).to_i32() { fail std.os.Errno { code: 5 } }
+    r.inject(fd, (r.b & 0x80000).to_u32())
+}
+
+// A new channel can only be selected by the launcher. The child
+// receives fixed scalar tuples without any more descriptor transfers.
+fn serve_private_sockets(data: [u8]) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.dup(2, 0)?
+    close(2)
+    if data.len() < NET_SOCKET_HEADER { fail std.os.Errno { code: 22 } }
+    let groups = std.bytes.load_u32_le(data, 20).to_u64()
+    if groups > ACTOR_GROUPS || data.len() != NET_SOCKET_HEADER + 4 * groups { fail std.os.Errno { code: 22 } }
+    let _ = Linux.setns(1, NET_NAMESPACE.to_i32())?
+    close(1)
+    apply_actor(data, NET_SOCKET_HEADER, 0)?
+    let request = std.bytes.Bytes.zeroed(16)
+    while true {
+        let n = Linux.recv(0, mut request.slice_mut(0, 16), 0x20)?
+        if n == 0 { return }
+        if n != 16 { fail std.os.Errno { code: 22 } }
+        let nr = std.bytes.load_u32_le(request, 0)
+        let family = std.bytes.load_u32_le(request, 4)
+        let flags = std.bytes.load_u32_le(request, 8)
+        let proto = std.bytes.load_u32_le(request, 12)
+        if nr == 53 && datagram_pair(family.to_u64(), flags.to_u64(), proto.to_u64()) {
+            socket_pair_reply(flags)?
+            continue
+        }
+        if nr != 41 || !private_socket(family.to_u64(), flags.to_u64(), proto.to_u64()) { fail std.os.Errno { code: 22 } }
+        let fd = try { Linux.socket(family.to_i32(), flags.to_i32() | CLOEXEC, proto.to_i32())? } catch {
+            std.os.Errno { code } => 0 - code,
+        }
+        context_reply(fd)?
+    }
+}
+
+test "the network worker cannot open files, configure, bind, connect or send on guest sockets" {
+    let worker = worker_policy(.GuestSocket)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [2u32, 16, 42, 44, 46, 47, 49, 53, 54, 59, 101, 165, 257, 272, 435, 437, 438] {
+        data.put_u32_le(0, nr)
+        data.put_u32_le(16, 1)
+        assert evaluate(worker, data)? == EPERM
+    }
+    data.put_u32_le(0, 308)
+    for fd in [0u32, 1, 2, 3] {
+        data.put_u32_le(16, fd)
+        for kind in [0u32, IPC_NAMESPACE, UTS_NAMESPACE, NET_NAMESPACE, 0x10000000, 0x20000] {
+            data.put_u32_le(24, kind)
+            assert (evaluate(worker, data)? == ALLOW) == (fd == 1 && kind == NET_NAMESPACE)
+        }
+    }
+}
+
+test "system socket tuples agree in guest BPF, worker BPF and Blood" {
+    let guest = workload_filter(FilterConfig { backend: .Systrap, system_guest: true, native_sockets: true })
+    let worker = worker_policy(.GuestSocket)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 53)
+    data.put_u32_le(16, 1)
+    for ty in [1u32, 2, 3, 5, 0x80802, 0x40002] {
+        data.put_u32_le(24, ty)
+        let ok = datagram_pair(1, ty.to_u64(), 0)
+        assert (evaluate(guest, data)? == NOTIFY) == ok
+        assert (evaluate(worker, data)? == ALLOW) == ok
+    }
+    data.put_u32_le(0, 41)
+    for family in [1u64, 2, 10, 16, 17] {
+        data.put_u64_le(16, family)
+        for kind in [1u64, 2, 3, 5, 0x80802, 0x40001] {
+            data.put_u64_le(24, kind)
+            for proto in [0u64, 1, 6, 17, 58, 255] {
+                data.put_u64_le(32, proto)
+                let ok = private_socket(family, kind, proto)
+                assert (evaluate(guest, data)? == NOTIFY) == ok
+                assert (evaluate(worker, data)? == ALLOW) == ok
+            }
+        }
+    }
+}

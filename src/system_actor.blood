@@ -1,0 +1,80 @@
+namespace bvisor
+
+// The socket and queue workers each have a separate channel, syscall
+// filter, capability mask and namespace type. Their child processes
+// use the same checked identity record at bytes 12 through 23.
+const ACTOR_GROUPS: u64 = 512
+
+fn apply_actor(data: [u8], start: u64, caps: u32) needs { Linux } fails { std.os.Errno } {
+    if start < 24 || data.len() < start { fail std.os.Errno { code: 22 } }
+    let uid = std.bytes.load_u32_le(data, 12)
+    let gid = std.bytes.load_u32_le(data, 16)
+    let groups = std.bytes.load_u32_le(data, 20).to_u64()
+    let at = start + groups * 4
+    if uid >= DOCKER_ID_COUNT || gid >= DOCKER_ID_COUNT || groups > ACTOR_GROUPS || at > data.len() ||
+        (caps & 10) != caps || (uid != 0 && caps != 0) { fail std.os.Errno { code: 22 } }
+    for i in 0..groups {
+        if std.bytes.load_u32_le(data, start + 4 * i) >= DOCKER_ID_COUNT { fail std.os.Errno { code: 22 } }
+    }
+    if groups == 0 { let _ = Linux.groups(0, 0)? }
+    else {
+        let ptr = copy_in(data[start..at])?
+        defer Linux.free(ptr)
+        let _ = Linux.groups(groups, ptr)?
+    }
+    let _ = Linux.set_ids(119, gid.to_i64(), gid.to_i64(), gid.to_i64())?
+    let _ = Linux.set_ids(117, uid.to_i64(), uid.to_i64(), uid.to_i64())?
+    let _ = Linux.caps([0x20080522, 0], [caps, caps, 0, 0, 0, 0])?
+}
+
+fn descriptor_loop(channel: i32, sockets: bool) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let name = if sockets { c"rb-socket".as_ptr() } else { c"rb-mqueue".as_ptr() }
+    let _ = Linux.prctl(15, name, 0, 0, 0)?
+    let _ = Linux.dup(channel, 0)?
+    let _ = Linux.close_range(1, 0xffffffff, 0)?
+    let setup = receive_binary_fds(0, 1)?
+    if setup.body.view_of() != b"+" || setup.fds.len() != 2 { fail std.os.Errno { code: 22 } }
+    let _ = Linux.setns(setup.fds[0], 0x10000000)?
+    let _ = Linux.setns(setup.fds[1], if sockets { NET_NAMESPACE.to_i32() } else { IPC_NAMESPACE.to_i32() })?
+    close_all(setup.fds)
+    let _ = Linux.mask(0)
+    let _ = Linux.prctl(28, 3, 0, 0, 0)?
+    for cap in 0..(LAST_CAPABILITY + 1) { let _ = Linux.prctl(24, cap, 0, 0, 0)? }
+    let caps = if sockets { NET_SOCKET_CAPS } else { MQ_WORKER_CAPS }
+    let _ = Linux.caps([0x20080522, 0], [caps, caps, 0, 0, 0, 0])?
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    // Ordinary pathname opens are always denied by seccomp. Reserve
+    // only read/write for the child's per-namespace Landlock rule.
+    let abi = Linux.landlock_version(444, 0, 0, 1)?
+    let rights = if sockets { FILE_RIGHTS } else { FILE_RIGHTS ^ (FILE_READ | WRITE_DATA) }
+    let rules = if abi >= 6 { Linux.landlock_new(444, [rights, 0, 3], 24, 0)? }
+        else { Linux.landlock_new(444, [rights], 8, 0)? }
+    let _ = Linux.landlock_enter(446, rules, 0)?
+    close(rules.to_i32())
+    confine_worker(if sockets { .GuestSocket } else { .MessageQueue })?
+    send(0, "+")?
+    while true {
+        let msg = receive_binary_fds(0, MQ_HEADER + ACTOR_GROUPS * 4 + 255)?
+        defer close_all(msg.fds)
+        if msg.body.is_empty() { return }
+        if msg.fds.len() != 2 || msg.fds[0] != 1 || msg.fds[1] != 2 {
+            fail std.os.Errno { code: 22 }
+        }
+        let child = try { Linux.fork_peer(56, 17, 0, 0, 0, 0)?.to_i32() } catch {
+            std.os.Errno { code } => { if !sockets { context_reply(0 - code)? }; continue },
+        }
+        if child == 0 {
+            if sockets {
+                try { serve_private_sockets(msg.body)? } catch { std.os.Errno { .. } => worker_exit(1) }
+                worker_exit(0)
+            }
+            let result = try { run_mqueue(msg.body)? } catch { std.os.Errno { code } => 0 - code }
+            try { context_reply(result)? } catch { std.os.Errno { .. } => worker_exit(1) }
+            worker_exit(0)
+        }
+        wait_namespace_child(child)
+    }
+}
