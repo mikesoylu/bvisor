@@ -69,8 +69,19 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32)
     ensure(event[0] <= 0xffff && std.bytes.load_u64_le(regs, 120) == event[0] &&
         !tracer.calls.contains(tid), "unexpected ptrace filter stop")?
     if kernel.system_guest && (event[0] == 56 || event[0] == 272 || event[0] == 308) {
-        tracer.calls.insert(tid, PendingTranslation { original: regs, tid_output: 0 })
-        let _ = Linux.trace(101, 24, pid, 0, 0)?
+        let original = regs.clone()
+        let error = 0u64
+        let native = try { system_transition(mut kernel, tid, event[0], mut regs)? } catch {
+            std.os.Errno { code } => { error = code.to_u64(); false },
+        }
+        if native {
+            tracer.calls.insert(tid, PendingTranslation { original, tid_output: 0 })
+        } else {
+            regs.put_u64_le(120, 0xffffffffffffffff)
+            regs.put_u64_le(80, if error == 0 { 0 } else { 0xffffffffffffffff - error + 1 })
+        }
+        platform_set(tid, mut regs)?
+        let _ = Linux.trace(101, if native { 24 } else { 7 }, pid, 0, 0)?
         return
     }
     if event[0] == 126 && kernel.system_guest {
@@ -169,14 +180,7 @@ priv fn store_clone_tid(parent: i32, child: i32, address: u64) needs { Linux } f
 priv fn traced_child(mut tracer: CloneTracer, mut kernel: Kernel, parent: i32, forked: bool) needs { Linux } fails { Error, std.os.Errno } {
     tracer.only_init = false
     let pid = trace_event_id(parent)?
-    if kernel.system_guest {
-        // Only clone with CLONE_NEWUTS needs an nsfs lookup. Plain
-        // forks and threads inherit the parent's Blood namespace.
-        let fresh = if tracer.calls.get_view(parent) is .Some(call) {
-            std.bytes.load_u64_le(call.original, 120) == 56
-        } else { false }
-        uts_child(mut kernel, parent, pid, fresh)?
-    }
+    if kernel.system_guest { uts_child(mut kernel, parent, pid)? }
     inherit_policies(mut kernel, parent, pid)?
     if forked { tracer.siglog.inherit(parent, pid) }
     if tracer.grants.enabled {
@@ -185,7 +189,7 @@ priv fn traced_child(mut tracer: CloneTracer, mut kernel: Kernel, parent: i32, f
     }
     let original = if tracer.calls.get_view(parent) is .Some(call) {
         if call.tid_output != 0 { store_clone_tid(parent, pid, call.tid_output)? }
-        if kernel.system_guest { std.bytes.Bytes.new() } else { call.original.clone() }
+        call.original.clone()
     } else { std.bytes.Bytes.new() }
     if tracer.early.remove(pid) is .Some(sig) {
         begin_child(mut tracer, pid, original, sig)?
@@ -231,13 +235,15 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, sta
     } else if event == 0 && sig == 133 {
         let call = tracer.calls.remove(tid) ?? { fail Error { message: "unexpected syscall stop" } }
         let nr = std.bytes.load_u64_le(call.original, 120)
-        if kernel.system_guest && nr == 56 {
-            // Creation was recorded at the child event. No registers
-            // were translated, including on a failed clone.
-        } else if kernel.system_guest && (nr == 272 || nr == 308) {
+        if kernel.system_guest && nr == 272 {
             let regs = platform_regs(tid)?
-            if std.bytes.load_u64_le(regs, 80) == 0 { uts_switch(mut kernel, tid, nr == 272)? }
-        } else { finish_translation(tid, call.original)? }
+            if std.bytes.load_u64_le(regs, 80) == 0 { uts_commit(mut kernel, tid, tid)? }
+            else { kernel.system_names.cancel(tid) }
+        } else if kernel.system_guest && nr == 56 {
+            // A successful clone consumed its reservation at the child event.
+            kernel.system_names.cancel(tid)
+        }
+        finish_translation(tid, call.original)?
     } else if event == 128 {
         if tracer.newborn.remove(tid) is .Some(original) {
             begin_child(mut tracer, tid, original, sig)?

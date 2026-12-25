@@ -61,6 +61,12 @@ def check_inner(group, init, guest, name, ceiling):
             ns = next((line.split()[1:] for line in lines if line.startswith("NSpid:")), [])
             if len(ns) == depth + 2 and ns[depth] == target:
                 check_identity(pid, "busybox", 1, ceiling)
+                # The kernel UTS namespace remains unchanged even though
+                # runc created and re-entered a separate guest namespace.
+                assert os.readlink(f"/proc/{pid}/ns/uts") == os.readlink(f"/proc/{init}/ns/uts")
+                nested = guest("readlink", f"/proc/{target}/ns/uts")
+                assert nested != guest("readlink", "/proc/1/ns/uts")
+                assert guest("docker", "exec", name, "/bin/busybox", "readlink", "/proc/self/ns/uts") == nested
                 return
     raise AssertionError(f"missing nested Docker process {name}")
 
@@ -169,6 +175,47 @@ def exercise(binary, rootfs, base, online):
                     my ($nr, @args) = @_;
                     die "unexpected success for syscall $nr\n" if syscall($nr, @args) >= 0;
                 }
+                sub uts {
+                    my ($fd) = @_;
+                    my $link = readlink("/proc/self/ns/uts");
+                    my $ino = (stat "/proc/thread-self/ns/uts")[1];
+                    my $pid = call(39);
+                    die "UTS identity mismatch" unless $link eq "uts:[$ino]" &&
+                        readlink("/proc/self/fd/$fd") eq $link &&
+                        readlink("/proc/$pid/task/$pid/ns/uts") eq $link;
+                    return $link;
+                }
+                my $uts = 0x04000000;
+                my $original = call(257, -100, "/proc/self/ns/uts", 0, 0);
+                my $first = uts($original);
+                deny(56, $uts | 0x811, 0, 0, 0, 0); # CLONE_SIGHAND without CLONE_VM
+                die "failed clone changed UTS" unless uts($original) eq $first;
+                call(272, $uts);
+                my $current = call(257, -100, "/proc/self/ns/uts", 0, 0);
+                my $second = uts($current);
+                die "unshare lost UTS" if $first eq $second;
+                call(170, "saved", 5);
+                call(308, $original, 0);
+                die "failed to join parent" unless uts($original) eq $first;
+                call(308, $current, $uts);
+                die "failed to rejoin" unless uts($current) eq $second && qx(hostname) eq "saved\n";
+                my $peer = call(434, $$, 0);
+                deny(308, $peer, 0);
+                deny(308, $peer, $uts | 0x20000);
+                my $newpid = call(56, $uts | 17, 0, 0, 0, 0);
+                if (!$newpid) {
+                    my $newfd = call(257, -100, "/proc/self/ns/uts", 0, 0);
+                    die "clone lost UTS" if uts($newfd) eq $second;
+                    call(170, "child", 5);
+                    die "child hostname" unless qx(hostname) eq "child\n";
+                    call(308, $peer, $uts);
+                    die "pidfd join" unless uts($current) eq $second && qx(hostname) eq "saved\n";
+                    exit 0;
+                }
+                die "UTS child failed" unless waitpid($newpid, 0) == $newpid && $? == 0;
+                die "leaked child hostname" unless qx(hostname) eq "saved\n";
+                call(308, $original, $uts);
+                die "failed to restore UTS" unless uts($original) eq $first;
                 my $dot = ".";
                 die "initial namespace must be pinned" if syscall(155, $dot, $dot) >= 0 || $! != 1;
                 call(272, 0x20000); # private mount namespace
@@ -205,6 +252,10 @@ def exercise(binary, rootfs, base, online):
                 if (!$child) {
                     # An open handle must not outlive the caller's authority.
                     call(157, 24, 21, 0, 0, 0);
+                    deny(272, $uts);
+                    deny(308, $current, 0);
+                    deny(308, $current, $uts);
+                    deny(308, $peer, $uts);
                     deny(430, "tmpfs", 1);
                     deny(432, $pending, 1, 0);
                     deny(428, -100, $other, 0x80001);

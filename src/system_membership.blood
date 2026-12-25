@@ -1,0 +1,133 @@
+namespace bvisor
+
+// These calls arrive at a ptrace seccomp stop. Register contents and
+// task identity remain stable until the tracer resumes the task.
+priv fn stopped_nsfd(tid: i32, slot: u64) -> i32 needs { Linux } fails { std.os.Errno } {
+    let task = Linux.pidfd(434, tid.to_i64(), 128)?
+    defer close(task.to_i32())
+    let fd = Linux.get_task_fd(438, task, (slot & 0xffffffff).to_i64(), 0)?.to_i32()
+    errdefer close(fd)
+    if (Linux.fcntl(fd, 3, 0)? & O_PATH) != 0 { fail std.os.Errno { code: 9 } }
+    fd
+}
+
+priv fn join_uts_handle(mut k: Kernel, tid: i32, fd: i32) needs { Linux } fails { std.os.Errno } {
+    check_owned_namespace(tid, fd, UTS_NAMESPACE)?
+    let id = stat_words(fd)?[1]
+    if id != k.system_names.root && !k.system_names.pins.contains(id) {
+        if k.system_names.pins.len() + k.system_names.pending.len() >= SYSTEM_UTS_LIMIT { fail std.os.Errno { code: 28 } }
+        k.system_names.pins.insert(id, Linux.fcntl(fd, 1030, 3)?)
+    }
+    k.system_names.join(tid, id, tid, k.uts, false)
+}
+
+priv fn join_uts_task(mut k: Kernel, tid: i32, fd: i32) needs { Linux } fails { std.os.Errno } {
+    let path = "/proc/self/fdinfo/$fd"
+    let raw = descriptor_info(proc_text(path), "Pid:") ?? { fail std.os.Errno { code: 22 } }
+    let who = id_number(raw) ?? { fail std.os.Errno { code: 3 } }
+    let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0)?
+    defer close(ns)
+    if who <= 0 || Linux.ioctl_arg(ns, 0x8004b708, who)? <= 0 { fail std.os.Errno { code: 3 } }
+    let id = k.system_names.group(who)
+    if (descriptor_info(proc_text(path), "Pid:") ?? "") != raw { fail std.os.Errno { code: 3 } }
+    k.system_names.join(tid, id, tid, k.uts, false)
+}
+
+// For setns(fd, 0), pin the descriptor and determine the namespace type.
+// Constrain any remaining native call to that type, so a simultaneous
+// descriptor replacement cannot select a UTS switch. A combined pidfd
+// operation cannot be split across two independently changing targets.
+fn system_transition(mut k: Kernel, tid: i32, nr: u64, mut regs: std.bytes.Bytes) -> bool
+    needs { Linux } fails { std.os.Errno } {
+    if !task_authority(tid, 0x200000) { fail std.os.Errno { code: 1 } }
+    let first = std.bytes.load_u64_le(regs, 112)
+    if nr == 308 {
+        let flags = (std.bytes.load_u64_le(regs, 104) & 0xffffffff).to_u32()
+        if flags != 0 && flags != UTS_NAMESPACE { fail std.os.Errno { code: 22 } }
+        let fd = stopped_nsfd(tid, first)?
+        defer close(fd)
+        if fs_type(fd)? == 0x50494446 {
+            if flags == 0 { fail std.os.Errno { code: 22 } }
+            join_uts_task(mut k, tid, fd)?
+            return false
+        }
+        let kind = namespace_type(fd) ?? { fail std.os.Errno { code: 22 } }
+        if kind != UTS_NAMESPACE {
+            if flags != 0 || (kind & SYSTEM_NAMESPACES) == 0 { fail std.os.Errno { code: 22 } }
+            regs.put_u64_le(104, kind.to_u64())
+            return true
+        }
+        join_uts_handle(mut k, tid, fd)?
+        return false
+    }
+    if (nr != 56 && nr != 272) || (first & UTS_NAMESPACE.to_u64()) == 0 { fail std.os.Errno { code: 22 } }
+    reserve_uts(mut k, tid)?
+    let remaining = first ^ UTS_NAMESPACE.to_u64()
+    if nr == 272 && remaining == 0 {
+        uts_commit(mut k, tid, tid)?
+        return false
+    }
+    regs.put_u64_le(112, remaining)
+    true
+}
+
+priv fn proc_ns_pid(r: Request, name: str) -> i32 needs { Linux } {
+    let local = id_number(name) ?? { return 0 }
+    if local <= 0 || "$local" != name { return 0 }
+    request_target(r, local.to_u32()).to_i32()
+}
+
+priv fn proc_ns_thread(r: Request, name: str) -> i32 needs { Linux } {
+    if name == "thread-self" { return r.tid.to_i32() }
+    let parts = name.split("/")
+    if parts.len() != 1 && (parts.len() != 3 || parts[1] != "task") { return 0 }
+    let leader = if parts[0] == "self" { request_group(r) } else { proc_ns_pid(r, parts[0]) }
+    if parts.len() == 1 || leader <= 0 { return leader }
+    let tid = proc_ns_pid(r, parts[2])
+    if tid <= 0 { return 0 }
+    let group = descriptor_info(proc_numeric("/proc/$tid/status"), "Tgid:") ?? { return 0 }
+    if group == "$leader" { tid } else { 0 }
+}
+
+// Map only canonical proc namespace entries. Numeric names refer to the
+// PID namespace of the requesting task. The original guest namespace
+// already has the correct kernel descriptor and takes the normal path.
+fn system_uts_entry(k: Kernel, r: Request, path: str) -> i32 needs { Linux } {
+    if !k.system_guest || k.system_names.pins.is_empty() || !path.starts_with("/proc/") ||
+        !path.ends_with("/ns/uts") || path.len() <= 13 { return -1 }
+    let tid = proc_ns_thread(r, path[6..path.len() - 7].clone())
+    if tid <= 0 || (tid != r.tid.to_i32() && tid != request_group(r) && !system_admin(r)) || !r.valid() {
+        return -1
+    }
+    let id = k.system_names.group(tid)
+    k.system_names.pins.lookup(id) ?? -1
+}
+
+test "only the namespace worker may request a UTS handle from its pinned pidfd" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    let nodes = worker_policy(.MountNodes)
+    let system = FilterConfig { backend: .Systrap, system_guest: true }
+    let guest = workload_filter(system)
+    let supervisor = supervisor_filter(system)
+    data.put_u32_le(0, 272)
+    for kind in [0u32, 0x20000, 0x4000000, 0x4020000, 0x8000000, 0x10000000, 0x20000000, 0x40000000] {
+        data.put_u32_le(16, kind)
+        assert (evaluate(nodes, data)? == ALLOW) == (kind == UTS_NAMESPACE)
+    }
+    data.put_u32_le(0, 16)
+    for fd in [0u32, 1, 2, 3, 4, 5, 6, 7] {
+        data.put_u32_le(16, fd)
+        for cmd in [0u32, 0xb703, 0xff02, 0xff03, 0xff05, 0xff09, PIDFD_GET_UTS_NAMESPACE] {
+            data.put_u32_le(24, cmd)
+            assert (evaluate(nodes, data)? == ALLOW) == (fd == 6 && cmd == PIDFD_GET_UTS_NAMESPACE)
+            if cmd == PIDFD_GET_UTS_NAMESPACE {
+                assert evaluate(guest, data)? == EPERM
+                assert evaluate(supervisor, data)? == EPERM
+            }
+        }
+    }
+    data.put_u32_le(16, 6)
+    data.put_u32_le(32, 1)
+    assert evaluate(nodes, data)? == EPERM
+}
