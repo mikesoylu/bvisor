@@ -29,8 +29,14 @@ SETUP = linux_vm.INIT + r"""
     echo owner-only >/tmp/private-file
     chown 1234:1234 /tmp/private-file
     chmod 600 /tmp/private-file
+    mkdir /tmp/bind-source
+    ln /tmp/private-file /tmp/bind-source/owner-only
+    chmod 1777 /tmp/bind-source
     ip link set lo up
     insmod /etc/overlay.ko
+    # Allow Docker to resolve an explicit --device request in the VM.
+    # No runtime may pass this device through to the guest.
+    test -c /dev/fuse || mknod /dev/fuse c 10 229
     if [ -e /etc/bridge.ko ]; then
         for module in llc stp bridge veth; do insmod /etc/"$module".ko; done
     fi
@@ -259,7 +265,20 @@ CHECKS = r"""
             '
     }
     test "$(private_file --cap-drop=ALL --cap-add=FOWNER)" = denied
+    test "$(private_file)" = denied
+    test "$(private_file --user 1234:1234)" = denied
+    # A recursive directory bind has the same mapping as a file bind.
+    timeout 30 docker run --rm --network=none -v /tmp/bind-source:/data local/busybox:demo sh -ec '
+        test -f /data/owner-only
+        if /bin/busybox cat /data/owner-only 2>/dev/null; then exit 1; fi
+        echo durable >/data/created
+    '
+    test "$(cat /tmp/bind-source/created)" = durable
+    echo 'Docker host bind identity checks passed'
     if [ "$(id -u)" = 0 ]; then
+        test "$(private_file --runtime=runc --user 1234:1234)" = owner-only
+        test "$(stat -c '%u:%g:%a' /tmp/private-file)" = 1234:1234:600
+        test "$(stat -c '%u:%g' /tmp/bind-source/created)" = 0:0
         # runc grants the engine default. runb projects it onto the
         # supported subset. Single supported grants must match exactly.
         check_caps 00000000a80425fb runc
@@ -273,13 +292,34 @@ CHECKS = r"""
         echo 'Docker runc capability comparisons passed'
     fi
     echo 'Docker capability checks passed'
+    if [ "$(id -u)" = 0 ]; then
+        check_caps 00000000000004fb runb --cap-add=SYS_ADMIN
+        check_caps 00000000000004fb runb --cap-add=ALL
+        if timeout 30 docker run --rm --network=none --device=/dev/fuse local/busybox:demo \
+                /bin/busybox true >/tmp/device-error 2>&1; then exit 1; fi
+        grep -q 'unsupported device: /dev/fuse' /tmp/device-error || { cat /tmp/device-error; exit 1; }
+    fi
+    device_check() {
+        timeout 30 docker run --rm --network=none --runtime="$1" local/busybox:demo sh -ec '
+            for dev in null zero random urandom tty full; do test -c "/dev/$dev"; done
+            for dev in zero random urandom; do
+                /bin/busybox dd if="/dev/$dev" of=/dev/null bs=1 count=1 2>/dev/null
+            done
+            exec 3>/dev/full
+            if echo test >&3; then exit 1; fi
+        '
+    }
+    device_check runb
+    if [ "$(id -u)" = 0 ]; then device_check runc; fi
+    echo 'Docker device and profile checks passed'
     # Feed a real PTY to the Docker CLI as well as to the interactive
     # shell. The image uses the ordinary supplementary memberships.
-    printf '%s\n' '/bin/busybox tty' 'echo flags="$-"' '/bin/busybox id -G' 'exit' |
+    printf '%s\n' '/bin/busybox tty' 'echo flags="$-"' '/bin/busybox id -G' 'echo tty-active >/dev/tty' 'exit' |
         timeout 45 script -qec 'docker run --rm -it --network=none local/busybox:demo /bin/sh' /dev/null \
         >/tmp/console 2>&1 || { cat /tmp/console; exit 1; }
     tr -d '\r' </tmp/console >/tmp/tty
     grep -qx '/dev/pts/0' /tmp/tty || { cat /tmp/tty; exit 1; }
+    grep -qx tty-active /tmp/tty
     grep -q '^flags=.*m' /tmp/tty
     grep -qx '0 1 10' /tmp/tty
     if grep -qi 'job control turned off' /tmp/tty; then exit 1; fi

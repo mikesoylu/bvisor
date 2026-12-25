@@ -1,0 +1,118 @@
+namespace bvisor
+
+// A regular rootful bind must not turn guest UID 1234 into the owner
+// of a private host file belonging to UID 1234. Keep only root in the
+// mount ID map. Unmapped owners retain their ordinary other permissions.
+// This temporary process never joins the guest or handles guest input.
+priv fn send_bind_map(channel: i32) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.unshare(0x10000000)?
+    write_file("/proc/self/setgroups", "deny")?
+    write_file("/proc/self/uid_map", "0 0 1\n")?
+    write_file("/proc/self/gid_map", "0 0 1\n")?
+    let fd = open("/proc/self/ns/user", CLOEXEC, 0)?
+    defer close(fd)
+    send_fds(channel, "root", [fd])?
+}
+
+priv fn bind_map() -> i32 needs { Linux } fails { Error, std.os.Errno } {
+    let pair = socket_pair()?
+    defer close(pair.0)
+    let pid = try { Linux.fork()? } catch {
+        std.os.Errno { code } => { close(pair.1); fail std.os.Errno { code } },
+    }
+    if pid == 0 {
+        close(pair.0)
+        try { send_bind_map(pair.1)? } catch {
+            std.os.Errno { code } => Linux.exit(code),
+        }
+        Linux.exit(0)
+    }
+    close(pair.1)
+    errdefer terminate(pid)
+    let status = [0i32]
+    while true {
+        let _ = try { Linux.wait(pid, mut status, 0)? } catch {
+            std.os.Errno { code: 4 } => continue,
+            _ => ?,
+        }
+        break
+    }
+    ensure(status[0] == 0, "cannot create Docker bind ID map (status ${exit_code(status[0])})")?
+    let msg = receive_binary_fds(pair.0, 4)?
+    errdefer close_all(msg.fds)
+    ensure(msg.fds.len() == 1 && msg.body.view_of() == b"root", "invalid Docker bind ID map")?
+    msg.fds[0]
+}
+
+// A named Docker volume is an explicit grant of its data to the
+// container, including the ability to store ownership across restarts.
+// Use only the engine's canonical layout. Custom paths get the same
+// restricted IDs as other host binds.
+fn engine_volume(source: str) -> bool {
+    let prefix = "/var/lib/docker/volumes/"
+    if !source.starts_with(prefix) || !source.ends_with("/_data") || source.len() <= prefix.len() + 6 { return false }
+    valid_id(source[prefix.len()..source.len() - 6])
+}
+
+priv fn restricted_bind(o: Options, m: Mount, id: str) -> bool {
+    if m.r#type != "bind" { return false }
+    if o.execution.private_paths.contains(m.destination) { return false }
+    if m.destination == "/dev/shm" && m.source.ends_with("/containers/$id/mounts/shm") { return false }
+    !engine_volume(m.source)
+}
+
+priv fn prepare_bind(o: Options, m: Mount, mapping: i32) -> i32 needs { Linux } fails { Error, std.os.Errno } {
+    ensure(m.source.starts_with("/") && o.directfs && !private_volume(o, m),
+        "rootful host bind requires a direct, absolute source")?
+    let fd = open(m.source, O_PATH | CLOEXEC, 0)?
+    defer close(fd)
+    outside_state(fd, o.root)?
+    let file = check_volume(fd)?
+    let recurse = if !file && m.options.contains("rbind") { 0x8000i64 } else { 0i64 }
+    let tree = Linux.clone_tree(428, fd.to_i64(), c"", 0x81001 | recurse)?.to_i32()
+    errdefer close(tree)
+    // MOUNT_ATTR_IDMAP. Only the detached clone is changed. Unsupported
+    // source filesystems fail here, without retrying an unshifted bind.
+    let _ = Linux.attr(442, tree.to_i64(), c"", 0x1000 | recurse, [0x100000 | NOSUID | NODEV, 0, 0, mapping.to_u64()], 32)?
+    tree
+}
+
+fn prepare_docker_binds(o: Options, c: Config, id: str) -> Vec<i32> needs { Linux } fails { Error, std.os.Errno } {
+    let trees = Vec.new<i32>()
+    if !o.shim_docker { return trees }
+    ensure(current_docker_owner()? == o.rootless_uid, "Docker engine mappings changed")?
+    if o.rootless_uid.is_some() { return trees }
+    let mapping = -1i32
+    errdefer close_all(trees)
+    errdefer close(mapping)
+    for m in c.mounts {
+        if !restricted_bind(o, m, id) { trees.push(-1); continue }
+        if mapping < 0 { mapping = bind_map()? }
+        let tree = try { prepare_bind(o, m, mapping)? } catch {
+            std.os.Errno { code } => fail Error { message: "cannot isolate rootful bind ${m.destination} (errno $code), use a supported filesystem or rootless Docker" },
+            _ => ?,
+        }
+        trees.push(tree)
+    }
+    close(mapping)
+    trees
+}
+
+fn attach_docker_bind(root: str, m: Mount, tree: i32, state: str) needs { Linux } fails { Error, std.os.Errno } {
+    let file = !is_dir(tree)?
+    let dest = target(root, m.destination, file)?
+    defer close(dest)
+    let _ = Linux.attach_tree(429, tree.to_i64(), c"", dest.to_i64(), c"", 0x44)?
+    let recursive = !file && m.options.contains("rbind")
+    if recursive { check_submounts(root, m.destination, state)? }
+    let policy = m.flags()
+    target_attributes(root, m.destination, NOSUID | NODEV | policy.set, policy.clear, recursive)?
+}
+
+test "only canonical volume names preserve Docker ownership" {
+    assert engine_volume("/var/lib/docker/volumes/container-data/_data")
+    for path in ["/var/lib/docker/volumes/../_data", "/var/lib/docker/volumes//_data",
+        "/var/lib/docker/volumes/a/b/_data", "/var/lib/docker/volumes/a/_data/dir", "/work/a/_data"] {
+        assert !engine_volume(path)
+    }
+}

@@ -61,7 +61,7 @@ fn docker_hex(s: str, size: u64) -> bool {
 }
 
 // Docker 26 supplies the default device list once or twice and relies
-// on the runtime to supply private PTYs. Recognize that exact sequence
+// on the runtime to supply /dev/full and private PTYs. Recognize that exact sequence
 // only. Custom rules (including explicit PTY denial) stay authoritative.
 fn docker_default_devices(list: std.json.Cursor) -> bool fails { std.json.Bad } {
     let it = list
@@ -84,7 +84,8 @@ fn docker_default_devices(list: std.json.Cursor) -> bool fails { std.json.Bad } 
 // from the bundle, XDG_RUNTIME_DIR or a hook argument.
 fn docker_rootless_uid(map: str) -> Option<u32> {
     let owner = 0u32
-    let subordinate = false
+    let subordinate = 0u64
+    let extent = 0u64
     for line in map.lines() {
         let fields = line.split(" ")
         fields.retain { field => !field.is_empty() }
@@ -96,9 +97,34 @@ fn docker_rootless_uid(map: str) -> Option<u32> {
         if inside == 0 {
             if count != 1 || owner != 0 { return .None }
             owner = outside.to_u32()
-        } else if inside == 1 { subordinate = true }
+        } else if inside == 1 && subordinate == 0 && count >= (DOCKER_ID_COUNT - 1).to_u64() &&
+            count <= 0xffffffff - outside {
+            subordinate = outside
+            extent = count
+        } else { return .None }
     }
-    if owner > 0 && subordinate { .Some(owner) } else { .None }
+    if owner == 0 || subordinate == 0 ||
+        (owner.to_u64() >= subordinate && owner.to_u64() < subordinate + extent) { return .None }
+    .Some(owner)
+}
+
+priv fn full_engine_map(map: str) -> bool {
+    let fields = map.trim().split(" ")
+    fields.retain { field => !field.is_empty() }
+    fields.len() == 3 && fields[0] == "0" && fields[1] == "0" && fields[2] == "4294967295"
+}
+
+fn docker_engine_owner(users: str, groups: str) -> Option<u32> fails { Error } {
+    if full_engine_map(users) && full_engine_map(groups) { return .None }
+    let owner = docker_rootless_uid(users)
+    ensure(owner.is_some() && docker_rootless_uid(groups).is_some(),
+        "unsupported Docker engine UID/GID maps, expected rootful Docker or RootlessKit with subordinate IDs")?
+    owner
+}
+
+fn current_docker_owner() -> Option<u32> needs { Linux } fails { Error } {
+    ensure(Linux.uid() == 0 && Linux.gid() == 0, "Docker requires engine namespace root")?
+    docker_engine_owner(proc_text("/proc/self/uid_map"), proc_text("/proc/self/gid_map"))?
 }
 
 priv fn docker_exec_root(arg: str, owner: Option<u32>) -> bool {
@@ -238,7 +264,21 @@ test "Docker rootless runtime directories require a mapped login and subordinate
     }
 }
 
-test "only Docker's stock device rules supply private terminal access" {
+test "Docker rejects incomplete mixed and overlapping engine mappings" {
+    let host = "         0          0 4294967295\n"
+    let sub = "0 1000 1\n1 100000 65536\n"
+    assert docker_engine_owner(host, host)?.is_none()
+    assert docker_engine_owner(sub, "0 2000 1\n1 300000 65535\n")? == .Some(1000)
+    for map in ["", "0 0 1\n", "0 2000 1\n1 400000 65534\n", "0 0 4294967294\n",
+        "0 1001 1\n1 1000 65536\n", "0 1000 1\n1 100000 65536\n65537 210000 1\n"] {
+        assert (try docker_engine_owner(map, map)).is_err()
+        assert (try docker_engine_owner(host, map)).is_err()
+        assert (try docker_engine_owner(map, sub)).is_err()
+    }
+    assert (try docker_engine_owner(sub, host)).is_err()
+}
+
+test "only Docker's stock device rules supply full and private terminal access" {
     let rules = r#"{"allow":false,"access":"rwm"},
         {"allow":true,"type":"c","major":1,"minor":5,"access":"rwm"},
         {"allow":true,"type":"c","major":1,"minor":3,"access":"rwm"},
@@ -251,7 +291,9 @@ test "only Docker's stock device rules supply private terminal access" {
     for text in [rules.clone(), "$rules,$rules"] {
         let res = std.json.Cursor.new("{\"devices\":[$text]}")
         assert task_resources(res, .None, false)?.devices == 47
-        assert task_resources(res, .Some(239), true)?.devices == 239
+        assert task_resources(res, .Some(255), true)?.devices == 255
+        let custom = std.json.Cursor.new("{\"devices\":[$text,{\"allow\":false,\"type\":\"c\",\"major\":1,\"minor\":7,\"access\":\"rwm\"}]}")
+        assert task_resources(custom, .None, true)?.devices == 47
         assert !docker_default_devices(std.json.Cursor.new("[$text,$deny]"))?
         assert !docker_default_devices(std.json.Cursor.new("[$deny,$text]"))?
     }

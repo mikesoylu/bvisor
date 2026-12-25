@@ -56,7 +56,7 @@ sudo ln -sfn /usr/local/bin/runb /usr/local/bin/containerd-shim-runb-v1
 
 **Root filesystem changes disappear when the container stops.** Keep data in a named volume or an explicit bind mount. Docker copy and export tools can miss changes in the [private memory layer](ARCHITECTURE.md#filesystem-snapshots).
 
-Prefer rootless Docker. With a rootful engine, [guest IDs 0–65535 match host IDs](SECURITY.md#docker-credentials). Only mount data the workload may access, including on read-only binds.
+Prefer rootless Docker. With a rootful engine, [guest IDs 0–65535 match host IDs](SECURITY.md#docker-credentials). External binds map only UID and GID zero. Use named volumes for non-root ownership. Only mount data the workload may access, including on read-only binds.
 
 Choose the engine you use. `--default` makes runb the default for new containers on that engine. Omit it to [select runb per container](ARCHITECTURE.md#docker-configuration).
 
