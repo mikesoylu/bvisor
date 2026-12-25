@@ -1,9 +1,12 @@
 """Run Docker Engine and a local BusyBox image in a diskless, offline QEMU VM.
 
 Requires trusted Linux amd64 Docker, containerd, runc, static BusyBox and
-QEMU binaries. The host daemon, its images and its config are never used.
+QEMU binaries. Rootless tests additionally need RootlessKit, the Docker
+proxies and uidmap. Bridge tests use dnsmasq in the VM. The host daemon,
+its images and its config are never used.
 """
 from pathlib import Path
+import lzma
 import re
 import shutil
 import struct
@@ -13,7 +16,7 @@ import tempfile
 import linux_vm
 
 
-INIT = linux_vm.INIT + r"""
+SETUP = linux_vm.INIT + r"""
 (
     set -e
     mkdir -p /var/lib /var/log /etc/docker
@@ -23,33 +26,65 @@ INIT = linux_vm.INIT + r"""
     echo 'docker:x:999:' >>/etc/group
     echo '127.0.0.1 localhost' >/etc/hosts
     touch /etc/resolv.conf
+    echo owner-only >/tmp/private-file
+    chown 1234:1234 /tmp/private-file
+    chmod 600 /tmp/private-file
     ip link set lo up
-    export HOME=/root
-    # Mirror the writable service cgroup a system daemon normally inherits.
-    mkdir -p /sys/fs/cgroup/system.slice/docker.service
-    echo 0 >/sys/fs/cgroup/system.slice/docker.service/cgroup.procs
-    dockerd --exec-opt native.cgroupdriver=cgroupfs --storage-driver=vfs \
-        --bridge=none --userland-proxy=false --iptables=false --ip-masq=false \
-        --ip-forward=false -H unix:///run/docker.sock >/tmp/daemon.log 2>&1 &
-    daemon=$!
-    for i in $(seq 100); do
-        [ -S /run/docker.sock ] && break
-        kill -0 "$daemon"
-        sleep 0.2
-    done
-    docker version --format '{{.Server.Version}}'
+    insmod /etc/overlay.ko
+    if [ -e /etc/bridge.ko ]; then
+        for module in llc stp bridge veth; do insmod /etc/"$module".ko; done
+    fi
+    cat >/etc/start-engine <<'ENGINE'
+    set -e
+    if [ -e /etc/bridge.ko ]; then
+        # Both the host and an independent HTTP origin have TEST-NET
+        # addresses. Everything stays inside the diskless, offline VM.
+        ip link set lo up
+        ip addr add 198.51.100.99/32 dev lo
+        ip addr add 10.2.0.53/32 dev lo
+        mkdir /tmp/origin
+        echo private-test-origin >/tmp/origin/marker
+        /bin/busybox httpd -p 198.51.100.99:18083 -h /tmp/origin
+        unshare -n sh -ec '
+            touch /tmp/peer-ready
+            for i in $(seq 100); do
+                [ -e /tmp/origin-ready ] && break
+                sleep 0.1
+            done
+            ip link set lo up
+            ip link set origin0 up
+            ip addr add 198.51.100.42/24 dev origin0
+            ip route add default via 198.51.100.1
+            exec /bin/busybox httpd -f -p 198.51.100.42:18083 -h /tmp/origin
+        ' &
+        peer=$!
+        for i in $(seq 100); do
+            [ -e /tmp/peer-ready ] && break
+            kill -0 "$peer"
+            sleep 0.1
+        done
+        /usr/bin/ip link add origin-host type veth peer name origin0
+        /usr/bin/ip link set origin0 netns "$peer"
+        ip link set origin-host up
+        ip addr add 198.51.100.1/24 dev origin-host
+        echo 1 >/proc/sys/net/ipv4/ip_forward
+        touch /tmp/origin-ready
+        wget -T 3 -qO- http://198.51.100.99:18083/marker | grep -qx private-test-origin
+        dnsmasq --no-daemon --conf-file=/dev/null --no-hosts --no-resolv --no-poll \
+            --user=root --group=root --listen-address=10.2.0.53 --bind-interfaces \
+            --address=/origin.test/198.51.100.42 &
+        /bin/busybox httpd -p 10.2.0.53:18083 -h /tmp/origin
+        set -- --bip=172.26.0.1/24 "$@"
+    else
+        set -- --bridge=none "$@"
+    fi
+    driver=cgroupfs
+    if [ -x /usr/lib/systemd/systemd ]; then driver=systemd; fi
+    exec dockerd --exec-opt native.cgroupdriver="$driver" --storage-driver="$(cat /etc/storage-driver)" \
+        --userland-proxy=false --iptables=false --ip-masq=false --ip-forward=false "$@"
+ENGINE
     ln -s /bin/runb /bin/containerd-shim-runb-v1
-    runb install --shim --default </dev/null >/tmp/install 2>&1 || { cat /tmp/install; exit 1; }
-    runb install --shim --fuse=false --runtime=runb-no-fuse </dev/null >/tmp/install 2>&1 || { cat /tmp/install; exit 1; }
-    kill -HUP "$daemon"
-    for i in $(seq 20); do
-        docker info --format '{{json .Runtimes}}' >/tmp/runtimes
-        grep -q '"runb":' /tmp/runtimes && break
-        sleep 0.2
-    done
-    grep -q '"runb":' /tmp/runtimes
-    grep -q '"runb-no-fuse":' /tmp/runtimes
-    test "$(docker info --format '{{.DefaultRuntime}}')" = runb
+    # Both engines import a root-owned image, including in the rootless VM.
     mkdir -p /tmp/img/bin /tmp/img/dev /tmp/img/proc /tmp/img/sys /tmp/img/etc /tmp/img/tmp
     # Include real group memberships like those in the registry images.
     echo 'root:x:0:0:root:/root:/bin/sh' >/tmp/img/etc/passwd
@@ -58,7 +93,137 @@ INIT = linux_vm.INIT + r"""
     cp -r /etc/fuse-probe /tmp/img/
     ln -s busybox /tmp/img/bin/uname
     ln -s busybox /tmp/img/bin/sh
-    tar -C /tmp/img -cf - . | docker import - local/busybox:demo
+    chmod 1777 /tmp/img/tmp
+    tar -C /tmp/img -cf /tmp/image.tar .
+"""
+
+
+ROOTFUL = r"""
+    export HOME=/root
+    # This diskless VM has no systemd manager. Supply a cgroupfs delegation.
+    export BVISOR_SHIM_CGROUP_ROOT=/sys/fs/cgroup/docker
+    echo "+cpu +memory +pids" >/sys/fs/cgroup/cgroup.subtree_control
+    mkdir -p "$BVISOR_SHIM_CGROUP_ROOT/daemon"
+    echo 1073741824 >"$BVISOR_SHIM_CGROUP_ROOT/memory.max"
+    echo 1024 >"$BVISOR_SHIM_CGROUP_ROOT/pids.max"
+    echo "+cpu +memory +pids" >"$BVISOR_SHIM_CGROUP_ROOT/cgroup.subtree_control"
+    echo 0 >"$BVISOR_SHIM_CGROUP_ROOT/daemon/cgroup.procs"
+    sh /etc/start-engine -H unix:///run/docker.sock >/tmp/daemon.log 2>&1 &
+    daemon=$!
+    for i in $(seq 100); do
+        [ -S /run/docker.sock ] && break
+        kill -0 "$daemon"
+        sleep 0.2
+    done
+    docker version --format '{{.Server.Version}}'
+    runb install --shim --default </dev/null >/tmp/install 2>&1 || { cat /tmp/install; exit 1; }
+    runb install --shim --fuse=false --runtime=runb-no-fuse </dev/null >/tmp/install 2>&1 || { cat /tmp/install; exit 1; }
+    kill -HUP "$daemon"
+    sh /etc/check-docker
+"""
+
+
+ROOTLESS = r"""
+    echo 'test:x:1000:1000:test:/home/test:/bin/sh' >>/etc/passwd
+    echo 'test:x:1000:' >>/etc/group
+    echo 'test:100000:65536' >/etc/subuid
+    cp /etc/subuid /etc/subgid
+    mkdir -p /run/user/1000 /home/test
+    chown 1000:1000 /run/user/1000 /home/test
+    chmod 700 /run/user/1000
+    # Only in this VM. The shim checks the daemon's system directories.
+    chmod 0755 /usr /usr/bin /usr/bin/dockerd
+    chmod 4755 /usr/bin/newuidmap /usr/bin/newgidmap
+    # Keep both paths bounded. For systemd, mimic the delegation made by
+    # PID 1 to the real user manager and run it inside this VM only.
+    base=/sys/fs/cgroup/login
+    echo "+cpu +memory +pids" >/sys/fs/cgroup/cgroup.subtree_control
+    if [ -x /usr/lib/systemd/systemd ]; then
+        mkdir -p /run/systemd/system /etc/systemd/user
+        echo 01234567012345670123456701234567 >/etc/machine-id
+        printf '[Unit]\nDescription=Test user manager\nDefaultDependencies=no\n' >/etc/systemd/user/default.target
+        base=/sys/fs/cgroup/user.slice/user-1000.slice
+        mkdir -p "$base"
+        echo "+cpu +memory +pids" >/sys/fs/cgroup/user.slice/cgroup.subtree_control
+        echo "+cpu +memory +pids" >"$base/cgroup.subtree_control"
+        base=$base/user@1000.service
+    fi
+    mkdir -p "$base/daemon"
+    echo 1073741824 >"$base/memory.max"
+    echo 1024 >"$base/pids.max"
+    echo "+cpu +memory +pids" >"$base/cgroup.subtree_control"
+    chown 1000:1000 "$base" "$base/cgroup.procs" "$base/cgroup.subtree_control" "$base/cgroup.threads"
+    if [ -x /usr/lib/systemd/systemd ]; then
+        echo 'ID=debian' >/etc/os-release
+        mkdir "$base/init.scope"
+        chown 1000:1000 "$base/init.scope" "$base/init.scope/cgroup.procs" "$base/daemon/cgroup.procs"
+    fi
+    echo 0 >"$base/daemon/cgroup.procs"
+    cat >/home/test/start <<'SCRIPT'
+    set -e
+    test "$(id -u)" = 1000
+    export PATH=/bin:/sbin:/usr/bin:/usr/sbin HOME=/home/test USER=test XDG_RUNTIME_DIR=/run/user/1000
+    export DOCKER_HOST=unix:///run/user/1000/docker.sock
+    if [ -x /usr/lib/systemd/systemd ]; then
+        (
+            echo 0 >/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/init.scope/cgroup.procs
+            exec /usr/lib/systemd/systemd --user --log-target=console
+        ) >/tmp/manager.log 2>&1 &
+        manager=$!
+        for i in $(seq 100); do
+            [ -S /run/user/1000/systemd/private ] && break
+            kill -0 "$manager" || { wait "$manager" || echo "manager exit $?"; tail -24 /tmp/manager.log; exit 1; }
+            sleep 0.1
+        done
+        test -S /run/user/1000/systemd/private || { cat /tmp/manager.log; exit 1; }
+    else
+        export BVISOR_SHIM_CGROUP_ROOT=/sys/fs/cgroup/login
+    fi
+    config="$HOME/.config/docker/daemon.json"
+    mkdir -p "$HOME/.config/docker"
+    runb install --config_file "$config" --shim --default
+    runb install --config_file "$config" --shim --fuse=false --runtime=runb-no-fuse
+    set --
+    if [ -e /etc/bridge.ko ]; then set -- unshare -n; fi
+    rootlesskit --net=host --copy-up=/run --copy-up=/etc --state-dir="$XDG_RUNTIME_DIR/docker-rootless" \
+        "$@" sh /etc/start-engine --rootless --config-file="$config" -H "$DOCKER_HOST" >/tmp/daemon.log 2>&1 &
+    daemon=$!
+    for i in $(seq 100); do
+        [ -S "$XDG_RUNTIME_DIR/docker.sock" ] && break
+        kill -0 "$daemon"
+        sleep 0.2
+    done
+    docker info --format '{{json .SecurityOptions}}' | grep '"name=rootless"'
+    sh /etc/check-docker
+SCRIPT
+    su -s /bin/sh test -c 'sh /home/test/start'
+"""
+
+
+CHECKS = r"""
+    set -e
+    for i in $(seq 20); do
+        docker info --format '{{json .Runtimes}}' >/tmp/runtimes
+        grep -q '"runb":' /tmp/runtimes && break
+        sleep 0.2
+    done
+    grep -q '"runb":' /tmp/runtimes
+    grep -q '"runb-no-fuse":' /tmp/runtimes
+    test "$(docker info --format '{{.DefaultRuntime}}')" = runb
+    docker import - local/busybox:demo </tmp/image.tar
+    if [ -e /etc/bridge.ko ]; then
+        timeout 45 docker run --rm --dns 10.2.0.53 local/busybox:demo sh -ec '
+            test "$(/bin/busybox wget -T 5 -qO- http://198.51.100.42:18083/marker)" = private-test-origin
+            test "$(/bin/busybox wget -T 5 -qO- http://origin.test:18083/marker)" = private-test-origin
+            /bin/busybox nc -w 2 10.2.0.53 53 </dev/null
+            for dest in 169.254.169.254 169.254.1.1 172.26.0.1 10.2.0.53 192.168.1.1 100.64.0.1 \
+                        198.51.100.99 198.51.100.1; do
+                /bin/busybox nc -w 1 "$dest" 18083 2>&1 | /bin/busybox grep -i "permission denied"
+            done
+            /bin/busybox nc -w 1 10.2.0.54 53 2>&1 | /bin/busybox grep -i "permission denied"
+        '
+        echo 'Docker bridge, resolver, host and private route checks passed'
+    fi
     guest() {
         timeout 45 docker run --rm --network=none local/busybox:demo "$@"
     }
@@ -66,10 +231,172 @@ INIT = linux_vm.INIT + r"""
     cat /tmp/release
     grep -qxF '6.1.0-bvisor' /tmp/release
     test "$(guest /bin/busybox id -G)" = "0 1 10"
-    task=$(docker run --rm -d --network=none local/busybox:demo /bin/busybox sleep 90)
+    # Check real Linux credentials on a file belonging to an unrelated
+    # UID. In the rootless VM create it before changing to the login UID.
+    cap_mask() {
+        runtime=$1
+        shift
+        timeout 30 docker run --rm --runtime="$runtime" --network=none "$@" local/busybox:demo \
+            /bin/busybox grep '^CapEff:' /proc/self/status | awk '{print $2}'
+    }
+    check_caps() {
+        expected=$1
+        shift
+        actual=$(cap_mask "$@")
+        test "$actual" = "$expected" || { echo "CapEff $* got $actual expected $expected"; exit 1; }
+    }
+    check_caps 00000000000004fb runb
+    check_caps 0000000000000000 runb --cap-drop=ALL
+    check_caps 0000000000000008 runb --cap-drop=ALL --cap-add=FOWNER
+    check_caps 0000000000000010 runb --cap-drop=ALL --cap-add=FSETID
+    check_caps 0000000000000000 runb --cap-drop=ALL --cap-add=DAC_READ_SEARCH
+    private_file() {
+        timeout 30 docker run --rm --network=none --mount type=bind,src=/tmp/private-file,dst=/check,readonly \
+            "$@" local/busybox:demo sh -ec '
+                test -f /check
+                if /bin/busybox cat /check 2>/dev/null; then exit 0; fi
+                echo denied
+            '
+    }
+    test "$(private_file --cap-drop=ALL --cap-add=FOWNER)" = denied
+    if [ "$(id -u)" = 0 ]; then
+        # runc grants the engine default. runb projects it onto the
+        # supported subset. Single supported grants must match exactly.
+        check_caps 00000000a80425fb runc
+        check_caps 0000000000000000 runc --cap-drop=ALL
+        for cap in CHOWN DAC_OVERRIDE FOWNER FSETID KILL SETGID SETUID NET_BIND_SERVICE; do
+            reference=$(cap_mask runc --cap-drop=ALL --cap-add="$cap")
+            test -n "$reference"
+            check_caps "$reference" runb --cap-drop=ALL --cap-add="$cap"
+        done
+        test "$(private_file --runtime=runc --cap-drop=ALL --cap-add=FOWNER)" = denied
+        echo 'Docker runc capability comparisons passed'
+    fi
+    echo 'Docker capability checks passed'
+    # Feed a real PTY to the Docker CLI as well as to the interactive
+    # shell. The image uses the ordinary supplementary memberships.
+    printf '%s\n' '/bin/busybox tty' 'echo flags="$-"' '/bin/busybox id -G' 'exit' |
+        timeout 45 script -qec 'docker run --rm -it --network=none local/busybox:demo /bin/sh' /dev/null \
+        >/tmp/console 2>&1 || { cat /tmp/console; exit 1; }
+    tr -d '\r' </tmp/console >/tmp/tty
+    grep -qx '/dev/pts/0' /tmp/tty || { cat /tmp/tty; exit 1; }
+    grep -q '^flags=.*m' /tmp/tty
+    grep -qx '0 1 10' /tmp/tty
+    if grep -qi 'job control turned off' /tmp/tty; then exit 1; fi
+    echo 'Docker interactive shell checks passed'
+    # Keep the same container and image across starts, including one
+    # Docker volume and one explicit host path inside this offline VM.
+    mkdir /tmp/retained
+    docker volume create retained
+    snapshot=$(docker run -d --network=none -v retained:/data -v /tmp/retained:/bind \
+        local/busybox:demo sh -ec '
+            test ! -e /session
+            if test -e /data/note; then
+                test "$(/bin/busybox cat /data/note)" = persistent
+                test "$(/bin/busybox cat /bind/note)" = durable
+                echo restarted
+                exit
+            fi
+            echo persistent >/data/note
+            echo durable >/bind/note
+            echo "# guest-only" >>/etc/hosts
+            echo "# guest-only" >>/etc/resolv.conf
+            echo scratch >/session
+            exec /bin/busybox sleep 120
+        ')
+    test "$(docker exec "$snapshot" /bin/busybox cat /session)" = scratch
+    test "$(cat /tmp/retained/note)" = durable
+    docker exec "$snapshot" /bin/busybox grep -qx '# guest-only' /etc/hosts
+    docker exec "$snapshot" /bin/busybox grep -qx '# guest-only' /etc/resolv.conf
+    for path in $(docker inspect --format '{{.HostsPath}} {{.ResolvConfPath}}' "$snapshot"); do
+        test -f "$path"
+        if grep -q 'guest-only' "$path"; then echo "modified engine file $path"; exit 1; fi
+    done
+    docker stop -t 1 "$snapshot"
+    if docker cp "$snapshot:/session" /tmp/snapshot-file >/dev/null 2>&1; then exit 1; fi
+    test "$(timeout 45 docker start -a "$snapshot")" = restarted
+    docker rm "$snapshot"
+    docker volume rm retained
+    echo 'Docker disposable root and persistent volume checks passed'
+    start_server() {
+        docker run --rm -d --network=none local/busybox:demo sh -ec '
+            test ! -e /tmp/marker
+            echo "$1" >/tmp/marker
+            exec /bin/busybox httpd -f -p 127.0.0.1:18082 -h /tmp
+        ' worker "$1"
+    }
+    read_server() {
+        timeout 15 docker exec "$1" /bin/busybox wget -T 5 -qO- http://127.0.0.1:18082/marker
+    }
+    task=$(start_server first)
+    # The delegated parent has 1 GiB and 1024 tasks. Neither ceiling
+    # was requested by the CLI. Both should retain a quarter for the host.
+    test "$(docker exec "$task" /bin/busybox cat /sys/fs/cgroup/pids.max)" = 768
+    test "$(docker exec "$task" /bin/busybox cat /sys/fs/cgroup/memory.max)" = 805306368
+    docker exec "$task" /bin/busybox cat /sys/fs/cgroup/cpu.max | grep -Eq '^[1-9][0-9]* 100000$'
+    echo 'Docker delegated limit checks passed'
+    if [ "$(id -u)" = 0 ]; then
+        pid=$(docker inspect --format '{{.State.Pid}}' "$task")
+        manager=$(awk '/^PPid:/ {print $2}' /proc/"$pid"/status)
+        top=/proc/$manager/root
+        test -r "$top/proc/self/status"
+        test -c "$top/dev/null"
+        test -f /tmp/image.tar
+        test ! -e "$top/tmp/image.tar"
+        test ! -e "$top/etc/passwd"
+        test ! -e "$top/usr/bin/dockerd"
+        echo 'Docker supervisor filesystem checks passed'
+    fi
+    # Offline VM with no external interface. The local prohibit routes
+    # must return EACCES even without a bridge or a default route.
+    docker exec "$task" sh -ec '
+        test "$(ulimit -Hc)" = 0
+        /bin/busybox grep -q "^NoNewPrivs:.*1" /proc/self/status
+        /bin/busybox mkdir /tmp/dir
+        echo test > /tmp/from
+        /bin/busybox mv /tmp/from /tmp/dir/to
+        /bin/busybox nc -w 1 169.254.169.254 80 2>&1 | /bin/busybox grep -i "permission denied"
+    '
+    echo 'Docker isolation checks passed'
     test "$(docker exec "$task" /bin/busybox id -G)" = "0 1 10"
+    docker exec "$task" /bin/busybox grep -q '^CapEff:.*00000000000004fb' /proc/self/status
     test "$(docker exec --user 0:0 "$task" /bin/busybox id -G)" = "0"
+    peer=$(start_server second)
+    test "$(read_server "$task")" = first
+    test "$(read_server "$peer")" = second
+    docker update --pids-limit=1 "$task"
+    if timeout 15 docker exec "$task" /bin/busybox true >/tmp/full-task 2>&1; then exit 1; fi
+    grep -q 'errno 11' /tmp/full-task
+    test "$(docker inspect --format '{{.State.Running}}' "$task")" = true
+    test "$(read_server "$peer")" = second
     docker rm -f "$task"
+    test "$(read_server "$peer")" = second
+    # Only the diskless test VM performs this check. The write is
+    # bounded even if a controller is broken. A partial OOM that kills
+    # only dd causes a normal shell exit and fails the test.
+    pressure=$(timeout 45 docker run -d --network=none --memory=32m --memory-swap=32m \
+        --tmpfs /pressure:size=64m local/busybox:demo sh -c '
+            until test -e /tmp/ready; do /bin/busybox sleep 1; done
+            test "$(/bin/busybox cat /sys/fs/cgroup/memory.max)" = 33554432 || exit 60
+            test "$(/bin/busybox cat /sys/fs/cgroup/memory.oom.group)" = 1 || exit 61
+            /bin/busybox dd if=/dev/zero of=/pressure/file bs=1M count=48
+            exit 62
+        ')
+    initial=$(docker exec "$pressure" /bin/busybox cat /sys/fs/cgroup/memory.max)
+    echo "Docker initial memory.max $initial"
+    if [ "$(id -u)" != 0 ] && [ ! -x /usr/lib/systemd/systemd ] && [ "$initial" = 805306368 ]; then
+        # Rootless Docker 26 strips the initial limits on cgroupfs.
+        # Confirm runb's default above, then use a real Task.Update.
+        docker update --memory=32m --memory-swap=32m "$pressure"
+    fi
+    docker exec "$pressure" /bin/busybox touch /tmp/ready
+    status=$(timeout 45 docker wait "$pressure")
+    test "$status" = 137 || { echo "unexpected memory test exit $status"; exit 1; }
+    docker rm "$pressure"
+    test "$(read_server "$peer")" = second
+    echo 'Docker OOM isolation checks passed'
+    docker rm -f "$peer"
+    echo 'Concurrent Docker sandbox checks passed'
     echo 'Docker default runtime and group checks passed'
     timeout 45 docker run --rm --network=none --read-only --tmpfs /work:mode=1777 local/busybox:demo \
         sh -ec '/bin/busybox touch /work/ok; ! /bin/busybox touch /tmp/must-fail'
@@ -127,8 +454,15 @@ EOF
     docker ps -aq >/tmp/tasks
     [ ! -s /tmp/tasks ]
     echo 'Docker checks passed'
+"""
+
+
+FINISH = r"""
 )
-if [ "$?" != 0 ]; then tail -20 /tmp/daemon.log; fi
+if [ "$?" != 0 ]; then
+    if [ -f /tmp/manager.log ]; then tail -15 /tmp/manager.log; fi
+    tail -15 /tmp/daemon.log
+fi
 poweroff -f
 """
 
@@ -150,26 +484,53 @@ def fuse_probe(folder):
 
 def build_image(args, tmp):
     root = linux_vm.root_tree(args, tmp)
+    (root / "etc/storage-driver").write_text(args.storage_driver)
+    modules = args.bridge_modules or Path("/lib/modules") / Path(args.kernel).name.removeprefix("vmlinuz-") / "kernel"
+    with lzma.open(modules / "fs/overlayfs/overlay.ko.xz") as module:
+        (root / "etc/overlay.ko").write_bytes(module.read())
+    if args.bridge_modules:
+        # Only the four signed modules from the matching Debian kernel
+        # package. They load inside the disposable VM.
+        for path in ("net/llc/llc", "net/802/stp", "net/bridge/bridge", "drivers/net/veth"):
+            with lzma.open(args.bridge_modules / (path + ".ko.xz")) as module:
+                (root / "etc" / (Path(path).name + ".ko")).write_bytes(module.read())
     fuse_probe(root / "etc/fuse-probe")
+    (root / "etc/check-docker").write_text(CHECKS)
     shutil.copy(args.runtime, root / "bin/runb")
-    for name in ["docker", "dockerd", "containerd", "containerd-shim-runc-v2", "runc"]:
+    binaries = ["docker", "dockerd", "containerd", "containerd-shim-runc-v2", "runc", "script"]
+    if args.bridge_modules:
+        binaries += ["dnsmasq", "ip"]
+    if args.rootless:
+        binaries += ["rootlesskit", "rootlesskit-docker-proxy", "docker-proxy", "newuidmap", "newgidmap"]
+    if args.user_systemd:
+        if not args.rootless:
+            raise ValueError("--user-systemd requires --rootless")
+        binaries += ["/usr/lib/systemd/systemd", "/usr/lib/systemd/systemd-executor"]
+    for name in binaries:
         binary = shutil.which(name)
         if not binary:
             raise FileNotFoundError(f"missing {name} on PATH")
-        shutil.copy(binary, root / "usr/bin" / name)
+        target = root / name.lstrip("/") if name.startswith("/") else root / "usr/bin" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(binary, target)
+        target.chmod(0o755)
         libs = subprocess.run(["ldd", binary], capture_output=True, text=True, timeout=10)
         for path in re.findall(r"(/\S+) \(0x", libs.stdout):
-            dest = root / path.lstrip("/")
-            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest = root / "lib/x86_64-linux-gnu" / Path(path).name
             shutil.copy(path, dest)
-    return linux_vm.pack_image(root, tmp, INIT)
+    return linux_vm.pack_image(root, tmp, SETUP + (ROOTLESS if args.rootless else ROOTFUL) + FINISH)
 
 
 def main():
-    args = linux_vm.parser_for(__doc__).parse_args()
+    parser = linux_vm.parser_for(__doc__)
+    parser.add_argument("--bridge-modules", type=Path, help="matching Debian modules directory ending in /kernel")
+    parser.add_argument("--rootless", action="store_true", help="run the daemon and client as UID 1000 with RootlessKit")
+    parser.add_argument("--user-systemd", action="store_true", help="run a systemd user manager for rootless Docker")
+    parser.add_argument("--storage-driver", choices=("vfs", "overlay2"), default="vfs")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         image = build_image(args, Path(directory))
-        if "Docker checks passed" not in linux_vm.boot(args, image, memory="1536M", timeout=300):
+        if "Docker checks passed" not in linux_vm.boot(args, image, memory="1536M", timeout=480):
             raise RuntimeError("Docker guest output, status or cleanup check failed")
 
 

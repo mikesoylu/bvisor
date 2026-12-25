@@ -72,6 +72,197 @@ class Runtime(unittest.TestCase):
     def state(self, name):
         return json.loads(self.call("state", name))
 
+    def test_supervisor_inherited_handles(self):
+        self.configure("sleep", "60")
+        # Deliberately leave a pipe open across exec of the launcher.
+        # No writer should remain in the supervisor or its children.
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        try:
+            subprocess.run([*self.cmd, "run", "-d", "-b", self.bundle, "test"],
+                           pass_fds=[writer], check=True, timeout=8,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        finally:
+            os.close(writer)
+        self.assertTrue(select.select([reader], [], [], 1)[0])
+        self.assertEqual(os.read(reader, 1), b"")
+        self.assertEqual(self.state("test")["status"], "running")
+        self.assertTrue((self.root / "test" / ".lock").is_file())
+
+    def test_independent_sandboxes(self):
+        # Identical addresses, IPC key and filenames, with two live
+        # processes owned by the same runtime user and sharing a bundle.
+        server = r"""
+import ctypes, os, socket, sys
+value = sys.argv[1].encode()
+ipc = ctypes.CDLL(None).shmget(61342, 4096, 0o3600)
+assert ipc >= 0
+local = socket.socket(socket.AF_UNIX)
+local.bind(b'\0bvisor-local')
+with socket.socket() as listener:
+    listener.bind(('127.0.0.1', 26475))
+    listener.listen()
+    with open('/tmp/value', 'xb') as f:
+        f.write(value)
+    while True:
+        peer, _ = listener.accept()
+        with peer:
+            peer.sendall(value)
+"""
+        client = r"""
+import socket, time
+for attempt in range(100):
+    try:
+        with socket.create_connection(('127.0.0.1', 26475), 1) as conn:
+            value = conn.recv(64)
+        with open('/tmp/value', 'rb') as f:
+            assert f.read() == value
+        print(value.decode())
+        break
+    except ConnectionRefusedError:
+        time.sleep(.01)
+else:
+    raise AssertionError('server unavailable')
+"""
+        def check(name):
+            self.assertEqual(self.call("exec", name, "python3", "-ISB", "-c", client), name + "\n")
+        config = self.configure("python3", "-ISB", "-c", server, "first")
+        for name in ("first", "second"):
+            config["process"]["args"][-1] = name
+            self.save(config)
+            self.launch(name)
+        check("first")
+        check("second")
+        self.call("update", "--pids-limit=1", "first")
+        self.call("exec", "first", "true", code=1)
+        check("second")
+        self.call("delete", "-f", "first")
+        check("second")
+
+    def test_isolation_defaults(self):
+        probe = r"""
+import ctypes, errno, os, resource, socket
+assert resource.getrlimit(resource.RLIMIT_CORE) == (0, 0)
+libc = ctypes.CDLL(None, use_errno=True)
+assert libc.madvise(None, 0, 12) == -1 and ctypes.get_errno() == errno.EPERM
+assert libc.madvise(None, 0, 4) == 0
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+    udp.bind(('127.0.0.1', 0))
+    udp.sendto(b'local', udp.getsockname())
+    assert udp.recv(5) == b'local'
+    # UDP connect only requests a route. No traffic to a metadata service.
+    for addr in ('169.254.169.254', '169.254.170.2', '169.254.170.23', '100.100.100.200'):
+        assert udp.connect_ex((addr, 80)) == errno.EACCES, addr
+if socket.has_ipv6:
+    with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as udp:
+        for addr in ('fd00:ec2::254', 'fd00:ec2::23', 'fd20:ce::254', '::ffff:169.254.169.254'):
+            assert udp.connect_ex((addr, 80)) == errno.EACCES, addr
+try:
+    socket.socket(socket.AF_INET, socket.SOCK_RAW, 6)
+except OSError as exc:
+    assert exc.errno == errno.EAFNOSUPPORT
+else:
+    raise AssertionError('unexpected raw socket')
+os.mkdir('/tmp/child')
+open('/tmp/source', 'w').close()
+os.rename('/tmp/source', '/tmp/child/file')
+os.unlink('/tmp/child/file')
+os.rmdir('/tmp/child')
+print('isolated')
+"""
+        modes = ["none"]
+        if os.access("/dev/net/tun", os.R_OK | os.W_OK):
+            modes.append("sandbox")
+        for mode in modes:
+            self.assertEqual(self.call("--network=" + mode, "do", "python3", "-ISB", "-c", probe), "isolated\n")
+        config = self.configure("sleep", "60")
+        self.launch()
+        self.assertEqual(self.call("exec", "test", "python3", "-ISB", "-c", probe), "isolated\n")
+        status = Path(f'/proc/{self.state("test")["pid"]}/status').read_text().splitlines()
+        parent = next(row.split()[1] for row in status if row.startswith("PPid:"))
+        self.assertIn("NoNewPrivs:\t1", Path(f"/proc/{parent}/status").read_text())
+        if os.getuid() != 0:
+            with self.assertRaises(PermissionError):
+                os.listdir(f"/proc/{parent}/fd")
+        # An explicit OCI process limit overrides the default.
+        hard = resource.getrlimit(resource.RLIMIT_CORE)[1]
+        if hard == resource.RLIM_INFINITY or hard >= 4096:
+            process = dict(config["process"], rlimits=[dict(type="RLIMIT_CORE", hard=4096, soft=0)],
+                           args=["python3", "-ISB", "-c", "import resource;print(resource.getrlimit(4))"])
+            spec = self.dir / "process.json"
+            spec.write_text(json.dumps(process))
+            self.assertEqual(self.call("exec", "--process", spec, "test"), "(0, 4096)\n")
+
+    def test_mount_state_separation(self):
+        self.root.mkdir(mode=0o700)
+        private = self.root / "private"
+        private.write_text("private")
+        alias = self.dir / "alias"
+        alias.symlink_to(self.root)
+        for path in (self.root, self.dir, alias, private):
+            result = subprocess.run(self.cmd + ["do", "--volume", f"{path}:/input:ro", "true"],
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("overlaps private runtime state", result.stderr)
+        sibling = self.dir / "state-data"
+        sibling.mkdir()
+        self.call("do", "--volume", f"{sibling}:/input:ro", "test", "-d", "/input")
+
+    @unittest.skipUnless(os.environ.get("RB_CGROUP_ROOT"), "provide delegated RB_CGROUP_ROOT")
+    def test_default_resource_limits(self):
+        self.cmd.extend(["--cgroup-root", os.environ["RB_CGROUP_ROOT"]])
+        config = self.configure("sleep", "30")
+        self.launch()
+        tasks = int(self.call("read-control", "test", "pids.max"))
+        memory = int(self.call("read-control", "test", "memory.max"))
+        supervisor = json.loads(self.call("debug", "test"))["supervisor"]
+        def leaf(pid):
+            return Path("/sys/fs/cgroup" + Path(f"/proc/{pid}/cgroup").read_text().strip()[3:])
+        manager = leaf(supervisor)
+        guest = leaf(self.state("test")["pid"])
+        self.assertEqual(manager.parent, guest.parent)
+        self.assertNotEqual(manager, guest)
+        for group in (manager, guest):
+            self.assertEqual((group / "memory.oom.group").read_text().strip(), "1")
+            if (group / "memory.swap.max").exists():
+                self.assertEqual((group / "memory.swap.max").read_text().strip(), "0")
+        self.assertLessEqual(int((manager / "pids.max").read_text()), 256)
+        self.assertLessEqual(int((manager / "memory.max").read_text()), memory // 4)
+        self.assertGreater(int((manager / "cpu.max").read_text().split()[0]), 0)
+        self.assertTrue(0 < tasks <= 4096)
+        quota, period = map(int, self.call("read-control", "test", "cpu.max").split())
+        self.assertEqual(quota, len(os.sched_getaffinity(0)) * period - period // 4)
+        ram = int(Path("/proc/meminfo").read_text().split()[1]) * 1024
+        self.assertTrue(0 < memory <= ram * 3 // 4)
+        self.assertEqual(self.call("exec", "test", "cat", "/proc/meminfo").split()[1], str(memory // 1024))
+        config["linux"]["resources"] = {"pids": {"limit": 23}, "memory": {"limit": 67108864},
+                                        "unified": {"memory.oom.group": "0"}}
+        self.save(config)
+        self.launch("limited")
+        self.assertEqual(self.call("read-control", "limited", "pids.max"), "23\n")
+        self.assertEqual(self.call("read-control", "limited", "memory.max"), "67108864\n")
+        self.assertEqual(self.call("read-control", "limited", "memory.oom.group"), "0\n")
+        self.call("update", "--pids-limit=1", "test")
+        self.call("exec", "test", "/bin/true", code=1)
+        self.call("pause", "test")
+        self.call("resume", "test")
+        self.call("delete", "-f", "test")
+        self.assertFalse(manager.exists())
+        self.assertFalse(guest.exists())
+
+    @unittest.skipUnless(os.environ.get("RB_CGROUP_ROOT"), "provide delegated RB_CGROUP_ROOT")
+    def test_incomplete_cgroup_delegation(self):
+        parent = Path(os.environ["RB_CGROUP_ROOT"]).resolve() / self.dir.name
+        parent.mkdir(mode=0o700)
+        self.addCleanup(parent.rmdir)
+        for enabled in ["", "+memory", "+pids"]:
+            if enabled:
+                (parent / "cgroup.subtree_control").write_text(enabled)
+            self.call("--cgroup-root", parent, "do", "true", code=1)
+            self.assertFalse(any(p.is_dir() for p in parent.iterdir()))
+        (parent / "cgroup.subtree_control").write_text("+cpu")
+        self.call("--cgroup-root", parent, "do", "true")
+
     def test_shim_protocol(self):
         shim_cases.protocol(self, PROXY)
 
@@ -18779,6 +18970,33 @@ print(gid)
             self.save(spec)
             self.call("run", "-b", self.bundle, f"bad-{i}", code=1)
 
+    def test_oci_admission(self):
+        config = self.configure("sleep", "60")
+        path = self.bundle / "config.json"
+        source = json.dumps(config)
+        for i, document in enumerate([
+            source.replace('"readonly": true', '"readonly": true, "readonly": false'),
+            source.replace('"uid": 0', r'"uid": 0, "u\u0069d": 9'),
+            json.dumps(dict(config, linux={"private_time": True})),
+            json.dumps(dict(config, root={"path": "/", "readOnly": True})),
+            json.dumps(dict(config, linux={"seccomp": {"defaultAction": "SCMP_ACT_ALLOW",
+                "syscalls": [{"names": ["write"], "action": "SCMP_ACT_ERRNO",
+                              "args": [{"index": 0, "value": 1, "op": "SCMP_CMP_EQ", "mask": 1}]}]}})),
+        ]):
+            self.assertNotEqual(document, source)
+            path.write_text(document)
+            name = f"invalid-{i}"
+            self.call("create", "-b", self.bundle, name, code=1)
+            self.assertFalse((self.root / name).exists())
+        path.write_text(source)
+        self.launch()
+        request = self.dir / "exec.json"
+        for extra in ['"user":{"uid":0,"uid":0}', '"rlimits":[{"type":"RLIMIT_CORE","soft":0,"hard":0,"unit":1}]',
+                      '"capabilities":{"effectiv":[]}', '"noNewPrivileges":"true"', '"security":{}']:
+            request.write_text('{"args":["/bin/true"],' + extra + '}')
+            self.call("exec", "--process", request, "test", code=1)
+        self.call("exec", "test", "/bin/true")
+
     def test_oci_duplicate_maps(self):
         config=self.configure("/bin/true")
         path=self.bundle/"config.json"
@@ -21372,6 +21590,22 @@ os.execv(sys.executable, [sys.executable, "-ISB", "-c", {second!r}, str(old.fd)]
                                        "python3", "-ISB", "-", policy,
                                        stdin=self.ring_guest("ring_tcp_bundle.py")), "tcp bundles\n")
 
+    def test_io_ring_backing_budget(self):
+        script = r"""
+import ctypes, errno, os
+lib = ctypes.CDLL(None, use_errno=True)
+for i in range(82):
+    params = ctypes.create_string_buffer(120)
+    ctypes.c_uint32.from_buffer(params, 8).value = 1024 | 2048
+    ring = lib.syscall(425, 1024, ctypes.byref(params))
+    if i == 81:
+        assert ring == -1 and ctypes.get_errno() == errno.ENOMEM
+    else:
+        assert ring >= 0, (i, ctypes.get_errno())
+        os.close(ring)
+"""
+        self.call("--iouring", "do", "python3", "-ISB", "-", stdin=script)
+
     def test_io_ring_socket_reads(self):
         program = self.ring_guest("ring_read_sockets.py")
         for net, scope in (("none", "guest"), ("host", "host")):
@@ -21763,12 +21997,15 @@ barrier()
         status = Path(f"/proc/{guest}/status").read_text().splitlines()
         parent = int(next(line.split()[1] for line in status if line.startswith("PPid:")))
         fds = Path(f"/proc/{parent}/fd")
-        before = set(fds.iterdir())
+        # The supervisor is non-dumpable. Linux reports the open fd
+        # count in st_size without disclosing the descriptors themselves.
+        before = fds.stat().st_size
+        self.assertGreater(before, 0)
         proc.stdin.write("r")
         proc.stdin.flush()
         self.assertTrue(select.select([proc.stdout], [], [], 20)[0])
         self.assertEqual(proc.stdout.readline(), "ready\n")
-        self.assertEqual(set(fds.iterdir()), before)
+        self.assertEqual(fds.stat().st_size, before)
         proc.stdin.write("r")
         proc.stdin.flush()
         self.assertEqual(json.loads(self.call("wait", "source"))["exitStatus"], 0)
@@ -21854,12 +22091,13 @@ barrier()
         status = Path(f"/proc/{guest}/status").read_text().splitlines()
         parent = int(next(line.split()[1] for line in status if line.startswith("PPid:")))
         fds = Path(f"/proc/{parent}/fd")
-        before = set(fds.iterdir())
+        before = fds.stat().st_size
+        self.assertGreater(before, 0)
         proc.stdin.write("r")
         proc.stdin.flush()
         self.assertTrue(select.select([proc.stdout], [], [], 10)[0])
         self.assertEqual(proc.stdout.readline(), "ready\n")
-        self.assertEqual(set(fds.iterdir()), before)
+        self.assertEqual(fds.stat().st_size, before)
         proc.stdin.write("r")
         proc.stdin.flush()
         self.assertEqual(json.loads(self.call("wait", "source"))["exitStatus"], 0)
@@ -27730,6 +27968,27 @@ else:
         self.save(c)
         self.assertEqual(self.call("run", "-b", self.bundle, "masked"), "ok\n")
 
+    def test_private_writable_root(self):
+        c = bundle_at(self.bundle, ["/bin/sleep", "60"])
+        c["root"]["readonly"] = False
+        self.save(c)
+        root = self.bundle / "rootfs"
+        (root / "name").write_text("original\n")
+        self.launch("first")
+        self.call("exec", "first", "sh", "-ec", "echo edited >/name; echo new >/private")
+        self.launch("second")
+        self.assertEqual(self.call("exec", "second", "sh", "-ec", "test ! -e /private; cat /name"), "original\n")
+        self.assertEqual(self.call("exec", "first", "cat", "/name"), "edited\n")
+        self.call("delete", "-f", "first")
+        self.call("delete", "-f", "second")
+        self.assertEqual((root / "name").read_text(), "original\n")
+        self.assertFalse((root / "private").exists())
+        if not PROXY:
+            self.cmd.append("--overlay2=none")
+            self.launch("direct")
+            self.call("exec", "direct", "sh", "-ec", "echo direct >/name")
+            self.assertEqual((root / "name").read_text(), "direct\n")
+
     def test_readonly_absolute_link(self):
         if PROXY:
             self.cmd.append("--overlay2=root:memory")
@@ -27742,7 +28001,7 @@ else:
         c["linux"]["readonlyPaths"] = ["/readonly"]
         self.save(c)
         self.assertEqual(self.call("run", "-b", self.bundle, "masked", code=2), "ok\n")
-        self.assertEqual((root / "tmp/write").exists(), not PROXY)
+        self.assertFalse((root / "tmp/write").exists())
         self.assertFalse((root / "target/write").exists())
 
     def test_guest_landlock(self):
@@ -28149,10 +28408,10 @@ else: raise AssertionError('denied device opened')
             key = "user.bvisor.owner"
             try:
                 marker = os.getxattr(path, key)
-                receipt = os.getxattr(self.root / job, "user.bvisor.cgroup")
+                receipt = os.getxattr(self.root / job / ".lock", "user.bvisor.cgroup")
             except OSError as exc:
                 if exc.errno in (errno.ENODATA, errno.EOPNOTSUPP):
-                    self.skipTest("cgroup cleanup requires xattrs on the state directory and cgroup")
+                    self.skipTest("cgroup cleanup requires xattrs on the state lock and cgroup")
                 raise
             self.assertEqual(json.loads(receipt)["leaf"], owned)
             self.assertEqual(json.loads(receipt)["marker"].encode(), marker)
@@ -28179,7 +28438,7 @@ else: raise AssertionError('denied device opened')
                 elif job == "changed":
                     os.setxattr(path, key, b"0" * 36)
                 elif job == "corrupt":
-                    os.setxattr(self.root / job, "user.bvisor.cgroup", b"{")
+                    os.setxattr(self.root / job / ".lock", "user.bvisor.cgroup", b"{")
                 self.call("delete", "-f", job)
                 self.assertEqual(path.exists(), job != "killed", job)
             finally:
@@ -28207,7 +28466,7 @@ else: raise AssertionError('denied device opened')
                 self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
                 self.assertEqual(proc.stdout.readline(), b"ready\n")
                 try:
-                    os.getxattr(self.root / "job", "user.bvisor.cgroup")
+                    os.getxattr(self.root / "job" / ".lock", "user.bvisor.cgroup")
                 except OSError as exc:
                     if exc.errno in (errno.ENODATA, errno.EOPNOTSUPP):
                         self.skipTest("state or cgroup lacks xattr support")
@@ -28721,6 +28980,31 @@ print("budget ok", flush=True)
         self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
         self.assertEqual(proc.stdout.readline(), "budget ok\n")
 
+    @unittest.skipUnless(os.getuid() and Path(f"/run/user/{os.getuid()}/systemd/private").is_socket()
+                         and os.environ.get("RB_CGROUP_ROOT"), "requires a delegated systemd user manager")
+    def test_implicit_scope_limits(self):
+        parent = Path(os.environ["RB_CGROUP_ROOT"]) / self.dir.name
+        parent.mkdir()
+        self.addCleanup(parent.rmdir)
+        limits = {"cpu.max": "150000 100000", "memory.max": "402653184", "pids.max": "128"}
+        if (parent / "memory.swap.max").exists():
+            limits["memory.swap.max"] = "0"
+        for name, value in limits.items():
+            (parent / name).write_text(value)
+        self.configure("sleep", "30")
+        subprocess.run([*self.cmd, "run", "-d", "-b", self.bundle, "test"], check=True,
+                       preexec_fn=lambda: (parent / "cgroup.procs").write_text("0"),
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        pid = self.state("test")["pid"]
+        location = Path(f"/proc/{pid}/cgroup").read_text().strip()[3:]
+        guest = Path("/sys/fs/cgroup" + location)
+        self.assertEqual(guest.name, "guest")
+        for name, value in limits.items():
+            self.assertEqual((guest.parent / name).read_text().strip(), value)
+        self.assertEqual((guest / "pids.max").read_text().strip(), "96")
+        self.assertEqual((guest / "memory.max").read_text().strip(), "301989888")
+        self.call("delete", "-f", "test")
+
     def test_systemd_scope_options(self):
         self.cmd.append("--systemd-cgroup")
         for conflict in ("--ignore-cgroups", "--cgroup-root=/sys/fs/cgroup"):
@@ -28758,6 +29042,10 @@ print("budget ok", flush=True)
                          "0::/" + str(guest.relative_to("/sys/fs/cgroup")) + "\n")
         self.assertIn(str(pid), (guest / "cgroup.procs").read_text().splitlines())
         self.assertNotIn(str(pid), (scope / "supervisor/cgroup.procs").read_text().splitlines())
+        for control in ("cpu.max", "memory.max", "pids.max"):
+            bound = (scope / "supervisor" / control).read_text().split()[0]
+            self.assertGreater(int(bound), 0)
+        self.assertLessEqual(int((scope / "supervisor/pids.max").read_text()), 256)
         self.assertEqual((guest / "memory.max").read_text(), "134217728\n")
         self.assertEqual(self.call("exec", "test", "cat", "/proc/self/cgroup"), "0::/\n")
         self.call("pause", "test")
@@ -29987,7 +30275,9 @@ print(json.dumps([ids, online, sorted(os.sched_getaffinity(0))]))
     def test_oom_events(self):
         self.cmd.extend(["--cgroup-root", os.environ["RB_CGROUP_ROOT"]])
         c = self.configure("sleep", "30")
-        c["linux"]["resources"] = {"memory": {"limit": 33554432, "swap": 33554432}}
+        # Keep init available for this live metrics and event-stream test.
+        c["linux"]["resources"] = {"memory": {"limit": 33554432, "swap": 33554432},
+                                   "unified": {"memory.oom.group": "0"}}
         self.save(c)
         self.launch()
         self.assertEqual(self.call("read-control", "test", "memory.max"), "33554432\n")
@@ -30010,6 +30300,22 @@ print(json.dumps([ids, online, sorted(os.sched_getaffinity(0))]))
             finally:
                 if observer.poll() is None:
                     observer.terminate()
+
+    @unittest.skipUnless(os.environ.get("RB_CGROUP_ROOT"), "provide delegated RB_CGROUP_ROOT")
+    def test_oom_containment(self):
+        self.cmd.extend(["--cgroup-root", os.environ["RB_CGROUP_ROOT"]])
+        config = self.configure("sleep", "30")
+        config["linux"]["resources"] = {"memory": {"limit": 33554432, "swap": 33554432}}
+        self.save(config)
+        self.launch("peer")
+        self.launch("test")
+        self.assertEqual(self.call("read-control", "test", "memory.max"), "33554432\n")
+        self.assertEqual(self.call("read-control", "test", "memory.oom.group"), "1\n")
+        self.call("exec", "test", "python3", "-ISB", "-c", "buf=bytearray(48*1024**2)", code=137)
+        self.assertEqual(json.loads(self.call("wait", "test"))["exitStatus"], 137)
+        self.assertEqual(self.call("exec", "peer", "echo", "live"), "live\n")
+        self.call("delete", "-f", "test")
+        self.assertEqual(self.call("read-control", "peer", "memory.max"), "33554432\n")
 
     @unittest.skipUnless(os.environ.get("RB_CGROUP_ROOT"), "provide delegated RB_CGROUP_ROOT")
     def test_unified_guest_cgroup(self):
@@ -30262,6 +30568,9 @@ test "$(cat cgroup.procs | head -1)" -gt 0
                     "memory.oom.group": "1", "pids.max": "32"}
         if (parent / "memory.swap.high").exists():
             controls["memory.swap.high"] = "134217728"
+        if (parent / "memory.swap.max").exists():
+            # Exercise the operator's explicit unlimited value in stats.
+            controls["memory.swap.max"] = "max"
         spec["linux"]["resources"] = {"unified": {**controls, "memory.max": "134217729"}}
         self.save(spec)
         self.launch()

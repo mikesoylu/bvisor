@@ -5,7 +5,7 @@
 bVisor is an experimental Linux/amd64 runtime written in [Blood](https://github.com/anomalyco/blood) based on [gVisor](https://gvisor.dev) with a focus on performance.
 
 > [!WARNING]
-> **Use trusted workloads and bundles only.** Most guest syscalls run directly on Linux. bVisor offers less isolation than gVisor. Read the [security model](SECURITY.md) before running a container.
+> **bVisor shares the host kernel.** [Default protections](SECURITY.md#default-protections) apply to Docker and standalone containers. Isolation is experimental and unaudited. Use trusted bundles and keep hostile workloads behind a separate isolation boundary.
 
 ## Performance
 
@@ -23,7 +23,7 @@ Median time from launch through teardown. Lower is better.
 
 ## Install
 
-Use a [compatible Linux host](ARCHITECTURE.md#build-and-try-it) with an x86-64-v3 CPU, Linux 6.11+, Landlock ABI 5+, and unprivileged user namespaces. Run as a regular user.
+Use a [compatible Linux host](ARCHITECTURE.md#build-and-try-it) with an x86-64-v3 CPU, Linux 6.11+, Landlock ABI 5+, unprivileged user namespaces and cgroup v2. Run as a regular user with a systemd user manager or [delegate CPU, memory and PID controllers](ARCHITECTURE.md#resources-and-inspection).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mikesoylu/bvisor/main/install.sh | bash
@@ -53,6 +53,10 @@ On Linux with cgroup v2, put the shim on the Docker service’s PATH.
 sudo install -m 0755 "$(command -v runb)" /usr/local/bin/runb
 sudo ln -sfn /usr/local/bin/runb /usr/local/bin/containerd-shim-runb-v1
 ```
+
+**Root filesystem changes disappear when the container stops.** Keep data in a named volume or an explicit bind mount. Docker copy and export tools can miss changes in the [private memory layer](ARCHITECTURE.md#filesystem-snapshots).
+
+Prefer rootless Docker. With a rootful engine, [guest IDs 0–65535 match host IDs](SECURITY.md#docker-credentials). Only mount data the workload may access, including on read-only binds.
 
 Choose the engine you use. `--default` makes runb the default for new containers on that engine. Omit it to [select runb per container](ARCHITECTURE.md#docker-configuration).
 

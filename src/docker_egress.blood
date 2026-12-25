@@ -1,0 +1,123 @@
+namespace bvisor
+
+// Policy routing is evaluated by the kernel for connected and
+// unconnected traffic. Do not authorize a mutable guest sockaddr
+// in the supervisor. Table 251 contains only negative routes.
+const EGRESS_TABLE: u8 = 251
+
+priv fn docker_nameservers(text: str) -> Vec<PrivateAddress> needs { Linux } {
+    let out = Vec.new<PrivateAddress>()
+    for line in text.lines() {
+        let rest = line.replace("\t", " ").trim()
+        if !rest.starts_with("nameserver ") { continue }
+        let value = rest[11..rest.len()].trim().split(" ")[0]
+        let address = if value == "169.254.169.253" { PrivateAddress { ip: 0xa9fea9fd } }
+            else if value == "fd00:ec2::253" { PrivateAddress { high: 0xfd000ec200000000, low: 0x253 } }
+            else { private_address(value) ?? { continue } }
+        let seen = false
+        for prior in out {
+            if address.ip == prior.ip && address.high == prior.high && address.low == prior.low { seen = true }
+        }
+        if !seen { out.push(address) }
+        if out.len() == 3 { break }
+    }
+    out
+}
+
+// Accept only an engine-supplied, regular file bind. Never derive a
+// network grant from image contents. Read once before releasing init.
+priv fn engine_resolvers(root: str, mounts: Vec<Mount>, refreshed: Set<str>) -> Vec<PrivateAddress> needs { Linux }
+    fails { std.os.Errno } {
+    for m in mounts {
+        if m.destination != "/etc/resolv.conf" || m.r#type != "bind" || !m.source.starts_with("/") { continue }
+        let base = open(root, O_PATH | DIRECTORY | CLOEXEC, 0)?
+        defer close(base)
+        let file = saved_node(base, m.destination)?
+        defer close(file)
+        let source = open(m.source, O_PATH | NOFOLLOW | CLOEXEC, 0)?
+        defer close(source)
+        let st = stat_words(file)?
+        if (st[3] & 0xf000) != 0x8000 || st[6] > 16384 { return [] }
+        if !refreshed.contains(m.destination) && !same_namespace(file, source)? { return [] }
+        let fd = open("/proc/self/fd/$file", CLOEXEC, 0)?
+        defer close(fd)
+        let buf = std.bytes.Bytes.zeroed(16385)
+        let n = Linux.read(fd, mut buf.slice_mut(0, 16385))?
+        if n.to_u64() != st[6] { return [] }
+        let text = buf.to_str_range(0, n.to_u64()) ?? { return [] }
+        return docker_nameservers(text)
+    }
+    []
+}
+
+// Keep the local table (including literal metadata prohibitions)
+// first. Allow the engine's private DNS only on TCP/UDP port 53.
+priv fn egress_rule(family: u8, address: PrivateAddress, protocol: u8, priority: u32) -> std.bytes.Bytes {
+    let size = if protocol == 0 { 0u64 } else if family == 2 { 4u64 } else { 16u64 }
+    let n = if size == 0 { 36u64 } else { 56 + size }
+    let m = std.bytes.Bytes.zeroed(n)
+    m.put_u32_le(0, n.to_u32())
+    m.put_u16_le(4, 32) // RTM_NEWRULE
+    m.put_u16_le(6, 0x605)
+    m.put_u32_le(8, priority)
+    m.set(16, family)
+    m.set(17, (size * 8).to_u8())
+    m.set(20, if size == 0 { EGRESS_TABLE } else { 254 }) // main for DNS
+    m.set(23, 1) // FR_ACT_TO_TBL
+    m.put_u16_le(28, 8)
+    m.put_u16_le(30, 6) // FRA_PRIORITY
+    m.put_u32_le(32, priority)
+    if size != 0 {
+        m.put_u16_le(36, 5)
+        m.put_u16_le(38, 22) // FRA_IP_PROTO
+        m.set(40, protocol)
+        m.put_u16_le(44, 8)
+        m.put_u16_le(46, 24) // FRA_DPORT_RANGE, native endian
+        m.put_u16_le(48, 53)
+        m.put_u16_le(50, 53)
+        m.put_u16_le(52, (4 + size).to_u16())
+        m.put_u16_le(54, 1) // FRA_DST
+        if size == 4 { m.put_u32_be(56, address.ip) }
+        else { m.put_u64_be(56, address.high); m.put_u64_be(64, address.low) }
+    }
+    m
+}
+
+fn docker_egress(root: str, mounts: Vec<Mount>, refreshed: Set<str>) needs { Linux } fails { Error, std.os.Errno } {
+    let fd = routing_socket()?
+    defer close(fd)
+    let v6 = ipv6_available()?
+    let ranges: Vec<(str, u8)> = [
+        ("0.0.0.0", 8), ("10.0.0.0", 8), ("100.64.0.0", 10), ("169.254.0.0", 16),
+        ("172.16.0.0", 12), ("192.0.0.0", 24), ("192.168.0.0", 16), ("198.18.0.0", 15),
+        ("224.0.0.0", 3), ("::", 3), ("2001::", 23), ("2002::", 16),
+        ("4000::", 2), ("8000::", 1),
+    ]
+    for i in 0..ranges.len() {
+        let target = ranges[i]
+        let ipv6 = target.0.contains(":")
+        if ipv6 && !v6 { continue }
+        prohibit_route(fd, target.0, target.1, EGRESS_TABLE, i.to_u32() + 1)?
+    }
+    let priority = 100u32
+    for dns in engine_resolvers(root, mounts, refreshed)? {
+        if dns.ip == 0 && !v6 { continue }
+        for protocol in [6u8, 17] {
+            route_change(fd, egress_rule(if dns.ip == 0 { 10 } else { 2 }, dns, protocol, priority))?
+            priority = priority + 1
+        }
+    }
+    route_change(fd, egress_rule(2, PrivateAddress {}, 0, 200))?
+    if v6 { route_change(fd, egress_rule(10, PrivateAddress {}, 0, 200))? }
+}
+
+test "engine nameservers produce only narrow routing exceptions" {
+    provide { Linux } {
+        let servers = docker_nameservers("# nameserver 10.1.1.1\nnameserver\t 10.0.0.2\nnameserver 10.0.0.2\nnameserver fd12::1\n")
+        assert servers.len() == 2 && servers[0].ip == 0x0a000002 && servers[1].low == 1
+        assert docker_nameservers("nameserver 169.254.169.254\nnameserver 127.0.0.11\nnameserver example.org\n").is_empty()
+        let rule = egress_rule(2, servers[0], 17, 100)
+        assert rule.len() == 60 && std.bytes.load_u32_be(rule, 56) == servers[0].ip
+        assert std.bytes.load_u16_le(rule, 48) == 53 && std.bytes.load_u16_le(rule, 50) == 53
+    }
+}

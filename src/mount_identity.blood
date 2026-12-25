@@ -1,0 +1,93 @@
+namespace bvisor
+
+// Compare bind aliases within the same underlying filesystem. The
+// visible names in /proc/self/fd alone cannot identify such aliases.
+// This runs only while staging mounts in our private mount namespace.
+@derive(Copy)
+struct MountKey { device: u64, id: u64 }
+
+priv fn mount_key(fd: i32) -> MountKey needs { Linux } fails { Error, std.os.Errno } {
+    let buf = std.bytes.Bytes.zeroed(256)
+    // AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_MNT_ID_UNIQUE.
+    let _ = Linux.statx(332, fd.to_i64(), c"", 0x5000, 0x4000, mut buf.slice_mut(0, 256))?
+    ensure((std.bytes.load_u32_le(buf, 0) & 0x4000) != 0, "missing unique mount identity")?
+    MountKey { device: std.bytes.load_u64_le(buf, 136), id: std.bytes.load_u64_le(buf, 144) }
+}
+
+priv fn mount_record(id: u64) -> std.bytes.Bytes needs { Linux } fails { Error, std.os.Errno } {
+    // mnt_id_req v0. SB_BASIC | MNT_ROOT | MNT_POINT. String offsets
+    // in the fixed Linux UAPI record are relative to byte 512.
+    let b = std.bytes.Bytes.zeroed(16384)
+    let _ = Linux.mount_record(457, [24, id, 25], mut b.slice_mut(0, 16384), 16384, 0)?
+    let size = std.bytes.load_u32_le(b, 0).to_u64()
+    ensure(size > 512 && size <= b.len() && (std.bytes.load_u64_le(b, 8) & 25) == 25,
+        "incomplete kernel mount record")?
+    b.resize(size, 0)
+    b
+}
+
+priv fn mount_string(b: [u8], field: u64) -> str fails { Error } {
+    let start = 512 + std.bytes.load_u32_le(b, field).to_u64()
+    ensure(start < b.len(), "invalid mount record offset")?
+    let end = std.bytes.find_byte(b, start, b.len(), 0)
+    ensure(end < b.len(), "invalid mount record length")?
+    let value = std.text.from_utf8_slice(b[start..end]) ?? { fail Error { message: "invalid mount path" } }
+    ensure(absolute(value) && value == std.path.normalize(value), "noncanonical mount path")?
+    value.clone()
+}
+
+priv fn fs_location(base: str, point: str, path: str) -> str fails { Error } {
+    if path == point { return base.clone() }
+    ensure(point == "/" || path.starts_with("$point/"), "mount path changed during staging")?
+    let at = if point == "/" { 1u64 } else { point.len() + 1 }
+    let suffix = path[at..path.len()].clone()
+    std.path.join(base, suffix)
+}
+
+priv fn mount_location(id: u64, path: str) -> str needs { Linux } fails { Error, std.os.Errno } {
+    let b = mount_record(id)?
+    fs_location(mount_string(b, 104)?, mount_string(b, 108)?, path)?
+}
+
+fn check_state_alias(fd: i32, path: str, state: str) needs { Linux } fails { Error, std.os.Errno } {
+    let dir = open(state, O_PATH | DIRECTORY | NOFOLLOW | CLOEXEC, 0)?
+    defer close(dir)
+    let a = mount_key(fd)?
+    let b = mount_key(dir)?
+    if a.id == b.id || a.device != b.device { return }
+    ensure(!state_overlap(mount_location(a.id, path)?, mount_location(b.id, state)?),
+        "guest mount alias overlaps private runtime state")?
+}
+
+fn check_submounts(root: str, dest: str, state: str) needs { Linux } fails { Error, std.os.Errno } {
+    // Enumerate only the newly cloned subtree, never unrelated mounts
+    // elsewhere on the source filesystem. Nothing can run in it yet.
+    let base = open(root, O_PATH | DIRECTORY | NOFOLLOW | CLOEXEC, 0)?
+    defer close(base)
+    let top = saved_node(base, dest)?
+    defer close(top)
+    let mount = mount_key(top)?
+    let ids = Vec.filled<u64>(1025, 0)
+    let count = Linux.list_mounts(458, [24, mount.id, 0], mut ids, 1025, 0)?.to_u64()
+    if count == 0 { return }
+    ensure(count <= 1024, "too many nested bind mounts")?
+    let dir = open(state, O_PATH | DIRECTORY | NOFOLLOW | CLOEXEC, 0)?
+    defer close(dir)
+    let private = mount_key(dir)?
+    let location = mount_location(private.id, state)?
+    for i in 0..count {
+        let b = mount_record(ids[i])?
+        ensure(!kernel_filesystem(std.bytes.load_u64_le(b, 24)), "kernel filesystem in recursive bind")?
+        if std.bytes.load_u64_le(b, 16) == private.device {
+            ensure(!state_overlap(mount_string(b, 104)?, location), "nested mount overlaps private runtime state")?
+        }
+    }
+}
+
+test "translate bind roots to the filesystem path before checking overlap" {
+    assert fs_location("/", "/", "/state/box")? == "/state/box"
+    assert fs_location("/tenant", "/mnt", "/mnt/root")? == "/tenant/root"
+    assert fs_location("/tenant", "/mnt", "/mnt")? == "/tenant"
+    assert (try fs_location("/tenant", "/mnt", "/mnt2/root")).is_err()
+    assert state_overlap("/", "/state")
+}

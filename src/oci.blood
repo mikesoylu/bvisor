@@ -86,6 +86,7 @@ fn validate_process(p: Process, docker: bool) fails { Error } {
     if p.user.umask is .Some(mask) { ensure(mask <= 511, "invalid umask")? }
     ensure(p.user.uid != 0xffffffff && p.user.gid != 0xffffffff, "invalid UID or GID")?
     if docker {
+        validate_docker_caps(p)?
         ensure(p.user.uid < DOCKER_ID_COUNT && p.user.gid < DOCKER_ID_COUNT, "unmapped Docker UID or GID")?
         ensure(p.user.additionalGids.len() <= DOCKER_ID_COUNT.to_u64(), "too many supplementary groups")?
     }
@@ -151,7 +152,25 @@ fn validate_mount(m: Mount) fails { Error } {
     }
 }
 
+// Fixed schema keys have a single spelling. Validate the original
+// document before relying on a typed decoder's defaults or ignored keys.
+// Keep the same rules for the init process, CLI exec and shim exec.
 fn process_fields(proc: std.json.Cursor, docker: bool) fails { Error, std.json.Bad } {
+    check_keys(proc, ["terminal", "consoleSize", "user", "args", "env", "cwd", "capabilities", "rlimits",
+        "noNewPrivileges", "apparmorProfile", "oomScoreAdj", "scheduler", "ioPriority", "cpuAffinity",
+        "execCPUAffinity", "selinuxLabel"])?
+    if proc.opt_field("user")? is .Some(user) { check_keys(user, ["uid", "gid", "additionalGids", "umask"])? }
+    if proc.opt_field("consoleSize")? is .Some(size) { check_keys(size, ["height", "width"])? }
+    if proc.opt_field("capabilities")? is .Some(caps) {
+        check_keys(caps, ["bounding", "effective", "inheritable", "permitted", "ambient"])?
+    }
+    if proc.opt_field("rlimits")? is .Some(limits) {
+        while limits.next_elem()? is .Some(limit) { check_keys(limit, ["type", "hard", "soft"])? }
+    }
+    // The runtime enforces no-new-privileges even when the engine
+    // omits it or passes false. A malformed request is still an error.
+    if proc.get_field("noNewPrivileges")? is .Some(value) { let _ = value.as_bool()? }
+    if proc.opt_field("execCPUAffinity")? is .Some(cpu) { check_keys(cpu, ["initial", "final"])? }
     if proc.opt_field("scheduler")? is .Some(s) {
         check_keys(s, ["policy", "nice", "priority", "flags", "runtime", "deadline", "period"])?
     }
@@ -162,6 +181,47 @@ fn process_fields(proc: std.json.Cursor, docker: bool) fails { Error, std.json.B
     ensure(proc.opt_field("selinuxLabel")?.is_none(), "unsupported process.selinuxLabel")?
     if proc.opt_field("apparmorProfile")? is .Some(profile) {
         ensure(docker && profile.as_str()? == "docker-default", "unsupported process.apparmorProfile")?
+    }
+}
+
+priv fn profile_fields(profile: std.json.Cursor) fails { Error, std.json.Bad } {
+    check_keys(profile, ["defaultAction", "defaultErrnoRet", "architectures", "flags", "listenerPath",
+        "listenerMetadata", "syscalls"])?
+    if profile.opt_field("syscalls")? is .Some(calls) {
+        while calls.next_elem()? is .Some(call) {
+            check_keys(call, ["names", "action", "errnoRet", "args"])?
+            if call.opt_field("args")? is .Some(args) {
+                while args.next_elem()? is .Some(arg) {
+                    check_keys(arg, ["index", "value", "valueTwo", "op"])?
+                }
+            }
+        }
+    }
+}
+
+priv fn platform_fields(linux: std.json.Cursor) fails { Error, std.json.Bad } {
+    // device_access, private_time, sandbox_pid and cni_handle are
+    // derived at launch. Never accept these as bundle properties.
+    check_keys(linux, ["uidMappings", "gidMappings", "sysctl", "resources", "cgroupsPath", "namespaces",
+        "devices", "seccomp", "rootfsPropagation", "maskedPaths", "readonlyPaths", "personality", "timeOffsets",
+        "memoryPolicy"])?
+    for key in ["uidMappings", "gidMappings"] {
+        if linux.opt_field(key)? is .Some(maps) {
+            while maps.next_elem()? is .Some(mapping) { check_keys(mapping, ["containerID", "hostID", "size"])? }
+        }
+    }
+    if linux.opt_field("seccomp")? is .Some(profile) { profile_fields(profile)? }
+    if linux.opt_field("timeOffsets")? is .Some(times) {
+        while times.next_field()? is .Some(time) { check_keys(time.value, ["secs", "nanosecs"])? }
+    }
+}
+
+priv fn hook_fields(hooks: std.json.Cursor) fails { Error, std.json.Bad } {
+    check_keys(hooks, ["prestart", "createRuntime", "createContainer", "startContainer", "poststart", "poststop"])?
+    let stages = hooks
+    while stages.next_field()? is .Some(stage) {
+        let items = stage.value
+        while items.next_elem()? is .Some(hook) { check_keys(hook, ["path", "args", "env", "timeout"])? }
     }
 }
 
@@ -189,16 +249,43 @@ test "duplicate configuration keys cannot override earlier namespace settings" {
     assert good.linux.sysctl.lookup("net.ipv4.ip_default_ttl") == .Some("42")
 }
 
+test "admission rejects ambiguous, unsupported and internal OCI fields on CLI and Docker" {
+    for fields in [r#""root":{"path":"/"}"#, r#""rootfs":{"path":"rootfs"}"#,
+        r#""linux":{"device_access":255}"#, r#""linux":{"private_time":true}"#,
+        r#""linux":{"cni_handle":"pod"}"#, r#""linux":{"sandbox_pid":1}"#,
+        r#""process":{"args":["/init"],"user":{"uid":7,"uid":0}}"#,
+        r#""process":{"args":["/init"],"capabilities":{"boundinG":[]}}"#,
+        r#""process":{"args":["/init"],"noNewPrivileges":"false"}"#,
+        r#""linux":{"uidMappings":[{"containerID":0,"hostID":1,"size":1,"offset":0}]}"#,
+        r#""linux":{"seccomp":{"defaultAction":"SCMP_ACT_ALLOW","sysCalls":[]}}"#,
+        r#""hooks":{"prestart":[{"path":"/hook","timeoutSec":1}]}"#,
+        r#""mounts":[{"destination":"/tmp","type":"tmpfs","readonly":true}]"#,
+        r#""proce\u0073s":{"args":["/init"]}"#] {
+        let input = "{\"ociVersion\":\"1.2.1\",\"root\":{\"path\":\"rootfs\"},$fields}"
+        for docker in [false, true] {
+            let bad: Option<Config> = try parse_bundle(input, Options { root: "", shim_docker: docker })
+            assert bad.is_none()
+        }
+    }
+}
+
 // Reject unsupported isolation requests on both OCI and exec paths.
 fn parse_config(raw: str) -> Config fails { Error, std.json.Bad } {
     parse_bundle(raw, Options { root: "" })?
 }
 
 fn parse_bundle(raw: str, o: Options) -> Config fails { Error, std.json.Bad } {
-    let c = std.json.decode<Config>(raw)?
-    c.linux.sandbox_pid = 0
-    c.linux.cni_handle = ""
+    let limits = Limits {}
+    bundle_with_limits(raw, o, mut limits)?
+}
+
+fn bundle_with_limits(raw: str, o: Options, mut limits: Limits) -> Config fails { Error, std.json.Bad } {
     let doc = std.json.Cursor.new(raw)
+    check_keys(doc, ["ociVersion", "process", "root", "hostname", "domainname", "mounts",
+        "hooks", "annotations", "linux"])?
+    check_keys(doc.field("root")?, ["path", "readonly"])?
+    if doc.opt_field("linux")? is .Some(lin) { platform_fields(lin)? }
+    let c = std.json.decode<Config>(raw)?
     unique_map(doc, "annotations", c.annotations.len())?
     if !c.linux.sysctl.is_empty() || !c.linux.timeOffsets.is_empty() {
         let linux = doc.field("linux")?
@@ -222,13 +309,11 @@ fn parse_bundle(raw: str, o: Options) -> Config fails { Error, std.json.Bad } {
             c.annotations.get_view("dev.gvisor.flag.in-sandbox-cgroup") == .Some("v2"))
         bundle_mounts(mut c.mounts, doc.field("mounts")?, unified)?
     }
-    c.linux.device_access = resources(raw, o.shim_docker)?.devices
+    limits = resources(raw, o.shim_docker)?
+    c.linux.device_access = limits.devices
     if doc.opt_field("hooks")? is .Some(h) {
-        check_keys(h, ["prestart", "createRuntime", "createContainer", "startContainer", "poststart", "poststop"])?
+        hook_fields(h)?
         validate_hooks(c.hooks)?
-    }
-    for k in ["windows", "solaris", "vm"] {
-        ensure(doc.opt_field(k)?.is_none(), "unsupported OCI section: $k")?
     }
     if doc.opt_field("linux")? is .Some(lin) {
         if lin.get_field("personality")? is .Some(domain) { validate_domain(c.linux, domain)? }
@@ -249,9 +334,6 @@ fn parse_bundle(raw: str, o: Options) -> Config fails { Error, std.json.Bad } {
             }
         }
         if lin.opt_field("devices")? is .Some(nodes) { validate_devices(c, nodes)? }
-        for k in ["mountLabel", "intelRdt"] {
-            ensure(lin.opt_field(k)?.is_none(), "unsupported linux.$k")?
-        }
         let seen = Set.new<str>()
         let joins = 0u32
         if lin.opt_field("namespaces")? is .Some(ns) {

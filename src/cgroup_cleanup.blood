@@ -1,7 +1,7 @@
 namespace bvisor
 
-// A successful mkdir owns one fresh leaf. Stash its identity on the
-// already locked state directory for the CLI if the supervisor dies.
+// The launcher or deleting client reaps both leaves after the supervisor
+// exits. No process handling requests needs a handle to the parent.
 // The random marker is generated before starting any guest.
 @derive(std.Json)
 struct GroupIdentity {
@@ -29,20 +29,19 @@ priv fn group_handle(dir: i32, path: str) -> i32 needs { Linux } fails { std.os.
     fd
 }
 
-priv fn mark_group(g: GroupIdentity, lock: i32, entry: i32) -> str needs { Linux } fails { std.os.Errno } {
+priv fn mark_group(g: GroupIdentity, lock: i32, entry: i32, key: str) -> str needs { Linux } fails { std.os.Errno } {
     let marked = g.clone()
     marked.marker = boot_id()?
     let encoded = std.json.encode(marked)
     if encoded.len() > 4096 { return "" }
     provide { std.mem.Arena } {
         let _ = Linux.setxattr(cstr("/proc/self/fd/$entry")?, c"user.bvisor.owner", marked.marker, 1)?
-        let _ = Linux.setxattr(cstr("/proc/self/fd/$lock")?, c"user.bvisor.cgroup", encoded, 1)?
+        let _ = Linux.setxattr(cstr("/proc/self/fd/$lock")?, cstr(key)?, encoded, 1)?
     }
     marked.marker
 }
 
-fn remember_group(lock: i32, group: str) -> Option<GroupIdentity> needs { Linux } fails { std.os.Errno } {
-    if group.is_empty() { return .None }
+fn remember_group(lock: i32, group: str, key: str) needs { Linux } fails { Error, std.os.Errno } {
     let parent = std.path.parent(group) ?? { fail std.os.Errno { code: 22 } }
     let name = group[parent.len() + 1..group.len()].clone()
     let dir = group_handle(-100, parent)?
@@ -53,10 +52,11 @@ fn remember_group(lock: i32, group: str) -> Option<GroupIdentity> needs { Linux 
     let b = stat_words(entry)?
     if a[0] != b[0] { fail std.os.Errno { code: 18 } }
     let g = GroupIdentity { parent, name, device: a[0], directory: a[1], leaf: b[1] }
-    // Some state filesystems or kernel configurations lack user xattrs.
-    // In that case only the live supervisor can clean up its own leaf.
-    g.marker = mark_group(g, lock, entry) ?? ""
-    .Some(g)
+    g.marker = mark_group(g, lock, entry, key) ?? ""
+    if g.marker.is_empty() {
+        drop_group(g)
+        fail Error { message: "delegated cgroup cleanup needs user xattrs on the state lock and cgroup" }
+    }
 }
 
 priv fn remove_group_leaf(g: GroupIdentity) needs { Linux } fails { std.os.Errno } {
@@ -93,26 +93,30 @@ priv fn remove_group_leaf(g: GroupIdentity) needs { Linux } fails { std.os.Errno
     fail std.os.Errno { code: 16 }
 }
 
-fn drop_group(identity: Option<GroupIdentity>) needs { Linux } {
-    let .Some(g) = identity else { return }
+priv fn drop_group(g: GroupIdentity) needs { Linux } {
     try { remove_group_leaf(g)? } catch {
         std.os.Errno { code: 2 } => return,
         std.os.Errno { code } => print(2, "runb: could not remove cgroup ${g.parent}/${g.name} (errno $code)\n"),
     }
 }
 
-// Called with an exclusive directory lock after reaping the supervisor
+// Called with an exclusive state lock after reaping the supervisor
 // or confirming that the state still describes the deleted instance.
 fn recover_group(lock: i32) needs { Linux } {
+    recover_leaf(lock, "user.bvisor.cgroup")
+    recover_leaf(lock, "user.bvisor.supervisor")
+}
+
+priv fn recover_leaf(lock: i32, key: str) needs { Linux } {
     let value = std.bytes.Bytes.zeroed(4096)
     let n = provide { std.mem.Arena } {
-        try { Linux.getxattr(cstr("/proc/self/fd/$lock")?, c"user.bvisor.cgroup", mut value.slice_mut(0, 4096))? }
+        try { Linux.getxattr(cstr("/proc/self/fd/$lock")?, cstr(key)?, mut value.slice_mut(0, 4096))? }
         catch { std.os.Errno { .. } => return }
     }
     if n <= 0 || n > 4096 { return }
     value.resize(n.to_u64(), 0)
     let g = std.json.decode<GroupIdentity>(value.to_str() ?? { return }) ?? { return }
-    if g.valid() { drop_group(.Some(g)) }
+    if g.valid() { drop_group(g) }
 }
 
 test "cgroup cleanup needs a single canonical child and a matching owner record" {

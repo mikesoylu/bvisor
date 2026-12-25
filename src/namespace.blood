@@ -57,7 +57,7 @@ fn loopback() needs { Linux } fails { std.os.Errno } {
 
 // The supervisor remains in its original PID namespace. Its children see
 // only the new PID namespace, and cannot signal or inspect the supervisor.
-fn isolate(c: Config, docker: bool) needs { Linux } fails { Error, std.os.Errno } {
+fn isolate(c: Config, docker: bool, host: HostAddresses) needs { Linux } fails { Error, std.os.Errno } {
     let uid = Linux.uid()
     let gid = Linux.gid()
     if docker {
@@ -80,6 +80,7 @@ fn isolate(c: Config, docker: bool) needs { Linux } fails { Error, std.os.Errno 
     write_file("/proc/sys/net/ipv4/ping_group_range", group)?
     configure_sysctls(c.linux.sysctl)?
     loopback()?
+    protect_destinations(host)?
 }
 
 // Native amd64 struct stat occupies 144 bytes. Use a fixed array for
@@ -206,6 +207,30 @@ test "projected alternatives must target one visible binary directory" {
     }
 }
 
+// Check the object pinned for the actual mount, including through
+// symlinks. A read-only bind of an ancestor can still expose control
+// sockets. Never substitute a guest-provided string for this fd.
+fn state_overlap(source: str, state: str) -> bool {
+    source == "/" || state == "/" || source == state || source.starts_with("$state/") || state.starts_with("$source/")
+}
+
+fn outside_state(fd: i32, state: str) needs { Linux } fails { Error, std.os.Errno } {
+    if state.is_empty() { return } // Runtime-generated mounts only.
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let n = provide { std.mem.Arena } {
+        Linux.readlink_fd(267, -100, cstr("/proc/self/fd/$fd")?, mut buf.slice_mut(0, 4096), 4096)?
+    }
+    ensure(n > 0 && n < 4096, "cannot identify mount source")?
+    let path = buf.to_str_range(0, n.to_u64()) ?? { fail Error { message: "invalid mount source path" } }
+    ensure(!state_overlap(path, state), "guest mount overlaps private runtime state")?
+    check_state_alias(fd, path, state)?
+}
+
+test "the private state directory is disjoint from guest inputs" {
+    for path in ["/srv", "/srv/runb", "/srv/runb/id/control"] { assert state_overlap(path, "/srv/runb") }
+    for path in ["/srv/run", "/srv/runb-image", "/images/runb"] { assert !state_overlap(path, "/srv/runb") }
+}
+
 // Only an explicit directory or regular file may back a volume. Check
 // the pinned source, including mounts supplied through a symlink.
 fn check_volume(fd: i32) -> bool needs { Linux } fails { std.os.Errno } {
@@ -233,8 +258,12 @@ fn private_bind(root: str, o: Options, layer: str, index: u64, m: Mount, mut mou
     let source = open(src, O_PATH, 0)?
     defer close(source)
     let file = check_volume(source)?
+    if o.directfs { outside_state(source, o.root)? }
     ensure(file || !m.options.contains("rbind"), "recursive directory binds cannot use a private overlay")?
     let st = stat_words(source)?
+    if o.shim_docker && o.execution.private_paths.contains(path) {
+        ensure(file && st[6] <= 1048576, "invalid Docker configuration file")?
+    }
     let kind = if file { "file" } else { "volume" }
     let image = volume_image(o, path, kind)?
     let fd = target(root, path, file)?
@@ -269,11 +298,11 @@ fn private_bind(root: str, o: Options, layer: str, index: u64, m: Mount, mut mou
     mounts.insert(path, PinnedMount { fd: upper, kind })
 }
 
-fn mount_one(root: str, bundle: str, m: Mount) needs { Linux } fails { std.os.Errno, Error } {
-    mount_for_platform(root, bundle, m, Platform {}, false, false, false)?
+fn mount_one(root: str, bundle: str, m: Mount, state: str) needs { Linux } fails { std.os.Errno, Error } {
+    mount_for_platform(root, bundle, m, Platform {}, false, false, false, state)?
 }
 
-priv fn mount_for_platform(root: str, bundle: str, m: Mount, p: Platform, terminal: bool, docker: bool, restoring: bool)
+priv fn mount_for_platform(root: str, bundle: str, m: Mount, p: Platform, terminal: bool, docker: bool, restoring: bool, state: str)
     needs { Linux } fails { std.os.Errno, Error } {
     let kind = m.r#type
     let dest = m.destination
@@ -287,10 +316,12 @@ priv fn mount_for_platform(root: str, bundle: str, m: Mount, p: Platform, termin
         let src = if m.source.starts_with("/") { m.source.clone() } else { std.path.join(bundle, m.source) }
         let src_fd = open(src, O_PATH, 0)?
         defer close(src_fd)
+        outside_state(src_fd, state)?
         let fd = target(root, dest, check_volume(src_fd)?)?
         defer close(fd)
         let recursive = m.options.contains("rbind")
         mount("/proc/self/fd/$src_fd", "/proc/self/fd/$fd", "", if recursive { BIND | 0x4000 } else { BIND }, "")?
+        if recursive && !state.is_empty() && is_dir(src_fd)? { check_submounts(root, dest, state)? }
         target_attributes(root, dest, NOSUID | NODEV | policy.set, policy.clear, recursive)?
         return
     }
@@ -376,6 +407,7 @@ fn filesystem(root: str, o: Options, c: Config, mut mounts: Map<str, PinnedMount
     let a = stat_words(src)?
     let b = stat_words(host)?
     let projected = a[0] == b[0] && a[1] == b[1]
+    if o.directfs && !empty && !projected && o.layers.store.is_empty() { outside_state(src, o.root)? }
     ensure(empty || c.root.readonly || !projected, "refusing writable host root")?
     let layer = "$dir/layer"
     if o.overlay {
@@ -399,12 +431,13 @@ fn filesystem(root: str, o: Options, c: Config, mut mounts: Map<str, PinnedMount
             if probe < 0 { continue }
             close(probe)
             let source = if o.directfs { path.clone() } else { "$dir/published$path" }
-            mount_one(root, bundle, Mount { destination: path.clone(), r#type: "bind", source, options: ["ro"] })?
+            mount_one(root, bundle, Mount { destination: path.clone(), r#type: "bind", source, options: ["ro"] },
+                if o.directfs { o.root } else { "" })?
         }
         let private_tmp = true
         for m in c.mounts { if std.path.normalize(m.destination) == "/tmp" { private_tmp = false } }
         if private_tmp {
-            mount_one(root, bundle, Mount { destination: "/tmp", r#type: "tmpfs", options: ["mode=1777"] })?
+            mount_one(root, bundle, Mount { destination: "/tmp", r#type: "tmpfs", options: ["mode=1777"] }, "")?
             pin_tmpfs(mut mounts, root, "/tmp", o)?
         }
     } else {
@@ -439,7 +472,8 @@ fn mount_segment(root: str, o: Options, c: Config, cpu: CpuView, mut mounts: Map
             if !shared && private_volume(o, m) { private_bind(root, o, layer, i, m, mut mounts)? }
             else {
                 let restoring = tmpfs_mount(m) && o.restored.contains(std.path.normalize(m.destination))
-                mount_for_platform(root, o.bundle, m, c.linux, c.process.terminal, o.shim_docker, restoring)?
+                mount_for_platform(root, o.bundle, m, c.linux, c.process.terminal, o.shim_docker, restoring,
+                    if o.directfs && !shared { o.root } else { "" })?
                 note_devpts(mut devpts, root, m)?
             }
             if m.system_view() { system_tree(root, cpu, c.annotations.lookup(PRODUCT_NAME) ?? "")? }

@@ -7,6 +7,7 @@ const SQE_BASE: u64 = 0x10000000
 const CQE_BASE: u64 = 128
 const MAX_SQ: u64 = 1024
 const MAX_IO_RINGS: u64 = 32
+const RING_BACKING_LIMIT: u64 = 16 * 1024 * 1024
 
 struct IoRing {
     file: i32
@@ -60,6 +61,27 @@ fn IoRing.submission_header(q: IoRing, submit: u64) -> u64 {
 // writes to the last page never fall outside the saved file contents.
 fn ring_size(entries: u64, setup: u32) -> u64 {
     SQE_BASE + ((entries * sqe_size(setup) + 4095) & 0xfffffffffffff000)
+}
+
+// The supervisor and guest now have separate, bounded memory cgroups.
+// Account for every page the emulator can touch, including both index
+// arrays. Only the workload can populate the 256 MiB sparse gap.
+// Do not refund this reservation on close: a guest mapping can survive
+// the descriptor and the lifetime lock. Ordinary data writes still
+// require shared charge ownership in aio_files.
+fn ring_backing(entries: u64, capacity: u64, setup: u32) -> u64 {
+    let slots = if (setup & RING_NO_ARRAY) != 0 { 0u64 } else { entries * 4 }
+    let header = ((CQE_BASE + capacity * cqe_size(setup) + 63) & 0xffffffffffffffc0) + slots
+    ((header + 4095) & 0xfffffffffffff000) + (ring_size(entries, setup) - SQE_BASE)
+}
+
+test "ring metadata reservation covers private geometry without charging the sparse hole" {
+    assert ring_backing(1, 2, 0) == 8192
+    let all = RING_SQE128 | RING_CQE32
+    let largest = ring_backing(MAX_SQ, MAX_CQ, all)
+    assert largest == 50 * 4096
+    assert ring_backing(MAX_SQ, MAX_CQ, all | RING_NO_ARRAY) == largest - 4096
+    assert MAX_IO_RINGS * largest <= RING_BACKING_LIMIT
 }
 
 // Put both supervisor-owned cursors in the first aligned word and both
@@ -143,7 +165,8 @@ fn setup_io_ring(mut rings: Vec<IoRing>, mut indices: RingIndex, group: str, off
     for i in 28..40 { if params.view_range(0, 120)[i] != 0 { fail std.os.Errno { code: 22 } } }
     reap_io_rings(mut rings)
     if rings.len() >= MAX_IO_RINGS { fail std.os.Errno { code: 11 } }
-    if !shared_charge_domain(group) { fail std.os.Errno { code: 95 } }
+    let backing = if group.is_empty() { 0u64 } else { ring_backing(entries, shape.1, setup) }
+    if backing > RING_BACKING_LIMIT - indices.backing { fail std.os.Errno { code: 12 } }
     let size = ring_size(entries, setup)
     let limit: Vec<u64> = [0, 0]
     let _ = Linux.get_limit(1, mut limit)?
@@ -167,6 +190,7 @@ fn setup_io_ring(mut rings: Vec<IoRing>, mut indices: RingIndex, group: str, off
     let _ = Linux.flock(guest, 5)?
     let code = r.copy_out(r.b, ring_params(q, indices.enabled))
     if code != 0 { fail std.os.Errno { code: code.to_i32() } }
+    indices.backing = indices.backing + backing
     rings.push(q)
     indices.remember(r.tid.to_i32())
     r.inject(guest, CLOEXEC.to_u32())

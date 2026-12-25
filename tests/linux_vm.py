@@ -80,7 +80,11 @@ def boot(args, image, memory="768M", timeout=150):
         cmd.extend(["-bios", args.bios])
     if args.firmware_dir:
         cmd.extend(["-L", args.firmware_dir])
-    result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            timeout=timeout, check=True, text=True, errors="replace")
+    try:
+        result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                timeout=timeout, check=True, text=True, errors="replace")
+    except subprocess.TimeoutExpired as exc:
+        print((exc.stdout or b"").decode(errors="replace"), end="")
+        raise
     print(result.stdout, end="")
     return result.stdout.splitlines()

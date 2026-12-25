@@ -1,0 +1,63 @@
+namespace bvisor
+
+// Docker mounts these files from its own persistent state directory
+// even without -v. Only classify exact engine paths for the current
+// container. Operator-provided volumes at the same destinations keep
+// their normal read/write or read-only policy.
+fn docker_private_files(mut o: Options, mounts: Vec<Mount>, id: str) {
+    if !docker_hex(id, 64) { return }
+    for m in mounts {
+        if m.r#type != "bind" || m.read_only() || !m.source.starts_with("/") { continue }
+        for name in ["hostname", "hosts", "resolv.conf"] {
+            if m.destination == "/etc/$name" && m.source.ends_with("/containers/$id/$name") {
+                let _ = o.execution.private_paths.insert(m.destination.clone())
+                o.overlay = true
+            }
+        }
+    }
+}
+
+// After the prestart hook the resolver and hosts file can have new
+// contents. The loader has its own mount namespace but still shares
+// the pinned private file. Never write to the engine or to a guest
+// path. No userspace workload has run at this point.
+fn refresh_docker_files(root: str, o: Options, mounts: Vec<Mount>, pins: Map<str, PinnedMount>)
+    needs { Linux } fails { Error, std.os.Errno } {
+    for m in mounts {
+        if !o.execution.private_paths.contains(m.destination) { continue }
+        let .Some(pin) = pins.get_view(m.destination) else { fail Error { message: "missing Docker file copy" } }
+        ensure(pin.kind == "file", "expected regular Docker file")?
+        let copy = Linux.openat(pin.fd, c"value", NOFOLLOW | CLOEXEC | 1, 0)?
+        defer close(copy)
+        let base = open(root, O_PATH | DIRECTORY | CLOEXEC, 0)?
+        defer close(base)
+        let visible = saved_node(base, m.destination)?
+        defer close(visible)
+        ensure(same_namespace(copy, visible)?, "shadowed Docker file copy")?
+        let source = open(m.source, O_PATH | NOFOLLOW | CLOEXEC, 0)?
+        defer close(source)
+        outside_state(source, o.root)?
+        ensure(check_volume(source)?, "expected regular Docker source")?
+        let size = stat_words(source)?[6]
+        ensure(size <= 1048576, "Docker configuration file too large")?
+        let input = open("/proc/self/fd/$source", CLOEXEC, 0)?
+        defer close(input)
+        let _ = Linux.truncate(copy, 0)?
+        transfer(input, copy, size)?
+    }
+}
+
+test "Docker private files exclude user mounts and other container IDs" {
+    let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let o = Options { root: "/state" }
+    docker_private_files(mut o, [
+        Mount { r#type: "bind", source: "/data/containers/$id/hosts", destination: "/etc/hosts" },
+        Mount { r#type: "bind", source: "/data/containers/other/hostname", destination: "/etc/hostname" },
+        Mount { r#type: "bind", source: "/volumes/resolv.conf", destination: "/etc/resolv.conf" },
+        Mount { r#type: "bind", source: "/data/containers/$id/hosts", destination: "/other" },
+    ], id)
+    assert o.overlay && o.execution.private_paths.contains("/etc/hosts")
+    assert !o.execution.private_paths.contains("/etc/hostname")
+    assert !o.execution.private_paths.contains("/etc/resolv.conf")
+    assert !o.execution.private_paths.contains("/other")
+}

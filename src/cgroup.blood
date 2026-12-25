@@ -255,6 +255,9 @@ fn cgroup_leaf(requested: str, path: str) -> str needs { Linux, std.sys.Clock, s
     }
     let parent = "/sys/fs/cgroup${cg[3..cg.len()]}"
     let name = "bvisor-${Linux.pid()}-${std.sys.Clock.now()}"
+    // A populated cgroup normally cannot delegate domain controllers
+    // to its children. Never create an unbounded leaf in that case.
+    if requested.is_empty() && !budget_controllers(parent) { return "" }
     if !requested.is_empty() {
         parent = std.sys.Fs.resolve(requested)?
         ensure(parent == "/sys/fs/cgroup" || parent.starts_with("/sys/fs/cgroup/"), "expected a cgroup v2 directory")?
@@ -282,6 +285,51 @@ fn cgroup_leaf(requested: str, path: str) -> str needs { Linux, std.sys.Clock, s
     ""
 }
 
+fn budget_controllers(parent: str) -> bool needs { Linux } {
+    let fields = proc_text("$parent/cgroup.subtree_control").trim().split(" ")
+    fields.contains("memory") && fields.contains("pids") && fields.contains("cpu")
+}
+
+fn workload_group(o: Options, path: str, lock: i32) -> str needs { Linux, std.sys.Clock, std.sys.Fs }
+    fails { Error, std.os.Errno, std.sys.IoError } {
+    if o.ignore_cgroups {
+        ensure(!o.shim_docker, "Docker requires resource accounting")?
+        return ""
+    }
+    if o.systemd || (o.shim_docker && !path.is_empty()) { return systemd_group(path, o)? }
+    let direct = cgroup_leaf(o.cgroup_root, path)?
+    if !direct.is_empty() {
+        remember_group(lock, direct, "user.bvisor.cgroup")?
+        let parent = std.path.parent(direct) ?? { fail Error { message: "missing cgroup parent" } }
+        ensure(budget_controllers(parent), "resource isolation requires delegated cpu, memory and pids controllers")?
+        let manager = cgroup_leaf(parent, "")?
+        remember_group(lock, manager, "user.bvisor.supervisor")?
+        supervisor_budget(manager, o.inherited_cpus)?
+        write_file("$manager/cgroup.procs", "0")?
+        return direct
+    }
+    // No usable implicit parent. Only the trusted manager can delegate
+    // a fresh scope. Never select a sibling or mutate the caller's tree.
+    ensure(o.cgroup_root.is_empty() && path.is_empty(), "missing cgroup delegation")?
+    let uid = o.rootless_uid ?? Linux.uid()
+    let manager = if uid == 0 { "/run/systemd/private" } else { "/run/user/$uid/systemd/private" }
+    ensure(std.sys.Fs.exists(manager)?,
+        "resource isolation requires a systemd manager or a delegated cgroup v2 parent with cpu, memory and pids")?
+    systemd_group("", o)?
+}
+
+// All serving workers descend from the supervisor. Keep them outside
+// the guest leaf so that its freezer and resource limits cannot prevent
+// the controller from serving a stop, resume or delete request.
+fn supervisor_budget(manager: str, original: std.bytes.Bytes) needs { Linux } fails { Error, std.os.Errno } {
+    let budget = launch_limits(manager, Limits {}, false, original)?
+    let memory = std.num.min(number(budget.memory)? / 4 / 4096 * 4096, 2147483648)
+    ensure(memory > 0, "cannot determine supervisor memory budget")?
+    budget.memory = "$memory"
+    budget.pids = "${std.num.min(number(budget.pids)?, 256)}"
+    apply_limits(manager, budget)?
+}
+
 test "cgroup delegation survives dropping DAC override" {
     assert !parent_mode(0x16d, true, true)
     assert !parent_mode(0x17f, true, false)
@@ -302,6 +350,72 @@ test "OCI cgroup paths stay in one delegated directory" {
         let value = try group_name(parent, path)
         assert value.is_err()
     }
+}
+
+// Reserve a quarter of each visible ancestor's budget for the host.
+// This is a launch default for a fresh leaf only. Explicit settings
+// and later updates come from the trusted operator.
+priv fn inherited_budget(dir: str, key: str, ceiling: u64) -> u64 needs { Linux } {
+    let path = dir.clone()
+    let available = ceiling
+    while path != CGROUP_MOUNT {
+        path = std.path.parent(path) ?? { break }
+        if path == CGROUP_MOUNT || path == "/" { break }
+        let bound = number(proc_text("$path/$key").trim()) ?? { continue }
+        available = std.num.min(available, bound)
+    }
+    available - available / 4
+}
+
+// Keep a quarter of one logical CPU for host work. Preserve the visible
+// CPU count for parallel programs. Quotas are in microseconds per period.
+fn startup_quota(cpus: u64, period: u64) -> u64 {
+    std.num.max(1000, cpus * period - period / 4)
+}
+
+test "CPU launch budget keeps the available topology and respects Linux minima" {
+    assert startup_quota(1, 1000) == 1000
+    assert startup_quota(1, 100000) == 75000
+    assert startup_quota(4, 100000) == 375000
+    assert quota_cpus("375000 100000") == 4
+}
+
+fn launch_limits(dir: str, requested: Limits, lock_memory: bool, original: std.bytes.Bytes) -> Limits
+    needs { Linux } fails { Error, std.os.Errno } {
+    let l = requested.clone()
+    if dir.is_empty() { return l }
+    // Never authorize mlock based on an implicit fallback budget.
+    if lock_memory {
+        ensure(!l.pids.is_empty() && !l.memory.is_empty(), "mlock needs explicit PID and memory limits")?
+    }
+    let pids = proc_text("$dir/pids.max").trim()
+    let memory = proc_text("$dir/memory.max").trim()
+    let cpu = proc_text("$dir/cpu.max").trim().split(" ")
+    ensure(!pids.is_empty() && !memory.is_empty() && cpu.len() == 2,
+        "resource isolation requires delegated cpu, memory and pids controllers")?
+    if l.pids.is_empty() && pids == "max" {
+        let tasks = std.num.min(4096, inherited_budget(dir, "pids.max", 0x7fffffff))
+        l.pids = "$tasks"
+    }
+    if l.memory.is_empty() && memory == "max" {
+        let bytes = inherited_budget(dir, "memory.max", memory_total()) / 4096 * 4096
+        ensure(bytes > 0, "cannot determine guest memory budget")?
+        l.memory = "$bytes"
+    }
+    // Budget resident memory and swap separately. Treat an OOM as a
+    // failure of this leaf, including children holding shared pages.
+    // The other leaf remains available to reap tasks and serve control.
+    if l.swap.is_empty() && !proc_text("$dir/memory.swap.max").is_empty() { l.swap = "0" }
+    if l.oom_group.is_empty() { l.oom_group = "1" }
+    if l.quota.is_empty() && cpu[0] == "max" {
+        // createRuntime may temporarily pin this thread to a single CPU.
+        let mask = if original.is_empty() { read_mask(0)? } else { original.clone() }
+        let cpus = limit_mask(mut mask, 0).len()
+        ensure(cpus > 0, "cannot determine CPU budget")?
+        let period = number(if l.period.is_empty() { cpu[1].clone() } else { l.period.clone() })?
+        l.quota = "${startup_quota(cpus, period)}"
+    }
+    l
 }
 
 fn apply_limits(dir: str, l: Limits) needs { Linux } fails { Error } {

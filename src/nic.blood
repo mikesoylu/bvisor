@@ -13,16 +13,93 @@ fn interface_request() -> std.bytes.Bytes {
     req
 }
 
-fn netlink_change(m: [u8]) needs { Linux } fails { std.os.Errno, Error } {
+fn routing_socket() -> i32 needs { Linux } fails { std.os.Errno } {
     let fd = Linux.socket(16, 3 | CLOEXEC, 0)?
-    defer close(fd)
+    errdefer close(fd)
     let addr = std.bytes.Bytes.zeroed(12)
     addr.put_u16_le(0, 16)
     let _ = Linux.connect(fd, addr, 12)?
+    fd
+}
+
+fn route_change(fd: i32, m: [u8]) needs { Linux } fails { std.os.Errno, Error } {
     let _ = Linux.send(fd, m, 0)?
     let out = std.bytes.Bytes.zeroed(512)
     let n = Linux.recv(fd, mut out.slice_mut(0, 512), 0)?
-    ensure(n >= 20 && std.bytes.load_u16_le(out, 4) == 2 && std.bytes.load_u32_le(out, 16) == 0, "failed sandbox network configuration")?
+    ensure(n >= 20 && std.bytes.load_u16_le(out, 4) == 2 &&
+        std.bytes.load_u32_le(out, 8) == std.bytes.load_u32_le(m, 8) &&
+        std.bytes.load_u32_le(out, 16) == 0, "failed sandbox network configuration")?
+}
+
+fn netlink_change(m: [u8]) needs { Linux } fails { std.os.Errno, Error } {
+    let fd = routing_socket()?
+    defer close(fd)
+    route_change(fd, m)?
+}
+
+fn ipv6_available() -> bool needs { Linux } fails { std.os.Errno } {
+    let probe = try { Linux.socket(10, 2 | CLOEXEC, 0)? } catch {
+        std.os.Errno { code: 97 } => -1,
+        _ => ?,
+    }
+    close(probe)
+    probe >= 0
+}
+
+fn prohibit_route(fd: i32, target: str, prefix: u8, table: u8, seq: u32)
+    needs { Linux } fails { std.os.Errno, Error } {
+    let v6 = target.contains(":")
+    let family = if v6 { 10i32 } else { 2i32 }
+    let size = if v6 { 16u64 } else { 4u64 }
+    let address = std.bytes.Bytes.new()
+    address.push_str(target)
+    address.push_byte(0)
+    let data = std.bytes.Bytes.zeroed(size)
+    ensure(Linux.parse_ip(family, address, mut data.slice_mut(0, size)) == 1, "invalid network prefix")?
+    prohibit_address(fd, data, prefix, table, seq)?
+}
+
+fn prohibit_address(fd: i32, data: [u8], prefix: u8, table: u8, seq: u32)
+    needs { Linux } fails { std.os.Errno, Error } {
+    let size = data.len()
+    ensure(size == 4 || size == 16, "invalid address length")?
+    let m = std.bytes.Bytes.zeroed(32 + size)
+    m.put_u32_le(0, m.len().to_u32())
+    m.put_u16_le(4, 24) // RTM_NEWROUTE
+    m.put_u16_le(6, 0x605) // REQUEST | ACK | CREATE | EXCL
+    m.put_u32_le(8, seq)
+    m.set(16, if size == 4 { 2 } else { 10 })
+    m.set(17, prefix)
+    m.set(20, table)
+    m.set(21, 4) // RTPROT_STATIC
+    m.set(23, 8) // RTN_PROHIBIT
+    m.put_u16_le(28, (4 + size).to_u16())
+    m.put_u16_le(30, 1) // RTA_DST
+    m.copy_from_slice(32, data, 0, size)
+    route_change(fd, m)?
+}
+
+// Call only after CLONE_NEWNET. The local table is consulted ahead of
+// bridge and default routes added by Docker. Guests lack CAP_NET_ADMIN.
+// One acknowledged transaction per address before releasing init covers
+// TCP, UDP (including unconnected sends) and IPv4-mapped destinations.
+fn protect_destinations(host: HostAddresses) needs { Linux } fails { std.os.Errno, Error } {
+    let fd = routing_socket()?
+    defer close(fd)
+    let ipv6 = ipv6_available()?
+    let seq = 0u32
+    for target in ["169.254.169.254", "169.254.170.2", "169.254.170.23", "100.100.100.200",
+                   "fd00:ec2::254", "fd00:ec2::23", "fd20:ce::254"] {
+        let v6 = target.contains(":")
+        if v6 && !ipv6 { continue }
+        seq = seq + 1
+        prohibit_route(fd, target, if v6 { 128 } else { 32 }, 255, seq)?
+    }
+    for ip in host.addresses {
+        if ip.len() == 16 && !ipv6 { continue }
+        seq = seq + 1
+        prohibit_address(fd, ip, (ip.len() * 8).to_u8(), 255, seq)?
+    }
 }
 
 fn link_route(index: u32, family: u8) needs { Linux } fails { std.os.Errno, Error } {

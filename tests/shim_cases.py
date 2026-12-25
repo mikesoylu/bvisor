@@ -779,7 +779,7 @@ def resources(case, proxy, *, systemd=False):
         if (parent / "memory.peak").exists():
             assert memory[36] > 0
         if (parent / "memory.swap.max").exists():
-            assert memory[35] == 2**64 - 1
+            assert memory[35] == 0
         for name, section, key in (("cpu", cpu, 7), ("memory", memory, 38), ("io", message(metrics[6]), 2)):
             if (parent / f"{name}.pressure").exists():
                 pressure = message(section[key])

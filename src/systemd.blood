@@ -4,6 +4,48 @@ namespace bvisor
 // addresses, service commands or unit files.
 struct UserScope { slice: str, name: str }
 
+// A transient scope can be a sibling of the launching service. Carry
+// its visible hard ceilings over to the entire new scope, including
+// the manager and all workers. No values come from the OCI document.
+const SCOPE_MAX: u64 = 0xffffffffffffffff
+@derive(Copy)
+struct ScopeBounds {
+    memory: u64 = SCOPE_MAX
+    swap: u64 = SCOPE_MAX
+    tasks: u64 = SCOPE_MAX
+    cpu: u64 = SCOPE_MAX
+    period: u64 = SCOPE_MAX
+}
+
+priv fn scope_bound(path: str, previous: u64) -> u64 needs { Linux } fails { Error } {
+    let value = proc_text(path).trim()
+    if value.is_empty() || value == "max" { return previous }
+    std.num.min(number(value)?, previous)
+}
+
+priv fn scope_bounds() -> ScopeBounds needs { Linux } fails { Error } {
+    let member = proc_text("/proc/self/cgroup").trim()
+    ensure(member.starts_with("0::/") && !member.contains(".."), "cannot determine cgroup v2 membership")?
+    let dir = std.path.normalize("$CGROUP_MOUNT${member[3..member.len()]}")
+    let result = ScopeBounds {}
+    while dir != CGROUP_MOUNT {
+        result.memory = scope_bound("$dir/memory.max", result.memory)?
+        result.swap = scope_bound("$dir/memory.swap.max", result.swap)?
+        result.tasks = scope_bound("$dir/pids.max", result.tasks)?
+        let cpu = proc_text("$dir/cpu.max").trim().split(" ")
+        if cpu.len() == 2 && cpu[0] != "max" {
+            let quota = number(cpu[0])?
+            let period = number(cpu[1])?
+            ensure(period >= 1000 && period <= 1000000 && quota <= SCOPE_MAX / 1000000,
+                "cannot represent inherited CPU quota")?
+            let rate = quota * 1000000 / period
+            if rate < result.cpu { result.cpu = rate; result.period = period }
+        }
+        dir = std.path.parent(dir) ?? { fail Error { message: "invalid cgroup v2 membership" } }
+    }
+    result
+}
+
 fn scope_name(path: str, pid: i32, nonce: u64) -> UserScope fails { Error } {
     if path.is_empty() {
         return UserScope { slice: "app.slice", name: "bvisor-$pid-${nonce}.scope" }
@@ -54,7 +96,7 @@ priv fn scope_property(mut b: std.bytes.Bytes, name: str, kind: str) {
 
 // One little-endian D-Bus method call on a private peer connection.
 // StartTransientUnit takes s s a(sv) a(sa(sv)) and returns a job path.
-priv fn scope_request(unit: UserScope, pid: u32) -> std.bytes.Bytes {
+priv fn scope_request(unit: UserScope, pid: u32, limits: ScopeBounds) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.zeroed(16)
     b.put_u32_le(0, 0x0102016c)
     b.put_u32_le(8, 1)
@@ -79,6 +121,13 @@ priv fn scope_request(unit: UserScope, pid: u32) -> std.bytes.Bytes {
     bus_string(mut b, "inactive-or-failed")
     scope_property(mut b, "Delegate", "b")
     b.push_u32_le(1)
+    for bound in [("MemoryMax", limits.memory), ("MemorySwapMax", limits.swap), ("TasksMax", limits.tasks),
+                  ("CPUQuotaPerSecUSec", limits.cpu), ("CPUQuotaPeriodUSec", limits.period)] {
+        if bound.1 == SCOPE_MAX { continue }
+        scope_property(mut b, bound.0, "t")
+        bus_pad(mut b, 8)
+        b.push_u64_le(bound.1)
+    }
     scope_property(mut b, "PIDs", "au")
     b.push_u32_le(4)
     b.push_u32_le(pid)
@@ -155,7 +204,7 @@ priv fn scope_response(fields: [u8], body: [u8]) -> bool {
     true
 }
 
-priv fn request_scope(unit: UserScope, uid: u32, deadline: u64) needs { Linux, std.sys.Clock }
+priv fn request_scope(unit: UserScope, uid: u32, deadline: u64, limits: ScopeBounds) needs { Linux, std.sys.Clock }
     fails { Error, std.os.Errno } {
     let socket = if uid == 0 { "/run/systemd/private" } else { "/run/user/$uid/systemd/private" }
     let fd = local_stream(socket, false)?
@@ -170,7 +219,7 @@ priv fn request_scope(unit: UserScope, uid: u32, deadline: u64) needs { Linux, s
         ensure(std.text.is_ascii_digit(c) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70), "invalid systemd peer ID")?
     }
     scope_send(fd, "BEGIN\r\n")?
-    scope_send(fd, scope_request(unit, Linux.pid().to_u32()))?
+    scope_send(fd, scope_request(unit, Linux.pid().to_u32(), limits))?
     for _ in 0..8 {
         let header = scope_read(fd, 16, deadline)?
         let kind = header.byte(1)
@@ -193,15 +242,16 @@ fn systemd_group(path: str, o: Options) -> str needs { Linux, std.sys.Clock, std
     // Docker's validated systemd path selects a driver, never a unit name.
     // RootlessKit runs as UID 0 inside its user namespace. Authenticate
     // to the login user's manager with the UID seen by that manager.
-    let docker = o.shim_docker && !path.is_empty() && Linux.uid() == 0
-    ensure(docker || Linux.uid() != 0, "--systemd-cgroup requires an unprivileged user manager")?
+    let docker = o.shim_docker && Linux.uid() == 0
+    ensure(docker || Linux.uid() != 0 || path.is_empty(), "root systemd scopes require generated names")?
     let uid = if docker { o.rootless_uid ?? 0 } else { Linux.uid() }
     let unit = scope_name(if docker { "" } else { path.clone() }, Linux.pid(), std.sys.Clock.now())?
     if uid == 0 { unit.slice = "system.slice" }
     let parent = if uid == 0 { "" } else { "/user.slice/user-${uid}.slice/user@${uid}.service" }
     let target = "$parent/${unit.slice}/${unit.name}"
     let deadline = std.sys.Clock.now() + 3000000000
-    request_scope(unit, uid, deadline)?
+    let inherited = scope_bounds()?
+    request_scope(unit, uid, deadline, inherited)?
     // StartTransientUnit returns a queued job. Only touch the exact scope
     // after the kernel confirms that our own process has been moved.
     while proc_text("/proc/self/cgroup").trim() != "0::$target" {
@@ -209,6 +259,9 @@ fn systemd_group(path: str, o: Options) -> str needs { Linux, std.sys.Clock, std
         std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
     }
     let scope = "$CGROUP_MOUNT$target"
+    let actual = scope_bounds()?
+    ensure(actual.memory <= inherited.memory && actual.swap <= inherited.swap && actual.tasks <= inherited.tasks &&
+        actual.cpu <= inherited.cpu, "systemd did not preserve inherited resource ceilings")?
     let manager = cgroup_leaf(scope, "supervisor")?
     write_file("$manager/cgroup.procs", "0")?
     let controllers = proc_text("$scope/cgroup.controllers").trim().split(" ")
@@ -220,6 +273,7 @@ fn systemd_group(path: str, o: Options) -> str needs { Linux, std.sys.Clock, std
         }
     }
     if !enable.is_empty() { write_file("$scope/cgroup.subtree_control", enable)? }
+    supervisor_budget(manager, o.inherited_cpus)?
     cgroup_leaf(scope, "guest")?
 }
 

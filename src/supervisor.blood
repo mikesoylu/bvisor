@@ -705,6 +705,7 @@ priv fn tag_supervisor() needs { Linux } fails { Error } {
 
 fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, listener: i32, startup: i32, lock: i32) -> u8
     needs { Linux, std.sys.Clock, std.sys.Fs } fails { Error, std.os.Errno, std.sys.IoError, std.Malformed } {
+    supervisor_handles(o, listener, startup, lock)?
     let boot_trace = o.boot_trace.clone()
     let _ = Linux.session()?
     if o.core_tags { tag_supervisor()? }
@@ -716,6 +717,10 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     let filter = compile_profile(c.linux.seccomp)?
     let sandbox = sandbox_id(id, o, c)?
     ensure(o.command != "restore" || sandbox.is_empty(), "restore requires a standalone container")?
+    // Reserve supervisor-only stdio under the launcher's device policy.
+    // The delegated parent can itself deny later opens of /dev/null.
+    let null = open("/dev/null", 2 | NOFOLLOW | CLOEXEC, 0)?
+    let group = workload_group(o, c.linux.cgroupsPath, lock)?
     boot_trace.mark("creating loader")
     let resume = load_resume(o, c)?
     let scope = worker_scope(o, sandbox)?
@@ -757,19 +762,14 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         kernel.queues.limits = ipc.0
         kernel.sems.limits = ipc.1
     }
-    let docker_scope = o.shim_docker && !c.linux.cgroupsPath.is_empty()
-    let group = if o.systemd || docker_scope { systemd_group(c.linux.cgroupsPath, o)? }
-        else if o.ignore_cgroups { "" }
-        else { cgroup_leaf(o.cgroup_root, c.linux.cgroupsPath)? }
-    let identity = remember_group(lock, group)?
-    defer drop_group(identity)
     let guard = protect_devices(o.device_cgroup, group, c.linux.device_access)?
     defer guard.release()
     kernel.dir = dir.clone()
     kernel.group = group.clone()
-    apply_limits(group, limits)?
+    let budget = launch_limits(group, limits, o.allow_mlock, o.inherited_cpus)?
+    apply_limits(group, budget)?
     let memlock = if o.allow_mlock { prepare_memlock(group, c.process, resume.task)? } else { MemlockBudget {} }
-    kernel.memory = if limits.memory.is_empty() { memory_total() } else { group_memory(group) }
+    kernel.memory = group_memory(group)
     kernel.cpu.from_quota = o.cpu_quota
     // The temporary createRuntime mask does not define guest topology.
     if o.inherited_cpus.is_empty() { refresh_cpu(mut kernel)? }
@@ -791,6 +791,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     ensure((o.network_proxy.is_empty() && o.passt.is_empty()) || (o.sandbox_network && m.owner < 0 && !o.shim_cni && !o.host_network &&
         o.execution.ports.is_empty() && o.network_queues == 1 && !o.host_loopback && !o.checksums.gso && !o.gro),
         "network proxy needs its own sandbox link without CNI, mapped ports, host loopback or segmentation offload")?
+    let _ = Linux.prctl(38, 1, 0, 0, 0)? // PR_SET_NO_NEW_PRIVS, including workers
     let capture = start_capture(o)?
     close(o.packet_stderr)
     if o.log_packets && !o.trace { close(o.logs.debug.fd) }
@@ -803,7 +804,8 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     if !o.execution.ports.is_empty() { ports = bind_ports(o.execution.ports, 0, PodIPv6 {})? }
     try {
         if m.owner < 0 {
-            isolate(c, o.shim_docker)?
+            let host = if o.shim_docker || o.sandbox_network { host_addresses()? } else { HostAddresses {} }
+            isolate(c, o.shim_docker, host)?
             if kernel.queues.shared && !c.linux.sysctl.is_empty() { configure_shared_ipc(c.linux.sysctl)? }
         } else { join_sandbox(m)? }
     } catch {
@@ -902,6 +904,12 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     kernel.private_tcp_options = m.network == "none"
     let track_local = m.network == "sandbox" && o.allow_connected
     let trace_io = o.trace || (o.startup_trace is .Some(session) && session.needs_io())
+    // Keep socket notifications for the host factory, instrumentation
+    // and independently managed OCI tasks that support late tracing.
+    // The kernel checks the full tuple and the task's active OCI policy.
+    let late_trace = !o.shim_docker && (o.detach || o.command == "create")
+    let native_sockets = !late_trace && kernel.network < 0 && !o.trace && o.coverage_fd < 0 &&
+        o.startup_trace.is_none() && o.sampling.path.is_empty() && o.final_metrics.is_empty()
     let trace_calls = if o.trace { 0xffffffffu32 }
         else if o.startup_trace is .Some(session) { session.trace_bits() }
         else { 0u32 }
@@ -911,19 +919,20 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         o.startup_trace.is_none() && c.linux.seccomp.is_none() && Linux.prctl(21, 0, 0, 0, 0)? == 0
     let fuse_compat = o.guest_fuse && (o.fuse_compat || fuse_small_table(config.process, host_limits)?)
     kernel.fuse = GuestFuse { enabled: o.guest_fuse, compat: fuse_compat, uid: kernel.queues.uid, gid: kernel.queues.gid }
-    filter.base = workload_filter(FilterConfig { install_flags: filter.install_flags, images: kernel.image_device != 0,
+    let policy = FilterConfig { install_flags: filter.install_flags, images: kernel.image_device != 0,
         docker: o.shim_docker,
         guest_fuse: o.guest_fuse, fuse_compat,
         lock_memory: memlock.hard != 0,
         fixed_ids: if inline_ids { .Some((kernel.queues.uid, kernel.queues.gid)) } else { .None },
-        trace_io, trace_calls,
+        trace_io, trace_calls, native_sockets,
         peer_signals: o.peer_signals,
         proc_listings: kernel.proc && kernel.proc_listings,
         sandbox: m.network == "sandbox", track_local, isolated: kernel.private_tcp_options, linux32: kernel.linux32,
         landlock: o.guest_landlock != 0, iouring: o.iouring, backend: o.backend,
         user_log: o.user_log_fd >= 0, netlink_route: o.netlink_route, netlink_diag: o.netlink_diag,
         netlink_uevent: o.netlink_uevent,
-        setup: if resume.stack.is_some() { resume.setup } else { 0 } })
+        setup: if resume.stack.is_some() { resume.setup } else { 0 } }
+    filter.base = workload_filter(policy)
     let state = State { id: id.clone(), status: "creating", pid: 0, bundle: o.bundle.clone(), annotations: c.annotations.clone() }
     let files = Files {
         docker: o.shim_docker,
@@ -987,6 +996,12 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     }
     if files.docker && c.process.terminal { provision_console(root, kernel.devpts, task, files, c.process.consoleSize)? }
     ready_task(mut task, c, files)?
+    // The engine has finished configuring the bridge and resolver.
+    // The loader is gated and we still own the private network namespace.
+    if o.shim_docker {
+        refresh_docker_files(root, o, config.mounts, mounts)?
+        if m.owner < 0 { docker_egress(root, config.mounts, o.execution.private_paths)? }
+    }
     // No gate opens on a failed transition. The normal error path
     // terminates the blocked loader and removes the leaf.
     if !original_cpu.is_empty() {
@@ -1014,7 +1029,6 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     if resume.kernel is .Some(saved) { resume_kernel(mut kernel, saved)? }
     // Only the guest should keep pipe ends, donated files and its PTY.
     for fd in o.sources { if fd > 2 { close(fd) } }
-    let null = open("/dev/null", 2, 0)?
     for i in 0..3 {
         if i == 2 && o.trace && !o.trace_event && (o.logs.debug.fd < 0 || o.logs.debug.stderr) { continue }
         let _ = Linux.dup(null, i.to_i32())?
@@ -1024,6 +1038,15 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         let _ = Linux.dup(o.execution.debug_fd, 2)?
         close(o.execution.debug_fd)
     }
+    detach_host_pin(guard.dir, group)?
+    detach_host_pin(scope, if o.shared_root.is_empty() { o.root.clone() } else { o.shared_root.clone() })?
+    detach_pin(pod_memory, false)?
+    for path in mounts.keys_view() {
+        if mounts.get_view(path) is .Some(pin) { detach_pin(pin.fd, pin.kind == "tmpfs")? }
+    }
+    try { supervisor_root(dir, group)? } catch {
+        std.os.Errno { code } => fail Error { message: "cannot isolate supervisor filesystem (errno $code)" },
+    }
     // Retain KILL, SETPCAP, SYS_PTRACE and SYS_ADMIN in the private
     // user namespace for exec setup and supervision. In particular the
     // supervisor has no DAC override when opening ordinary guest files.
@@ -1031,12 +1054,14 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     // capabilities and identities in its private user namespace.
     let permitted = if o.shim_docker { SUPERVISOR_CAPS | DOCKER_SETUP_CAPS | docker_caps(c.process) } else { SUPERVISOR_CAPS }
     let _ = Linux.caps([0x20080522, 0], [SUPERVISOR_CAPS, permitted, 0, 0, 0, 0])?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)? // PR_SET_DUMPABLE
     if o.directfs && c.root.readonly && c.root.path != "/" {
         kernel.root_fd = open(root, O_PATH | DIRECTORY | NOFOLLOW, 0)?
     }
     state.status = "created"
     state.pid = task.pid
     let rec = Record {
+        dockerDroppedCapabilities: if o.shim_docker { dropped_docker_caps(c.process) } else { [] },
         deviceCgroup: guard.dir >= 0,
         state, restored: o.command == "restore", fs_restored: !o.images.is_empty(),
         poststart: c.hooks.poststart.clone(), poststop: c.hooks.poststop.clone(),
@@ -1064,6 +1089,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     if o.command != "restore" { tracer.grants.start(task.pid, c.process) }
     let trace_fd = tracer.signals
     defer close(trace_fd)
+    confine_supervisor(policy)?
     if o.command != "create" && !deferred {
         boot_trace.mark("start signal received")
         if o.command == "restore" { resume_task(mut task, mut resume, mut kernel, mut tracer)? }
@@ -1090,7 +1116,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         watchdog: watchdog.channel,
         checkpoint_network: network_checkpoint(o),
         wire: o.state_engine == "wire",
-        points: TraceAvailability { trace_io, trace_calls, inline_ids },
+        points: TraceAvailability { trace_io, trace_calls, inline_ids, native_sockets },
         sampler,
         boot_trace,
         control_grace: o.control_grace,

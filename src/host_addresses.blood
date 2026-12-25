@@ -1,0 +1,110 @@
+namespace bvisor
+
+// Snapshot the engine or launcher's interface addresses before NEWNET.
+// This is an unprivileged read. Only install routes in the new namespace.
+struct HostAddresses {
+    seen: Set<str> = Set.new<str>()
+    addresses: Vec<std.bytes.Bytes> = []
+}
+
+// Private destinations already have separate routing and DNS policy.
+// Never inherit a loopback prohibition into the guest's own loopback.
+priv fn HostAddresses.note(mut h: HostAddresses, data: [u8]) fails { Error } {
+    let key = ""
+    if data.len() == 4 {
+        let ip = std.bytes.load_u32_be(data, 0)
+        let a = ip >> 24
+        if a == 0 || a == 10 || a == 127 || a >= 224 || ip >> 22 == 0x191 ||
+            ip >> 16 == 0xa9fe || ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8 { return }
+        key = "$ip"
+    } else {
+        let high = std.bytes.load_u64_be(data, 0)
+        if high >> 61 != 1 { return }
+        let low = std.bytes.load_u64_be(data, 8)
+        key = "$high:$low"
+    }
+    if !h.seen.insert(key) { return }
+    ensure(h.addresses.len() < 1024, "too many local network addresses")?
+    let item = std.bytes.Bytes.new()
+    item.push_bytes(data)
+    h.addresses.push(item)
+}
+
+priv fn HostAddresses.parse_address(mut h: HostAddresses, msg: [u8]) fails { Error } {
+    ensure(msg.len() >= 24, "short interface address record")?
+    let family = msg[16]
+    if family != 2 && family != 10 { return }
+    let size = if family == 2 { 4u64 } else { 16u64 }
+    let i = 24u64
+    let local = 0u64
+    let peer = 0u64
+    while i < msg.len() {
+        ensure(msg.len() - i >= 4, "short address attribute")?
+        let n = std.bytes.load_u16_le(msg, i).to_u64()
+        let kind = std.bytes.load_u16_le(msg, i + 2)
+        ensure(n >= 4 && n <= msg.len() - i, "invalid address attribute")?
+        if kind == 1 || kind == 2 {
+            ensure(n == size + 4, "invalid local address size")?
+            if kind == 2 { local = i + 4 } else { peer = i + 4 }
+        }
+        i = i + (n + 3) / 4 * 4
+    }
+    // IFA_ADDRESS describes the peer on a point-to-point link.
+    let start = if local != 0 { local } else { peer }
+    ensure(start != 0, "missing interface address")?
+    h.note(msg[start..start + size])?
+}
+
+priv fn HostAddresses.batch(mut h: HostAddresses, packet: [u8]) -> bool fails { Error } {
+    let at = 0u64
+    while at < packet.len() {
+        ensure(packet.len() - at >= 16, "short address dump")?
+        let n = std.bytes.load_u32_le(packet, at).to_u64()
+        let kind = std.bytes.load_u16_le(packet, at + 4)
+        ensure(n >= 16 && n <= packet.len() - at && std.bytes.load_u32_le(packet, at + 8) == 1 &&
+            (std.bytes.load_u16_le(packet, at + 6) & 16) == 0, "incomplete address dump")?
+        if kind == 3 {
+            ensure(n >= 20 && std.bytes.load_u32_le(packet, at + 16) == 0 && at + n == packet.len(),
+                "failed address dump")?
+            return true
+        }
+        ensure(kind == 20, "unexpected address record")?
+        h.parse_address(packet[at..at + n])?
+        at = at + (n + 3) / 4 * 4
+    }
+    false
+}
+
+fn host_addresses() -> HostAddresses needs { Linux } fails { Error, std.os.Errno } {
+    let fd = routing_socket()?
+    defer close(fd)
+    let query = std.bytes.Bytes.new()
+    let at = route_start(mut query, 22, 0x301, 1, 0) // RTM_GETADDR | REQUEST | DUMP
+    query.push_u64_le(0) // ifaddrmsg, AF_UNSPEC
+    route_end(mut query, at)
+    let _ = Linux.send(fd, query, 0)?
+    let h = HostAddresses {}
+    let packet = std.bytes.Bytes.zeroed(65536)
+    for _ in 0..128 {
+        ensure(readable(fd, 1000), "timeout reading host addresses")?
+        let n = Linux.recv(fd, mut packet.slice_mut(0, 65536), 32)? // MSG_TRUNC
+        ensure(n > 0 && n <= 65536, "truncated address dump")?
+        if h.batch(packet.view_range(0, n.to_u64()))? { return h }
+    }
+    fail Error { message: "oversize host address dump" }
+}
+
+test "interface dump rejects interruptions, prefers the local address and deduplicates" {
+    let h = HostAddresses {}
+    let packet = std.bytes.Bytes.new()
+    let at = route_start(mut packet, 20, 2, 1, 0)
+    packet.push_u64_le(2)
+    route_number(mut packet, 1, 0x2a6433c6)
+    route_number(mut packet, 2, 0x636433c6)
+    route_end(mut packet, at)
+    assert !h.batch(packet)? && !h.batch(packet)?
+    assert h.addresses.len() == 1 && std.bytes.load_u32_be(h.addresses[0], 0) == 0xc6336463
+    packet.put_u16_le(6, 18)
+    assert (try h.batch(packet)).is_err()
+    for n in 1..packet.len() { assert (try h.batch(packet.view_range(0, n))).is_err() }
+}

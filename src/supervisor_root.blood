@@ -1,0 +1,86 @@
+namespace bvisor
+
+// A caller may have unrelated open directories, sockets and pipe ends.
+// CLOEXEC alone is insufficient since the supervisor never calls exec.
+fn supervisor_handles(o: Options, listener: i32, startup: i32, lock: i32) needs { Linux } fails { std.os.Errno } {
+    let f = o.lifetime.files
+    let keep = inherited(o, [listener, startup, lock, o.coverage_fd, o.diagnostics.fd, o.metrics_fd,
+        o.user_log_fd, o.execution.debug_fd, o.packet_stderr, o.boot_trace.fd, o.sampling.fd,
+        f.cpu, f.heap, f.block, f.mutex, f.trace])
+    if o.trace || o.log_packets { keep.push(o.logs.debug.fd) }
+    for fd in o.wrap.parents { keep.push(fd) }
+    keep.sort()
+    let next = 3u32
+    for fd in keep {
+        if fd < 0 || fd.to_u32() < next { continue }
+        if fd.to_u32() > next { let _ = Linux.close_range(next, fd.to_u32() - 1, 0)? }
+        next = fd.to_u32() + 1
+    }
+    let _ = Linux.close_range(next, 0xffffffff, 0)?
+}
+
+// Pins for later checkpoints, pod sharing and exec must keep referring
+// to the same inode, even for mounts since hidden by another mount.
+// Give each pin a detached mount rooted at the pinned directory so it
+// cannot resolve ".." on the old mount tree. Preserve the descriptor
+// number for existing cleanup guards. No other thread uses this table.
+fn detach_pin(fd: i32, recursive: bool) needs { Linux } fails { std.os.Errno } {
+    if fd < 0 { return }
+    // Keep overmounts on checkpoint roots. The archive traversal uses
+    // mount boundaries to omit their underlying placeholders.
+    let tree = Linux.clone_tree(428, fd.to_i64(), c"", if recursive { 0x89001 } else { 0x81001 })?.to_i32()
+    defer close(tree)
+    let _ = Linux.dup(tree, fd)?
+    let _ = Linux.fcntl(fd, 2, 1)? // F_SETFD, FD_CLOEXEC
+}
+
+// A pin opened before CLONE_NEWNS belongs to a different mount
+// namespace. Match its identity in ours before detaching it.
+fn detach_host_pin(fd: i32, path: str) needs { Linux } fails { std.os.Errno } {
+    if fd < 0 { return }
+    let here = open(path, O_PATH | DIRECTORY | NOFOLLOW | CLOEXEC, 0)?
+    defer close(here)
+    if !same_namespace(fd, here)? { fail std.os.Errno { code: 18 } }
+    detach_pin(here, false)?
+    let _ = Linux.dup(here, fd)?
+    let _ = Linux.fcntl(fd, 2, 1)?
+}
+
+// The supervisor must retain a host PID view, a writable state file
+// and the staged root for subsequent exec jobs. Build a separate tree
+// from those mounts, without retaining the host's working directory.
+// This runs after both the guest and its broker have left this mount
+// namespace, before any workload or control request can run.
+fn supervisor_root(dir: str, group: str) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.unshare(0x20000)? // CLONE_NEWNS
+    let old = open(dir, O_PATH | DIRECTORY | NOFOLLOW | CLOEXEC, 0)?
+    defer close(old)
+    // OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_EMPTY_PATH | AT_RECURSIVE.
+    // Include guest procfs, devices and mounted layers without importing
+    // the parent state directory or any other sandbox.
+    let tree = Linux.clone_tree(428, old.to_i64(), c"", 0x89001)?.to_i32()
+    defer close(tree)
+    mount("tmpfs", dir, "tmpfs", NODEV | NOSUID | NOEXEC, "mode=700,size=1m")?
+    let mask = Linux.mask(0)
+    defer restore_umask(mask)
+    let dst = target(dir, dir, false)?
+    defer close(dst)
+    let _ = Linux.attach_tree(429, tree.to_i64(), c"", dst.to_i64(), c"", 0x44)?
+    // Reproduce the existing procfs masks. Never mount a new procfs
+    // in a less restricted PID namespace.
+    close(target(dir, "/proc", false)?)
+    mount("/proc", "$dir/proc", "", BIND | 0x4000, "")?
+    close(target(dir, "/dev/null", true)?)
+    mount("/dev/null", "$dir/dev/null", "", BIND, "")?
+    if !group.is_empty() {
+        close(target(dir, group, false)?)
+        mount(group, "$dir$group", "", BIND, "")?
+    }
+    restrict_mount(dir, 1 | NODEV | NOSUID | NOEXEC)?
+    provide { std.mem.Arena } {
+        let _ = Linux.chdir(cstr(dir)?)?
+        let _ = Linux.pivot(155, c".", c".")?
+        let _ = Linux.umount(c".", 2)?
+        let _ = Linux.chdir(c"/")?
+    }
+}
