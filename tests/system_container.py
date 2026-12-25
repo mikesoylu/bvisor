@@ -121,7 +121,7 @@ def exercise(binary, rootfs, base, online):
     log = base / "boot.log"
     try:
         with log.open("w") as output:
-            run(*system, "--strace", "--strace-syscalls=fsopen,fsconfig,move_mount,mount_setattr,mount,umount2,pivot_root",
+            run(*system, "--strace", "--strace-syscalls=fsopen,fsconfig,fsmount,open_tree,move_mount,mount_setattr,mount,umount2,pivot_root",
                 "run", "--detach", "--bundle", bundle, name, stderr=output)
         shell('timeout 30 sh -c "until test -S /run/systemd/private; do sleep 0.1; done"')
         assert guest("systemctl", "is-system-running", "--wait") == "running"
@@ -182,7 +182,11 @@ def exercise(binary, rootfs, base, online):
                 call(431, $fs, 1, "mode", "0700", 0);
                 call(431, $fs, 1, "size", "128k", 0);
                 call(431, $fs, 6, 0, 0, 0);
+                deny(432, $fs, 1, 0x100000);
                 my $tree = call(432, $fs, 1, 6);
+                die "missing close-on-exec" unless call(72, $tree, 1, 0) == 1;
+                my $pending = call(430, "tmpfs", 1);
+                call(431, $pending, 6, 0, 0, 0);
                 my $path = "/tmp/mount-probe";
                 mkdir($path, 0700) or die $!;
                 deny(429, $tree, "", -100, $path, 0x104);
@@ -202,6 +206,8 @@ def exercise(binary, rootfs, base, online):
                     # An open handle must not outlive the caller's authority.
                     call(157, 24, 21, 0, 0, 0);
                     deny(430, "tmpfs", 1);
+                    deny(432, $pending, 1, 0);
+                    deny(428, -100, $other, 0x80001);
                     deny(165, "tmpfs", $path, "tmpfs", 6, "size=64k");
                     deny(165, "sysfs", $path, "sysfs", 15, 0);
                     deny(429, $tree, "", -100, $path, 4);
@@ -210,6 +216,9 @@ def exercise(binary, rootfs, base, online):
                     exit 0;
                 }
                 die "capability drop failed" if waitpid($child, 0) != $child || $? != 0;
+                # The rejected fsmount left the context untouched.
+                call(3, call(432, $pending, 1, 0));
+                call(3, $pending);
                 call(429, $tree, "", -100, $path, 4);
                 rmdir($other) or die $!;
                 my $attr = pack("Q<4", 8, 0, 0, 0);
@@ -258,6 +267,46 @@ def exercise(binary, rootfs, base, online):
                 open($f, ">", "$source/marker") or die $!;
                 close $f;
                 my $ref = call(257, -100, $source, 0x280000, 0);
+                # The detached clone follows aliases rather than the original
+                # descriptor slot. Ordinary non-cloning opens remain O_PATH.
+                my $lookup = call(428, -100, $source, 0x80000);
+                die "expected O_PATH" unless (call(72, $lookup, 3, 0) & 0x200000);
+                call(3, $lookup);
+                deny(428, $ref, "", 0x81003);
+                my $copy = call(428, $ref, "", 0x89001);
+                die "missing clone close-on-exec" unless call(72, $copy, 1, 0) == 1;
+                my $alias = call(32, $copy);
+                call(3, $copy);
+                call(33, $ref, $copy);
+                deny(429, $copy, "", -100, $path, 4);
+                call(3, $copy);
+                call(442, $alias, "", 0x1000, pack("Q<4", 1, 0, 0, 0), 32);
+                call(429, $alias, "", -100, $path, 4);
+                die "missing cloned file" unless -f "$path/marker";
+                die "clone remained writable" if open($f, ">", "$path/blocked") || $! != 30;
+                call(3, $alias);
+                call(166, $path, 0);
+                for (1 .. 160) {
+                    my $discard = call(428, -100, $source, 1);
+                    die "unexpected close-on-exec" if call(72, $discard, 1, 0);
+                    call(3, $discard);
+                }
+                # A live tree consumes a bounded slot, including after dup.
+                # Exhaustion must fail before fsmount consumes its context.
+                my @handles;
+                my $prepared = call(430, "tmpfs", 1);
+                call(431, $prepared, 6, 0, 0, 0);
+                for (1 .. 129) {
+                    my @args = (-100, $source, 1);
+                    my $fd = syscall(428, @args);
+                    if ($fd == -1) { die "unexpected clone failure: $!" unless $! == 24; last; }
+                    push @handles, $fd;
+                }
+                die "expected a finite mount table" unless @handles && @handles < 129;
+                deny(432, $prepared, 1, 0);
+                call(3, $_) for @handles;
+                call(3, call(432, $prepared, 1, 0));
+                call(3, $prepared);
                 deny(165, "/proc/self/fd/$ref/..", $path, 0, 0x1000, 0);
                 deny(165, "/proc/2147483647/ns/net", $path, 0, 0x1000, 0);
                 call(165, "/proc/self/fd/$ref", $path, 0, 0x5000, 0);
@@ -295,7 +344,7 @@ def exercise(binary, rootfs, base, online):
             """)
         trace = log.read_text()
         names = {word for word in trace.split() if word.startswith("name=")}
-        for operation in ("fsopen", "fsconfig", "move_mount", "mount_setattr", "mount", "umount2", "pivot_root"):
+        for operation in ("fsopen", "fsconfig", "fsmount", "open_tree", "move_mount", "mount_setattr", "mount", "umount2", "pivot_root"):
             assert f"name={operation}" in names, trace
         print("Private tmpfs, bind, move, remount, unmount, pivot and rejection checks passed.")
         state = json.loads(run(*cmd, "state", name))

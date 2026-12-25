@@ -15,21 +15,23 @@ fn system_attributes(data: [u8]) -> u64 fails { std.os.Errno } {
     flags
 }
 
-priv fn mount_reference(r: Request) -> i32 needs { Linux } fails { std.os.Errno } {
+priv fn mount_reference(k: Kernel, r: Request) -> i32 needs { Linux } fails { std.os.Errno } {
     let task = Linux.pidfd(434, r.tid.to_i64(), 128)?
     defer close(task.to_i32())
-    r.duplicate_entry(task)?
+    let fd = r.duplicate_entry(task)?
+    errdefer close(fd)
+    resolve_tree(k.mount_handles, fd)?
 }
 
-priv fn pin_mount_target(r: Request, addr: u64, at: u64) -> i32 needs { Linux } fails { std.os.Errno } {
+priv fn pin_mount_target(k: Kernel, r: Request, addr: u64, at: u64) -> i32 needs { Linux } fails { std.os.Errno } {
     let name = r.path(addr) ?? { fail std.os.Errno { code: 14 } }
-    pin_mount_name(r, name, at)?
+    pin_mount_name(k, r, name, at)?
 }
 
-fn pin_mount_name(r: Request, name: str, at: u64) -> i32 needs { Linux } fails { std.os.Errno } {
+fn pin_mount_name(k: Kernel, r: Request, name: str, at: u64) -> i32 needs { Linux } fails { std.os.Errno } {
     if name.is_empty() {
         if (at & 0x1000) == 0 { fail std.os.Errno { code: 2 } }
-        if (r.a & 0xffffffff) != 0xffffff9c { return mount_reference(r)? }
+        if (r.a & 0xffffffff) != 0xffffff9c { return mount_reference(k, r)? }
         return open("/proc/${r.tid}/cwd", O_PATH | CLOEXEC, 0)?
     }
     // runc uses the same proc alias for bind and recursive read-only
@@ -40,7 +42,7 @@ fn pin_mount_name(r: Request, name: str, at: u64) -> i32 needs { Linux } fails {
         if (at & 0x100) != 0 { fail std.os.Errno { code: 40 } }
         let entry = r
         entry.a = mount_id(name[prefix.len()..name.len()])?.to_u64()
-        return mount_reference(entry)?
+        return mount_reference(k, entry)?
     }
     // The supervisor resolves names. Do not use its search permissions
     // on behalf of a service that has dropped DAC_OVERRIDE.
@@ -51,7 +53,7 @@ fn pin_mount_name(r: Request, name: str, at: u64) -> i32 needs { Linux } fails {
     let absolute = name.starts_with("/")
     let start = if absolute { open("/proc/${r.tid}/root", O_PATH | DIRECTORY | CLOEXEC, 0)? }
         else if (r.a & 0xffffffff) == 0xffffff9c { open("/proc/${r.tid}/cwd", O_PATH | DIRECTORY | CLOEXEC, 0)? }
-        else { mount_reference(r)? }
+        else { mount_reference(k, r)? }
     defer close(start)
     // Keep absolute symlinks inside the task's root. Relative lookups
     // may not escape their supplied base. Never follow a proc magic link.
@@ -81,7 +83,7 @@ priv fn mount_id(text: str) -> i32 fails { std.os.Errno } {
 }
 
 // The numeric PID in Docker's network bind is local to the caller.
-priv fn legacy_endpoint(r: Request, addr: u64, source: bool) -> i32 needs { Linux } fails { std.os.Errno } {
+priv fn legacy_endpoint(k: Kernel, r: Request, addr: u64, source: bool) -> i32 needs { Linux } fails { std.os.Errno } {
     let path = r.path(addr) ?? { fail std.os.Errno { code: 14 } }
     if source && path.starts_with("/proc/") && path.ends_with("/ns/net") && path.len() > 13 {
         let inner = mount_id(path[6..path.len() - 7])?
@@ -98,7 +100,7 @@ priv fn legacy_endpoint(r: Request, addr: u64, source: bool) -> i32 needs { Linu
     }
     let dir = r
     dir.a = 0xffffff9c
-    pin_mount_name(dir, path, 0)?
+    pin_mount_name(k, dir, path, 0)?
 }
 
 priv fn legacy_transfer(flags: u64) -> u8 fails { std.os.Errno } {
@@ -135,12 +137,12 @@ priv fn system_propagation(value: u64) -> bool {
     }
 }
 
-fn system_mount_request(k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
+fn system_mount_request(mut k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
     let change = r.nr == 165 && (r.d & (MS_PROPAGATION | MS_REMOUNT)) != 0
     let channel = match r.nr {
         155 => k.pivot_worker,
         166 => k.unmount_worker,
-        165 | 429 => if change { k.attributes_worker } else { k.move_worker },
+        165 | 428 | 429 => if change { k.attributes_worker } else { k.move_worker },
         442 => k.attributes_worker,
         _ => fail std.os.Errno { code: 1 },
     }
@@ -158,7 +160,7 @@ fn system_mount_request(k: Kernel, r: Request) needs { Linux } fails { std.os.Er
         let leaf = pivot_leaf(name, old)?
         let dir = r
         dir.a = 0xffffff9c
-        let target = pin_mount_name(dir, name, 0)?
+        let target = pin_mount_name(k, dir, name, 0)?
         defer close(target)
         let root = open("/proc/${r.tid}/root", O_PATH | DIRECTORY | CLOEXEC, 0)?
         defer close(root)
@@ -167,22 +169,22 @@ fn system_mount_request(k: Kernel, r: Request) needs { Linux } fails { std.os.Er
     }
     if change {
         let data = legacy_attributes(r.d)?
-        let target = legacy_endpoint(r, r.b, false)?
+        let target = legacy_endpoint(k, r, r.b, false)?
         defer close(target)
         system_exchange(channel, data, [ns, target], r, 0)?
         return
     }
     if r.nr == 165 && (r.d & (BIND | MS_MOVE)) == 0 {
-        let target = legacy_endpoint(r, r.b, false)?
+        let target = legacy_endpoint(k, r, r.b, false)?
         defer close(target)
         system_filesystem(k, r, ns, target)?
         return
     }
     if r.nr == 165 {
         let op: [u8; 1] = [legacy_transfer(r.d)?]
-        let source = legacy_endpoint(r, r.a, true)?
+        let source = legacy_endpoint(k, r, r.a, true)?
         defer close(source)
-        let target = legacy_endpoint(r, r.b, false)?
+        let target = legacy_endpoint(k, r, r.b, false)?
         defer close(target)
         system_exchange(channel, op, [ns, source, target], r, 0)?
         return
@@ -193,7 +195,7 @@ fn system_mount_request(k: Kernel, r: Request) needs { Linux } fails { std.os.Er
         let parts = unmount_target(path)?
         let dir = r
         dir.a = 0xffffff9c
-        let parent = pin_mount_name(dir, parts.0, 0x1000)?
+        let parent = pin_mount_name(k, dir, parts.0, 0x1000)?
         defer close(parent)
         let msg = std.bytes.Bytes.new()
         msg.push_byte((r.b | 8).to_u8())
@@ -201,21 +203,34 @@ fn system_mount_request(k: Kernel, r: Request) needs { Linux } fails { std.os.Er
         system_exchange(channel, msg, [ns, parent], r, 0)?
         return
     }
+    if r.nr == 428 {
+        if (r.c & 1) == 0 || (r.c & 0x89901) != r.c { fail std.os.Errno { code: 22 } }
+        if k.mount_handles.len() >= MAX_SYSTEM_TREES { fail std.os.Errno { code: 24 } }
+        let source = pin_mount_target(k, r, r.b, r.c)?
+        defer close(source)
+        let op = if (r.c & 0x8000) != 0 { b"R" } else { b"B" }
+        if !r.valid() { return }
+        send_binary_rights(channel, op, [ns, source])?
+        let tree = context_result(channel, true)?
+        defer close(tree)
+        publish_tree(mut k.mount_handles, r, tree, (r.c & 0x80000).to_u32())?
+        return
+    }
     if r.nr == 429 {
         let from = move_lookup(r.e & 15)?
         let to = move_lookup(r.e >> 4)?
-        let source = pin_mount_target(r, r.b, from)?
+        let source = pin_mount_target(k, r, r.b, from)?
         defer close(source)
         let dest = r
         dest.a = r.c
-        let target = pin_mount_target(dest, r.d, to)?
+        let target = pin_mount_target(k, dest, r.d, to)?
         defer close(target)
         system_exchange(channel, b"M", [ns, source, target], r, 0)?
         return
     }
     if r.e < 32 || r.e > 4096 || (r.c & 0x9100) != r.c { fail std.os.Errno { code: 22 } }
     let flags = system_attributes(r.input(r.d, r.e)?)?
-    let target = pin_mount_target(r, r.b, r.c)?
+    let target = pin_mount_target(k, r, r.b, r.c)?
     defer close(target)
     let msg = std.bytes.Bytes.new()
     msg.push_u64_le(flags)
@@ -284,18 +299,23 @@ priv fn apply_unmount(msg: BinaryMessage) needs { Linux } fails { std.os.Errno }
     provide { std.mem.Arena } { let _ = Linux.umount(cstr(leaf)?, flags.to_i32())? }
 }
 
-priv fn apply_mount_move(msg: BinaryMessage) needs { Linux } fails { std.os.Errno } {
-    if msg.fds.len() != 3 || msg.fds[0] != 2 || msg.fds[1] != 3 || msg.fds[2] != 4 ||
+// Two handles request a detached clone. Three request a bind or a
+// move to the pinned destination. Only a new clone may leave the worker.
+priv fn apply_mount_move(msg: BinaryMessage) -> i32 needs { Linux } fails { std.os.Errno } {
+    let detached = msg.fds.len() == 2
+    if (!detached && (msg.fds.len() != 3 || msg.fds[2] != 4)) || msg.fds[0] != 2 || msg.fds[1] != 3 ||
         msg.body.len() != 1 { fail std.os.Errno { code: 22 } }
     let _ = Linux.setns(2, 0x20000)?
     let source = match msg.body.byte(0) {
-        77 => 3i64,
+        77 if !detached => 3i64,
         66 => Linux.clone_tree(428, 3, c"", 0x81001)?,
         82 => Linux.clone_tree(428, 3, c"", 0x89001)?,
         _ => fail std.os.Errno { code: 22 },
     }
+    if detached { return source.to_i32() }
     defer { if source != 3 { close(source.to_i32()) } }
     let _ = Linux.attach_tree(429, source, c"", 4, c"", 0x44)?
+    0
 }
 
 priv fn apply_mount_attributes(msg: BinaryMessage) needs { Linux } fails { std.os.Errno } {
@@ -339,9 +359,14 @@ fn system_mount_loop(channel: i32, role: Worker) needs { Linux } fails { std.os.
     let _ = Linux.prctl(4, 0, 0, 0, 0)?
     // Landlock blocks pivot_root, move_mount and umount2. Keep each operation in
     // its own task with only the initial guest mount namespace and its
-    // channel open. No worker may open paths or send descriptors.
+    // channel open. Only the move worker can return a cloned tree.
     if role is .MountAttributes { confine_network_worker()? }
-    let count = if moves { 6u64 } else if role is .Pivot { 5u64 } else { 4u64 }
+    let count = if moves {
+        // SCM_RIGHTS includes other transfers by this login.
+        let limits: Vec<u64> = [0, 0]
+        let _ = Linux.get_limit(7, mut limits)?
+        std.num.min(limits[0], 1024)
+    } else if role is .Pivot { 5u64 } else { 4u64 }
     let _ = Linux.limit(7, [count, count])?
     confine_worker(role)?
     send(0, "+")?
@@ -349,19 +374,17 @@ fn system_mount_loop(channel: i32, role: Worker) needs { Linux } fails { std.os.
         let msg = receive_binary_fds(0, if role is .Unmount || role is .Pivot { 256 } else { 24 })?
         if msg.body.is_empty() { return }
         defer close_all(msg.fds)
-        let code = try {
+        let result = try {
             if moves { apply_mount_move(msg)? }
-            else if role is .Unmount { apply_unmount(msg)? }
-            else if role is .Pivot { apply_pivot(msg)? }
-            else { apply_mount_attributes(msg)? }
-            0u32
-        } catch {
-            std.os.Errno { code } => code.to_u32(),
-        }
+            else {
+                if role is .Unmount { apply_unmount(msg)? }
+                else if role is .Pivot { apply_pivot(msg)? }
+                else { apply_mount_attributes(msg)? }
+                0i32
+            }
+        } catch { std.os.Errno { code } => 0 - code }
         let _ = Linux.setns(1, 0x20000)?
-        let out = std.bytes.Bytes.new()
-        out.push_u32_le(code)
-        if Linux.send(0, out, 0x4000)? != 4 { return }
+        context_reply(result)?
     }
 }
 

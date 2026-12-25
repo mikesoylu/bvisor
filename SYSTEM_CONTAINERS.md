@@ -57,6 +57,8 @@ Docker's `--hostname` follows the container's UTS namespace, including during `d
 
 Blood handles filesystem contexts for tmpfs, mqueue and cgroup2. It supports bind mounts, moves, additive bind remounts and ordinary or lazy unmounts. Use a real mount point for unmounting. The final component cannot be a symlink. Set propagation through legacy `mount` with one mode at a time. The [mount workers](SECURITY.md#rootless-system-containers) reject filesystem reconfiguration, ID mapping, forced unmount and expiry.
 
+Use `fsmount` with `FSMOUNT_CLOEXEC`, or `open_tree` with `OPEN_TREE_CLONE`, to prepare a detached mount. Its bVisor handle works with `move_mount`, `mount_setattr` and other mount operations. It supports duplication and inheritance. It appears as a socket, so attach the tree before using it for regular directory operations such as `openat`. Up to 128 live handles can coexist in a system sandbox.
+
 Legacy `mount` supports tmpfs, ramfs, private devpts, proc, mqueue, cgroup2 and the synthetic read-only sysfs. Use `nosuid,nodev,noexec` for proc, mqueue and cgroup2. OverlayFS requires absolute paths under the dedicated `/var/lib/docker` tmpfs, one upper directory, a work directory and up to 125 lower layers. It always uses `userxattr`. Other types and unsupported options fail.
 
 For `pivot_root`, first create a private mount namespace. Use the new root itself or one directory immediately below it as the old root's destination. The runtime blocks root switches in the system's original mount namespace.

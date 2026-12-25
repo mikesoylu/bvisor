@@ -44,6 +44,12 @@ priv fn context_request(r: Request) -> std.bytes.Bytes needs { Linux } fails { s
         data.push_byte(context_kind(name)?)
         return data
     }
+    if r.nr == 432 {
+        if r.b != 1 || (r.c & 15) != r.c { fail std.os.Errno { code: 22 } }
+        data.push_byte(20)
+        data.push_byte(r.c.to_u8())
+        return data
+    }
     if r.e != 0 { fail std.os.Errno { code: 22 } }
     match r.b {
         0 => {
@@ -68,10 +74,12 @@ priv fn context_request(r: Request) -> std.bytes.Bytes needs { Linux } fails { s
 
 // No context can be created for a different IPC or cgroup namespace.
 // The worker joined both initial namespaces while init was stopped.
-fn system_context(k: Kernel, r: Request) needs { Linux, std.sys.Fs } fails { std.os.Errno } {
+fn system_context(mut k: Kernel, r: Request) needs { Linux, std.sys.Fs } fails { std.os.Errno } {
     if !k.system_guest || k.context_worker < 0 || k.restricted.contains(r.fd) || !system_admin(r) {
         fail std.os.Errno { code: 1 }
     }
+    // Do not consume a prepared filesystem when the table is full.
+    if r.nr == 432 && k.mount_handles.len() >= MAX_SYSTEM_TREES { fail std.os.Errno { code: 24 } }
     let data = context_request(r)?
     let channel = k.context_worker
     if r.nr == 430 {
@@ -94,9 +102,10 @@ fn system_context(k: Kernel, r: Request) needs { Linux, std.sys.Fs } fails { std
         if !r.valid() { return }
         send_binary_rights(channel, data, [fd])?
     }
-    let result = context_result(channel, r.nr == 430)?
+    let result = context_result(channel, r.nr == 430 || r.nr == 432)?
     defer close(result)
-    if r.nr == 430 { r.inject(result, if r.b == 1 { 0x80000 } else { 0 }) }
+    if r.nr == 432 { publish_tree(mut k.mount_handles, r, result, 0x80000)? }
+    else if r.nr == 430 { r.inject(result, if r.b == 1 { 0x80000 } else { 0 }) }
     else { r.respond(0, 0) }
 }
 
@@ -120,6 +129,12 @@ fn context_result(channel: i32, descriptor: bool) -> i32 needs { Linux } fails {
 
 priv fn configure_context(msg: BinaryMessage) -> i32 needs { Linux } fails { std.os.Errno } {
     let op = msg.body.byte(0)
+    if op == 20 {
+        if msg.body.len() != 2 || msg.body.byte(1) > 15 || msg.fds.len() != 1 || msg.fds[0] != 1 {
+            fail std.os.Errno { code: 22 }
+        }
+        return Linux.fs_mount(432, 1, 1, msg.body.byte(1).to_i64())?.to_i32()
+    }
     if (op < 9 || op > 11) && msg.body.len() != 1 { fail std.os.Errno { code: 22 } }
     if op >= 1 && op <= 3 {
         if !msg.fds.is_empty() { fail std.os.Errno { code: 22 } }
@@ -208,7 +223,7 @@ fn context_loop(channel: i32, role: Worker) needs { Linux } fails { std.os.Errno
         let result = try {
             if nodes { namespace_tree(msg)? }
             else if layers { overlay_tree(msg)? }
-            else if msg.body.byte(0) >= TREE_TMPFS { memory_tree(msg)? }
+            else if msg.body.byte(0) >= TREE_TMPFS && msg.body.byte(0) <= TREE_DEVPTS { memory_tree(msg)? }
             else { configure_context(msg)? }
         } catch { std.os.Errno { code } => 0 - code }
         // The child in the selected PID namespace sent the procfs reply.
@@ -310,7 +325,7 @@ test "filesystem context operations require an isolated worker" {
     data.put_u32_le(0, 432)
     data.put_u32_le(24, 1)
     data.put_u32_le(32, 14)
-    assert evaluate(guest, data)? == ALLOW
+    assert evaluate(guest, data)? == NOTIFY
     assert evaluate(worker, data)? == ALLOW
     data.put_u32_le(32, 0x100000)
     assert evaluate(worker, data)? == EPERM
