@@ -21,12 +21,22 @@ priv fn mount_reference(r: Request) -> i32 needs { Linux } fails { std.os.Errno 
     r.duplicate_entry(task)?
 }
 
-priv fn pin_mount_target(r: Request) -> i32 needs { Linux } fails { std.os.Errno } {
-    let name = r.path(r.b) ?? { fail std.os.Errno { code: 14 } }
+priv fn pin_mount_target(r: Request, addr: u64, at: u64) -> i32 needs { Linux } fails { std.os.Errno } {
+    let name = r.path(addr) ?? { fail std.os.Errno { code: 14 } }
+    pin_mount_name(r, name, at)?
+}
+
+priv fn pin_mount_name(r: Request, name: str, at: u64) -> i32 needs { Linux } fails { std.os.Errno } {
     if name.is_empty() {
-        if (r.c & 0x1000) == 0 { fail std.os.Errno { code: 2 } }
+        if (at & 0x1000) == 0 { fail std.os.Errno { code: 2 } }
         if (r.a & 0xffffffff) != 0xffffff9c { return mount_reference(r)? }
         return open("/proc/${r.tid}/cwd", O_PATH | CLOEXEC, 0)?
+    }
+    // The supervisor resolves names. Do not use its search permissions
+    // on behalf of a service that has dropped DAC_OVERRIDE.
+    let status = proc_numeric("/proc/${r.tid}/status")
+    if ((system_capabilities(status, "CapEff:") ?? 0) & 2) == 0 || !r.valid() {
+        fail std.os.Errno { code: 1 }
     }
     let absolute = name.starts_with("/")
     let start = if absolute { open("/proc/${r.tid}/root", O_PATH | DIRECTORY | CLOEXEC, 0)? }
@@ -36,27 +46,105 @@ priv fn pin_mount_target(r: Request) -> i32 needs { Linux } fails { std.os.Errno
     // Keep absolute symlinks inside the task's root. Relative lookups
     // may not escape their supplied base. Never follow a proc magic link.
     let resolve = if absolute { 0x12u64 } else { 0x0au64 }
-    let flags = O_PATH | CLOEXEC | (if (r.c & 0x100) != 0 { NOFOLLOW } else { 0 })
+    let flags = O_PATH | CLOEXEC | (if (at & 0x100) != 0 { NOFOLLOW } else { 0 })
     provide { std.mem.Arena } {
         Linux.open_in(437, start.to_i64(), cstr(name)?, [flags.to_u64(), 0, resolve], 24)?.to_i32()
     }
 }
 
-fn system_mount_attributes(k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
-    if !k.system_guest || k.attributes_worker < 0 || k.restricted.contains(r.fd) || !system_admin(r) {
+// Map the source and target nibbles independently. Never pass through
+// automount, SET_GROUP or BENEATH requests.
+priv fn move_lookup(flags: u64) -> u64 fails { std.os.Errno } {
+    if (flags & 5) != flags { fail std.os.Errno { code: 22 } }
+    let at = if (flags & 1) == 0 { 0x100u64 } else { 0u64 }
+    if (flags & 4) != 0 { at | 0x1000 } else { at }
+}
+
+fn system_mount_request(k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
+    let channel = match r.nr {
+        166 => k.unmount_worker,
+        429 => k.move_worker,
+        442 => k.attributes_worker,
+        _ => fail std.os.Errno { code: 1 },
+    }
+    if !k.system_guest || channel < 0 || k.restricted.contains(r.fd) || !system_admin(r) {
         fail std.os.Errno { code: 1 }
     }
-    if r.e < 32 || r.e > 4096 || (r.c & 0x9100) != r.c { fail std.os.Errno { code: 22 } }
-    let flags = system_attributes(r.input(r.d, r.e)?)?
     let ns = open("/proc/${r.tid}/ns/mnt", CLOEXEC, 0)?
     defer close(ns)
     check_system_namespace(r, ns, 0x20000)?
-    let target = pin_mount_target(r)?
+    if r.nr == 166 {
+        if (r.b & 10) != r.b { fail std.os.Errno { code: 22 } }
+        let path = r.path(r.a) ?? { fail std.os.Errno { code: 14 } }
+        let parts = unmount_target(path)?
+        let dir = r
+        dir.a = 0xffffff9c
+        let parent = pin_mount_name(dir, parts.0, 0x1000)?
+        defer close(parent)
+        let msg = std.bytes.Bytes.new()
+        msg.push_byte((r.b | 8).to_u8())
+        msg.push_str(parts.1)
+        system_exchange(channel, msg, [ns, parent], r, 0)?
+        return
+    }
+    if r.nr == 429 {
+        let from = move_lookup(r.e & 15)?
+        let to = move_lookup(r.e >> 4)?
+        let source = pin_mount_target(r, r.b, from)?
+        defer close(source)
+        let dest = r
+        dest.a = r.c
+        let target = pin_mount_target(dest, r.d, to)?
+        defer close(target)
+        system_exchange(channel, b"M", [ns, source, target], r, 0)?
+        return
+    }
+    if r.e < 32 || r.e > 4096 || (r.c & 0x9100) != r.c { fail std.os.Errno { code: 22 } }
+    let flags = system_attributes(r.input(r.d, r.e)?)?
+    let target = pin_mount_target(r, r.b, r.c)?
     defer close(target)
     let msg = std.bytes.Bytes.new()
     msg.push_u64_le(flags)
     msg.push_u64_le(0x1000 | (r.c & 0x8000))
-    system_exchange(k.attributes_worker, msg, [ns, target], r, 0)?
+    system_exchange(channel, msg, [ns, target], r, 0)?
+}
+
+// Linux has no umountat. Holding the final mount open would turn a
+// regular unmount into EBUSY. Pin its parent and allow exactly one
+// component with UMOUNT_NOFOLLOW. After pivot_root(".", "."), runc
+// detaches "." relative to the old working directory.
+priv fn unmount_leaf(leaf: str) -> bool {
+    !leaf.is_empty() && leaf.len() <= 255 && leaf != ".." && !leaf.contains("/") && !leaf.contains("\0")
+}
+
+priv fn unmount_target(path: str) -> (str, str) fails { std.os.Errno } {
+    if path.is_empty() { fail std.os.Errno { code: 2 } }
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == 47 { end = end - 1 }
+    if end == 0 { fail std.os.Errno { code: 1 } }
+    let start = end
+    while start > 0 && path.byte(start - 1) != 47 { start = start - 1 }
+    let leaf = path[start..end]
+    if !unmount_leaf(leaf) { fail std.os.Errno { code: 22 } }
+    (path[0..start].clone(), leaf.clone())
+}
+
+priv fn apply_unmount(msg: BinaryMessage) needs { Linux } fails { std.os.Errno } {
+    if msg.fds.len() != 2 || msg.fds[0] != 2 || msg.fds[1] != 3 || msg.body.len() < 2 ||
+        msg.body.len() > 256 { fail std.os.Errno { code: 22 } }
+    let flags = msg.body.byte(0)
+    let leaf = msg.body.to_str_range(1, msg.body.len()) ?? { fail std.os.Errno { code: 22 } }
+    if (flags != 8 && flags != 10) || !unmount_leaf(leaf) { fail std.os.Errno { code: 22 } }
+    let _ = Linux.setns(2, 0x20000)?
+    let _ = Linux.fchdir(3)?
+    provide { std.mem.Arena } { let _ = Linux.umount(cstr(leaf)?, flags.to_i32())? }
+}
+
+priv fn apply_mount_move(msg: BinaryMessage) needs { Linux } fails { std.os.Errno } {
+    if msg.fds.len() != 3 || msg.fds[0] != 2 || msg.fds[1] != 3 || msg.fds[2] != 4 ||
+        msg.body.view_of() != b"M" { fail std.os.Errno { code: 22 } }
+    let _ = Linux.setns(2, 0x20000)?
+    let _ = Linux.attach_tree(429, 3, c"", 4, c"", 0x44)?
 }
 
 priv fn apply_mount_attributes(msg: BinaryMessage) needs { Linux } fails { std.os.Errno } {
@@ -70,10 +158,13 @@ priv fn apply_mount_attributes(msg: BinaryMessage) needs { Linux } fails { std.o
     let _ = Linux.attr(442, 3, c"", at.to_i64(), [attr, 0, 0, 0], 32)?
 }
 
-fn attributes_loop(channel: i32) needs { Linux } fails { std.os.Errno } {
+fn system_mount_loop(channel: i32, role: Worker) needs { Linux } fails { std.os.Errno } {
     let _ = Linux.prctl(1, 9, 0, 0, 0)?
     let _ = Linux.prctl(4, 0, 0, 0, 0)?
-    let _ = Linux.prctl(15, c"rb-mntattr".as_ptr(), 0, 0, 0)?
+    let moves = role is .MountMove
+    let name = if moves { c"rb-move".as_ptr() } else if role is .Unmount { c"rb-umount".as_ptr() }
+        else { c"rb-mntattr".as_ptr() }
+    let _ = Linux.prctl(15, name, 0, 0, 0)?
     let _ = Linux.dup(channel, 0)?
     let _ = Linux.close_range(1, 0xffffffff, 0)?
     let setup = receive_binary_fds(0, 1)?
@@ -91,15 +182,24 @@ fn attributes_loop(channel: i32) needs { Linux } fails { std.os.Errno } {
     let _ = Linux.caps([0x20080522, 0], [0x240000, 0x240000, 0, 0, 0, 0])?
     let _ = Linux.prctl(1, 9, 0, 0, 0)?
     let _ = Linux.prctl(4, 0, 0, 0, 0)?
-    confine_network_worker()?
-    let _ = Linux.limit(7, [4, 4])?
-    confine_worker(.MountAttributes)?
+    // Landlock blocks move_mount and umount2. Keep each operation in
+    // its own task with only the initial guest mount namespace and its
+    // channel open. No worker may open paths or send descriptors.
+    if role is .MountAttributes { confine_network_worker()? }
+    let count = if moves { 5u64 } else { 4u64 }
+    let _ = Linux.limit(7, [count, count])?
+    confine_worker(role)?
     send(0, "+")?
     while true {
-        let msg = receive_binary_fds(0, 16)?
+        let msg = receive_binary_fds(0, if role is .Unmount { 256 } else { 16 })?
         if msg.body.is_empty() { return }
         defer close_all(msg.fds)
-        let code = try { apply_mount_attributes(msg)?; 0u32 } catch {
+        let code = try {
+            if moves { apply_mount_move(msg)? }
+            else if role is .Unmount { apply_unmount(msg)? }
+            else { apply_mount_attributes(msg)? }
+            0u32
+        } catch {
             std.os.Errno { code } => code.to_u32(),
         }
         let _ = Linux.setns(1, 0x20000)?
@@ -126,6 +226,68 @@ test "mount attribute requests are additive and cannot change propagation or own
         attrs.set(i, 0)
     }
     for i in 0..32 { assert (try system_attributes(attrs.view_range(0, i))).is_err() }
+}
+
+test "mount moves pin both endpoints and never accept propagation or stacking flags" {
+    assert move_lookup(0)? == 0x100
+    assert move_lookup(1)? == 0
+    assert move_lookup(4)? == 0x1100
+    assert move_lookup(5)? == 0x1000
+    for raw in [2u64, 3, 6, 8, 16, 32, 0x100000000] { assert (try move_lookup(raw)).is_err() }
+    let guest = workload_filter(FilterConfig { backend: .Systrap, system_guest: true })
+    let worker = worker_policy(.MountMove)
+    let supervisor = supervisor_filter(FilterConfig { backend: .Systrap, system_guest: true })
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [2u32, 41, 46, 56, 59, 126, 155, 161, 165, 166, 257, 272, 428, 430, 431, 432, 437, 442] {
+        data.put_u32_le(0, nr)
+        assert evaluate(worker, data)? == EPERM
+    }
+    data.put_u32_le(0, 429)
+    assert evaluate(guest, data)? == NOTIFY
+    assert evaluate(supervisor, data)? == EPERM
+    for source in [0u32, 3, 4, 0xffffff9c] {
+        data.put_u32_le(16, source)
+        for target in [0u32, 3, 4, 0xffffff9c] {
+            data.put_u32_le(32, target)
+            for flags in [0u32, 4, 0x40, 0x44, 0x45, 0x144, 0x244] {
+                data.put_u32_le(48, flags)
+                assert (evaluate(worker, data)? == ALLOW) == (source == 3 && target == 4 && flags == 0x44)
+            }
+        }
+    }
+}
+
+test "unmount pins the parent and permits a single component without symlink traversal" {
+    let point = unmount_target("/run/mounts/node///")?
+    assert point.0 == "/run/mounts/" && point.1 == "node"
+    let root = unmount_target("/tmp")?
+    assert root.0 == "/" && root.1 == "tmp"
+    let cwd = unmount_target(".")?
+    assert cwd.0.is_empty() && cwd.1 == "."
+    for path in ["", "/", "///", "..", "/tmp/..", "bad\0component"] {
+        assert (try unmount_target(path)).is_err()
+    }
+    for leaf in ["a/b", "../x", "/etc", "..", "a\0b", ""] { assert !unmount_leaf(leaf) }
+    let profile = worker_policy(.Unmount)
+    let guest = workload_filter(FilterConfig { backend: .Systrap, system_guest: true, guest_fuse: false })
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [2u32, 41, 46, 56, 59, 80, 126, 155, 161, 165, 257, 272, 428, 429, 430, 431, 432, 437, 442] {
+        data.put_u32_le(0, nr)
+        assert evaluate(profile, data)? == EPERM
+    }
+    data.put_u32_le(0, 81)
+    for fd in 0..6 {
+        data.put_u32_le(16, fd.to_u32())
+        assert (evaluate(profile, data)? == ALLOW) == (fd == 3)
+    }
+    data.put_u32_le(0, 166)
+    assert evaluate(guest, data)? == NOTIFY
+    for flags in 0..32 {
+        data.put_u32_le(24, flags.to_u32())
+        assert (evaluate(profile, data)? == ALLOW) == (flags == 8 || flags == 10)
+    }
 }
 
 test "attribute worker has no filesystem lookup, mount creation or guest execution" {

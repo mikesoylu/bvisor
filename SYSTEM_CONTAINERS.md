@@ -55,6 +55,8 @@ The inner Docker bridge can route IPv4 TCP and UDP through the sandbox relay. In
 
 Docker's `--hostname` follows the container's UTS namespace, including during `docker exec`. Blood stores the hostname and domain name and answers `uname` and the corresponding proc file lookups. Linux still provides namespace handles. After the last member leaves, Blood retains the 64 most recently vacated name records for processes that rejoin through saved handles. Rejoining an older empty namespace starts with the system guest's names.
 
+Blood handles filesystem contexts for tmpfs, mqueue and cgroup2. It supports attaching and moving mounts, adding mount restrictions and unmounting by name. The [mount workers](SECURITY.md#rootless-system-containers) reject propagation changes through the new mount API, ID mapping, forced unmount and expiry. Unmount by the real mount point. The final component cannot be a symlink.
+
 ## Stop and inspect
 
 ```sh

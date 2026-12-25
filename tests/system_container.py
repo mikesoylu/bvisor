@@ -48,7 +48,8 @@ def check_helpers(pid):
     parent = next(line.split()[1] for line in Path(f"/proc/{pid}/status").read_text().splitlines()
                   if line.startswith("PPid:"))
     expected = {"rb-route": 0x1000, "rb-sysctl": 0x201000,
-                "rb-fsctx": 0x200000, "rb-mntattr": 0x240000}
+                "rb-fsctx": 0x200000, "rb-mntattr": 0x240000, "rb-move": 0x240000,
+                "rb-umount": 0x240000}
     children = Path(f"/proc/{parent}/task/{parent}/children").read_text().split()
     for child in children:
         try:
@@ -96,7 +97,7 @@ def exercise(binary, rootfs, base, online):
     log = base / "boot.log"
     try:
         with log.open("w") as output:
-            run(*system, "--strace", "--strace-syscalls=fsopen,fsconfig,mount_setattr",
+            run(*system, "--strace", "--strace-syscalls=fsopen,fsconfig,move_mount,mount_setattr,umount2",
                 "run", "--detach", "--bundle", bundle, name, stderr=output)
         shell('timeout 30 sh -c "until test -S /run/systemd/private; do sleep 0.1; done"')
         assert guest("systemctl", "is-system-running", "--wait") == "running"
@@ -155,22 +156,56 @@ def exercise(binary, rootfs, base, online):
                 my $tree = call(432, $fs, 1, 6);
                 my $path = "/tmp/mount-probe";
                 mkdir($path, 0700) or die $!;
+                deny(429, $tree, "", -100, $path, 0x104);
+                deny(429, $tree, "", -100, $path, 0x204);
+                deny(429, $tree, "", -100, $path, 0);
                 call(429, $tree, "", -100, $path, 4);
                 open(my $f, ">", "$path/probe") or die $!;
                 close $f;
+                my $other = "$path-next";
+                mkdir($other, 0700) or die $!;
+                my $dest = call(257, -100, $other, 0x280000, 0); # O_PATH | O_CLOEXEC
+                call(429, -100, $path, $dest, "", 0x40);
+                die "wrong mount after move" if -f "$path/probe" || ! -f "$other/probe";
+                my $child = fork();
+                die $! unless defined $child;
+                if (!$child) {
+                    # An open handle must not outlive the caller's authority.
+                    call(157, 24, 21, 0, 0, 0);
+                    deny(430, "tmpfs", 1);
+                    deny(429, $tree, "", -100, $path, 4);
+                    deny(442, $tree, "", 0x1000, pack("Q<4", 1, 0, 0, 0), 32);
+                    deny(166, $other, 2);
+                    exit 0;
+                }
+                die "capability drop failed" if waitpid($child, 0) != $child || $? != 0;
+                call(429, $tree, "", -100, $path, 4);
+                rmdir($other) or die $!;
                 call(442, $tree, "", 0x9000, pack("Q<4", 8, 0, 0, 0), 32);
                 deny(442, $tree, "", 0x1000, pack("Q<4", 0, 8, 0, 0), 32);
                 deny(442, $tree, "", 0x1000, pack("Q<4", 0x100000, 0, 0, 0), 32);
                 call(442, -100, $path, 0x100, pack("Q<4", 1, 0, 0, 0), 32);
                 die "expected a read-only mount" if open($f, ">", "$path/block") || $! != 30;
+                symlink($path, $other) or die $!;
+                deny(166, $other, 2);
+                unlink($other) or die $!;
+                deny(166, $path, 1);
+                deny(166, $path, 4);
+                die "lost mount" unless -f "$path/probe";
                 call(166, $path, 2);
                 die "stale mount" if -f "$path/probe";
+                call(165, "tmpfs", $path, "tmpfs", 6, "size=128k");
+                open($f, ">", "$path/regular") or die $!;
+                deny(166, $path, 0); # in use
+                close $f;
+                call(166, $path, 0);
+                die "regular unmount failed" if -f "$path/regular";
                 rmdir($path) or die $!;
             """)
         trace = log.read_text()
-        for operation in ("fsopen", "fsconfig", "mount_setattr"):
+        for operation in ("fsopen", "fsconfig", "move_mount", "mount_setattr", "umount2"):
             assert f"name={operation}" in trace, trace
-        print("Private tmpfs, mount attributes and rejected configurations passed.")
+        print("Private tmpfs, mount moves, mount attributes, unmounts and rejected configurations passed.")
         state = json.loads(run(*cmd, "state", name))
         pid = state["pid"]
         check_identity(pid, "systemd", 1)
