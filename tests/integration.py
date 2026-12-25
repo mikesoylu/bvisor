@@ -26469,6 +26469,23 @@ print(os.uname().sysname,flush=True)
         self.assertNotIn("syscall=", debug.read_text())
         self.assertNotIn("syscall=", user.read_text())
 
+    def test_traced_close_during_child_exit(self):
+        # Command substitution races SIGCHLD against close(pipe_writer).
+        # Both ends must close even when the child exits immediately.
+        debug = self.dir / "close.log"
+        script = r'''
+            i=0
+            while [ "$i" -lt 128 ]; do
+                test "$(uname -s)" = Linux || exit 1
+                i=$((i+1))
+            done
+        '''
+        result = subprocess.run([*self.cmd, "--strace", "--strace-syscalls=close",
+                                 "--debug-log", debug, "do", "/bin/sh", "-ec", script],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreaterEqual(debug.read_text().count("syscall=3 name=close"), 128)
+
     def test_strace_io(self):
         for opts in ([], ["--netlink-route", "--iouring"]):
             debug = self.dir / ("io" + str(len(opts)))

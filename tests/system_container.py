@@ -61,12 +61,14 @@ def check_inner(group, init, guest, name, ceiling):
             ns = next((line.split()[1:] for line in lines if line.startswith("NSpid:")), [])
             if len(ns) == depth + 2 and ns[depth] == target:
                 check_identity(pid, "busybox", 1, ceiling)
-                # The kernel UTS namespace remains unchanged even though
-                # runc created and re-entered a separate guest namespace.
-                assert os.readlink(f"/proc/{pid}/ns/uts") == os.readlink(f"/proc/{init}/ns/uts")
-                nested = guest("readlink", f"/proc/{target}/ns/uts")
-                assert nested != guest("readlink", "/proc/1/ns/uts")
-                assert guest("docker", "exec", name, "/bin/busybox", "readlink", "/proc/self/ns/uts") == nested
+                # Check the real namespaces and the guest view independently.
+                for kind in ("uts", "cgroup"):
+                    assert os.readlink(f"/proc/{pid}/ns/{kind}") == os.readlink(f"/proc/{init}/ns/{kind}")
+                    nested = guest("readlink", f"/proc/{target}/ns/{kind}")
+                    assert nested != guest("readlink", f"/proc/1/ns/{kind}")
+                    view = guest("docker", "exec", name, "/bin/busybox", "readlink", f"/proc/self/ns/{kind}")
+                    assert view == nested, (name, kind, view, nested)
+                assert guest("docker", "exec", name, "/bin/busybox", "cat", "/proc/self/cgroup") == "0::/"
                 return
     raise AssertionError(f"missing nested Docker process {name}")
 
@@ -77,7 +79,7 @@ def check_helpers(pid):
     parent = next(line.split()[1] for line in Path(f"/proc/{pid}/status").read_text().splitlines()
                   if line.startswith("PPid:"))
     expected = {"rb-route": 0x1000, "rb-sysctl": 0x201000,
-                "rb-fsctx": 0x200000, "rb-nsfs": 0x200000, "rb-layers": 0x20001B,
+                "rb-fsctx": 0x200000, "rb-nsfs": 0x200000, "rb-cgns": 0x200000, "rb-layers": 0x20001B,
                 "rb-mntattr": 0x240000, "rb-move": 0x240000,
                 "rb-umount": 0x240000, "rb-pivot": 0x240000}
     children = Path(f"/proc/{parent}/task/{parent}/children").read_text().split()
@@ -222,6 +224,32 @@ def exercise(binary, rootfs, base, online):
                 for my $name (keys %kinds) {
                     $handles{$name} = call(257, -100, "/proc/self/ns/$name", 0, 0);
                 }
+                my $both = $kinds{cgroup} | $uts;
+                my $cg = readlink("/proc/self/ns/cgroup");
+                my $before = qx(cat /proc/self/cgroup);
+                deny(56, $both | 0x811, 0, 0, 0, 0);
+                die "partial clone" if uts($original) ne $first || readlink("/proc/self/ns/cgroup") ne $cg;
+                call(272, $both);
+                my $private = call(257, -100, "/proc/self/ns/cgroup", 0, 0);
+                my $fresh = readlink("/proc/self/ns/cgroup");
+                die "cgroup identity" unless $fresh ne $cg && $fresh eq readlink("/proc/self/fd/$private") &&
+                    $fresh eq "cgroup:[" . (stat "/proc/thread-self/ns/cgroup")[1] . "]";
+                die "unshare" if readlink("/proc/self/ns/uts") eq $first;
+                die "wrong cgroup root" unless qx(cat /proc/self/cgroup) eq "0::/\n";
+                call(308, $handles{cgroup}, 0);
+                die "lost membership" unless qx(cat /proc/self/cgroup) eq $before;
+                call(308, $private, $kinds{cgroup});
+                die "rejoin" unless qx(cat /proc/thread-self/cgroup) eq "0::/\n";
+                my $member = call(56, $both | 17, 0, 0, 0, 0);
+                if (!$member) {
+                    die "clone" if readlink("/proc/self/ns/cgroup") eq $fresh;
+                    call(308, $peer, $both);
+                    die "combined pidfd join" unless readlink("/proc/self/ns/cgroup") eq $fresh;
+                    exit 0;
+                }
+                die "namespace child" unless waitpid($member, 0) == $member && $? == 0;
+                call(308, $handles{cgroup}, $kinds{cgroup});
+                call(308, $original, $uts);
                 deny(308, $handles{net}, $uts);
                 deny(308, $handles{uts}, $kinds{mnt});
                 deny(308, call(257, -100, "/proc/self/ns/user", 0, 0), 0);

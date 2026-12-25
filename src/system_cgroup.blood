@@ -1,0 +1,177 @@
+namespace bvisor
+
+const CGROUP_NAMESPACE: u32 = 0x02000000
+const PIDFD_GET_CGROUP_NAMESPACE: u32 = 0xff01
+
+// Identify the calling thread's cgroup under the delegated system
+// subtree. Never use a guest-supplied cgroup name or a host PID from
+// the request. Cgroup names need not be UTF-8. Reject ambiguous input.
+fn membership_path(group: str, record: str) -> str fails { std.os.Errno } {
+    if !group.starts_with("$CGROUP_MOUNT/") || !record.ends_with("\n") { fail std.os.Errno { code: 1 } }
+    let root = "0::${group[CGROUP_MOUNT.len()..group.len()]}/system"
+    if record == "$root\n" { return "cgroup.procs" }
+    if !record.starts_with("$root/") { fail std.os.Errno { code: 1 } }
+    let path = record[root.len() + 1..record.len() - 1].clone()
+    if path.contains("\n") || path.len() > 4070 { fail std.os.Errno { code: 22 } }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { fail std.os.Errno { code: 22 } }
+    }
+    "$path/cgroup.procs"
+}
+
+fn create_cgroup_namespace(k: Kernel, tid: i32) -> i32 needs { Linux } fails { std.os.Errno } {
+    let group = k.group
+    let record = proc_text("/proc/$tid/cgroup")
+    let name = membership_path(group, record)?
+    let root = open("$group/system", O_PATH | DIRECTORY | NOFOLLOW | CLOEXEC, 0)?
+    defer close(root)
+    let fd = provide { std.mem.Arena } {
+        Linux.open_in(437, root.to_i64(), cstr(name)?, [0x80001, 0, 0x0f], 24)?.to_i32()
+    }
+    defer close(fd)
+    if fs_type(fd)? != 0x63677270 || record != proc_text("/proc/$tid/cgroup") { fail std.os.Errno { code: 11 } }
+    send_binary_rights(k.cgroup_worker, b"C", [fd])?
+    let ns = context_result(k.cgroup_worker, true)?
+    errdefer close(ns)
+    // A matching user namespace alone cannot prove where a cgroup
+    // namespace is rooted. Check via a separate, read-only operation
+    // before this descriptor can authorize a mount or reach the guest.
+    check_owned_namespace(tid, ns, CGROUP_NAMESPACE)?
+    let member = open("/proc/$tid/cgroup", CLOEXEC, 0)?
+    defer close(member)
+    if relative_membership(k.nodes_worker, ns, member)? != "0::/\n" { fail std.os.Errno { code: 1 } }
+    if record != proc_text("/proc/$tid/cgroup") { fail std.os.Errno { code: 11 } }
+    ns
+}
+
+// The temporary child is born in the worker's own PID namespace and
+// receives just the private channel and one cgroup.procs descriptor.
+// Writing zero moves the writer. No guest task changes its cgroup.
+priv fn cgroup_identity() -> i32 needs { Linux } fails { std.os.Errno } {
+    if Linux.write(1, b"0")? != 1 { fail std.os.Errno { code: 5 } }
+    let _ = Linux.unshare(CGROUP_NAMESPACE.to_i32())?
+    let fd = Linux.pidfd(434, Linux.pid().to_i64(), 0)?.to_i32()
+    defer close(fd)
+    if fd != 2 { fail std.os.Errno { code: 5 } }
+    Linux.ioctl_arg(fd, PIDFD_GET_CGROUP_NAMESPACE.to_u64(), 0)?
+}
+
+fn cgroup_identity_loop(channel: i32) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let _ = Linux.prctl(15, c"rb-cgns".as_ptr(), 0, 0, 0)?
+    let _ = Linux.dup(channel, 0)?
+    let _ = Linux.close_range(1, 0xffffffff, 0)?
+    // Stay in the manager's cgroup namespace for the initial migration.
+    let setup = receive_binary_fds(0, 1)?
+    if setup.body.view_of() != b"+" || setup.fds.len() != 1 { fail std.os.Errno { code: 22 } }
+    let _ = Linux.setns(setup.fds[0], 0x10000000)?
+    close_all(setup.fds)
+    let _ = Linux.prctl(28, 3, 0, 0, 0)?
+    for cap in 0..(LAST_CAPABILITY + 1) { let _ = Linux.prctl(24, cap, 0, 0, 0)? }
+    let _ = Linux.caps([0x20080522, 0], [0x200000, 0x200000, 0, 0, 0, 0])?
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    confine_network_worker()?
+    confine_worker(.CgroupIdentity)?
+    send(0, "+")?
+    while true {
+        let msg = receive_binary_fds(0, 1)?
+        defer close_all(msg.fds)
+        if msg.body.is_empty() { return }
+        if msg.body.view_of() != b"C" || msg.fds.len() != 1 || msg.fds[0] != 1 { fail std.os.Errno { code: 22 } }
+        let child = try { Linux.fork_peer(56, 17, 0, 0, 0, 0)?.to_i32() } catch {
+            std.os.Errno { code } => { context_reply(0 - code)?; continue },
+        }
+        if child == 0 {
+            let result = try { cgroup_identity()? } catch { std.os.Errno { code } => 0 - code }
+            try { context_reply(result)? } catch { std.os.Errno { .. } => worker_exit(1) }
+            worker_exit(0)
+        }
+        wait_namespace_child(child)
+    }
+}
+
+// proc_cgroup_show computes paths relative to the reader's namespace.
+// The namespace worker reads one already-opened proc file on behalf
+// of a virtual member and returns to the original guest namespace.
+fn read_cgroup_member(msg: BinaryMessage) needs { Linux } fails { std.os.Errno } {
+    if msg.fds.len() != 2 || msg.fds[0] != 3 || msg.fds[1] != 4 { fail std.os.Errno { code: 22 } }
+    let data = std.bytes.Bytes.zeroed(4100)
+    let _ = Linux.setns(3, CGROUP_NAMESPACE.to_i32())?
+    defer { if (Linux.setns(2, CGROUP_NAMESPACE.to_i32()) ?? -1) != 0 { worker_exit(1) } }
+    let n = Linux.read(4, mut data.slice_mut(0, 4100))?
+    if n < 5 || n >= 4100 || Linux.send(0, data.view_range(0, n.to_u64()), 0x4000)? != n {
+        fail std.os.Errno { code: 5 }
+    }
+}
+
+fn system_cgroup_file(k: Kernel, r: Request, path: str) -> Option<str> needs { Linux } fails { std.os.Errno } {
+    let id = k.system_groups.group(r.tid.to_i32())
+    if id == k.system_groups.root { return .None }
+    let space = k.system_groups.pins.lookup(id) ?? { fail std.os.Errno { code: 5 } }
+    let who = proc_ns_thread(r, path[6..path.len() - 7].clone())
+    if who <= 0 { return .None }
+    let fd = open("/proc/$who/cgroup", CLOEXEC, 0)?
+    defer close(fd)
+    if !r.valid() || proc_ns_thread(r, path[6..path.len() - 7].clone()) != who { fail std.os.Errno { code: 3 } }
+    .Some(relative_membership(k.nodes_worker, space, fd)?)
+}
+
+priv fn relative_membership(channel: i32, space: i32, fd: i32) -> str needs { Linux } fails { std.os.Errno } {
+    let data = std.bytes.Bytes.zeroed(4100)
+    send_binary_rights(channel, b"R", [space, fd])?
+    if !readable(channel, 1000) {
+        let _ = Linux.shutdown(channel, 2)
+        fail std.os.Errno { code: 5 }
+    }
+    let n = Linux.recv(channel, mut data.slice_mut(0, 4100), 0x20)?
+    if n < 5 || n >= 4100 { fail std.os.Errno { code: 5 } }
+    let line = data.to_str_range(0, n.to_u64()) ?? { fail std.os.Errno { code: 84 } }
+    if !line.starts_with("0::/") || !line.ends_with("\n") { fail std.os.Errno { code: 5 } }
+    line
+}
+
+test "namespace roots can only name a canonical member of the delegated system tree" {
+    let group = "/sys/fs/cgroup/test/guest"
+    assert membership_path(group, "0::/test/guest/system\n")? == "cgroup.procs"
+    assert membership_path(group, "0::/test/guest/system/a/b\n")? == "a/b/cgroup.procs"
+    for tail in ["", "/a", "s/child\n", "/../child\n", "/a//b\n", "/./b\n", "/a\nb\n", "/\n"] {
+        assert (try membership_path(group, "0::/test/guest/system$tail")).is_err()
+    }
+    assert (try membership_path(group, "0::/test/supervisor\n")).is_err()
+}
+
+test "cgroup setup can write only one byte on its migration slot and export only a cgroup handle" {
+    let worker = worker_policy(.CgroupIdentity)
+    let nodes = worker_policy(.MountNodes)
+    let guest = workload_filter(FilterConfig { backend: .Systrap, system_guest: true })
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for fd in [0u32, 1, 2, 3, 4, 5, 6] {
+        data.put_u32_le(16, fd)
+        data.put_u32_le(0, 1)
+        for size in [0u64, 1, 2, 0x100000001] {
+            data.put_u64_le(32, size)
+            assert (evaluate(worker, data)? == ALLOW) == (fd == 1 && size == 1)
+        }
+        data.put_u64_le(32, 0)
+        data.put_u32_le(0, 0)
+        assert (evaluate(nodes, data)? == ALLOW) == (fd == 4)
+        data.put_u32_le(0, 16)
+        for cmd in [0xff01u32, 0xff02, 0xff03, 0xff05, 0xff0a] {
+            data.put_u32_le(24, cmd)
+            assert (evaluate(worker, data)? == ALLOW) == (fd == 2 && cmd == PIDFD_GET_CGROUP_NAMESPACE)
+            assert evaluate(guest, data)? == EPERM
+        }
+    }
+    data.put_u32_le(0, 272)
+    for kind in [0u32, 0x20000, 0x02000000, 0x04000000, 0x08000000, 0x10000000, 0x20000000, 0x40000000] {
+        data.put_u32_le(16, kind)
+        assert (evaluate(worker, data)? == ALLOW) == (kind == CGROUP_NAMESPACE)
+    }
+    for nr in [2u32, 41, 59, 101, 155, 165, 166, 257, 308, 430, 435, 437, 438] {
+        data.put_u32_le(0, nr)
+        assert evaluate(worker, data)? == EPERM
+    }
+}
