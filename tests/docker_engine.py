@@ -375,9 +375,12 @@ CHECKS = r"""
     test "$(docker exec "$task" /bin/busybox cat /sys/fs/cgroup/memory.max)" = 805306368
     docker exec "$task" /bin/busybox cat /sys/fs/cgroup/cpu.max | grep -Eq '^[1-9][0-9]* 100000$'
     echo 'Docker delegated limit checks passed'
+    pid=$(docker inspect --format '{{.State.Pid}}' "$task")
+    manager=$(awk '/^PPid:/ {print $2}' /proc/"$pid"/status)
+    test "$manager" -gt 0
+    test "$(awk '/^TracerPid:/ {print $2}' /proc/"$pid"/status)" = "$manager"
+    echo 'Docker default systrap checks passed'
     if [ "$(id -u)" = 0 ]; then
-        pid=$(docker inspect --format '{{.State.Pid}}' "$task")
-        manager=$(awk '/^PPid:/ {print $2}' /proc/"$pid"/status)
         launcher=
         decoder=
         for child in $(cat "/proc/$manager/task/$manager/children"); do

@@ -332,7 +332,7 @@ gid = {gid}
         pid = task("RUNNING")
         tracer = next(line.split()[1] for line in Path(f"/proc/{pid}/status").read_text().splitlines()
                       if line.startswith("TracerPid:"))
-        assert (int(tracer) > 0) == (os.environ["BVISOR_SHIM_PLATFORM"] in ("ptrace", "systrap")), tracer
+        assert (int(tracer) > 0) == (os.environ.get("BVISOR_SHIM_PLATFORM") != "notify"), tracer
         eventually(lambda: [name for name, _ in stream()] == ["create", "start"])
     with daemon():
         assert task("RUNNING") == pid
@@ -377,7 +377,7 @@ def main():
     parser.add_argument("--bin-dir", type=Path, help="directory containing containerd and ctr")
     parser.add_argument("--proxy", choices=["shared", "exclusive"])
     parser.add_argument("--private-writes", action="store_true", help="private writable root per task")
-    parser.add_argument("--platform", choices=["notify", "auto", "ptrace", "systrap"], default="notify")
+    parser.add_argument("--platform", choices=["notify", "auto", "ptrace", "systrap"])
     parser.add_argument("--sandboxes", action="store_true", help="exercise membership across two shims")
     parser.add_argument("--relay", action="store_true",
                         help="test a shared network relay and read-only netlink in the private test namespace")
@@ -385,7 +385,10 @@ def main():
                         help="import a local image through the selected snapshotter (default native)")
     parser.add_argument("--cgroup-root", type=Path, help="delegated cgroup v2 parent with CPU and memory controllers")
     args = parser.parse_args()
-    env = dict(os.environ, BVISOR_SHIM_PROXY=args.proxy or "", BVISOR_SHIM_PLATFORM=args.platform)
+    env = dict(os.environ, BVISOR_SHIM_PROXY=args.proxy or "")
+    env.pop("BVISOR_SHIM_PLATFORM", None)
+    if args.platform:
+        env["BVISOR_SHIM_PLATFORM"] = args.platform
     env["BVISOR_SHIM_SANDBOXES"] = "true" if args.sandboxes or args.relay else "false"
     env["BVISOR_SHIM_NETWORK"] = "sandbox" if args.relay else "none"
     env["BVISOR_SHIM_CNI_FORWARD"] = ""

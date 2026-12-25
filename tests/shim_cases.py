@@ -100,8 +100,10 @@ def gone(fd):
 def service(case, proxy, version=3, *, cgroup="", systemd=False, task="smoke", tenant="test", sandboxes=False,
             network="none", netlink="none", overlay="", shared_root=""):
     env = dict(os.environ, XDG_RUNTIME_DIR=str(case.dir), MAX_SHIM_VERSION=str(version),
-               BVISOR_SHIM_PROXY=proxy,
-               BVISOR_SHIM_PLATFORM=os.environ.get("RB_PLATFORM") or "notify")
+               BVISOR_SHIM_PROXY=proxy)
+    env.pop("BVISOR_SHIM_PLATFORM", None)
+    if os.environ.get("RB_PLATFORM"):
+        env["BVISOR_SHIM_PLATFORM"] = os.environ["RB_PLATFORM"]
     for key in ["TTRPC_ADDRESS", "BVISOR_SHIM_CGROUP_ROOT"]:
         env.pop(key, None)
     env["BVISOR_SHIM_CGROUP_ROOT"] = cgroup
@@ -448,7 +450,7 @@ def cpu_affinity(case, proxy):
 
 
 def platform(case, proxy):
-    traced = os.environ.get("RB_PLATFORM") in ("ptrace", "systrap")
+    traced = os.environ.get("RB_PLATFORM") != "notify"
     # The daemon selects the interception platform. The guest's environment
     # cannot override it. Check the syscall from inside a real shim task.
     spec = case.configure("python3", "-ISB", "-c", """

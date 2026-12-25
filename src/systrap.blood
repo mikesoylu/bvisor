@@ -1,9 +1,12 @@
 namespace bvisor
 
-// The two systrap modes use Linux seccomp trace events. No executable
-// trampoline, writable dispatch table or signal handler lives in the guest.
+// Systrap compiles pure decisions into the mandatory filter. The Blood
+// kernel handles the remaining requests via the notification listener.
+// Reserve register stops for clone3 translation and diagnostic slow mode.
 @derive(Copy)
 enum TrapPlatform { Notify, Ptrace, Systrap, SystrapSlow }
+
+fn default_platform() -> TrapPlatform { .Systrap }
 
 // The supported platforms are device-free. Validate runsc's selector
 // syntax without opening a file or making a host device available.
@@ -33,7 +36,8 @@ test "platform selectors preserve equals in paths and reject repeated names" {
 
 fn parse_backend(name: str) -> TrapPlatform fails { Error } {
     match name {
-        "notify" | "auto" => .Notify,
+        "auto" => default_platform(),
+        "notify" => .Notify,
         "ptrace" => .Ptrace,
         "systrap" => .Systrap,
         _ => fail Error { message: "expected --platform=notify, auto, ptrace or systrap" },
@@ -52,29 +56,32 @@ fn TrapPlatform.traced(p: TrapPlatform) -> bool { !(p is .Notify) }
 
 const TRACE_SCALAR: u32 = 0x7ff00000
 
-// Single source for the installed filter and the stop validator. Only
-// scalar requests that never access guest memory can use this path.
+// Never accept a credential register stop on a fast listener. Only slow
+// mode emits these events. No scalar stop accesses guest memory.
 fn TrapPlatform.scalar(p: TrapPlatform, nr: u32) -> bool {
     match nr {
-        105 | 106 | 113 | 114 | 117 | 119 | 122 | 123 => p is .Systrap || p is .SystrapSlow,
-        102 | 104 | 107 | 108 => p is .SystrapSlow,
+        102 | 104 | 105 | 106 | 107 | 108 | 113 | 114 | 117 | 119 | 122 | 123 => p is .SystrapSlow,
         _ => false,
     }
 }
 
 // In a single-ID namespace these setters can only succeed without a
 // credential change. A zero seccomp errno returns zero without invoking
-// Linux. Any other input takes the validated stop path, even if invalid.
-fn fixed_setter(nr: u32) -> bool {
+// Linux. setfsuid/setfsgid return the previous ID, which can only be
+// encoded this way when it is zero.
+fn fixed_setter(nr: u32, ids: (u32, u32)) -> bool {
     match nr {
         105 | 106 | 113 | 114 | 117 | 119 => true,
+        122 => ids.0 == 0,
+        123 => ids.1 == 0,
         _ => false,
     }
 }
 
-fn identity_filter(mut b: std.bytes.Bytes, nr: u32, config: FilterConfig) {
-    let trap = TRACE_SCALAR | nr
-    if config.backend is .Systrap && fixed_setter(nr) && config.fixed_ids is .Some(ids) {
+fn identity_filter(mut b: std.bytes.Bytes, nr: u32, ids: (u32, u32)) {
+    if nr == 122 || nr == 123 {
+        rule(mut b, nr, 0x50000)
+    } else {
         let id = if nr == 105 || nr == 113 || nr == 117 { ids.0 } else { ids.1 }
         let count = if nr <= 106 { 1u32 } else if nr <= 114 { 2u32 } else { 3u32 }
         let block = std.bytes.Bytes.new()
@@ -82,11 +89,11 @@ fn identity_filter(mut b: std.bytes.Bytes, nr: u32, config: FilterConfig) {
             insn(mut block, 0x20, 0, 0, 16 + i.to_u32() * 8)
             if count > 1 { insn(mut block, 0x15, 2, 0, 0xffffffff) }
             insn(mut block, 0x15, 1, 0, id)
-            ret(mut block, trap)
+            ret(mut block, 0x50016) // unmapped ID, EINVAL
         }
         ret(mut block, 0x50000) // SECCOMP_RET_ERRNO | 0
         guarded(mut b, nr, block)
-    } else { rule(mut b, nr, trap) }
+    }
 }
 
 test "the systrap ID fast path agrees with the stopped call" {
@@ -105,7 +112,7 @@ test "the systrap ID fast path agrees with the stopped call" {
                     data.put_u64_le(32, c)
                     let r = Request { fd: -1, id: 0, tid: 1, nr, a, b, c }
                     let result = identity_call(r, 41, 42)
-                    let expected = if result.0 == 0 && result.1 == 0 { 0x50000u32 } else { TRACE_SCALAR | nr }
+                    let expected = if result.0 == 0 { 0x50000u32 | result.1 } else { NOTIFY }
                     assert evaluate(program, data)? == expected
                     assert evaluate(slow, data)? == (TRACE_SCALAR | nr)
                 }
@@ -138,13 +145,52 @@ test "systrap replaces only the selected scalar identity calls" {
         match nr {
             105 | 106 | 113 | 114 | 117 | 119 | 122 | 123 => {
                 assert base == NOTIFY
-                assert a == (TRACE_SCALAR | nr) && b == a
+                assert a == NOTIFY && b == (TRACE_SCALAR | nr)
             },
             102 | 104 | 107 | 108 => {
                 assert base == ALLOW && a == base
                 assert b == (TRACE_SCALAR | nr)
             },
             _ => { assert base == a && b == a },
+        }
+    }
+}
+
+test "standalone and Docker share systrap process and isolation gates" {
+    assert default_platform() is .Systrap && parse_backend("auto")? is .Systrap
+    for docker in [false, true] {
+        let policy = workload_filter(FilterConfig { backend: default_platform(), docker, guest_fuse: true,
+            native_sockets: true, fixed_ids: .Some((0, 0)) })
+        let data = std.bytes.Bytes.zeroed(64)
+        data.put_u32_le(4, 0xc000003e)
+        for nr in [105u32, 106, 113, 114, 117, 119, 122, 123] {
+            data.put_u32_le(0, nr)
+            assert evaluate(policy, data)? == (if docker { ALLOW } else { 0x50000u32 })
+        }
+        for nr in [101u32, 298, 321, 323] {
+            data.put_u32_le(0, nr)
+            assert evaluate(policy, data)? == EPERM
+        }
+        for nr in [46u32, 165, 166, 307, 310, 311, 438] {
+            data.put_u32_le(0, nr)
+            assert evaluate(policy, data)? == NOTIFY
+        }
+        data.put_u32_le(0, 435)
+        assert evaluate(policy, data)? == TRACE_CLONE3
+        data.put_u32_le(0, 56)
+        for flags in [0x10000011u64, 0x100000011, 0x1007d0f00] {
+            data.put_u64_le(16, flags)
+            assert evaluate(policy, data)? == EPERM
+        }
+        for pid in [0u64, 1, 42, 0xffffffff] {
+            data.put_u64_le(16, pid)
+            data.put_u32_le(0, 203)
+            assert evaluate(policy, data)? == (if pid == 0 { ALLOW } else { NOTIFY })
+            data.put_u32_le(0, 302)
+            for pointer in [0u64, 4, 0x100000000, 0xffffffffffffffff] {
+                data.put_u64_le(32, pointer)
+                assert evaluate(policy, data)? == (if pid == 0 || pointer == 0 { ALLOW } else { NOTIFY })
+            }
         }
     }
 }

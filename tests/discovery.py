@@ -24,7 +24,8 @@ def reports():
     assert version.startswith("runb version ") and "(bvisor)\nbuild: " in version
     assert invoke("shim", "-v").startswith("io.containerd.bvisor.v1 ")
     assert invoke("help", "platforms").splitlines() == ["notify", "ptrace", "systrap"]
-    for flags in ([], ["--iouring", "--landlock=enabled"], ["--platform=ptrace"],
+    for flags in ([], ["--platform=auto"], ["--platform=notify"],
+                  ["--iouring", "--landlock=enabled"], ["--platform=ptrace"],
                   ["--platform=systrap"], ["--platform=systrap", "--systrap-disable-fast-path"]):
         args = [*flags, "help", "syscalls"]
         table = invoke(*args).splitlines()
@@ -58,9 +59,12 @@ def reports():
         assert entries["427"][1] == ("supervisor" if "--iouring" in flags else "ENOSYS")
         assert entries["89"] == ("readlink", "supervisor")
         assert entries["267"] == ("readlinkat", "supervisor")
-        platform = next((f.split("=")[1] for f in flags if f.startswith("--platform=")), "notify")
+        platform = next((f.split("=")[1] for f in flags if f.startswith("--platform=")), "auto")
+        if platform == "auto":
+            platform = "systrap"
         assert entries["435"][1] == ("ENOSYS" if platform == "notify" else "ptrace")
-        assert entries["105"][1] == ("systrap" if platform == "systrap" else "supervisor")
+        expected = "conditional" if platform == "systrap" else "supervisor"
+        assert entries["105"][1] == ("systrap" if "--systrap-disable-fast-path" in flags else expected)
         assert entries["102"][1] == ("systrap" if "--systrap-disable-fast-path" in flags else "Linux")
         info = json.loads(invoke(*flags, "features"))
         assert info["annotations"]["bvisor.platform"] == platform

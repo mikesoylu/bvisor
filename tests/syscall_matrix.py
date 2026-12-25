@@ -63,23 +63,24 @@ def check_docs(runtime, reference):
     for action, count in policy.items():
         if f"| {action} | {count} |" not in security:
             raise ValueError(f"SECURITY.md should report {count} for {action}")
-    conditional = next(line for line in security.splitlines() if line.startswith("| conditional |"))
+    conditional = next(line for line in security.splitlines() if line.startswith("Conditional calls include "))
     for row in base:
         if row["action"] == "conditional" and not re.search(r"\b" + re.escape(row["name"]) + r"\b", conditional):
             raise ValueError(f"SECURITY.md is missing conditional syscall {row['name']}")
     for status in sorted({row["support"] for row in base}):
         counts = Counter(r["action"] for r in base if r["support"] == status)
-        numbers = [counts[action] for action in ACTIONS if action not in ("ptrace", "systrap")]
+        numbers = [counts[action] for action in ACTIONS if action != "systrap"]
+        assert sum(numbers) == sum(counts.values())
         line = "| " + " | ".join([status.capitalize(), *map(str, numbers), str(sum(numbers))]) + " |"
         if line not in compat:
             raise ValueError(f"COMPATIBILITY.md expected row {line}")
     default = len(gaps(base))
     optional = len(gaps(inventory(runtime, reference, optional=True)))
-    traced = len(gaps(inventory(runtime, reference, optional=True, ptrace=True)))
+    locked = len(gaps(inventory(runtime, reference, optional=True, mlock=True)))
     for doc, claims in (
-        (architecture, (f"{default} syscalls blocked by default", f"lists {optional}.", f"leaves {traced}.")),
+        (architecture, (f"{default} syscalls blocked by default", f"lists {optional}.", f"leaves {locked}.")),
         (compat, (f"{default} calls with full or partial reference support", f"leaving {optional} denied calls",
-                  f"has {traced} denied calls")),
+                  f"has {locked} denied calls")),
     ):
         for claim in claims:
             if claim not in doc:
@@ -92,8 +93,8 @@ def main():
     p.add_argument("--runsc", default="runsc")
     p.add_argument("--optional", action="store_true", help="enable guest Landlock and io_uring in bvisor")
     platform = p.add_mutually_exclusive_group()
-    platform.add_argument("--ptrace", action="store_true", help="enable clone3 translation in bvisor")
-    platform.add_argument("--systrap", action="store_true", help="enable scalar identity traps and clone3")
+    platform.add_argument("--ptrace", action="store_true", help="select ptrace without inline ID handling")
+    platform.add_argument("--systrap", action="store_true", help="select the default systrap platform explicitly")
     p.add_argument("--allow-mlock", action="store_true", help="show eligible guest memory locking rules")
     p.add_argument("--json", action="store_true", help="emit all rows as JSON")
     p.add_argument("--gaps", action="store_true", help="list denied calls with full or partial reference support")

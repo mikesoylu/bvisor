@@ -551,7 +551,7 @@ def main():
     parser.add_argument("--cni-dir", type=Path, help="directory containing loopback, ptp and static CNI plugins")
     parser.add_argument("--dual-stack", action="store_true", help="also assign IPv6 and test a ULA resolver")
     parser.add_argument("--ingress", action="store_true", help="test annotation-selected pod IP listeners")
-    parser.add_argument("--platform", choices=["notify", "ptrace", "systrap"], default="notify")
+    parser.add_argument("--platform", choices=["auto", "notify", "ptrace", "systrap"], default="auto")
     parser.add_argument("--proxy", choices=["shared", "exclusive"], default="")
     parser.add_argument("--private-writes", action="store_true", help="private writable image and generated files")
     parser.add_argument("--snapshotter", choices=["native", "overlayfs"], default="native")

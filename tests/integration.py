@@ -24,7 +24,7 @@ PROXY = os.environ.get("RB_PROXY", "")
 PLATFORM = os.environ.get("RB_PLATFORM", "")
 if PLATFORM not in ("", "notify", "ptrace", "systrap", "auto"):
     raise ValueError("RB_PLATFORM must be notify, ptrace, systrap or auto")
-TRACED = PLATFORM in ("ptrace", "systrap")
+TRACED = PLATFORM != "notify"
 if PROXY not in ("", "shared", "exclusive"):
     raise ValueError("RB_PROXY must be shared or exclusive")
 
@@ -17284,6 +17284,7 @@ time.sleep(30)
             return dict(row.split(":", 1) for row in rows)
 
         supervisor = int(status(guest)["PPid"])
+        self.assertEqual(int(status(guest)["TracerPid"]), supervisor if TRACED else 0)
         children = Path(f"/proc/{supervisor}/task/{supervisor}/children").read_text().split()
         launcher, = [int(pid) for pid in children if status(pid)["Name"].strip() == "rb-exec"]
         for pid, expected in ((supervisor, 0x80020), (launcher, 0x200120)):
@@ -17551,6 +17552,44 @@ assert os.waitpid(-1, 0)[1] == 0
         self.launch()
         for opts in ([], ["--new-pidns"]):
             self.call("exec", *opts, "test", "python3", "-c", protected)
+
+    def test_self_process_controls(self):
+        script = """
+import errno, os, resource, threading, concurrent.futures
+def check():
+    for target in (0, os.getpid(), threading.get_native_id()):
+        limit = resource.getrlimit(resource.RLIMIT_NOFILE)
+        assert resource.prlimit(target, resource.RLIMIT_NOFILE, limit) == limit
+        os.sched_setaffinity(target, os.sched_getaffinity(0))
+check()
+with concurrent.futures.ThreadPoolExecutor(1) as pool:
+    pool.submit(check).result()
+r, w = os.pipe()
+child = os.fork()
+if child == 0:
+    os.close(w)
+    os.read(r, 1)
+    os._exit(0)
+os.close(r)
+try:
+    limit = resource.prlimit(child, resource.RLIMIT_NOFILE)
+    for op in (lambda: resource.prlimit(child, resource.RLIMIT_NOFILE, limit),
+               lambda: os.sched_setaffinity(child, os.sched_getaffinity(0))):
+        try:
+            op()
+        except PermissionError as e:
+            assert e.errno == errno.EPERM
+        else:
+            raise AssertionError('accepted an external process selector')
+finally:
+    os.close(w)
+    assert os.waitpid(child, 0) == (child, 0)
+"""
+        self.call("do", "python3", "-ISB", "-c", script)
+        self.configure("sleep", "30")
+        self.launch()
+        for opts in ([], ["--new-pidns"]):
+            self.call("exec", *opts, "test", "python3", "-ISB", "-c", script)
 
     def test_self_memory_transfers(self):
         script = """
@@ -24102,7 +24141,15 @@ os.rmdir(path)
         shim = self.dir / "containerd-shim-runb-v1"
         shim.symlink_to(BIN)
         self.assertEqual(subprocess.check_output([shim, "-v"], text=True), "io.containerd.runb.v1 0.1.0\n")
-        self.assertIn(b"io.containerd.runb.v1", subprocess.check_output([shim, "-info"]))
+        for selection in (None, "auto", "systrap", "notify", "ptrace"):
+            env = os.environ.copy()
+            env.pop("BVISOR_SHIM_PLATFORM", None)
+            if selection:
+                env["BVISOR_SHIM_PLATFORM"] = selection
+            info = subprocess.check_output([shim, "-info"], env=env)
+            self.assertIn(b"io.containerd.runb.v1", info)
+            platform = "systrap" if selection in (None, "auto") else selection
+            self.assertIn(f'"bvisor.platform":"{platform}"'.encode(), info)
         for ns, task in (("default", "a" * 64), ("moby", "short"), ("moby", "z" * 64)):
             bad = subprocess.run([shim, "-namespace", ns, "-id", task, "start"],
                                  capture_output=True, text=True, timeout=5)

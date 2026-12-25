@@ -70,7 +70,7 @@ def main():
     parser.add_argument("--threads", type=int, default=64)
     parser.add_argument("--loops", type=int, default=1000)
     parser.add_argument("--runs", type=int, default=9)
-    parser.add_argument("--platform", choices=("notify", "ptrace", "systrap"), default="notify")
+    parser.add_argument("--platform", choices=("auto", "notify", "ptrace", "systrap"), default="auto")
     args = parser.parse_args()
     if not 1 <= args.threads <= 128 or min(args.runs, args.loops) < 1:
         parser.error("use 1 to 128 threads and positive loops and runs")
