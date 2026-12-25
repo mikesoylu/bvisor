@@ -55,7 +55,9 @@ The inner Docker bridge can route IPv4 TCP and UDP through the sandbox relay. In
 
 Docker's `--hostname` follows the container's UTS namespace, including during `docker exec`. Blood stores the hostname and domain name and answers `uname` and the corresponding proc file lookups. Linux still provides namespace handles. After the last member leaves, Blood retains the 64 most recently vacated name records for processes that rejoin through saved handles. Rejoining an older empty namespace starts with the system guest's names.
 
-Blood handles filesystem contexts for tmpfs, mqueue and cgroup2. It supports attaching and moving mounts, adding mount restrictions and unmounting by name. The [mount workers](SECURITY.md#rootless-system-containers) reject propagation changes through the new mount API, ID mapping, forced unmount and expiry. Unmount by the real mount point. The final component cannot be a symlink.
+Blood handles filesystem contexts for tmpfs, mqueue and cgroup2. It supports bind mounts, moves, additive bind remounts and ordinary or lazy unmounts. Use a real mount point for unmounting. The final component cannot be a symlink. Set propagation through legacy `mount` with one mode at a time. The [mount workers](SECURITY.md#rootless-system-containers) reject filesystem reconfiguration, ID mapping, forced unmount and expiry.
+
+For `pivot_root`, first create a private mount namespace. Use the new root itself or one directory immediately below it as the old root's destination. The runtime blocks root switches in the system's original mount namespace.
 
 ## Stop and inspect
 

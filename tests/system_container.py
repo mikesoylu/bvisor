@@ -49,7 +49,7 @@ def check_helpers(pid):
                   if line.startswith("PPid:"))
     expected = {"rb-route": 0x1000, "rb-sysctl": 0x201000,
                 "rb-fsctx": 0x200000, "rb-mntattr": 0x240000, "rb-move": 0x240000,
-                "rb-umount": 0x240000}
+                "rb-umount": 0x240000, "rb-pivot": 0x240000}
     children = Path(f"/proc/{parent}/task/{parent}/children").read_text().split()
     for child in children:
         try:
@@ -97,7 +97,7 @@ def exercise(binary, rootfs, base, online):
     log = base / "boot.log"
     try:
         with log.open("w") as output:
-            run(*system, "--strace", "--strace-syscalls=fsopen,fsconfig,move_mount,mount_setattr,umount2",
+            run(*system, "--strace", "--strace-syscalls=fsopen,fsconfig,move_mount,mount_setattr,mount,umount2,pivot_root",
                 "run", "--detach", "--bundle", bundle, name, stderr=output)
         shell('timeout 30 sh -c "until test -S /run/systemd/private; do sleep 0.1; done"')
         assert guest("systemctl", "is-system-running", "--wait") == "running"
@@ -145,7 +145,12 @@ def exercise(binary, rootfs, base, online):
                     my ($nr, @args) = @_;
                     die "unexpected success for syscall $nr\n" if syscall($nr, @args) >= 0;
                 }
+                my $dot = ".";
+                die "initial namespace must be pinned" if syscall(155, $dot, $dot) >= 0 || $! != 1;
                 call(272, 0x20000); # private mount namespace
+                deny(155, ".", "../old");
+                call(165, 0, "/", 0, 0x44000, 0); # MS_PRIVATE | MS_REC
+                deny(165, 0, "/", 0, 0xc0000, 0); # multiple propagation modes
                 deny(430, "sysfs", 1);
                 my $fs = call(430, "tmpfs", 1);
                 deny(431, $fs, 5, "fd", 0, 1);
@@ -200,12 +205,52 @@ def exercise(binary, rootfs, base, online):
                 close $f;
                 call(166, $path, 0);
                 die "regular unmount failed" if -f "$path/regular";
+                mkdir($other, 0700) or die $!;
+                my $source = "$path-src";
+                mkdir($source, 0700) or die $!;
+                open($f, ">", "$source/marker") or die $!;
+                close $f;
+                my $ref = call(257, -100, $source, 0x280000, 0);
+                deny(165, "/proc/self/fd/$ref/..", $path, 0, 0x1000, 0);
+                deny(165, "/proc/2147483647/ns/net", $path, 0, 0x1000, 0);
+                call(165, "/proc/self/fd/$ref", $path, 0, 0x5000, 0);
+                die "missing bind" unless -f "$path/marker";
+                call(165, $path, $other, 0, 0x2000, 0);
+                die "bad legacy move" if -f "$path/marker" || ! -f "$other/marker";
+                call(165, 0, $other, 0, 0x1021, 0); # bind remount, read only
+                die "bind remained writable" if open($f, ">", "$other/block") || $! != 30;
+                open($f, ">", "$source/marker") or die "changed source";
+                close $f;
+                call(166, $other, 0);
+                unlink("$source/marker") or die $!;
+                rmdir($source) or die $!;
+                rmdir($other) or die $!;
+                rmdir($path) or die $!;
+                # Fork into an independent namespace and pivot to a small
+                # private root. Only this child should see the new /.
+                $child = fork();
+                die $! unless defined $child;
+                if (!$child) {
+                    call(272, 0x20000);
+                    mkdir($path, 0700) or die $!;
+                    call(165, "tmpfs", $path, "tmpfs", 6, "size=128k");
+                    chdir($path) or die $!;
+                    mkdir("old", 0700) or die $!;
+                    call(155, ".", "old");
+                    chdir("/") or die $!;
+                    die "wrong root" if -d "/etc" || ! -d "/old/etc";
+                    call(166, "/old", 2);
+                    die "old root still attached" if -d "/old/etc";
+                    exit 0;
+                }
+                die "pivot failed" if waitpid($child, 0) != $child || $? != 0 || ! -d "/etc";
                 rmdir($path) or die $!;
             """)
         trace = log.read_text()
-        for operation in ("fsopen", "fsconfig", "move_mount", "mount_setattr", "umount2"):
-            assert f"name={operation}" in trace, trace
-        print("Private tmpfs, mount moves, mount attributes, unmounts and rejected configurations passed.")
+        names = {word for word in trace.split() if word.startswith("name=")}
+        for operation in ("fsopen", "fsconfig", "move_mount", "mount_setattr", "mount", "umount2", "pivot_root"):
+            assert f"name={operation}" in names, trace
+        print("Private tmpfs, bind, move, remount, unmount, pivot and rejection checks passed.")
         state = json.loads(run(*cmd, "state", name))
         pid = state["pid"]
         check_identity(pid, "systemd", 1)
