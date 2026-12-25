@@ -1,0 +1,116 @@
+namespace bvisor
+
+// Forked outside the workload PID namespace. Bootstrap is a single
+// descriptor handoff, before the first workload instruction. The
+// launcher receives only its own channel, the staged mount and PID
+// namespaces and, when applicable, the delegated device cgroup.
+fn start_launcher(null: i32, root: str, c: Config, group: str, docker: bool, inherited: HostFiles,
+    program: GuestFilters, policy: FilterConfig, thp: u32, budget: MemlockBudget, cpus: std.bytes.Bytes)
+    -> Broker needs { Linux } fails { std.os.Errno } {
+    let pair = socket_pair()?
+    errdefer close(pair.0)
+    errdefer close(pair.1)
+    let pid = Linux.fork()?
+    if pid == 0 {
+        try {
+            let device = join_launcher(pair.1, null, c, docker, policy)?
+            // The temporary createRuntime affinity applies only to init.
+            // Use the caller's original mask for exec requests without
+            // an explicit execRuntime or execContainer override.
+            if !cpus.is_empty() {
+                let original = cpus.clone()
+                set_self_cpus(mut original)?
+            }
+            send(3, "+")?
+            while true {
+                let msg = receive_fds(3, MAX_REQUEST)?
+                if msg.body.is_empty() { break }
+                defer close_all(msg.fds)
+                let r = std.json.decode<Control>(msg.body)?
+                ensure(r.op == "exec" && msg.fds.len() == 3 + r.targets.len(), "invalid exec packet")?
+                let p = exec_process(c.process, r, docker)?
+                budget.exec_limit(mut p)?
+                let files = Files { inherited, new_pidns: r.new_pidns, docker, device_dir: device,
+                    thp_disable: thp, fds: msg.fds.clone(), targets: r.targets.clone(), exec_path: r.exec_path.clone() }
+                let task = try { spawn_task(root, c, p, group, files, program)? } catch {
+                    Error { message } => { send(3, message)?; continue },
+                    std.os.Errno { code } => { send(3, "exec setup failed (errno $code)")?; continue },
+                }
+                defer release(task)
+                let fds: Vec<i32> = [task.pidfd, task.gate]
+                if task.console >= 0 { fds.push(task.console) }
+                send_fds(3, "+", fds)?
+            }
+        } catch {
+            std.os.Errno { code } => worker_exit(code),
+            Error { .. } | std.Malformed { .. } | std.json.Bad { .. } => worker_exit(1),
+        }
+        worker_exit(0)
+    }
+    close(pair.1)
+    Broker { pid, channel: pair.0 }
+}
+
+priv fn join_launcher(channel: i32, null: i32, c: Config, docker: bool, policy: FilterConfig)
+    -> i32 needs { Linux } fails { std.os.Errno, Error } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let _ = Linux.prctl(15, c"rb-exec".as_ptr(), 0, 0, 0)?
+    // An ancestor device cgroup can forbid opening /dev/null here.
+    // Use the supervisor's reserved handle only for launcher stdio.
+    for i in 0..3 { let _ = Linux.dup(null, i.to_i32())? }
+    let _ = Linux.dup(channel, 3)?
+    let _ = Linux.close_range(4, 0xffffffff, 0)?
+    let msg = receive_binary_fds(3, 1)?
+    ensure(msg.body.len() == 1 && msg.body.byte(0) == 43 && (msg.fds.len() == 3 || msg.fds.len() == 4),
+        "bad launcher setup")?
+    let _ = Linux.setns(msg.fds[0], 0x20000)?
+    let _ = Linux.setns(msg.fds[1], 0x20000000)?
+    let _ = Linux.chdir(c"/")?
+    let root = open("/", O_PATH | DIRECTORY | NOFOLLOW, 0)?
+    ensure(same_namespace(root, msg.fds[2])?, "launcher root mismatch")?
+    close(root)
+    close(msg.fds[0])
+    close(msg.fds[1])
+    close(msg.fds[2])
+    let permitted = if docker { LAUNCH_CAPS | DOCKER_SETUP_CAPS | docker_caps(c.process) } else { LAUNCH_CAPS }
+    let bound = if docker { docker_caps(c.process) } else { 0u32 }
+    for cap in 0..(LAST_CAPABILITY + 1) {
+        if (bound.to_u64() & (1u64 << cap.to_u32())) == 0 { let _ = Linux.prctl(24, cap, 0, 0, 0)? }
+    }
+    let _ = Linux.caps([0x20080522, 0], [LAUNCH_CAPS, permitted, 0, 0, 0, 0])?
+    confine_launcher(policy)?
+    if msg.fds.len() == 4 { msg.fds[3] } else { -1 }
+}
+
+fn activate_launcher(launcher: Broker, device: i32) needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
+    let mounts = open("/proc/self/ns/mnt", 0, 0)?
+    defer close(mounts)
+    let children = open("/proc/self/ns/pid_for_children", 0, 0)?
+    defer close(children)
+    let root = open("/", O_PATH | DIRECTORY | NOFOLLOW, 0)?
+    defer close(root)
+    let fds: Vec<i32> = [mounts, children, root]
+    if device >= 0 { fds.push(device) }
+    send_fds(launcher.channel, "+", fds)?
+    ensure(readable(launcher.channel, 5000) && recv(launcher.channel)? == "+", "cannot initialize exec launcher")?
+}
+
+fn launch_exec(channel: i32, request: Control, fds: Vec<i32>) -> Task
+    needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
+    let body = std.json.encode(request)
+    ensure(body.len() <= MAX_REQUEST, "exec packet too large")?
+    send_fds(channel, body, fds)?
+    if !readable(channel, 5000) {
+        let _ = Linux.shutdown(channel, 2)
+        fail Error { message: "exec launcher timed out" }
+    }
+    let reply = receive_fds(channel, 4096)?
+    errdefer close_all(reply.fds)
+    ensure(reply.body == "+" && (reply.fds.len() == 2 || reply.fds.len() == 3),
+        if reply.body.is_empty() { "exec launcher exited" } else { reply.body.clone() })?
+    let pid = host_pidfd(reply.fds[0])?
+    ensure(pid > 1, "missing exec process")?
+    Task { pid, runner: pid, pidfd: reply.fds[0], gate: reply.fds[1], notify: -1,
+        console: if reply.fds.len() == 3 { reply.fds[2] } else { -1 } }
+}

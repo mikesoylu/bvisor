@@ -378,6 +378,32 @@ CHECKS = r"""
     if [ "$(id -u)" = 0 ]; then
         pid=$(docker inspect --format '{{.State.Pid}}' "$task")
         manager=$(awk '/^PPid:/ {print $2}' /proc/"$pid"/status)
+        launcher=
+        decoder=
+        for child in $(cat "/proc/$manager/task/$manager/children"); do
+            case "$(cat "/proc/$child/comm")" in
+                rb-exec) launcher=$child ;;
+                rb-fuse-parser) decoder=$child ;;
+            esac
+        done
+        test -n "$launcher"
+        test -n "$decoder"
+        for field in CapInh CapEff CapPrm CapAmb CapBnd; do
+            grep -q "^$field:.*0000000000000000$" "/proc/$decoder/status"
+        done
+        for helper in "$manager" "$launcher" "$decoder"; do
+            grep -q '^NoNewPrivs:.*1$' "/proc/$helper/status"
+            grep -q '^Seccomp:.*2$' "/proc/$helper/status"
+        done
+        for field in CapEff CapPrm; do
+            grep -q "^$field:.*0000000000080020$" "/proc/$manager/status"
+        done
+        grep -q '^CapBnd:.*0000000000000000$' "/proc/$manager/status"
+        grep -q '^CapEff:.*0000000000200120$' "/proc/$launcher/status"
+        grep -q '^CapPrm:.*00000000002005fb$' "/proc/$launcher/status"
+        grep -q '^CapBnd:.*00000000000004fb$' "/proc/$launcher/status"
+        test "/proc/$manager/root" -ef "/proc/$launcher/root"
+        echo 'Docker supervisor privilege checks passed'
         top=/proc/$manager/root
         test -r "$top/proc/self/status"
         test -c "$top/dev/null"

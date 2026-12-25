@@ -17259,7 +17259,7 @@ time.sleep(30)
         supervisor = int(next(row.split()[1] for row in status if row.startswith("PPid:")))
         children = Path(f"/proc/{supervisor}/task/{supervisor}/children").read_text().split()
         workers = [int(pid) for pid in children if int(pid) != guest and
-                   Path(f"/proc/{pid}/comm").read_text().strip() != "rb-fuse-parser" and
+                   Path(f"/proc/{pid}/comm").read_text().strip() not in ("rb-fuse-parser", "rb-exec") and
                    (Path(f"/proc/{pid}/comm").read_text().strip() == "rb-completion") == completion]
         self.assertEqual(len(workers), 1)
         worker = os.pidfd_open(workers[0])
@@ -17274,6 +17274,39 @@ time.sleep(30)
         self.assertEqual(json.loads(self.call("wait", "test"))["exitStatus"], 137)
         self.assertEqual(self.state("test")["status"], "stopped")
 
+    def test_supervisor_authority(self):
+        self.configure("sleep", "30")
+        self.launch()
+        guest = self.state("test")["pid"]
+
+        def status(pid):
+            rows = Path(f"/proc/{pid}/status").read_text().splitlines()
+            return dict(row.split(":", 1) for row in rows)
+
+        supervisor = int(status(guest)["PPid"])
+        children = Path(f"/proc/{supervisor}/task/{supervisor}/children").read_text().split()
+        launcher, = [int(pid) for pid in children if status(pid)["Name"].strip() == "rb-exec"]
+        for pid, expected in ((supervisor, 0x80020), (launcher, 0x200120)):
+            fields = status(pid)
+            for key in ("CapPrm", "CapEff"):
+                self.assertEqual(int(fields[key], 16), expected, key)
+            for key in ("CapInh", "CapBnd", "CapAmb"):
+                self.assertEqual(int(fields[key], 16), 0, key)
+            self.assertEqual(int(fields["Seccomp"]), 2)
+            self.assertEqual(int(fields["NoNewPrivs"]), 1)
+        self.assertEqual(self.call("exec", "test", "echo", "ok"), "ok\n")
+        worker = os.pidfd_open(launcher)
+        try:
+            signal.pidfd_send_signal(worker, signal.SIGKILL)
+            self.assertTrue(select.select([worker], [], [], 3)[0])
+        finally:
+            os.close(worker)
+        # Failure cannot cause the dispatcher to fall back to local exec.
+        self.call("exec", "test", "true", code=1)
+        self.assertEqual(self.state("test")["status"], "running")
+        self.call("kill", "test", "SIGKILL")
+        self.assertEqual(json.loads(self.call("wait", "test"))["exitStatus"], 137)
+
     def test_host_fdlimit(self):
         self.configure("sleep", "30")
         self.call("--fdlimit=0", "run", "-b", self.bundle, "invalid", code=1)
@@ -17285,7 +17318,7 @@ time.sleep(30)
         supervisor = int(next(row.split()[1] for row in status if row.startswith("PPid:")))
         children = Path(f"/proc/{supervisor}/task/{supervisor}/children").read_text().split()
         workers = [int(pid) for pid in children if int(pid) != guest]
-        self.assertEqual(len(workers), 3)
+        self.assertEqual(len(workers), 4)
 
         def soft(pid):
             rows = Path(f"/proc/{pid}/limits").read_text().splitlines()

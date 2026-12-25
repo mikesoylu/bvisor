@@ -5,7 +5,7 @@ const WAIT_PROCESS: i32 = -1
 const WAIT_FS: i32 = -2
 
 struct Supervisor {
-    device_dir: i32 = -1
+    launcher: i32 = -1
     diagnostics: Diagnostics = Diagnostics {}
     watchdog: i32 = -1
     checkpoint_network: NetworkCheckpoint = NetworkCheckpoint {}
@@ -27,8 +27,6 @@ struct Supervisor {
     config: Config
     kernel: Kernel
     listener: i32
-    filter: GuestFilters
-    inherited: HostFiles
     tasks: Vec<Task>
     // A filter remains attached to every fork descendant, even after the
     // process that installed it exits. POLLHUP ends the filter's lifetime.
@@ -218,12 +216,9 @@ fn handle(mut s: Supervisor, fd: i32, r: Control, fds: Vec<i32>) -> bool
             let p = exec_process(s.config.process, r, s.shim_docker)?
             s.memlock.exec_limit(mut p)?
             s.tracer.only_init = false
-            let files = Files { inherited: s.inherited, new_pidns: r.new_pidns,
-                docker: s.shim_docker,
-                device_dir: s.device_dir, thp_disable: s.kernel.thp_disable,
-                fds: fds.clone(), launch_mask: s.tracer.mask.clone(),
+            let files = Files { new_pidns: r.new_pidns, docker: s.shim_docker, fds: fds.clone(),
                 targets: r.targets.clone(), exec_path: r.exec_path.clone(), trace_nested: s.tracer.signals >= 0 }
-            let t = spawn_task("${s.dir}/fs", s.config, p, s.group, files, s.filter)?
+            let t = launch_exec(s.launcher, r, fds)?
             errdefer { terminate(t.runner); release(t) }
             if files.docker && p.terminal { provision_console("${s.dir}/fs", s.kernel.devpts, t, files, p.consoleSize)? }
             ready_task(mut t, s.config, files)?
@@ -886,7 +881,6 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     let timer = sampler.timer
     defer stop_broker(writer)
     defer close(timer)
-    let _ = Linux.unshare(0x20000000)? // first child becomes the container init
     for mask in c.linux.maskedPaths { kernel.masks.push(std.path.normalize(mask)) }
     for mount in c.mounts {
         if mount.r#type == "cgroup" || mount.r#type == "cgroup2" {
@@ -937,6 +931,13 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         netlink_uevent: o.netlink_uevent,
         setup: if resume.stack.is_some() { resume.setup } else { 0 } }
     filter.base = workload_filter(policy)
+    let launcher = start_launcher(null, root, config, group, o.shim_docker,
+        host_limits, filter, policy, kernel.thp_disable, memlock, o.inherited_cpus)?
+    defer stop_broker(launcher)
+    if o.netlink_diag { hide_channel(mut kernel.routes, launcher.channel)? }
+    let _ = Linux.unshare(0x20000000)? // first child becomes the container init
+    if kernel.proc && kernel.proc_tree < 0 { kernel.proc_tree = build_proc_tree(kernel) ?? -1 }
+    kernel.queue_root = queue_tree() ?? -2
     let state = State { id: id.clone(), status: "creating", pid: 0, bundle: o.bundle.clone(), annotations: c.annotations.clone() }
     let files = Files {
         docker: o.shim_docker,
@@ -1050,13 +1051,12 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     try { supervisor_root(dir, group)? } catch {
         std.os.Errno { code } => fail Error { message: "cannot isolate supervisor filesystem (errno $code)" },
     }
-    // Retain KILL, SETPCAP, SYS_PTRACE and SYS_ADMIN in the private
-    // user namespace for exec setup and supervision. In particular the
-    // supervisor has no DAC override when opening ordinary guest files.
-    // Docker exec stubs can install only the container's requested
-    // capabilities and identities in its private user namespace.
-    let permitted = if o.shim_docker { SUPERVISOR_CAPS | DOCKER_SETUP_CAPS | docker_caps(c.process) } else { SUPERVISOR_CAPS }
-    let _ = Linux.caps([0x20080522, 0], [SUPERVISOR_CAPS, permitted, 0, 0, 0, 0])?
+    activate_launcher(launcher, guard.dir)?
+    // The dispatcher never needs to mount, change identities, or start
+    // another task. Keep only task supervision in the private userns.
+    let _ = Linux.prctl(28, 3, 0, 0, 0)?
+    for cap in 0..(LAST_CAPABILITY + 1) { let _ = Linux.prctl(24, cap, 0, 0, 0)? }
+    let _ = Linux.caps([0x20080522, 0], [SUPERVISOR_CAPS, SUPERVISOR_CAPS, 0, 0, 0, 0])?
     let _ = Linux.prctl(4, 0, 0, 0, 0)? // PR_SET_DUMPABLE
     if o.directfs && c.root.readonly && c.root.path != "/" {
         kernel.root_fd = open(root, O_PATH | DIRECTORY | NOFOLLOW, 0)?
@@ -1113,7 +1113,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     let profile_timer = lifetime.timer
     defer close(profile_timer)
     let mutator = Supervisor {
-        device_dir: guard.dir,
+        launcher: launcher.channel,
         lifetime,
         diagnostics,
         watchdog: watchdog.channel,
@@ -1127,12 +1127,12 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         check_memory: limits.check_memory ?? false, memlock,
         shim_group: o.shim_group.clone(), shim_sandboxes: o.shim_sandboxes, shim_docker: o.shim_docker, pod_memory,
         tracer,
-        dir: dir.clone(), group: group.clone(), record: rec, config, kernel, listener, filter, owners,
+        dir: dir.clone(), group: group.clone(), record: rec, config, kernel, listener, owners,
         pending_resume: if deferred { .Some(resume) } else { .None }, ports,
         packet_writer: capture.channel,
         link_stats: o.sandbox_network && !net.is_empty() && (!o.network_proxy.is_empty() || !o.passt.is_empty() || net.len() > 1 || o.gro || o.checksums.size() != 0),
         worker, worker_net, worker_scope: scope, relays: net.clone(),
-        inherited: host_limits, proxy_pidfd: proxy.channel, mounts, tasks: [task], listeners, final_metrics: o.metrics_fd, coverage_fd: o.coverage_fd,
+        proxy_pidfd: proxy.channel, mounts, tasks: [task], listeners, final_metrics: o.metrics_fd, coverage_fd: o.coverage_fd,
     }
     if watchdog.channel >= 0 {
         ensure(Linux.send(watchdog.channel, [1], 0x4000)? == 1, "watchdog activation failed")?
