@@ -53,6 +53,8 @@ Use `--system` only on `spec`, `run`, `create` or `do`. Control commands use the
 
 The inner Docker bridge can route IPv4 TCP and UDP through the sandbox relay. Inner `--network=host` refers to the system guest. Docker runs without `NET_ADMIN`. Blood handles the bridge, virtual Ethernet pairs, interface addresses, routes and selected network settings that Docker uses. The supported operations cover the default IPv4 bridge and a separate Docker bridge with one container interface named `eth0`. Arbitrary netlink commands, Docker firewall rules, port publishing to the physical host, external network helpers and host loopback access are outside this profile. Treat the inner containers as one trust domain.
 
+Docker's `--hostname` follows the container's UTS namespace, including during `docker exec`. Blood stores the hostname and domain name and answers `uname` and the corresponding proc file lookups. Linux still provides namespace handles. After the last member leaves, Blood retains the 64 most recently vacated name records for processes that rejoin through saved handles. Rejoining an older empty namespace starts with the system guest's names.
+
 ## Stop and inspect
 
 ```sh

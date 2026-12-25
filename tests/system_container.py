@@ -85,6 +85,17 @@ def exercise(binary, rootfs, base, online):
             test ! -e /sys/firmware
             if unshare -U true 2>/dev/null; then exit 1; fi
             if mknod /tmp/forbidden c 1 1 2>/dev/null; then exit 1; fi
+            test "$(hostname)" = bvisor
+            unshare -u sh -ec '
+                hostname private
+                test "$(uname -n)" = private
+                test "$(cat /proc/sys/kernel/hostname)" = private
+                test "$(unshare -u hostname)" = private
+                test "$(nsenter -t 1 -u hostname)" = bvisor
+                if setpriv --bounding-set=-sys_admin -- hostname denied 2>/dev/null; then exit 1; fi
+                test "$(hostname)" = private
+            '
+            test "$(hostname)" = bvisor
             touch /etc/bvisor-private-change
         """)
         assert not (rootfs / "etc/bvisor-private-change").exists()
@@ -139,7 +150,10 @@ def exercise(binary, rootfs, base, online):
             # The client has an outer private PTY and runc allocates a
             # separate inner devpts. No controlling host terminal is used.
             script -qec 'docker run --rm -it local:probe /bin/busybox tty' /dev/null | grep -q /dev/pts/
-            docker run --rm -d --network none --name worker local:probe /bin/busybox sleep 90
+            docker run --rm -d --network none --hostname nested --name worker local:probe /bin/busybox sleep 90
+            test "$(docker exec worker /bin/busybox hostname)" = nested
+            test "$(docker exec worker /bin/busybox cat /proc/sys/kernel/hostname)" = nested
+            test "$(hostname)" = bvisor
             test "$(docker exec -u 123:456 worker /bin/busybox id -u)" = 123
             test "$(docker exec -u 123:456 worker /bin/busybox id -g)" = 456
             docker stop -t 1 worker

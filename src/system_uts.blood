@@ -1,0 +1,114 @@
+namespace bvisor
+
+// Linux supplies namespace handles for runc and the /proc namespace
+// links. The names themselves live in Blood. The outer namespace uses
+// k.uts, just like the normal application profile. Only record threads
+// in nested namespaces and allocate one name record per namespace.
+struct SystemNames {
+    root: u64 = 0
+    members: Map<i32, u64> = Map.new<i32, u64>()
+    users: Map<u64, u64> = Map.new<u64, u64>()
+    names: Map<u64, std.bytes.Bytes> = Map.new<u64, std.bytes.Bytes>()
+    recent: Vec<u64> = []
+}
+
+fn uts_identity(tid: i32) -> u64 needs { Linux } fails { std.os.Errno } {
+    let ns = open("/proc/$tid/ns/uts", CLOEXEC, 0)?
+    defer close(ns)
+    stat_words(ns)?[1]
+}
+
+fn SystemNames.group(table: SystemNames, tid: i32) -> u64 {
+    table.members.lookup(tid) ?? table.root
+}
+
+fn SystemNames.leave(mut table: SystemNames, tid: i32) {
+    let .Some(id) = table.members.remove(tid) else { return }
+    let count = table.users.remove(id) ?? 0
+    if count > 1 {
+        table.users.insert(id, count - 1)
+        return
+    }
+    // A namespace can be rejoined via an open fd after its last
+    // member exits. Bound dormant records without pinning kernel
+    // objects or keeping a guest namespace alive in the supervisor.
+    table.recent.push(id)
+    if table.recent.len() > 64 {
+        if (try table.recent.remove(0)) is .Ok(expired) { let _ = table.names.remove(expired) }
+    }
+}
+
+fn SystemNames.join(mut table: SystemNames, tid: i32, id: u64, parent: i32, base: [u8], fresh: bool) {
+    let current = table.group(tid)
+    if id == current { return }
+    if id == table.root { table.leave(tid); return }
+    let count = table.users.lookup(id) ?? 0
+    if count == 0 {
+        for i in 0..table.recent.len() {
+            if table.recent[i] == id { let _ = table.recent.swap_remove(i) ?? 0; break }
+        }
+        // A successful creation is authoritative even if the kernel
+        // has recycled an inode number from a dormant namespace.
+        if fresh || !table.names.contains(id) {
+            let source = table.group(parent)
+            let value = if fresh && table.names.lookup(source) is .Some(names) { names }
+                else { let data = std.bytes.Bytes.new(); data.push_bytes(base); data }
+            table.names.insert(id, value)
+        }
+    }
+    table.leave(tid)
+    table.members.insert(tid, id)
+    table.users.insert(id, count + 1)
+}
+
+// Only traced task stops call these helpers. There is no TID or inode
+// supplied by a syscall argument, proc alias or OCI process spec.
+fn uts_child(mut k: Kernel, parent: i32, child: i32, fresh: bool) needs { Linux } fails { std.os.Errno } {
+    let id = if fresh { uts_identity(child)? } else { k.system_names.group(parent) }
+    k.system_names.join(child, id, parent, k.uts, fresh)
+}
+
+fn uts_switch(mut k: Kernel, tid: i32, create: bool) needs { Linux } fails { std.os.Errno } {
+    k.system_names.join(tid, uts_identity(tid)?, tid, k.uts, create)
+}
+
+fn SystemNames.exec(mut table: SystemNames, old: i32, tid: i32) {
+    if tid == old { return }
+    table.leave(tid)
+    if table.members.remove(old) is .Some(value) { table.members.insert(tid, value) }
+}
+
+fn system_name_field(k: Kernel, r: Request, start: u64) -> str {
+    let id = k.system_names.group(r.tid.to_i32())
+    if k.system_names.names.lookup(id) is .Some(record) {
+        let end = std.bytes.find_byte(record, start, start + 65, 0)
+        return record.to_str_range(start, end) ?? ""
+    }
+    uts_field(k, start)
+}
+
+fn system_set_name(mut k: Kernel, tid: i32, start: u64, value: [u8]) needs { Linux } {
+    let id = k.system_names.group(tid)
+    if k.system_names.names.remove(id) is .Some(record) {
+        for i in 0..65 { record.set(start + i, if i < value.len() { value[i] } else { 0 }) }
+        k.system_names.names.insert(id, record)
+    } else { update_uts(mut k, start, value) }
+}
+
+test "system names follow namespace membership and fresh identities discard retired state" {
+    let table = SystemNames { root: 1 }
+    table.join(11, 2, 10, b"first", true)
+    table.join(12, 2, 11, b"", false)
+    table.join(12, 3, 12, b"", true)
+    assert (table.names.lookup(3) ?? std.bytes.Bytes.new()).view_of() == b"first"
+    table.exec(12, 11)
+    assert table.group(12) == 1 && table.group(11) == 3
+    table.leave(11)
+    table.join(14, 2, 14, b"", false)
+    assert (table.names.lookup(2) ?? std.bytes.Bytes.new()).view_of() == b"first"
+    table.leave(14)
+    table.join(14, 2, 14, b"new", true)
+    assert (table.names.lookup(2) ?? std.bytes.Bytes.new()).view_of() == b"new"
+    for i in 4..140 { table.join(42, i, 42, b"test", true) }
+    assert table.recent.len() == 64 && table.users.len() == 2 && table.names.len() == 66
+}
