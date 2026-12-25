@@ -57,6 +57,8 @@ Docker's `--hostname` follows the container's UTS namespace, including during `d
 
 A nested Docker container sees its own cgroup as `0::/` in `/proc/self/cgroup` and its limits under `/sys/fs/cgroup`. Blood supports up to 256 private cgroup namespaces. It snapshots canonical proc membership files at open time. Create a namespace from a cgroup with a UTF-8 path free of newlines. A pidfd `setns` can join UTS and cgroup together. Use separate calls for other namespace types.
 
+System V message queues and semaphores follow the caller's IPC namespace. Services can reuse the same key in separate Docker containers. The sandbox shares a budget of 256 queues and 256 semaphore sets. Remove unused objects with `IPC_RMID` before discarding an IPC namespace. Otherwise they continue to count against the budget until the sandbox stops.
+
 Blood handles filesystem contexts for tmpfs, mqueue and cgroup2. It supports bind mounts, moves, additive bind remounts and ordinary or lazy unmounts. Use a real mount point for unmounting. The final component cannot be a symlink. Set propagation through legacy `mount` with one mode at a time. The [mount workers](SECURITY.md#rootless-system-containers) reject filesystem reconfiguration, ID mapping, forced unmount and expiry.
 
 Use `fsmount` with `FSMOUNT_CLOEXEC`, or `open_tree` with `OPEN_TREE_CLONE`, to prepare a detached mount. Its bVisor handle works with `move_mount`, `mount_setattr` and other mount operations. It supports duplication and inheritance. It appears as a socket, so attach the tree before using it for regular directory operations such as `openat`. Up to 128 live handles can coexist in a system sandbox.

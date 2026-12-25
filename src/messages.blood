@@ -13,11 +13,13 @@ const QUEUE_BYTES: u64 = 16384
 const QUEUE_COUNT: u64 = 256
 
 struct Delivery {
+    shift: u32 = 6
     request: Request
     body: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 struct MsgQueue {
+    scope: IpcScope = IpcScope {}
     id: u64
     key: u32
     mode: u32
@@ -42,15 +44,16 @@ struct QueueDomain {
     queues: Vec<MsgQueue> = []
 }
 
-fn get_queue(mut domain: QueueDomain, r: Request) needs { Linux } {
+fn get_queue(mut domain: QueueDomain, scope: IpcScope, r: Request) needs { Linux } {
     let key = (r.a & 0xffffffff).to_u32()
     let mode = (r.b & 511).to_u32()
     if key != 0 {
         for q in domain.queues {
-            if q.key != key { continue }
+            if q.scope.id != scope.id || q.key != key { continue }
             if (r.b & (IPC_CREATE | IPC_EXCLUSIVE)) == (IPC_CREATE | IPC_EXCLUSIVE) { r.respond(0, 17); return }
             let want = (mode | (mode >> 3) | (mode >> 6)) & 7
-            if ((q.mode >> 6) & want) != want { r.respond(0, 13); return }
+            let shift = q.scope.shift(scope, r) ?? { r.respond(0, 13); return }
+            if ((q.mode >> shift) & want) != want { r.respond(0, 13); return }
             r.respond(q.id, 0)
             return
         }
@@ -59,10 +62,11 @@ fn get_queue(mut domain: QueueDomain, r: Request) needs { Linux } {
     if domain.queues.len() >= domain.limits.queues { r.respond(0, 28); return }
     let used = std.bytes.Bytes.zeroed(QUEUE_COUNT)
     for q in domain.queues { used.set(q.id % QUEUE_COUNT, 1) }
+    let held = scope.retain() ?? { r.respond(0, 24); return }
     let slot = std.bytes.find_byte(used, 0, QUEUE_COUNT, 0)
     let id = slot + (domain.generation << 15)
     domain.generation = (domain.generation + 1) & 65535
-    domain.queues.push(MsgQueue { id, key, mode, limit: domain.limits.bytes, changed: Linux.seconds(0).to_u64() })
+    domain.queues.push(MsgQueue { id, key, mode, scope: held, limit: domain.limits.bytes, changed: Linux.seconds(0).to_u64() })
     r.respond(id, 0)
 }
 
@@ -100,7 +104,7 @@ fn deliver(mut q: MsgQueue, op: Delivery) -> bool needs { Linux } {
     let r = op.request
     if !r.valid() { return true }
     if r.nr == 69 {
-        if (q.mode & 128) == 0 { r.respond(0, 13); return true }
+        if ((q.mode >> op.shift) & 2) == 0 { r.respond(0, 13); return true }
         if q.bytes + r.c > q.limit || q.inbox.len() >= q.limit {
             if (r.d & IPC_NOWAIT) == 0 { return false }
             r.respond(0, 11)
@@ -116,7 +120,7 @@ fn deliver(mut q: MsgQueue, op: Delivery) -> bool needs { Linux } {
         }
         return true
     }
-    if (q.mode & 256) == 0 { r.respond(0, 13); return true }
+    if ((q.mode >> op.shift) & 4) == 0 { r.respond(0, 13); return true }
     let .Some(key) = find_message(q, r.d, r.e) else {
         if (r.e & IPC_NOWAIT) == 0 { return false }
         r.respond(0, 42)
@@ -174,17 +178,20 @@ fn queue_stat(q: MsgQueue, uid: u32, gid: u32) -> std.bytes.Bytes {
     buf
 }
 
-fn queue_info(domain: QueueDomain, r: Request, stats: bool) needs { Linux } {
+fn queue_info(domain: QueueDomain, space: u64, r: Request, stats: bool) needs { Linux } {
     let buf = std.bytes.Bytes.zeroed(32)
     let max = 0u64
     let count = 0u64
     let size = 0u64
+    let queues = 0u32
     for q in domain.queues {
+        if q.scope.id != space { continue }
+        queues = queues + 1
         max = std.num.max(max, q.id % QUEUE_COUNT)
         count = count + q.inbox.len()
         size = size + q.bytes
     }
-    buf.put_u32_le(0, if stats { domain.queues.len().to_u32() } else { (QUEUE_BYTES * QUEUE_COUNT / 1024).to_u32() })
+    buf.put_u32_le(0, if stats { queues } else { (QUEUE_BYTES * QUEUE_COUNT / 1024).to_u32() })
     buf.put_u32_le(4, if stats { count.to_u32() } else { QUEUE_BYTES.to_u32() })
     buf.put_u32_le(8, domain.limits.message.to_u32())
     buf.put_u32_le(12, domain.limits.bytes.to_u32())
@@ -195,23 +202,27 @@ fn queue_info(domain: QueueDomain, r: Request, stats: bool) needs { Linux } {
     r.respond(max, r.copy_out(r.c, buf))
 }
 
-fn queue_call(mut domain: QueueDomain, r: Request) needs { Linux } {
-    if domain.shared { r.direct(); return }
-    if r.nr == 68 { get_queue(mut domain, r); return }
+fn queue_call(mut domain: QueueDomain, scope: IpcScope, r: Request) needs { Linux } {
+    if r.nr == 68 { get_queue(mut domain, scope, r); return }
     let cmd = if r.nr == 71 { r.b & 0xfffffeff } else { 0xffffffffu64 }
-    if cmd == 3 || cmd == 12 { queue_info(domain, r, cmd == 12); return }
+    if cmd == 3 || cmd == 12 { queue_info(domain, scope.id, r, cmd == 12); return }
     let id = r.a & 0xffffffff
     let index = 0u64
     while index < domain.queues.len() {
         let qid = domain.queues[index].id
-        if (if cmd == 11 || cmd == 13 { qid % QUEUE_COUNT } else { qid }) == id { break }
+        let candidate = if cmd == 11 || cmd == 13 { qid % QUEUE_COUNT } else { qid }
+        if candidate == id && domain.queues[index].scope.id == scope.id { break }
         index = index + 1
     }
     if index == domain.queues.len() { r.respond(0, 22); return }
+    let owner = domain.queues[index].scope
+    if (cmd == 0 || cmd == 1) && !owner.controls(scope, r) { r.respond(0, 1); return }
+    let (uid, gid) = owner.owner(domain.uid, domain.gid)
     if r.nr == 71 {
         match cmd {
             0 => {
                 let old = domain.queues.swap_remove(index) ?? { r.respond(0, 22); return }
+                close(old.scope.pin)
                 for k in old.waiting.keys_view() {
                     if old.waiting.get_view(k) is .Some(op) { op.request.respond(0, 43) }
                 }
@@ -220,7 +231,7 @@ fn queue_call(mut domain: QueueDomain, r: Request) needs { Linux } {
             1 => {
                 let data = r.input(r.c, 120) ?? { r.respond(0, 14); return }
                 let size = std.bytes.load_u64_le(data, 88)
-                if std.bytes.load_u32_le(data, 4) != domain.uid || std.bytes.load_u32_le(data, 8) != domain.gid || size > domain.limits.bytes {
+                if std.bytes.load_u32_le(data, 4) != uid || std.bytes.load_u32_le(data, 8) != gid || size > domain.limits.bytes {
                     r.respond(0, 1)
                     return
                 }
@@ -232,15 +243,19 @@ fn queue_call(mut domain: QueueDomain, r: Request) needs { Linux } {
             },
             2 | 11 | 13 => {
                 let q = domain.queues[index]
-                if cmd != 13 && (q.mode & 256) == 0 { r.respond(0, 13); return }
-                let data = queue_stat(q, domain.uid, domain.gid)
+                if cmd != 13 {
+                    let shift = owner.shift(scope, r) ?? { r.respond(0, 13); return }
+                    if ((q.mode >> shift) & 4) == 0 { r.respond(0, 13); return }
+                }
+                let data = queue_stat(q, uid, gid)
                 r.respond(if cmd == 2 { 0 } else { q.id }, r.copy_out(r.c, data))
             },
             _ => r.respond(0, 22),
         }
         return
     }
-    let op = Delivery { request: r }
+    let shift = owner.shift(scope, r) ?? { r.respond(0, 13); return }
+    let op = Delivery { request: r, shift }
     if r.nr == 69 {
         if r.c > domain.limits.message { r.respond(0, 22); return }
         op.body = r.input(r.b, r.c + 8) ?? { r.respond(0, 14); return }
@@ -291,13 +306,15 @@ fn forget_requests(mut domain: QueueDomain, fd: i32) {
     }
 }
 
-fn queue_table(domain: QueueDomain) -> str {
+fn queue_table(domain: QueueDomain, space: u64) -> str {
     let text = "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n"
     for q in domain.queues {
+        if q.scope.id != space { continue }
         let mode = "${q.mode >> 6}${(q.mode >> 3) & 7}${q.mode & 7}"
         let key = if q.key <= 0x7fffffff { q.key.to_i64() } else { q.key.to_i64() - 4294967296 }
         text.push("$key ${q.id} $mode ${q.bytes} ${q.inbox.len()} ${q.sender} ${q.receiver} ")
-        text.push("${domain.uid} ${domain.gid} ${domain.uid} ${domain.gid} ${q.sent} ${q.received} ${q.changed}\n")
+        let (uid, gid) = q.scope.owner(domain.uid, domain.gid)
+        text.push("$uid $gid $uid $gid ${q.sent} ${q.received} ${q.changed}\n")
     }
     text
 }

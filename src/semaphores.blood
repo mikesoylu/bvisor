@@ -28,6 +28,7 @@ struct Adjustment {
 }
 
 struct SemSet {
+    scope: IpcScope = IpcScope {}
     id: u64
     key: u32
     mode: u32
@@ -180,17 +181,18 @@ fn service_sem(mut domain: SemDomain, poll: Vec<u64>, base: u64) needs { Linux, 
     }
 }
 
-fn sem_get(mut domain: SemDomain, r: Request) needs { Linux } {
+fn sem_get(mut domain: SemDomain, scope: IpcScope, r: Request) needs { Linux } {
     let key = (r.a & 0xffffffff).to_u32()
     let n = r.b & 0xffffffff
     let mode = (r.c & 511).to_u32()
     if n > domain.limits.per_set { r.respond(0, 22); return }
     if key != 0 {
         for s in domain.sets {
-            if s.key != key { continue }
+            if s.scope.id != scope.id || s.key != key { continue }
             if (r.c & (IPC_CREATE | IPC_EXCLUSIVE)) == (IPC_CREATE | IPC_EXCLUSIVE) { r.respond(0, 17); return }
             let want = (mode | (mode >> 3) | (mode >> 6)) & 7
-            if ((s.mode >> 6) & want) != want { r.respond(0, 13); return }
+            let shift = s.scope.shift(scope, r) ?? { r.respond(0, 13); return }
+            if ((s.mode >> shift) & want) != want { r.respond(0, 13); return }
             if n > s.values.len() { r.respond(0, 22); return }
             r.respond(s.id, 0)
             return
@@ -206,15 +208,16 @@ fn sem_get(mut domain: SemDomain, r: Request) needs { Linux } {
         used.set(s.id % QUEUE_COUNT, 1)
     }
     if total > domain.limits.total { r.respond(0, 28); return }
+    let held = scope.retain() ?? { r.respond(0, 24); return }
     let id = std.bytes.find_byte(used, 0, QUEUE_COUNT, 0) + (domain.generation << 15)
     domain.generation = (domain.generation + 1) & 65535
-    let s = SemSet { id, key, mode, changed: Linux.seconds(0).to_u64() }
+    let s = SemSet { id, key, mode, scope: held, changed: Linux.seconds(0).to_u64() }
     for _ in 0..n { s.values.push(0); s.pids.push(0) }
     domain.sets.push(s)
     r.respond(id, 0)
 }
 
-fn sem_op(mut s: SemSet, r: Request, now: u64) needs { Linux } {
+fn sem_op(mut s: SemSet, r: Request, access: u32, now: u64) needs { Linux } {
     if r.c == 0 { r.respond(0, 22); return }
     let data = r.input(r.b, r.c * 6) ?? { r.respond(0, 14); return }
     let host = request_group(r)
@@ -237,7 +240,7 @@ fn sem_op(mut s: SemSet, r: Request, now: u64) needs { Linux } {
         if delta != 0 { alter = true }
         batch.ops.push(SemOp { number: num, delta, flags })
     }
-    if (s.mode & (if alter { 128u32 } else { 256u32 })) == 0 { r.respond(0, 13); return }
+    if (access & (if alter { 2u32 } else { 4u32 })) == 0 { r.respond(0, 13); return }
     if attempt_sem(mut s, mut batch, now) { wake_sem(mut s, now); return }
     if s.pending.len() >= 1024 { r.respond(0, 11); return }
     s.pending.insert(s.next, batch)
@@ -259,40 +262,45 @@ fn sem_stat(s: SemSet, uid: u32, gid: u32) -> std.bytes.Bytes {
     buf
 }
 
-fn sem_table(domain: SemDomain, uid: u32, gid: u32) -> str {
+fn sem_table(domain: SemDomain, space: u64, uid: u32, gid: u32) -> str {
     let table = "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n"
     for s in domain.sets {
+        if s.scope.id != space { continue }
         let mode = "${s.mode >> 6}${(s.mode >> 3) & 7}${s.mode & 7}"
         let key = if s.key <= 0x7fffffff { s.key.to_i64() } else { s.key.to_i64() - 4294967296 }
-        table.push("$key ${s.id} $mode ${s.values.len()} $uid $gid $uid $gid ${s.operated} ${s.changed}\n")
+        let (user, group) = s.scope.owner(uid, gid)
+        table.push("$key ${s.id} $mode ${s.values.len()} $user $group $user $group ${s.operated} ${s.changed}\n")
     }
     table
 }
 
-fn sem_info(d: SemDomain, r: Request, live: bool) needs { Linux } {
+fn sem_info(d: SemDomain, space: u64, r: Request, live: bool) needs { Linux } {
     let buf = std.bytes.Bytes.zeroed(40)
     let high = 0u64
     let count = 0u64
+    let sets = 0u64
     for s in d.sets {
+        if s.scope.id != space { continue }
+        sets = sets + 1
         high = std.num.max(high, s.id % QUEUE_COUNT)
         count = count + s.values.len()
     }
     let capacity = QUEUE_COUNT * SEM_PER_SET
     let values: Vec<u64> = [capacity, d.limits.sets, d.limits.total, capacity, d.limits.per_set, d.limits.batch,
-        SEM_BATCH, if live { d.sets.len() } else { 20 }, 32767, if live { count } else { 32767 }]
+        SEM_BATCH, if live { sets } else { 20 }, 32767, if live { count } else { 32767 }]
     for i in 0..values.len() { buf.put_u32_le(i * 4, values[i].to_u32()) }
     r.respond(high, r.copy_out(r.d, buf))
 }
 
-fn sem_control(mut s: SemSet, r: Request, cmd: u64, uid: u32, gid: u32, now: u64) needs { Linux } {
+fn sem_control(mut s: SemSet, r: Request, cmd: u64, access: u32, uid: u32, gid: u32, now: u64) needs { Linux } {
     let num = r.b & 0xffffffff
     if (cmd == 11 || cmd == 12 || cmd == 14 || cmd == 15 || cmd == 16) && num >= s.values.len() {
         r.respond(0, 22)
         return
     }
     if cmd == 16 || cmd == 17 {
-        if (s.mode & 128) == 0 { r.respond(0, 13); return }
-    } else if cmd != 1 && cmd != 20 && (s.mode & 256) == 0 { r.respond(0, 13); return }
+        if (access & 2) == 0 { r.respond(0, 13); return }
+    } else if cmd != 1 && cmd != 20 && (access & 4) == 0 { r.respond(0, 13); return }
     match cmd {
         1 => {
             let data = r.input(r.d, 104) ?? { r.respond(0, 14); return }
@@ -364,25 +372,35 @@ fn sem_control(mut s: SemSet, r: Request, cmd: u64, uid: u32, gid: u32, now: u64
     }
 }
 
-fn sem_call(mut domain: SemDomain, r: Request, uid: u32, gid: u32) needs { Linux, std.sys.Clock } {
-    if r.nr == 64 { sem_get(mut domain, r); return }
+fn sem_call(mut domain: SemDomain, scope: IpcScope, r: Request, uid: u32, gid: u32) needs { Linux, std.sys.Clock } {
+    if r.nr == 64 { sem_get(mut domain, scope, r); return }
     if r.nr != 66 && r.c > domain.limits.batch { r.respond(0, 7); return }
     let cmd = if r.nr == 66 { r.c & 0xfffffeff } else { 0xffffffffu64 }
-    if cmd == 3 || cmd == 19 { sem_info(domain, r, cmd == 19); return }
+    if cmd == 3 || cmd == 19 { sem_info(domain, scope.id, r, cmd == 19); return }
     let id = r.a & 0xffffffff
     let now = std.sys.Clock.now()
     for i in 0..domain.sets.len() {
+        if domain.sets[i].scope.id != scope.id { continue }
         let qid = domain.sets[i].id
         if (if cmd == 18 || cmd == 20 { qid % QUEUE_COUNT } else { qid }) != id { continue }
-        if r.nr != 66 { sem_op(mut domain.sets[i], r, now); return }
+        let owner = domain.sets[i].scope
+        if (cmd == 0 || cmd == 1) && !owner.controls(scope, r) { r.respond(0, 1); return }
+        let shift = if cmd == 0 || cmd == 1 || cmd == 20 { 0u32 }
+            else { owner.shift(scope, r) ?? { r.respond(0, 13); return } }
+        let access = (domain.sets[i].mode >> shift) & 7
+        if r.nr != 66 { sem_op(mut domain.sets[i], r, access, now); return }
         if cmd == 0 {
             let old = domain.sets.swap_remove(i) ?? { r.respond(0, 22); return }
+            close(old.scope.pin)
             for adjustment in old.undo { close(adjustment.fd) }
             for k in old.pending.keys_view() {
                 if old.pending.get_view(k) is .Some(op) { op.request.respond(0, 43) }
             }
             r.respond(0, 0)
-        } else { sem_control(mut domain.sets[i], r, cmd, uid, gid, now) }
+        } else {
+            let (user, group) = owner.owner(uid, gid)
+            sem_control(mut domain.sets[i], r, cmd, access, user, group, now)
+        }
         return
     }
     r.respond(0, 22)

@@ -257,6 +257,82 @@ def exercise(binary, rootfs, base, online):
                 call(308, $handles{net}, 0);
                 call(308, $handles{net}, $kinds{net});
                 deny(272, 0x100020000);
+                sub table {
+                    my ($kind, $key) = @_;
+                    open(my $fh, "<", "/proc/sysvipc/$kind") or die "sysvipc/$kind: $!";
+                    return scalar grep { /^\s*$key\s/ } <$fh>;
+                }
+                sub info {
+                    my ($nr, @args) = @_;
+                    my $data = "\0" x 128;
+                    die "IPC info $nr: $!" if syscall($nr, @args, $data) < 0;
+                    return $data;
+                }
+                my $key = 0x2539;
+                my $sem = call(64, $key, 1, 03600);
+                my $msg = call(68, $key, 03600);
+                my $buf = "\0" x 128;
+                call(66, $sem, 0, 16, 42);
+                my $firstipc = readlink("/proc/self/ns/ipc");
+                call(272, $kinds{ipc});
+                my $newipc = call(257, -100, "/proc/self/ns/ipc", 0, 0);
+                die "unshare IPC" if readlink("/proc/self/ns/ipc") eq $firstipc;
+                deny(64, $key, 1, 0);
+                deny(68, $key, 0);
+                deny(66, $sem, 0, 12, 0);
+                deny(66, $sem, 0, 0, 0);
+                deny(71, $msg, 0, 0);
+                deny(66, $sem % 256, 0, 20, $buf);
+                deny(71, $msg % 256, 13, $buf);
+                die "foreign IPC listed" if table("sem", $key) || table("msg", $key);
+                $buf = info(66, 0, 0, 19);
+                die "SEM_INFO" if unpack("x28L<", $buf) != 0;
+                $buf = info(71, 0, 12);
+                die "MSG_INFO" if unpack("L<", $buf) != 0;
+                my $othersem = call(64, $key, 1, 03600);
+                my $othermsg = call(68, $key, 03600);
+                call(66, $othersem, 0, 16, 99);
+                die "missing IPC" unless table("sem", $key) == 1 && table("msg", $key) == 1;
+                call(308, $handles{ipc}, 0);
+                die "original IPC" unless call(64, $key, 1, 0) == $sem &&
+                    call(68, $key, 0) == $msg && call(66, $sem, 0, 12, 0) == 42;
+                my $groupsem = call(64, 0, 1, 0640);
+                my $groupmsg = call(68, 0, 0640);
+                call(66, $groupsem, 0, 16, 21);
+                my $service = fork();
+                die "fork: $!" unless defined $service;
+                if (!$service) {
+                    call(116, 1, pack("L<", 0));
+                    call(106, 65534);
+                    call(105, 65534);
+                    deny(66, $sem, 0, 12, 0);
+                    deny(66, $sem, 0, 16, 1);
+                    deny(66, $sem, 0, 0, 0);
+                    deny(71, $msg, 2, $buf);
+                    deny(71, $msg, 0, 0);
+                    die "group access" unless call(66, $groupsem, 0, 12, 0) == 21;
+                    deny(66, $groupsem, 0, 16, 0);
+                    deny(66, $groupsem, 0, 0, 0);
+                    $buf = info(71, $groupmsg, 2);
+                    deny(69, $groupmsg, pack("Q<", 1), 0, 04000);
+                    deny(71, $groupmsg, 0, 0);
+                    my $own = call(68, 0, 0600);
+                    $buf = info(71, $own, 2);
+                    die "wrong owner" if unpack("x4L<", $buf) != 65534 || unpack("x8L<", $buf) != 65534;
+                    call(71, $own, 0, 0);
+                    exit 0;
+                }
+                die "IPC permissions" unless waitpid($service, 0) == $service && $? == 0;
+                call(66, $groupsem, 0, 0, 0);
+                call(71, $groupmsg, 0, 0);
+                call(66, $sem, 0, 0, 0);
+                call(71, $msg, 0, 0);
+                call(308, $newipc, $kinds{ipc});
+                die "saved IPC" unless call(66, $othersem, 0, 12, 0) == 99 &&
+                    call(68, $key, 0) == $othermsg;
+                call(66, $othersem, 0, 0, 0);
+                call(71, $othermsg, 0, 0);
+                call(308, $handles{ipc}, 0);
                 my $dot = ".";
                 die "initial namespace must be pinned" if syscall(155, $dot, $dot) >= 0 || $! != 1;
                 call(272, 0x20000); # private mount namespace
@@ -526,6 +602,28 @@ def exercise(binary, rootfs, base, online):
         """)
         check_inner(group.parent, pid, guest, "worker", 0x405FB)
         check_inner(group.parent, pid, guest, "dropped", 0)
+        # Use the system guest's perl-base to seed a queue and semaphore
+        # inside each container without giving either container any rights.
+        for inner, key in (("worker", 1234001), ("dropped", 1234002)):
+            target = guest("docker", "inspect", "--format", "{{.State.Pid}}", inner)
+            guest("nsenter", "--ipc", "--target", target, "perl", "-e", r"""
+                my $key = int($ARGV[0]);
+                die "semget: $!" if syscall(64, $key, 1, 03600) < 0;
+                die "msgget: $!" if syscall(68, $key, 03600) < 0;
+            """, str(key))
+        for inner, key in (("worker", 1234001), ("dropped", 1234002)):
+            target = guest("docker", "inspect", "--format", "{{.State.Pid}}", inner)
+            for kind in ("msg", "sem"):
+                listing = guest("docker", "exec", inner, "/bin/busybox", "cat", "/proc/sysvipc/" + kind)
+                assert [int(line.split()[0]) for line in listing.splitlines()[1:]] == [key], listing
+            guest("nsenter", "--ipc", "--target", target, "perl", "-e", r"""
+                my $key = int($ARGV[0]);
+                my $sem = syscall(64, $key, 1, 0);
+                my $msg = syscall(68, $key, 0);
+                die "semctl: $!" if $sem < 0 || syscall(66, $sem, 0, 0, 0) < 0;
+                die "msgctl: $!" if $msg < 0 || syscall(71, $msg, 0, 0) < 0;
+            """, str(key))
+        print("IPC namespaces, permissions and private Docker queues and semaphores passed.")
         shell("""
             docker stop -t 1 worker dropped
             docker run --rm -v data:/data local:probe /bin/sh -c 'echo nested >/data/check'

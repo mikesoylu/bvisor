@@ -1,0 +1,108 @@
+namespace bvisor
+
+// Ordinary application sandboxes have a single implicit domain. For a
+// system guest select the notifying thread's IPC namespace. Keep a
+// reference while an object exists so that inode reuse cannot give a
+// new namespace access to a dormant queue or semaphore.
+@derive(Copy)
+struct IpcScope {
+    id: u64 = 0
+    pin: i32 = -1
+    uid: u32 = 0xffffffff
+    gid: u32 = 0xffffffff
+}
+
+// IPC uses effective credentials. Require the full supplementary group
+// line before choosing between group and other bits. A truncated list
+// could otherwise select more permissive other bits.
+priv fn ipc_identity(status: str, field: str, column: u64) -> u32 fails { std.os.Errno } {
+    let raw = descriptor_info(status, field) ?? { fail std.os.Errno { code: 13 } }
+    let ids = raw.split("\t")
+    if ids.len() != 4 { fail std.os.Errno { code: 13 } }
+    let id = id_number(ids[column]) ?? { fail std.os.Errno { code: 13 } }
+    if id < 0 || id > 65535 { fail std.os.Errno { code: 13 } }
+    id.to_u32()
+}
+
+fn IpcScope.shift(owner: IpcScope, caller: IpcScope, r: Request) -> u32 needs { Linux } fails { std.os.Errno } {
+    if owner.uid == caller.uid { return 6 }
+    let status = proc_numeric("/proc/${r.tid}/status")
+    if !status.contains("\nNStgid:") || !r.valid() { fail std.os.Errno { code: 13 } }
+    // Linux in_group_p uses the filesystem GID plus supplementary groups.
+    if owner.gid == ipc_identity(status, "Gid:", 3)? { return 3 }
+    let groups = descriptor_info(status, "Groups:") ?? { fail std.os.Errno { code: 13 } }
+    if groups.split(" ").contains("${owner.gid}") { 3 } else { 0 }
+}
+
+fn IpcScope.controls(owner: IpcScope, caller: IpcScope, r: Request) -> bool needs { Linux } {
+    owner.uid == caller.uid || (caller.uid != 0xffffffff && system_admin(r))
+}
+
+// A single-domain application also supports checkpoint and restore.
+// Its existing image carries the owner in the process credentials.
+fn IpcScope.owner(scope: IpcScope, uid: u32, gid: u32) -> (u32, u32) {
+    if scope.uid == 0xffffffff { (uid, gid) } else { (scope.uid, scope.gid) }
+}
+
+fn ipc_scope(k: Kernel, r: Request) -> IpcScope needs { Linux } fails { std.os.Errno } {
+    if !k.system_guest { return IpcScope {} }
+    if !r.valid() { fail std.os.Errno { code: 3 } }
+    let fd = open("/proc/${r.tid}/ns/ipc", CLOEXEC, 0)?
+    errdefer close(fd)
+    check_system_namespace(r, fd, 0x08000000)?
+    let id = stat_words(fd)?[1]
+    let status = proc_numeric("/proc/${r.tid}/status")
+    let uid = ipc_identity(status, "Uid:", 1)?
+    let gid = ipc_identity(status, "Gid:", 1)?
+    if !r.valid() { fail std.os.Errno { code: 3 } }
+    if id == k.system_ipc { close(fd); return IpcScope { uid, gid } }
+    IpcScope { id, pin: fd, uid, gid }
+}
+
+fn IpcScope.retain(scope: IpcScope) -> IpcScope needs { Linux } fails { std.os.Errno } {
+    if scope.pin < 0 { return scope }
+    let held = scope
+    held.pin = Linux.fcntl(scope.pin, 1030, 3)?
+    held
+}
+
+fn ipc_view(k: Kernel, request: Option<Request>) -> Option<u64> needs { Linux } {
+    if !k.system_guest { return .Some(0) }
+    let .Some(r) = request else { return .None }
+    let scope = ipc_scope(k, r) ?? { return .None }
+    defer close(scope.pin)
+    .Some(scope.id)
+}
+
+fn ipc_dispatch(mut k: Kernel, r: Request) needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if k.queues.shared { r.direct(); return }
+    let scope = ipc_scope(k, r)?
+    defer close(scope.pin)
+    if r.nr >= 68 && r.nr <= 71 { queue_call(mut k.queues, scope, r) }
+    else { sem_call(mut k.sems, scope, r, k.queues.uid, k.queues.gid) }
+}
+
+test "IPC status uses effective credentials and rejects missing or unmapped IDs" {
+    let status = "Uid:\t18\t42\t0\t1\nGid:\t19\t43\t1\t65535\n"
+    assert ipc_identity(status, "Uid:", 1)? == 42
+    assert ipc_identity(status, "Gid:", 1)? == 43
+    assert ipc_identity(status, "Gid:", 3)? == 65535
+    for malformed in ["", "Uid:\t0", "Uid:\t0\t65536\t0\t0", "WrongUid:\t0\t0\t0\t0"] {
+        assert (try ipc_identity(malformed, "Uid:", 1)).is_err()
+    }
+}
+
+test "IPC proc files select one namespace and preserve object ownership" {
+    let queues = QueueDomain { uid: 1, gid: 2 }
+    let sems = SemDomain {}
+    for scope in [IpcScope {}, IpcScope { id: 7, uid: 42, gid: 43 }] {
+        queues.queues.push(MsgQueue { id: scope.id, key: 77, mode: 384, changed: 0, scope })
+        sems.sets.push(SemSet { id: scope.id, key: 77, mode: 384, changed: 0, scope })
+    }
+    for table in [queue_table(queues, 0), sem_table(sems, 0, 1, 2)] {
+        assert table.contains("77 0 600 ") && table.contains(" 1 2 1 2 ") && !table.contains("77 7 600 ")
+    }
+    for table in [queue_table(queues, 7), sem_table(sems, 7, 1, 2)] {
+        assert table.contains("77 7 600 ") && table.contains(" 42 43 42 43 ") && !table.contains("77 0 600 ")
+    }
+}
