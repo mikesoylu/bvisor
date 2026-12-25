@@ -94,20 +94,28 @@ fn system_context(k: Kernel, r: Request) needs { Linux, std.sys.Fs } fails { std
         if !r.valid() { return }
         send_binary_rights(channel, data, [fd])?
     }
-    if !readable(channel, 1000) {
-        let _ = Linux.shutdown(channel, 2)
-        fail std.os.Errno { code: 5 }
-    }
+    let result = context_result(channel, r.nr == 430)?
+    defer close(result)
+    if r.nr == 430 { r.inject(result, if r.b == 1 { 0x80000 } else { 0 }) }
+    else { r.respond(0, 0) }
+}
+
+// A timed out or malformed reply poisons the channel. Never consume an
+// earlier request's tree for a later mount.
+fn context_result(channel: i32, descriptor: bool) -> i32 needs { Linux } fails { std.os.Errno } {
+    let received = false
+    defer { if !received { let _ = Linux.shutdown(channel, 2) } }
+    if !readable(channel, 1000) { fail std.os.Errno { code: 5 } }
     let reply = receive_binary_fds(channel, 4)?
-    defer close_all(reply.fds)
+    errdefer close_all(reply.fds)
     if reply.body.len() != 4 { fail std.os.Errno { code: 5 } }
     let code = std.bytes.load_u32_le(reply.body, 0)
-    if code > 4095 { fail std.os.Errno { code: 5 } }
-    if code != 0 { r.respond(0, code); return }
-    if r.nr == 430 {
-        if reply.fds.len() != 1 { fail std.os.Errno { code: 5 } }
-        r.inject(reply.fds[0], if r.b == 1 { 0x80000 } else { 0 })
-    } else { r.respond(0, 0) }
+    if code > 4095 || reply.fds.len() != (if descriptor && code == 0 { 1 } else { 0 }) {
+        fail std.os.Errno { code: 5 }
+    }
+    received = true
+    if code != 0 { fail std.os.Errno { code: code.to_i32() } }
+    if descriptor { reply.fds[0] } else { -1 }
 }
 
 priv fn configure_context(msg: BinaryMessage) -> i32 needs { Linux } fails { std.os.Errno } {
@@ -140,10 +148,28 @@ priv fn configure_context(msg: BinaryMessage) -> i32 needs { Linux } fails { std
     0
 }
 
-fn context_loop(channel: i32) needs { Linux } fails { std.os.Errno } {
+fn context_reply(result: i32) needs { Linux } fails { std.os.Errno } {
+    let out = std.bytes.Bytes.new()
+    if result > 0 {
+        defer close(result)
+        out.push_u32_le(0)
+        try {
+            send_binary_rights(0, out, [result])?
+            return
+        } catch {
+            std.os.Errno { code } => out.put_u32_le(0, code.to_u32()),
+        }
+    } else { out.push_u32_le((0 - result).to_u32()) }
+    if Linux.send(0, out, 0x4000)? != 4 { fail std.os.Errno { code: 5 } }
+}
+
+fn context_loop(channel: i32, role: Worker) needs { Linux } fails { std.os.Errno } {
     let _ = Linux.prctl(1, 9, 0, 0, 0)?
     let _ = Linux.prctl(4, 0, 0, 0, 0)?
-    let _ = Linux.prctl(15, c"rb-fsctx".as_ptr(), 0, 0, 0)?
+    let nodes = role is .MountNodes
+    let layers = role is .MountLayers
+    let name = if nodes { c"rb-nsfs".as_ptr() } else if layers { c"rb-layers".as_ptr() } else { c"rb-fsctx".as_ptr() }
+    let _ = Linux.prctl(15, name, 0, 0, 0)?
     let _ = Linux.dup(channel, 0)?
     let _ = Linux.close_range(1, 0xffffffff, 0)?
     let setup = receive_binary_fds(0, 1)?
@@ -151,14 +177,21 @@ fn context_loop(channel: i32) needs { Linux } fails { std.os.Errno } {
     for (index, kind) in [(0u64, 0x10000000i32), (1, 0x20000), (2, 0x08000000), (3, 0x02000000)] {
         let _ = Linux.setns(setup.fds[index], kind)?
     }
-    close_all(setup.fds)
+    if nodes {
+        let _ = Linux.dup(setup.fds[2], 1)?
+        let _ = Linux.dup(setup.fds[3], 2)?
+        for fd in setup.fds { if fd > 2 { close(fd) } }
+    } else { close_all(setup.fds) }
     let _ = Linux.chdir(c"/")?
     let _ = Linux.prctl(28, 3, 0, 0, 0)?
     for cap in 0..(LAST_CAPABILITY + 1) { let _ = Linux.prctl(24, cap, 0, 0, 0)? }
-    let _ = Linux.caps([0x20080522, 0], [0x200000, 0x200000, 0, 0, 0, 0])?
+    let bits = if layers { LAYER_CAPS } else { 0x200000u32 }
+    let _ = Linux.caps([0x20080522, 0], [bits, bits, 0, 0, 0, 0])?
     let _ = Linux.prctl(1, 9, 0, 0, 0)?
     let _ = Linux.prctl(4, 0, 0, 0, 0)?
-    confine_network_worker()?
+    // A Landlock rule on the store does not cover OverlayFS's private
+    // layer clones. This worker can only fchdir to pinned store handles.
+    if !layers { confine_network_worker()? }
     // SCM_RIGHTS checks descriptors in flight across the entire login
     // against this sender's limit. Other sockets may already have queued
     // descriptors, even when the worker itself has only two open.
@@ -166,37 +199,54 @@ fn context_loop(channel: i32) needs { Linux } fails { std.os.Errno } {
     let _ = Linux.get_limit(7, mut limits)?
     let ceiling = std.num.min(limits[0], 1024)
     let _ = Linux.limit(7, [ceiling, ceiling])?
-    confine_worker(.MountContext)?
+    confine_worker(role)?
     send(0, "+")?
     while true {
-        let msg = receive_binary_fds(0, 17)?
-        if msg.body.is_empty() { return }
+        let msg = receive_binary_fds(0, 261)?
         defer close_all(msg.fds)
-        let result = try { configure_context(msg)? } catch { std.os.Errno { code } => 0 - code }
-        let out = std.bytes.Bytes.new()
-        if result > 0 {
-            defer close(result)
-            out.push_u32_le(0)
-            try {
-                send_binary_rights(0, out, [result])?
-                continue
-            } catch {
-                // Report transient descriptor pressure without losing
-                // the worker and all subsequent mount requests.
-                std.os.Errno { code } => out.put_u32_le(0, code.to_u32()),
-            }
-        } else { out.push_u32_le((0 - result).to_u32()) }
-        if Linux.send(0, out, 0x4000)? != 4 { return }
+        if msg.body.is_empty() { return }
+        let result = try {
+            if nodes { namespace_tree(msg)? }
+            else if layers { overlay_tree(msg)? }
+            else if msg.body.byte(0) >= TREE_TMPFS { memory_tree(msg)? }
+            else { configure_context(msg)? }
+        } catch { std.os.Errno { code } => 0 - code }
+        // The child in the selected PID namespace sent the procfs reply.
+        if nodes && result == 0 { continue }
+        context_reply(result)?
     }
 }
 
-fn prepare_system_contexts(mut k: Kernel, helper: Broker, attributes: Broker, moves: Broker, unmounts: Broker, pivots: Broker, pid: i32)
-    needs { Linux } fails { Error, std.os.Errno } {
+fn pin_system_trees(mut k: Kernel, pid: i32, mounts: Vec<Mount>) needs { Linux } fails { Error, std.os.Errno } {
+    let root = open("/proc/$pid/root", O_PATH | DIRECTORY | CLOEXEC, 0)?
+    defer close(root)
+    let how: [u64; 3] = [(O_PATH | DIRECTORY | CLOEXEC).to_u64(), 0, 0x16] // IN_ROOT, NO_MAGICLINKS, NO_SYMLINKS
+    let sys = Linux.open_in(437, root.to_i64(), c"/sys", how, 24)?.to_i32()
+    errdefer close(sys)
+    let info = mount_info(sys)?
+    ensure(info[0] == 0x01021994 && (info[10] & 15) == 15, "missing read-only synthetic system tree")?
+    // Activate overlay only for the explicit tmpfs at the Docker store.
+    for m in mounts {
+        if m.destination != SYSTEM_STORE || m.r#type != "tmpfs" { continue }
+        let store = Linux.open_in(437, root.to_i64(), c"/var/lib/docker", how, 24)?.to_i32()
+        errdefer close(store)
+        ensure(fs_type(store)? == 0x01021994 && stat_words(store)?[1] == 1 && stat_words(store)?[0] != stat_words(sys)?[0],
+            "missing private Docker filesystem")?
+        k.system_store = store
+        break
+    }
+    k.system_sys = sys
+}
+
+fn prepare_system_contexts(mut k: Kernel, helper: Broker, nodes: Broker, layers: Broker, attributes: Broker,
+    moves: Broker, unmounts: Broker, pivots: Broker, pid: i32) needs { Linux } fails { Error, std.os.Errno } {
     let namespaces = Vec.new<i32>()
     defer close_all(namespaces)
     for kind in ["user", "mnt", "ipc", "cgroup"] { namespaces.push(open("/proc/$pid/ns/$kind", CLOEXEC, 0)?) }
     k.system_ipc = stat_words(namespaces[2])?[1]
     k.system_cgroup = stat_words(namespaces[3])?[1]
+    k.nodes_worker = nodes.channel
+    k.layers_worker = layers.channel
     k.context_worker = helper.channel
     k.attributes_worker = attributes.channel
     k.move_worker = moves.channel
@@ -206,9 +256,9 @@ fn prepare_system_contexts(mut k: Kernel, helper: Broker, attributes: Broker, mo
     for worker in [attributes, moves, unmounts, pivots] {
         send_fds(worker.channel, "+", [namespaces[0], namespaces[1]])?
     }
-    send_fds(helper.channel, "+", namespaces)?
+    for worker in [nodes, layers, helper] { send_fds(worker.channel, "+", namespaces)? }
     let ack = std.bytes.Bytes.zeroed(1)
-    for worker in [attributes, moves, unmounts, pivots, helper] {
+    for worker in [attributes, moves, unmounts, pivots, nodes, layers, helper] {
         ensure(readable(worker.channel, 5000) && Linux.recv(worker.channel, mut ack.slice_mut(0, 1), 0x20)? == 1 &&
             ack.byte(0) == 43, "mount worker failed to start")?
     }
@@ -234,7 +284,7 @@ test "mount contexts admit bounded scalar options and no paths or foreign filesy
     }
 }
 
-test "only the context worker may construct a kernel filesystem context" {
+test "filesystem context operations require an isolated worker" {
     let system = FilterConfig { backend: .Systrap, system_guest: true }
     let guest = workload_filter(system)
     let supervisor = supervisor_filter(system)
@@ -261,6 +311,8 @@ test "only the context worker may construct a kernel filesystem context" {
     data.put_u32_le(24, 1)
     data.put_u32_le(32, 14)
     assert evaluate(guest, data)? == ALLOW
+    assert evaluate(worker, data)? == ALLOW
     data.put_u32_le(32, 0x100000)
+    assert evaluate(worker, data)? == EPERM
     assert evaluate(guest, data)? == EPERM
 }

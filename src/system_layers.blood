@@ -1,0 +1,105 @@
+namespace bvisor
+
+// Overlay is only available for the separate, disposable Docker store.
+// Resolve each layer under its pinned tmpfs root. Docker uses relative
+// symlinks in overlay2/l, so permit symlinks within that single mount.
+const SYSTEM_STORE: str = "/var/lib/docker"
+// CHOWN, DAC_OVERRIDE, FOWNER, FSETID and SYS_ADMIN. OverlayFS retains
+// the creator's credentials for access to the underlying layer files.
+const LAYER_CAPS: u32 = 0x20001b
+
+priv fn docker_layer_paths(options: str) -> Vec<str> fails { std.os.Errno } {
+    if options.is_empty() || options.len() > 4095 { fail std.os.Errno { code: 22 } }
+    let lower = ""
+    let upper = ""
+    let work = ""
+    let user = false
+    for item in options.split(",") {
+        if item == "userxattr" && !user { user = true; continue }
+        let pair = item.split("=")
+        if pair.len() != 2 || pair[1].is_empty() { fail std.os.Errno { code: 22 } }
+        match pair[0] {
+            "lowerdir" if lower.is_empty() => lower = pair[1].clone(),
+            "upperdir" if upper.is_empty() => upper = pair[1].clone(),
+            "workdir" if work.is_empty() => work = pair[1].clone(),
+            _ => fail std.os.Errno { code: 22 },
+        }
+    }
+    if lower.is_empty() || upper.is_empty() || work.is_empty() { fail std.os.Errno { code: 22 } }
+    let paths = lower.split(":")
+    if paths.len() > 125 { fail std.os.Errno { code: 7 } }
+    paths.push(upper)
+    paths.push(work)
+    let names = Vec.new<str>()
+    for path in paths {
+        if !path.starts_with("/var/lib/docker/") || path.contains("\\") || path.contains("\0") {
+            fail std.os.Errno { code: 1 }
+        }
+        let name = path[SYSTEM_STORE.len() + 1..path.len()].clone()
+        for part in name.split("/") {
+            if part == "." || part == ".." || part.is_empty() { fail std.os.Errno { code: 22 } }
+        }
+        names.push(name)
+    }
+    names
+}
+
+fn prepare_overlay(k: Kernel, r: Request, opts: str, flags: u32, mut handles: Vec<i32>) needs { Linux } fails { std.os.Errno } {
+    if k.system_store < 0 || (flags & 0xfffffff0) != 0 || !system_authority(r, LAYER_CAPS.to_u64()) {
+        fail std.os.Errno { code: 1 }
+    }
+    let names = docker_layer_paths(opts)?
+    let base = pin_mount_name(r, SYSTEM_STORE, 0)?
+    handles.push(base)
+    let store = stat_words(k.system_store)?
+    let entry = stat_words(base)?
+    if store[0] != entry[0] || store[1] != entry[1] || (mount_info(base)?[10] & 1) != 0 {
+        fail std.os.Errno { code: 1 }
+    }
+    provide { std.mem.Arena } {
+        for name in names {
+            // RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV.
+            let fd = Linux.open_in(437, base.to_i64(), cstr(name)?, [(O_PATH | DIRECTORY | CLOEXEC).to_u64(), 0, 11], 24)?
+            handles.push(fd.to_i32())
+        }
+    }
+}
+
+// Linux 6.12 resolves lowerdir+, upperdir and workdir when each option
+// is configured. Use only the constant "." with a pinned working directory.
+// No guest pathname reaches fsconfig. Always use unprivileged whiteouts.
+fn overlay_tree(msg: BinaryMessage) -> i32 needs { Linux } fails { std.os.Errno } {
+    let count = msg.fds.len()
+    if msg.body.len() != 5 || msg.body.byte(0) != TREE_OVERLAY || count < 4 || count > 128 {
+        fail std.os.Errno { code: 22 }
+    }
+    let flags = std.bytes.load_u32_le(msg.body, 1)
+    if (flags & 15) != flags { fail std.os.Errno { code: 22 } }
+    for i in 0..count {
+        if msg.fds[i] != (i + 1).to_i32() { fail std.os.Errno { code: 22 } }
+    }
+    let fs = Linux.fs_context(430, c"overlay", 1)?
+    defer close(fs.to_i32())
+    let _ = Linux.fs_create(431, fs, 0, c"userxattr".as_ptr(), 0, 0)?
+    defer { if (Linux.fchdir(1) ?? -1) != 0 { worker_exit(1) } }
+    for i in 1..count {
+        let _ = Linux.fchdir(msg.fds[i])?
+        let _ = if i + 1 == count { Linux.fs_string(431, fs, 1, c"workdir", c".", 0)? }
+            else if i + 2 == count { Linux.fs_string(431, fs, 1, c"upperdir", c".", 0)? }
+            else { Linux.fs_string(431, fs, 1, c"lowerdir+", c".", 0)? }
+    }
+    detached_tree(fs, flags.to_i64())?
+}
+
+test "overlay requests preserve layer order and only name children of the Docker store" {
+    let tail = ",upperdir=/var/lib/docker/upper,workdir=/var/lib/docker/work"
+    let layers = docker_layer_paths("userxattr,lowerdir=/var/lib/docker/l/a:/var/lib/docker/l/b$tail")?
+    assert layers.len() == 4 && layers[0] == "l/a" && layers[1] == "l/b" && layers[2] == "upper" && layers[3] == "work"
+    for path in ["/", "/proc/self/fd/1", "/var/lib/docker", "/var/lib/docker2/l", "/var/lib/docker/../x",
+        "/var/lib/docker/a::b", "/var/lib/docker/a:/tmp", "/var/lib/docker//b", "/var/lib/docker/l/./b"] {
+        assert (try docker_layer_paths("lowerdir=$path$tail")).is_err()
+    }
+    for option in ["lowerdir=/var/lib/docker/l", "index=on", "userxattr,userxattr", "redirect_dir=on", "upperdir=/tmp"] {
+        assert (try docker_layer_paths("lowerdir=/var/lib/docker/l/a$tail,$option")).is_err()
+    }
+}

@@ -1,0 +1,286 @@
+namespace bvisor
+
+// Filesystem selection for mount(2). The supervisor copies each option
+// string once. It never forwards the source name or a guest path to a
+// mount worker. Workers return a detached tree to the supervisor only.
+const TREE_TMPFS: u8 = 13
+const TREE_RAMFS: u8 = 14
+const TREE_DEVPTS: u8 = 15
+const TREE_PROC: u8 = 16
+const TREE_MQUEUE: u8 = 17
+const TREE_OVERLAY: u8 = 18
+const TREE_CGROUP: u8 = 19
+const TREE_ATTRIBUTES: u32 = 0x2000bf
+
+priv fn tree_attributes(flags: u64) -> u32 fails { std.os.Errno } {
+    // MS_RELATIME is the default. Reject ambiguous atime selections.
+    if (flags & 0x1200d0f) != flags { fail std.os.Errno { code: 22 } }
+    let atime = match flags & 0x1200400 {
+        0 | 0x200000 => 0u32,
+        0x400 => 16u32,
+        0x1000000 => 32u32,
+        _ => fail std.os.Errno { code: 22 },
+    }
+    let mask = (flags & 15).to_u32() | atime
+    if (flags & 256) != 0 { mask = mask | 0x200000 }
+    if (flags & 2048) != 0 { mask = mask | 128 }
+    mask
+}
+
+priv fn tree_flags(msg: BinaryMessage) -> i64 fails { std.os.Errno } {
+    if msg.body.len() < 5 { fail std.os.Errno { code: 22 } }
+    let flags = std.bytes.load_u32_le(msg.body, 1)
+    if (flags & TREE_ATTRIBUTES) != flags || (flags & 48) == 48 { fail std.os.Errno { code: 22 } }
+    flags.to_i64()
+}
+
+priv fn memory_option(kind: u8, key: str, value: str) fails { std.os.Errno } {
+    if value.is_empty() || value.len() > 16 { fail std.os.Errno { code: 22 } }
+    if key == "mode" || (kind == TREE_DEVPTS && key == "ptmxmode") {
+        let mode = if value.len() == 5 && value.starts_with("0") { value[1..5] } else { value }
+        let _ = context_option("mode", mode)?
+        return
+    }
+    if kind != TREE_RAMFS && (key == "uid" || key == "gid") {
+        let _ = context_option("nr_inodes", value)?
+        if (id_number(value) ?? 65536) > 65535 { fail std.os.Errno { code: 22 } }
+        return
+    }
+    if kind == TREE_TMPFS {
+        if key == "size" && value.ends_with("%") {
+            let percent = value[0..value.len() - 1]
+            let _ = context_option("nr_inodes", percent)?
+            if (id_number(percent) ?? 101) > 100 { fail std.os.Errno { code: 22 } }
+            return
+        }
+        if key == "size" || key == "nr_inodes" {
+            let _ = context_option("size", value)?
+            return
+        }
+    }
+    fail std.os.Errno { code: 22 }
+}
+
+priv fn memory_options(kind: u8, opts: str, fs: i64) needs { Linux } fails { std.os.Errno } {
+    if opts.len() > 256 || (kind != TREE_TMPFS && kind != TREE_RAMFS && kind != TREE_DEVPTS) {
+        fail std.os.Errno { code: 22 }
+    }
+    let private = false
+    if !opts.is_empty() {
+        let entries = opts.split(",")
+        if entries.len() > 16 { fail std.os.Errno { code: 22 } }
+        for entry in entries {
+            if kind == TREE_DEVPTS && entry == "newinstance" && !private {
+                private = true
+                if fs >= 0 { let _ = Linux.fs_create(431, fs, 0, c"newinstance".as_ptr(), 0, 0)? }
+                continue
+            }
+            let parts = entry.split("=")
+            if parts.len() != 2 { fail std.os.Errno { code: 22 } }
+            memory_option(kind, parts[0], parts[1])?
+            if fs >= 0 {
+                provide { std.mem.Arena } {
+                    let _ = Linux.fs_string(431, fs, 1, cstr(parts[0])?, cstr(parts[1])?, 0)?
+                }
+            }
+        }
+    }
+    if kind == TREE_DEVPTS && !private { fail std.os.Errno { code: 1 } }
+}
+
+fn detached_tree(fs: i64, flags: i64) -> i32 needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.fs_create(431, fs, 6, 0, 0, 0)?
+    Linux.fs_mount(432, fs, 1, flags)?.to_i32()
+}
+
+fn memory_tree(msg: BinaryMessage) -> i32 needs { Linux } fails { std.os.Errno } {
+    let flags = tree_flags(msg)?
+    if !msg.fds.is_empty() { fail std.os.Errno { code: 22 } }
+    let opts = msg.body.to_str_range(5, msg.body.len()) ?? { fail std.os.Errno { code: 22 } }
+    let kind = msg.body.byte(0)
+    let fs = match kind {
+        TREE_TMPFS => Linux.fs_context(430, c"tmpfs", 1)?,
+        TREE_RAMFS => Linux.fs_context(430, c"ramfs", 1)?,
+        TREE_DEVPTS => Linux.fs_context(430, c"devpts", 1)?,
+        _ => fail std.os.Errno { code: 22 },
+    }
+    defer close(fs.to_i32())
+    memory_options(kind, opts, fs)?
+    detached_tree(fs, flags)?
+}
+
+priv fn namespace_filesystem(kind: u8, flags: i64) -> i32 needs { Linux } fails { std.os.Errno } {
+    let fs = match kind {
+        TREE_PROC => Linux.fs_context(430, c"proc", 1)?,
+        TREE_MQUEUE => Linux.fs_context(430, c"mqueue", 1)?,
+        TREE_CGROUP => Linux.fs_context(430, c"cgroup2", 1)?,
+        _ => fail std.os.Errno { code: 22 },
+    }
+    defer close(fs.to_i32())
+    detached_tree(fs, flags)?
+}
+
+// procfs selects the active PID namespace at fsopen. setns for PID
+// namespaces only changes where future children are born. Never create
+// a procfs in the persistent worker's own PID namespace.
+fn namespace_tree(msg: BinaryMessage) -> i32 needs { Linux } fails { std.os.Errno } {
+    let flags = tree_flags(msg)?
+    if msg.body.len() != 5 || msg.fds.len() != 1 || msg.fds[0] != 3 || (flags & 14) != 14 {
+        fail std.os.Errno { code: 22 }
+    }
+    let kind = msg.body.byte(0)
+    if kind == TREE_MQUEUE || kind == TREE_CGROUP {
+        let space = if kind == TREE_MQUEUE { 0x08000000i32 } else { 0x02000000i32 }
+        let home = if kind == TREE_MQUEUE { 1i32 } else { 2i32 }
+        let _ = Linux.setns(3, space)?
+        defer { if (Linux.setns(home, space) ?? -1) != 0 { worker_exit(1) } }
+        return namespace_filesystem(kind, flags)?
+    }
+    if kind != TREE_PROC { fail std.os.Errno { code: 22 } }
+    let _ = Linux.setns(3, 0x20000000)?
+    let child = Linux.fork_peer(56, 17, 0, 0, 0, 0)?.to_i32()
+    if child == 0 {
+        let result = try { namespace_filesystem(kind, flags)? } catch { std.os.Errno { code } => 0 - code }
+        try { context_reply(result)? } catch { std.os.Errno { .. } => worker_exit(1) }
+        worker_exit(0)
+    }
+    // If the child was killed we cannot determine whether it already
+    // sent the result. Close the channel instead of risking a double reply.
+    let status: [i32; 1] = [0]
+    while true {
+        let pid = try { Linux.wait(child, mut status, 0)? } catch {
+            std.os.Errno { code: 4 } => continue,
+            std.os.Errno { .. } => -1,
+        }
+        if pid != child || status[0] != 0 { worker_exit(1) }
+        break
+    }
+    0
+}
+
+fn system_filesystem(k: Kernel, r: Request, ns: i32, target: i32) needs { Linux } fails { std.os.Errno } {
+    let fs = r.path(r.c) ?? { fail std.os.Errno { code: 14 } }
+    let opts = if r.e == 0 { "" } else { r.path(r.e) ?? { fail std.os.Errno { code: 14 } } }
+    if fs == "sysfs" {
+        if r.d != 15 || !opts.is_empty() || k.system_sys < 0 { fail std.os.Errno { code: 1 } }
+        // open_tree(CLONE) must use the caller's mount namespace. Match
+        // that mount against the pinned read-only synthetic tree.
+        let source = pin_mount_name(r, "/sys", 0)?
+        defer close(source)
+        let expected = stat_words(k.system_sys)?
+        let actual = stat_words(source)?
+        if actual[0] != expected[0] || actual[1] != expected[1] || (mount_info(source)?[10] & 15) != 15 {
+            fail std.os.Errno { code: 1 }
+        }
+        system_exchange(k.move_worker, b"B", [ns, source, target], r, 0)?
+        return
+    }
+    let kind = match fs {
+        "tmpfs" => TREE_TMPFS,
+        "ramfs" => TREE_RAMFS,
+        "devpts" => TREE_DEVPTS,
+        "proc" => TREE_PROC,
+        "mqueue" => TREE_MQUEUE,
+        "cgroup2" => TREE_CGROUP,
+        "overlay" => TREE_OVERLAY,
+        _ => fail std.os.Errno { code: 19 },
+    }
+    let flags = tree_attributes(r.d)?
+    let packet = std.bytes.Bytes.new()
+    packet.push_byte(kind)
+    packet.push_u32_le(flags)
+    let channel = k.context_worker
+    let handles = Vec.new<i32>()
+    defer close_all(handles)
+    if kind == TREE_PROC || kind == TREE_MQUEUE || kind == TREE_CGROUP {
+        if !opts.is_empty() || (flags & 14) != 14 { fail std.os.Errno { code: 1 } }
+        channel = k.nodes_worker
+        let (name, space) = match kind {
+            TREE_PROC => ("pid", 0x20000000u32),
+            TREE_MQUEUE => ("ipc", 0x08000000u32),
+            _ => ("cgroup", 0x02000000u32),
+        }
+        let fd = open("/proc/${r.tid}/ns/$name", CLOEXEC, 0)?
+        handles.push(fd)
+        check_system_namespace(r, fd, space)?
+        if kind == TREE_PROC && Linux.ioctl_arg(fd, 0x8004b708, r.tid.to_i32())? <= 0 { fail std.os.Errno { code: 1 } }
+    } else if kind == TREE_OVERLAY {
+        channel = k.layers_worker
+        prepare_overlay(k, r, opts, flags, mut handles)?
+    } else {
+        memory_options(kind, opts, -1)?
+        packet.push_str(opts)
+    }
+    if channel < 0 || !r.valid() { fail std.os.Errno { code: 1 } }
+    if handles.is_empty() {
+        if Linux.send(channel, packet, 0x4040)?.to_u64() != packet.len() { fail std.os.Errno { code: 5 } }
+    } else { send_binary_rights(channel, packet, handles)? }
+    let tree = context_result(channel, true)?
+    defer close(tree)
+    system_exchange(k.move_worker, b"M", [ns, tree, target], r, 0)?
+}
+
+test "legacy filesystems translate only supported mount attributes" {
+    assert tree_attributes(270)? == 0x20000e
+    assert tree_attributes(0x1000002)? == 34
+    assert tree_attributes(0x20000e)? == 14
+    assert tree_attributes(0xc00)? == 144
+    for bad in [16u64, 32, 0x1000, 0x2000, 0x4000, 0x10000, 0x20000, 0x200400, 0x1000400, 0x10000000, 0x100000000] {
+        assert (try tree_attributes(bad)).is_err()
+    }
+}
+
+test "filesystem-specific scalar validation handles systemd and Docker mount data" {
+    provide { Linux } {
+        memory_options(TREE_TMPFS, "mode=01777,size=20%,nr_inodes=800k", -1)?
+        memory_options(TREE_TMPFS, "mode=0755,mode=755,size=65536k", -1)?
+        memory_options(TREE_RAMFS, "mode=0700", -1)?
+        memory_options(TREE_DEVPTS, "newinstance,ptmxmode=0666,mode=0620,gid=5", -1)?
+        for options in ["size=101%", "mode=02000", "mode=,size=8k", "user_id=0", "size=1m,dev", "path=/sys",
+            "mode=0700\0", "newinstance", "uid=65536", "ptmxmode=0777", "source=/dev/null", "nr_inodes=25%"] {
+            assert (try memory_options(TREE_TMPFS, options, -1)).is_err()
+        }
+        for options in ["", "mode=620", "newinstance,newinstance", "newinstance,size=16k"] {
+            assert (try memory_options(TREE_DEVPTS, options, -1)).is_err()
+        }
+        assert (try memory_options(TREE_RAMFS, "size=32k", -1)).is_err()
+        assert (try memory_options(TREE_PROC, "", -1)).is_err()
+    }
+}
+
+test "namespace filesystems and layer configuration have separate syscall policies" {
+    let nodes = worker_policy(.MountNodes)
+    let layers = worker_policy(.MountLayers)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [2u32, 41, 59, 155, 165, 166, 257, 272, 428, 429, 433, 437, 442] {
+        data.put_u32_le(0, nr)
+        assert evaluate(nodes, data)? == EPERM && evaluate(layers, data)? == EPERM
+    }
+    data.put_u32_le(0, 56)
+    data.put_u32_le(16, 17)
+    assert evaluate(nodes, data)? == ALLOW && evaluate(layers, data)? == EPERM
+    data.put_u32_le(16, 0x20000011)
+    assert evaluate(nodes, data)? == EPERM
+    data.put_u32_le(0, 81)
+    data.put_u32_le(16, 2)
+    assert evaluate(nodes, data)? == EPERM && evaluate(layers, data)? == ALLOW
+    data.put_u32_le(0, 432)
+    data.put_u32_le(24, 1)
+    for fd in [0u32, 1, 4, 5, 129, 130] {
+        data.put_u32_le(16, fd)
+        assert evaluate(layers, data)? == (if fd == 5 || fd == 129 { ALLOW } else { EPERM })
+        assert evaluate(nodes, data)? == (if fd == 4 { ALLOW } else { EPERM })
+    }
+    data.put_u32_le(0, 308)
+    for kind in [0u32, 0x20000, 0x02000000, 0x04000000, 0x08000000, 0x10000000, 0x20000000, 0x40000000] {
+        data.put_u32_le(24, kind)
+        assert evaluate(layers, data)? == EPERM
+        for fd in [0u32, 1, 2, 3, 4] {
+            data.put_u32_le(16, fd)
+            let allow = (fd == 3 && (kind == 0x02000000 || kind == 0x08000000 || kind == 0x20000000)) ||
+                (fd == 1 && kind == 0x08000000) || (fd == 2 && kind == 0x02000000)
+            assert evaluate(nodes, data)? == (if allow { ALLOW } else { EPERM })
+        }
+    }
+}

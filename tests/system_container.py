@@ -71,7 +71,8 @@ def check_helpers(pid):
     parent = next(line.split()[1] for line in Path(f"/proc/{pid}/status").read_text().splitlines()
                   if line.startswith("PPid:"))
     expected = {"rb-route": 0x1000, "rb-sysctl": 0x201000,
-                "rb-fsctx": 0x200000, "rb-mntattr": 0x240000, "rb-move": 0x240000,
+                "rb-fsctx": 0x200000, "rb-nsfs": 0x200000, "rb-layers": 0x20001B,
+                "rb-mntattr": 0x240000, "rb-move": 0x240000,
                 "rb-umount": 0x240000, "rb-pivot": 0x240000}
     children = Path(f"/proc/{parent}/task/{parent}/children").read_text().split()
     for child in children:
@@ -201,6 +202,8 @@ def exercise(binary, rootfs, base, online):
                     # An open handle must not outlive the caller's authority.
                     call(157, 24, 21, 0, 0, 0);
                     deny(430, "tmpfs", 1);
+                    deny(165, "tmpfs", $path, "tmpfs", 6, "size=64k");
+                    deny(165, "sysfs", $path, "sysfs", 15, 0);
                     deny(429, $tree, "", -100, $path, 4);
                     deny(442, $tree, "", 0x1000, pack("Q<4", 1, 0, 0, 0), 32);
                     deny(166, $other, 2);
@@ -227,7 +230,23 @@ def exercise(binary, rootfs, base, online):
                 die "lost mount" unless -f "$path/probe";
                 call(166, $path, 2);
                 die "stale mount" if -f "$path/probe";
-                call(165, "tmpfs", $path, "tmpfs", 6, "size=128k");
+                # Legacy mount cannot bypass the filesystem allowlist.
+                # Exercise flags 15 too, formerly a separate ptrace path.
+                deny(165, "sysfs", $path, "sysfs", 0, 0);
+                deny(165, "sysfs", $path, "sysfs", 15, "unexpected");
+                deny(165, "tmpfs", $path, "tmpfs", 15, "size=16k,source=/tmp");
+                deny(165, "tmpfs", $path, "tmpfs", 6, "size=101%");
+                deny(165, "ramfs", $path, "ramfs", 6, "size=128k");
+                deny(165, "devpts", $path, "devpts", 10, "mode=0620");
+                deny(165, "proc", $path, "proc", 0, 0);
+                deny(165, "mqueue", $path, "mqueue", 0, 0);
+                deny(165, "overlay", $path, "overlay", 0, "lowerdir=/etc,upperdir=/tmp,workdir=/run");
+                deny(165, "other", $path, "debugfs", 15, 0);
+                call(165, "sysfs", $path, "sysfs", 15, 0);
+                die "expected read-only synthetic sysfs" if -e "$path/firmware" || open($f, ">", "$path/block");
+                call(166, $path, 0);
+                call(165, "tmpfs", $path, "tmpfs", 6, "size=128k,mode=0710");
+                die "incorrect mount mode" unless ((stat $path)[2] & 07777) == 0710;
                 open($f, ">", "$path/regular") or die $!;
                 deny(166, $path, 0); # in use
                 close $f;
@@ -324,6 +343,15 @@ def exercise(binary, rootfs, base, online):
             docker import /tmp/image.tar local:probe
             docker run --rm --memory 64m --pids-limit 12 local:probe /bin/sh -ec '
                 test "$$" = 1
+                test "$(/bin/busybox cat /proc/1/comm)" = sh
+                test -d /dev/mqueue
+                test -c /dev/pts/ptmx
+                /bin/busybox touch /owned
+                /bin/busybox chown 123:456 /owned
+                test "$(/bin/busybox stat -c %u:%g /owned)" = 123:456
+                /bin/busybox chmod 600 /owned
+                /bin/busybox mv /bin/sh /bin/moved
+                test -L /bin/moved && test ! -L /bin/sh
                 test "$(/bin/busybox cat /proc/self/cgroup)" = "0::/"
                 test "$(/bin/busybox cat /sys/fs/cgroup/pids.max)" = 12
                 test "$(/bin/busybox cat /sys/fs/cgroup/memory.max)" = 67108864
