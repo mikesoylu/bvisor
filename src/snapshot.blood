@@ -1,0 +1,278 @@
+namespace bvisor
+
+@derive(std.Json)
+struct Layer { path: str, file: str, kind: str }
+@derive(std.Json)
+struct FsImage {
+    version: u32 = 1
+    // Images predating this setting truncated fractional seconds.
+    tar_nanos: Option<bool> = .None
+    attributes: str = ""
+    sockets: Vec<UnixNode> = []
+    layers: Vec<Layer> = []
+}
+
+struct PinnedMount { fd: i32, kind: str }
+
+fn private_volume(o: Options, m: Mount) -> bool {
+    m.r#type == "bind" && !m.read_only() && (o.overlay_all || o.execution.private_paths.contains(m.destination))
+}
+
+fn volume_image(o: Options, path: str, kind: str) -> str fails { Error } {
+    if o.restored.get_view(path) is .Some(layer) {
+        ensure(layer.kind == kind, "wrong image type for mount at $path")?
+        return layer.file.clone()
+    }
+    ""
+}
+
+fn tmpfs_mount(m: Mount) -> bool {
+    m.r#type == "tmpfs" && std.path.normalize(m.destination) != "/dev" && !m.read_only()
+}
+
+// Pin the exact mount, even if a later mount hides it or a guest renames
+// its parent. Neither the CLI nor archive names supply host mount paths.
+fn pin_tmpfs(mut mounts: Map<str, PinnedMount>, root: str, path: str, o: Options) needs { Linux }
+    fails { Error, std.os.Errno } {
+    ensure(!mounts.contains(path), "duplicate tmpfs destination: $path")?
+    let dir = "$root$path"
+    let fd = open(dir, O_PATH | NOFOLLOW | DIRECTORY, 0)?
+    let image = volume_image(o, path, "tmpfs")?
+    if !image.is_empty() { restore_archive(image, dir, false)? }
+    mounts.insert(path.clone(), PinnedMount { fd, kind: "tmpfs" })
+}
+
+fn load_images(mut o: Options, c: Config) needs { std.sys.Fs }
+    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    for image in o.images {
+        let path = "$image/image.json"
+        let plan = if std.sys.Fs.exists(path)? {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 131072)?
+            std.json.decode<FsImage>(bytes.to_str()?)?
+        } else {
+            // Root-only archives from the first format have no manifest.
+            FsImage { layers: [Layer { path: "/", kind: "upper", file: "upper.tar" }] }
+        }
+        ensure(!plan.layers.is_empty() && (plan.version == 1 || plan.version == 2) &&
+            ((plan.version == 1) == plan.sockets.is_empty()), "unsupported filesystem image")?
+        if !plan.sockets.is_empty() {
+            ensure(o.command == "restore" && o.socket_nodes.is_empty() && plan.sockets.len() <= 128,
+                "filesystem sockets require a matching process restore")?
+            for node in plan.sockets {
+                node.validate()?
+                let found = for item in plan.layers {
+                    if item.path == node.layer && item.kind == "tmpfs" { break true }
+                } else { false }
+                ensure(found, "missing Unix socket layer")?
+            }
+            o.socket_nodes = plan.sockets.clone()
+        }
+        if !plan.attributes.is_empty() {
+            o.attribute_sources.push(AttributeSource { file: "$image/$ATTR_IMAGE_NAME", plan: plan.clone() })
+        }
+        for layer in plan.layers {
+            let dest = layer.path
+            ensure(absolute(dest) && std.path.normalize(dest) == dest, "invalid image destination")?
+            ensure(valid_id(layer.file) && layer.file.ends_with(".tar"), "invalid archive name")?
+            let archive = "$image/${layer.file}"
+            if plan.tar_nanos is .Some(precise) { o.archive_nanos.insert(dest.clone(), precise) }
+            if layer.kind == "upper" && dest == "/" {
+                ensure(o.restore.is_empty(), "duplicate root overlay")?
+                o.restore = archive
+                o.overlay = true
+            } else {
+                let tmpfs = layer.kind == "tmpfs"
+                ensure((tmpfs || layer.kind == "volume" || layer.kind == "file") && !o.restored.contains(dest), "invalid or duplicate mount image")?
+                let present = tmpfs && c.root.path == "/" && dest == "/tmp"
+                for m in c.mounts {
+                    if std.path.normalize(m.destination) != dest { continue }
+                    present = if tmpfs { tmpfs_mount(m) } else { private_volume(o, m) }
+                }
+                ensure(present, "missing private ${layer.kind} mount at $dest")?
+                o.restored.insert(dest.clone(), Layer { path: dest.clone(), kind: layer.kind.clone(), file: archive })
+            }
+        }
+    }
+}
+
+fn snapshot_plan(mounts: Map<str, PinnedMount>, targets: Vec<str>, id: str) -> FsImage fails { Error } {
+    let image = FsImage {}
+    let selected = Set.new<str>()
+    let paths: Vec<str> = if targets.is_empty() { ["/"] } else { targets.clone() }
+    for request in paths {
+        let path = if request.starts_with("$id:") { request[id.len() + 1..request.len()].clone() } else { request.clone() }
+        if path == "all-tmpfs" || path == "all-volumes" {
+            for dest in mounts.keys_view() {
+                if selected.contains(dest) { continue }
+                if mounts.get_view(dest) is .Some(m) {
+                    if (path == "all-tmpfs") != (m.kind == "tmpfs") { continue }
+                    image.layers.push(Layer { path: dest.clone(), kind: m.kind.clone(), file: "${m.kind}-${image.layers.len()}.tar" })
+                    selected.insert(dest.clone())
+                }
+            }
+            continue
+        }
+        ensure(!selected.contains(path), "repeated checkpoint target: $path")?
+        if path == "/" {
+            image.layers.push(Layer { path: "/", kind: "upper", file: "upper.tar" })
+        } else if mounts.get_view(path) is .Some(m) {
+            image.layers.push(Layer { path: path.clone(), kind: m.kind.clone(), file: "${m.kind}-${image.layers.len()}.tar" })
+        } else { fail Error { message: "expected a writable tmpfs or private bind mountpoint: $path" } }
+        selected.insert(path)
+    }
+    ensure(!image.layers.is_empty() && image.layers.len() <= 128, "select 1 to 128 filesystems")?
+    image
+}
+
+fn snapshot_mounts(s: Supervisor, fd: i32, paths: Vec<str>, attrs: [u8], sockets: Vec<UnixNode>) needs { Linux }
+    fails { Error, std.os.Errno } {
+    let plan = snapshot_plan(s.mounts, paths, s.record.state.id)?
+    plan.tar_nanos = .Some(s.tar_nanos)
+    let fds = Vec.new<i32>()
+    let upper = -1i32
+    defer { close(upper) }
+    for layer in plan.layers {
+        if layer.path == "/" {
+            upper = open("${s.dir}/layer/upper", DIRECTORY | NOFOLLOW, 0) ?? -1
+            ensure(upper >= 0, "root checkpoint requires --overlay2=root:memory")?
+            fds.push(upper)
+        } else {
+            let m = s.mounts.get_view(layer.path) ?? { fail Error { message: "missing mount" } }
+            fds.push(m.fd)
+        }
+    }
+    plan.attributes = attribute_key(attrs)
+    if !sockets.is_empty() {
+        plan.version = 2
+        plan.sockets = sockets.clone()
+    }
+    let response = std.json.encode(Response { output: std.json.encode(plan) })
+    ensure(response.len() <= MAX_REQUEST, "snapshot manifest too large")?
+    send_fds(fd, response, fds)?
+    if !attrs.is_empty() { send_attributes(fd, attrs)? }
+}
+
+fn discard_archives(files: Vec<str>) needs { std.sys.Fs } {
+    for file in files {
+        try { std.sys.Fs.remove(file)? } catch { std.sys.IoError { .. } => continue }
+    }
+}
+
+// The supervisor owns the pause and its rollback. It keeps serving the
+// control socket while the client writes the archives, and watches the
+// connection for disconnects, including SIGKILL of the exporting CLI.
+@derive(Copy)
+struct Export {
+    fd: i32 = -1
+    resume: bool = false
+    keep: bool = false
+    deadline: u64 = 0
+}
+
+fn release_pause(mut s: Supervisor) needs { Linux, std.sys.Fs, std.sys.Clock } fails { Error, std.os.Errno, std.sys.IoError } {
+    thaw(mut s)?
+    transition(mut s, "running")?
+}
+
+fn begin_export(mut s: Supervisor, client: i32, r: Control) needs { Linux, std.sys.Clock, std.sys.Fs }
+    fails { Error, std.os.Errno, std.sys.IoError } {
+    let running = s.record.state.status == "running"
+    ensure(s.exporter.fd < 0 && !s.saved && (running || s.record.state.status == "paused"), "filesystem checkpoint unavailable")?
+    if running { freeze(mut s)? }
+    errdefer {
+        if running {
+            try { release_pause(mut s)? } catch {
+                Error { .. } | std.os.Errno { .. } | std.sys.IoError { .. } => print(2, "runb: snapshot rollback failed\n"),
+            }
+        }
+    }
+    if running { transition(mut s, "paused")? }
+    let attrs = capture_attributes(s, r.args)?
+    snapshot_mounts(s, client, r.args, attrs, [])?
+    s.exporter = Export { fd: client, resume: running, keep: r.leave_running, deadline: std.sys.Clock.now() + 60000000000 }
+}
+
+fn finish_export(mut s: Supervisor) needs { Linux, std.sys.Fs, std.sys.Clock } {
+    let e = s.exporter
+    s.exporter = Export {}
+    defer close(e.fd)
+    let commit = (recv(e.fd) ?? "") == "commit"
+    let result = Response {}
+    try {
+        if commit && !e.keep {
+            signal_members(s.dir, s.tasks, 9, 0, 0, false)?
+            s.saved = true
+        } else if e.resume { release_pause(mut s)? }
+        if !commit { result.error = "filesystem checkpoint cancelled" }
+    } catch {
+        Error { message } => result.error = message.clone(),
+        std.os.Errno { code } => result.error = "checkpoint transition failed: errno $code",
+        std.sys.IoError { .. } => result.error = "checkpoint transition failed",
+    }
+    success(e.fd, result)
+    complete_wait(mut s.waiters, WAIT_FS, result)
+}
+
+fn checkpoint_fs(o: Options, dir: str) needs { Linux, std.sys.Fs }
+    fails { Error, std.os.Errno, std.Malformed, std.sys.IoError, std.json.Bad } {
+    ensure(!o.checkpoint.is_empty(), "--image-path is required")?
+    if !std.sys.Fs.exists(o.checkpoint)? { std.sys.Fs.create_dir_mode(o.checkpoint, 448)? }
+    let fd = endpoint(dir, false)?
+    defer close(fd)
+    send(fd, std.json.encode(Control { op: "snapshot", args: o.check_paths.clone(), leave_running: o.leave_running }))?
+    let files = export_or_abort(fd, o.checkpoint)?
+    errdefer discard_archives(files)
+    send(fd, "commit")?
+    let _ = response(fd)?
+}
+
+fn export_or_abort(fd: i32, dest: str) -> Vec<str> needs { Linux, std.sys.Fs }
+    fails { Error, std.os.Errno, std.Malformed, std.sys.IoError, std.json.Bad } {
+    errdefer {
+        reply(fd, "abort")
+        let _ = recv(fd) ?? ""
+    }
+    receive_mounts(fd, dest)?
+}
+
+fn receive_mounts(fd: i32, dest: str) -> Vec<str> needs { Linux, std.sys.Fs }
+    fails { Error, std.os.Errno, std.Malformed, std.sys.IoError, std.json.Bad } {
+    let msg = receive_fds(fd, MAX_REQUEST)?
+    defer close_all(msg.fds)
+    let res = std.json.decode<Response>(msg.body)?
+    ensure(res.error.is_empty(), res.error)?
+    let image = std.json.decode<FsImage>(res.output)?
+    ensure(!msg.fds.is_empty() && msg.fds.len() == image.layers.len(), "snapshot mount count mismatch")?
+    let files = Vec.new<str>()
+    errdefer discard_archives(files)
+    if !image.attributes.is_empty() { receive_attributes(fd, dest, image.attributes, mut files)? }
+    for i in 0..image.layers.len() {
+        let name = image.layers[i].file
+        ensure(valid_id(name) && name.ends_with(".tar"), "invalid snapshot file")?
+        let path = "$dest/$name"
+        let out = open(path, NOFOLLOW | 0xc1, 384)?
+        defer close(out)
+        files.push(path)
+        archive(msg.fds[i], out, image.layers[i], image.sockets, image.tar_nanos ?? false)?
+        write_all(out, std.bytes.Bytes.zeroed(1024))?
+        let _ = Linux.sync_file(out)?
+    }
+    let manifest = "$dest/image.json"
+    let out = open(manifest, NOFOLLOW | 0xc1, 384)?
+    defer close(out)
+    files.push(manifest)
+    write_all(out, res.output)?
+    let _ = Linux.sync_file(out)?
+    files
+}
+
+test "snapshot path expansion and exact mount names" {
+    let mounts = Map.new<str, PinnedMount>()
+    mounts.insert("/data", PinnedMount { fd: 1, kind: "tmpfs" })
+    mounts.insert("/run", PinnedMount { fd: 2, kind: "tmpfs" })
+    mounts.insert("/config", PinnedMount { fd: 3, kind: "file" })
+    let image = snapshot_plan(mounts, ["/", "pod:/data", "all-tmpfs"], "pod")?
+    assert image.layers.len() == 3 && image.layers[0].file == "upper.tar"
+    let sub = try snapshot_plan(mounts, ["/run/child"], "pod")
+    assert sub.is_err()
+}

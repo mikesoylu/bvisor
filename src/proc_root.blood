@@ -1,0 +1,112 @@
+namespace bvisor
+
+// Stubs are keys in a virtual lookup table. Never create files on the
+// host or allow the caller to replace a task, alias or directory.
+fn proc_stubs(value: str) -> Vec<str> fails { Error } {
+    let stubs = Vec.new<str>()
+    if value.is_empty() { return stubs }
+    for item in value.split(",") {
+        let name = item.trim()
+        ensure(valid_id(name) && virtual_leaf(name) && !std.text.is_ascii_digit(name.byte(0)),
+            "invalid proc stub name")?
+        let path = "/proc/$name"
+        ensure(name != "self" && name != "thread-self" && name != "net" && name != "mounts" &&
+            !proc_directory_name(path), "cannot stub a proc directory or link")?
+        ensure(stubs.len() < 64 && !stubs.contains(path), "too many or duplicate proc stubs")?
+        stubs.push(path)
+    }
+    stubs
+}
+
+struct ProcName { name: str, kind: u8 }
+
+fn root_names(k: Kernel) -> Vec<ProcName> {
+    let names: Vec<ProcName> = [ProcName { name: ".", kind: 4 }, ProcName { name: "..", kind: 4 }]
+    for name in ["bus", "fs", "gvisor", "irq", "pressure", "sys", "sysvipc"] {
+        if proc_directory(k, "/proc/$name") { names.push(ProcName { name: name.clone(), kind: 4 }) }
+    }
+    for name in ["mounts", "net"] {
+        if !proc_link("/proc/$name", k.masks).is_empty() { names.push(ProcName { name: name.clone(), kind: 10 }) }
+    }
+    for name in ["cgroups", "cmdline", "cpuinfo", "devices", "filesystems", "loadavg",
+        "meminfo", "modules", "sentry-meminfo", "stat", "uptime", "version", "vmstat"] {
+        let path = "/proc/$name"
+        if listed_path(k, path) && !k.stubs.contains(path) { names.push(ProcName { name: name.clone(), kind: 8 }) }
+    }
+    for path in k.stubs {
+        if listed_path(k, path) { names.push(ProcName { name: path[6..path.len()].clone(), kind: 8 }) }
+    }
+    names
+}
+
+// On Linux, subset=pid skips the static directory entries and starts
+// self, thread-self and numeric PIDs at FIRST_PROCESS_ENTRY (256).
+// Keep their offsets intact. Only locations below 256 belong to this
+// synthetic prefix. Both amd64 dirent variants need the same alignment.
+priv fn proc_prefix(entries: Vec<ProcName>, start: u64, count: u64, legacy: bool)
+    -> (std.bytes.Bytes, u64) fails { std.os.Errno } {
+    let out = std.bytes.Bytes.new()
+    let offset = start
+    for i in start..entries.len() {
+        let item = entries[i]
+        let size = ((item.name.len() + 27) / 8) * 8
+        if out.len() + size > count {
+            if out.is_empty() { fail std.os.Errno { code: 22 } }
+            break
+        }
+        let end = out.len() + size
+        offset = if i + 1 == entries.len() { 256u64 } else { i + 1 }
+        out.push_u64_le(if i < 2 { 1 } else { 0x40000000 + i })
+        out.push_u64_le(offset)
+        out.push_u16_le(size.to_u16())
+        if !legacy { out.push_byte(item.kind) }
+        out.push_str(item.name)
+        out.resize(end, 0)
+        if legacy { out.set(end - 1, item.kind) }
+    }
+    (out, offset)
+}
+
+// Inspect the caller's directory, then pin it and confirm the actual
+// procfs root inode before touching the shared position. Native iteration
+// remains with Linux under guest credentials, even on the same descriptor.
+fn proc_getdents(mut k: Kernel, r: Request, init: Task, mut window: InitMemory)
+    needs { Linux, std.sys.Fs } fails { std.os.Errno } {
+    if !k.proc || k.restricted.contains(r.fd) || virtual_base(r) != "/proc" { r.direct(); return }
+    let fd = r.held_file()?
+    defer close(fd)
+    let st = stat_words(fd)?
+    if st[1] != 1 || (st[3] & 0xf000) != 0x4000 || fs_type(fd)? != 0x9fa0 { r.direct(); return }
+    let start = Linux.seek(fd, 0, 1)?.to_u64()
+    if start >= 256 { r.direct(); return }
+    if k.proc_entries.is_empty() { k.proc_entries = root_names(k) }
+    if start >= k.proc_entries.len() { r.direct(); return }
+    let result = proc_prefix(k.proc_entries, start, r.c & 0xffffffff, r.nr == 78)?
+    let err = window.output(init, r, r.b, result.0)
+    if err != 0 { r.respond(0, err); return }
+    if !r.valid() { return }
+    let _ = Linux.seek(fd, result.1.to_i64(), 0)?
+    r.respond(result.0.len(), 0)
+}
+
+test "proc prefix uses the two amd64 dirent layouts and a bounded native handoff" {
+    let entries: Vec<ProcName> = [ProcName { name: "net", kind: 10 }, ProcName { name: "stub1", kind: 8 }]
+    for legacy in [true, false] {
+        assert (try proc_prefix(entries, 0, 23, legacy)).is_err()
+        let first = proc_prefix(entries, 0, 55, legacy)?
+        assert first.1 == 1 && first.0.len() == 24
+        assert first.0.byte(if legacy { 23 } else { 18 }) == 10
+        let second = proc_prefix(entries, first.1, 32, legacy)?
+        assert second.0.len() == 32 && second.1 == 256
+        assert std.bytes.load_u64_le(second.0, 8) == 256
+        assert second.0.byte(if legacy { 31 } else { 18 }) == 8
+    }
+}
+
+test "proc stubs never replace task entries or directories" {
+    assert proc_stubs("kallsyms, arbitrary_file")? == ["/proc/kallsyms", "/proc/arbitrary_file"]
+    for invalid in ["..", "/proc/test", "self", "thread-self", "net", "sys", "sysvipc", "pressure",
+        "mounts", "bus", "fs", "irq", "gvisor", "1", "1/task", "a,,b", "same,same", "trailing,"] {
+        assert (try proc_stubs(invalid)).is_err()
+    }
+}

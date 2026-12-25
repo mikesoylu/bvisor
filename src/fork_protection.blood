@@ -1,0 +1,149 @@
+namespace bvisor
+
+// A new or inherited private RW area can become read-only or a guard.
+// No raw protection bits, special keys or executable modes come from
+// the image. Check the temporary layout and the final layout separately.
+@derive(std.Json, Copy)
+struct ForkProtection {
+    start: u64
+    end: u64
+    readable: bool
+}
+
+fn fork_protections(task: TaskImage) -> u64 {
+    let count = 0u64
+    for child in task.forks { count = count + child.space.protected.len() }
+    count
+}
+
+fn protected_layout(regions: Vec<Region>, m: MemoryLayout, heap_end: u64, list: Vec<ForkProtection>) -> Vec<Region> fails { Error } {
+    let bounds = m.clone()
+    if heap_end > bounds.heap_end { bounds.heap_end = heap_end }
+    protect_child(regions, bounds, list)?
+}
+
+// A single restriction may span multiple adjacent private VMAs, but
+// cannot cross a hole or extend over the edge of the original interval.
+fn protect_child(regions: Vec<Region>, m: MemoryLayout, list: Vec<ForkProtection>) -> Vec<Region> fails { Error } {
+    ensure(list.len() <= FORK_MAP_LIMIT, "too many child protection changes")?
+    let previous = 65536u64
+    for p in list {
+        ensure(p.start >= previous && p.start < p.end && p.end <= 0x800000000000 &&
+            p.start % 4096 == 0 && p.end % 4096 == 0 && p.end - p.start <= MAX_PAGES_BYTES,
+            "invalid child protection range")?
+        previous = p.end
+    }
+    let out = Vec.with_capacity<Region>(regions.len() + 2 * list.len())
+    let i = 0u64
+    let next = 0u64
+    for r in regions {
+        let cursor = r.base
+        while i < list.len() && list[i].start < r.end {
+            let p = list[i]
+            let start = if next != 0 { next } else { p.start }
+            ensure(start >= cursor && start < r.end && flexible_region(r, m),
+                "child protection needs private writable memory")?
+            if start > cursor { out.push(Region { base: cursor, end: start, flags: 6 }) }
+            cursor = std.num.min(p.end, r.end)
+            out.push(Region { base: start, end: cursor, flags: if p.readable { 4 } else { 0 } })
+            if cursor != p.end { next = cursor; break }
+            next = 0
+            i = i + 1
+        }
+        if cursor == r.base { out.push(r) }
+        else if cursor < r.end { out.push(Region { base: cursor, end: r.end, flags: 6 }) }
+    }
+    ensure(i == list.len() && out.len() <= 1024, "child protection outside restored mappings")?
+    out
+}
+
+// A child can change bytes and then return to the original protection.
+// For matching private VMAs, install a write step only on the first
+// difference. Both lists must stay ordered with respect to the splits
+// and removals that were already inferred from the maps.
+fn prepare_private_delta(mut space: ForkSpace, r: Region, layout: MemoryLayout, line: str, pid: i32)
+    needs { Linux } fails { Error, std.os.Errno } {
+    for p in space.reopened {
+        if p.start == r.base && p.end == r.end { return }
+    }
+    let source = r
+    source.flags = 6
+    ensure((r.flags == 4 || r.flags == 0) && flexible_region(source, layout) &&
+        space.count() <= FORK_MAP_LIMIT - 2, "fork difference outside private data")?
+    if !private_anonymous(line) {
+        let fd = open("/proc/$pid/exe", O_PATH, 0)?
+        defer close(fd)
+        ensure(private_line(line, stat_words(fd)?), "fork changed a file-backed protected mapping")?
+    }
+    let first = MemoryExtent { start: r.base, end: r.end }
+    let i = space.reopened.len()
+    space.reopened.push(first)
+    while i > 0 && space.reopened[i - 1].start > r.base {
+        space.reopened[i] = space.reopened[i - 1]
+        i = i - 1
+    }
+    space.reopened[i] = first
+    let last = ForkProtection { start: r.base, end: r.end, readable: r.flags == 4 }
+    i = space.protected.len()
+    space.protected.push(last)
+    while i > 0 && space.protected[i - 1].start > r.base {
+        space.protected[i] = space.protected[i - 1]
+        i = i - 1
+    }
+    space.protected[i] = last
+}
+
+const FORK_PROTECT_ENTRY: u64 = 27
+
+fn emit_protection(mut code: std.bytes.Bytes, p: ForkProtection) {
+    emit_private_mode(mut code, MemoryExtent { start: p.start, end: p.end }, if p.readable { 1 } else { 0 })
+}
+
+fn emit_private_mode(mut code: std.bytes.Bytes, p: MemoryExtent, mode: u32) {
+    code.push_u16_le(0xbf48); code.push_u64_le(p.start)
+    code.push_byte(0xbe); code.push_u32_le((p.end - p.start).to_u32())
+    code.push_byte(0xba); code.push_u32_le(mode)
+    code.push_byte(0xb8); code.push_u32_le(10)
+    code.push_u16_le(0x050f)
+}
+
+fn complete_protection(t: Task, after: u64, p: ForkProtection) needs { Linux } fails { Error, std.os.Errno } {
+    complete_private_mode(t, after, MemoryExtent { start: p.start, end: p.end }, if p.readable { 1 } else { 0 })?
+}
+
+fn complete_private_mode(t: Task, after: u64, p: MemoryExtent, mode: u64) needs { Linux } fails { Error, std.os.Errno } {
+    let regs = entry_stop(t)?
+    ensure(std.bytes.load_u64_le(regs, 128) == after && std.bytes.load_u64_le(regs, 120) == 10 &&
+        std.bytes.load_u64_le(regs, 112) == p.start && std.bytes.load_u64_le(regs, 104) == p.end - p.start &&
+        std.bytes.load_u64_le(regs, 96) == mode,
+        "invalid child protection operation")?
+    ensure(std.bytes.load_u64_le(entry_stop(t)?, 80) == 0, "cannot restore child protection")?
+}
+
+test "child restrictions split only contiguous private read-write pages" {
+    let m = MemoryLayout { heap: 0x30000, heap_end: 0x32000, code: 0x40000, code_end: 0x41000,
+        data: 0x41000, data_end: 0x41800, stack: 0x42800, args: 0x42820, args_end: 0x42840,
+        env: 0x42840, env_end: 0x42860, auxv: [0, 0] }
+    let regions: Vec<Region> = [Region { base: 0x12000, end: 0x14000, flags: 6 },
+        Region { base: 0x14000, end: 0x18000, flags: 6 }, Region { base: 0x30000, end: 0x32000, flags: 6 }]
+    let a = ForkProtection { start: 0x13000, end: 0x15000, readable: false }
+    let b = ForkProtection { start: 0x15000, end: 0x17000, readable: true }
+    let result = protect_child(regions, m, [a, b])?
+    assert result.len() == 6 && result[0].end == a.start
+    assert result[1].flags == 0 && result[2].flags == 0 && result[3].flags == 4 && result[4].flags == 6
+    let code = std.bytes.Bytes.new()
+    emit_protection(mut code, a)
+    emit_protection(mut code, b)
+    assert code.len() == FORK_PROTECT_ENTRY * 2
+    assert std.bytes.load_u32_le(code, 16) == 0 && std.bytes.load_u32_le(code, 16 + FORK_PROTECT_ENTRY) == 1
+    assert (try protect_child(regions, m, [b, a])).is_err()
+    for start in [0u64, 0x11000u64, 0x13001u64, 0x17000u64, 0x18000u64, 0x30000u64, 0x32000u64] {
+        let invalid = ForkProtection { start, end: start + 8192, readable: true }
+        assert (try protect_child(regions, m, [invalid])).is_err()
+    }
+    regions[1].mapped_fd = 4
+    assert (try protect_child(regions, m, [a])).is_err()
+    regions[1].mapped_fd = 0
+    regions[1].base = 0x15000
+    assert (try protect_child(regions, m, [a])).is_err()
+}

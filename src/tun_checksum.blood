@@ -1,0 +1,184 @@
+namespace bvisor
+
+// Native endian virtio_net_hdr on this little-endian, non-mergeable
+// IFF_TUN queue. Metadata is local to the two endpoints, outside the
+// IP MTU, the token bucket and packet capture.
+const VNET_BYTES: u64 = 10
+
+@derive(Copy)
+struct LinkChecksums {
+    gso: bool = false
+    capture: bool = false
+    tx: bool = false
+    rx: bool = false
+}
+
+fn LinkChecksums.size(mode: LinkChecksums) -> u64 {
+    if mode.tx || mode.rx { VNET_BYTES } else { 0 }
+}
+
+@derive(Copy)
+struct FrameInfo {
+    segment: u64 = 0
+    prefix: u64 = 0
+    partial: u32 = 0
+}
+
+fn checksum_seed(k: Tuple, length: u64) -> u16 {
+    65535 - internet_checksum(b"", pseudo(k, length))
+}
+
+// Only the kernel side of the dedicated TUN queue can supply metadata.
+// A request must name the exact transport checksum field in the parsed
+// packet and include the transport pseudo-header in the seed.
+fn valid_partial(pkt: [u8], k: Tuple, start: u64, partial: u32) -> bool {
+    let offset = if k.protocol == 6 { 16u64 } else if k.protocol == 17 { 6u64 } else { return false }
+    start + offset + 2 <= pkt.len() && (partial & 65535).to_u64() == start &&
+        (partial >> 16).to_u64() == offset &&
+        std.bytes.load_u16_be(pkt, start + offset) == checksum_seed(k, pkt.len() - start)
+}
+
+// Linux can hand the TUN peer an unsegmented TCP transmission. Its
+// hdr_len is a linear-buffer hint, not a trusted transport offset.
+// Validate it against the actual data offset. Ordinary IP and seed
+// validation still run before any bytes are admitted to a stream.
+priv fn tso_size(frame: [u8], pkt: [u8], kind: u8, partial: u32) -> u64 {
+    if pkt.is_empty() || (partial >> 16) != 16 { return 0 }
+    if kind == 1 {
+        if pkt[0] >> 4 != 4 { return 0 }
+    } else if kind != 4 || pkt[0] >> 4 != 6 { return 0 }
+    let start = (partial & 65535).to_u64()
+    if start + 20 > pkt.len() { return 0 }
+    let tcp = (pkt[start + 12] >> 4).to_u64() * 4
+    let hint = std.bytes.load_u16_le(frame, 2).to_u64()
+    let size = std.bytes.load_u16_le(frame, 4).to_u64()
+    if tcp < 20 || start + tcp > hint || hint > pkt.len() || size == 0 || size > LINK_MSS ||
+        start + tcp + size >= pkt.len() || (pkt[start + 13] & (ACK | SYN | RST | 32)) != ACK { return 0 }
+    size
+}
+
+// Finish datagrams because their headers can be quoted in ICMP errors.
+// Capture and shaping also require an ordinary standalone IP packet.
+fn tun_input(mut frame: std.bytes.Bytes, n: u64, mode: LinkChecksums, complete: bool) -> Option<FrameInfo> {
+    if mode.size() == 0 { return .Some(FrameInfo {}) }
+    if n <= VNET_BYTES { return .None }
+    let kind = frame.byte(1)
+    if kind == 0 {
+        if std.bytes.load_u16_le(frame, 4) != 0 { return .None }
+    } else if !mode.gso || complete || frame.byte(0) != 1 { return .None }
+    let flags = frame.byte(0)
+    if flags == 0 || flags == 2 { return .Some(FrameInfo { prefix: VNET_BYTES }) }
+    if !mode.tx || flags != 1 { return .None }
+    let partial = std.bytes.load_u32_le(frame, 6)
+    if partial == 0 { return .None }
+    let pkt = frame.view_range(VNET_BYTES, n)
+    if fragmented(pkt) { return .None }
+    if kind != 0 {
+        let segment = tso_size(frame, pkt, kind, partial)
+        if segment == 0 { return .None }
+        return .Some(FrameInfo { prefix: VNET_BYTES, partial, segment })
+    }
+    if !complete && (partial >> 16) == 16 {
+        // The ordinary parser checks the seed after validating IP.
+        return .Some(FrameInfo { prefix: VNET_BYTES, partial })
+    }
+    let network = parse_network(pkt) ?? { return .None }
+    if !valid_partial(pkt, network.0, network.1, partial) { return .None }
+    let sum = internet_checksum(pkt[network.1..pkt.len()], 0)
+    let target = VNET_BYTES + network.1 + (partial >> 16).to_u64()
+    frame.put_u16_be(target, if sum == 0 && network.0.protocol == 17 { 65535 } else { sum })
+    .Some(FrameInfo { prefix: VNET_BYTES })
+}
+
+test "TUN partial checksums require the exact pseudo-header seed, start, protocol and field" {
+    let mode = LinkChecksums { tx: true }
+    for protocol in [6u8, 17] {
+        let key = Tuple { protocol, ip: GUEST_IP, local: 80, remote: 81 }
+        let pkt = reply_packet(key, 4, 10, ACK, b"packet data")
+        let frame = std.bytes.Bytes.zeroed(VNET_BYTES)
+        let offset = if protocol == 6 { 16u64 } else { 6u64 }
+        let field = 20u32 | (offset.to_u32() << 16)
+        frame.set(0, 1)
+        frame.put_u32_le(6, field)
+        frame.push_bytes(pkt)
+        let n = frame.len()
+        let at = VNET_BYTES + 20 + offset
+        let seed = checksum_seed(key, pkt.len() - 20)
+        frame.put_u16_be(at, seed)
+        let original = frame.clone()
+        assert tun_input(mut frame, n, LinkChecksums {}, false).is_some()
+        assert tun_input(mut frame, n, LinkChecksums { rx: true }, false).is_none()
+        for wrong in [0u32, field + 1, field - 1, field + 65536, 0xffffffff] {
+            frame.put_u32_le(6, wrong)
+            assert tun_input(mut frame, n, mode, true).is_none()
+        }
+        frame.put_u32_le(6, field)
+        frame.put_u16_be(at, seed ^ 1)
+        assert tun_input(mut frame, n, mode, true).is_none()
+        frame.put_u16_be(at, seed)
+        frame.set(1, 1)
+        assert tun_input(mut frame, n, mode, true).is_none()
+        frame.set(1, 0)
+        frame.set(0, 3)
+        assert tun_input(mut frame, n, mode, true).is_none()
+        frame.set(0, 1)
+        let info = tun_input(mut frame, n, mode, false) ?? { fail Error { message: "missing partial header" } }
+        assert info.prefix == VNET_BYTES
+        if protocol == 6 {
+            assert info.partial == field && std.bytes.eq(frame, original)
+            assert parse_checked(frame.view_range(VNET_BYTES, n), field).is_some()
+            assert parse_checked(frame.view_range(VNET_BYTES, n), field - 1).is_none()
+            assert parse_packet(frame.view_range(VNET_BYTES, n)).is_none()
+        } else { assert info.partial == 0 }
+        let full = tun_input(mut original, n, mode, true) ?? { fail Error { message: "failed completion" } }
+        original.consume(VNET_BYTES)
+        assert full.partial == 0 && std.bytes.eq(original, pkt)
+    }
+}
+
+test "TUN segmentation checks header hint, actual TCP offset and family" {
+    for v6 in [false, true] {
+        let key = Tuple { v6, protocol: 6, ip: GUEST_IP, high: LINK_PREFIX, low: 2, local: 80, remote: 81 }
+        let mode = LinkChecksums { tx: true, gso: true }
+        let raw = timed_frame(key, 5, 17, ACK, b"split-here", 65535, false, b"", .None, LinkChecksums { rx: true })
+        let n = raw.len()
+        let kind = if v6 { 4u8 } else { 1u8 }
+        let h = if v6 { 60u16 } else { 40u16 }
+        raw.set(1, kind)
+        raw.put_u16_le(2, h)
+        raw.put_u16_le(4, 4)
+        let info = tun_input(mut raw, n, mode, false) ?? { fail Error { message: "missing TSO input" } }
+        assert info.segment == 4
+        assert parse_checked(raw.view_range(VNET_BYTES, n), info.partial).is_some()
+        assert tun_input(mut raw, n, mode, true).is_none()
+        assert tun_input(mut raw, n, LinkChecksums { tx: true }, false).is_none()
+        for size in [0u16, 11, 65535] {
+            raw.put_u16_le(4, size)
+            assert tun_input(mut raw, n, mode, false).is_none()
+        }
+        raw.put_u16_le(4, 4)
+        raw.put_u16_le(2, h - 1)
+        assert tun_input(mut raw, n, mode, false).is_none()
+        raw.put_u16_le(2, h)
+        raw.set(1, if v6 { 1 } else { 4 })
+        assert tun_input(mut raw, n, mode, false).is_none()
+    }
+}
+
+test "local receive offload emits only fixed TCP and UDP checksum locations" {
+    for protocol in [6u8, 17] {
+        for v6 in [false, true] {
+            let key = Tuple { v6, protocol, ip: GUEST_IP, high: LINK_PREFIX, low: 2, local: 80, remote: 81 }
+            let mode = LinkChecksums { rx: true }
+            let full = reply_packet(key, 4, 10, ACK, b"odd payload")
+            let raw = timed_frame(key, 4, 10, ACK, b"odd payload", 65535, false, b"", .None, mode)
+            let n = raw.len()
+            assert n == full.len() + VNET_BYTES && raw.byte(0) == 1 && raw.byte(1) == 0
+            assert std.bytes.load_u16_le(raw, 6) == (if v6 { 40 } else { 20 })
+            assert std.bytes.load_u16_le(raw, 8) == (if protocol == 6 { 16 } else { 6 })
+            assert tun_input(mut raw, n, LinkChecksums { tx: true }, true).is_some()
+            raw.consume(VNET_BYTES)
+            assert std.bytes.eq(raw, full)
+        }
+    }
+}

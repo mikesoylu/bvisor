@@ -1,0 +1,211 @@
+namespace bvisor
+
+// Private extended attributes are kept outside tar. Restoring this data
+// repopulates the supervisor's inode table and never calls host setxattr.
+const ATTR_IMAGE_MAX: u64 = 8519680
+const ATTR_IMAGE_NAME: str = "user-xattrs.bin"
+
+struct AttributeSource { file: str, plan: FsImage }
+
+fn attribute_key(data: [u8]) -> str {
+    if data.is_empty() { return "" }
+    // A consistency check for mixed or corrupt files. Images must be trusted.
+    "${data.len()}-${std.hash.crc32(data)}"
+}
+
+fn attribute_layer(root: i32, fd: i32, path: str, plan: FsImage) -> u64 needs { Linux } fails { Error, std.os.Errno } {
+    ensure(absolute(path) && path == std.path.normalize(path) && !path.ends_with(" (deleted)") && path.len() <= 4096,
+        "invalid attributed file path")?
+    let id = saved_mount(fd)?
+    for i in 0..plan.layers.len() {
+        let dest = plan.layers[i].path
+        if !in_layer(path, dest) { continue }
+        let mount = saved_node(root, dest)?
+        defer close(mount)
+        if saved_mount(mount)? == id { return i }
+    }
+    fail Error { message: "extended attributes require their private mount in the checkpoint" }
+}
+
+// The metadata pin can come from a different mount namespace. Its
+// procfs link can be relative to the detached mount's root. Try each
+// participating mount and require the pinned inode and visible mount.
+fn attributed_path(root: i32, raw: str, key: str, plan: FsImage) -> str needs { Linux } fails { Error, std.os.Errno } {
+    ensure(absolute(raw) && !raw.ends_with(" (deleted)"), "unlinked attribute target")?
+    for layer in plan.layers {
+        let dir = layer.path
+        let joined = if dir == "/" { raw.clone() } else if raw == "/" { dir.clone() } else { "$dir$raw" }
+        for path in [joined, raw.clone()] {
+            if !in_layer(path, dir) { continue }
+            let node = saved_node(root, path) ?? -1
+            if node < 0 { continue }
+            defer close(node)
+            let st = stat_words(node)?
+            if "${st[0]}/${st[1]}" != key { continue }
+            let mount = saved_node(root, dir)?
+            defer close(mount)
+            if saved_mount(node)? == saved_mount(mount)? { return path.clone() }
+        }
+    }
+    fail Error { message: "attributed inode is not on a selected mount" }
+}
+
+fn capture_attributes(s: Supervisor, paths: Vec<str>) -> std.bytes.Bytes needs { Linux, std.sys.Fs }
+    fails { Error, std.os.Errno, std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let store = s.kernel.attrs
+    if store.used == 0 { return data }
+    let plan = snapshot_plan(s.mounts, paths, s.record.state.id)?
+    let root = open("${s.dir}/fs", O_PATH | DIRECTORY, 0)?
+    defer close(root)
+    data.push_str(if s.tar_nanos { "RBXATTR2" } else { "RBXATTR1" })
+    data.push_u32_le(store.files.len().to_u32())
+    for key in store.files.keys_view() {
+        let node = store.files.get_view(key) ?? { fail Error { message: "missing attribute node" } }
+        let raw = std.sys.Fs.read_link("/proc/self/fd/${node.pin}")?
+        let path = attributed_path(root, raw, key, plan)?
+        let candidate = saved_node(root, path)?
+        defer close(candidate)
+        let st = stat_words(candidate)?
+        ensure("${st[0]}/${st[1]}" == key, "attribute target changed")?
+        let layer = attribute_layer(root, candidate, path, plan)?
+        data.push_u16_le(layer.to_u16())
+        data.push_u16_le(path.len().to_u16())
+        data.push_str(path)
+        data.push_u16_le((st[3] & 0xf3ff).to_u16())
+        data.push_u64_le(st[6])
+        let time = tar_time(st, s.tar_nanos)?
+        data.push_u64_le(time.seconds)
+        if s.tar_nanos { data.push_u32_le(time.nanos.to_u32()) }
+        data.push_u16_le(node.attributes.len().to_u16())
+        for pair in node.attributes {
+            data.push_byte(pair.name.len().to_u8())
+            data.push_u32_le(pair.value.len().to_u32())
+            data.push_bytes(pair.name)
+            data.push_bytes(pair.value)
+        }
+    }
+    ensure(data.len() <= ATTR_IMAGE_MAX, "attribute image too large")?
+    data
+}
+
+fn send_attributes(client: i32, bytes: [u8]) needs { Linux } fails { std.os.Errno } {
+    let fd = Linux.memfd(c"bvisor-user-attrs", 11)?
+    defer close(fd)
+    write_all(fd, bytes)?
+    let _ = Linux.fcntl(fd, 1033, 15)?
+    let _ = Linux.seek(fd, 0, 0)?
+    send_fds(client, ATTR_IMAGE_NAME, [fd])?
+}
+
+fn receive_attributes(client: i32, dest: str, key: str, mut files: Vec<str>) needs { Linux }
+    fails { Error, std.os.Errno, std.Malformed } {
+    let msg = receive_fds(client, 256)?
+    defer close_all(msg.fds)
+    ensure(msg.body == ATTR_IMAGE_NAME && msg.fds.len() == 1, "missing attribute image")?
+    let fd = msg.fds[0]
+    let st = stat_words(fd)?
+    ensure((st[3] & 0xf000) == 0x8000 && st[6] > 0 && st[6] <= ATTR_IMAGE_MAX, "invalid attribute image size")?
+    let data = read_image(fd, st[6])?
+    ensure(attribute_key(data) == key, "incorrect attribute image")?
+    let path = "$dest/$ATTR_IMAGE_NAME"
+    let out = open(path, NOFOLLOW | 0xc1, 384)?
+    defer close(out)
+    files.push(path)
+    write_all(out, data)?
+    let _ = Linux.sync_file(out)?
+}
+
+fn attribute_record(mut reader: std.bytes.Reader) -> ExtendedAttribute fails { Error } {
+    let bad = Error { message: "invalid saved attribute" }
+    let n = reader.u8() ?? { fail bad }
+    let m = reader.u32_le() ?? { fail bad }
+    ensure(m <= 65536, "saved attribute value too long")?
+    let name = std.bytes.Bytes.new()
+    name.push_bytes(reader.take(n.to_u64()) ?? { fail bad })
+    try { attr_namespace(name, true)? } catch { std.os.Errno { .. } => fail bad }
+    ensure(std.bytes.find_byte(name, 0, name.len(), 0) == name.len(), "invalid saved attribute name")?
+    let value = std.bytes.Bytes.new()
+    value.push_bytes(reader.take(m.to_u64()) ?? { fail bad })
+    ExtendedAttribute { name, value }
+}
+
+fn load_attribute_node(mut store: GuestAttrs, root: i32, plan: FsImage, mut reader: std.bytes.Reader)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let bad = Error { message: "invalid saved attribute target" }
+    let layer = reader.u16_le() ?? { fail bad }
+    let len = reader.u16_le() ?? { fail bad }
+    let raw = reader.take(len.to_u64()) ?? { fail bad }
+    let path = std.text.from_utf8_slice(raw) ?? { fail bad }
+    let mode = reader.u16_le() ?? { fail bad }
+    let size = reader.u64_le() ?? { fail bad }
+    let seconds = reader.u64_le() ?? { fail bad }
+    let nanos = if plan.tar_nanos ?? false { (reader.u32_le() ?? { fail bad }).to_u64() } else { 0u64 }
+    let count = reader.u16_le() ?? { fail bad }
+    ensure(count > 0 && count.to_u64() <= ATTR_NAMES && store.files.len() < ATTR_INODES, "too many saved attributes")?
+    let fd = saved_node(root, path)?
+    errdefer close(fd)
+    ensure(attribute_layer(root, fd, path, plan)? == layer.to_u64(), "wrong attribute layer")?
+    let st = stat_words(fd)?
+    let kind = st[3] & 0xf000
+    ensure(nanos < 1000000000 && (kind == 0x4000 || (kind == 0x8000 && st[6] == size &&
+        st[11] == seconds && st[12] == nanos)) &&
+        (st[3] & 0xf3ff) == mode.to_u64() && !kernel_filesystem(fs_type(fd)?), "wrong attribute target")?
+    let key = "${st[0]}/${st[1]}"
+    ensure(!store.files.contains(key), "duplicate attribute target")?
+    let node = AttrNode { pin: fd }
+    for _ in 0..count.to_u64() {
+        let pair = attribute_record(mut reader)?
+        ensure(attr_index(node, pair.name) == ATTR_NAMES, "duplicate saved attribute name")?
+        store.used = store.used + attr_charge(pair)
+        ensure(store.used <= ATTR_BUDGET, "saved attribute budget exceeded")?
+        node.attributes.push(pair)
+    }
+    store.files.insert(key, node)
+}
+
+fn load_attribute_data(mut store: GuestAttrs, root: i32, plan: FsImage, bytes: [u8]) needs { Linux }
+    fails { Error, std.os.Errno } {
+    let magic = if plan.tar_nanos ?? false { "RBXATTR2" } else { "RBXATTR1" }
+    ensure(bytes.len() >= 12 && attribute_key(bytes) == plan.attributes && field_text(bytes, 0, 8)? == magic,
+        "incorrect attribute image")?
+    let count = std.bytes.load_u32_le(bytes, 8).to_u64()
+    ensure(count > 0 && count <= ATTR_INODES, "invalid number of attribute targets")?
+    let reader = std.bytes.Reader.new(bytes[12..bytes.len()])
+    for _ in 0..count { load_attribute_node(mut store, root, plan, mut reader)? }
+    ensure(reader.is_empty(), "trailing attribute image bytes")?
+}
+
+fn restore_attributes(mut store: GuestAttrs, root: str, sources: Vec<AttributeSource>) needs { Linux }
+    fails { Error, std.os.Errno } {
+    if sources.is_empty() { return }
+    let base = open(root, O_PATH | DIRECTORY | NOFOLLOW, 0)?
+    defer close(base)
+    for source in sources {
+        let input = open(source.file, NOFOLLOW | 0x800, 0)?
+        defer close(input)
+        let st = stat_words(input)?
+        ensure((st[3] & 0xf03f) == 0x8000 && (st[3] >> 32) == Linux.uid().to_u64() && st[6] <= ATTR_IMAGE_MAX,
+            "expected private attribute file owned by caller")?
+        let data = read_image(input, st[6])?
+        load_attribute_data(mut store, base, source.plan, data)?
+    }
+}
+
+test "saved attributes reject malformed lengths, namespaces and embedded NULs" {
+    for name in ["user.", "security.x", "user.a\0b", "trusted.overlay.opaque", "user.x"] {
+        let data = std.bytes.Bytes.new()
+        data.push_byte(name.len().to_u8())
+        data.push_u32_le(2)
+        data.push_str(name)
+        data.push_byte(255)
+        let short = std.bytes.Reader.new(data)
+        assert (try attribute_record(mut short)).is_err()
+        let full = std.bytes.Bytes.new()
+        full.push_bytes(data)
+        full.push_byte(0)
+        let reader = std.bytes.Reader.new(full)
+        let result = try attribute_record(mut reader)
+        assert result.is_err() == (name != "user.x")
+    }
+}

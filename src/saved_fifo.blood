@@ -1,0 +1,142 @@
+namespace bvisor
+
+// A FIFO's bytes belong to its inode, not to an open description. The
+// first readable description in fd order carries the only saved payload.
+fn same_fifo(a: FileImage, b: FileImage) -> bool {
+    a.kind == "fifo" && b.kind == "fifo" && a.device == b.device && a.inode == b.inode
+}
+
+fn fifo_file_valid(f: FileImage) fails { Error } {
+    ensure(!f.directory && !f.transient && f.size == 0 && f.inode != 0 && f.device != 0 &&
+        f.mode <= 1023 && f.layer_kind == "tmpfs" && absolute(f.layer) && f.layer != "/" &&
+        std.path.normalize(f.layer) == f.layer && f.path != f.layer && in_layer(f.path, f.layer) &&
+        absolute(f.path) && f.path == std.path.normalize(f.path) && !f.path.ends_with(" (deleted)") &&
+        !in_layer(f.path, "/proc") && !in_layer(f.path, "/sys"), "invalid FIFO layer or path")?
+}
+
+fn fifo_count(entries: Vec<FileImage>) -> u64 fails { Error } {
+    let count = 0u64
+    for f in entries {
+        if f.kind != "fifo" || f.alias >= 0 { continue }
+        let reader = -1i32
+        let writer = false
+        for peer in entries {
+            if peer.kind != "fifo" { continue }
+            if !same_fifo(f, peer) {
+                ensure(f.path != peer.path, "conflicting FIFO path")?
+                continue
+            }
+            ensure(f.layer == peer.layer && f.mode == peer.mode && f.capacity == peer.capacity &&
+                f.seconds == peer.seconds && f.nanos == peer.nanos, "inconsistent FIFO metadata")?
+            if peer.alias >= 0 { continue }
+            if (peer.flags & 3) != 1 && reader < 0 { reader = peer.fd }
+            if (peer.flags & 3) != 0 { writer = true }
+        }
+        ensure(reader >= 0 && writer && (f.bytes == 0 || f.fd == reader), "FIFO needs both ends and one queue")?
+        if f.fd == reader { count = count + 1 }
+    }
+    count
+}
+
+// Reopening a FIFO for inspection could wake another task. Use O_PATH
+// throughout name resolution and copy through the guest's own reader.
+fn capture_fifo(mut f: FileImage, t: Task, root: i32, layers: Map<str, Layer>, entries: Vec<FileImage>,
+    mut buffers: std.bytes.Bytes) needs { Linux } fails { Error, std.os.Errno } {
+    let node = saved_node(root, f.path)?
+    defer close(node)
+    let st = stat_words(node)?
+    ensure(fs_type(node)? == 0x01021994 && (st[3] & 0xf000) == 0x1000 &&
+        st[0] == f.device && st[1] == f.inode, "FIFO requires a matching private tmpfs inode")?
+    let id = saved_mount(node)?
+    for path in layers.keys_view() {
+        if !in_layer(f.path, path) { continue }
+        let layer = layers.get_view(path) ?? { continue }
+        if layer.kind != "tmpfs" { continue }
+        let mount = saved_node(root, path)?
+        defer close(mount)
+        if saved_mount(mount)? != id { continue }
+        f.kind = "fifo"
+        f.layer = path.clone()
+        f.layer_kind = "tmpfs"
+        f.mode = st[3] & 4095
+        fifo_file_valid(f)?
+        let first = for other in entries {
+            if same_fifo(f, other) && (other.flags & 3) != 1 { break false }
+        } else { true }
+        capture_pipe(mut f, t, mut buffers, first)?
+        return
+    }
+    fail Error { message: "open FIFO requires a captured private tmpfs" }
+}
+
+// A second archive may have the right paths and modes but link them
+// differently. Check the partition into inodes before sending bindings.
+fn verify_fifo_links(mut names: Map<str, str>, f: FileImage, st: [u64]) fails { Error } {
+    let before = "saved:${f.device}/${f.inode}"
+    let after = "restored:${st[0]}/${st[1]}"
+    if names.get_view(before) is .Some(id) {
+        ensure(id == after, "FIFO hard link missing from archive")?
+    } else {
+        ensure(!names.contains(after), "unexpected FIFO hard link in archive")?
+        names.insert(after.clone(), before.clone())
+        names.insert(before, after)
+    }
+}
+
+fn reopen_fifo(f: FileImage) needs { Linux } fails { Error, std.os.Errno } {
+    // O_NONBLOCK prevents a wait in the loader. Resolve through the
+    // confined guest root and exclude symlinks and magic links.
+    let flags = (f.flags & 3) | 0x80900
+    let fd = provide { std.mem.Arena } {
+        Linux.open_in(437, -100, cstr(f.path)?, [flags, 0, 6], 24)?.to_i32()
+    }
+    defer { if fd != f.fd { close(fd) } }
+    let st = stat_words(fd)?
+    ensure(fs_type(fd)? == 0x01021994 && (st[3] & 65535) == (0x1000 | f.mode) &&
+        st[0] == f.device && st[1] == f.inode, "restored FIFO changed")?
+    pipe_capacity(fd, f.capacity)?
+    install_descriptor(fd, f.fd)?
+}
+
+fn restore_fifos(entries: Vec<FileImage>, data: [u8]) needs { Linux } fails { Error, std.os.Errno } {
+    // Readers (including O_RDWR) first, even if writers have lower fd
+    // numbers. Ordinary flag and dup restoration runs after seeding.
+    for pass in 0..2 {
+        for f in entries {
+            if f.kind == "fifo" && f.alias < 0 && ((f.flags & 3) == 1) == (pass == 1) { reopen_fifo(f)? }
+        }
+    }
+    let pos = 0u64
+    for f in entries {
+        if f.kind == "fifo" && f.bytes > 0 {
+            let writer = for other in entries {
+                if other.alias < 0 && same_fifo(f, other) && (other.flags & 3) != 0 { break other.fd }
+            } else { -1i32 }
+            ensure(writer >= 0, "missing restored FIFO writer")?
+            write_all(writer, data[pos..pos + f.bytes])?
+            // Refilling a named pipe updates its modification time.
+            // Restore the checked archive timestamp on that same inode.
+            let _ = Linux.stamp(280, writer.to_i64(), c"", [0, 1073741822, f.seconds, f.nanos], 0x1000)?
+        }
+        pos = pos + f.bytes
+    }
+}
+
+test "FIFO archive rebinding is one to one across aliases and independent opens" {
+    let reader = FileImage { fd: 3, kind: "fifo", path: "/tmp/source", layer: "/tmp", layer_kind: "tmpfs",
+        offset: 0, flags: 0, device: 1, inode: 27, size: 0, seconds: 0, nanos: 0, capacity: 4096, bytes: 5 }
+    let writer = reader.clone()
+    writer.fd = 4
+    writer.flags = 1
+    writer.path = "/tmp/alias"
+    writer.bytes = 0
+    assert (try fifo_count([reader.clone()])).is_err()
+    assert fifo_count([reader.clone(), writer.clone()])? == 1
+    let table = Map.new<str, str>()
+    verify_fifo_links(mut table, reader, [2, 81])?
+    verify_fifo_links(mut table, writer, [2, 81])?
+    assert (try verify_fifo_links(mut table, writer, [2, 82])).is_err()
+    writer.inode = 28
+    assert (try verify_fifo_links(mut table, writer, [2, 81])).is_err()
+    verify_fifo_links(mut table, writer, [2, 82])?
+}

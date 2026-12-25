@@ -1,0 +1,153 @@
+namespace bvisor
+
+// System V mappings have no file descriptor. On Linux their shmem
+// inode number is the segment ID, including zero. The name retains the
+// original key after IPC_RMID clears the lookup key.
+const SHM_SLOTS: u64 = 128
+
+@derive(std.Json, Copy)
+struct ShmSegment {
+    id: u64
+    key: u32
+    mode: u32
+    size: u64
+    removed: bool
+}
+
+fn shm_name(line: str) -> Option<u32> {
+    let n = line.len()
+    if n < 24 || !line.ends_with(" (deleted)") || line.byte(n - 24) != 32 ||
+        !line[n - 24..n].starts_with(" /SYSV") { return .None }
+    let key = image_number(line[n - 18..n - 10]) ?? { return .None }
+    .Some(key.to_u32())
+}
+
+fn ShmSegment.bytes(s: ShmSegment) -> u64 { ((s.size + 4095) / 4096) * 4096 }
+fn ShmSegment.matches(s: ShmSegment, view: Region) -> bool {
+    s.id < SHM_SLOTS && view.mapped_fd == -2 - s.id.to_i32()
+}
+
+fn shm_bytes(segments: Vec<ShmSegment>) -> u64 fails { Error } {
+    ensure(segments.len() <= SHM_SLOTS, "too many shared memory segments")?
+    let next = 0u64
+    let total = 0u64
+    let keys = Set.new<u32>()
+    for s in segments {
+        ensure(s.id >= next && s.id < SHM_SLOTS && s.mode <= 511 && (s.mode & 384) == 384 &&
+            s.size > 0 && s.size <= MAX_FD_BYTES, "invalid shared memory segment")?
+        ensure(s.key == 0 || !keys.contains(s.key), "duplicate shared memory key")?
+        if !s.removed && s.key != 0 { keys.insert(s.key) }
+        next = s.id + 1
+        total = total + s.bytes()
+        ensure(total <= MAX_FD_BYTES, "shared memory exceeds 64 MiB")?
+    }
+    total
+}
+
+fn validate_segments(task: TaskImage, regions: Vec<Region>) fails { Error } {
+    let bytes = shm_bytes(task.segments)?
+    ensure(descriptor_bytes(task)? <= MAX_FD_BYTES - bytes, "combined shared memory and descriptor limit exceeded")?
+    for view in regions {
+        if view.mapped_fd >= 0 { continue }
+        let segment = for s in task.segments {
+            if s.matches(view) { break s }
+        } else { fail Error { message: "missing shared memory segment" } }
+        ensure(!view.external && view.mapped_offset == 0 && (view.flags == 4 || view.flags == 6) &&
+            view.end > view.base && view.end - view.base == segment.bytes(), "expected a whole shared memory view")?
+    }
+    for segment in task.segments { let _ = segment.writable_view(regions)? }
+}
+
+fn ShmSegment.writable_view(s: ShmSegment, regions: Vec<Region>) -> u64 fails { Error } {
+    for r in regions {
+        if s.matches(r) && r.flags == 6 { return r.base }
+    }
+    fail Error { message: "shared memory needs one writable attachment" }
+}
+
+// The supervisor belongs to the standalone guest's IPC namespace but
+// sees its tasks as host PIDs. Read metadata only. No segment is ever
+// attached in the supervisor or passed into another IPC namespace.
+priv fn segment_count() -> u64 needs { Linux } fails { std.os.Errno } {
+    let info = std.bytes.Bytes.zeroed(112)
+    let _ = Linux.shm_info(31, 0, 14, mut info.slice_mut(0, 112))? // SHM_INFO
+    std.bytes.load_u32_le(info, 0).to_u64()
+}
+
+fn segment_stat(id: u64, key: u32, leader: i32, attaches: u64) -> ShmSegment needs { Linux }
+    fails { Error, std.os.Errno } {
+    ensure(id < SHM_SLOTS && leader > 0, "invalid shared memory owner")?
+    let data = std.bytes.Bytes.zeroed(112)
+    let _ = Linux.shm_info(31, id.to_i64(), 2, mut data.slice_mut(0, 112))? // IPC_STAT
+    let mode = std.bytes.load_u32_le(data, 20)
+    let removed = (mode & 512) != 0
+    ensure(mode < 1024 && std.bytes.load_u32_le(data, 0) == (if removed { 0u32 } else { key }) &&
+        std.bytes.load_u32_le(data, 4) == Linux.uid() && std.bytes.load_u32_le(data, 8) == Linux.gid() &&
+        std.bytes.load_u32_le(data, 12) == Linux.uid() && std.bytes.load_u32_le(data, 16) == Linux.gid() &&
+        std.bytes.load_u32_le(data, 80) == leader.to_u32() && std.bytes.load_u64_le(data, 88) == attaches,
+        "shared memory identity, owner or attachment mismatch")?
+    ShmSegment { id, key, mode: mode & 511, removed, size: std.bytes.load_u64_le(data, 48) }
+}
+
+fn capture_segments(mut task: TaskImage, t: Task, processes: u64, memory: i32, text: str, regions: Vec<Region>,
+    mut buffers: std.bytes.Bytes) needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
+    let count = segment_count()?
+    if count == 0 && !text.contains(" /SYSV") { return }
+    ensure(count <= SHM_SLOTS, "too many System V segments")?
+    let device = device_minor(anonymous_device()?)
+    let keys = Map.new<u64, u32>()
+    let views = Map.new<u64, u64>()
+    let readonly = Map.new<u64, bool>()
+    let index = 0u64
+    for line in text.lines() {
+        if line.is_empty() || line.ends_with(" [vsyscall]") { continue }
+        let r = regions[index]
+        index = index + 1
+        if r.mapped_fd >= 0 { continue }
+        let key = shm_name(line) ?? { fail Error { message: "unrecognized shared memory view" } }
+        let parts = line.split(" ")
+        let dev = parts[3].split(":")
+        let id = number(parts[4])?
+        ensure(id < SHM_SLOTS && dev.len() == 2 && image_number(dev[0])? == 0 && image_number(dev[1])? == device &&
+            (keys.lookup(id) ?? key) == key, "inconsistent shared memory mapping")?
+        if r.flags == 4 {
+            if readonly.is_empty() { readonly = writable_views(t)? }
+            ensure(!(readonly.lookup(r.base) ?? true), "read-only attachment has changed permissions")?
+        }
+        keys.insert(id, key)
+        let n = views.lookup(id) ?? 0
+        views.insert(id, n + processes)
+    }
+    ensure(keys.len() == count, "unattached System V shared memory segment")?
+    for id in 0..SHM_SLOTS {
+        if keys.lookup(id) is .Some(key) {
+            task.segments.push(segment_stat(id, key, t.pid, views.lookup(id) ?? 0)?)
+        }
+    }
+    validate_segments(task, regions)?
+    for s in task.segments { save_range(memory, s.writable_view(regions)?, s.bytes(), mut buffers)? }
+}
+
+test "System V attachments include segment zero and retain deleted keys" {
+    let text = "10000-12000 rw-s 00000000 00:01 0       /SYSVffffffff (deleted)\n20000-22000 r--s 00000000 00:01 0  /SYSVffffffff (deleted)"
+    let regions = parse_regions(text)?
+    assert regions[0].mapped_fd == -2 && shm_name(text) == .Some(0xffffffff)
+    let first = ShmSegment { id: 0, key: 0xffffffff, size: 5500, mode: 384, removed: false }
+    let task = TaskImage { cwd: "/", umask: 0, segments: [first] }
+    validate_segments(task, regions)?
+    assert first.writable_view(regions)? == 65536 && shm_bytes(task.segments)? == 8192
+    let second = first
+    second.id = 1
+    assert (try shm_bytes([first, second])).is_err()
+    first.removed = true
+    assert shm_bytes([first, second])? == 16384
+    second.id = SHM_SLOTS
+    assert (try shm_bytes([first, second])).is_err()
+    regions[0].flags = 4
+    assert (try validate_segments(task, regions)).is_err()
+    regions[0].flags = 6
+    regions[1].mapped_offset = 4096
+    assert (try validate_segments(task, regions)).is_err()
+    task.segments.clear()
+    assert (try validate_segments(task, regions)).is_err()
+}

@@ -1,0 +1,123 @@
+namespace bvisor
+
+// Usage categories follow the runsc CLI. All values are bytes.
+// Processes, File, Kernel and Shared retain the original counters. They
+// overlap the categories and should not be added to Total.
+@derive(std.Json)
+struct UsageReport {
+    Unknown: u64 = 0
+    System: u64 = 0
+    Anonymous: u64 = 0
+    PageCache: u64 = 0
+    Mapped: u64 = 0
+    Tmpfs: u64 = 0
+    Ramdiskfs: u64 = 0
+    Total: u64 = 0
+    Processes: u64 = 0
+    File: u64 = 0
+    Kernel: u64 = 0
+    Shared: u64 = 0
+}
+
+fn memory_report(u: Usage, full: bool) -> UsageReport {
+    let result = UsageReport { Total: u.rss, Processes: u.count, File: u.cache, Kernel: u.kernel, Shared: u.shared }
+    if !full {
+        result.Mapped = std.num.min(u.mapped, u.rss)
+        result.Unknown = u.rss - result.Mapped
+        return result
+    }
+    // Kernel counters can lag, and file_mapped can overlap shmem.
+    // Assign shmem first, then split the remaining file charge.
+    result.Anonymous = std.num.min(u.anonymous, u.rss)
+    let rest = u.rss - result.Anonymous
+    let files = std.num.min(u.cache, rest)
+    result.Tmpfs = std.num.min(u.shared, files)
+    result.Mapped = std.num.min(u.mapped, files - result.Tmpfs)
+    result.PageCache = files - result.Tmpfs - result.Mapped
+    result.System = std.num.min(u.kernel, rest - files)
+    result.Unknown = rest - files - result.System
+    result
+}
+
+fn memory_snapshot(k: Kernel, full: bool) -> UsageReport needs { Linux } {
+    // Without a memory controller use resident bytes for quick reports
+    // and proportional shares from a single page walk for full reports.
+    memory_report(sample_usage(k, if full { .FullMemory } else { .Memory }), full)
+}
+
+// A one-shot snapshot through SCM_RIGHTS. Never pass the cgroup,
+// guest memory or a writable accounting handle to a controller.
+fn send_usage(fd: i32, data: UsageReport) needs { Linux } fails { std.os.Errno } {
+    let snapshot = Linux.memfd(c"bvisor-usage", 11)? // CLOEXEC | ALLOW_SEALING | NOEXEC_SEAL
+    defer close(snapshot)
+    let buf = std.bytes.Bytes.new()
+    buf.push_u64_le(1)
+    buf.push_u64_le(data.Mapped)
+    buf.push_u64_le(data.Unknown)
+    buf.push_u64_le(data.Total)
+    write_all(snapshot, buf)?
+    let _ = Linux.fcntl(snapshot, 1033, 15)?
+    send_fds(fd, std.json.encode(Response {}), [snapshot])?
+}
+
+fn usage_line(fd: i32) -> str needs { Linux } fails { Error, std.os.Errno } {
+    let st = stat_words(fd)?
+    ensure(st[2] == 0 && st[6] == 32 && (st[3] & 0xf049) == 0x8000 && fs_type(fd)? == 0x01021994 &&
+        (Linux.fcntl(fd, 1034, 0)? & 47) == 47, "invalid usage descriptor")?
+    let b = std.bytes.Bytes.zeroed(32)
+    ensure(Linux.pread(fd, mut b.slice_mut(0, 32), 0)? == 32 && std.bytes.load_u64_le(b, 0) == 1, "invalid usage record")?
+    let mapped = std.bytes.load_u64_le(b, 8)
+    let unknown = std.bytes.load_u64_le(b, 16)
+    let total = std.bytes.load_u64_le(b, 24)
+    ensure(mapped <= total && total - mapped == unknown, "inconsistent memory usage")?
+    "Mapped $mapped, Unknown $unknown, Total $total\n"
+}
+
+fn usage_client(dir: str, o: Options) needs { Linux } fails { Error, std.os.Errno, std.Malformed, std.json.Bad } {
+    if !o.usage_fd {
+        let answer = request(dir, Control { op: "usage", all: o.usage_full })?
+        print(1, answer.output)
+        return
+    }
+    let fd = endpoint(dir, false)?
+    defer close(fd)
+    send(fd, std.json.encode(Control { op: "usage-fd" }))?
+    let m = receive_fds(fd, 4096)?
+    defer close_all(m.fds)
+    let answer = std.json.decode<Response>(m.body)?
+    ensure(answer.error.is_empty(), answer.error)?
+    ensure(m.fds.len() == 1, "missing usage file")?
+    print(1, usage_line(m.fds[0])?)
+}
+
+test "usage categories exclude double counting and clip stale kernel counters" {
+    let u = Usage { rss: 300, anonymous: 100, cache: 150, mapped: 110, shared: 60, kernel: 45 }
+    let a = memory_report(u, true)
+    assert a.Mapped == 90 && a.Tmpfs == 60 && a.Anonymous == 100 && a.PageCache == 0
+    assert a.System == 45 && a.Unknown == 5 && a.Total == 300
+    let b = memory_report(u, false)
+    assert b.Mapped == 110 && b.Unknown == 190 && b.Anonymous == 0
+    u.rss = 80
+    assert memory_report(u, true).Anonymous == 80 && memory_report(u, false).Unknown == 0
+}
+
+test "usage file is sealed against changes and checks its version" {
+    provide { Linux } {
+        let pair = socket_pair()?
+        defer close(pair.0)
+        defer close(pair.1)
+        send_usage(pair.0, UsageReport { Mapped: 3, Unknown: 9, Total: 12 })?
+        let message = receive_fds(pair.1, 1024)?
+        defer close_all(message.fds)
+        assert usage_line(message.fds[0])? == "Mapped 3, Unknown 9, Total 12\n"
+        assert (try Linux.truncate(message.fds[0], 0)).is_err()
+        let file = Linux.memfd(c"bvisor-invalid-usage", 11)?
+        defer close(file)
+        let _ = Linux.truncate(file, 32)?
+        let unsealed: Option<str> = try usage_line(file)
+        assert unsealed.is_none()
+        let _ = Linux.fcntl(file, 1033, 15)?
+        let unversioned: Option<str> = try usage_line(file)
+        assert unversioned.is_none()
+    }
+}

@@ -1,0 +1,151 @@
+namespace bvisor
+
+// SI_TIMER carries a timer ID and an overrun count where ordinary
+// queued signals store the sender. Match the opaque value as well.
+// A thread-directed timer must be pending on that exact thread.
+priv fn matches_expiry(timer: PosixTimer, e: PendingSignal, tid: i32) -> bool {
+    let id = e.timer ?? { return false }
+    let payload = e.value ?? { return false }
+    timer.id == id && timer.signal == e.number && timer.payload == payload &&
+        (if e.local { timer.notify == 4 && timer.target == tid } else { timer.notify == 0 })
+}
+
+priv fn take_expirations(mut timers: Vec<PosixTimer>, mut queue: Vec<PendingSignal>, tid: i32) fails { Error } {
+    let i = 0u64
+    while i < queue.len() {
+        let e = queue[i]
+        if e.timer.is_none() { i = i + 1; continue }
+        let k = for j in 0..timers.len() {
+            if matches_expiry(timers[j], e, tid) { break j }
+        } else { fail Error { message: "pending signal has no matching live timer" } }
+        ensure(!timers[k].pending && timers[k].value() == 0 && timers[k].period == 0,
+            "pending timer is still armed or duplicated")?
+        timers[k].pending = true
+        let _ = queue.remove(i) ?? { fail Error { message: "missing pending timer" } }
+    }
+}
+
+fn collect_timer_events(mut task: TaskImage) fails { Error } {
+    take_expirations(mut task.posix, mut task.pending, 1)?
+    for w in mut task.workers {
+        let tid = w.tid
+        if w.group == 1 { take_expirations(mut task.posix, mut w.pending, tid)? }
+        else {
+            for f in mut task.forks {
+                if w.group == f.process.tid { take_expirations(mut f.posix, mut w.pending, tid)?; break }
+            }
+        }
+    }
+    for f in mut task.forks {
+        let tid = f.process.tid
+        let queue = std.mem.replace(mut f.process.pending, Vec.new<PendingSignal>())
+        take_expirations(mut f.posix, mut queue, tid)?
+        f.process.pending = queue
+    }
+}
+
+fn occupied_signals(events: Vec<PendingSignal>) -> u64 fails { Error } {
+    let mask = 0u64
+    for e in events { mask = mask | pending_bit(e.number)? }
+    mask
+}
+
+// Preserve queue order by requiring an unambiguous signal number for
+// each replayed expiry. Two realtime events on the same number could
+// otherwise arrive in the wrong order when timers are recreated by ID.
+priv fn expiry_count(timers: Vec<PosixTimer>, occupied: u64) -> u64 fails { Error } {
+    let seen = occupied
+    let count = 0u64
+    for t in timers {
+        if !t.pending { continue }
+        let bit = pending_bit(t.signal)?
+        ensure((seen & bit) == 0, "ambiguous pending timer signal")?
+        seen = seen | bit
+        count = count + 1
+    }
+    count
+}
+
+fn timer_events(task: TaskImage) -> u64 fails { Error } {
+    let mask = occupied_signals(task.pending)?
+    for w in task.workers { if w.group == 1 { mask = mask | occupied_signals(w.pending)? } }
+    let count = expiry_count(task.posix, mask)?
+    for f in task.forks {
+        mask = occupied_signals(f.process.pending)?
+        for w in task.workers { if w.group == f.process.tid { mask = mask | occupied_signals(w.pending)? } }
+        count = count + expiry_count(f.posix, mask)?
+    }
+    count
+}
+
+// Arm the original one-shot for one nanosecond in the guest. Wait for
+// the kernel to enqueue the event while all restored tasks are stopped.
+// A stale ID, payload mismatch or dropped signal aborts restoration.
+priv fn verify_expirations(timers: Vec<PosixTimer>, host: i32, group: i32, tid: i32) needs { Linux }
+    fails { Error, std.os.Errno } {
+    let expected = 0u64
+    for t in timers {
+        if t.pending && (if t.notify == 0 { group == tid } else { t.target == tid }) {
+            expected = expected + 1
+        }
+    }
+    if expected == 0 { return }
+    ensure(internal_pid(host) == tid, "unexpected restored timer target")?
+    let delay = [0u64]
+    for _ in 0..32 {
+        let events = capture_pending(host, group, group == tid, proc_numeric("/proc/$host/status"))?
+        let found = 0u64
+        for t in timers {
+            if !t.pending { continue }
+            for e in events {
+                if matches_expiry(t, e, tid) { found = found + 1; break }
+            }
+        }
+        if found == expected { return }
+        let _ = Linux.poll(mut delay, 0, 1)?
+    }
+    fail Error { message: "pending POSIX timer replay mismatch" }
+}
+
+fn verify_timer_events(task: TaskImage, leader: i32, children: Vec<i32>) needs { Linux }
+    fails { std.os.Errno, Error } {
+    if timer_events(task)? == 0 { return }
+    ensure(children.len() == task.workers.len() + task.forks.len(), "missing timer owner")?
+    verify_expirations(task.posix, leader, 1, 1)?
+    for i in 0..task.workers.len() {
+        let w = task.workers[i]
+        if w.group == 1 { verify_expirations(task.posix, children[i], 1, w.tid)? }
+        else {
+            for f in task.forks {
+                if f.process.tid == w.group { verify_expirations(f.posix, children[i], w.group, w.tid)?; break }
+            }
+        }
+    }
+    for i in 0..task.forks.len() {
+        let f = task.forks[i]
+        verify_expirations(f.posix, children[task.workers.len() + i], f.process.tid, f.process.tid)?
+    }
+}
+
+test "timer signals require a matching expired timer and unique signal number" {
+    let task = TaskImage { cwd: "/", umask: 0, blocked: action_bit(34) }
+    let timer = PosixTimer { id: 3, clock: 1, signal: 34, payload: 42, notify: 4, target: 1 }
+    let e = PendingSignal { number: 34, local: true, uid: 0, timer: .Some(3), value: .Some(42) }
+    task.pending.push(e)
+    assert (try collect_timer_events(mut task)).is_err()
+    timer.remaining = 1
+    task.posix.push(timer)
+    assert (try collect_timer_events(mut task)).is_err()
+    task.posix[0].remaining = 0
+    task.posix[0].payload = 43
+    assert (try collect_timer_events(mut task)).is_err()
+    task.posix[0].payload = 42
+    collect_timer_events(mut task)?
+    assert task.pending.is_empty() && task.posix[0].pending
+    assert timer_events(task)? == 1 && validate_pending(task, 0)? == 1
+    assert posix_count(task)? == 1
+    task.pending.push(PendingSignal { number: 34, local: false, uid: 0 })
+    assert (try validate_pending(task, 0)).is_err()
+    task.blocked = 0
+    assert (try posix_count(task)).is_err()
+}

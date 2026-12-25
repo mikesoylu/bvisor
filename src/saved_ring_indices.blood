@@ -1,0 +1,117 @@
+namespace bvisor
+
+// Store only guest thread IDs, slot numbers and canonical guest ring
+// descriptors. Host TIDs, the duplicate fds and inode numbers change.
+@derive(std.Json, Copy)
+struct SavedRingIndex {
+    tid: i32
+    slot: u64
+    fd: i32
+}
+
+priv fn capture_index_owner(mut task: TaskImage, table: RingIndex, leader: i32, owner: Task)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let .Some(slots) = table.threads.get_view(owner.pid) else { return }
+    for i in 0..slots.len() {
+        if slots[i].pin < 0 { continue }
+        let fd = registered_number(slots[i].pin, task.entries, leader)?
+        task.ring_indices.push(SavedRingIndex { tid: owner.internal, slot: i, fd })
+    }
+}
+
+fn single_issuer_rings(task: TaskImage) -> u64 {
+    let count = 0u64
+    for ring in task.rings {
+        if (ring.setup & RING_SINGLE_ISSUER) != 0 { count = count + 1 }
+    }
+    count
+}
+
+fn capture_ring_indices(mut task: TaskImage, table: RingIndex, rings: Vec<IoRing>, t: Task,
+    workers: Vec<StoppedWorker>, forks: Vec<StoppedWorker>)
+    needs { Linux } fails { Error, std.os.Errno } {
+    // capture_io_rings appends exactly one image per live ring in order.
+    // An exited issuer leaves its ring permanently closed to submission.
+    ensure(task.rings.len() == rings.len(), "missing io_uring state")?
+    if single_issuer_rings(task) > 0 {
+        let owners = Map.new<u64, i32>()
+        if table.issuers.lookup(t.pid) is .Some(id) { owners.insert(id, t.internal) }
+        for w in workers {
+            if table.issuers.lookup(w.task.pid) is .Some(id) { owners.insert(id, w.task.internal) }
+        }
+        for w in forks {
+            if table.issuers.lookup(w.task.pid) is .Some(id) { owners.insert(id, w.task.internal) }
+        }
+        for i in 0..rings.len() {
+            if rings[i].issuer != 0 { task.rings[i].issuer = owners.lookup(rings[i].issuer) ?? -1 }
+        }
+    }
+    if table.count == 0 { return }
+    capture_index_owner(mut task, table, t.pid, t)?
+    for worker in workers { capture_index_owner(mut task, table, t.pid, worker.task)? }
+    for child in forks { capture_index_owner(mut task, table, t.pid, child.task)? }
+    ensure(task.ring_indices.len() == table.count, "missing registered io_uring owner")?
+}
+
+fn validate_ring_indices(task: TaskImage) fails { Error } {
+    if task.ring_indices.is_empty() && task.rings.is_empty() { return }
+    ensure(task.ring_indices.len() <= RING_PIN_LIMIT, "too many io_uring indices")?
+    let owners = Set.new<i32>()
+    let _ = owners.insert(1)
+    for worker in task.workers { let _ = owners.insert(worker.tid) }
+    for child in task.forks { let _ = owners.insert(child.process.tid) }
+    let rings = Set.new<i32>()
+    for ring in task.rings {
+        let bound = (ring.setup & (RING_SINGLE_ISSUER | RING_DISABLED)) == RING_SINGLE_ISSUER
+        ensure(if bound { ring.issuer == -1 || (ring.issuer > 0 && owners.contains(ring.issuer)) }
+            else { ring.issuer == 0 }, "invalid io_uring issuer")?
+        let _ = rings.insert(ring.fd)
+    }
+    let used = Set.new<u64>()
+    for entry in task.ring_indices {
+        ensure(owners.contains(entry.tid) && entry.tid > 0 && entry.slot < RING_INDICES &&
+            rings.contains(entry.fd), "invalid saved io_uring index")?
+        let key = entry.tid.to_u64() * RING_INDICES + entry.slot
+        ensure(!used.contains(key), "duplicate io_uring index")?
+        let _ = used.insert(key)
+    }
+}
+
+fn resume_ring_indices(mut table: RingIndex, mut rings: Vec<IoRing>, t: Task, task: TaskImage, children: Vec<i32>)
+    needs { Linux } fails { Error, std.os.Errno } {
+    if task.ring_indices.is_empty() && single_issuer_rings(task) == 0 { return }
+    ensure(table.enabled && table.count == 0 && table.threads.is_empty() && table.issuers.is_empty() &&
+        rings.len() == task.rings.len() &&
+        task.workers.len() + task.forks.len() == children.len(), "invalid registered ring targets")?
+    let owners = Map.new<i32, i32>()
+    owners.insert(1, t.pid)
+    for i in 0..task.workers.len() { owners.insert(task.workers[i].tid, children[i]) }
+    for i in 0..task.forks.len() { owners.insert(task.forks[i].process.tid, children[i + task.workers.len()]) }
+    errdefer {
+        table.release(t.pid)
+        for pid in children { table.release(pid) }
+    }
+    for i in 0..rings.len() {
+        let issuer = task.rings[i].issuer
+        if issuer == 0 { continue }
+        if issuer == -1 { rings[i].issuer = 1; continue }
+        let tid = owners.lookup(issuer) ?? { fail Error { message: "missing io_uring issuer" } }
+        rings[i].issuer = table.issuer(tid)?
+        table.remember(tid)
+    }
+    for entry in task.ring_indices {
+        let tid = owners.lookup(entry.tid) ?? { fail Error { message: "missing io_uring index owner" } }
+        let pin = Linux.get_task_fd(438, t.pidfd.to_i64(), entry.fd.to_i64(), 0)?.to_i32()
+        errdefer close(pin)
+        let st = stat_words(pin)?
+        let found = for q in rings {
+            if q.device == st[0] && q.inode == st[1] { break true }
+        } else { false }
+        ensure(found && entry.slot < RING_INDICES, "lost io_uring registration")?
+        let slots = table.threads.remove(tid) ?? Vec.new<RingSlot>()
+        for _ in slots.len()..RING_INDICES { slots.push(RingSlot {}) }
+        slots[entry.slot] = RingSlot { pin, device: st[0], inode: st[1] }
+        table.threads.insert(tid, slots)
+        table.count = table.count + 1
+    }
+}

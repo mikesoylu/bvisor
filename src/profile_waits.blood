@@ -1,0 +1,113 @@
+namespace bvisor
+
+// Read only from the container's private PID namespace. Do not put
+// syscall arguments, stack pointers or PCs in a controller response.
+@derive(std.Json)
+struct WaitObservation {
+    pid: u64
+    tid: u64
+    start: u64
+    name: str
+    nr: u64
+}
+
+priv fn sleep_site(path: str, pid: u64, tid: u64) -> Option<WaitObservation> needs { Linux } {
+    let stat = task_stat(proc_numeric("$path/stat"), pid) ?? { return .None }
+    if stat.state != "S" && stat.state != "D" { return .None }
+    let start = stat.start
+    // A running, non-dumpable or exiting thread can leave us without a
+    // syscall number. Preserve its observed sleep in the block profile.
+    let fields = proc_text("$path/syscall").split(" ")
+    let nr = if fields.is_empty() { 0xffffffffu64 } else { number(fields[0]) ?? 0xffffffff }
+    let name = proc_text("$path/comm").trim().replace("\n", " ")
+    .Some(WaitObservation { pid, tid, start, name, nr })
+}
+
+fn waiting_threads(dir: str) -> Vec<WaitObservation> needs { Linux }
+    fails { Error, std.os.Errno } {
+    let tasks = Vec.new<WaitObservation>()
+    let count = 0u64
+    for leader in live_leaders(dir)? {
+        let pid = leader.to_u64()
+        let base = "$dir/proc/$pid/task"
+        let group = try { proc_ids(base, 256 - count, "wait profile exceeds 256 threads")? } catch {
+            std.os.Errno { .. } => continue,
+            _ => ?,
+        }
+        count = count + group.len()
+        for id in group {
+            let tid = id.to_u64()
+            if sleep_site("$base/$tid", pid, tid) is .Some(view) { tasks.push(view) }
+        }
+    }
+    tasks
+}
+
+struct WaitSamples {
+    seen: Map<str, u64> = Map.new<str, u64>()
+    samples: Vec<Sample> = []
+}
+
+struct WaitCollection {
+    syscalls: Vec<str> = []
+    previous: u64 = 0
+    all: WaitSamples = WaitSamples {}
+    futex: WaitSamples = WaitSamples {}
+}
+
+fn WaitSamples.add(mut c: WaitSamples, t: WaitObservation, call: str, duration: u64) fails { Error } {
+    let key = "${t.pid}/${t.tid}/${t.start}/$call/${t.name}"
+    let index = c.seen.lookup(key) ?? {
+        ensure(c.samples.len() < 65536, "too many profiled wait sites")?
+        let pos = c.samples.len()
+        c.seen.insert(key, pos)
+        c.samples.push(Sample { label: "${t.name} [${t.pid}/${t.tid}] $call" })
+        pos
+    }
+    c.samples[index].observations = c.samples[index].observations + 1
+    c.samples[index].delay = c.samples[index].delay + duration
+}
+
+// Charge each sample the interval since the preceding observation,
+// clamped to the requested window. Two concurrent sleepers contribute
+// two thread-seconds of estimated delay per second of wall time.
+fn WaitCollection.record(mut c: WaitCollection, views: Vec<WaitObservation>, at: u64,
+    output: ProfileOutputs) fails { Error } {
+    if at <= c.previous { return }
+    let elapsed = at - c.previous
+    c.previous = at
+    for t in views {
+        let futex = t.nr == 202 || t.nr == 449 || t.nr == 455
+        if output.block.is_none() && !futex { continue }
+        let call = if t.nr < c.syscalls.len() && !c.syscalls[t.nr].is_empty() {
+            c.syscalls[t.nr].clone()
+        } else { "unknown" }
+        if output.block.is_some() { c.all.add(t, call, elapsed)? }
+        if output.mutex.is_some() && futex { c.futex.add(t, call, elapsed)? }
+    }
+}
+
+fn collect_waits(mut c: WaitCollection, dir: str, at: u64, output: ProfileOutputs) needs { Linux }
+    fails { Error, std.os.Errno, std.Malformed, std.json.Bad } {
+    if at == c.previous { return }
+    let data = request(dir, Control { op: "profile-waits" })?
+    c.record(std.json.decode<Vec<WaitObservation>>(data.output)?, at, output)?
+}
+
+test "block and futex profiles sum intervals separately and distinguish reused thread IDs" {
+    let c = WaitCollection { syscalls: syscall_table() }
+    let views: Vec<WaitObservation> = [
+        WaitObservation { pid: 1, tid: 1, start: 3, name: "init", nr: 230 },
+        WaitObservation { pid: 1, tid: 3, start: 4, name: "worker", nr: 202 },
+        WaitObservation { pid: 2, tid: 4, start: 7, name: "thread", nr: 0xffffffff }]
+    let output = ProfileOutputs { block: .Some("block"), mutex: .Some("mutex") }
+    c.record(views, 5, output)?
+    c.record(views, 18, output)?
+    views[1].start = 26
+    c.record(views, 22, output)?
+    assert c.all.samples.len() == 4 && c.futex.samples.len() == 2
+    assert c.all.samples[0].observations == 3 && c.all.samples[0].delay == 22
+    assert c.all.samples[2].label == "thread [2/4] unknown"
+    assert c.futex.samples[0].label == "worker [1/3] futex"
+    assert c.futex.samples[0].delay == 18 && c.futex.samples[1].delay == 4
+}

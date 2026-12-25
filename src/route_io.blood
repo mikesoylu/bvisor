@@ -1,0 +1,168 @@
+namespace bvisor
+
+// Private snapshots of the amd64 msghdr and the iovecs. Bound the input
+// and copy only the reply bytes that fit, regardless of advertised space.
+struct RouteIO {
+    name: u64 = 0
+    control: u64 = 0
+    control_size: u64 = 0
+    capacity: u64 = 0
+    size_ptr: u64 = 0
+    buffers: Vec<AioSlice> = []
+    flags: u32
+}
+
+fn route_io(r: Request, sixth: u64) -> RouteIO needs { Linux } fails { std.os.Errno } {
+    if r.nr == 44 || r.nr == 45 {
+        let io = RouteIO { name: r.e, flags: (r.d & 0xffffffff).to_u32() }
+        if r.e != 0 {
+            if r.nr == 44 { io.capacity = sixth & 0xffffffff }
+            else {
+                io.size_ptr = sixth
+                io.capacity = std.bytes.load_u32_le(r.input(sixth, 4)?, 0).to_u64()
+            }
+        }
+        io.buffers.push(AioSlice { address: r.b, size: r.c })
+        return io
+    }
+    if (r.c & 0x80000000) != 0 { fail std.os.Errno { code: 22 } } // MSG_CMSG_COMPAT
+    let hdr = r.input(r.b, 56)?
+    let count = std.bytes.load_u64_le(hdr, 24)
+    let io = RouteIO { name: std.bytes.load_u64_le(hdr, 0), size_ptr: r.b + 8,
+        control: std.bytes.load_u64_le(hdr, 32), control_size: std.bytes.load_u64_le(hdr, 40),
+        capacity: std.bytes.load_u32_le(hdr, 8).to_u64(), flags: (r.c & 0xffffffff).to_u32() }
+    if r.nr == 46 && std.bytes.load_u64_le(hdr, 40) != 0 { fail std.os.Errno { code: 22 } }
+    if count > 64 { fail std.os.Errno { code: 90 } }
+    if count > 0 {
+        let v = r.input(std.bytes.load_u64_le(hdr, 16), count * 16)?
+        for i in 0..count {
+            io.buffers.push(AioSlice { address: std.bytes.load_u64_le(v, i * 16),
+                size: std.bytes.load_u64_le(v, i * 16 + 8) })
+        }
+    }
+    io
+}
+
+fn route_destination(r: Request, address: u64, size: u64) -> (u32, u32) needs { Linux } fails { std.os.Errno } {
+    if size < 12 || size > 128 { fail std.os.Errno { code: 22 } }
+    let peer = r.input(address, 12)?
+    if std.bytes.load_u16_le(peer, 0) != 16 { fail std.os.Errno { code: 22 } }
+    (std.bytes.load_u32_le(peer, 4), std.bytes.load_u32_le(peer, 8))
+}
+
+fn route_send(r: Request, sixth: u64, domain: RouteDomain, endpoint: RouteSocket) -> u64
+    needs { Linux } fails { std.os.Errno } {
+    let io = route_io(r, sixth)?
+    if (io.flags & 1) != 0 { fail std.os.Errno { code: 95 } }
+    if io.name != 0 {
+        let addr = route_destination(r, io.name, io.capacity)?
+        if addr.0 != 0 || addr.1 != 0 { fail std.os.Errno { code: 1 } }
+    }
+    let data = std.bytes.Bytes.new()
+    for part in io.buffers {
+        if part.size > 8192 - data.len() { fail std.os.Errno { code: 90 } }
+        if part.size > 0 { data.push_bytes(r.input(part.address, part.size)?) }
+    }
+    // Only link requests need a current traffic snapshot. Read it in
+    // the supervisor's private network, independent of the guest root.
+    let frames = route_frames(data, endpoint.protocol == 15)?
+    let response = if endpoint.protocol == 15 {
+        event_acknowledgements(data, frames, endpoint)
+    } else if endpoint.protocol == 4 {
+        diagnostic_responses(domain, data, frames, endpoint)?
+    } else {
+        let stats = false
+        let conf = false
+        for msg in frames {
+            if route_needs_counters(data.view_range(msg.start, msg.end)) { stats = true }
+            if std.bytes.load_u16_le(data, msg.start + 4) == 82 { conf = true }
+        }
+        let snapshot = RouteSnapshot { sender: .Some(r) }
+        if stats { snapshot.counters = proc_text("/proc/self/net/dev") }
+        if conf { snapshot.config = netconf_records(domain.links) }
+        route_responses(domain.links, data, frames, endpoint.port, snapshot, endpoint.options)?
+    }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    if response.is_empty() { return data.len() }
+    let n = Linux.send(endpoint.writer, response, 0x4040)?
+    if n.to_u64() != response.len() { fail std.os.Errno { code: 5 } }
+    data.len()
+}
+
+priv fn route_sockaddr(port: u32) -> std.bytes.Bytes {
+    let addr = std.bytes.Bytes.zeroed(12)
+    addr.put_u16_le(0, 16)
+    addr.put_u32_le(4, port)
+    addr
+}
+
+fn route_info(r: Request, endpoint: RouteSocket) needs { Linux } fails { std.os.Errno } {
+    let pins = SubmissionPins {}
+    defer { release_pins(pins) }
+    if r.nr == 55 {
+        if (r.b & 0xffffffff) == 270 { route_get_option(mut pins, r, endpoint.options)?; return }
+        if (r.b & 0xffffffff) != 1 { fail std.os.Errno { code: 92 } }
+        let value = std.bytes.Bytes.new()
+        value.push_u32_le(match r.c & 0xffffffff {
+            3 => endpoint.kind,
+            4 => endpoint.pending_error,
+            16 => if endpoint.options.passcred { 1u32 } else { 0u32 },
+            38 => endpoint.protocol,
+            39 => 16u32,
+            _ => fail std.os.Errno { code: 92 },
+        })
+        let n = std.bytes.load_u32_le(r.input(r.e, 4)?, 0).to_u64()
+        if n > 0x7fffffff { fail std.os.Errno { code: 22 } }
+        socket_sized(mut pins, r, r.d, n, r.e, value.view_range(0, std.num.min(n, 4)))?
+    } else {
+        let n = std.bytes.load_u32_le(r.input(r.c, 4)?, 0).to_u64()
+        let port = if r.nr == 51 { endpoint.port } else { 0u32 }
+        let addr = route_sockaddr(port)
+        if r.nr == 51 { addr.put_u32_le(8, endpoint.options.groups) }
+        socket_sized(mut pins, r, r.b, n, r.c, addr)?
+    }
+}
+
+// All unicast replies come from the virtual kernel. Both its group
+// number and its pid/uid/gid tuple are zero. Keep the guest's alignment
+// padding untouched, even between two records.
+priv fn route_control(mut pins: SubmissionPins, r: Request, io: RouteIO, options: RouteOptions)
+    -> (u64, u32) needs { Linux } fails { std.os.Errno } {
+    let control = ControlBuffer { ptr: io.control, capacity: io.control_size }
+    if options.pktinfo { control.append(mut pins, r, 270, 3, std.bytes.Bytes.zeroed(4))? }
+    if options.passcred { control.append(mut pins, r, 1, 2, std.bytes.Bytes.zeroed(12))? }
+    (control.used, control.flags)
+}
+
+fn route_receive(mut pins: SubmissionPins, r: Request, io: RouteIO, fd: i32, options: RouteOptions)
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    if (io.flags & 1) != 0 { fail std.os.Errno { code: 95 } }
+    let msg = std.bytes.Bytes.zeroed(ROUTE_REPLY)
+    // Only the supervisor writes to the peer. No guest address or control
+    // message reaches recvmsg. Never stall the event loop on an empty queue.
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let flags = 0x40 | (io.flags & 2).to_i32()
+    let n = Linux.recv(fd, mut msg.slice_mut(0, ROUTE_REPLY), flags)?.to_u64()
+    let pos = 0u64
+    for part in io.buffers {
+        if pos == n { break }
+        let end = pos + std.num.min(part.size, n - pos)
+        socket_output(mut pins, r, part.address, msg.view_range(pos, end))?
+        pos = end
+    }
+    if io.name != 0 {
+        socket_sized(mut pins, r, io.name, io.capacity, io.size_ptr, route_sockaddr(0))?
+    }
+    if r.nr == 47 {
+        let status = std.bytes.Bytes.zeroed(12)
+        let flags = (io.flags & 0x40000000) | (if pos != n { 32u32 } else { 0u32 })
+        if options.pktinfo || options.passcred {
+            let control = route_control(mut pins, r, io, options)?
+            status.put_u64_le(0, control.0)
+            flags = flags | control.1
+        }
+        status.put_u32_le(8, flags)
+        socket_output(mut pins, r, r.b + 40, status)?
+    }
+    if (io.flags & 32) != 0 { n } else { pos }
+}

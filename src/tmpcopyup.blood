@@ -1,0 +1,118 @@
+namespace bvisor
+
+// OCI tmpcopyup copies from the covered directory to a fresh private
+// tmpfs. Never take a copy source from the mount's "source" label.
+// Paths retained for hard links only ever name nodes in the new tree.
+struct TmpCopy {
+    root: i32
+    quota: ArchiveQuota = ArchiveQuota {}
+    links: Map<str, str> = Map.new<str, str>()
+}
+
+fn copy_tmpfs(root: str, dest: str, covered: i32) needs { Linux } fails { Error, std.os.Errno } {
+    ensure(!kernel_filesystem(fs_type(covered)?), "cannot copy from a kernel filesystem")?
+    let output = target(root, dest, false)?
+    defer close(output)
+    ensure(fs_type(output)? == 0x01021994 && stat_words(output)?[0] != stat_words(covered)?[0],
+        "tmpcopyup requires a new tmpfs")?
+    let mask = Linux.mask(0)
+    defer restore_umask(mask)
+    let copy = TmpCopy { root: output }
+    copy.directory(covered, output, "", 0)?
+}
+
+priv fn TmpCopy.directory(mut copy: TmpCopy, source: i32, output: i32, prefix: str, depth: u64)
+    needs { Linux } fails { Error, std.os.Errno } {
+    ensure(depth < 128, "tmpcopyup directory nesting limit")?
+    let dir = open("/proc/self/fd/$source", DIRECTORY | CLOEXEC, 0)?
+    defer close(dir)
+    let buf = std.bytes.Bytes.zeroed(16384)
+    loop {
+        let n = Linux.getdents(217, dir.to_i64(), mut buf.slice_mut(0, 16384), 16384)?.to_u64()
+        if n == 0 { return }
+        let at = 0u64
+        while at < n {
+            ensure(n - at >= 20, "truncated tmpcopyup directory record")?
+            let len = std.bytes.load_u16_le(buf, at + 16).to_u64()
+            ensure(len >= 20 && len <= n - at, "invalid tmpcopyup directory record")?
+            let start = at + 19
+            at = at + len
+            let end = std.bytes.find_byte(buf, start, at, 0)
+            ensure(start < end && end < at, "invalid tmpcopyup name")?
+            let name = buf.to_str_range(start, end) ?? { fail Error { message: "non-UTF-8 tmpcopyup name" } }
+            if name == "." || name == ".." { continue }
+            ensure(!name.contains("/") && prefix.len() + name.len() < 4096, "invalid tmpcopyup component")?
+            copy.entry(dir, output, name, "$prefix$name", depth)?
+        }
+    }
+}
+
+priv fn TmpCopy.entry(mut copy: TmpCopy, dir: i32, output: i32, name: str, path: str, depth: u64)
+    needs { Linux } fails { Error, std.os.Errno } {
+    // O_PATH | O_NOFOLLOW plus RESOLVE_BENEATH, NO_SYMLINKS and NO_XDEV.
+    // A nested mount fails the copy instead of importing another volume.
+    let node = archive_link_pin(dir, name)?
+    defer close(node)
+    let st = stat_words(node)?
+    let kind = st[3] & 0xf000
+    let mode = (st[3] & 1023).to_u32()
+    index_name(mut copy.quota, kind == 0x4000, path.len())?
+    ensure(kind == 0x4000 || kind == 0x8000 || kind == 0xa000 || kind == 0x1000,
+        "unsupported tmpcopyup entry: $path")?
+    if st[2] > 1 && kind != 0x4000 {
+        let key = "${st[0]}/${st[1]}"
+        if copy.links.get_view(key) is .Some(first) {
+            let old = archive_link_pin(copy.root, first)?
+            defer close(old)
+            provide { std.mem.Arena } {
+                let _ = Linux.hardlink(265, old.to_i64(), c"", output.to_i64(), cstr(name)?, 0x1000)?
+            }
+            return
+        }
+        copy.links.insert(key, path.clone())
+    }
+    provide { std.mem.Arena } {
+        let leaf = cstr(name)?
+        match kind {
+            0x4000 => {
+                let _ = Linux.mkdirat(output, leaf, 448)?
+                let child = Linux.openat(output, leaf, DIRECTORY | NOFOLLOW | CLOEXEC, 0)?
+                defer close(child)
+                copy.directory(node, child, "$path/", depth + 1)?
+                let _ = Linux.chmod(child, mode)?
+            },
+            0x8000 => {
+                let input = open("/proc/self/fd/$node", CLOEXEC, 0)?
+                defer close(input)
+                let file = Linux.openat(output, leaf, CLOEXEC | NOFOLLOW | 0xc1, mode)?
+                defer close(file)
+                copy_image_range(input, file, st[6])?
+                let after = stat_words(input)?
+                ensure(after[6] == st[6] && after[11] == st[11] && after[12] == st[12],
+                    "tmpcopyup input changed while copying")?
+            },
+            0xa000 => {
+                let buf = std.bytes.Bytes.zeroed(4096)
+                let n = Linux.readlink_fd(267, node.to_i64(), c"", mut buf.slice_mut(0, 4096), 4096)?
+                ensure(n > 0 && n < 4096, "invalid tmpcopyup symlink")?
+                let link = field_text(buf, 0, n.to_u64())?
+                let _ = Linux.symlinkat(cstr(link)?, output, leaf)?
+            },
+            _ => { let _ = Linux.mknodat(output, leaf, 0x1000 | mode, 0)? },
+        }
+        let _ = Linux.stamp(280, output.to_i64(), leaf, [st[9], st[10], st[11], st[12]], 0x100)?
+    }
+}
+
+test "copy-up only accepts ordinary tmpfs destinations" {
+    let m = Mount { destination: "/cache", r#type: "tmpfs", source: "tmpfs", options: ["tmpcopyup", "ro"] }
+    validate_mount(m)?
+    m.r#type = "bind"
+    assert (try validate_mount(m)).is_err()
+    m.r#type = "tmpfs"
+    for dest in ["/dev", "/dev/.", "//dev", "/sys"] {
+        m.destination = dest.clone()
+        m.source = "bvisor-sysfs"
+        assert (try validate_mount(m)).is_err()
+    }
+}

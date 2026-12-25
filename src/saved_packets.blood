@@ -1,0 +1,243 @@
+namespace bvisor
+
+const MAX_PACKETS: u64 = 128
+
+fn packet_shutdown(entries: Vec<FileImage>) -> u64 {
+    let count = 0u64
+    for f in entries {
+        if f.socket is .Some(end) && end.kind != 1 && end.closed != 0 { count = count + 1 }
+    }
+    count
+}
+
+fn validate_packets(end: SocketEnd, bytes: u64) fails { Error } {
+    ensure(pair_type(end.kind) && bytes <= SOCKET_QUEUE_LIMIT, "invalid Unix socket type or size")?
+    if end.kind == 1 {
+        ensure(end.packets.is_empty(), "packet boundaries on a stream")?
+        return
+    }
+    ensure(end.closed <= 3 && end.packets.len() <= SOCKET_QUEUE_MESSAGES,
+        "invalid packet socket shutdown or queue depth")?
+    let total = 0u64
+    for size in end.packets { total = total + size.to_u64() }
+    ensure(total == bytes, "invalid Unix packet boundaries")?
+}
+
+fn replay_packets(fd: i32, data: [u8], receiver: SocketEnd) needs { Linux } fails { Error, std.os.Errno } {
+    validate_packets(receiver, data.len())?
+    let pos = 0u64
+    for n in receiver.packets {
+        let end = pos + n.to_u64()
+        ensure(Linux.send(fd, data[pos..end], 0x4040)? == n.to_i64(), "cannot replay Unix packet")?
+        pos = end
+    }
+}
+
+// SIOCOUTQ on a Unix socket reports the sending side's memory charge.
+// This includes records that contribute zero bytes to FIONREAD.
+fn packet_charge(fd: i32) -> u32 needs { Linux } fails { std.os.Errno } {
+    let value = std.bytes.Bytes.zeroed(4)
+    let _ = Linux.ioctl(fd, 0x5411, mut value.slice_mut(0, 4))?
+    std.bytes.load_u32_le(value, 0)
+}
+
+// An advancing SO_PEEK_OFF can skip previously peeked zero-length
+// messages. Reproduce the queue on a fresh pair and reject a mismatch.
+// Comparing on the capture host avoids relying on any fixed skb size.
+fn check_packets(source: i32, data: [u8], end: SocketEnd) needs { Linux } fails { Error, std.os.Errno } {
+    let probe: Vec<i32> = [0, 0]
+    let _ = Linux.pair(1, end.kind.to_i32() | CLOEXEC, 0, mut probe)?
+    defer close_all(probe)
+    let _ = stage_unix_output(probe[0], data.len() > PAIR_BUFFER || end.packets.len() > MAX_PACKETS)?
+    replay_packets(probe[0], data, end)?
+    ensure(packet_charge(probe[0])? == packet_charge(source)?, "incomplete Unix packet queue")?
+}
+
+fn read_packets(fd: i32, net: Option<SavedInet>, sources: Vec<UnixSender>, mut out: std.bytes.Bytes) -> Vec<Datagram>
+    needs { Linux } fails { Error, std.os.Errno } {
+    peek_packets(fd, net, sources, false, mut out)?
+}
+
+// A read-shut SOCK_SEQPACKET returns zero both for EOF and for an empty
+// record. On this stopped pair SO_PASSCRED was checked off and SCM_RIGHTS
+// excluded. With no control buffer every actual record sets MSG_CTRUNC,
+// including empty ones. EOF does not. Do not read or save credentials.
+priv fn peek_packets(fd: i32, net: Option<SavedInet>, sources: Vec<UnixSender>, mark: bool,
+    mut out: std.bytes.Bytes) -> Vec<Datagram> needs { Linux } fails { Error, std.os.Errno } {
+    // Unix datagrams and sequenced packets can occupy the entire
+    // payload budget in a single record. IP datagrams fit in 64 KiB.
+    let width = if net.is_some() { PAIR_BUFFER } else { SOCKET_QUEUE_LIMIT }
+    let memory = checked_alloc(width)?
+    defer Linux.free(memory)
+    let address = checked_alloc(112)?
+    defer Linux.free(address)
+    // IPv6 packet info, hop limit, traffic class and original destination.
+    let capacity = if net is .Some(inet) && inet.packet.reports() { 136u64 } else { 0u64 }
+    let control = if capacity > 0 { checked_alloc(capacity)? } else { 0u64 }
+    defer Linux.free(control)
+    let messages = Vec.new<Datagram>()
+    let io = iov(memory, width)?
+    defer Linux.free(io)
+    let start = out.len()
+    // Both endpoints belong to the stopped task. The guest policy does
+    // not expose SO_PEEK_OFF. Require its default and put it back before
+    // releasing the task, including on truncation or ancillary data.
+    ensure(socket_setting(fd, 42)?[0] == 0xffffffff, "unexpected packet peek offset")?
+    if mark {
+        ensure(socket_setting(fd, 16)?[0] == 0, "unexpected Unix credentials")?
+        let _ = Linux.set_sock_int(54, fd.to_i64(), 1, 16, [1], 4)?
+    }
+    errdefer { if mark { let _ = Linux.set_sock_int(54, fd.to_i64(), 1, 16, [0], 4) ?? -1 } }
+    errdefer {
+        if !messages.is_empty() { let _ = Linux.set_sock_int(54, fd.to_i64(), 1, 42, [-1], 4) ?? -1 }
+    }
+    while true {
+        let hdr: Vec<u64> = [0, 0, io, 1, control, capacity, 0]
+        if net.is_some() { hdr[0] = address; hdr[1] = 28 }
+        if !sources.is_empty() { hdr[0] = address; hdr[1] = 112 }
+        let n = try { Linux.recvmsg(fd, mut hdr, 0x42)? } catch {
+            std.os.Errno { code: 11 } => break,
+            _ => ?,
+        }
+        let pos = out.len()
+        let size = n.to_u64()
+        if mark && size == 0 && hdr[6] == 0 { break }
+        ensure(hdr[6] == (if mark { 8 } else { 0 }) && size <= SOCKET_QUEUE_LIMIT - (pos - start) && size <= MAX_FD_BYTES - pos &&
+            messages.len() < SOCKET_QUEUE_MESSAGES, "unsupported packet or queue too large")?
+        let source = 0u16
+        if net is .Some(inet) {
+            let peer = std.bytes.Bytes.zeroed(28)
+            ensure(hdr[1] == (if inet.ipv6 { 28 } else { 16 }), "invalid datagram address length")?
+            let _ = Linux.get(mut peer.slice_mut(0, hdr[1]), address, hdr[1])
+            source = loopback_port(peer, hdr[1].to_u32(), inet.ipv6)?
+        } else if !sources.is_empty() {
+            ensure(hdr[1] >= 3 && hdr[1] <= 110, "invalid Unix datagram address length")?
+            let peer = std.bytes.Bytes.zeroed(hdr[1])
+            let _ = Linux.get(mut peer.slice_mut(0, hdr[1]), address, hdr[1])
+            source = unix_source(sources, peer)?
+        }
+        let msg = Datagram { source, size: size.to_u32() }
+        if capacity > 0 && net is .Some(inet) {
+            ensure(hdr[5] <= capacity, "invalid UDP control length")?
+            let records = std.bytes.Bytes.zeroed(hdr[5])
+            if hdr[5] > 0 { let _ = Linux.get(mut records.slice_mut(0, hdr[5]), control, hdr[5]) }
+            capture_packet_fields(inet, mut msg, records)?
+        }
+        messages.push(msg)
+        // With offset -1 Linux always returns the head, even if the
+        // application already peeked an empty packet. The peek marks an
+        // empty head. Start advancing just after this first record, so
+        // offset 0 skips exactly that marked head on a fresh queue.
+        // The charge check still guards against skipped later records.
+        if messages.len() == 1 {
+            let _ = Linux.set_sock_int(54, fd.to_i64(), 1, 42, [size.to_i32()], 4)?
+        }
+        if size == 0 { continue }
+        out.resize(pos + size, 0)
+        let _ = Linux.get(mut out.slice_mut(pos, pos + size), memory, size)
+    }
+    if !messages.is_empty() { let _ = Linux.set_sock_int(54, fd.to_i64(), 1, 42, [-1], 4)? }
+    if mark { let _ = Linux.set_sock_int(54, fd.to_i64(), 1, 16, [0], 4)? }
+    messages
+}
+
+fn is_packet_file(f: FileImage) -> bool {
+    if f.socket is .Some(end) { return end.kind != 1 }
+    false
+}
+
+fn capture_packet_queue(mut f: FileImage, fd: i32, source: i32, mut out: std.bytes.Bytes)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let .Some(saved) = f.socket else { fail Error { message: "missing socket data" } }
+    let result = query_unix(fd, f.inode)?
+    let actual = result.0
+    let matches = if saved.client.is_empty() { actual.server == saved.server } else { actual.server == saved.client }
+    ensure(actual.kind == saved.kind && actual.peer == saved.peer && matches && actual.closed == saved.closed &&
+        stat_words(source)?[1] == actual.peer, "Unix packet pair changed")?
+    let end = saved.clone()
+    let start = out.len()
+    let messages = peek_packets(fd, .None, [], end.kind == 5 && (end.closed & 1) != 0, mut out)?
+    for m in messages { end.packets.push(m.size) }
+    f.bytes = out.len() - start
+    // For datagrams the diagnostic reports only the first packet.
+    // For seqpacket it reports the sum over all queued packets.
+    let first = if end.packets.is_empty() { 0 } else { end.packets[0].to_u64() }
+    ensure(result.1 == (if end.kind == 2 { first } else { f.bytes }), "Unix packet length changed")?
+    check_packets(source, out.view_range(start, out.len()), end)?
+    f.socket = .Some(end)
+}
+
+// Only the image uses staging numbers. Resolve both the live process
+// and its guest descriptor, then verify the original socket before
+// looking at the queue. An alias never gets its own packet payload.
+fn TaskImage.pin_socket(image: TaskImage, f: FileImage, t: Task, owners: Map<i32, Task>) -> i32
+    needs { Linux } fails { Error, std.os.Errno } {
+    let owner = owners.lookup(f.fd) ?? t
+    let number = original_number(image.replacements, f.fd)
+    let fd = Linux.get_task_fd(438, owner.pidfd.to_i64(), number.to_i64(), 0)?.to_i32()
+    errdefer close(fd)
+    let st = stat_words(fd)?
+    ensure(f.alias < 0 && (st[3] & 0xf000) == 0xc000 && st[0] == f.device && st[1] == f.inode,
+        "socket description changed during checkpoint")?
+    fd
+}
+
+// The first pass has verified both sockets' creator, options, SCM
+// rights and identities. Merge packet payloads in descriptor order.
+fn capture_packets(mut image: TaskImage, t: Task, owners: Map<i32, Task>, mut buffers: std.bytes.Bytes)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let needed = for f in image.entries {
+        if is_packet_file(f) || connected_tcp(f) || queued_udp(f) || inspect_unix_queue(f) { break true }
+    } else { false }
+    if !needed { return }
+    tcp_ready(mut image, t, owners)?
+    let sources = unix_senders(image.entries)
+    let original = std.mem.replace(mut buffers, std.bytes.Bytes.new())
+    let pos = 0u64
+    for i in 0..image.entries.len() {
+        let tcp = connected_tcp(image.entries[i])
+        let udp = queued_udp(image.entries[i])
+        let unix = inspect_unix_queue(image.entries[i])
+        if !tcp && !udp && !unix && !is_packet_file(image.entries[i]) {
+            let size = image.entries[i].bytes
+            ensure(size <= MAX_FD_BYTES - buffers.len() && size <= original.len() - pos,
+                "descriptor payloads exceed 64 MiB")?
+            if size > 0 { buffers.push_bytes(original.view_range(pos, pos + size)) }
+            pos = pos + size
+            continue
+        }
+        let fd = image.pin_socket(image.entries[i], t, owners)?
+        defer close(fd)
+        if tcp { capture_tcp_queue(mut image.entries[i], fd, mut buffers)? }
+        else if udp { capture_datagrams(mut image.entries[i], fd, mut buffers)? }
+        else if unix { capture_unix_queue(mut image.entries[i], fd, sources, mut buffers)? }
+        else {
+            let j = unix_peer(image.entries[i], image.entries)?
+            let peer = image.pin_socket(image.entries[j], t, owners)?
+            defer close(peer)
+            capture_packet_queue(mut image.entries[i], fd, peer, mut buffers)?
+        }
+    }
+    ensure(pos == original.len(), "inconsistent socket payload size")?
+    if !sources.is_empty() { check_unix_output(image.entries)? }
+}
+
+test "Unix packet metadata preserves empty messages and rejects inconsistent lengths" {
+    let end = SocketEnd { peer: 42, closed: 0, kind: 2, packets: [0, 3, 0, 5] }
+    validate_packets(end, 8)?
+    assert (try validate_packets(end, 7)).is_err()
+    end.kind = 1
+    assert (try validate_packets(end, 8)).is_err()
+    end.kind = 5
+    validate_packets(end, 8)?
+    end.closed = 1
+    validate_packets(end, 8)?
+    end.closed = 4
+    assert (try validate_packets(end, 8)).is_err()
+    end.closed = 0
+    end.kind = 3
+    assert (try validate_packets(end, 8)).is_err()
+    end.kind = 2
+    while end.packets.len() <= SOCKET_QUEUE_MESSAGES { end.packets.push(0) }
+    assert (try validate_packets(end, 8)).is_err()
+}

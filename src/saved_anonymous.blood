@@ -1,0 +1,138 @@
+namespace bvisor
+
+// MAP_SHARED | MAP_ANONYMOUS is backed by a private shmem inode on
+// Linux. Capture the mapped ranges without opening a procfs map_files
+// link. Restore each object via a temporary non-executable memfd.
+const SHARED_NAME: str = "/memfd:bvisor-shared (deleted)"
+const SHARED_SEALS: u32 = 39 // SEAL | SHRINK | GROW | EXEC
+
+// Return one source address per byte in file-offset order. mprotect can
+// split a mapping. mremap can create aliases with overlapping offsets.
+fn shared_slices(regions: Vec<Region>, fd: i32) -> Vec<Region> fails { Error } {
+    ensure(regions.len() <= 1024, "too many shared views")?
+    let keys = Vec.new<u64>()
+    for i in 0..regions.len() {
+        let r = regions[i]
+        if r.mapped_fd != fd { continue }
+        ensure(!r.external && (r.flags & 1) == 0 && r.end > r.base && r.mapped_offset % 4096 == 0 &&
+            r.mapped_offset < MAX_PAGES_BYTES && r.end - r.base <= MAX_PAGES_BYTES - r.mapped_offset,
+            "invalid anonymous shared view")?
+        keys.push(r.mapped_offset * 1024 + i)
+    }
+    keys.sort()
+    let slices = Vec.new<Region>()
+    let next = 0u64
+    for key in keys {
+        let r = regions[key % 1024]
+        let end = r.mapped_offset + (r.end - r.base)
+        if end <= next { continue }
+        if r.mapped_offset < next {
+            r.base = r.base + (next - r.mapped_offset)
+            r.mapped_offset = next
+        }
+        slices.push(r)
+        next = end
+    }
+    slices
+}
+
+fn validate_anonymous(f: FileImage, regions: Vec<Region>) fails { Error } {
+    let .Some(extents) = f.extents else { fail Error { message: "missing anonymous shared ranges" } }
+    let slices = shared_slices(regions, f.fd)?
+    ensure(!slices.is_empty() && slices.len() == extents.len(), "inconsistent anonymous shared views")?
+    for i in 0..slices.len() {
+        let r = slices[i]
+        ensure(extents[i].start == r.mapped_offset && extents[i].end == r.mapped_offset + (r.end - r.base),
+            "invalid anonymous shared range")?
+    }
+    ensure(extents[extents.len() - 1].end == f.size, "invalid anonymous shared size")?
+}
+
+fn anonymous_device() -> u64 needs { Linux } fails { std.os.Errno } {
+    let fd = Linux.memfd(c"bvisor-device", 11)?
+    defer close(fd)
+    stat_words(fd)?[0]
+}
+
+priv fn shared_descriptor(mut task: TaskImage, inode: u64, device: u64) -> i32 fails { Error } {
+    for f in task.entries {
+        if f.device == device && f.inode == inode {
+            ensure(f.transient && f.kind == "memfd", "unexpected descriptor for anonymous shared view")?
+            return f.fd
+        }
+    }
+    ensure(task.entries.len() < IMAGE_FILES, "too many anonymous mapping descriptors")?
+    let fd = if task.entries.is_empty() { 3i32 } else { task.entries[task.entries.len() - 1].fd + 1 }
+    task.entries.push(FileImage { fd, path: SHARED_NAME.clone(), transient: true, kind: "memfd",
+        flags: 2, mode: 384, seals: SHARED_SEALS, offset: 0, device, inode, size: 0, seconds: 0, nanos: 0 })
+    fd
+}
+
+fn capture_anonymous(mut task: TaskImage, restored: Set<u64>, memory: i32, text: str,
+    mut regions: Vec<Region>, mut buffers: std.bytes.Bytes) needs { Linux } fails { Error, std.os.Errno } {
+    if !text.contains("/dev/zero (deleted)") && restored.len() == 0 { return }
+    let first = task.entries.len()
+    let device = 0u64
+    let index = 0u64
+    for line in text.lines() {
+        if line.is_empty() || line.ends_with(" [vsyscall]") { continue }
+        let i = index
+        index = index + 1
+        if regions[i].mapped_fd != -1 { continue }
+        let initial = line.ends_with(" /dev/zero (deleted)")
+        if !initial && !line.ends_with(SHARED_NAME) { continue }
+        let parts = line.split(" ")
+        let inode = number(parts[4])?
+        // An ordinary closed memfd with the same name is not evidence
+        // that the loader created it. Record the new inode on each restore.
+        if !initial && !restored.contains(inode) { continue }
+        if device == 0 { device = anonymous_device()? }
+        let id = parts[3].split(":")
+        ensure(inode != 0 && id.len() == 2 && image_number(id[0])? == 0 &&
+            image_number(id[1])? == device_minor(device), "unexpected anonymous shared device")?
+        regions[i].mapped_fd = shared_descriptor(mut task, inode, device)?
+    }
+    for i in first..task.entries.len() {
+        let slices = shared_slices(regions, task.entries[i].fd)?
+        let extents = Vec.new<MemoryExtent>()
+        for r in slices {
+            let size = r.end - r.base
+            save_range(memory, r.base, size, mut buffers)?
+            let end = r.mapped_offset + size
+            extents.push(MemoryExtent { start: r.mapped_offset, end })
+            task.entries[i].size = end
+            task.entries[i].bytes = task.entries[i].bytes + size
+        }
+        task.entries[i].extents = .Some(extents)
+    }
+}
+
+// Run before the loader closes its staging descriptions. No descriptor
+// or address stays pinned by the supervisor after the restore.
+fn identify_anonymous(mut restored: Set<u64>, t: Task, task: TaskImage) needs { Linux } fails { Error, std.os.Errno } {
+    for f in task.entries {
+        if !f.transient || f.kind != "memfd" { continue }
+        let fd = Linux.get_task_fd(438, t.pidfd.to_i64(), f.fd.to_i64(), 0)?.to_i32()
+        defer close(fd)
+        let st = stat_words(fd)?
+        ensure(st[2] == 0 && st[6] == f.size && Linux.fcntl(fd, 1034, 0)?.to_u32() == SHARED_SEALS,
+            "anonymous shared mapping setup failed")?
+        restored.insert(st[1])
+    }
+}
+
+test "shared slices store overlapping aliases once and retain holes" {
+    let views: Vec<Region> = [
+        Region { base: 0x30000, end: 0x33000, mapped_fd: 9, mapped_offset: 0x1000, flags: 6 },
+        Region { base: 0x40000, end: 0x43000, mapped_fd: 9, flags: 4 },
+        Region { base: 0x50000, end: 0x51000, mapped_fd: 9, mapped_offset: 0x1000, flags: 6 },
+        Region { base: 0x60000, end: 0x61000, mapped_fd: 9, mapped_offset: 0x7000, flags: 0 },
+    ]
+    let spans = shared_slices(views, 9)?
+    assert spans.len() == 3
+    assert spans[0].base == 0x40000 && spans[0].end == 0x43000
+    assert spans[1].base == 0x32000 && spans[1].mapped_offset == 0x3000
+    assert spans[2].base == 0x60000 && spans[2].mapped_offset == 0x7000
+    views[0].mapped_offset = 0xfffffffffffff000
+    assert (try shared_slices(views, 9)).is_err()
+}

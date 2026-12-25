@@ -1,0 +1,193 @@
+namespace bvisor
+
+// One queue slot stays reserved from submission until the event is read.
+// Retain the exact open descriptions even if a guest reuses either number.
+const AIO_POLL_MAX: u64 = 128
+
+struct AioPoll {
+    fd: i32
+    mask: u64
+    counter: i32
+    event: AioEvent
+    socket: bool = false
+    // Local to this supervisor. Always reconstructed after restore.
+    tcp_closer: i32 = -1
+    skip_success: bool = false
+    link: Option<LinkDeadline> = .None
+    edge: i32 = -1
+    receive: Option<ReceiveWait> = .None
+    read_group: Option<u16> = .None
+}
+
+fn release_poll(p: AioPoll) needs { Linux } {
+    close(p.edge)
+    if p.tcp_closer >= 0 { release_tcp(p.tcp_closer, p.fd) }
+    else { close(p.fd) }
+    close(p.counter)
+}
+
+fn close_polls(polls: Vec<AioPoll>) needs { Linux } {
+    for p in polls { release_poll(p) }
+}
+
+fn poll_entry(p: AioPoll) -> u64 {
+    if p.edge >= 0 { p.edge.to_u64() | (1u64 << 32) } else { p.fd.to_u64() | (p.mask << 32) }
+}
+
+fn complete_poll(mut q: AioContext, p: AioPoll, result: u64, channel: i32) needs { Linux } fails { std.os.Errno } {
+    defer release_poll(p)
+    let event = p.event
+    event.result = result
+    enqueue_aio(mut q, event)
+    signal_counter(channel, p.counter)?
+}
+
+fn pollable_special(fd: i32, kind: u64, files: SyncDomain) -> bool needs { Linux } fails { std.os.Errno } {
+    if kind == 0x534f434b { return pollable_socket(fd)? }
+    if kind == 0x01021994 {
+        // A FIFO on a bind mount could keep an external reader or
+        // writer alive. Only retain ends on private superblocks.
+        let st = stat_words(fd)?
+        return (st[3] & 0xf000) == 0x1000 && files.temporary.contains(st[0])
+    }
+    kind == 0x50495045 || (kind == 0x09041934 &&
+        (event_counter(fd)? || anonymous_kind(fd, "anon_inode:[timerfd]")?))
+}
+
+// A poll can outlive the guest descriptor. Check the namespace on the
+// pinned file, including descriptors received via SCM_RIGHTS. The last
+// TCP reference must be released by the completion worker.
+fn pollable_socket(fd: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    let family = socket_scalar(fd, 39)?
+    let kind = socket_scalar(fd, 3)?
+    let protocol = socket_scalar(fd, 38)?
+    if family == 1 {
+        if (kind != 1 && kind != 2 && kind != 5) || protocol != 0 { return false }
+    } else if (family != 2 && family != 10) ||
+        !((kind == 2 && protocol == 17) || (kind == 1 && protocol == 6)) { return false }
+    private_socket_namespace(fd)?
+}
+
+fn poll_closer(fd: i32, kind: u64, channel: i32) -> i32 needs { Linux } fails { std.os.Errno } {
+    if kind != 0x534f434b || socket_scalar(fd, 38)? != 6 { return -1 }
+    if channel < 0 { fail std.os.Errno { code: 95 } }
+    channel
+}
+
+fn socket_scalar(fd: i32, name: i32) -> u32 needs { Linux } fails { std.os.Errno } {
+    let data: [u32; 1] = [0]
+    let length: [u32; 1] = [4]
+    let _ = Linux.peer(fd, 1, name, mut data, mut length)?
+    if length[0] != 4 { fail std.os.Errno { code: 5 } }
+    data[0]
+}
+
+fn supervisor_net_cookie() -> u64 needs { Linux } fails { std.os.Errno } {
+    let probe = Linux.socket(1, 2 | CLOEXEC, 0)?
+    defer close(probe)
+    net_cookie(probe) ?? 0
+}
+
+fn private_socket_namespace(fd: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    let expected = supervisor_net_cookie()?
+    expected != 0 && (net_cookie(fd) ?? 0) == expected
+}
+
+// Linux native AIO reports the full wakeup key from sock_def_readable
+// for delayed data, but just the requested bits at submission or EOF.
+// io_uring always filters the bits and uses its own completion path.
+fn delayed_result(p: AioPoll, events: u64) -> u64 needs { Linux } fails { std.os.Errno } {
+    if !p.socket || (events & 0x41) == 0 || (events & 0x2018) != 0 { return events }
+    let terminal = [p.fd.to_u64() | (0x2000u64 << 32)]
+    if Linux.poll(mut terminal, 1, 0)? != 0 { return events }
+    0xc3
+}
+
+@derive(Copy)
+enum PollApi { Native, Ring }
+
+fn prepare_poll(r: Request, files: SyncDomain, request: FileOperation,
+    event: AioEvent, counter: i32, full: bool, api: PollApi, channel: i32) -> AioPoll needs { Linux } fails { std.os.Errno } {
+    errdefer close(counter)
+    if request.address > 65535 || request.offset != 0 || request.count != 0 { fail std.os.Errno { code: 22 } }
+    if full { fail std.os.Errno { code: 11 } }
+    let target = r
+    target.a = request.target.to_u64()
+    let fd = target.held_file()?
+    let closer = -1i32
+    errdefer { if closer >= 0 { release_tcp(closer, fd) } else { close(fd) } }
+    // Only poll objects with known readiness methods. In particular, a
+    // signalfd would evaluate the supervisor's own pending signal set.
+    let kind = fs_type(fd)?
+    let special = pollable_special(fd, kind, files)?
+    if !special {
+        let st = stat_words(fd)?
+        if (st[3] & 0xf000) != 0x8000 || !private_memory_file(files, fd, st, kind) {
+            fail std.os.Errno { code: 95 }
+        }
+    }
+    closer = poll_closer(fd, kind, channel)?
+    let watch = AioPoll { fd, mask: request.address, counter, event, socket: kind == 0x534f434b, tcp_closer: closer }
+    let check = [poll_entry(watch)]
+    let _ = Linux.poll(mut check, 1, 0)?
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    watch.event.result = check[0] >> 48
+    // Regular memory files have no wait queue. Never keep a permanent
+    // pin here, in particular on a guest's ring backing description.
+    if !special && watch.event.result == 0 { fail std.os.Errno { code: 95 } }
+    if (api is .Native) && special && (kind == 0x50495045 || kind == 0x01021994) {
+        // Native AIO has one wait entry. O_RDWR registers on both pipe
+        // queues, which only works for an immediately ready mask.
+        if watch.event.result == 0 && (Linux.fcntl(fd, 3, 0)? & 3) == 2 { fail std.os.Errno { code: 22 } }
+        // Linux pipe wakeups supply IN|RDNORM or OUT|WRNORM together.
+        // Immediate readiness above returns just the requested bits.
+        if (watch.mask & 0x41) != 0 { watch.mask = watch.mask | 0x41 }
+        if (watch.mask & 0x104) != 0 { watch.mask = watch.mask | 0x104 }
+    }
+    watch
+}
+
+fn cancel_aio(mut q: AioContext, r: Request, channel: i32) needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    for i in 0..q.polls.len() {
+        if q.polls[i].event.object != r.b { continue }
+        let p = q.polls.swap_remove(i) ?? { break }
+        // Linux delivers the result through io_getevents. The third
+        // argument of io_cancel is unused, including on success.
+        complete_poll(mut q, p, 0, channel)?
+        wake_aio(mut q, std.sys.Clock.now())
+        r.respond(0, 115)
+        return
+    }
+    fail std.os.Errno { code: 22 }
+}
+
+fn watch_aio(contexts: Vec<AioContext>, mut fds: Vec<u64>) {
+    for q in contexts {
+        if q.polls.is_empty() { continue }
+        fds.push(watch(q.owner))
+        for p in q.polls { fds.push(poll_entry(p)) }
+    }
+}
+
+fn service_aio(mut contexts: Vec<AioContext>, fds: Vec<u64>, base: u64, channel: i32)
+    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let next = base
+    let expired = false
+    for q in mut contexts {
+        if q.polls.is_empty() { continue }
+        let start = next + 1
+        next = start + q.polls.len()
+        if ready(fds[start - 1]) || !live_space(q.maps) { expired = true; continue }
+        let n = q.polls.len()
+        while n > 0 {
+            n = n - 1
+            let revents = fds[start + n] >> 48
+            if revents == 0 { continue }
+            let result = delayed_result(q.polls[n], revents)?
+            let p = q.polls.swap_remove(n) ?? { continue }
+            complete_poll(mut q, p, result, channel)?
+        }
+        if start + q.polls.len() != next { wake_aio(mut q, std.sys.Clock.now()) }
+    }
+    if expired { reap_aio(mut contexts) }
+}

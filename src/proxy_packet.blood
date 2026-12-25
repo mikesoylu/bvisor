@@ -1,0 +1,156 @@
+namespace bvisor
+
+// The external SOCK_SEQPACKET carries one unfragmented IP packet per
+// record. Keep a canonical guest-to-peer key in both directions. The
+// pseudo-header sum is invariant under exchanging the two IP addresses.
+fn proxy_reply(pkt: [u8]) -> Option<Segment> {
+    if pkt.len() < 28 || pkt.len() > LINK_MTU { return .None }
+    let k = Tuple { protocol: 0, local: 0, remote: 0 }
+    let start = 20u64
+    if pkt[0] >> 4 == 6 {
+        if pkt.len() < 48 || std.bytes.load_u16_be(pkt, 4).to_u64() + 40 != pkt.len() || pkt[7] == 0 ||
+            std.bytes.load_u64_be(pkt, 24) != LINK_PREFIX || std.bytes.load_u64_be(pkt, 32) != 2 { return .None }
+        start = 40
+        k.v6 = true
+        k.protocol = pkt[6]
+        k.high = std.bytes.load_u64_be(pkt, 8)
+        k.low = std.bytes.load_u64_be(pkt, 16)
+    } else {
+        if pkt[0] != 0x45 || pkt[8] == 0 || std.bytes.load_u16_be(pkt, 2).to_u64() != pkt.len() ||
+            (std.bytes.load_u16_be(pkt, 6) & 0xbfff) != 0 || std.bytes.load_u32_be(pkt, 16) != GUEST_IP ||
+            internet_checksum(pkt[0..20], 0) != 0 { return .None }
+        k.protocol = pkt[9]
+        k.ip = std.bytes.load_u32_be(pkt, 12)
+    }
+    if k.protocol != 6 && k.protocol != 17 { return .None }
+    if k.protocol == 17 && std.bytes.load_u16_be(pkt, start + 6) == 0 { return .None }
+    k.remote = std.bytes.load_u16_be(pkt, start)
+    k.local = std.bytes.load_u16_be(pkt, start + 2)
+    let s = checked_transport(pkt, k, start, 0) ?? { return .None }
+    if k.protocol == 6 {
+        if !proxy_tcp_options(pkt, start, s.offset) || (s.flags & (ACK | RST)) == 0 ||
+            ((s.flags & SYN) != 0 && (s.flags & (RST | FIN)) != 0) { return .None }
+    }
+    .Some(s)
+}
+
+// No IP options, extension headers or unrecognized TCP extensions reach
+// the guest link. Accept the conventional MSS, WS, SACK and TS records.
+priv fn proxy_tcp_options(pkt: [u8], start: u64, end: u64) -> bool {
+    if (pkt[start + 12] & 14) != 0 { return false }
+    let pos = start + 20
+    while pos < end {
+        let kind = pkt[pos]
+        if kind == 0 {
+            for i in pos..end { if pkt[i] != 0 { return false } }
+            return true
+        }
+        if kind == 1 { pos = pos + 1; continue }
+        if pos + 2 > end { return false }
+        let n = pkt[pos + 1].to_u64()
+        if pos + n > end { return false }
+        if !((kind == 2 && n == 4) || (kind == 3 && n == 3) || (kind == 4 && n == 2) ||
+            (kind == 5 && n >= 10 && n % 8 == 2) || (kind == 8 && n == 10)) { return false }
+        pos = pos + n
+    }
+    true
+}
+
+// Only a guest datagram or active TCP open can admit a reply. Cap and
+// age the table even when a peer disappears without a FIN or RST.
+@derive(Copy)
+struct ProxyGrant {
+    key: Tuple
+    expires: u64
+    expected: u64
+    opening: bool
+}
+
+struct ProxyGrants {
+    live: Vec<ProxyGrant> = Vec.new<ProxyGrant>()
+}
+
+fn ProxyGrants.find(mut grants: ProxyGrants, k: Tuple, now: u64) -> Option<u64> {
+    let i = grants.live.len()
+    while i > 0 {
+        i = i - 1
+        if grants.live[i].expires <= now { let _ = grants.live.swap_remove(i) ?? { return .None } }
+        else if grants.live[i].key.same(k) { return .Some(i) }
+    }
+    .None
+}
+
+fn ProxyGrants.allows_request(mut grants: ProxyGrants, s: Segment, now: u64) -> bool {
+    if grants.find(s.key, now).is_some() { return true }
+    grants.live.len() < 256 && (s.key.protocol == 17 || (s.flags & (SYN | FIN | ACK | RST)) == SYN)
+}
+
+fn ProxyGrants.sent(mut grants: ProxyGrants, s: Segment, now: u64) -> bool {
+    let tcp = s.key.protocol == 6
+    let start = tcp && (s.flags & (SYN | FIN | ACK | RST)) == SYN
+    let end = now.saturating_add(if tcp { 300000000000u64 } else { 60000000000u64 })
+    let next = (s.seq + 1) & 0xffffffff
+    if grants.find(s.key, now) is .Some(i) {
+        if (s.flags & RST) != 0 { let _ = grants.live.swap_remove(i) ?? { return false }; return true }
+        if start {
+            grants.live[i].expected = next
+            grants.live[i].opening = true
+        }
+        grants.live[i].expires = end
+        return true
+    }
+    if (tcp && !start) || grants.live.len() >= 256 { return false }
+    grants.live.push(ProxyGrant { key: s.key, expires: end, expected: next, opening: start })
+    true
+}
+
+fn ProxyGrants.permit(mut grants: ProxyGrants, s: Segment, now: u64) -> bool {
+    let i = grants.find(s.key, now) ?? { return false }
+    if s.key.protocol == 17 { return true }
+    if grants.live[i].opening || (s.flags & SYN) != 0 {
+        if (s.flags & ACK) == 0 || (s.flags & (SYN | RST)) == 0 || s.ack != grants.live[i].expected { return false }
+        grants.live[i].opening = false
+    }
+    if (s.flags & RST) != 0 { let _ = grants.live.swap_remove(i) ?? { return false } }
+    true
+}
+
+test "packet proxy accepts checked UDP replies to a live guest flow only" {
+    for v6 in [false, true] {
+        let k = Tuple { protocol: 17, v6, ip: if v6 { 0 } else { GATEWAY }, high: if v6 { LINK_PREFIX } else { 0 },
+            low: if v6 { 1 } else { 0 }, local: 40000, remote: 5353 }
+        let b = reply_packet(k, 0, 0, 0, "hello")
+        let reply = proxy_reply(b) ?? { assert false; return }
+        assert reply.key.same(k)
+        let g = ProxyGrants {}
+        assert !g.permit(reply, 1)
+        assert g.sent(Segment { key: k, offset: 0 }, 2)
+        assert g.permit(reply, 3)
+        let other = k
+        other.remote = 53
+        assert !g.permit(Segment { key: other, offset: 0 }, 4)
+        assert !g.permit(reply, 60000000002)
+        for i in 0..b.len() { assert proxy_reply(b.view_range(0, i)).is_none() }
+        b.set(b.len() - 1, 0)
+        assert proxy_reply(b).is_none()
+    }
+}
+
+test "packet proxy checks active TCP opens and limits retained flows" {
+    let k = Tuple { protocol: 6, ip: GATEWAY, local: 40000, remote: 443 }
+    let g = ProxyGrants {}
+    assert proxy_reply(reply_packet(k, 42, 0, SYN, "")).is_none()
+    assert !g.sent(Segment { key: k, flags: ACK, offset: 40 }, 1)
+    assert g.sent(Segment { key: k, flags: SYN, offset: 40, seq: 0xffffffff }, 2)
+    let good = proxy_reply(reply_packet(k, 42, 0, SYN | ACK, "")) ?? { assert false; return }
+    let stale = proxy_reply(reply_packet(k, 42, 1, SYN | ACK, "")) ?? { assert false; return }
+    assert !g.permit(stale, 3) && g.permit(good, 4)
+    assert g.permit(Segment { key: k, flags: RST, offset: 40 }, 5)
+    assert !g.permit(good, 6)
+    for i in 0..257 {
+        k.local = (i + 1).to_u16()
+        assert g.sent(Segment { key: k, flags: SYN, offset: 40 }, 7) == (i < 256)
+    }
+    assert g.sent(Segment { key: k, flags: SYN, offset: 40 }, 300000000007)
+    assert g.live.len() == 1
+}

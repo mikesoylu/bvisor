@@ -1,0 +1,163 @@
+namespace bvisor
+
+// FUSE node numbers below this base belong to host inputs. Image node
+// numbers are stable and need neither a path cache nor per-open host FDs.
+const EROFS_BASE: u64 = 0x100000000000
+
+priv fn staged_image(key: str) -> i32 needs { Linux } fails { std.os.Errno } {
+    let path = std.bytes.Bytes.new()
+    path.push_str("/$key")
+    path.push_byte(0)
+    proxy_open(path, 0x800)?
+}
+
+// Even a full 2^32-block image has fewer than 2^44 inode slots.
+fn erofs_attach(mut tree: FuseTree, key: str, count: u64) needs { Linux } fails { std.os.Errno } {
+    let fd = staged_image(key)?
+    errdefer close(fd)
+    let devices = Vec.new<i32>()
+    errdefer close_all(devices)
+    for i in 0..count { devices.push(staged_image("d$i")?) }
+    let fs = erofs_open(fd, devices)?
+    let slot = tree.images.len()
+    erofs_require(slot < 129)?
+    fs.base = EROFS_BASE * (slot + 1)
+    tree.images.push(fs)
+    tree.image_slots.insert(key.clone(), slot)
+}
+
+fn erofs_slot(tree: FuseTree, id: u64) -> u64 fails { std.os.Errno } {
+    let slot = id / EROFS_BASE
+    if slot == 0 || slot > tree.images.len() { fail std.os.Errno { code: 116 } }
+    slot - 1
+}
+
+priv fn erofs_attributes(fs: Erofs, node: ErofsInode, mut out: std.bytes.Bytes) {
+    let mode = node.mode.to_u64() | (node.uid.to_u64() << 32)
+    let sec = node.seconds
+    let ns = node.nanos
+    let words: [u64; 15] = [0, node.nid, node.links.to_u64(), mode, node.gid.to_u64(), 0,
+        node.size, fs.block, (node.size + 511) / 512, sec, ns, sec, ns, sec, ns]
+    fuse_attributes(mut out, fs.base + node.nid, words)
+}
+
+fn erofs_reply_entry(fs: Erofs, node: ErofsInode, mut out: std.bytes.Bytes) {
+    out.push_u64_le(fs.base + node.nid)
+    out.push_u64_le(1)
+    out.push_u64_le(cache_seconds(true))
+    out.push_u64_le(cache_seconds(true))
+    out.push_u64_le(0)
+    erofs_attributes(fs, node, mut out)
+}
+
+priv fn erofs_dir_type(kind: u8) -> u32 {
+    match kind {
+        1 => 8u32,
+        2 => 4u32,
+        7 => 10u32,
+        _ => 0u32,
+    }
+}
+
+// Encode the next record's byte position in the directory cookie. The
+// last entry in a page advances directly to the next page, skipping names.
+priv fn erofs_readdir(fs: Erofs, dir: ErofsInode, offset: u64, limit: u64, plus: bool, mut out: std.bytes.Bytes)
+    needs { Linux } fails { std.os.Errno } {
+    let pos = offset
+    let pages = 0u64
+    let batch = ErofsBatch {}
+    while pos < dir.size && out.len() < limit + 16 {
+        if pages >= 1024 {
+            if out.len() > 16 { return }
+            fail std.os.Errno { code: 5 }
+        }
+        pages = pages + 1
+        let base = pos - pos % fs.block
+        let page = erofs_page(fs, dir, base)?
+        let count = erofs_count(page)?
+        let first = (pos - base) / 12
+        if first >= count || (pos - base) % 12 != 0 { fail std.os.Errno { code: 22 } }
+        for i in first..count {
+            let entry = erofs_entry(page, i)?
+            pos = if i + 1 == count { base + fs.block } else { base + (i + 1) * 12 }
+            let ty = erofs_dir_type(entry.kind)
+            if ty == 0 && entry.kind != 0 { continue }
+            let len = entry.end - entry.start
+            let attr = if plus { FUSE_ENTRY } else { 0u64 }
+            let next = out.len() + attr + 24 + ((len + 7) / 8) * 8
+            if next > limit + 16 { return }
+            let dot = page.byte(entry.start) == 46 && (len == 1 || (len == 2 && page.byte(entry.start + 1) == 46))
+            if !dot { erofs_require(entry.nid != dir.nid && entry.nid != fs.root)? }
+            if !plus || dot { let _ = erofs_position(fs, entry.nid)? }
+            if plus {
+                if dot { out.resize(out.len() + FUSE_ENTRY, 0) }
+                else {
+                    let child = try { batch.read(fs, entry.nid)? } catch {
+                        std.os.Errno { code: 2 } => continue,
+                        _ => ?,
+                    }
+                    erofs_reply_entry(fs, child, mut out)
+                }
+            }
+            out.push_u64_le(fs.base + entry.nid)
+            out.push_u64_le(pos)
+            out.push_u32_le(len.to_u32())
+            out.push_u32_le(ty)
+            out.push_bytes(page.view_range(entry.start, entry.end))
+            out.resize(next, 0)
+        }
+    }
+}
+
+fn erofs_request(fs: Erofs, op: u32, id: u64, req: [u8], mut out: std.bytes.Bytes, mut cache: ErofsCache)
+    needs { Linux } fails { std.os.Errno } {
+    if op == 18 || op == 29 { return }
+    let node = erofs_inode(fs, id - fs.base)?
+    let kind = node.mode & 0xf000
+    match op {
+        1 => {
+            if req.len() < 2 || req[req.len() - 1] != 0 { fail std.os.Errno { code: 22 } }
+            let child = erofs_lookup(fs, node, req[0..req.len() - 1])?
+            erofs_reply_entry(fs, child, mut out)
+        },
+        3 => {
+            out.push_u64_le(cache_seconds(true))
+            out.push_u64_le(0)
+            erofs_attributes(fs, node, mut out)
+        },
+        5 => {
+            if kind != 0xa000 { fail std.os.Errno { code: 22 } }
+            erofs_append(fs, node, 0, node.size, mut out)?
+            erofs_require(std.bytes.find_byte(out, 16, out.len(), 0) == out.len())?
+        },
+        14 | 27 => {
+            if req.len() < 8 { fail std.os.Errno { code: 22 } }
+            if (std.bytes.load_u32_le(req, 0) & 0x643) != 0 { fail std.os.Errno { code: 30 } }
+            if kind == 0xa000 { fail std.os.Errno { code: 40 } }
+            if (op == 27) != (kind == 0x4000) { fail std.os.Errno { code: if op == 27 { 20 } else { 21 } } }
+            out.push_u64_le(id)
+            out.push_u32_le(if op == 27 { 10 } else { 2 })
+            out.push_u32_le(0)
+        },
+        15 | 28 | 44 => {
+            if req.len() < 40 { fail std.os.Errno { code: 22 } }
+            let handle = std.bytes.load_u64_le(req, 0)
+            let offset = std.bytes.load_u64_le(req, 8)
+            let size = std.bytes.load_u32_le(req, 16).to_u64()
+            if size > FUSE_SIZE || offset > 0x7fffffffffffffff { fail std.os.Errno { code: 22 } }
+            if handle != id && !(op == 15 && handle == 0) { fail std.os.Errno { code: 9 } }
+            if op == 15 {
+                if kind != 0x8000 { fail std.os.Errno { code: 9 } }
+                if node.compressed != 0 {
+                    erofs_compressed(fs, node, offset, size, mut out, mut cache)?
+                } else {
+                    erofs_append(fs, node, offset, size, mut out)?
+                }
+            } else {
+                if kind != 0x4000 { fail std.os.Errno { code: 20 } }
+                erofs_readdir(fs, node, offset, size, op == 44, mut out)?
+            }
+        },
+        _ => fail std.os.Errno { code: 38 },
+    }
+}

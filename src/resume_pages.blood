@@ -1,0 +1,98 @@
+namespace bvisor
+
+// Both descriptions belong to the loader or exporter. Only copy between
+// regular files, with a fresh output file or the resume memfd.
+fn copy_pages(input: i32, output: i32, count: u64) needs { Linux } fails { std.os.Errno, Error } {
+    let left = count
+    while left > 0 {
+        let n = try { Linux.sendfile(output, input, 0, left)? } catch {
+            std.os.Errno { code: 4 } => continue,
+            std.os.Errno { code: 22 } => break,
+            std.os.Errno { code: 38 } => break,
+            std.os.Errno { code: 95 } => break,
+            _ => ?,
+        }
+        ensure(n > 0 && n.to_u64() <= left, "short image input")?
+        left = left - n.to_u64()
+    }
+    if left > 0 { transfer(input, output, left)? }
+}
+
+// Headers need not end on page boundaries. Keep the offsets byte-exact,
+// even when the last extent contains another record. The destination
+// must be at EOF because holes are recreated by seeking over them.
+fn copy_image_range(input: i32, output: i32, count: u64) needs { Linux } fails { std.os.Errno, Error } {
+    let info = stat_words(input)?
+    let pos = Linux.seek(input, 0, 1)?.to_u64()
+    ensure(pos <= info[6] && count <= info[6] - pos, "truncated image input")?
+    if count < 1048576 || info[8] >= info[6] / 512 {
+        copy_pages(input, output, count)?
+        return
+    }
+    let end = pos + count
+    let limit = Linux.seek(output, 0, 1)?.to_u64() + count
+    // Limit the number of seeks on fragmented images. Unsupported
+    // filesystems can always use the ordinary copy for the remainder.
+    for _ in 0..4096 {
+        let data = try { Linux.seek(input, pos.to_i64(), 3)?.to_u64() } catch {
+            std.os.Errno { code: 6 } => end,
+            std.os.Errno { code: 22 } => break,
+            std.os.Errno { code: 95 } => break,
+            _ => ?,
+        }
+        ensure(data >= pos, "invalid memory image extent")?
+        let start = std.num.min(data, end)
+        if start > pos { let _ = Linux.seek(output, (start - pos).to_i64(), 1)? }
+        pos = start
+        if pos == end { break }
+        let hole = Linux.seek(input, pos.to_i64(), 4) ?? break
+        let next = std.num.min(hole.to_u64(), end)
+        ensure(next > pos, "empty memory image extent")?
+        let _ = Linux.seek(input, pos.to_i64(), 0)?
+        copy_pages(input, output, next - pos)?
+        pos = next
+        if pos == end { break }
+    }
+    let _ = Linux.seek(input, pos.to_i64(), 0)?
+    if pos < end { copy_pages(input, output, end - pos)? }
+    ensure(stat_words(input)?[6] == info[6], "image input changed while copying")?
+    let _ = Linux.truncate(output, limit.to_i64())?
+}
+
+test "sparse resume preserves holes and the next record at unaligned offsets" {
+    provide { Linux } {
+        let input = Linux.memfd(c"checkpoint", 1)?
+        defer close(input)
+        let output = Linux.memfd(c"resume", 1)?
+        defer close(output)
+        let len = 4194304u64
+        write_all(input, "header")?
+        let _ = Linux.seek(input, 1048582, 0)?
+        write_all(input, "hello")?
+        let _ = Linux.seek(input, 4194304, 0)?
+        write_all(input, "world!pipe")?
+        let _ = Linux.seek(input, 6, 0)?
+        write_all(output, "elf")?
+        copy_image_range(input, output, len)?
+        assert stat_words(output)?[6] == len + 3 && stat_words(output)?[8] < 128
+        assert Linux.compare(read_image(input, 4)?, "pipe", 4) == 0
+        let _ = Linux.seek(output, 0, 0)?
+        assert Linux.compare(read_image(output, 4)?, "elf\0", 4) == 0
+        let _ = Linux.seek(output, 1048578, 0)?
+        assert Linux.compare(read_image(output, 7)?, "\0hello\0", 7) == 0
+        let _ = Linux.seek(output, 4194301, 0)?
+        assert Linux.compare(read_image(output, 6)?, "world!", 6) == 0
+        let _ = Linux.seek(input, 7, 0)?
+        let rejected = try { copy_image_range(input, output, len + 4)?; false } catch {
+            Error { message: _ } => true,
+            _ => ?,
+        }
+        assert rejected
+        let _ = Linux.truncate(input, 0)?
+        let _ = Linux.truncate(input, len.to_i64())?
+        let _ = Linux.seek(input, 0, 0)?
+        copy_image_range(input, output, len)?
+        assert Linux.seek(input, 0, 1)? == len.to_i64()
+        assert stat_words(output)?[6] == len * 2 + 3 && stat_words(output)?[8] < 128
+    }
+}

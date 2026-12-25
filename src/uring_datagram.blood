@@ -1,0 +1,216 @@
+namespace bvisor
+
+// SEND and RECV on one private TCP or UDP socket. No asynchronous work can
+// retain an address from an enter request after its notification ends.
+fn prepare_datagram(data: [u8]) -> u32 {
+    if std.bytes.load_u32_le(data, 24) > 0x7fffffff { return 22 }
+    if data[0] == 26 || data[0] == 47 {
+        if std.bytes.load_u16_le(data, 46) != 0 { return 22 }
+    } else if std.bytes.load_u64_le(data, 8) != 0 || std.bytes.load_u32_le(data, 44) != 0 { return 22 }
+    let flags = std.bytes.load_u32_le(data, 28)
+    if data[0] == 9 || data[0] == 26 || send_zc(data[0]) {
+        // UDP sends are atomic. MSG_WAITALL needs no retry.
+        if (flags & 0x4140) != flags { return 95 }
+        return 0
+    }
+    // MSG_PEEK, MSG_TRUNC, MSG_DONTWAIT, MSG_WAITALL and MSG_ERRQUEUE
+    if (flags & 0x2162) != flags { return 95 }
+    0
+}
+
+@derive(Copy)
+struct HeldInet { fd: i32, tcp: bool }
+
+fn hold_inet(access: InlineAccess, r: Request, mut q: IoRing, data: [u8]) -> HeldInet
+    needs { Linux } fails { std.os.Errno } {
+    let target = r
+    target.a = std.bytes.load_u32_le(data, 4).to_u64()
+    if (data[1] & 1) != 0 {
+        if target.a >= q.fixed.len() || q.fixed[target.a] < 0 { fail std.os.Errno { code: 9 } }
+        // A live fixed slot is always a regular memory file.
+        fail std.os.Errno { code: 88 }
+    }
+    let fd = access.hold(target)?
+    errdefer close(fd)
+    checked_inet(fd, mut q)?
+}
+
+fn checked_inet(fd: i32, mut q: IoRing) -> HeldInet needs { Linux } fails { std.os.Errno } {
+    let family = socket_scalar(fd, 39)?
+    if family != 2 && family != 10 { fail std.os.Errno { code: 95 } }
+    let kind = socket_scalar(fd, 3)?
+    let protocol = socket_scalar(fd, 38)?
+    let udp = kind == 2 && protocol == 17
+    let tcp = kind == 1 && protocol == 6
+    if !udp && !tcp { fail std.os.Errno { code: 95 } }
+    if q.supervisor_net == 0 { q.supervisor_net = supervisor_net_cookie()? }
+    if q.supervisor_net == 0 || (net_cookie(fd) ?? 0) != q.supervisor_net {
+        fail std.os.Errno { code: 95 }
+    }
+    HeldInet { fd, tcp }
+}
+
+priv fn send_datagram(r: Request, fd: i32, src: SelectedBuffer, channel: i32, addr: [u8])
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    if src.size > AIO_TRANSFER { fail std.os.Errno { code: 90 } }
+    let packet = if src.size == 0 { std.bytes.Bytes.new() } else { r.input(src.address, src.size)? }
+    send_udp_payload(r, channel, fd, packet, addr)?
+}
+
+fn send_udp_payload(r: Request, channel: i32, fd: i32, packet: [u8], addr: [u8]) -> u64 needs { Linux } fails { std.os.Errno } {
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let code = transmit_datagram(channel, fd, packet, addr)?
+    if code == 0 { packet.len() } else { 0x100000000 - code.to_u64() }
+}
+
+// Linux drops POLLIN for MSG_ERRQUEUE, retaining POLLRDNORM.
+// An asynchronous error still signals POLLERR independently of this mask.
+fn udp_read_mask(flags: u32) -> u64 {
+    if (flags & 0x2000) != 0 { 64 } else { 1 }
+}
+
+// IORING_RECVSEND_POLL_FIRST skips the initial transfer. MSG_DONTWAIT
+// forbids a retry even if the descriptor is ready. Run this check before
+// selecting a buffer, and only on the initial attempt of a waiting receive.
+fn poll_transfer_first(fd: i32, data: [u8], waiting: bool) needs { Linux } fails { std.os.Errno } {
+    if (data[2] & 1) == 0 { return }
+    let flags = std.bytes.load_u32_le(data, 28)
+    if (flags & 64) != 0 { fail std.os.Errno { code: 11 } }
+    let receive = data[0] == 27 || data[0] == 10
+    let mask = if receive { udp_read_mask(flags) } else { 4u64 }
+    let watch = [fd.to_u64() | (mask << 32)]
+    if Linux.poll(mut watch, 1, 0)? == 0 {
+        fail std.os.Errno { code: if receive && !waiting { 95 } else { 11 } }
+    }
+}
+
+// On an empty, read-shut UDP socket a nonblocking recv returns EAGAIN
+// but a blocking recv returns zero. Check only after attempting to drain
+// the packet, since shutdown does not discard queued datagrams.
+fn udp_read_closed(fd: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    let watch = [fd.to_u64() | (8192u64 << 32)]
+    let _ = Linux.poll(mut watch, 1, 0)?
+    ((watch[0] >> 48) & 8192) != 0
+}
+
+fn ring_datagram(mut pins: SubmissionPins, r: Request, mut q: IoRing, data: [u8], channel: i32, addr: [u8])
+    -> FileResult needs { Linux } fails { std.os.Errno } {
+    let socket = hold_transfer(mut pins, r, mut q, data, channel)?
+    let fd = socket.fd
+    if socket.tcp { return ring_tcp(mut pins, r, mut q, data, fd, channel, .None)? }
+    defer close(fd)
+    poll_transfer_first(fd, data, false)?
+    let selected = (data[1] & SQ_BUFFER_SELECT) != 0
+    let sending = data[0] == 26 || data[0] == 47
+    let id = std.bytes.load_u16_le(data, 40)
+    let length = std.bytes.load_u32_le(data, 24).to_u64()
+    if !sending && bundled(data) {
+        let scratch = datagram_scratch(AIO_TRANSFER)?
+        defer Linux.free(scratch.base)
+        return receive_bundle(mut pins, r, mut q, fd, id, length, std.bytes.load_u32_le(data, 28), .Inline, scratch)?
+    }
+    // SEND consumes the entire oldest legacy buffer. A producer ring
+    // honors a nonzero caller limit and can return an incremental slot.
+    if selected && sending && q.user_buffers.find(id) == q.user_buffers.rings.len() { length = 0 }
+    let dest = if selected { q.choose_buffer(r, id, length)? }
+        else { SelectedBuffer { address: std.bytes.load_u64_le(data, 16), size: length, bid: 0, index: 0 } }
+    if sending {
+        let cflags = if selected { q.commit_buffer(mut pins, r, dest, dest.size)? } else { 0u32 }
+        let value = try { send_datagram(r, fd, dest, channel, addr)? } catch {
+            std.os.Errno { code } => 0x100000000 - code.to_u64(),
+        }
+        return FileResult { value, flags: cflags }
+    }
+    let scratch = datagram_scratch(dest.size)?
+    defer Linux.free(scratch.base)
+    receive_packet(mut pins, r, mut q, fd, dest, selected, std.bytes.load_u32_le(data, 28), scratch)?
+}
+
+fn receive_packet(mut pins: SubmissionPins, r: Request, mut q: IoRing, fd: i32, dest: SelectedBuffer, selected: bool,
+    flags: u32, scratch: DatagramScratch) -> FileResult needs { Linux } fails { std.os.Errno } {
+    let capacity = std.num.min(dest.size, AIO_TRANSFER)
+    // Always request the original length for the short-link check.
+    // Copy only bytes actually received. Never pass a guest pointer,
+    // control message, socket address or arbitrary flags to Linux.
+    let packet = try {
+        scratch.recv(r, fd, flags, capacity, DatagramMetadata {})?
+    } catch {
+        std.os.Errno { code } => {
+            if code == 11 && (flags & 64) == 0 {
+                if (flags & 0x2000) == 0 && udp_read_closed(fd)? {
+                    return FileResult { value: 0, short: (flags & 256) != 0 && capacity > 0 }
+                }
+                fail std.os.Errno { code: 95 }
+            }
+            fail std.os.Errno { code }
+        },
+    }
+    let full = packet.full
+    let n = packet.copied
+    let result = FileResult { value: if (flags & 32) != 0 { full } else { n },
+        short: (flags & 256) != 0 && full != dest.size }
+    if n != 0 {
+        scratch.output(mut pins, r, dest.address, 0, n)?
+        if selected { result.flags = q.commit_buffer(mut pins, r, dest, n)? }
+    }
+    result
+}
+
+test "POLL_FIRST uses bit zero of ioprio only for datagram submissions" {
+    let data = std.bytes.Bytes.zeroed(64)
+    for op in [9u8, 10, 26, 27, 0, 1, 34] {
+        data.set(0, op)
+        data.set(2, 1)
+        let udp = op == 9 || op == 10 || op == 26 || op == 27
+        assert ring_prepare(.None, data, true) == if udp { 0 } else { 22 }
+        for bad in [5u16, 9, 257] {
+            data.put_u16_le(2, bad)
+            assert ring_prepare(.None, data, false) == 22
+        }
+        data.set(3, 0)
+    }
+}
+
+test "ring receive accepts only the single packet layout and bounded flags" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.set(0, 27)
+    for mode in [0u8, SQ_BUFFER_SELECT, SQ_SKIP_SUCCESS | SQ_LINK] {
+        data.set(1, mode)
+        for flags in [0u32, 0x162, 0x60, 2, 0x2000, 0x2040] {
+            data.put_u32_le(28, flags)
+            assert ring_prepare(.None, data, true) == 0
+        }
+        for flags in [1u32, 4, 0x4000, 0xffffffff] {
+            data.put_u32_le(28, flags)
+            assert ring_prepare(.None, data, true) == 95
+        }
+    }
+    data.put_u32_le(28, 64)
+    for pos in [2u64, 8, 15, 27, 44, 47] {
+        data.set(pos, 255)
+        assert ring_prepare(.None, data, false) == 22
+        data.set(pos, 0)
+    }
+}
+
+test "ring SEND accepts addr2 and addr_len but refuses padding and corking" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.set(0, 26)
+    for flags in [0u32, 64, 0x4040, 0x4140] {
+        data.put_u32_le(28, flags)
+        assert ring_prepare(.None, data, false) == 0
+    }
+    data.put_u32_le(28, 0x8000)
+    assert ring_prepare(.None, data, false) == 95
+    data.put_u32_le(28, 0)
+    data.put_u64_le(8, 0x100000000)
+    data.put_u16_le(44, 28)
+    assert ring_prepare(.None, data, false) == 0
+    for pos in [46u64, 47] {
+        data.set(pos, 1)
+        assert ring_prepare(.None, data, false) == 22
+        data.set(pos, 0)
+    }
+    data.set(0, 9)
+    assert ring_prepare(.None, data, false) == 22
+}

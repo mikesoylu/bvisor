@@ -1,0 +1,233 @@
+namespace bvisor
+
+// Offsets are valid only within the current packet. A SYN can carry
+// SACK-Permitted. Other packets can carry one to four pairs of edges.
+@derive(Copy)
+struct SackOption { first: u64, end: u64 }
+
+fn sack_option(options: [u8], syn: bool, start: u64) -> Option<SackOption> {
+    let found: Option<SackOption> = .None
+    let i = 0u64
+    while i < options.len() {
+        let kind = options[i]
+        if kind == 0 { break }
+        if kind == 1 { i = i + 1; continue }
+        if options.len() - i < 2 { return .None }
+        let n = options[i + 1].to_u64()
+        if n < 2 || n > options.len() - i { return .None }
+        if kind == 4 || kind == 5 {
+            if found.is_some() || (kind == 4) != syn { return .None }
+            if syn {
+                if n != 2 { return .None }
+            } else if n < 10 || n > 34 || n % 8 != 2 { return .None }
+            found = .Some(SackOption { first: start + i + 2, end: start + i + n })
+        }
+        i = i + n
+    }
+    found
+}
+
+// RFC 2018 puts the most recently updated block first. Receive ranges
+// use offsets relative to RCV.NXT and remain ordered even across wrap.
+fn Reorder.blocks(q: Reorder, rx: u64, timed: bool) -> std.bytes.Bytes {
+    if q.spans.is_empty() || !q.report { return std.bytes.Bytes.new() }
+    // A timestamp occupies twelve of the forty available option bytes.
+    let n = std.num.min(if timed { 3u64 } else { 4u64 }, q.spans.len())
+    let data = std.bytes.Bytes.zeroed(4 + n * 8)
+    data.put_u32_be(0, 0x01010500 | (n * 8 + 2).to_u32())
+    let before = q.serial + 1
+    for i in 0..n {
+        let recent = TcpSpan { start: 0, end: 0 }
+        for span in q.spans {
+            if span.stamp < before && span.stamp > recent.stamp { recent = span }
+        }
+        before = recent.stamp
+        data.put_u32_be(i * 8 + 4, ((rx + recent.start) & 0xffffffff).to_u32())
+        data.put_u32_be(i * 8 + 8, ((rx + recent.end) & 0xffffffff).to_u32())
+    }
+    data
+}
+
+// Selective reports are advisory. Retain the bytes until a cumulative
+// ACK arrives. A timeout drops the hints even if the guest previously
+// claimed to have a segment. Never trust a block outside the live flight.
+fn note_blocks(mut f: Flow, option: SackOption, packet: [u8]) {
+    let used = distance(f.una, f.tx)
+    let pos = option.first
+    while pos < option.end {
+        let left = distance(f.una, std.bytes.load_u32_be(packet, pos).to_u64())
+        let right = distance(f.una, std.bytes.load_u32_be(packet, pos + 4).to_u64())
+        pos = pos + 8
+        if left == 0 || right <= left || right > used { continue }
+        let lower = distance(f.una, f.ring[f.first].end)
+        for i in 1..f.pending {
+            let index = (f.first + i) % TX_SLOTS
+            let upper = distance(f.una, f.ring[index].end)
+            if lower >= left && upper <= right && !(f.output_closed && i + 1 == f.pending) {
+                f.ring[index].sacked = true
+            }
+            if upper >= right { break }
+            lower = upper
+        }
+    }
+}
+
+// Packets in the ring come exclusively from link_packet. A retransmit
+// after a partial ACK contains just the remaining suffix with the latest
+// ACK and window. SYN uses the original negotiated option set.
+fn repeat_first(mut f: Flow, mut tun: Tunnel, now: u64) needs { Linux } {
+    let flight = f.ring[f.first]
+    if f.syn {
+        let seq = f.una
+        emit_frame(mut tun, flow_packet(mut f, seq, SYN | ACK, "", now))
+    }
+    else {
+        let start = f.checksums.size() + (if f.key.v6 { 40u64 } else { 20u64 })
+        let flags = flight.packet.byte(start + 13)
+        let fin = if (flags & FIN) != 0 { 1u64 } else { 0u64 }
+        let n = distance(f.una, flight.end) - fin
+        let end = flight.packet.len()
+        let remain = flight.packet.view_range(end - n, end)
+        let seq = f.una
+        emit_frame(mut tun, flow_packet(mut f, seq, flags, remain, now))
+    }
+    f.timer.uncertain = .Some(f.tx)
+    f.timer.due = now + f.timer.interval
+}
+
+// Retransmit the oldest hole once on three duplicate acknowledgments or
+// three fully reported segments beyond the hole. Reduce the segment
+// budget once per outstanding flight. The ordinary timer remains armed.
+fn check_loss(mut f: Flow, mut tun: Tunnel, s: Segment, packet: [u8], duplicate: bool, now: u64) needs { Linux } {
+    if f.pending == 0 || f.syn || s.ack != f.una || f.window == 0 { return }
+    if f.sack && s.sack is .Some(option) { note_blocks(mut f, option, packet) }
+    if f.ring[f.first].fast { return }
+    if duplicate { f.duplicates = f.duplicates + 1 }
+    let lost = f.duplicates >= 3
+    if !lost && f.sack && s.sack.is_some() {
+        let known = 0u64
+        for i in 1..f.pending {
+            if f.ring[(f.first + i) % TX_SLOTS].sacked { known = known + 1 }
+        }
+        lost = known >= 3
+    }
+    if !lost { return }
+    if f.recover.is_none() {
+        f.budget = std.num.min(f.budget, std.num.max(2u64, f.pending / 2))
+        f.recover = .Some(f.tx)
+    }
+    f.ring[f.first].fast = true
+    repeat_first(mut f, mut tun, now)
+}
+
+test "TCP SACK options check bounds and prioritize the newest noncontiguous block" {
+    assert sack_option([1, 1, 4, 2], true, 20).is_some()
+    assert sack_option([1, 4, 2, 0], false, 0).is_none()
+    assert sack_option([4, 2, 4, 2], true, 0).is_none()
+    assert sack_option([5, 10, 0, 0], false, 0).is_none()
+    assert sack_option([5, 2], false, 0).is_none()
+    assert sack_option([1, 5, 6, 0, 0, 0, 0], false, 0).is_none()
+    let rx = 0xfffffff0u64
+    let q = Reorder {}
+    for i in [10u64, 30u64, 2u64, 24u64, 5u64] { q.insert(rx, i, b"ab", false) }
+    q.insert(rx, 11, b"cd", false)
+    let options = q.blocks(rx, false)
+    assert options.len() == 36 && std.bytes.load_u32_be(options, 0) == 0x01010522
+    let edges: Vec<u32> = [0xfffffffa, 0xfffffffd, 0xfffffff5, 0xfffffff7, 8, 10, 0xfffffff2, 0xfffffff4]
+    for i in 0..edges.len() { assert std.bytes.load_u32_be(options, 4 + 4 * i) == edges[i] }
+    for v6 in [false, true] {
+        let k = Tuple { protocol: 6, v6, ip: GUEST_IP, high: LINK_PREFIX, low: 2, local: 30, remote: 40 }
+        let syn = link_options(k, 1, 4, SYN | ACK, "", 32768, true, [1, 1, 4, 2])
+        let request = parse_packet(syn) ?? { fail Error { message: "SACK SYN checksum" } }
+        assert request.mss == LINK_MSS && request.shift == .Some(0) && request.sack.is_some()
+        let ack = link_options(k, 2, rx, ACK, "", 32768, false, options)
+        let response = parse_packet(ack) ?? { fail Error { message: "SACK response checksum" } }
+        let blocks = response.sack ?? { fail Error { message: "missing SACK option" } }
+        assert blocks.end == ack.len() && blocks.first == ack.len() - 32
+    }
+}
+
+test "SACK recovery retransmits only the unacknowledged suffix and retains the flight" {
+    provide { Linux } {
+        let tun = socket_pair()?
+        let link = Tunnel { fd: tun.0 }
+        defer close(tun.0)
+        defer close(tun.1)
+        let key = Tuple { protocol: 6, ip: GUEST_IP, local: 201, remote: 202 }
+        let f = Flow { key, fd: -1, seen: 0, tx: 0xfffffffe, rx: 1234, sack: true, window: 100 }
+        for i in 0..4 {
+            let packet = link_packet(key, f.tx, 1200, PSH | ACK, b"abcd", 20, false)
+            queue_segment(mut f, PSH | ACK, packet, 4, i)
+        }
+        let budget = IcmpBudget {}
+        let packet = link_options(key, 1234, 0, ACK, "", 100, false, [1, 1, 5, 10, 0, 0, 0, 2, 0, 0, 0, 14])
+        let ack = parse_packet(packet) ?? { fail Error { message: "bad SACK report" } }
+        ingest(mut f, mut link, ack, packet, 9, mut budget)
+        assert f.pending == 4 && f.una == 0 && f.tx == 14 && f.ring[0].fast
+        assert f.ring[1].sacked && f.ring[2].sacked && f.ring[3].sacked
+        assert f.budget == 2 && f.recover == .Some(14) && f.allowance() == 0
+        let buf = std.bytes.Bytes.zeroed(100)
+        assert Linux.recv(tun.1, mut buf.slice_mut(0, 100), 64)? == 42
+        let resent = parse_packet(buf.view_range(0, 42)) ?? { fail Error { message: "bad retransmit" } }
+        assert resent.seq == 0 && resent.ack == 1234 && resent.window == RX_WINDOW
+        assert buf.to_str_range(40, 42)? == "cd"
+        for i in 0..6 { ingest(mut f, mut link, ack, packet, 10 + i, mut budget) }
+        assert !readable(tun.1, 0)
+        assert f.timer.uncertain == .Some(14) && f.deadline() == 1000000009
+        expire(mut f, mut link, 1000000009)
+        assert readable(tun.1, 0) && f.pending == 4 && !f.ring[1].sacked && f.budget == 1
+        assert Linux.recv(tun.1, mut buf.slice_mut(0, 100), 64)? == 42
+        acknowledge(mut f, 14, 100, 1234)
+        assert f.pending == 0 && f.ring[1].packet.is_empty()
+    }
+}
+
+test "TCP fast retransmit counts duplicates separately from window updates" {
+    provide { Linux } {
+        let tun = socket_pair()?
+        let link = Tunnel { fd: tun.0 }
+        defer close(tun.0)
+        defer close(tun.1)
+        let key = Tuple { protocol: 6, ip: GUEST_IP, local: 201, remote: 202 }
+        let f = Flow { key, fd: -1, seen: 0, tx: 100, rx: 42, window: 100, shift: .Some(2) }
+        for i in 0..4 {
+            let p = link_packet(key, f.tx, 42, ACK, b"data", 32, false)
+            queue_segment(mut f, ACK, p, 4, i)
+        }
+        let budget = IcmpBudget {}
+        let p = link_options(key, 42, 100, ACK, "", 25, false, [1, 1, 5, 10, 0, 0, 0, 104, 0, 0, 0, 116])
+        let ack = parse_packet(p) ?? { fail Error { message: "invalid ACK" } }
+        for i in 0..2 { ingest(mut f, mut link, ack, p, 10 + i, mut budget) }
+        assert f.duplicates == 2 && !f.ring[1].sacked && !readable(tun.1, 0)
+        let updated = link_packet(key, 42, 100, ACK, "", 26, false)
+        let later = parse_packet(updated) ?? { fail Error { message: "invalid ACK" } }
+        ingest(mut f, mut link, later, updated, 12, mut budget)
+        assert f.window == 104 && f.duplicates == 0
+        for i in 0..2 { ingest(mut f, mut link, later, updated, 13 + i, mut budget) }
+        assert f.duplicates == 2 && !readable(tun.1, 0)
+        ingest(mut f, mut link, later, updated, 15, mut budget)
+        assert f.ring[0].fast && f.pending == 4 && f.recover == .Some(116) && readable(tun.1, 0)
+        let bytes = std.bytes.Bytes.zeroed(64)
+        assert Linux.recv(tun.1, mut bytes.slice_mut(0, 64), 64)? == 44
+        assert bytes.to_str_range(40, 44)? == "data"
+        acknowledge(mut f, 116, 26, 42)
+        assert f.pending == 0 && f.duplicates == 0 && f.recover.is_none()
+    }
+}
+
+test "SACK ignores reversed, stale, partial and unsent ranges across a wrap" {
+    let k = Tuple { protocol: 6, ip: GUEST_IP, local: 201, remote: 202 }
+    let f = Flow { key: k, fd: -1, seen: 0, tx: 0xfffffffc, sack: true }
+    for i in 0..4 {
+        let p = link_packet(k, f.tx, 0, ACK, b"data", 32, false)
+        queue_segment(mut f, ACK, p, 4, i)
+    }
+    let opt = SackOption { first: 0, end: 8 }
+    note_blocks(mut f, opt, [0, 0, 0, 8, 0, 0, 0, 4])
+    note_blocks(mut f, opt, [255, 255, 255, 250, 0, 0, 0, 12])
+    note_blocks(mut f, opt, [0, 0, 0, 1, 0, 0, 0, 7])
+    note_blocks(mut f, opt, [0, 0, 0, 0, 0, 0, 0, 13])
+    for part in f.ring { assert !part.sacked }
+    note_blocks(mut f, opt, [0, 0, 0, 0, 0, 0, 0, 8])
+    assert !f.ring[0].sacked && f.ring[1].sacked && f.ring[2].sacked && !f.ring[3].sacked
+}

@@ -1,0 +1,244 @@
+namespace bvisor
+
+// Only contact the current user's manager. No environment-supplied bus
+// addresses, service commands, unit files or system-wide manager.
+struct UserScope { slice: str, name: str }
+
+fn scope_name(path: str, pid: i32, nonce: u64) -> UserScope fails { Error } {
+    if path.is_empty() {
+        return UserScope { slice: "app.slice", name: "bvisor-$pid-${nonce}.scope" }
+    }
+    let parts = path.split(":")
+    ensure(parts.len() == 3 && (parts[0] == "app.slice" || parts[0] == "background.slice" || parts[0].is_empty()),
+        "expected app.slice:prefix:name or background.slice:prefix:name for --systemd-cgroup")?
+    for i in 1..3 {
+        ensure(valid_id(parts[i]) && !parts[i].contains("+") && !parts[i].starts_with(".") &&
+            !parts[i].starts_with("-"), "invalid systemd scope component")?
+    }
+    let name = "${parts[1]}-${parts[2]}.scope"
+    ensure(name.len() <= 255, "systemd scope name is too long")?
+    UserScope { slice: if parts[0].is_empty() { "app.slice" } else { parts[0].clone() }, name }
+}
+
+priv fn bus_pad(mut b: std.bytes.Bytes, align: u64) {
+    while b.len() % align != 0 { b.push_byte(0) }
+}
+
+priv fn bus_string(mut b: std.bytes.Bytes, s: str) {
+    bus_pad(mut b, 4)
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+    b.push_byte(0)
+}
+
+priv fn bus_signature(mut b: std.bytes.Bytes, signature: str) {
+    b.push_byte(signature.len().to_u8())
+    b.push_str(signature)
+    b.push_byte(0)
+}
+
+priv fn bus_header(mut b: std.bytes.Bytes, field: u8, kind: str, value: str) {
+    bus_pad(mut b, 8)
+    b.push_byte(field)
+    bus_signature(mut b, kind)
+    if kind == "g" { bus_signature(mut b, value) }
+    else { bus_string(mut b, value) }
+}
+
+priv fn scope_property(mut b: std.bytes.Bytes, name: str, kind: str) {
+    bus_pad(mut b, 8)
+    bus_string(mut b, name)
+    bus_signature(mut b, kind)
+    bus_pad(mut b, 4)
+}
+
+// One little-endian D-Bus method call on a private peer connection.
+// StartTransientUnit takes s s a(sv) a(sa(sv)) and returns a job path.
+priv fn scope_request(unit: UserScope, pid: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(16)
+    b.put_u32_le(0, 0x0102016c)
+    b.put_u32_le(8, 1)
+    bus_header(mut b, 1, "o", "/org/freedesktop/systemd1")
+    bus_header(mut b, 2, "s", "org.freedesktop.systemd1.Manager")
+    bus_header(mut b, 3, "s", "StartTransientUnit")
+    bus_header(mut b, 6, "s", "org.freedesktop.systemd1")
+    bus_header(mut b, 8, "g", "ssa(sv)a(sa(sv))")
+    b.put_u32_le(12, (b.len() - 16).to_u32())
+    bus_pad(mut b, 8)
+    let body = b.len()
+    bus_string(mut b, unit.name)
+    bus_string(mut b, "fail")
+    bus_pad(mut b, 4)
+    let size = b.len()
+    b.push_u32_le(0)
+    bus_pad(mut b, 8)
+    let first = b.len()
+    scope_property(mut b, "Slice", "s")
+    bus_string(mut b, unit.slice)
+    scope_property(mut b, "CollectMode", "s")
+    bus_string(mut b, "inactive-or-failed")
+    scope_property(mut b, "Delegate", "b")
+    b.push_u32_le(1)
+    scope_property(mut b, "PIDs", "au")
+    b.push_u32_le(4)
+    b.push_u32_le(pid)
+    b.put_u32_le(size, (b.len() - first).to_u32())
+    b.push_u32_le(0)
+    bus_pad(mut b, 8)
+    b.put_u32_le(4, (b.len() - body).to_u32())
+    b
+}
+
+priv fn scope_auth(uid: u32) -> std.bytes.Bytes {
+    let auth = std.bytes.Bytes.new()
+    auth.push_byte(0)
+    auth.push_str("AUTH EXTERNAL ")
+    // EXTERNAL carries the hex encoding of the decimal UID.
+    for digit in std.bytes.of_str("$uid") {
+        auth.push_byte(51)
+        auth.push_byte(digit)
+    }
+    auth.push_str("\r\n")
+    auth
+}
+
+priv fn scope_send(fd: i32, data: [u8]) needs { Linux } fails { Error, std.os.Errno } {
+    ensure(Linux.send(fd, data, 0x4000)? == data.len().to_i64(), "short systemd request")?
+}
+
+priv fn scope_read(fd: i32, size: u64, deadline: u64) -> std.bytes.Bytes
+    needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    let data = std.bytes.Bytes.zeroed(size)
+    let pos = 0u64
+    while pos < size {
+        let wait = deadline_timeout(deadline, 3000)
+        ensure(wait > 0 && readable(fd, wait), "systemd user manager timed out")?
+        let n = Linux.recv(fd, mut data.slice_mut(pos, size), 0)?
+        ensure(n > 0, "systemd user manager closed the connection")?
+        pos = pos + n.to_u64()
+    }
+    data
+}
+
+priv fn scope_response(fields: [u8], body: [u8]) -> bool {
+    let offset = 0u64
+    let serial = false
+    let object = false
+    while offset < fields.len() {
+        if fields.len() - offset < 5 || fields[offset + 1] != 1 || fields[offset + 3] != 0 { return false }
+        let key = fields[offset]
+        let kind = fields[offset + 2]
+        offset = offset + 4
+        if key == 5 && kind == 117 {
+            if serial || offset + 4 > fields.len() || std.bytes.load_u32_le(fields, offset) != 1 { return false }
+            serial = true
+            offset = offset + 4
+        } else if key == 8 && kind == 103 {
+            if object || offset + 3 > fields.len() || fields[offset] != 1 ||
+                fields[offset + 1] != 111 || fields[offset + 2] != 0 { return false }
+            object = true
+            offset = offset + 3
+        } else if (key == 6 || key == 7) && kind == 115 {
+            if offset + 4 > fields.len() { return false }
+            offset = offset + 5 + std.bytes.load_u32_le(fields, offset).to_u64()
+            if offset > fields.len() || fields[offset - 1] != 0 { return false }
+        } else { return false }
+        if offset == fields.len() { break }
+        offset = ((offset + 7) / 8) * 8
+        if offset >= fields.len() { return false }
+    }
+    let prefix = std.bytes.of_str("/org/freedesktop/systemd1/job/")
+    if !serial || !object || body.len() <= prefix.len() + 5 ||
+        std.bytes.load_u32_le(body, 0).to_u64() != body.len() - 5 || body[body.len() - 1] != 0 { return false }
+    for i in 0..prefix.len() { if body[i + 4] != prefix[i] { return false } }
+    for i in (prefix.len() + 4)..(body.len() - 1) { if !std.text.is_ascii_digit(body[i]) { return false } }
+    true
+}
+
+priv fn request_scope(unit: UserScope, uid: u32, deadline: u64) needs { Linux, std.sys.Clock }
+    fails { Error, std.os.Errno } {
+    let fd = local_stream("/run/user/$uid/systemd/private", false)?
+    defer close(fd)
+    require_controller(fd)?
+    scope_send(fd, scope_auth(uid))?
+    let hello = scope_read(fd, 37, deadline)?
+    ensure(hello.byte(0) == 79 && hello.byte(1) == 75 && hello.byte(2) == 32 && hello.byte(35) == 13 && hello.byte(36) == 10,
+        "systemd peer did not accept EXTERNAL authentication")?
+    for i in 3..35 {
+        let c = hello.byte(i)
+        ensure(std.text.is_ascii_digit(c) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70), "invalid systemd peer ID")?
+    }
+    scope_send(fd, "BEGIN\r\n")?
+    scope_send(fd, scope_request(unit, Linux.pid().to_u32()))?
+    for _ in 0..8 {
+        let header = scope_read(fd, 16, deadline)?
+        let kind = header.byte(1)
+        let count = std.bytes.load_u32_le(header, 12).to_u64()
+        let size = std.bytes.load_u32_le(header, 4).to_u64()
+        ensure(header.byte(0) == 108 && header.byte(3) == 1 && count <= 4096 && size <= 65536,
+            "invalid user manager reply")?
+        let fields = scope_read(fd, ((count + 7) / 8) * 8, deadline)?
+        let body = scope_read(fd, size, deadline)?
+        if kind == 4 { continue }
+        ensure(kind != 3, "user manager rejected creation of ${unit.name}")?
+        ensure(kind == 2 && scope_response(fields.view_range(0, count), body), "missing systemd job confirmation")?
+        return
+    }
+    fail Error { message: "too many unrelated user manager messages" }
+}
+
+fn systemd_group(path: str) -> str needs { Linux, std.sys.Clock, std.sys.Fs }
+    fails { Error, std.os.Errno, std.sys.IoError } {
+    let uid = Linux.uid()
+    ensure(uid != 0, "--systemd-cgroup requires an unprivileged user manager")?
+    let unit = scope_name(path, Linux.pid(), std.sys.Clock.now())?
+    let target = "/user.slice/user-${uid}.slice/user@${uid}.service/${unit.slice}/${unit.name}"
+    let deadline = std.sys.Clock.now() + 3000000000
+    request_scope(unit, uid, deadline)?
+    // StartTransientUnit returns a queued job. Only touch the exact scope
+    // after the kernel confirms that our own process has been moved.
+    while proc_text("/proc/self/cgroup").trim() != "0::$target" {
+        ensure(std.sys.Clock.now() < deadline, "systemd did not move the supervisor to $target")?
+        std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+    }
+    let scope = "$CGROUP_MOUNT$target"
+    let manager = cgroup_leaf(scope, "supervisor")?
+    write_file("$manager/cgroup.procs", "0")?
+    let controllers = proc_text("$scope/cgroup.controllers").trim().split(" ")
+    let enable = ""
+    for name in ["cpu", "memory", "pids", "cpuset", "io", "hugetlb", "rdma", "misc"] {
+        if controllers.contains(name) {
+            if !enable.is_empty() { enable.push(" ") }
+            enable.push("+$name")
+        }
+    }
+    if !enable.is_empty() { write_file("$scope/cgroup.subtree_control", enable)? }
+    cgroup_leaf(scope, "guest")?
+}
+
+test "systemd scopes use safe user slices and fresh names" {
+    assert scope_name("", 2, 9)?.name == "bvisor-2-9.scope"
+    assert scope_name(":job:123", 2, 9)?.slice == "app.slice"
+    assert scope_name("background.slice:work:abc.2", 2, 9)?.name == "work-abc.2.scope"
+    for path in ["/foo", "system.slice:job:id", "app.slice:..:id", "app.slice:job:../id",
+        "app.slice:job:", "app.slice:job:id:one", "app.slice:job:@user"] {
+        assert (try scope_name(path, 2, 9)).is_err()
+    }
+    let credentials = scope_auth(1001)
+    assert credentials.len() == 25 && credentials.byte(15) == 51 && credentials.byte(16) == 49
+}
+
+test "the scope reply must be the submitted job" {
+    let fields = std.bytes.Bytes.new()
+    fields.push_byte(5)
+    bus_signature(mut fields, "u")
+    fields.push_u32_le(1)
+    bus_header(mut fields, 8, "g", "o")
+    let body = std.bytes.Bytes.new()
+    bus_string(mut body, "/org/freedesktop/systemd1/job/123")
+    assert scope_response(fields, body)
+    for i in 0..fields.len() { assert !scope_response(fields.view_range(0, i), body) }
+    for i in 0..body.len() { assert !scope_response(fields, body.view_range(0, i)) }
+    fields.put_u32_le(4, 2)
+    assert !scope_response(fields, body)
+}

@@ -1,0 +1,323 @@
+namespace bvisor
+
+// Producer state comes from the supervisor. The shared queue header,
+// pending submissions and unread completions live in the sparse memfd.
+@derive(std.Json)
+struct SavedIoRing {
+    fd: i32
+    entries: u64
+    capacity: u64 = 0
+    setup: u32 = 0
+    issuer: i32 = 0
+    clone_disabled: bool = false
+    paired: bool = false
+    rules: Option<RingRestrictions> = .None
+    wait_clock: u32 = 1
+    head: u64
+    tail: u64
+    dropped: u64
+    overflow: u64
+    fixed: Vec<i32> = []
+    buffers: Vec<FixedBuffer> = []
+    provided: Vec<ProvidedGroup> = []
+    user_buffers: Vec<UserBufferRing> = []
+    allocation: Option<FileAllocation> = .None
+    tags: Vec<u64> = []
+    counter: i32 = -1
+    async_only: bool = false
+    polls: Vec<SavedAioPoll> = []
+    timers: Vec<SavedRingTimer> = []
+}
+
+@derive(std.Json)
+struct SavedRingTimer {
+    tag: u64
+    link: Option<LinkDeadline> = .None
+    remaining: u64
+    clock: u32 = 1
+    absolute: Option<u64> = .None
+    count: u64
+    periodic: bool = false
+    interval: u64 = 0
+    skip_success: bool = false
+    etime_success: bool = false
+}
+
+fn ring_lock(rings: Vec<IoRing>, st: [u64], line: str) -> bool {
+    if !line.contains(" FLOCK  ADVISORY  READ ") || !line.ends_with(" 0 EOF") { return false }
+    for q in rings { if q.device == st[0] && q.inode == st[1] { return true } }
+    false
+}
+
+fn registered_number(pin: i32, entries: Vec<FileImage>, pid: i32) -> i32 needs { Linux }
+    fails { Error, std.os.Errno } {
+    if pin < 0 { return -1 }
+    let st = stat_words(pin)?
+    for f in entries {
+        if f.alias >= 0 || f.device != st[0] || f.inode != st[1] { continue }
+        let order = Linux.compare_files(312, Linux.pid().to_i64(), pid.to_i64(), 0, pin.to_i64(), f.fd.to_i64())?
+        if order == 0 { return f.fd }
+    }
+    fail Error { message: "registered I/O file requires a matching open guest descriptor" }
+}
+
+fn capture_io_rings(mut image: TaskImage, rings: Vec<IoRing>, t: Task) needs { Linux } fails { Error, std.os.Errno } {
+    for q in rings {
+        for w in q.wait { ensure(!w.request.valid(), "cannot checkpoint active io_uring waiter")? }
+        let fd = for f in image.entries {
+            if f.alias < 0 && f.device == q.device && f.inode == q.inode { break f.fd }
+        } else { fail Error { message: "missing io_uring descriptor" } }
+        let saved = SavedIoRing { fd, entries: q.entries, capacity: q.capacity, setup: q.setup, rules: q.rules,
+            head: q.head, tail: q.tail, paired: q.paired, dropped: q.dropped, overflow: q.overflow }
+        // A ring inherited from another address space must not acquire
+        // the restored process's buffer sharing rights.
+        saved.clone_disabled = q.creator != t.pid || !live_space(q.creator_maps)
+        for pin in q.fixed { saved.fixed.push(registered_number(pin, image.entries, t.pid)?) }
+        if !q.buffers.slots.is_empty() {
+            ensure(q.buffers.owner == t.pid && live_space(q.buffers.maps), "io_uring buffers require the original address space")?
+            saved.buffers = q.buffers.slots.clone()
+        }
+        saved.wait_clock = q.wait_clock
+        saved.provided = q.provided.clone()
+        if !q.user_buffers.rings.is_empty() {
+            ensure(q.user_buffers.owner == t.pid && live_space(q.user_buffers.maps),
+                "buffer rings require the original address space")?
+            saved.user_buffers = q.user_buffers.rings.clone()
+        }
+        saved.allocation = .Some(q.allocation)
+        saved.tags = q.tags.clone()
+        saved.counter = registered_number(q.counter, image.entries, t.pid)?
+        saved.async_only = q.async_only
+        let times = RingTimes {}
+        for p in q.polls {
+            ensure(p.receive.is_none(), "cannot checkpoint an io_uring receive in progress")?
+            ensure(p.read_group.is_none() || !saved.clone_disabled, "multishot read needs its original address space")?
+            saved.polls.push(SavedAioPoll { fd: registered_number(p.fd, image.entries, t.pid)?,
+                counter: -1, read_group: p.read_group, mask: p.mask, event: p.event, link: save_link(p.link, mut times)?,
+                edge_consumed: sampled_edge(p)?, skip_success: p.skip_success })
+        }
+        for timer in q.timers {
+            let now = times.sample(ring_clock(timer.clock, timer.absolute))?
+            saved.timers.push(SavedRingTimer { tag: timer.tag, count: timer.count, periodic: timer.periodic, interval: timer.interval,
+                link: save_link(timer.link, mut times)?,
+                skip_success: timer.skip_success, etime_success: timer.etime_success,
+                clock: timer.clock, absolute: if timer.absolute { .Some(timer.deadline) } else { .None },
+                remaining: if timer.absolute || timer.deadline <= now { 0 } else { timer.deadline - now } })
+        }
+        image.rings.push(saved)
+    }
+}
+
+// Ranges may straddle adjacent regions. Require complete read/write
+// coverage by the image, independently of the live registration.
+fn validate_ring_buffers(rings: Vec<SavedIoRing>, regions: Vec<Region>) fails { Error } {
+    for q in rings {
+        ensure(q.buffers.len() <= RING_BUFFERS, "too many saved io_uring buffers")?
+        validate_buffer_rings(q.user_buffers, q.provided)?
+        let total = 0u64
+        for i in 0..q.buffers.len() + q.user_buffers.len() {
+            let b = if i < q.buffers.len() { q.buffers[i] } else { q.user_buffers[i - q.buffers.len()].area() }
+            ensure(!(try b.check()).is_err(), "invalid saved io_uring buffer")?
+            if i < q.buffers.len() {
+                total = total + b.size
+                ensure(total <= RING_BUFFER_BYTES, "saved io_uring buffers exceed byte limit")?
+            }
+            if b.size == 0 { continue }
+            let cursor = b.address
+            let end = cursor + b.size
+            for area in regions {
+                if area.end <= cursor { continue }
+                if area.base > cursor || (area.flags & 6) != 6 { break }
+                cursor = area.end
+                if cursor >= end { break }
+            }
+            ensure(cursor >= end, "missing writable io_uring buffer mapping")?
+        }
+    }
+}
+
+fn saved_read_shots(task: TaskImage) -> u64 {
+    let n = 0u64
+    for q in task.rings {
+        for p in q.polls { if p.read_group.is_some() { n = n + 1 } }
+    }
+    n
+}
+
+// A read can remain armed across buffer exhaustion until the next
+// readiness event. Its group can be absent or replenished by then.
+// Validate the target and request here and select memory only on enter.
+priv fn saved_read_target(f: FileImage) -> bool {
+    if f.kind == "pipe" || f.kind == "fifo" { return (f.flags & 0x4001) == 0 }
+    if f.kind != "inet" { return false }
+    let net = f.inet ?? { return false }
+    !net.tcp || net.peer_port > 0
+}
+
+fn validate_io_rings(image: TaskImage, numbers: Map<i32, u64>) fails { Error } {
+    ensure(image.rings.len() <= MAX_IO_RINGS, "too many saved io_uring instances")?
+    let used = Set.new<i32>()
+    let count = 0u64
+    let pending = 0u64
+    for q in image.rings {
+        validate_provided(q.provided)?
+        validate_buffer_rings(q.user_buffers, q.provided)?
+        let index = numbers.lookup(q.fd) ?? { fail Error { message: "missing io_uring backing" } }
+        let file = image.entries[index]
+        ensure(!used.contains(q.fd) && file.kind == "memfd" && file.alias < 0 && file.reopen < 0 &&
+            (file.flags & 3) == 2 &&
+            file.path == "/memfd:bvisor-io-ring (deleted)" && file.seals == 39 &&
+            (file.mode & 457) == 384, "invalid io_uring backing")?
+        for f in image.entries { ensure(f.reopen != q.fd, "independent opens of an io_uring backing are unsupported")? }
+        let _ = used.insert(q.fd)
+        let shape = ring_geometry(q.entries, q.capacity, q.setup) ?? { fail Error { message: "invalid io_uring setup" } }
+        // Older images omit the CQ size. They used exactly twice the SQ size.
+        let old = q.capacity == 0 && q.setup == 0
+        ensure(q.entries == shape.0 && (old || q.capacity == shape.1) &&
+            file.size == ring_size(shape.0, q.setup), "invalid io_uring geometry")?
+        if q.rules is .Some(rules) {
+            ensure((rules.registration >> RING_REG_OPS) == 0 && (rules.submission >> RING_SQ_OPS) == 0,
+                "invalid io_uring restrictions")?
+        }
+        if (q.setup & RING_DISABLED) != 0 {
+            // Updates can retire a tagged file before ENABLE_RINGS.
+            ensure(q.head == 0 && q.dropped == 0 &&
+                q.polls.is_empty() && q.timers.is_empty(), "disabled ring has activity")?
+        }
+        ensure((q.head | q.tail | q.dropped | q.overflow) <= 0xffffffff, "invalid io_uring counters")?
+        count = count + q.fixed.len()
+        ensure(q.fixed.len() <= RING_FILES && count <= RING_FILE_TOTAL, "too many io_uring fixed files")?
+        ensure(q.wait_clock == 1 || q.wait_clock == 7, "invalid io_uring wait clock")?
+        if q.allocation is .Some(span) {
+            ensure(span.valid(q.fixed.len()), "invalid io_uring file allocation range")?
+        }
+        if !q.tags.is_empty() {
+            ensure(q.tags.len() == q.fixed.len(), "invalid io_uring tag count")?
+            for i in 0..q.fixed.len() {
+                ensure(q.tags[i] == 0 || q.fixed[i] >= 0, "tagged empty io_uring slot")?
+            }
+        }
+        pending = pending + q.polls.len() + q.timers.len()
+        ensure(pending <= RING_PENDING, "too many saved io_uring waits")?
+        for poll in q.polls {
+            if poll.link is .Some(d) {
+                ensure(valid_link(d), "invalid io_uring linked poll deadline")?
+                pending = pending + 1
+            }
+            let index = numbers.lookup(poll.fd) ?? { fail Error { message: "missing io_uring poll file" } }
+            let f = image.entries[index]
+            if poll.read_group.is_some() {
+                ensure(!q.clone_disabled && !poll.skip_success && poll.mask == 1 && poll.link.is_none() &&
+                    poll.edge_consumed.is_none() && saved_read_target(f), "invalid pending multishot read")?
+                if q.rules is .Some(rules) {
+                    ensure(rules.permits(49, SQ_BUFFER_SELECT), "multishot read denied by saved ring")?
+                }
+            }
+            if poll.edge_consumed.is_some() {
+                ensure(stable_poll_target(f) && !poll.skip_success && poll.link.is_none(),
+                    "invalid multishot io_uring poll")?
+            }
+            ensure(f.alias < 0 && !f.transient && restorable_poll(f) &&
+                poll.counter == -1 && poll.mask <= 65535 && poll.event.object == 0 && poll.event.result == 0,
+                "invalid io_uring poll")?
+        }
+        for timer in q.timers {
+            if timer.link is .Some(d) {
+                ensure(!timer.periodic && valid_link(d), "invalid linked timer deadline")?
+                pending = pending + 1
+            }
+            ensure(timer.clock == 0 || timer.clock == 1 || timer.clock == 7, "invalid io_uring timer clock")?
+            if timer.absolute is .Some(deadline) {
+                ensure(timer.remaining == 0 && deadline <= RING_MAX_NS, "invalid absolute io_uring deadline")?
+            }
+            ensure(timer.remaining <= RING_MAX_NS && timer.count <= 0xffffffff &&
+                timer.interval <= RING_MAX_NS && (timer.periodic || timer.interval == 0), "invalid io_uring timeout")?
+        }
+        ensure(pending <= RING_PENDING, "too many saved io_uring waits")?
+    }
+    for q in image.rings {
+        if q.counter != -1 {
+            let n = numbers.lookup(q.counter) ?? { fail Error { message: "missing io_uring eventfd" } }
+            ensure(image.entries[n].alias < 0 && image.entries[n].kind == "eventfd", "invalid io_uring eventfd")?
+        } else { ensure(!q.async_only, "missing async eventfd")? }
+        for fd in q.fixed {
+            if fd == -1 { continue }
+            let slot = numbers.lookup(fd) ?? { fail Error { message: "missing io_uring fixed file" } }
+            let f = image.entries[slot]
+            ensure(f.alias < 0 && !used.contains(fd) && !f.directory && (f.flags & 0x200000) == 0 &&
+                (f.kind == "memfd" || (f.kind == "file" && f.layer_kind == "tmpfs")),
+                "unsupported io_uring fixed file")?
+        }
+    }
+}
+
+// This runs at the exec stop before any saved instruction. Acquire the
+// lifetime lock on the child's description and keep an independent one
+// for queue access. Resolve fixed slots only through the restored child.
+fn resume_io_rings(mut k: Kernel, rings: Vec<SavedIoRing>, t: Task) needs { Linux } fails { Error, std.os.Errno } {
+    if rings.is_empty() { return }
+    ensure(shared_charge_domain(k.group), "cannot restore io_uring across memory accounting domains")?
+    for saved in rings {
+        let guest = Linux.get_task_fd(438, t.pidfd.to_i64(), saved.fd.to_i64(), 0)?.to_i32()
+        defer close(guest)
+        let st = stat_words(guest)?
+        ensure(Linux.fcntl(guest, 1034, 0)? == 39 && st[6] == ring_size(saved.entries, saved.setup), "invalid resumed io_uring file")?
+        let _ = Linux.flock(guest, 5)?
+        let file = open("/proc/self/fd/$guest", 2 | CLOEXEC, 0)?
+        errdefer close(file)
+        let q = IoRing { file, device: st[0], inode: st[1], entries: saved.entries, head: saved.head,
+            wait_clock: saved.wait_clock, offsets: k.offsets, provided: saved.provided.clone(),
+            setup: saved.setup, rules: saved.rules, capacity: if saved.capacity == 0 { 2 * saved.entries } else { saved.capacity },
+            tail: saved.tail, paired: saved.paired, overflow: saved.overflow, dropped: saved.dropped }
+        errdefer close_all(q.fixed)
+        if !saved.clone_disabled {
+            q.creator = t.pid
+            q.creator_maps = open("/proc/${t.pid}/maps", CLOEXEC, 0)?
+        }
+        errdefer close(q.creator_maps)
+        errdefer close(q.buffers.maps)
+        errdefer close(q.user_buffers.maps)
+        if !saved.user_buffers.is_empty() {
+            q.user_buffers = UserBufferTable { owner: t.pid, maps: open("/proc/${t.pid}/maps", 0, 0)?,
+                rings: saved.user_buffers.clone() }
+            for b in q.user_buffers.rings {
+                ensure(b.area().accessible(q.user_buffers.maps), "missing restored buffer ring mapping")?
+            }
+        }
+        if !saved.buffers.is_empty() {
+            q.buffers = BufferTable { maps: open("/proc/${t.pid}/maps", 0, 0)?, owner: t.pid, slots: saved.buffers.clone() }
+            for b in q.buffers.slots {
+                ensure(b.accessible(q.buffers.maps), "invalid restored io_uring buffer mapping")?
+            }
+        }
+        q.allocation = saved.allocation ?? FileAllocation { limit: saved.fixed.len() }
+        q.tags = saved.tags.clone()
+        if q.tags.is_empty() {
+            for _ in 0..saved.fixed.len() { q.tags.push(0) }
+        }
+        errdefer close(q.counter)
+        if saved.counter >= 0 {
+            q.counter = Linux.get_task_fd(438, t.pidfd.to_i64(), saved.counter.to_i64(), 0)?.to_i32()
+            ensure(event_counter(q.counter)?, "invalid resumed io_uring eventfd")?
+            q.async_only = saved.async_only
+        }
+        for number in saved.fixed {
+            if number < 0 { q.fixed.push(-1); continue }
+            let fd = Linux.get_task_fd(438, t.pidfd.to_i64(), number.to_i64(), 0)?.to_i32()
+            q.fixed.push(fd)
+            let info = stat_words(fd)?
+            ensure((info[3] & 0xf000) == 0x8000 && private_memory_file(k.filesystems, fd, info, fs_type(fd)?),
+                "restored io_uring file must be private memory")?
+        }
+        errdefer close_polls(q.polls)
+        for p in saved.polls { q.polls.push(restore_ring_poll(p, t, k.filesystems, k.completions)?) }
+        let times = RingTimes {}
+        for timer in saved.timers {
+            let deadline = timer.absolute ?? (times.sample(ring_clock(timer.clock, false))? + timer.remaining)
+            q.timers.push(RingTimer { tag: timer.tag, deadline, count: timer.count,
+                clock: timer.clock, absolute: timer.absolute.is_some(), link: arm_link(timer.link)?,
+                periodic: timer.periodic, interval: timer.interval, skip_success: timer.skip_success, etime_success: timer.etime_success })
+        }
+        k.io_rings.push(q)
+    }
+}

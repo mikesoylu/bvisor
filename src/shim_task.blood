@@ -1,0 +1,243 @@
+namespace bvisor
+
+@derive(Copy)
+struct ShimWait { fd: i32, stream: u32, deadline: u64 }
+
+struct ShimProcess {
+    name: str = ""
+    spec: str = ""
+    io: ShimIO
+    pid: i32 = 0
+    guest: i32 = 0
+    status: u64 = 1
+    code: i32 = 0
+    exited: std.bytes.Bytes = std.bytes.Bytes.new()
+    completion: i32 = -1
+    keeper: i32 = -1
+    pty: ShimTerminal = ShimTerminal {}
+    drain: u64 = 0
+    window: Option<Window> = .None
+    closed: bool = false
+    waits: Vec<ShimWait> = []
+}
+
+struct Shim {
+    config: ShimConfig
+    publisher: ShimPublisher
+    processes: Vec<ShimProcess> = []
+    oom: i32 = -1
+    closing: bool = false
+}
+
+// containerd's default devpts uses the tty group (5). When the one-ID
+// mapping lacks it, keep new slaves private to their owner. Never give
+// group-write permission to a different group.
+fn shim_defaults(mut c: Config) {
+    if c.process.user.gid == 5 { return }
+    let standard: Vec<str> = ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"]
+    for i in 0..c.mounts.len() {
+        let m = c.mounts[i]
+        if m.destination == "/dev/pts" && m.r#type == "devpts" && m.source == "devpts" && m.options == standard {
+            c.mounts[i].options = ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0600"]
+        }
+    }
+}
+
+fn Shim.find(s: Shim, name: str) -> Option<u64> {
+    for i in 0..s.processes.len() { if s.processes[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn shim_event(id: str) -> std.bytes.Bytes {
+    let event = std.bytes.Bytes.new()
+    embedded(mut event, 1, id)
+    event
+}
+
+fn ShimIO.write(io: ShimIO, mut result: std.bytes.Bytes, first: u64) {
+    embedded(mut result, first, io.input)
+    embedded(mut result, first+1, io.output)
+    embedded(mut result, first+2, io.error)
+    if io.terminal { scalar(mut result, first+3, 1) }
+}
+
+fn shim_state(c: ShimConfig, task: ShimProcess) -> std.bytes.Bytes {
+    let result = shim_event(c.id)
+    embedded(mut result, 2, c.bundle)
+    scalar(mut result, 3, task.pid.to_u64())
+    scalar(mut result, 4, task.status)
+    task.io.write(mut result, 5)
+    if task.status == 3 {
+        scalar(mut result, 9, task.code.to_u64())
+        embedded(mut result, 10, task.exited)
+    }
+    embedded(mut result, 11, task.name)
+    result
+}
+
+fn shim_subscription(dir: str, op: str, guest: i32) -> i32 needs { Linux }
+    fails { std.os.Errno, Error, std.Malformed, std.json.Bad } {
+    let fd = endpoint(dir, false)?
+    errdefer close(fd)
+    send(fd, std.json.encode(Control { op: op.clone(), pid: guest }))?
+    if op == "subscribe" { let _ = response(fd)? }
+    fd
+}
+
+fn shim_rollback(c: ShimConfig) needs { Linux, std.sys.Fs } {
+    try { remove_container(Options { root: c.root.clone(), force: true }, c.id)? } catch {
+        Error { .. } | std.os.Errno { .. } | std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => return,
+    }
+}
+
+fn shim_create(mut s: Shim, m: RpcMessage) -> i32 needs { Linux, std.sys.Fs, std.sys.Clock }
+    fails { Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    m.only(10)?
+    let bundle = m.string(2)?
+    let c = s.config
+    ensure(absolute(bundle) && std.sys.Fs.resolve(bundle)? == c.bundle, "wrong shim bundle")?
+    let io = shim_io(m, 4)?
+    let image = m.string(8)?
+    ensure(image.is_empty() || absolute(image), "invalid checkpoint path")?
+    ensure(m.string(9)?.is_empty() && m.bytes(10)?.is_empty(), "unsupported parent image or runtime options")?
+    let options = Options {
+        root: c.root.clone(), command: if image.is_empty() { "create" } else { "restore" },
+        checkpoint: image.clone(), bundle: c.bundle.clone(), detach: true, cgroup_root: c.cgroup.clone(), systemd: c.systemd,
+        shim_group: "/${c.ns}/${c.id}", shim_sandboxes: c.sandboxes, shim_docker: c.docker,
+        shared_root: c.shared_root.clone(), null_gofer: !c.shared_root.is_empty(), separate_gofer_net: !c.shared_root.is_empty(),
+        network_set: true, sandbox_network: c.network.sandbox, shim_cni: c.network.cni,
+        cni_ports: c.cni_ports.clone(),
+        cni_ingress: c.cni_ingress.clone(),
+        cni_dns: c.cni_dns.clone(),
+        cni_service_allow: c.cni_services.clone(),
+        netlink_route: c.network.route, netlink_diag: c.network.diagnostics,
+        netlink_uevent: c.network.uevent,
+        shim_terminal: io.terminal, deferred_restore: !image.is_empty(),
+        display_owner: "${Linux.uid()}", directfs: c.proxy.is_empty(), backend: c.backend,
+        root_access: c.proxy.clone(), mount_access: c.proxy.clone(),
+    }
+    let source = m.bytes(3)?
+    shim_snapshot(mut options, source)?
+    if !c.overlay.is_empty() { overlay_mode(mut options, c.overlay)? }
+    let init = ShimProcess { io }
+    errdefer { close(init.keeper); init.pty.release() }
+    let fds = shim_streams(mut init)?
+    defer close_all(fds)
+    shim_launch(mut options, c.id, fds)?
+    errdefer shim_rollback(c)
+    let record = current(c.task_dir())?
+    ensure(record.state.status == "created" && record.state.pid > 0, "shim task failed during setup")?
+    init.pid = record.state.pid
+    init.guest = record.internal
+    init.completion = shim_subscription(c.task_dir(), "wait", init.guest)?
+    s.oom = shim_subscription(c.task_dir(), "subscribe", 0) ?? -1
+    let event = shim_event(c.id)
+    embedded(mut event, 2, bundle)
+    if !source.is_empty() { embedded(mut event, 3, source) }
+    let streams = std.bytes.Bytes.new()
+    init.io.write(mut streams, 1)
+    embedded(mut event, 4, streams)
+    if !image.is_empty() { embedded(mut event, 5, image) }
+    scalar(mut event, 6, init.pid.to_u64())
+    s.publisher.emit("Create", "create", event)
+    s.processes.push(init)
+    record.state.pid
+}
+
+fn shim_exec(mut s: Shim, m: RpcMessage) fails { Error, std.json.Bad } {
+    m.only(7)?
+    let name = m.string(2)?
+    ensure(valid_id(name) && name != s.config.id && s.processes.len() < 64, "invalid exec ID or too many processes")?
+    let process = m.oci(7, "Process")?
+    process_fields(std.json.Cursor.new(process))?
+    let p = std.json.decode<Process>(process)?
+    validate_process(p)?
+    let io = shim_io(m, 3)?
+    ensure(p.terminal == io.terminal, "exec process terminal mismatch")?
+    s.processes.push(ShimProcess { name, spec: process, io, window: p.consoleSize })
+}
+
+fn shim_start_process(mut task: ShimProcess, dir: str) needs { Linux, std.sys.Clock }
+    fails { Error, std.os.Errno, std.json.Bad, std.Malformed } {
+    ensure(task.status == 1, "task already started")?
+    if task.name.is_empty() {
+        let _ = request(dir, Control { op: "start" })?
+    } else {
+        errdefer { close(task.keeper); task.keeper = -1; task.pty.release() }
+        let fds = shim_streams(mut task)?
+        defer close_all(fds)
+        let fd = endpoint(dir, false)?
+        errdefer close(fd)
+        let cmd = std.json.encode(Control { op: "exec", process: task.spec.clone(), terminal: task.io.terminal })
+        ensure(cmd.len() <= MAX_REQUEST, "exec process too large")?
+        send_fds(fd, cmd, fds)?
+        let ack = response(fd)?
+        task.pid = ack.pid
+        task.guest = ack.internal
+        task.completion = fd
+        task.spec = ""
+    }
+    task.status = 2
+}
+
+fn shim_finish(mut p: ShimProcess, code: i32, id: str, mut publisher: ShimPublisher)
+    needs { Linux, std.sys.Clock } {
+    if p.status == 3 { return }
+    close(p.completion)
+    close(p.keeper)
+    p.pty.release()
+    p.drain = 0
+    p.completion = -1
+    p.keeper = -1
+    p.status = 3
+    p.code = code
+    p.exited = shim_time()
+    let event = shim_event(id)
+    embedded(mut event, 2, if p.name.is_empty() { id.clone() } else { p.name.clone() })
+    scalar(mut event, 3, p.pid.to_u64())
+    scalar(mut event, 4, code.to_u64())
+    embedded(mut event, 5, p.exited)
+    publisher.emit("Exit", "exit", event)
+    let payload = shim_exit(p.pid, code, p.exited, false)
+    for waiter in p.waits {
+        if !rpc_send(waiter.fd, rpc_reply(waiter.stream, 0, "", payload)) { let _ = Linux.shutdown(waiter.fd, 2) }
+    }
+    p.waits.clear()
+}
+
+fn shim_delete(mut s: Shim, index: u64) -> std.bytes.Bytes needs { Linux, std.sys.Clock, std.sys.Fs }
+    fails { Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let task = s.processes[index]
+    ensure(task.status == 1 || task.status == 3, "cannot delete a running process")?
+    if index == 0 {
+        ensure(s.processes.len() == 1, "delete exec processes first")?
+        remove_container(Options { root: s.config.root.clone() }, s.config.id)?
+        close(s.oom)
+        s.oom = -1
+    }
+    let deleted = s.processes.swap_remove(index) ?? { fail Error { message: "missing task" } }
+    if deleted.status != 3 { shim_finish(mut deleted, 137, s.config.id, mut s.publisher) }
+    let event = shim_event(s.config.id)
+    scalar(mut event, 2, deleted.pid.to_u64())
+    scalar(mut event, 3, deleted.code.to_u64())
+    embedded(mut event, 4, deleted.exited)
+    if index != 0 { embedded(mut event, 5, deleted.name) }
+    s.publisher.emit("Delete", "delete", event)
+    shim_exit(deleted.pid, deleted.code, deleted.exited, true)
+}
+
+test "shim accepts only its generated group and restricts unmapped devpts" {
+    let raw = r#"{"ociVersion":"1.2.1","process":{"args":["/bin/true"],"user":{"gid":17,"additionalGids":[17]}},"root":{"path":"rootfs"},"linux":{"cgroupsPath":"/ns/task"},"mounts":[{"type":"devpts","destination":"/dev/pts","source":"devpts","options":["nosuid","noexec","newinstance","ptmxmode=0666","mode=0620","gid=5"]}]}"#
+    let ordinary: Option<Config> = try parse_config(raw)
+    assert ordinary.is_none()
+    let other: Option<Config> = try parse_bundle(raw, Options { root: "", shim_group: "/ns/another", cgroup_root: CGROUP_MOUNT })
+    assert other.is_none()
+    let c = parse_bundle(raw, Options { root: "", shim_group: "/ns/task" })?
+    assert c.linux.cgroupsPath.is_empty()
+    assert !c.mounts[0].options.contains("gid=5")
+    assert c.mounts[0].options.contains("mode=0600")
+    let p = c.process.clone()
+    p.user.additionalGids.push(0)
+    let different = try validate_process(p)
+    assert different.is_err()
+}

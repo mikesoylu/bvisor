@@ -1,0 +1,133 @@
+namespace bvisor
+
+const RTO_MIN: u64 = 200000000
+const RTO_MAX: u64 = 120000000000
+
+// One timer covers the entire transmit ring. Times are monotonic ns.
+// A retransmission makes the old flight ambiguous even if a subsequent
+// cumulative ACK also covers bytes that were sent only once.
+@derive(Copy)
+struct LossTimer {
+    srtt: u64 = 0
+    variation: u64 = 0
+    interval: u64 = 1000000000
+    due: u64 = 0
+    uncertain: Option<u64> = .None
+}
+
+fn LossTimer.sample(mut timer: LossTimer, elapsed: u64) {
+    // RFC 6298 uses the old smoothed RTT for the deviation. Use poll's
+    // millisecond granularity and Linux's 200 ms to 120 s bounds.
+    let rtt = std.num.min(RTO_MAX, std.num.max(1u64, elapsed))
+    if timer.srtt == 0 {
+        timer.srtt = rtt
+        timer.variation = rtt / 2
+    } else {
+        let error = if rtt < timer.srtt { timer.srtt - rtt } else { rtt - timer.srtt }
+        timer.variation = (3 * timer.variation + error) / 4
+        timer.srtt = (7 * timer.srtt + rtt) / 8
+    }
+    let delay = timer.srtt + std.num.max(1000000u64, 4 * timer.variation)
+    timer.interval = std.num.min(RTO_MAX, std.num.max(RTO_MIN, delay))
+}
+
+fn LossTimer.advance(mut timer: LossTimer, old: u64, delta: u64, latest: Option<u64>, pending: u64, now: u64) {
+    if timer.uncertain is .Some(end) {
+        if distance(old, end) <= delta { timer.uncertain = .None }
+    } else if latest is .Some(sent) && now >= sent {
+        timer.sample(now - sent)
+    }
+    // Even a partial ACK buys the remaining bytes a full interval.
+    timer.due = if pending == 0 { 0u64 } else { now + timer.interval }
+}
+
+fn Flow.idle_limit(f: Flow) -> u64 {
+    if f.key.protocol == 17 { f.seen + 60000000000 }
+    else if f.connecting { f.seen + 15000000000 }
+    else { f.seen + 1800000000000 }
+}
+
+fn Flow.deadline(f: Flow) -> u64 {
+    if f.done { return 0 }
+    let idle = f.idle_limit()
+    if f.pending != 0 { return std.num.min(idle, f.timer.due) }
+    if f.probe_due != 0 { return std.num.min(idle, f.probe_due) }
+    idle
+}
+
+test "TCP round trip estimator uses the previous mean and bounded millisecond timer" {
+    let timer = LossTimer {}
+    assert timer.interval == 1000000000 && timer.due == 0
+    timer.sample(100000000)
+    assert timer.srtt == 100000000 && timer.variation == 50000000 && timer.interval == 300000000
+    timer.sample(140000000)
+    assert timer.srtt == 105000000 && timer.variation == 47500000 && timer.interval == 295000000
+    timer.sample(65000000)
+    assert timer.srtt == 100000000 && timer.variation == 45625000 && timer.interval == 282500000
+    timer = LossTimer {}
+    timer.sample(0)
+    assert timer.srtt == 1 && timer.interval == RTO_MIN
+    timer = LossTimer {}
+    timer.sample(0xffffffffffffffff)
+    assert timer.interval == RTO_MAX
+}
+
+test "TCP partial ACK restarts the retransmit deadline only on forward progress" {
+    let key = Tuple { protocol: 6, ip: GUEST_IP, local: 101, remote: 123 }
+    let f = Flow { key, fd: -1, seen: 0, window: 500, tx: 0xfffffffe }
+    queue_segment(mut f, ACK, std.bytes.Bytes.new(), 4, 10)
+    queue_segment(mut f, ACK, std.bytes.Bytes.new(), 4, 40000010)
+    assert f.deadline() == 1000000010
+    f.seen = 100000010
+    acknowledge(mut f, 0, 500, 0)
+    assert f.pending == 2 && f.timer.srtt == 0 && f.deadline() == 1100000010
+    f.seen = 120000010
+    acknowledge(mut f, 0, 501, 0)
+    acknowledge(mut f, 0xffffffff, 501, 0)
+    acknowledge(mut f, 7, 501, 0)
+    assert f.deadline() == 1100000010
+    acknowledge(mut f, 2, 501, 0)
+    assert f.pending == 1 && f.timer.srtt == 120000000 && f.deadline() == 480000010
+    acknowledge(mut f, 6, 501, 0)
+    assert f.pending == 0 && f.timer.srtt == 115000000 && f.timer.due == 0
+    assert f.deadline() == f.seen + 1800000000000
+    f.connecting = true
+    assert f.deadline() == f.seen + 15000000000
+    f.connecting = false
+    f.key.protocol = 17
+    assert f.deadline() == f.seen + 60000000000
+    f.done = true
+    assert f.deadline() == 0
+}
+
+test "TCP timeouts back off across ambiguous ACKs until fresh data is measured" {
+    provide { Linux } {
+        let pair = socket_pair()?
+        let link = Tunnel { fd: pair.0 }
+        defer close(pair.0)
+        defer close(pair.1)
+        let key = Tuple { protocol: 6, ip: GUEST_IP, local: 101, remote: 123 }
+        let f = Flow { key, fd: -1, seen: 0, window: 500, tx: 0xffffffff }
+        segment(mut f, mut link, SYN | ACK, "", 1)
+        expire(mut f, mut link, 1000000000)
+        assert f.timer.uncertain.is_none() && f.retries == 0
+        expire(mut f, mut link, 1000000001)
+        assert f.retries == 1 && f.timer.uncertain == .Some(0) && f.deadline() == 3000000001
+        f.seen = 1000000010
+        acknowledge(mut f, 0, 500, 1)
+        assert f.timer.srtt == 0 && f.timer.interval == 3000000000 && f.timer.uncertain.is_none()
+        segment(mut f, mut link, ACK, "data", 1000000020)
+        segment(mut f, mut link, ACK, "more", 1000000030)
+        expire(mut f, mut link, 4000000020)
+        assert f.retries == 1 && f.timer.interval == 6000000000
+        f.seen = 4000000021
+        acknowledge(mut f, 4, 500, 1)
+        assert f.timer.uncertain == .Some(8) && f.deadline() == 10000000021
+        acknowledge(mut f, 8, 500, 1)
+        assert f.timer.uncertain.is_none() && f.timer.srtt == 0
+        segment(mut f, mut link, ACK, "next", 4000000022)
+        f.seen = 4001000022
+        acknowledge(mut f, 12, 500, 1)
+        assert f.timer.srtt == 1000000 && f.timer.interval == RTO_MIN && f.timer.due == 0
+    }
+}

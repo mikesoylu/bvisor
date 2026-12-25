@@ -1,0 +1,107 @@
+namespace bvisor
+
+priv fn optional_upper_node(dir: i32, path: str) -> i32 needs { Linux } fails { std.os.Errno } {
+    try { archive_pin(dir, path)? } catch {
+        // Lower-only entries, absent paths, symlinks and child mounts
+        // have no matching private upper entry. Propagate resource errors.
+        std.os.Errno { code } if code == 2 || code == 18 || code == 20 || code == 40 => -1i32,
+        _ => ?,
+    }
+}
+
+// Attribute pins refer to the guest's merged root. For a live upper
+// export, match the visible pinned inode and the corresponding private
+// upper entry. Never resolve a path across a mount or through a symlink.
+priv fn upper_attribute_key(root: i32, upper: i32, raw: str, key: str) -> Option<ArchiveFile>
+    needs { Linux } fails { std.os.Errno, Error } {
+    if !absolute(raw) || raw.len() > 4096 || raw.ends_with(" (deleted)") { return .None }
+    let path = if raw == "/" { "." } else { raw[1..raw.len()].clone() }
+    let candidate = optional_upper_node(upper, path)?
+    if candidate < 0 { return .None }
+    defer close(candidate)
+    let visible = optional_upper_node(root, path)?
+    if visible < 0 { return .None }
+    defer close(visible)
+    let st = stat_words(visible)?
+    if "${st[0]}/${st[1]}" != key { return .None }
+    let entry = stat_words(candidate)?
+    let kind = entry[3] & 0xf000
+    ensure((kind == 0x4000 || kind == 0x8000) && (st[3] & 0xf000) == kind, "upper attribute target changed")?
+    let again = archive_pin(upper, path)?
+    defer close(again)
+    let after = stat_words(again)?
+    ensure(after[0] == entry[0] && after[1] == entry[1], "upper attribute target replaced")?
+    .Some(ArchiveFile { dev: entry[0], ino: entry[1] })
+}
+
+priv fn pax_attributes(node: AttrNode) -> std.bytes.Bytes fails { Error } {
+    let data = std.bytes.Bytes.new()
+    for pair in node.attributes {
+        let key = std.bytes.Bytes.new()
+        key.push_str(PAX_ATTR)
+        key.push_bytes(pair.name)
+        ensure(pax_user_key(key) && std.bytes.find_byte(key, 0, key.len(), 61) == key.len(),
+            "attribute cannot be represented in a root tar")?
+        pax_record(mut data, key, pair.value)
+        ensure(data.len() <= MAX_ROOT_PAX, "tar attributes exceed PAX header limit")?
+    }
+    data
+}
+
+// Carry only records belonging to this upper layer. The header bytes
+// are bounded by the attribute budget, whose per-name charge exceeds
+// the per-record PAX overhead and the per-file framing combined.
+fn upper_attributes(s: Supervisor, upper: i32) -> i32 needs { Linux, std.sys.Fs }
+    fails { Error, std.os.Errno, std.sys.IoError } {
+    if s.kernel.attrs.used == 0 { return -1 }
+    let base = "${s.dir}/fs"
+    let root = open(base, O_PATH | DIRECTORY | NOFOLLOW | CLOEXEC, 0)?
+    defer close(root)
+    let data = std.bytes.Bytes.new()
+    for key in s.kernel.attrs.files.keys_view() {
+        let node = s.kernel.attrs.files.get_view(key) ?? { fail Error { message: "missing upper attributes" } }
+        let raw = std.sys.Fs.read_link("/proc/self/fd/${node.pin}")?
+        let path = if raw == base { "/" } else if raw.starts_with("$base/") { raw[base.len()..raw.len()].clone() }
+            else { raw.clone() }
+        if upper_attribute_key(root, upper, path, key)? is .Some(file) {
+            let records = pax_attributes(node)?
+            data.push_u64_le(file.dev)
+            data.push_u64_le(file.ino)
+            data.push_u32_le(records.len().to_u32())
+            data.push_bytes(records)
+        }
+    }
+    if data.is_empty() { return -1 }
+    ensure(data.len() <= ATTR_BUDGET, "upper attribute index too large")?
+    sealed(data)?
+}
+
+fn ArchiveWriter.attributes(mut writer: ArchiveWriter, fd: i32) needs { Linux } fails { Error, std.os.Errno } {
+    let bad = Error { message: "invalid upper attribute index" }
+    let st = stat_words(fd)?
+    ensure((st[3] & 0xf000) == 0x8000 && st[6] > 0 && st[6] <= ATTR_BUDGET &&
+        (Linux.fcntl(fd, 1034, 0)? & 15) == 15, "expected a sealed upper attribute index")?
+    let bytes = read_image(fd, st[6])?
+    let reader = std.bytes.Reader.new(bytes)
+    while !reader.is_empty() {
+        let dev = reader.u64_le() ?? { fail bad }
+        let ino = reader.u64_le() ?? { fail bad }
+        let size = reader.u32_le() ?? { fail bad }
+        let data = reader.take(size.to_u64()) ?? { fail bad }
+        let ext = parse_tar_extension(data, true)?
+        let key = "$dev/$ino"
+        ensure(ext.link.is_empty() && ext.path.is_empty() && !ext.opaque && ext.time.is_none() &&
+            !ext.attrs.attributes.is_empty() && writer.attrs.len() < ATTR_INODES && !writer.attrs.contains(key),
+            "invalid root tar attribute target")?
+        let records = std.bytes.Bytes.new()
+        records.push_bytes(data)
+        writer.attrs.insert(key, records)
+    }
+}
+
+// Write metadata on the first name of each inode. Hard links share it
+// even when directory iteration encounters an alias before the pin.
+fn ArchiveWriter.take_attrs(mut writer: ArchiveWriter, st: [u64]) -> std.bytes.Bytes {
+    if writer.attrs.is_empty() { return std.bytes.Bytes.new() }
+    writer.attrs.remove("${st[0]}/${st[1]}") ?? std.bytes.Bytes.new()
+}

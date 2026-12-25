@@ -1,0 +1,284 @@
+namespace bvisor
+
+// The guest has one logical memory node. Policies are advisory and private.
+// No host NUMA policy, migration or physical page query is performed.
+const NUMA_THREADS: u64 = 256
+const NUMA_SPACES: u64 = 64
+const NUMA_RANGES: u64 = 512
+
+@derive(Copy)
+struct ThreadPolicy {
+    tid: u32
+    pin: i32
+    mode: u32
+}
+
+@derive(std.Json, Copy)
+struct Binding {
+    start: u64
+    end: u64
+    mode: u32
+}
+
+struct NumaSpace {
+    group: i32
+    maps: i32
+    ranges: Vec<Binding> = []
+    labels: Vec<VmaLabel> = []
+}
+
+struct Numa {
+    initial: u32 = 0
+    threads: Vec<ThreadPolicy> = []
+    spaces: Vec<NumaSpace> = []
+}
+
+// The x86-64 Linux ABI uses maxnode - 1 bits, in unsigned long words.
+fn nodemask_bytes(maxnode: u64) -> u64 fails { std.os.Errno } {
+    if maxnode == 0 || maxnode > 32769 { fail std.os.Errno { code: 22 } }
+    ((maxnode + 62) / 64) * 8
+}
+
+fn mode_nodes(mode: u32) -> u64 {
+    match mode & 0x1fff { 1 | 2 | 3 | 5 | 6 => 1, _ => 0 }
+}
+
+fn policy_mode(mode: u32, mask: u64) -> u32 fails { std.os.Errno } {
+    let flags = mode & 0xe000
+    let base = mode & 0xffff1fff
+    if mask > 1 || (flags & 0xc000) == 0xc000 ||
+        ((flags & 0x2000) != 0 && base != 2 && base != 5) { fail std.os.Errno { code: 22 } }
+    match base {
+        0 if mask == 0 => 0,
+        1 if mask == 0 && flags == 0 => 4, // empty PREFERRED means LOCAL
+        1 | 2 | 3 | 5 | 6 if mask == 1 => mode,
+        4 if mask == 0 && flags == 0 => mode,
+        _ => fail std.os.Errno { code: 22 },
+    }
+}
+
+fn read_policy(r: Request, mode: u64, ptr: u64, maxnode: u64) -> u32 needs { Linux } fails { std.os.Errno } {
+    let mask = 0u64
+    if ptr != 0 {
+        let len = nodemask_bytes(maxnode)?
+        if len != 0 {
+            let data = r.input(ptr, len)?
+            mask = std.bytes.load_u64_le(data, 0)
+            for i in 1..(len / 8) {
+                if std.bytes.load_u64_le(data, i * 8) != 0 { fail std.os.Errno { code: 22 } }
+            }
+        }
+    }
+    policy_mode((mode & 0xffffffff).to_u32(), mask)?
+}
+
+fn numa_mask(r: Request, nodes: u64) -> u32 needs { Linux } fails { std.os.Errno } {
+    if r.b == 0 { return 0 }
+    let size = nodemask_bytes(r.c)?
+    if size == 0 { return 0 }
+    let data = std.bytes.Bytes.zeroed(size)
+    data.put_u64_le(0, nodes)
+    r.copy_out(r.b, data)
+}
+
+// Check whether the original mm is still live. A separate CLONE_VM
+// task can keep it alive after a particular process execs or exits.
+fn live_space(maps: i32) -> bool needs { Linux } {
+    // Find the first covering or later VMA.
+    let query: [u64; 13] = [104, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    (Linux.ioctl_words(maps, 0xc0686611, mut query) ?? -1) == 0
+}
+
+fn reap_numa(mut state: Numa) needs { Linux } {
+    let i = 0u64
+    while i < state.threads.len() {
+        if !readable(state.threads[i].pin, 0) { i = i + 1; continue }
+        let old = state.threads.swap_remove(i) ?? { break }
+        close(old.pin)
+    }
+    i = 0
+    while i < state.spaces.len() {
+        if (!state.spaces[i].ranges.is_empty() || !state.spaces[i].labels.is_empty()) && live_space(state.spaces[i].maps) { i = i + 1; continue }
+        let old = state.spaces.swap_remove(i) ?? { break }
+        close(old.maps)
+    }
+}
+
+fn set_policy(mut state: Numa, r: Request) needs { Linux } fails { std.os.Errno } {
+    let mode = read_policy(r, r.a, r.b, r.c)?
+    for i in 0..state.threads.len() {
+        if state.threads[i].tid != r.tid { continue }
+        if readable(state.threads[i].pin, 0) { break }
+        if !r.complete(0, 0) { return }
+        if mode == state.initial {
+            let old = state.threads.swap_remove(i) ?? { return }
+            close(old.pin)
+        } else { state.threads[i].mode = mode }
+        return
+    }
+    if mode == state.initial { r.respond(0, 0); return }
+    reap_numa(mut state)
+    if state.threads.len() >= NUMA_THREADS { fail std.os.Errno { code: 12 } }
+    let pin = Linux.pidfd(434, r.tid.to_i64(), 128)?.to_i32()
+    if !r.complete(0, 0) { close(pin); return }
+    state.threads.push(ThreadPolicy { tid: r.tid, pin, mode })
+}
+
+// Maintain non-overlapping, sorted subranges. Updates split overlapping
+// entries and coalesce adjacent equal policies. DEFAULT clears a range.
+fn append_binding(mut ranges: Vec<Binding>, start: u64, end: u64, mode: u32) {
+    if start >= end || mode == 0 { return }
+    let n = ranges.len()
+    if n > 0 && ranges[n - 1].end == start && ranges[n - 1].mode == mode {
+        ranges[n - 1].end = end
+        return
+    }
+    ranges.push(Binding { start, end, mode })
+}
+
+fn rebind(ranges: Vec<Binding>, start: u64, end: u64, mode: u32) -> Vec<Binding> {
+    let next = Vec.new<Binding>()
+    for item in ranges {
+        if item.start >= start { break }
+        append_binding(mut next, item.start, std.num.min(item.end, start), item.mode)
+    }
+    append_binding(mut next, start, end, mode)
+    for item in ranges {
+        if item.end > end { append_binding(mut next, std.num.max(item.start, end), item.end, item.mode) }
+    }
+    next
+}
+
+fn bind_policy(mut state: Numa, r: Request) needs { Linux } fails { std.os.Errno } {
+    let flags = r.flags6
+    if flags > 7 || (r.a & 4095) != 0 { fail std.os.Errno { code: 22 } }
+    if (flags & 4) != 0 { fail std.os.Errno { code: 1 } } // MOVE_ALL
+    let mode = read_policy(r, r.c, r.d, r.e)?
+    if r.b == 0 { r.respond(0, 0); return }
+    if r.a >= 0x8000000000000000 || r.b > 0x8000000000000000 - r.a {
+        fail std.os.Errno { code: 22 }
+    }
+    let end = (r.a + r.b + 4095) & 0xfffffffffffff000
+    let group = request_group(r)
+    if group == 0 { fail std.os.Errno { code: 3 } }
+    let fd = open("/proc/${r.tid}/maps", 0, 0)?
+    defer close(fd)
+    if !r.valid() { return }
+    if !mapped_region(fd, r.a, end - r.a, 0) { fail std.os.Errno { code: 14 } }
+    for space in mut state.spaces {
+        if space.group != group || !live_space(space.maps) { continue }
+        let updated = rebind(space.ranges, r.a, end, mode)
+        if updated.len() > NUMA_RANGES { fail std.os.Errno { code: 12 } }
+        if r.complete(0, 0) { space.ranges = updated }
+        return
+    }
+    if mode == 0 { r.respond(0, 0); return }
+    reap_numa(mut state)
+    if state.spaces.len() >= NUMA_SPACES { fail std.os.Errno { code: 12 } }
+    let maps = Linux.fcntl(fd, 1030, 3)?
+    if !r.complete(0, 0) { close(maps); return }
+    state.spaces.push(NumaSpace { group, maps, ranges: [Binding { start: r.a, end, mode }] })
+}
+
+fn address_policy(state: Numa, r: Request) -> u32 needs { Linux } fails { std.os.Errno } {
+    let fd = open("/proc/${r.tid}/maps", 0, 0)?
+    defer close(fd)
+    if !r.valid() || !mapped_region(fd, r.d, 1, 0) { fail std.os.Errno { code: 14 } }
+    let group = request_group(r)
+    if group == 0 { fail std.os.Errno { code: 3 } }
+    for space in state.spaces {
+        if space.group != group || !live_space(space.maps) { continue }
+        for item in space.ranges {
+            if item.start > r.d { break }
+            if item.end > r.d { return item.mode }
+        }
+    }
+    0
+}
+
+fn get_policy(state: Numa, r: Request) needs { Linux } fails { std.os.Errno } {
+    if r.b != 0 { let _ = nodemask_bytes(r.c)? }
+    if r.e == 4 { r.respond(0, numa_mask(r, 1)?); return } // MEMS_ALLOWED
+    if r.e > 3 { fail std.os.Errno { code: 22 } }
+    let mode = 0u32
+    let node = (r.e & 1) != 0
+    if (r.e & 2) != 0 {
+        mode = address_policy(state, r)?
+        if node { let _ = r.input(r.d, 1)? }
+    } else {
+        if r.d != 0 { fail std.os.Errno { code: 22 } }
+        mode = state.initial
+        for entry in state.threads {
+            if entry.tid == r.tid && !readable(entry.pin, 0) { mode = entry.mode; break }
+        }
+        if node && (mode & 0x1fff) != 3 && (mode & 0x1fff) != 6 { fail std.os.Errno { code: 22 } }
+    }
+    if r.a != 0 {
+        let data = std.bytes.Bytes.new()
+        data.push_u32_le(if node { 0 } else { mode })
+        let err = r.copy_out(r.a, data)
+        if err != 0 { r.respond(0, err); return }
+    }
+    r.respond(0, numa_mask(r, mode_nodes(mode))?)
+}
+
+fn numa_call(mut state: Numa, r: Request) needs { Linux } fails { std.os.Errno } {
+    if !r.valid() { return }
+    if r.nr == 237 { bind_policy(mut state, r)? }
+    else if r.nr == 238 { set_policy(mut state, r)? }
+    else { get_policy(state, r)? }
+}
+
+test "NUMA masks are bounded, word rounded and single-node" {
+    assert nodemask_bytes(1)? == 0
+    assert nodemask_bytes(2)? == 8
+    assert nodemask_bytes(65)? == 8
+    assert nodemask_bytes(66)? == 16
+    assert nodemask_bytes(32769)? == 4096
+    assert (nodemask_bytes(0) ?? 99) == 99
+    assert (nodemask_bytes(32770) ?? 99) == 99
+    assert policy_mode(1, 0)? == 4
+    assert policy_mode(0x8002, 1)? == 0x8002
+    assert (policy_mode(2, 2) ?? 99) == 99
+    assert (policy_mode(3, 0) ?? 99) == 99
+    assert (policy_mode(0xc003, 1) ?? 99) == 99
+}
+
+test "NUMA range changes split, replace, coalesce and remove" {
+    let base = rebind([], 10, 100, 3)
+    let middle = rebind(base, 20, 40, 1)
+    assert middle.len() == 3 && middle[0].end == 20 && middle[1].mode == 1 && middle[2].start == 40
+    let joined = rebind(middle, 16, 50, 3)
+    assert joined.len() == 1 && joined[0].start == 10 && joined[0].end == 100
+    let hole = rebind(middle, 12, 45, 0)
+    assert hole.len() == 2 && hole[0].end == 12 && hole[1].start == 45
+    assert rebind(hole, 0, 128, 0).is_empty()
+}
+
+fn valid_saved_mode(mode: u32) -> bool {
+    let canonical = policy_mode(mode, mode_nodes(mode)) ?? { return false }
+    mode == canonical
+}
+
+fn validate_numa_image(saved: KernelImage, regions: Vec<Region>) fails { Error } {
+    ensure(valid_saved_mode(saved.numa_mode) && valid_saved_mode(saved.numa_initial), "invalid saved NUMA mode")?
+    validate_bindings(saved.bindings, regions)?
+}
+
+fn validate_bindings(bindings: Vec<Binding>, regions: Vec<Region>) fails { Error } {
+    ensure(bindings.len() <= NUMA_RANGES, "too many saved NUMA bindings")?
+    let previous = 0u64
+    let i = 0u64
+    for b in bindings {
+        ensure(b.mode != 0 && valid_saved_mode(b.mode),
+            "invalid saved NUMA binding mode")?
+        ensure(b.start >= previous && b.end > b.start && ((b.start | b.end) & 4095) == 0, "invalid saved NUMA interval")?
+        let cursor = b.start
+        while cursor < b.end {
+            while i < regions.len() && regions[i].end <= cursor { i = i + 1 }
+            ensure(i < regions.len() && regions[i].base <= cursor, "unmapped saved NUMA interval")?
+            cursor = regions[i].end
+        }
+        previous = b.end
+    }
+}

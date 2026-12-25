@@ -1,0 +1,179 @@
+namespace bvisor
+
+// Extra shared views are installed after the child's descriptor changes.
+// Store the final guest descriptor number. The staging number used before
+// dup3 is no longer open at this point in the loader.
+fn fork_view_count(task: TaskImage) -> u64 {
+    let count = 0u64
+    for child in task.forks { count = count + child.space.shared.len() }
+    count
+}
+
+fn dropped_view_count(task: TaskImage) -> u64 {
+    let count = 0u64
+    for child in task.forks { count = count + child.space.unmapped.len() }
+    count
+}
+
+// The same offset and permissions in /proc/maps can describe a read-only
+// open or a read-write open currently protected against writes.
+fn fork_view_rights(t: Task, regions: Vec<Region>) -> Map<u64, bool>
+    needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
+    for r in regions {
+        if !r.external && (r.mapped_fd == -1 || r.mapped_fd > 0) && (r.flags & 2) == 0 {
+            return writable_views(t)?
+        }
+    }
+    Map.new<u64, bool>()
+}
+
+// Both lists come from sorted maps while the family is stopped. Keep
+// identical views even if the descriptors used to map them were closed.
+// Replace a changed view in full, including the surviving pieces of a
+// split. Every new piece must be backed by a live child descriptor.
+fn changed_fork_views(base: Vec<(Region, str, bool)>, found: Vec<(Region, str, bool)>, mut holes: Vec<MemoryExtent>)
+    -> Vec<(Region, str, bool)> fails { Error } {
+    let added = Vec.new<(Region, str, bool)>()
+    let i = 0u64
+    let j = 0u64
+    while i < base.len() || j < found.len() {
+        if i < base.len() && j < found.len() && base[i].1 == found[j].1 && base[i].2 == found[j].2 {
+            i = i + 1
+            j = j + 1
+            continue
+        }
+        ensure(holes.len() + added.len() < FORK_MAP_LIMIT, "too many shared fork mapping changes")?
+        if i < base.len() && (j == found.len() || base[i].0.base <= found[j].0.base) {
+            let r = base[i].0
+            holes.push(MemoryExtent { start: r.base, end: r.end })
+            i = i + 1
+        } else {
+            added.push(found[j].clone())
+            j = j + 1
+        }
+    }
+    added
+}
+
+// Only complete file-backed MAP_SHARED entries can be removed here.
+// Never unmap System V attachments, the loader or a private segment.
+fn drop_fork_views(regions: Vec<Region>, holes: Vec<MemoryExtent>) -> Vec<Region> fails { Error } {
+    let kept = Vec.with_capacity<Region>(regions.len())
+    let index = 0u64
+    for r in regions {
+        if index < holes.len() && holes[index].start < r.end {
+            ensure(!r.external && r.mapped_fd > 2 && r.base == holes[index].start && r.end == holes[index].end,
+                "child must unmap an entire inherited shared file view")?
+            index = index + 1
+        } else { kept.push(r) }
+    }
+    ensure(index == holes.len(), "child shared unmap outside inherited memory")?
+    kept
+}
+
+test "child shared remapping removes only complete file views" {
+    let a = Region { base: 0x20000, end: 0x22000, flags: 6, mapped_fd: 5 }
+    let b = Region { base: 0x24000, end: 0x25000, flags: 4, mapped_fd: 6 }
+    let c = Region { base: 0x21000, end: 0x22000, flags: 4, mapped_fd: 5, mapped_offset: 4096 }
+    let holes = Vec.new<MemoryExtent>()
+    let added = changed_fork_views([(a, "a", true), (b, "b", false)], [(c, "c", false), (b, "b", false)], mut holes)?
+    assert added.len() == 1 && added[0].0.base == c.base && holes.len() == 1
+    let kept = drop_fork_views([a, b], holes)?
+    assert kept.len() == 1 && kept[0].base == b.base
+    assert (try drop_fork_views([b], holes)).is_err()
+    for fd in [-3i32, 0, 1, 2] {
+        let other = a
+        other.mapped_fd = fd
+        assert (try drop_fork_views([other, b], holes)).is_err()
+    }
+    a.external = true
+    assert (try drop_fork_views([a, b], holes)).is_err()
+    a.external = false
+    holes[0].end = holes[0].end - 4096
+    assert (try drop_fork_views([a, b], holes)).is_err()
+}
+
+priv fn fork_view_source(task: TaskImage, tid: i32, r: Region, f: FileImage) -> bool {
+    !r.external && (r.flags == 0 || r.flags == 4 || r.flags == 6) &&
+        !f.transient && mapping_rights(r, f) && holds_description(task, tid, f.fd)
+}
+
+fn validate_fork_views(task: TaskImage, child: SavedFork) fails { Error } {
+    for r in child.space.shared {
+        let found = for f in task.entries {
+            if original_number(task.replacements, f.fd) == r.mapped_fd &&
+                fork_view_source(task, child.process.tid, r, f) { break true }
+        } else { false }
+        ensure(r.mapped_fd > 2 && found, "invalid shared fork mapping descriptor or range")?
+    }
+}
+
+fn capture_fork_views(t: Task, task: TaskImage, views: Vec<(Region, str, bool)>) -> Vec<Region> fails { Error } {
+    let result = Vec.new<Region>()
+    for pair in views {
+        let area = pair.0
+        let info = dump_mapping(pair.1)?
+        let writable = pair.2
+        for f in task.entries {
+            if f.inode == 0 || f.inode != info.inode || device_minor(f.device) != info.deviceMinor { continue }
+            if info.deviceMajor != (((f.device >> 8) & 4095) | ((f.device >> 32) & 0xfffff000)) { continue }
+            if writable != ((f.flags & 3) == 2 && (f.seals & 24) == 0) { continue }
+            if !fork_view_source(task, t.internal, area, f) { continue }
+            area.mapped_fd = original_number(task.replacements, f.fd)
+            break
+        }
+        ensure(area.mapped_fd > 2, "new shared fork mapping needs a matching open file in that child")?
+        result.push(area)
+    }
+    result
+}
+
+// New views must fit in holes left after replaying changes to private
+// regions. Check this combined layout before restoring any page bytes.
+fn merge_fork_views(regions: Vec<Region>, views: Vec<Region>, m: MemoryLayout) -> Vec<Region> fails { Error } {
+    let result = Vec.with_capacity<Region>(regions.len() + views.len())
+    let index = 0u64
+    let previous = 65536u64
+    for r in views {
+        ensure(r.base >= previous && r.base < r.end && r.end <= 0x800000000000 &&
+            r.base % 4096 == 0 && r.end % 4096 == 0 && r.end - r.base <= MAX_PAGES_BYTES &&
+            r.mapped_fd > 2 && !r.external && r.mapped_offset % 4096 == 0 &&
+            (r.flags == 0 || r.flags == 4 || r.flags == 6) &&
+            flexible_region(Region { base: r.base, end: r.end, flags: 6 }, m), "invalid child shared view")?
+        previous = r.end
+        while index < regions.len() && regions[index].end <= r.base {
+            result.push(regions[index])
+            index = index + 1
+        }
+        ensure(index == regions.len() || r.end <= regions[index].base, "shared fork mapping overlaps inherited memory")?
+        result.push(r)
+    }
+    while index < regions.len() {
+        result.push(regions[index])
+        index = index + 1
+    }
+    result
+}
+
+test "child file views use the live description after descriptor replacement" {
+    let f = FileImage { fd: 9, kind: "memfd", path: "/memfd:input (deleted)", offset: 0, flags: 2,
+        device: 0x1200034, inode: 999, size: 8192, seconds: 1, nanos: 0 }
+    let area = Region { base: 0x21000, end: 0x22000, flags: 6, mapped_fd: 4, mapped_offset: 4096 }
+    let worker = SavedWorker { tid: 2, name: [], tls: 65536, blocked: 0, state: ThreadState {} }
+    let child = SavedFork { process: worker, space: ForkSpace { shared: [area] } }
+    let task = TaskImage { entries: [f], cwd: "/", umask: 18,
+        replacements: [ForkReplacement { tid: 2, fd: 4, source: 9 }] }
+    validate_fork_views(task, child)?
+    child.process.tid = 3
+    assert (try validate_fork_views(task, child)).is_err()
+    child.process.tid = 2
+    child.space.shared[0].mapped_fd = 9
+    assert (try validate_fork_views(task, child)).is_err()
+    child.space.shared[0] = area
+    task.entries[0].flags = 0
+    assert (try validate_fork_views(task, child)).is_err()
+    child.space.shared[0].flags = 4
+    validate_fork_views(task, child)?
+    child.space.shared[0].mapped_offset = 8192
+    assert (try validate_fork_views(task, child)).is_err()
+}

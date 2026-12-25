@@ -1,0 +1,303 @@
+namespace bvisor
+
+// Linux x86-64 System V message queues. A blocked request is kept as
+// data in the event loop. The supervisor never sleeps waiting for a peer.
+const IPC_CREATE: u64 = 512
+const IPC_EXCLUSIVE: u64 = 1024
+const IPC_NOWAIT: u64 = 2048
+const MSG_NOERROR: u64 = 4096
+const MSG_EXCEPT: u64 = 8192
+const MSG_COPY: u64 = 16384
+const MSG_MAX: u64 = 8192
+const QUEUE_BYTES: u64 = 16384
+const QUEUE_COUNT: u64 = 256
+
+struct Delivery {
+    request: Request
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+struct MsgQueue {
+    id: u64
+    key: u32
+    mode: u32
+    changed: u64
+    sent: u64 = 0
+    received: u64 = 0
+    sender: u32 = 0
+    receiver: u32 = 0
+    bytes: u64 = 0
+    limit: u64 = QUEUE_BYTES
+    next: u64 = 0
+    inbox: Map<u64, std.bytes.Bytes> = Map.new<u64, std.bytes.Bytes>()
+    waiting: Map<u64, Delivery> = Map.new<u64, Delivery>()
+}
+
+struct QueueDomain {
+    limits: QueueLimits = QueueLimits {}
+    shared: bool = false
+    uid: u32 = 0
+    gid: u32 = 0
+    generation: u64 = 0
+    queues: Vec<MsgQueue> = []
+}
+
+fn get_queue(mut domain: QueueDomain, r: Request) needs { Linux } {
+    let key = (r.a & 0xffffffff).to_u32()
+    let mode = (r.b & 511).to_u32()
+    if key != 0 {
+        for q in domain.queues {
+            if q.key != key { continue }
+            if (r.b & (IPC_CREATE | IPC_EXCLUSIVE)) == (IPC_CREATE | IPC_EXCLUSIVE) { r.respond(0, 17); return }
+            let want = (mode | (mode >> 3) | (mode >> 6)) & 7
+            if ((q.mode >> 6) & want) != want { r.respond(0, 13); return }
+            r.respond(q.id, 0)
+            return
+        }
+        if (r.b & IPC_CREATE) == 0 { r.respond(0, 2); return }
+    }
+    if domain.queues.len() >= domain.limits.queues { r.respond(0, 28); return }
+    let used = std.bytes.Bytes.zeroed(QUEUE_COUNT)
+    for q in domain.queues { used.set(q.id % QUEUE_COUNT, 1) }
+    let slot = std.bytes.find_byte(used, 0, QUEUE_COUNT, 0)
+    let id = slot + (domain.generation << 15)
+    domain.generation = (domain.generation + 1) & 65535
+    domain.queues.push(MsgQueue { id, key, mode, limit: domain.limits.bytes, changed: Linux.seconds(0).to_u64() })
+    r.respond(id, 0)
+}
+
+// msgrcv chooses by position, exact type, excluded type, or lowest
+// positive type no greater than the magnitude of a negative selector.
+fn find_message(q: MsgQueue, selector: u64, flags: u64) -> Option<u64> {
+    let keys = q.inbox.keys_view()
+    if (flags & MSG_COPY) != 0 {
+        if selector >= keys.len() { return .None }
+        return .Some(keys[selector])
+    }
+    let best = Option<u64>.None
+    let bound = if selector > 0x7fffffffffffffff { 0xffffffffffffffff - selector + 1 } else { 0u64 }
+    for key in keys {
+        if selector == 0 { return .Some(key) }
+        let .Some(body) = q.inbox.get_view(key) else { continue }
+        let kind = std.bytes.load_u64_le(body.view_range(0, 8), 0)
+        if bound != 0 {
+            if kind <= bound {
+                best = .Some(key)
+                if kind == 1 { break }
+                bound = kind - 1
+            }
+        } else if (kind == selector) != ((flags & MSG_EXCEPT) != 0) { return .Some(key) }
+    }
+    best
+}
+
+fn queue_pid(r: Request) -> u32 needs { Linux } {
+    guest_task_id(r, "NStgid:", false)
+}
+
+// Return false only if the request must remain pending.
+fn deliver(mut q: MsgQueue, op: Delivery) -> bool needs { Linux } {
+    let r = op.request
+    if !r.valid() { return true }
+    if r.nr == 69 {
+        if (q.mode & 128) == 0 { r.respond(0, 13); return true }
+        if q.bytes + r.c > q.limit || q.inbox.len() >= q.limit {
+            if (r.d & IPC_NOWAIT) == 0 { return false }
+            r.respond(0, 11)
+            return true
+        }
+        let sender = queue_pid(r)
+        if r.complete(0, 0) {
+            q.inbox.insert(q.next, op.body.clone())
+            q.next = q.next + 1
+            q.bytes = q.bytes + r.c
+            q.sent = Linux.seconds(0).to_u64()
+            q.sender = sender
+        }
+        return true
+    }
+    if (q.mode & 256) == 0 { r.respond(0, 13); return true }
+    let .Some(key) = find_message(q, r.d, r.e) else {
+        if (r.e & IPC_NOWAIT) == 0 { return false }
+        r.respond(0, 42)
+        return true
+    }
+    let .Some(data) = q.inbox.get_view(key) else { r.respond(0, 42); return true }
+    let bytes = data.len() - 8
+    if bytes > r.c && (r.e & MSG_NOERROR) == 0 { r.respond(0, 7); return true }
+    let size = std.num.min(bytes, r.c)
+    let receiver = queue_pid(r)
+    let errno = r.copy_out(r.b, data.view_range(0, size + 8))
+    if errno != 0 { r.respond(0, errno); return true }
+    if r.complete(size, 0) && (r.e & MSG_COPY) == 0 {
+        let _ = q.inbox.shift_remove(key)
+        q.bytes = q.bytes - bytes
+        q.received = Linux.seconds(0).to_u64()
+        q.receiver = receiver
+    }
+    true
+}
+
+fn wake_queue(mut q: MsgQueue) needs { Linux } {
+    // Each pass either removes a completed/cancelled request, or exits.
+    // A receive can make space for a sender earlier in FIFO order.
+    while !q.waiting.is_empty() {
+        let keys = Vec.new<u64>()
+        for k in q.waiting.keys_view() { keys.push(k) }
+        let progress = false
+        for k in keys {
+            let op = q.waiting.shift_remove(k) ?? { continue }
+            if deliver(mut q, op) { progress = true }
+            else { q.waiting.insert(k, op) }
+        }
+        if !progress { break }
+    }
+}
+
+fn queue_stat(q: MsgQueue, uid: u32, gid: u32) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.zeroed(120)
+    buf.put_u32_le(0, q.key)
+    buf.put_u32_le(4, uid)
+    buf.put_u32_le(8, gid)
+    buf.put_u32_le(12, uid)
+    buf.put_u32_le(16, gid)
+    buf.put_u32_le(20, q.mode)
+    buf.put_u16_le(24, (q.id >> 15).to_u16())
+    buf.put_u64_le(48, q.sent)
+    buf.put_u64_le(56, q.received)
+    buf.put_u64_le(64, q.changed)
+    buf.put_u64_le(72, q.bytes)
+    buf.put_u64_le(80, q.inbox.len())
+    buf.put_u64_le(88, q.limit)
+    buf.put_u32_le(96, q.sender)
+    buf.put_u32_le(100, q.receiver)
+    buf
+}
+
+fn queue_info(domain: QueueDomain, r: Request, stats: bool) needs { Linux } {
+    let buf = std.bytes.Bytes.zeroed(32)
+    let max = 0u64
+    let count = 0u64
+    let size = 0u64
+    for q in domain.queues {
+        max = std.num.max(max, q.id % QUEUE_COUNT)
+        count = count + q.inbox.len()
+        size = size + q.bytes
+    }
+    buf.put_u32_le(0, if stats { domain.queues.len().to_u32() } else { (QUEUE_BYTES * QUEUE_COUNT / 1024).to_u32() })
+    buf.put_u32_le(4, if stats { count.to_u32() } else { QUEUE_BYTES.to_u32() })
+    buf.put_u32_le(8, domain.limits.message.to_u32())
+    buf.put_u32_le(12, domain.limits.bytes.to_u32())
+    buf.put_u32_le(16, domain.limits.queues.to_u32())
+    buf.put_u32_le(20, 16)
+    buf.put_u32_le(24, if stats { size.to_u32() } else { QUEUE_BYTES.to_u32() })
+    buf.put_u16_le(28, 65535)
+    r.respond(max, r.copy_out(r.c, buf))
+}
+
+fn queue_call(mut domain: QueueDomain, r: Request) needs { Linux } {
+    if domain.shared { r.direct(); return }
+    if r.nr == 68 { get_queue(mut domain, r); return }
+    let cmd = if r.nr == 71 { r.b & 0xfffffeff } else { 0xffffffffu64 }
+    if cmd == 3 || cmd == 12 { queue_info(domain, r, cmd == 12); return }
+    let id = r.a & 0xffffffff
+    let index = 0u64
+    while index < domain.queues.len() {
+        let qid = domain.queues[index].id
+        if (if cmd == 11 || cmd == 13 { qid % QUEUE_COUNT } else { qid }) == id { break }
+        index = index + 1
+    }
+    if index == domain.queues.len() { r.respond(0, 22); return }
+    if r.nr == 71 {
+        match cmd {
+            0 => {
+                let old = domain.queues.swap_remove(index) ?? { r.respond(0, 22); return }
+                for k in old.waiting.keys_view() {
+                    if old.waiting.get_view(k) is .Some(op) { op.request.respond(0, 43) }
+                }
+                r.respond(0, 0)
+            },
+            1 => {
+                let data = r.input(r.c, 120) ?? { r.respond(0, 14); return }
+                let size = std.bytes.load_u64_le(data, 88)
+                if std.bytes.load_u32_le(data, 4) != domain.uid || std.bytes.load_u32_le(data, 8) != domain.gid || size > domain.limits.bytes {
+                    r.respond(0, 1)
+                    return
+                }
+                domain.queues[index].mode = std.bytes.load_u32_le(data, 20) & 511
+                domain.queues[index].limit = size
+                domain.queues[index].changed = Linux.seconds(0).to_u64()
+                r.respond(0, 0)
+                wake_queue(mut domain.queues[index])
+            },
+            2 | 11 | 13 => {
+                let q = domain.queues[index]
+                if cmd != 13 && (q.mode & 256) == 0 { r.respond(0, 13); return }
+                let data = queue_stat(q, domain.uid, domain.gid)
+                r.respond(if cmd == 2 { 0 } else { q.id }, r.copy_out(r.c, data))
+            },
+            _ => r.respond(0, 22),
+        }
+        return
+    }
+    let op = Delivery { request: r }
+    if r.nr == 69 {
+        if r.c > domain.limits.message { r.respond(0, 22); return }
+        op.body = r.input(r.b, r.c + 8) ?? { r.respond(0, 14); return }
+        let kind = std.bytes.load_u64_le(op.body, 0)
+        if kind == 0 || kind > 0x7fffffffffffffff { r.respond(0, 22); return }
+    } else if r.c > 0x7fffffffffffffff ||
+              ((r.e & MSG_COPY) != 0 && ((r.e & MSG_EXCEPT) != 0 || (r.e & IPC_NOWAIT) == 0)) {
+        r.respond(0, 22)
+        return
+    }
+    if deliver(mut domain.queues[index], op) {
+        wake_queue(mut domain.queues[index])
+    } else {
+        if domain.queues[index].waiting.len() >= 1024 {
+            wake_queue(mut domain.queues[index])
+            if domain.queues[index].waiting.len() >= 1024 { r.respond(0, 11); return }
+        }
+        let k = domain.queues[index].next
+        domain.queues[index].next = k + 1
+        domain.queues[index].waiting.insert(k, op)
+    }
+}
+
+test "SysV selectors preserve FIFO order and lowest negative type" {
+    let q = MsgQueue { id: 0, key: 0, mode: 384, changed: 1 }
+    for kind in [9u64, 2u64, 2u64, 4u64] {
+        let buf = std.bytes.Bytes.new()
+        buf.push_u64_le(kind)
+        q.inbox.insert(q.inbox.len(), buf)
+    }
+    assert find_message(q, 0, 0) == .Some(0)
+    assert find_message(q, 2, 0) == .Some(1)
+    assert find_message(q, 9, MSG_EXCEPT) == .Some(1)
+    assert find_message(q, 3, MSG_COPY) == .Some(3)
+    assert find_message(q, 0xfffffffffffffffb, 0) == .Some(1)
+    assert find_message(q, 0xffffffffffffffff, 0).is_none()
+}
+
+fn forget_requests(mut domain: QueueDomain, fd: i32) {
+    for i in 0..domain.queues.len() {
+        let stale = Vec.new<u64>()
+        for key in domain.queues[i].waiting.keys_view() {
+            if domain.queues[i].waiting.get_view(key) is .Some(op) {
+                if op.request.fd == fd { stale.push(key) }
+            }
+        }
+        for key in stale { let _ = domain.queues[i].waiting.shift_remove(key) }
+    }
+}
+
+fn queue_table(domain: QueueDomain) -> str {
+    let text = "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n"
+    for q in domain.queues {
+        let mode = "${q.mode >> 6}${(q.mode >> 3) & 7}${q.mode & 7}"
+        let key = if q.key <= 0x7fffffff { q.key.to_i64() } else { q.key.to_i64() - 4294967296 }
+        text.push("$key ${q.id} $mode ${q.bytes} ${q.inbox.len()} ${q.sender} ${q.receiver} ")
+        text.push("${domain.uid} ${domain.gid} ${domain.uid} ${domain.gid} ${q.sent} ${q.received} ${q.changed}\n")
+    }
+    text
+}

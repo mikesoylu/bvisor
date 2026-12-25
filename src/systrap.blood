@@ -1,0 +1,150 @@
+namespace bvisor
+
+// The two systrap modes use Linux seccomp trace events. No executable
+// trampoline, writable dispatch table or signal handler lives in the guest.
+@derive(Copy)
+enum TrapPlatform { Notify, Ptrace, Systrap, SystrapSlow }
+
+// The supported platforms are device-free. Validate runsc's selector
+// syntax without opening a file or making a host device available.
+fn platform_devices(value: str, automatic: bool) fails { Error } {
+    if !value.contains("=") {
+        ensure(!automatic || value.is_empty(), "--platform=auto needs platform=path device selectors")?
+        return
+    }
+    let names = Set.new<str>()
+    for entry in value.split(",") {
+        let eq = std.bytes.find_byte(entry, 0, entry.len(), 61)
+        ensure(eq > 0 && eq + 1 < entry.len(), "expected --platform_device_path=platform=path,...")?
+        let key = entry[0..eq]
+        ensure(!names.contains(key), "duplicate platform device selector: $key")?
+        names.insert(key.clone())
+    }
+}
+
+test "platform selectors preserve equals in paths and reject repeated names" {
+    platform_devices("", true)?
+    platform_devices("/dev/kvm", false)?
+    platform_devices("kvm=/dev/kvm,other=/dev/path=name", true)?
+    for value in ["/dev/kvm", "kvm=/dev/kvm,kvm=x", "=x", "a=", "a=b,", "a=b,x"] {
+        assert (try platform_devices(value, true)).is_err()
+    }
+}
+
+fn parse_backend(name: str) -> TrapPlatform fails { Error } {
+    match name {
+        "notify" | "auto" => .Notify,
+        "ptrace" => .Ptrace,
+        "systrap" => .Systrap,
+        _ => fail Error { message: "expected --platform=notify, auto, ptrace or systrap" },
+    }
+}
+
+fn TrapPlatform.label(p: TrapPlatform) -> str {
+    match p {
+        .Notify => "notify",
+        .Ptrace => "ptrace",
+        .Systrap | .SystrapSlow => "systrap",
+    }
+}
+
+fn TrapPlatform.traced(p: TrapPlatform) -> bool { !(p is .Notify) }
+
+const TRACE_SCALAR: u32 = 0x7ff00000
+
+// Single source for the installed filter and the stop validator. Only
+// scalar requests that never access guest memory can use this path.
+fn TrapPlatform.scalar(p: TrapPlatform, nr: u32) -> bool {
+    match nr {
+        105 | 106 | 113 | 114 | 117 | 119 | 122 | 123 => p is .Systrap || p is .SystrapSlow,
+        102 | 104 | 107 | 108 => p is .SystrapSlow,
+        _ => false,
+    }
+}
+
+// In a single-ID namespace these setters can only succeed without a
+// credential change. A zero seccomp errno returns zero without invoking
+// Linux. Any other input takes the validated stop path, even if invalid.
+fn fixed_setter(nr: u32) -> bool {
+    match nr {
+        105 | 106 | 113 | 114 | 117 | 119 => true,
+        _ => false,
+    }
+}
+
+fn identity_filter(mut b: std.bytes.Bytes, nr: u32, config: FilterConfig) {
+    let trap = TRACE_SCALAR | nr
+    if config.backend is .Systrap && fixed_setter(nr) && config.fixed_ids is .Some(ids) {
+        let id = if nr == 105 || nr == 113 || nr == 117 { ids.0 } else { ids.1 }
+        let count = if nr <= 106 { 1u32 } else if nr <= 114 { 2u32 } else { 3u32 }
+        let block = std.bytes.Bytes.new()
+        for i in 0..count.to_u64() {
+            insn(mut block, 0x20, 0, 0, 16 + i.to_u32() * 8)
+            if count > 1 { insn(mut block, 0x15, 2, 0, 0xffffffff) }
+            insn(mut block, 0x15, 1, 0, id)
+            ret(mut block, trap)
+        }
+        ret(mut block, 0x50000) // SECCOMP_RET_ERRNO | 0
+        guarded(mut b, nr, block)
+    } else { rule(mut b, nr, trap) }
+}
+
+test "the systrap ID fast path agrees with the stopped call" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    let program = workload_filter(FilterConfig { backend: .Systrap, fixed_ids: .Some((41, 42)) })
+    let slow = workload_filter(FilterConfig { backend: .SystrapSlow, fixed_ids: .Some((41, 42)) })
+    for nr in [105u32, 106, 113, 114, 117, 119, 122, 123] {
+        data.put_u32_le(0, nr)
+        let inputs = [41u64, 42, 0x100000029, 0xffffffff, 0]
+        for a in inputs {
+            for b in inputs {
+                for c in inputs {
+                    data.put_u64_le(16, a)
+                    data.put_u64_le(24, b)
+                    data.put_u64_le(32, c)
+                    let r = Request { fd: -1, id: 0, tid: 1, nr, a, b, c }
+                    let result = identity_call(r, 41, 42)
+                    let expected = if result.0 == 0 && result.1 == 0 { 0x50000u32 } else { TRACE_SCALAR | nr }
+                    assert evaluate(program, data)? == expected
+                    assert evaluate(slow, data)? == (TRACE_SCALAR | nr)
+                }
+            }
+        }
+    }
+}
+
+fn scalar_result(mut k: Kernel, tid: i32, nr: u32, regs: [u8]) -> (u64, u32) needs { Linux, std.sys.Clock } {
+    let r = Request { fd: -1, id: 0, tid: tid.to_u32(), nr,
+        a: std.bytes.load_u64_le(regs, 112), b: std.bytes.load_u64_le(regs, 104),
+        c: std.bytes.load_u64_le(regs, 96), d: std.bytes.load_u64_le(regs, 56),
+        e: std.bytes.load_u64_le(regs, 72), flags6: std.bytes.load_u32_le(regs, 64) }
+    observe_call(mut k, r, false)
+    identity_call(r, k.queues.uid, k.queues.gid)
+}
+
+test "systrap replaces only the selected scalar identity calls" {
+    let input = std.bytes.Bytes.zeroed(64)
+    input.put_u32_le(4, 0xc000003e)
+    let ordinary = workload_filter(FilterConfig { backend: .Ptrace })
+    let fast = workload_filter(FilterConfig { backend: .Systrap })
+    let slow = workload_filter(FilterConfig { backend: .SystrapSlow })
+    for i in 0..512 {
+        let nr = i.to_u32()
+        input.put_u32_le(0, nr)
+        let base = evaluate(ordinary, input)?
+        let a = evaluate(fast, input)?
+        let b = evaluate(slow, input)?
+        match nr {
+            105 | 106 | 113 | 114 | 117 | 119 | 122 | 123 => {
+                assert base == NOTIFY
+                assert a == (TRACE_SCALAR | nr) && b == a
+            },
+            102 | 104 | 107 | 108 => {
+                assert base == ALLOW && a == base
+                assert b == (TRACE_SCALAR | nr)
+            },
+            _ => { assert base == a && b == a },
+        }
+    }
+}

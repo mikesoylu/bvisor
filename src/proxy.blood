@@ -1,0 +1,130 @@
+namespace bvisor
+
+// Stage every input on a read-only, nodev, non-recursive mount in a
+// separate tree. The server pivots into it and cannot see the published
+// FUSE mount, guest root, procfs, state files or any inherited host fd.
+fn proxy_worker(sources: str, device: i32, channel: i32, c: Config, o: Options, supervisor: u32, plan: WorkerNetwork)
+    needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    isolate_worker_network(plan, channel)?
+    enter_root(sources, c, true)?
+    drop_privileges()?
+    confine_fs(c, -1, true, -1)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let _ = Linux.dup(device, 0)?
+    let _ = Linux.dup(channel, 1)?
+    let _ = Linux.close_range(2, 0xffffffff, 0)?
+    confine_worker(.Proxy)?
+    let tree = FuseTree { root_cache: o.root_access == "exclusive", bind_cache: o.mount_access == "exclusive" }
+    if o.dcache is .Some(limit) { tree.dcache = std.num.min(limit, 65535) }
+    if !o.erofs.is_empty() {
+        // Open the read-only staged input after pivot, Landlock and seccomp.
+        erofs_attach(mut tree, "r", o.erofs_devices.len())?
+        tree.root_cache = true
+    }
+    for i in 0..c.mounts.len() {
+        if o.erofs_mounts.contains(i) { erofs_attach(mut tree, "v$i", 0)? }
+    }
+    let root_used = c.root.path != "/"
+    let binds_used = !root_used
+    for i in 0..c.mounts.len() {
+        if c.mounts[i].r#type == "bind" && !o.erofs_mounts.contains(i) { binds_used = true }
+    }
+    tree.no_open = (!root_used || tree.root_cache) && (!binds_used || tree.bind_cache)
+    proxy_root(mut tree)?
+    fuse_loop(mut tree, supervisor)?
+}
+
+fn publish_proxy(dir: str, c: Config, o: Options, plan: WorkerNetwork) -> Broker needs { Linux }
+    fails { Error, std.os.Errno, std.Malformed } {
+    let device = open("/dev/fuse", 2 | NOFOLLOW, 0) ?? { fail Error { message: "--directfs=false requires access to /dev/fuse" } }
+    defer close(device)
+    let uid = Linux.uid()
+    let gid = Linux.gid()
+    let settings = "fd=$device,rootmode=40000,user_id=$uid,group_id=$gid,default_permissions,max_read=$FUSE_SIZE"
+    mount("bvisor", "$dir/published", "fuse", 1 | NOSUID | NODEV, settings)?
+    let pair = socket_pair()?
+    defer close(pair.0)
+    let supervisor = Linux.pid().to_u32()
+    let pid = Linux.fork()?
+    if pid == 0 {
+        close(pair.0)
+        try { proxy_worker("$dir/sources", device, pair.1, c, o, supervisor, plan)? } catch {
+            std.os.Errno { code } => { reply(pair.1, "proxy setup errno $code"); worker_exit(1) },
+        }
+        worker_exit(0)
+    }
+    close(pair.1)
+    errdefer terminate(pid)
+    let watcher = Linux.pidfd(434, pid.to_i64(), 0)?.to_i32()
+    errdefer close(watcher)
+    let worker_net = if plan is .Publish { pin_worker_network(pair.0)? } else { -1 }
+    errdefer close(worker_net)
+    ensure(readable(pair.0, 5000), "filesystem proxy timed out")?
+    let status = recv(pair.0)?
+    ensure(status == "ready", if status.is_empty() { "filesystem proxy exited during setup" } else { status.clone() })?
+    provide { std.mem.Arena } {
+        let _ = Linux.umount(cstr("$dir/sources")?, 2)?
+    }
+    Broker { pid, channel: watcher, worker_net }
+}
+
+fn projected_dirs() -> Vec<str> { ["/usr", "/bin", "/sbin", "/lib", "/lib64"] }
+
+fn proxy_source(dir: str, o: Options, source: str, name: str) needs { Linux } fails { std.os.Errno, Error } {
+    let item = Mount { destination: "/$name", source: source.clone(), r#type: "bind", options: ["ro", "noexec"] }
+    mount_one(dir, o.bundle, item)?
+}
+
+fn prepare_proxy(dir: str, o: Options, c: Config, plan: WorkerNetwork) -> Broker needs { Linux }
+    fails { Error, std.os.Errno, std.Malformed } {
+    if o.directfs { return Broker { pid: -1, channel: -1 } }
+    let sources = "$dir/sources"
+    let empty = o.command == "sandboxexec" || (o.command == "bwrap" && o.wrap.root.is_empty())
+    ensure(empty || c.root.readonly || o.overlay, "writable proxied root requires --overlay2=root:memory or all:memory")?
+    for i in 0..c.mounts.len() {
+        if o.shim_shm is .Some(slot) && slot == i { continue }
+        let m = c.mounts[i]
+        if m.r#type != "bind" { continue }
+        ensure(m.read_only() || private_volume(o, m), "writable proxied binds require --overlay2=all:memory")?
+    }
+    mount("tmpfs", sources, "tmpfs", NOSUID | NODEV | NOEXEC, "mode=755,size=1m")?
+    if !empty {
+        if c.root.path == "/" {
+            for path in projected_dirs() {
+                let probe = open(path, O_PATH | DIRECTORY, 0) ?? -1
+                if probe < 0 { continue }
+                close(probe)
+                proxy_source(sources, o, path, path[1..path.len()])?
+            }
+        } else if !o.erofs.is_empty() {
+            let image = pin_root_input(o.erofs)?
+            defer close(image)
+            proxy_source(sources, o, "/proc/self/fd/$image", "r")?
+            for i in 0..o.erofs_devices.len() {
+                let blob = pin_root_input(o.erofs_devices[i])?
+                defer close(blob)
+                proxy_source(sources, o, "/proc/self/fd/$blob", "d$i")?
+            }
+        } else { proxy_source(sources, o, c.root.path, "r")? }
+    }
+    for i in 0..c.mounts.len() {
+        let m = c.mounts[i]
+        if o.erofs_mounts.contains(i) {
+            let image = pin_root_input(m.source)?
+            defer close(image)
+            proxy_source(sources, o, "/proc/self/fd/$image", "v$i")?
+        } else if o.shim_shm is .Some(slot) && slot == i { continue }
+        else if m.r#type == "bind" && m.options.contains("rbind") {
+            // A pinned regular file has no child mounts. A recursive
+            // directory may hide files in the lower tree. Refuse it.
+            let src = if m.source.starts_with("/") { m.source.clone() } else { std.path.join(o.bundle, m.source) }
+            let fd = open(src, O_PATH | CLOEXEC, 0)?
+            defer close(fd)
+            ensure(check_volume(fd)?, "recursive directory binds cannot be proxied")?
+            proxy_source(sources, o, "/proc/self/fd/$fd", "v$i")?
+        } else if m.r#type == "bind" { proxy_source(sources, o, m.source, "v$i")? }
+    }
+    restrict_mount(sources, 15)?
+    publish_proxy(dir, c, o, plan)?
+}

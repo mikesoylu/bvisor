@@ -1,0 +1,91 @@
+namespace bvisor
+
+// TCP_CONGESTION is a string ABI. Admit the built-in Reno algorithm
+// and Cubic only when a fresh socket already uses it. The kernel
+// receives a fixed literal, never a name from a guest or an image.
+const TCP_RENO: u8 = 1
+const TCP_CUBIC: u8 = 2
+
+priv fn tcp_algorithm(name: [u8]) -> u8 {
+    let n = 0u64
+    while n < name.len() && name[n] != 0 { n = n + 1 }
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(name[0..n])
+    let value = data.to_str() ?? { return 0 }
+    match value { "reno" => TCP_RENO, "cubic" => TCP_CUBIC, _ => 0 }
+}
+
+priv fn current_algorithm(fd: i32) -> u8 needs { Linux } fails { std.os.Errno } {
+    let words = socket_option(fd, 6, 13)?
+    if words[4] != 16 { fail std.os.Errno { code: 5 } }
+    let name = std.bytes.Bytes.new()
+    for i in 0..4 { name.push_u32_le(words[i]) }
+    tcp_algorithm(name)
+}
+
+fn change_congestion(r: Request, fd: i32, family: i32) needs { Linux } fails { std.os.Errno } {
+    let length = r.e & 0xffffffff
+    if length == 0 || length > 0x7fffffff { fail std.os.Errno { code: 22 } }
+    let id = tcp_algorithm(r.input(r.d, std.num.min(15, length))?)
+    if id == TCP_CUBIC {
+        // Hold the reference across the setter. The per-namespace
+        // default must select Cubic without a module lookup by name.
+        let reference = Linux.socket(family, 1 | CLOEXEC, 0)?
+        defer close(reference)
+        if current_algorithm(reference)? != TCP_CUBIC { fail std.os.Errno { code: 2 } }
+        if r.valid() { set_algorithm(fd, TCP_CUBIC)? }
+        return
+    }
+    if id != TCP_RENO { fail std.os.Errno { code: 2 } }
+    if r.valid() { set_algorithm(fd, TCP_RENO)? }
+}
+
+priv fn set_algorithm(fd: i32, id: u8) needs { Linux } fails { std.os.Errno } {
+    let data = std.bytes.Bytes.new()
+    data.push_str(match id {
+        TCP_RENO => "reno",
+        TCP_CUBIC => "cubic",
+        _ => { fail std.os.Errno { code: 22 } },
+    })
+    let _ = Linux.set_sock_bytes(54, fd.to_i64(), 6, 13, data, data.len().to_i64())?
+}
+
+fn capture_congestion(fd: i32, reference: i32) -> bool needs { Linux } fails { Error, std.os.Errno } {
+    let selected = socket_option(fd, 6, 13)?
+    if selected == socket_option(reference, 6, 13)? { return false }
+    ensure(current_algorithm(fd)? == TCP_RENO, "unsupported TCP congestion control")?
+    true
+}
+
+fn restore_congestion(fd: i32) needs { Linux } fails { Error, std.os.Errno } {
+    set_algorithm(fd, TCP_RENO)?
+    ensure(current_algorithm(fd)? == TCP_RENO, "TCP Reno unavailable during restore")?
+}
+
+fn tcp_reno_count(entries: Vec<FileImage>) -> u64 {
+    let count = 0u64
+    for f in entries { if f.inet is .Some(net) && net.tuning.reno { count = count + 1 } }
+    count
+}
+
+test "TCP algorithm names stop at NUL and require an exact match" {
+    for (name, want) in [("reno", 1u8), ("cubic", 2u8), ("reno\0x", 1u8), ("renox", 0u8),
+        ("", 0u8), ("CUBIC", 0u8), ("cub", 0u8), ("cubic\0", 2u8)] {
+        let data = std.bytes.Bytes.new()
+        data.push_str(name)
+        assert tcp_algorithm(data) == want
+    }
+}
+
+test "TCP algorithm selection requires the private network supervisor" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(0, 54)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(24, 6)
+    data.put_u32_le(32, 13)
+    assert evaluate(workload_filter(FilterConfig {}), data)? == EPERM
+    let private = workload_filter(FilterConfig { isolated: true })
+    assert evaluate(private, data)? == NOTIFY
+    data.put_u32_le(0, 55)
+    assert evaluate(private, data)? == ALLOW
+}

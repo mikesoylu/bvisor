@@ -1,0 +1,146 @@
+namespace bvisor
+
+// Only prepared, unlinked positional READs and READVs are eligible. Bound
+// the entire staging area by one ordinary transfer. The kernel validates
+// each writable page as it copies the result in iovec order.
+struct ReadDestinations {
+    remote: Vec<u64> = []
+    total: u64 = 0
+    low: u64 = 0x8000000000000000
+    high: u64 = 0
+}
+
+fn ReadDestinations.add(mut d: ReadDestinations, part: AioSlice) -> bool {
+    if part.address == 0 || part.address >= 0x8000000000000000 || part.size == 0 ||
+        part.size > 4096 - (part.address & 4095) || part.size > AIO_TRANSFER - d.total ||
+        d.remote.len() >= 2048 { return false }
+    d.low = std.num.min(d.low, part.address)
+    d.high = std.num.max(d.high, part.address + part.size)
+    d.total = d.total + part.size
+    d.remote.push(part.address)
+    d.remote.push(part.size)
+    true
+}
+
+// Avoid speculating across writes to shared mappings, which can change
+// the next file read or the ring itself. This query is a routing hint.
+// The actual transfer checks access with FOLL_WRITE, without FOLL_FORCE.
+priv fn ReadDestinations.private_output(d: ReadDestinations, r: Request, creator_maps: i32) -> bool needs { Linux } {
+    // Reuse only the maps descriptor, never a VMA query result.
+    // Exec tracking also handles a different task keeping the mm alive.
+    let maps = if creator_maps >= 0 { creator_maps } else {
+        open("/proc/${r.tid}/maps", CLOEXEC, 0) ?? { return false }
+    }
+    defer { if creator_maps < 0 { close(maps) } }
+    let query: [u64; 13] = [104, 2, d.low, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if (Linux.ioctl_words(maps, 0xc0686611, mut query) ?? -1) != 0 { return false }
+    query[3] <= d.low && query[4] >= d.high && (query[5] & 10) == 2
+}
+
+// Group touching file ranges without ever reading a gap. Each transfer
+// has passed the signed-offset and byte limits in aio_transfer. The union
+// fits the sum of the requested lengths, even for backwards sequences.
+@derive(Copy)
+struct ReadSpan {
+    low: u64
+    high: u64
+    next: u64
+    dense: bool = true
+}
+
+priv fn read_span(reads: Vec<AioTransfer>, first: u64) -> ReadSpan {
+    let start = reads[first].offset
+    let span = ReadSpan { low: start, high: start + reads[first].size, next: first + 1 }
+    while span.next < reads.len() {
+        let low = reads[span.next].offset
+        let high = low + reads[span.next].size
+        if low > span.high || high < span.low { break }
+        if low != span.high { span.dense = false }
+        span.low = std.num.min(span.low, low)
+        span.high = std.num.max(span.high, high)
+        span.next = span.next + 1
+    }
+    span
+}
+
+// The caller has checked that this is the synchronous, unreaped init
+// task. No new target PID or cross-request memory handle is accepted.
+// On a short read, ordinary processing can retry the positional reads
+// because no descriptor offset, queue index or guest byte has changed.
+fn write_read_batch(mut pins: SubmissionPins, r: Request, files: SyncDomain, fixed: [i32],
+    batch: RingBatch, reads: Vec<AioTransfer>, creator_maps: i32) -> u64 needs { Linux } fails { std.os.Errno } {
+    let number = std.bytes.load_u32_le(batch.data, 4)
+    let registered = batch.data.byte(1) & 1
+    let dest = ReadDestinations { remote: Vec.with_capacity<u64>(reads.len() * 2) }
+    for i in 0..reads.len() {
+        let start = i * batch.stride
+        if std.bytes.load_u32_le(batch.data, start + 4) != number ||
+            (batch.data.byte(start + 1) & 1) != registered || reads[i].size == 0 { return 0 }
+        for part in reads[i].buffers { if !dest.add(part) { return 0 } }
+    }
+    if !r.valid() || !dest.private_output(r, creator_maps) { return 0 }
+    let fd = if registered != 0 {
+        let slot = number.to_u64()
+        if slot >= fixed.len() || fixed[slot] < 0 { return 0 }
+        fixed[slot]
+    } else { pins.hold(r, files, number)? }
+    let data = std.bytes.Bytes.zeroed(dest.total)
+    let local = Vec.new<u64>()
+    let pos = 0u64
+    let first = 0u64
+    while first < reads.len() {
+        let span = read_span(reads, first)
+        let count = span.high - span.low
+        if count > dest.total - pos { return 0 }
+        if (Linux.fcntl(fd, 3, 0)? & 0x4000) != 0 || !r.valid() { return 0 }
+        if Linux.pread(fd, mut data.slice_mut(pos, pos + count), span.low.to_i64())? != count.to_i64() { return 0 }
+        // Keep the one-vector path for dense runs. For overlaps and
+        // reverse seeks use a bounded list of slices in submission order.
+        if !span.dense {
+            if local.is_empty() && pos != 0 { local.push(0); local.push(pos) }
+            for i in first..span.next {
+                local.push(pos + (reads[i].offset - span.low))
+                local.push(reads[i].size)
+            }
+        } else if !local.is_empty() { local.push(pos); local.push(count) }
+        pos = pos + count
+        first = span.next
+    }
+    let ptr = copy_in(data.view_range(0, pos))?
+    defer Linux.free(ptr)
+    if !local.is_empty() {
+        for i in 0..(local.len() / 2) {
+            let offset = local[2 * i]
+            if offset >= pos || local[2 * i + 1] > pos - offset { return 0 }
+            local[2 * i] = ptr + offset
+        }
+        if !r.valid() { return 0 }
+        return Linux.write_init(r.tid.to_i32(), local, local.len() / 2, dest.remote, dest.remote.len() / 2, 0)?.to_u64()
+    }
+    if !r.valid() { return 0 }
+    Linux.write_init(r.tid.to_i32(), [ptr, pos], 1, dest.remote, dest.remote.len() / 2, 0)?.to_u64()
+}
+
+test "positional read spans merge overlapping and reversed ranges without including gaps" {
+    let reads = Vec.new<AioTransfer>()
+    for offset in [8u64, 16, 15, 8, 0, 22, 31, 39, 48] {
+        reads.push(AioTransfer { offset, size: 8, write: false })
+    }
+    let first = read_span(reads, 0)
+    assert first.low == 0 && first.high == 30 && first.next == 6 && !first.dense
+    let next = read_span(reads, first.next)
+    assert next.low == 31 && next.high == 47 && next.next == 8 && next.dense
+}
+
+test "batched read output bounds one page per iovec and one transfer in total" {
+    let d = ReadDestinations {}
+    assert !d.add(AioSlice { address: 0, size: 1 })
+    assert !d.add(AioSlice { address: 0xffffffffffffffff, size: 1 })
+    assert !d.add(AioSlice { address: 4095, size: 2 })
+    for i in 1..17 { assert d.add(AioSlice { address: i * 4096, size: 4096 }) }
+    assert d.low == 4096 && d.high == 17 * 4096 && d.total == AIO_TRANSFER
+    assert !d.add(AioSlice { address: 4096, size: 1 })
+    let small = ReadDestinations {}
+    for _ in 0..1024 { assert small.add(AioSlice { address: 4095, size: 1 }) }
+    assert !small.add(AioSlice { address: 8191, size: 1 })
+}

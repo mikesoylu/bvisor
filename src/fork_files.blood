@@ -1,0 +1,210 @@
+namespace bvisor
+
+// The loader forks with the union of the open file descriptions. Each
+// child closes absent descriptors and restores its own close-on-exec bits.
+// Only validated guest descriptor numbers can reach the loader.
+@derive(std.Json, Copy)
+struct ForkDescriptor { tid: i32, fd: i32 }
+
+// A descendant can reopen a descriptor number independently. Stage that
+// open description above the entire family's live range until the child
+// installs it with dup3. Every process then closes every staging slot.
+@derive(std.Json, Copy)
+struct ForkReplacement { tid: i32, fd: i32, source: i32 }
+
+fn original_number(replacements: Vec<ForkReplacement>, fd: i32) -> i32 {
+    for op in replacements { if op.source == fd { return op.fd } }
+    fd
+}
+
+// A replacement uses a staging descriptor until its owner installs it.
+// A process can have closed a number that is still live in its siblings.
+fn holds_description(task: TaskImage, tid: i32, fd: i32) -> bool {
+    for op in task.closes { if op.tid == tid && op.fd == fd { return false } }
+    for op in task.replacements {
+        if op.source == fd { return op.tid == tid }
+        if op.tid == tid && op.fd == fd { return false }
+    }
+    true
+}
+
+struct ForkFiles {
+    locks: Map<u64, str> = Map.new<u64, str>()
+    fds: Vec<i32> = []
+    owner: Map<i32, Task> = Map.new<i32, Task>()
+    missing: Vec<ForkDescriptor> = []
+    toggles: Vec<ForkDescriptor> = []
+    replacements: Vec<ForkReplacement> = []
+}
+
+fn fork_key(tid: i32, fd: i32) -> u64 { (tid.to_u64() << 32) | fd.to_u64() }
+
+fn fork_flags(info: str) -> u64 fails { Error } {
+    let flags = descriptor_info(info, "flags:")?
+    read_oct(flags, 0, flags.len())?
+}
+
+fn family_files(leader: Task, children: Vec<StoppedWorker>) -> ForkFiles
+    needs { Linux } fails { Error, std.os.Errno } {
+    let files = ForkFiles {}
+    let family: Vec<Task> = [leader]
+    for w in children { family.push(w.task) }
+    let seen = Set.new<u64>()
+    // A description's status flags are shared, but FD_CLOEXEC can differ.
+    // Read the original descriptor's flags once while the family is stopped.
+    let flags = Map.new<i32, u64>()
+    let highest = 2i32
+    let lock_bytes = 0u64
+    let changed = Vec.new<(Task, i32)>()
+    let bytes = std.bytes.Bytes.zeroed(1024)
+    for t in family {
+        let table = open("/proc/${t.pid}/fdinfo", DIRECTORY | NOFOLLOW, 0)?
+        defer close(table)
+        for fd in proc_numbers(table, IMAGE_FILES + 3, "too many fork descriptors")? {
+            ensure(fd >= 0 && fd < 1048576, "invalid fork descriptor number")?
+            highest = std.num.max(highest, fd)
+            seen.insert(fork_key(t.internal, fd))
+            if files.owner.lookup(fd) is .Some(original) {
+                if Linux.compare_files(312, original.pid.to_i64(), t.pid.to_i64(), 0, fd.to_i64(), fd.to_i64())? != 0 {
+                    ensure(fd >= 3 && changed.len() < IMAGE_FILES, "fork standard streams differ or too many changes")?
+                    changed.push((t, fd))
+                    continue
+                }
+                let a = flags.lookup(fd) ?? {
+                    let value = fork_flags(descriptor_text("/proc/${original.pid}/fdinfo/$fd")?)?
+                    flags.insert(fd, value)
+                    value
+                }
+                let handle = Linux.reopen(table, "$fd\0", NOFOLLOW | CLOEXEC, 0)?
+                defer close(handle)
+                let info = read_proc_records(handle, mut bytes, 131072, false)?
+                // The primary descriptor's fdinfo omits POSIX locks held
+                // by other processes with the same open description.
+                if fd >= 3 && info.contains(" POSIX ") {
+                    let lines = ""
+                    for line in info.lines() {
+                        if line.starts_with("lock:") && line.contains(" POSIX ") { lines.push("$line\n") }
+                    }
+                    lock_bytes = lock_bytes + lines.len()
+                    ensure(lock_bytes <= MAX_META, "too many inherited lock records")?
+                    files.locks.insert(fork_key(t.internal, fd), lines)
+                }
+                let difference = a ^ fork_flags(info)?
+                if difference != 0 {
+                    ensure(fd >= 3 && difference == SAVED_CLOEXEC, "fork descriptor status flags differ")?
+                    files.toggles.push(ForkDescriptor { tid: t.internal, fd })
+                }
+            } else {
+                ensure(files.fds.len() < IMAGE_FILES + 3, "too many inherited descriptors")?
+                files.owner.insert(fd, t)
+                files.fds.push(fd)
+            }
+        }
+        for stream in 0..3 {
+            ensure(seen.contains(fork_key(t.internal, stream.to_i32())), "missing standard stream")?
+        }
+    }
+    for t in family {
+        for fd in files.fds {
+            if !seen.contains(fork_key(t.internal, fd)) { files.missing.push(ForkDescriptor { tid: t.internal, fd }) }
+        }
+    }
+    ensure(files.fds.len() + changed.len() <= IMAGE_FILES + 3, "too many inherited and replacement files")?
+    for item in changed {
+        highest = highest + 1
+        ensure(highest < 1048575, "no descriptor space for independent fork opens")?
+        files.fds.push(highest)
+        files.owner.insert(highest, item.0)
+        files.replacements.push(ForkReplacement { tid: item.0.internal, fd: item.1, source: highest })
+    }
+    files
+}
+
+fn replacement_file(f: FileImage) -> bool {
+    !f.transient && (f.kind == "file" || f.kind == "memfd" || f.kind == "eventfd" ||
+        f.kind == "epoll" || f.kind == "timerfd" || f.kind == "signalfd" || f.kind == "pipe" ||
+        f.kind == "socketpair" || f.kind == "unix" || f.kind == "inet" || f.kind == "route" ||
+        f.kind == "fifo" || f.kind == "inotify" || f.kind == "pty" || f.kind == "namespace" ||
+        f.kind == "device" || f.kind == "pidfd" || f.kind == "procroot" || f.kind == "procdir" || f.kind == "mqueue")
+}
+
+fn replaced_watches(task: TaskImage) -> u64 {
+    if task.replacements.is_empty() { return 0 }
+    let count = 0u64
+    for f in task.entries {
+        for item in f.interests {
+            if original_number(task.replacements, item.target) != item.target { count = count + 1 }
+        }
+    }
+    count
+}
+
+fn validate_fork_files(task: TaskImage) fails { Error } {
+    let base = task.closes.len() + task.cloexec_changes.len()
+    let operations = base + task.replacements.len()
+    ensure(operations <= IMAGE_FILES * task.forks.len(), "too many changed fork descriptors")?
+    if operations == 0 { return }
+    ensure((task.closes.is_empty() && task.replacements.is_empty()) || task.rings.is_empty(),
+        "rings need identical inherited file tables")?
+    let staging = Set.new<i32>()
+    let first = 1048575i32
+    let previous = 2i32
+    for op in task.replacements {
+        let source = for f in task.entries {
+            if f.fd == op.source { break replacement_file(f) }
+        } else { false }
+        ensure(source && op.source > previous && op.fd < op.source, "invalid fork replacement source")?
+        let _ = staging.insert(op.source)
+        first = std.num.min(first, op.source)
+        previous = op.source
+    }
+    let descriptions = Map.new<i32, i32>()
+    let signals = Set.new<i32>()
+    for f in task.entries {
+        descriptions.insert(f.fd, if f.alias < 0 { f.fd } else { f.alias })
+        if f.kind == "signalfd" { signals.insert(f.fd) }
+    }
+    for f in task.entries {
+        ensure(f.fd < first || f.transient || staging.contains(f.fd), "invalid fork staging range")?
+        let keys = Set.new<u64>()
+        for item in f.interests {
+            // A signalfd wait queue belongs to the process that called
+            // epoll_ctl. Only init installs watches before the fork tree.
+            if signals.contains(item.target) {
+                ensure(holds_description(task, 1, item.target) && holds_description(task, 1, f.fd),
+                    "cannot determine child signalfd registration owner")?
+            }
+            let actual = original_number(task.replacements, item.target)
+            let desc = descriptions.lookup(item.target) ?? { fail Error { message: "missing watch target" } }
+            let key = fork_key(actual, desc)
+            ensure(!keys.contains(key), "duplicate fork epoll registration")?
+            keys.insert(key)
+        }
+    }
+    let seen = Set.new<u64>()
+    let counts = Map.new<i32, u64>()
+    for i in 0..operations {
+        let closing = i < task.closes.len()
+        let op = if closing { task.closes[i] }
+            else if i < base { task.cloexec_changes[i - task.closes.len()] }
+            else {
+                let item = task.replacements[i - base]
+                ForkDescriptor { tid: item.tid, fd: item.fd }
+            }
+        let member = for c in task.forks { if op.tid == c.process.tid { break true } } else { false }
+        let valid = for f in task.entries {
+            if f.fd == op.fd && !f.transient {
+                if i >= base { break replacement_file(f) }
+                break !closing || stable_poll_target(f) || replacement_file(f)
+            }
+        } else { false }
+        ensure(((closing && op.tid == 1) || member) && op.fd >= 3 && op.fd < first && valid,
+            "invalid inherited descriptor change")?
+        let key = fork_key(op.tid, op.fd)
+        let n = counts.lookup(op.fd) ?? 0
+        // One process must still hold the original description and flags.
+        ensure(!seen.contains(key) && n < task.forks.len(), "duplicate or unused fork descriptor")?
+        seen.insert(key)
+        counts.insert(op.fd, n + 1)
+    }
+}

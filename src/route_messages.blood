@@ -1,0 +1,565 @@
+namespace bvisor
+
+// The guest's private network has a fixed topology. Capture only the
+// interfaces installed by startup, after joining or creating its namespace.
+// Guest messages never select an ioctl, interface name or kernel protocol.
+@derive(Copy)
+struct RouteLink {
+    queues: u32 = 1
+    vnet: bool = false
+    index: u32
+    mtu: u32
+    hardware: u16
+    tx_queue: u32 = 0
+    flags: u32
+    local: bool
+    local_host: bool = false
+    ipv6: bool
+}
+
+fn route_links(queues: u32, vnet: bool) -> Vec<RouteLink> needs { Linux } fails { std.os.Errno } {
+    let fd = Linux.socket(2, 2 | CLOEXEC, 0)?
+    defer close(fd)
+    let six = proc_text("/proc/self/net/if_inet6")
+    let names = proc_text("/proc/self/net/dev")
+    let links = Vec.new<RouteLink>()
+    for name in ["lo", "eth0"] {
+        if name == "eth0" && !names.contains("eth0:") { continue }
+        let b = std.bytes.Bytes.zeroed(40)
+        b.copy_from_slice(0, name, 0, name.len())
+        let _ = Linux.ioctl(fd, 0x8933, mut b.slice_mut(0, 40))?
+        let index = std.bytes.load_u32_le(b, 16)
+        let _ = Linux.ioctl(fd, 0x8921, mut b.slice_mut(0, 40))?
+        let mtu = std.bytes.load_u32_le(b, 16)
+        let _ = Linux.ioctl(fd, 0x8942, mut b.slice_mut(0, 40))?
+        let tx_queue = std.bytes.load_u32_le(b, 16)
+        let _ = Linux.ioctl(fd, 0x8927, mut b.slice_mut(0, 40))?
+        let hardware = std.bytes.load_u16_le(b, 16)
+        let _ = Linux.ioctl(fd, 0x8913, mut b.slice_mut(0, 40))?
+        let flags = std.bytes.load_u16_le(b, 16).to_u32()
+        let local = name == "lo"
+        if local { let _ = Linux.ioctl(fd, 0x891b, mut b.slice_mut(0, 40))? }
+        let local_host = local && std.bytes.load_u32_be(b, 20) == 0xffffffff
+        let ipv6 = if local { six.contains("00000000000000000000000000000001 ") }
+            else { six.contains("20010db8000000000000000000000002 ") }
+        links.push(RouteLink { index, mtu, hardware, flags, local, local_host, ipv6, tx_queue,
+            queues: if local { 1 } else { queues }, vnet: !local && vnet })
+    }
+    links
+}
+
+fn route_start(mut out: std.bytes.Bytes, kind: u16, flags: u16, seq: u32, port: u32) -> u64 {
+    let start = out.len()
+    out.push_u32_le(0)
+    out.push_u16_le(kind)
+    out.push_u16_le(flags)
+    out.push_u32_le(seq)
+    out.push_u32_le(port)
+    start
+}
+
+fn route_end(mut out: std.bytes.Bytes, start: u64) {
+    let n = out.len() - start
+    out.put_u32_le(start, n.to_u32())
+    while out.len() % 4 != 0 { out.push_byte(0) }
+}
+
+fn route_attr(mut out: std.bytes.Bytes, kind: u16, data: [u8]) {
+    out.push_u16_le((4 + data.len()).to_u16())
+    out.push_u16_le(kind)
+    out.push_bytes(data)
+    while out.len() % 4 != 0 { out.push_byte(0) }
+}
+
+fn route_number(mut out: std.bytes.Bytes, kind: u16, value: u32) {
+    out.push_u16_le(8)
+    out.push_u16_le(kind)
+    out.push_u32_le(value)
+}
+
+priv fn route_name(mut out: std.bytes.Bytes, link: RouteLink) {
+    if link.local { route_attr(mut out, 3, b"lo\0") }
+    else { route_attr(mut out, 3, b"eth0\0") }
+}
+
+// Map net/core/net-procfs.c fields to rtnl_link_stats64, preserving
+// procfs's aggregates for drops, frame and carrier errors. The legacy
+// layout omits rx_otherhost_dropped and truncates each member to u32.
+priv fn link_stats(mut out: std.bytes.Bytes, link: RouteLink, table: str, stats_only: bool) fails { std.os.Errno } {
+    let name = if link.local { "lo" } else { "eth0" }
+    let values = network_counters(table, name) ?? { fail std.os.Errno { code: 5 } }
+    let slots: Vec<u64> = [2, 0, 4, 6, 14, 13, 21, 8, 3, 1, 5, 7, 18, 9, 17, 22]
+    let full = std.bytes.Bytes.zeroed(25 * 8)
+    for i in 0..slots.len() { full.put_u64_le(8 * slots[i], values[i]) }
+    if stats_only { route_attr(mut out, 1, full); return }
+    route_attr(mut out, 23, full)
+    let old = std.bytes.Bytes.zeroed(24 * 4)
+    for i in 0..slots.len() { old.put_u32_le(4 * slots[i], (values[i] & 0xffffffff).to_u32()) }
+    route_attr(mut out, 7, old)
+}
+
+priv fn route_link(mut out: std.bytes.Bytes, link: RouteLink, table: str) fails { std.os.Errno } {
+    out.push_u16_le(0)
+    out.push_u16_le(link.hardware)
+    out.push_u32_le(link.index)
+    // SIOCGIFFLAGS only returns the low 16 bits. The two virtual
+    // interfaces have carrier when running and report IF_OPER_UNKNOWN.
+    out.push_u32_le(link.flags | (if (link.flags & 64) != 0 { 65536 } else { 0 }))
+    out.push_u32_le(0)
+    route_name(mut out, link)
+    route_number(mut out, 4, link.mtu)
+    route_number(mut out, 13, link.tx_queue)
+    if link.local {
+        route_attr(mut out, 1, [0, 0, 0, 0, 0, 0])
+        route_attr(mut out, 2, [0, 0, 0, 0, 0, 0])
+    } else {
+        // The owner supplies the live TUN layout to every pod member.
+        let info = std.bytes.Bytes.new()
+        let tun = std.bytes.Bytes.new()
+        route_attr(mut info, 1, b"tun\0")
+        route_attr(mut tun, 3, [1])
+        route_attr(mut tun, 4, [0])
+        route_attr(mut tun, 5, [if link.vnet { 1u8 } else { 0u8 }])
+        route_attr(mut tun, 6, [0])
+        route_attr(mut tun, 7, [if link.queues > 1 { 1u8 } else { 0u8 }])
+        if link.queues > 1 {
+            route_number(mut tun, 8, link.queues)
+            route_number(mut tun, 9, 0)
+        }
+        route_attr(mut info, 2, tun)
+        route_attr(mut out, 18, info)
+    }
+    route_number(mut out, 31, link.queues) // IFLA_NUM_TX_QUEUES
+    route_number(mut out, 32, link.queues) // IFLA_NUM_RX_QUEUES
+    route_attr(mut out, 16, [0]) // IF_OPER_UNKNOWN
+    route_attr(mut out, 33, [1]) // IFLA_CARRIER
+    // Linux always includes IFLA_STATS and IFLA_STATS64. The skip bit
+    // suppresses additional address family and VF statistics instead.
+    link_stats(mut out, link, table, false)?
+}
+
+priv fn link_mask(msg: [u8]) fails { std.os.Errno } {
+    if msg.len() <= 32 { return }
+    let mask = route_attribute(msg, 32, 29)?
+    if !mask.is_empty() && mask.len() != 4 { fail std.os.Errno { code: 22 } }
+}
+
+fn route_needs_counters(data: [u8]) -> bool {
+    if data.len() < 17 { return false }
+    let n = std.bytes.load_u32_le(data, 0).to_u64()
+    if n < 17 || n > data.len() { return false }
+    let kind = std.bytes.load_u16_le(data, 4)
+    kind == 94 || kind == 18
+}
+
+priv fn route_stats(mut out: std.bytes.Bytes, links: Vec<RouteLink>, msg: [u8], table: str, seq: u32, port: u32,
+    dump: bool) fails { std.os.Errno } {
+    if msg.len() != 28 || std.bytes.load_u32_le(msg, 16) != 0 { fail std.os.Errno { code: 22 } }
+    let index = std.bytes.load_u32_le(msg, 20)
+    let mask = std.bytes.load_u32_le(msg, 24)
+    if dump != (index == 0) || mask == 0 { fail std.os.Errno { code: 22 } }
+    // ip stats show selects all five groups. These interfaces have
+    // link counters, but no bridge, offload or protocol-specific stats.
+    if (mask & 1) == 0 || mask > 31 { fail std.os.Errno { code: 95 } }
+    for link in links {
+        if !dump && link.index != index { continue }
+        let start = route_start(mut out, 92, if dump { 2 } else { 0 }, seq, port)
+        out.push_u32_le(0)
+        out.push_u32_le(link.index)
+        out.push_u32_le(mask)
+        link_stats(mut out, link, table, true)?
+        route_end(mut out, start)
+        if !dump { return }
+    }
+    if !dump { fail std.os.Errno { code: 19 } }
+}
+
+// Fixed unicast rules for the private local, main and IPv4 default
+// tables. They describe route selection only, never egress permission.
+priv fn route_rules(mut out: std.bytes.Bytes, family: u8, seq: u32, port: u32) {
+    for table in [255u8, 254u8, 253u8] {
+        if table == 253 && family == 10 { continue }
+        let start = route_start(mut out, 32, 2, seq, port)
+        out.push_u32_le(family.to_u32())
+        out.push_u32_le(table.to_u32() | 0x01000000) // FR_ACT_TO_TBL
+        out.push_u32_le(0)
+        route_number(mut out, 15, table.to_u32())
+        route_number(mut out, 14, 0xffffffff)
+        route_attr(mut out, 21, [2]) // RTPROT_KERNEL
+        if table != 255 { route_number(mut out, 6, if table == 254 { 32766 } else { 32767 }) }
+        route_end(mut out, start)
+    }
+}
+
+priv fn route_ip(link: RouteLink, family: u8) -> std.bytes.Bytes {
+    if family == 2 {
+        let ip = std.bytes.Bytes.zeroed(4)
+        ip.put_u32_be(0, if link.local { 0x7f000001 } else { GUEST_IP })
+        return ip
+    }
+    let ip = std.bytes.Bytes.zeroed(16)
+    if !link.local { ip.put_u64_be(0, LINK_PREFIX) }
+    ip.set(15, if link.local { 1 } else { 2 })
+    ip
+}
+
+priv fn route_prefix(link: RouteLink, family: u8) -> u8 {
+    if family == 2 { if link.local_host { 32 } else if link.local { 8 } else { 24 } }
+    else { if link.local { 128 } else { 64 } }
+}
+
+priv fn route_address(mut out: std.bytes.Bytes, link: RouteLink, family: u8) {
+    let ip = route_ip(link, family)
+    out.push_byte(family)
+    out.push_byte(route_prefix(link, family))
+    out.push_byte(128) // IFA_F_PERMANENT
+    out.push_byte(if link.local { 254 } else { 0 })
+    out.push_u32_le(link.index)
+    route_attr(mut out, 1, ip)
+    route_attr(mut out, 2, ip)
+    route_name(mut out, link)
+    route_number(mut out, 8, 128)
+}
+
+// Generate the same routes for dumps and lookups. Each private
+// interface has an exact local address and, if distinct, a connected
+// subnet. Only the point-to-point link supplies a default route.
+@derive(Copy)
+struct RoutePrefix {
+    link: RouteLink
+    family: u8
+    width: u8
+    local: bool
+}
+
+priv fn link_prefixes(link: RouteLink, family: u8) -> Vec<RoutePrefix> {
+    let host = if family == 2 { 32u8 } else { 128u8 }
+    let width = route_prefix(link, family)
+    let rows: Vec<RoutePrefix> = [RoutePrefix { link, family, width: host, local: true }]
+    if width != host { rows.push(RoutePrefix { link, family, width, local: link.local }) }
+    if !link.local { rows.push(RoutePrefix { link, family, width: 0, local: false }) }
+    rows
+}
+
+priv fn prefix_matches(row: RoutePrefix, dst: [u8]) -> bool {
+    if row.width == 0 { return true }
+    let addr = route_ip(row.link, row.family)
+    // All prefixes in this topology are byte-aligned.
+    for i in 0..row.width.to_u64() / 8 { if addr.byte(i) != dst[i] { return false } }
+    true
+}
+
+priv fn route_entry(mut out: std.bytes.Bytes, row: RoutePrefix, dst: [u8]) {
+    let source = route_ip(row.link, row.family)
+    let table = if row.local { 255u8 } else { 254u8 }
+    let cloned = dst.len() != 0
+    out.push_byte(row.family)
+    out.push_byte(if cloned { (dst.len() * 8).to_u8() } else { row.width })
+    out.push_u16_le(0)
+    out.push_byte(table)
+    out.push_byte(if row.width == 0 { 4 } else { 2 })
+    out.push_byte(if row.local { 254 } else { 253 })
+    out.push_byte(if row.local { 2 } else { 1 })
+    out.push_u32_le(if cloned { 0x200 } else { 0 }) // RTM_F_CLONED
+    route_number(mut out, 15, table.to_u32())
+    if cloned { route_attr(mut out, 1, dst) }
+    else if row.width > 0 {
+        let network = source.clone()
+        for i in row.width.to_u64() / 8..network.len() { network.set(i, 0) }
+        route_attr(mut out, 1, network)
+    }
+    route_number(mut out, 4, row.link.index)
+    route_attr(mut out, 7, source)
+}
+
+priv fn route_table(mut out: std.bytes.Bytes, link: RouteLink, family: u8, seq: u32, port: u32, select: RouteSelection) {
+    for row in link_prefixes(link, family) {
+        if !select.includes(row) { continue }
+        let start = route_start(mut out, 24, select.flags(), seq, port)
+        route_entry(mut out, row, b"")
+        route_end(mut out, start)
+    }
+}
+
+priv fn route_attribute(msg: [u8], start: u64, wanted: u16) -> std.bytes.Bytes fails { std.os.Errno } {
+    let pos = start
+    let value = std.bytes.Bytes.new()
+    while pos < msg.len() {
+        if msg.len() - pos < 4 { fail std.os.Errno { code: 22 } }
+        let n = std.bytes.load_u16_le(msg, pos).to_u64()
+        if n < 4 || n > msg.len() - pos { fail std.os.Errno { code: 22 } }
+        if std.bytes.load_u16_le(msg, pos + 2) == wanted {
+            if !value.is_empty() || n == 4 { fail std.os.Errno { code: 22 } }
+            value.push_bytes(msg[pos + 4..pos + n])
+        }
+        pos = pos + (n + 3) / 4 * 4
+    }
+    value
+}
+
+priv fn route_find_link(links: Vec<RouteLink>, msg: [u8]) -> RouteLink fails { std.os.Errno } {
+    if msg.len() < 32 { fail std.os.Errno { code: 22 } }
+    let index = std.bytes.load_u32_le(msg, 20)
+    let name = route_attribute(msg, 32, 3)?
+    if index == 0 && name.is_empty() { fail std.os.Errno { code: 22 } }
+    let label = ""
+    if !name.is_empty() {
+        if name.len() > 16 || name.byte(name.len() - 1) != 0 { fail std.os.Errno { code: 22 } }
+        label = name.to_str_range(0, name.len() - 1) ?? { fail std.os.Errno { code: 19 } }
+        if label.is_empty() { fail std.os.Errno { code: 22 } }
+    }
+    for link in links {
+        if index != 0 && index != link.index { continue }
+        if !label.is_empty() && label != (if link.local { "lo" } else { "eth0" }) { continue }
+        return link
+    }
+    fail std.os.Errno { code: 19 }
+}
+
+priv fn route_lookup(mut out: std.bytes.Bytes, links: Vec<RouteLink>, msg: [u8]) fails { std.os.Errno } {
+    if msg.len() < 28 { fail std.os.Errno { code: 22 } }
+    let family = msg[16]
+    if family != 2 && family != 10 { fail std.os.Errno { code: 95 } }
+    let dst = route_attribute(msg, 28, 1)?
+    if dst.len() != (if family == 2 { 4u64 } else { 16u64 }) { fail std.os.Errno { code: 22 } }
+    let selector = route_attribute(msg, 28, 4)?
+    if !selector.is_empty() && selector.len() != 4 { fail std.os.Errno { code: 22 } }
+    let oif = if selector.is_empty() { 0u32 } else { std.bytes.load_u32_le(selector, 0) }
+    let known = oif == 0
+    let best: Option<RoutePrefix> = .None
+    for link in links {
+        if oif != 0 && oif != link.index { continue }
+        known = true
+        if family == 10 && !link.ipv6 { continue }
+        for row in link_prefixes(link, family) {
+            if best is .Some(previous) && previous.width >= row.width { continue }
+            if prefix_matches(row, dst) { best = .Some(row) }
+        }
+    }
+    if !known { fail std.os.Errno { code: 19 } }
+    let match_row = best ?? { fail std.os.Errno { code: 101 } }
+    let fib = (std.bytes.load_u32_le(msg, 24) & 0x2000) != 0 // RTM_F_FIB_MATCH
+    if fib { route_entry(mut out, match_row, b"") }
+    else { route_entry(mut out, match_row, dst) }
+}
+
+priv fn route_query(links: Vec<RouteLink>, msg: [u8], seq: u32, port: u32, snapshot: RouteSnapshot, strict: bool,
+    mut select: RouteSelection)
+    -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    let kind = std.bytes.load_u16_le(msg, 4)
+    let flags = std.bytes.load_u16_le(msg, 6)
+    let out = std.bytes.Bytes.new()
+    if (flags & 1) == 0 { fail std.os.Errno { code: 22 } }
+    if kind != 18 && kind != 22 && kind != 26 && kind != 30 && kind != 34 && kind != 82 && kind != 90 && kind != 94 {
+        if (kind & 3) != 2 { fail std.os.Errno { code: 1 } }
+        fail std.os.Errno { code: 95 }
+    }
+    if msg.len() < 17 { fail std.os.Errno { code: 22 } }
+    // Either ROOT or MATCH selects a dump. gVisor also serves bare
+    // GETADDR requests as multipart enumerations of the selected family.
+    let dump = (flags & 0x300) != 0 || kind == 22
+    if kind == 90 {
+        select.strict_dump = dump
+        route_nsid(mut out, snapshot.sender, msg, seq, port, strict)?
+        if !dump && (flags & 4) != 0 { route_error(mut out, msg, seq, port, 0, RouteOptions {}) }
+        return out
+    }
+    if kind == 30 {
+        select.strict_dump = dump
+        route_neighbor(links, msg, strict)?
+        route_done(mut out, 2, seq, port, 0, false)
+        return out
+    }
+    if strict {
+        select.strict_dump = dump
+        if kind != 82 { strict_route(links, msg, kind, dump, mut select)? }
+    }
+    if kind == 18 { link_mask(msg)? }
+    if kind == 82 {
+        netconf_reply(mut out, snapshot.config, msg, seq, port, strict)?
+    } else if kind == 94 {
+        route_stats(mut out, links, msg, snapshot.counters, seq, port, dump)?
+    } else if !dump {
+        let start = route_start(mut out, kind - 2, 0, seq, port)
+        if kind == 18 { route_link(mut out, route_find_link(links, msg)?, snapshot.counters)? }
+        else if kind == 26 { route_lookup(mut out, links, msg)? }
+        else { fail std.os.Errno { code: 95 } }
+        route_end(mut out, start)
+    } else if kind == 18 {
+        let selected = link_dump_selection(msg, strict)?
+        for link in links {
+            if selected.empty || (selected.tun && link.local) { continue }
+            let start = route_start(mut out, 16, if selected.filtered { 34 } else { 2 }, seq, port)
+            route_link(mut out, link, snapshot.counters)?
+            route_end(mut out, start)
+        }
+    } else {
+        if !strict && kind == 26 && msg.len() >= 28 {
+            select.table = msg[20].to_u32()
+            let arg = route_attribute(msg, 28, 15)?
+            if !arg.is_empty() {
+                if arg.len() != 4 { fail std.os.Errno { code: 22 } }
+                select.table = std.bytes.load_u32_le(arg, 0)
+            }
+        }
+        for family in [2u8, 10u8] {
+            if msg[16] != 0 && msg[16] != family { continue }
+            if kind == 34 { route_rules(mut out, family, seq, port); continue }
+            for link in links {
+                if family == 10 && !link.ipv6 { continue }
+                if select.empty || (select.index != 0 && select.index != link.index) { continue }
+                if kind == 26 { route_table(mut out, link, family, seq, port, select); continue }
+                let start = route_start(mut out, 20, select.flags(), seq, port)
+                route_address(mut out, link, family)
+                route_end(mut out, start)
+            }
+        }
+    }
+    if !dump {
+        if (flags & 4) != 0 { route_error(mut out, msg, seq, port, 0, RouteOptions {}) }
+        return out
+    }
+    route_done(mut out, select.flags(), seq, port, 0, false)
+    out
+}
+
+const ROUTE_REPLY: u64 = 16384
+
+// NLMSG_ERROR contains the signed error, original request or header,
+// then any requested, aligned extended acknowledgement attributes.
+fn route_error(mut out: std.bytes.Bytes, msg: [u8], seq: u32, port: u32, errno: u32, options: RouteOptions) {
+    let capped = errno == 0 || options.cap_ack
+    let detail = errno != 0 && options.ext_ack
+    let flags = (if capped { 256u16 } else { 0u16 }) | (if detail { 512u16 } else { 0u16 })
+    let start = route_start(mut out, 2, flags, seq, port)
+    out.push_u32_le(if errno == 0 { 0 } else { (0x100000000u64 - errno.to_u64()).to_u32() })
+    out.push_bytes(msg[0..if capped { 16 } else { msg.len() }])
+    // Linux counts the alignment added by nlmsg_append in the error
+    // header length. The echoed request retains its original length.
+    while out.len() % 4 != 0 { out.push_byte(0) }
+    if detail {
+        let text = match errno {
+            1 => "Network configuration is read-only\0",
+            2 => "No matching record\0",
+            19 => "Unknown interface\0",
+            22 => "Invalid route request\0",
+            95 => "Unsupported route operation\0",
+            97 => "Unsupported address family\0",
+            101 => "No route to destination\0",
+            _ => "Route query failed\0",
+        }
+        route_attr(mut out, 1, text)
+    }
+    route_end(mut out, start)
+}
+
+@derive(Copy)
+struct RouteFrame { start: u64, end: u64 }
+
+// Parse and bound the entire send before sampling counters or emitting
+// any replies. iproute2 can send extra zero-filled structure padding.
+fn route_frames(data: [u8], events: bool) -> Vec<RouteFrame> fails { std.os.Errno } {
+    if data.len() > 8192 { fail std.os.Errno { code: 90 } }
+    let frames = Vec.new<RouteFrame>()
+    let pos = 0u64
+    while pos < data.len() {
+        let left = data.len() - pos
+        let n = if left < 4 { 0u64 } else { std.bytes.load_u32_le(data, pos).to_u64() }
+        if events && (n < 16 || n > left) { break }
+        if n == 0 && !frames.is_empty() {
+            for b in data[pos..data.len()] { if b != 0 { fail std.os.Errno { code: 22 } } }
+            break
+        }
+        if n < 16 || n > left { fail std.os.Errno { code: 22 } }
+        if frames.len() == 16 { fail std.os.Errno { code: 90 } }
+        frames.push(RouteFrame { start: pos, end: pos + n })
+        pos = pos + (n + 3) / 4 * 4
+    }
+    if !events && frames.is_empty() { fail std.os.Errno { code: 22 } }
+    frames
+}
+
+fn route_responses(links: Vec<RouteLink>, data: [u8], frames: Vec<RouteFrame>, port: u32, snapshot: RouteSnapshot,
+    options: RouteOptions) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    let out = std.bytes.Bytes.new()
+    for f in frames {
+        let msg = data[f.start..f.end]
+        let seq = std.bytes.load_u32_le(msg, 8)
+        let select = RouteSelection {}
+        try {
+            let answer = route_query(links, msg, seq, port, snapshot, options.strict, mut select)?
+            out.push_bytes(answer)
+        } catch {
+            std.os.Errno { code } => {
+                if select.strict_dump { route_done(mut out, select.flags(), seq, port, code.to_u32(), options.ext_ack) }
+                else { route_error(mut out, msg, seq, port, code.to_u32(), options) }
+            },
+        }
+        if out.len() > ROUTE_REPLY { fail std.os.Errno { code: 90 } }
+    }
+    out
+}
+
+priv fn route_response(links: Vec<RouteLink>, data: [u8], port: u32, counters: str)
+    -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    route_responses(links, data, route_frames(data, false)?, port, RouteSnapshot { counters: counters.clone() }, RouteOptions {})?
+}
+
+test "route dumps accept zero padding, delimit messages and refuse updates" {
+    provide { Linux } {
+        let links: Vec<RouteLink> = [RouteLink { index: 1, hardware: 772, flags: 9, mtu: 65536, local: true, ipv6: true }]
+        let req = std.bytes.Bytes.zeroed(152)
+        req.put_u32_le(0, 24)
+        req.put_u16_le(4, 22)
+        req.put_u16_le(6, 0x301)
+        req.put_u32_le(8, 177)
+        for size in 0..24 { assert (try route_response(links, req.view_range(0, size), 7, "")).is_err() }
+        let msg = route_response(links, req, 7, "")?
+        let cursor = 0u64
+        for kind in [20u16, 20u16, 3u16] {
+            assert std.bytes.load_u16_le(msg, cursor + 4) == kind
+            assert std.bytes.load_u16_le(msg, cursor + 6) == 2
+            assert std.bytes.load_u32_le(msg, cursor + 8) == 177 && std.bytes.load_u32_le(msg, cursor + 12) == 7
+            cursor = cursor + std.bytes.load_u32_le(msg, cursor).to_u64()
+        }
+        assert cursor == msg.len()
+        req.set(28, 1)
+        assert (try route_response(links, req, 7, "")).is_err()
+        req.set(28, 0)
+        for change in [16u16, 17u16, 20u16, 21u16, 24u16, 25u16, 32u16, 33u16, 88u16, 89u16, 92u16, 95u16] {
+            req.put_u16_le(4, change)
+            let denied = route_response(links, req, 7, "")?
+            assert denied.len() == 44 && std.bytes.load_u16_le(denied, 4) == 2
+            assert std.bytes.load_u32_le(denied, 16) == 0xffffffff
+        }
+    }
+}
+
+test "route counters preserve wide bytes with either extended mask and reject incomplete samples" {
+    provide { Linux } {
+        let link = RouteLink { index: 1, hardware: 772, flags: 9, mtu: 65536, local: true, ipv6: true }
+        let links: Vec<RouteLink> = [link]
+        let counters = "eth0: 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1\nlo: 4294967299 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n"
+        let req = std.bytes.Bytes.zeroed(32)
+        req.put_u32_le(0, 32)
+        req.put_u16_le(4, 18)
+        req.put_u16_le(6, 1)
+        req.put_u32_le(20, 1)
+        let msg = route_response(links, req, 7, counters)?
+        assert route_needs_counters(req)
+        let full = route_attribute(msg, 32, 23)?
+        let old = route_attribute(msg, 32, 7)?
+        assert full.len() == 200 && old.len() == 96
+        assert std.bytes.load_u64_le(full, 16) == 4294967299 && std.bytes.load_u32_le(old, 8) == 3
+        assert std.bytes.load_u64_le(full, 0) == 2 && std.bytes.load_u64_le(full, 8) == 10
+        assert std.bytes.load_u64_le(full, 22 * 8) == 16 && std.bytes.load_u64_le(full, 23 * 8) == 0
+        let short = route_response(links, req, 7, "lo: 1 2 3")?
+        assert std.bytes.load_u16_le(short, 4) == 2 && std.bytes.load_u32_le(short, 16) == 0xfffffffb
+        route_number(mut req, 29, 8)
+        req.put_u32_le(0, 40)
+        let masked = route_response(links, req, 7, counters)?
+        assert route_needs_counters(req)
+        assert std.bytes.load_u16_le(masked, 4) == 16
+        assert route_attribute(masked, 32, 23)?.len() == 200 && route_attribute(masked, 32, 7)?.len() == 96
+    }
+}

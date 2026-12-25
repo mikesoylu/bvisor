@@ -1,0 +1,237 @@
+namespace bvisor
+
+const MAX_EXTENTS: u64 = 4096
+
+@derive(std.Json, Copy)
+struct MemoryExtent { start: u64, end: u64 }
+
+// tmpfs also backs unnamed files. Require a memfd name, a link count
+// of zero, and a successful F_GET_SEALS on the guest's actual handle.
+fn memory_name(f: FileImage) -> str fails { Error } {
+    ensure(f.path.starts_with("/memfd:") && f.path.ends_with(" (deleted)") && !has_nul(f.path) &&
+        f.path.len() >= 17 && f.path.len() <= 266, "invalid memfd name")?
+    f.path[7..f.path.len() - 10].clone()
+}
+
+fn memory_valid(f: FileImage) fails { Error } {
+    let _ = memory_name(f)?
+    ensure(f.backing.is_none() && (f.flags & 0x88c03) == f.flags && (f.flags & 3) != 3 &&
+        f.offset <= 0x7fffffffffffffff && f.mode <= 1023 && f.seals <= 63 && f.nanos < 1000000000 &&
+        f.size <= MAX_PAGES_BYTES, "invalid memfd metadata")?
+    let owns = f.alias < 0 && f.reopen < 0
+    let bytes = if owns { f.size } else { 0u64 }
+    if f.extents is .Some(spans) {
+        ensure(owns && spans.len() <= MAX_EXTENTS, "invalid memfd data ranges")?
+        let pos = 0u64
+        bytes = 0
+        for span in spans {
+            ensure(span.start >= pos && span.start < span.end && span.end <= f.size &&
+                span.start % 4096 == 0 && (span.end == f.size || span.end % 4096 == 0),
+                "invalid memfd data range")?
+            bytes = bytes + (span.end - span.start)
+            pos = span.end
+        }
+    }
+    ensure(f.bytes == bytes, "invalid memfd payload length")?
+}
+
+fn memory_descriptions(entries: Vec<FileImage>) -> bool {
+    for f in entries {
+        if f.kind == "memfd" && (f.reopen >= 0 || (f.flags & 3) != 2) { return true }
+    }
+    false
+}
+
+fn validate_memory_source(f: FileImage, entries: Vec<FileImage>) fails { Error } {
+    for p in entries {
+        if p.fd >= f.fd { break }
+        if p.device != f.device || p.inode != f.inode { continue }
+        // A second open always points straight to the object carrying
+        // the bytes. Its position, access mode and status flags can differ.
+        ensure(f.reopen == p.fd && p.alias < 0 && p.reopen < 0 && p.kind == "memfd" && !p.transient &&
+            p.mode == f.mode && p.seals == f.seals && p.path == f.path && p.size == f.size &&
+            p.seconds == f.seconds && p.nanos == f.nanos, "inconsistent memfd identity")?
+        return
+    }
+    ensure(f.reopen == -1, "missing memfd source")?
+}
+
+// A later chmod can block a fresh open for SEEK_DATA. Never borrow a
+// guest cursor, even temporarily. With positional reads every nonzero
+// page is data. If those pages cannot explain all allocated blocks,
+// an allocated all-zero page could be mistaken for a hole. Refuse it.
+priv fn scan_restricted_memory(mut f: FileImage, fd: i32, blocks: u64, mut buffers: std.bytes.Bytes,
+    mut budget: u64) needs { Linux } fails { Error, std.os.Errno } {
+    ensure(f.size <= budget, "sparse memfd scan limit exceeded")?
+    budget = budget - f.size
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let zero = std.bytes.Bytes.zeroed(4096)
+    let spans = Vec.new<MemoryExtent>()
+    let pos = 0u64
+    let pages = 0u64
+    while pos < f.size {
+        let n = std.num.min(buf.len(), f.size - pos)
+        let got = 0u64
+        while got < n {
+            let read = Linux.pread(fd, mut buf.slice_mut(got, n), (pos + got).to_i64())?
+            ensure(read > 0, "memfd changed while reading sparse data")?
+            got = got + read.to_u64()
+        }
+        let i = 0u64
+        while i < n {
+            let end = std.num.min(i + 4096, n)
+            let part = buf.view_range(i, end)
+            if Linux.compare(part, zero, part.len()) != 0 {
+                pages = pages + 1
+                let count = spans.len()
+                if count > 0 && spans[count - 1].end == pos + i { spans[count - 1].end = pos + end }
+                else {
+                    ensure(count < MAX_EXTENTS, "too many memfd data ranges")?
+                    spans.push(MemoryExtent { start: pos + i, end: pos + end })
+                }
+                ensure(part.len() <= MAX_FD_BYTES - buffers.len(), "descriptor payloads exceed 64 MiB")?
+                buffers.push_bytes(part)
+                f.bytes = f.bytes + part.len()
+            }
+            i = end
+        }
+        pos = pos + n
+    }
+    ensure(pages * 8 == blocks && stat_words(fd)?[8] == blocks, "cannot identify sparse memfd holes")?
+    f.extents = .Some(spans)
+}
+
+fn capture_memory(mut f: FileImage, t: Task, node: i32, st: [u64], mut buffers: std.bytes.Bytes, mut budget: u64)
+    needs { Linux } fails { Error, std.os.Errno } {
+    ensure(st[2] == 0 && fs_type(node)? == 0x01021994, "expected anonymous shmem")?
+    let fd = Linux.get_task_fd(438, t.pidfd.to_i64(), f.fd.to_i64(), 0)?.to_i32()
+    defer close(fd)
+    f.kind = "memfd"
+    f.seals = Linux.fcntl(fd, 1034, 0)?.to_u32()
+    f.mode = st[3] & 4095
+    if f.alias >= 0 || f.reopen >= 0 { return }
+    ensure(f.size <= MAX_PAGES_BYTES, "memfd exceeds 1 GiB")?
+    // A write-only description cannot be read with pread. Open a reader
+    // on the pinned anonymous file only, leaving its guest cursor intact.
+    let reader = if (f.flags & 3) == 1 && f.size > 0 { open("/proc/self/fd/$fd", 0, 0)? } else { fd }
+    defer { if reader != fd { close(reader) } }
+    if f.size >= 1048576 && st[8] * 512 < f.size {
+        // SEEK_DATA/HOLE changes the cursor. Scan through an independent
+        // description so cancellation and --leave-running retain offsets.
+        let scan = if reader != fd { reader } else { open("/proc/self/fd/$fd", 0, 0) ?? -1 }
+        if scan >= 0 {
+            defer { if scan != reader { close(scan) } }
+            let spans = Vec.new<MemoryExtent>()
+            let pos = 0u64
+            while pos < f.size {
+                let start = try { Linux.seek(scan, pos.to_i64(), 3)?.to_u64() } catch {
+                    std.os.Errno { code: 6 } => break,
+                    _ => ?,
+                }
+                let end = Linux.seek(scan, start.to_i64(), 4)?.to_u64()
+                ensure(start >= pos && start < end && end <= f.size && spans.len() < MAX_EXTENTS, "invalid memfd data ranges")?
+                spans.push(MemoryExtent { start, end })
+                save_range(reader, start, end - start, mut buffers)?
+                f.bytes = f.bytes + (end - start)
+                pos = end
+            }
+            f.extents = .Some(spans)
+            return
+        }
+        scan_restricted_memory(mut f, reader, st[8], mut buffers, mut budget)?
+        return
+    }
+    save_contents(reader, mut f, mut buffers)?
+}
+
+priv fn create_memory(f: FileImage, data: [u8]) needs { Linux } fails { std.os.Errno, Error } {
+    let noexec = (f.seals & 32) != 0 && (f.mode & 73) == 0
+    let fd = provide { std.mem.Arena } {
+        Linux.memfd(cstr(memory_name(f)?)?, if noexec { 11 } else { 3 })?
+    }
+    defer { if fd != f.fd { close(fd) } }
+    if f.extents is .Some(spans) {
+        let _ = Linux.truncate(fd, f.size.to_i64())?
+        let pos = 0u64
+        for span in spans {
+            let end = pos + (span.end - span.start)
+            let _ = Linux.seek(fd, span.start.to_i64(), 0)?
+            write_all(fd, data[pos..end])?
+            pos = end
+        }
+    } else { write_all(fd, data)? }
+    install_descriptor(fd, f.fd)?
+}
+
+// Called inside the pivoted, confined, single-threaded loader. Source
+// names are decimal numbers of freshly created memfds. Verify the procfs
+// directory and the link target before opening with the saved access.
+priv fn reopen_memory(source: i32, f: FileImage) -> i32 needs { Linux } fails { std.os.Errno, Error } {
+    let dir = open("/proc/self/fd", O_PATH | DIRECTORY | NOFOLLOW, 0)?
+    defer close(dir)
+    ensure(fs_type(dir)? == 0x9fa0, "memfd restore requires procfs")?
+    let st = stat_words(source)?
+    provide { std.mem.Arena } {
+        let name = cstr("$source")?
+        let pin = Linux.openat(dir, name, O_PATH | CLOEXEC, 0)?
+        defer close(pin)
+        let before = stat_words(pin)?
+        ensure(st[0] == before[0] && st[1] == before[1] && before[2] == 0, "unexpected memfd link")?
+        let fd = Linux.openat(dir, name, CLOEXEC | (f.flags & 3).to_i32(), 0)?
+        errdefer close(fd)
+        let after = stat_words(fd)?
+        ensure(st[0] == after[0] && st[1] == after[1], "memfd link changed")?
+        fd
+    }
+}
+
+priv fn position_memory(fd: i32, f: FileImage) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.seek(fd, f.offset.to_i64(), 0)?
+    let _ = Linux.fcntl(fd, 4, f.flags.to_i32())?
+}
+
+fn restore_memory(f: FileImage, data: [u8], entries: Vec<FileImage>) needs { Linux } fails { std.os.Errno, Error } {
+    create_memory(f, data)?
+    let fd = f.fd
+    // Rebuild each open before applying final permissions. The owner
+    // may have changed the mode or sealed the file after opening it.
+    for other in entries {
+        if other.reopen != fd { continue }
+        let file = reopen_memory(fd, other)?
+        defer { if file != other.fd { close(file) } }
+        position_memory(file, other)?
+        install_descriptor(file, other.fd)?
+    }
+    let first = if (f.flags & 3) == 2 { fd } else { reopen_memory(fd, f)? }
+    defer { if first != fd { close(first) } }
+    let _ = Linux.chmod(fd, f.mode.to_u32())?
+    let _ = Linux.stamp(280, fd.to_i64(), c"", [0, 1073741822, f.seconds, f.nanos], 0x1000)?
+    let _ = Linux.fcntl(fd, 1033, f.seals.to_i32())?
+    ensure(Linux.fcntl(fd, 1034, 0)?.to_u32() == f.seals, "cannot restore memfd seals")?
+    position_memory(first, f)?
+    if first != fd { install_descriptor(first, fd)? }
+}
+
+test "independent memfd opens require one primary image and distinct open descriptions" {
+    let a = FileImage { fd: 3, kind: "memfd", path: "/memfd:test (deleted)", offset: 12,
+        flags: 2, mode: 384, device: 1, inode: 72, size: 4, seconds: 0, nanos: 0, bytes: 4 }
+    let b = a.clone()
+    b.fd = 4
+    b.reopen = 3
+    b.flags = 0
+    b.offset = 1
+    b.bytes = 0
+    let c = b.clone()
+    c.fd = 5
+    c.reopen = -1
+    c.alias = 4
+    let t = TaskImage { cwd: "/", umask: 0, entries: [a, b, c] }
+    validate_task_image(t)?
+    assert memory_descriptions(t.entries) && descriptor_bytes(t)? == 4
+    t.entries[2].alias = 3
+    assert (try validate_task_image(t)).is_err()
+    t.entries[2].alias = 4
+    t.entries[1].reopen = -1
+    t.entries[1].bytes = 4
+    assert (try validate_task_image(t)).is_err()
+}

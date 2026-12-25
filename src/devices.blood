@@ -1,0 +1,329 @@
+namespace bvisor
+
+// Six fixed device binds and the two classes on private devpts. Ordinary
+// filesystems are mounted nodev and the guest cannot create device nodes.
+// A grant can never introduce a host device that isn't already supplied.
+fn default_device_names() -> Vec<str> {
+    ["null", "zero", "random", "urandom", "full", "tty"]
+}
+
+fn default_device_ids() -> Vec<(u32, u32)> {
+    [(1, 3), (1, 5), (1, 8), (1, 9), (1, 7), (5, 0), (5, 2)]
+}
+
+@derive(std.Json)
+struct GuestDevice {
+    path: str
+    r#type: str
+    major: Option<u32> = .None
+    minor: Option<u32> = .None
+    fileMode: Option<u32> = .None
+    uid: Option<u32> = .None
+    gid: Option<u32> = .None
+    // Internal only. OCI input rejects this key in validate_devices.
+    bind_attrs: u64 = 0
+}
+
+// Only return slots backed by a fixed, verified source. ptmx and slave
+// numbers refer to the private devpts instance and cannot be aliased.
+fn GuestDevice.slot(d: GuestDevice) -> Option<u64> {
+    if d.r#type != "c" && d.r#type != "u" { return .None }
+    let major = d.major ?? { return .None }
+    let minor = d.minor ?? { return .None }
+    let ids = default_device_ids()
+    for i in 0..default_device_names().len() {
+        if ids[i].0 == major && ids[i].1 == minor { return .Some(i) }
+    }
+    .None
+}
+
+fn device_overlap(a: str, b: str) -> bool {
+    in_layer(a, b) || in_layer(b, a)
+}
+
+fn validate_device_mount(c: Config) fails { Error } {
+    if c.linux.devices.is_empty() && !c.process.terminal { return }
+    let private = false
+    for m in c.mounts {
+        let path = std.path.normalize(m.destination)
+        if path == "/dev" {
+            ensure(!private && m.destination == "/dev" && m.r#type == "tmpfs", "expected a single tmpfs on /dev")?
+            private = true
+        } else if c.process.terminal {
+            ensure(!device_overlap(path, "/dev/console"), "mount conflicts with the console")?
+        }
+    }
+    ensure(private, "declared devices and terminals require a tmpfs on /dev")?
+    if c.process.terminal {
+        for mask in c.linux.maskedPaths {
+            ensure(!device_overlap(std.path.normalize(mask), "/dev/console"), "mask conflicts with the console")?
+        }
+    }
+}
+
+fn validate_devices(c: Config, nodes: std.json.Cursor) fails { Error, std.json.Bad } {
+    let list = c.linux.devices
+    ensure(list.len() <= 128, "too many device paths")?
+    let it = nodes
+    let count = 0u64
+    while it.next_elem()? is .Some(item) {
+        check_keys(item, ["path", "type", "major", "minor", "fileMode", "uid", "gid"])?
+        count = count + 1
+    }
+    ensure(count == list.len(), "inconsistent device list")?
+    validate_device_layout(c)?
+}
+
+fn validate_device_layout(c: Config) fails { Error } {
+    let list = c.linux.devices
+    ensure(list.len() <= 128, "too many device paths")?
+    let names = default_device_names()
+    let reserved: Vec<str> = ["fd", "stdin", "stdout", "stderr", "pts", "ptmx", "shm", "mqueue", "console"]
+    for i in 0..list.len() {
+        let d = list[i]
+        let path = d.path
+        ensure(path.starts_with("/dev/") && absolute(path) && path.len() < 4096 &&
+            path == std.path.normalize(path), "invalid device path")?
+        let parts = path.split("/")
+        ensure(parts.len() >= 3 && !parts[parts.len() - 1].is_empty(), "missing device name")?
+        for part in parts { ensure(part.len() <= 255, "device name too long")? }
+        ensure(!reserved.contains(parts[2]), "reserved device path: $path")?
+        ensure((d.fileMode ?? 0) <= 511, "unsupported device permissions")?
+        if d.bind_attrs != 0 {
+            ensure(d.r#type == "c" && d.uid.is_none() && d.gid.is_none() && d.fileMode.is_none() &&
+                d.bind_attrs <= 15 && (d.bind_attrs & (NOSUID | NOEXEC)) == (NOSUID | NOEXEC),
+                "invalid bound device attributes")?
+        }
+        if d.r#type == "p" {
+            ensure(!names.contains(parts[2]), "cannot replace a standard device")?
+            ensure((d.uid ?? c.process.user.uid) == c.process.user.uid &&
+                (d.gid ?? c.process.user.gid) == c.process.user.gid, "unmapped FIFO owner")?
+        } else {
+            let n = d.slot() ?? { fail Error { message: "unsupported device: $path" } }
+            ensure(!names.contains(parts[2]) || path == "/dev/${names[n]}", "conflicting standard device: $path")?
+        }
+        for j in 0..i { ensure(!device_overlap(path, list[j].path), "conflicting device paths")? }
+        for m in c.mounts {
+            if m.destination != "/dev" {
+                ensure(!device_overlap(path, std.path.normalize(m.destination)), "device path conflicts with a mount")?
+            }
+        }
+        for mask in c.linux.maskedPaths {
+            ensure(!device_overlap(path, std.path.normalize(mask)), "device path conflicts with a mask")?
+        }
+    }
+}
+
+fn device_selector(doc: std.json.Cursor) -> u32 fails { Error, std.json.Bad } {
+    check_keys(doc, ["allow", "type", "major", "minor", "access"])?
+    let kind = doc.str_or("type", "a")?
+    ensure(kind == "a" || kind == "c" || kind == "b", "invalid device type")?
+    let major = doc.opt_u64("major")?
+    let minor = doc.opt_u64("minor")?
+    ensure(kind != "a" || (major.is_none() && minor.is_none()), "all-device rule must omit major and minor")?
+    let ma = major ?? 4096
+    let mi = minor ?? 1048576
+    ensure((major.is_none() || ma < 4096) && (minor.is_none() || mi < 1048576), "invalid device number")?
+    if kind == "b" { return 0 }
+    let bits = 0u32
+    let ids = default_device_ids()
+    for i in 0..ids.len() {
+        if major.is_some() && ma != ids[i].0.to_u64() { continue }
+        if minor.is_some() && mi != ids[i].1.to_u64() { continue }
+        bits = bits | (1u32 << i.to_u32())
+    }
+    if major.is_none() || ma == 136 {
+        ensure(minor.is_none(), "individual PTY slave restrictions are unavailable")?
+        bits = bits | 128
+    }
+    ensure(ma < 137 || ma > 143, "individual PTY major restrictions are unavailable")?
+    bits
+}
+
+// The low byte always denotes the devices allowed to open in at least
+// one direction. Keep symmetric policies identical to earlier images.
+// Bits 8..15 mark read-only devices and 16..23 mark write-only devices.
+fn pack_device_access(read: u32, write: u32) -> u32 {
+    let different = read ^ write
+    read | write | ((different & read) << 8) | ((different & write) << 16)
+}
+
+fn read_devices(access: u32) -> u32 { access & (255 ^ ((access >> 16) & 255)) }
+fn write_devices(access: u32) -> u32 { access & (255 ^ ((access >> 8) & 255)) }
+
+fn paired_terminals(mask: u32) -> bool {
+    (mask & 192) == 0 || (mask & 192) == 192
+}
+
+fn valid_device_access(access: u32) -> bool {
+    let read = read_devices(access)
+    let write = write_devices(access)
+    paired_terminals(read) && paired_terminals(write) && pack_device_access(read, write) == access
+}
+
+test "device access records preserve separate grants and reject ambiguous masks" {
+    let access = device_access(std.json.Cursor.new(r#"[{"allow":false},{"allow":true,"type":"c","major":1,"access":"r"},{"allow":false,"type":"c","major":1,"minor":3,"access":"r"},{"allow":true,"type":"c","major":1,"minor":3,"access":"w"}]"#))?
+    assert read_devices(access) == 30 && write_devices(access) == 1
+    assert (access & 255) == 31 && valid_device_access(access)
+    for wrong in [0x100u32, 0x10000, 0x10101, 0x10000ff, 128, 64, 0x40ff] {
+        assert !valid_device_access(wrong)
+    }
+    assert pack_device_access(255, 255) == 255
+    assert pack_device_access(0, 0) == 0
+}
+
+fn device_access(doc: std.json.Cursor) -> u32 fails { Error, std.json.Bad } {
+    let it = doc
+    let read = 255u32
+    let write = 255u32
+    let count = 0u64
+    while it.next_elem()? is .Some(rule) {
+        count = count + 1
+        ensure(count <= 256, "too many device rules")?
+        let select = device_selector(rule)?
+        let enable = rule.field("allow")?.as_bool()?
+        let rights = rule.str_or("access", "rwm")?
+        ensure(!rights.is_empty(), "empty device access")?
+        let seen = 0u32
+        for c in std.bytes.of_str(rights) {
+            let bit = match c {
+                114 => 1u32, 119 => 2u32, 109 => 4u32,
+                _ => fail Error { message: "unknown device access" },
+            }
+            ensure((seen & bit) == 0, "duplicate device access")?
+            seen = seen | bit
+        }
+        if (seen & 1) != 0 { read = if enable { read | select } else { read & (255 ^ select) } }
+        if (seen & 2) != 0 { write = if enable { write | select } else { write & (255 ^ select) } }
+    }
+    ensure(paired_terminals(read) && paired_terminals(write), "ptmx and slave device permissions must match")?
+    pack_device_access(read, write)
+}
+
+fn terminal_options(mut m: Mount, access: u32, gid: u32) fails { Error } {
+    if m.r#type != "devpts" || ((access & 192) != 0 && !m.options.contains("nodev")) { return }
+    // In a fresh nodev devpts instance no guest can open the master
+    // and create a slave. gid controls only the owner of new slaves.
+    // Do not substitute a mapped GID for an unmapped one.
+    let options = Vec.new<str>()
+    for opt in m.options {
+        if opt.starts_with("gid=") {
+            let requested = number(opt[4..opt.len()])?
+            ensure(requested < 0xffffffff, "invalid slave gid")?
+            if requested != gid.to_u64() { continue }
+        }
+        options.push(opt.clone())
+    }
+    if !options.contains("nodev") { options.push("nodev") }
+    m.options = options
+}
+
+fn GuestDevice.check_metadata(d: GuestDevice, words: [u64]) fails { std.os.Errno } {
+    let mode = (words[3] & 0xfff).to_u32()
+    let uid = (words[3] >> 32).to_u32()
+    let gid = (words[4] & 0xffffffff).to_u32()
+    if (d.fileMode ?? mode) != mode || (d.uid ?? uid) != uid || (d.gid ?? gid) != gid {
+        fail std.os.Errno { code: 22 }
+    }
+}
+
+// This runs immediately after mounting a fresh tmpfs over /dev. Pin
+// every parent and create the FIFO before the guest can modify the tree.
+fn make_fifo(root: str, d: GuestDevice) needs { Linux } fails { std.os.Errno } {
+    let parent = std.path.parent(d.path) ?? { fail std.os.Errno { code: 22 } }
+    let dir = target(root, parent, false)?
+    defer close(dir)
+    let parts = d.path.split("/")
+    let old = Linux.mask(0)
+    defer restore_umask(old)
+    provide { std.mem.Arena } {
+        let name = cstr(parts[parts.len() - 1])?
+        let _ = Linux.mknodat(dir, name, 0x1000 | (d.fileMode ?? 438), 0)?
+        let fd = Linux.openat(dir, name, O_PATH | NOFOLLOW | CLOEXEC, 0)?
+        defer close(fd)
+        let words = stat_words(fd)?
+        if (words[3] & 0xf000) != 0x1000 { fail std.os.Errno { code: 22 } }
+        d.check_metadata(words)?
+    }
+}
+
+fn standard_device(words: [u64], slot: u64) -> bool {
+    let ids = default_device_ids()
+    let expected = (ids[slot].0.to_u64() << 8) | ids[slot].1.to_u64()
+    (words[3] & 0xf000) == 0x2000 && words[5] == expected
+}
+
+fn bind_device(root: str, path: str, slot: u64, access: u32, node: Option<GuestDevice>)
+    needs { Linux } fails { std.os.Errno } {
+    let names = default_device_names()
+    let src = open("/dev/${names[slot]}", O_PATH | NOFOLLOW | CLOEXEC, 0)?
+    defer close(src)
+    let words = stat_words(src)?
+    if !standard_device(words, slot) { fail std.os.Errno { code: 19 } }
+    if node is .Some(d) { d.check_metadata(words)? }
+    let dst = target(root, path, true)?
+    defer close(dst)
+    mount("/proc/self/fd/$src", "/proc/self/fd/$dst", "", BIND, "")?
+    let attrs = if node is .Some(d) { d.bind_attrs } else { 0u64 }
+    if (access & (1u32 << slot.to_u32())) == 0 { attrs = attrs | NODEV }
+    if attrs != 0 { restrict_target(root, path, attrs, false)? }
+}
+
+fn device_nodes(root: str, p: Platform) needs { Linux } fails { std.os.Errno } {
+    let names = default_device_names()
+    for i in 0..names.len() {
+        let path = "/dev/${names[i]}"
+        let requested: Option<GuestDevice> = .None
+        for d in p.devices {
+            if d.path == path { requested = .Some(d.clone()) }
+        }
+        bind_device(root, path, i, p.device_access, requested)?
+    }
+    for d in p.devices {
+        if d.r#type == "p" {
+            make_fifo(root, d)?
+        } else {
+            let slot = d.slot() ?? { fail std.os.Errno { code: 19 } }
+            if d.path != "/dev/${names[slot]}" {
+                bind_device(root, d.path, slot, p.device_access, .Some(d.clone()))?
+            }
+        }
+    }
+}
+
+test "OCI device declarations cannot replace or introduce device identities" {
+    let head = r#"{"ociVersion":"1.2.1","root":{"path":"/"},"mounts":[{"destination":"/dev","type":"tmpfs"}],"linux":{"devices":["#
+    let alias = r#"{"path":"/dev/discard","type":"u","major":1,"minor":3}"#
+    let tail = "]}}"
+    let c = parse_config("$head$alias$tail")?
+    assert c.linux.devices[0].slot() == .Some(0)
+    for invalid in [r#"{"path":"/dev/file","type":"p","type":"c","major":1,"minor":3}"#,
+        r#"{"type":"p","path":"/dev/pipe","uid":-1}"#,
+        r#"{"type":"c","path":"/dev/tty","major":1,"minor":3}"#,
+        r#"{"type":"u","path":"/dev/master","major":5,"minor":2}"#,
+        r#"{"type":"p","path":"/dev/fd/9"}"#,
+        r#"{"type":"p","path":"/dev/file"}],"devices":["#,
+        r#"{"type":"c","path":"/dev/aux","major":4294967297,"minor":3}"#] {
+        let bad: Option<Config> = try parse_config("$head$invalid$tail")
+        assert bad.is_none()
+    }
+}
+
+test "OCI device selectors are ordered and do not grant additional nodes" {
+    assert device_access(std.json.Cursor.new("[]"))? == 255
+    assert device_access(std.json.Cursor.new(r#"[{"allow":false,"access":"rwm"}]"#))? == 0
+    assert device_access(std.json.Cursor.new(r#"[{"allow":false},{"allow":true,"type":"c","major":1,"access":"rw"},{"allow":false,"type":"c","major":1,"minor":3},{"allow":true,"type":"b","major":8}]"#))? == 30
+    assert device_access(std.json.Cursor.new(r#"[{"allow":false,"access":"m"},{"allow":false,"type":"c","major":1,"access":"r"},{"allow":true,"type":"c","major":1,"access":"r"}]"#))? == 255
+    for invalid in [r#"[{"allow":false,"access":"rr"}]"#,
+        r#"[{"allow":false,"type":"c","major":136,"minor":1}]"#, r#"[{"allow":false,"type":"c","major":5}]"#,
+        r#"[{"allow":true,"type":"q"}]"#, r#"[{"allow":true,"major":0}]"#, r#"[{"allow":false,"access":""}]"#,
+        r#"[{"type":"a"}]"#, r#"[{"allow":true,"minor":-1,"type":"c"}]"#,
+        r#"[{"allow":true,"allow":false}]"#, r#"[{"allow":false,"access":"m","access":"rwm"}]"#] {
+        let result: Option<u32> = try device_access(std.json.Cursor.new(invalid))
+        assert result.is_none()
+    }
+    let late: Option<Limits> = try parse_limits(std.json.Cursor.new(r#"{"devices":[]}"#))
+    assert late.is_none()
+    let duplicate: Option<Limits> = try resources(r#"{"linux":{"resources":{"devices":[],"devices":[{"allow":false}]}}}"#)
+    assert duplicate.is_none()
+}

@@ -1,0 +1,139 @@
+namespace bvisor
+
+fn socket_output(mut pins: SubmissionPins, r: Request, ptr: u64, data: [u8]) needs { Linux } fails { std.os.Errno } {
+    if data.is_empty() { return }
+    let code = pins.output(r, ptr, data)
+    if code != 0 { fail std.os.Errno { code: code.to_i32() } }
+}
+
+fn socket_sized(mut pins: SubmissionPins, r: Request, ptr: u64, capacity: u64, size_ptr: u64, value: [u8])
+    needs { Linux } fails { std.os.Errno } {
+    if capacity > 0x7fffffff { fail std.os.Errno { code: 22 } }
+    let size = std.bytes.Bytes.new()
+    size.push_u32_le(value.len().to_u32())
+    socket_output(mut pins, r, ptr, value[0..std.num.min(capacity, value.len())])?
+    socket_output(mut pins, r, size_ptr, size)?
+}
+
+// Rebuild each amd64 cmsghdr with its actual copied length. Count
+// CMSG_SPACE in the returned size, leaving alignment bytes untouched.
+@derive(Copy)
+struct ControlBuffer {
+    ptr: u64
+    capacity: u64
+    used: u64 = 0
+    flags: u32 = 0
+}
+
+fn ControlBuffer.append(mut dest: ControlBuffer, mut pins: SubmissionPins, r: Request,
+    level: u32, kind: u32, body: [u8]) needs { Linux } fails { std.os.Errno } {
+    let at = dest.used
+    let data = dest.encode(level, kind, body)?
+    if !data.is_empty() { socket_output(mut pins, r, dest.ptr + at, data)? }
+}
+
+priv fn ControlBuffer.encode(mut dest: ControlBuffer, level: u32, kind: u32, body: [u8])
+    -> std.bytes.Bytes fails { std.os.Errno } {
+    let available = dest.capacity - dest.used
+    if dest.ptr == 0 || available < 16 { dest.flags = 8; return std.bytes.Bytes.new() } // MSG_CTRUNC
+    if dest.ptr >= 0x8000000000000000 { fail std.os.Errno { code: 14 } }
+    let length = 16 + body.len()
+    let copied = std.num.min(available, length)
+    let record = std.bytes.Bytes.with_capacity(copied)
+    record.push_u64_le(copied)
+    record.push_u32_le(level)
+    record.push_u32_le(kind)
+    record.push_bytes(body[0..copied - 16])
+    dest.used = dest.used + std.num.min(available, (length + 7) & 0xfffffffffffffff8)
+    if copied < length { dest.flags = 8 }
+    record
+}
+
+// The only supported ancillary record on a TCP stream is a 32-bit
+// queue hint. Leave alignment bytes untouched, including on truncation.
+fn ControlBuffer.tcp(mut dest: ControlBuffer, mut out: DatagramOutput, source: [u8]) fails { std.os.Errno } {
+    if source.len() != 24 || std.bytes.load_u64_le(source, 0) != 20 ||
+        std.bytes.load_u32_le(source, 8) != 6 || std.bytes.load_u32_le(source, 12) != 36 {
+        fail std.os.Errno { code: 5 }
+    }
+    let data = dest.encode(6, 36, source[16..20])?
+    out.record(dest.ptr, data)
+}
+
+test "TCP ancillary output accepts only the queue hint and leaves padding alone" {
+    let hdr = std.bytes.Bytes.zeroed(24)
+    hdr.put_u64_le(0, 20)
+    hdr.put_u32_le(8, 6)
+    hdr.put_u32_le(12, 36)
+    hdr.put_u32_le(16, 13)
+    let out = DatagramOutput {}
+    let c = ControlBuffer { ptr: 1024, capacity: 23 }
+    c.tcp(mut out, hdr)?
+    assert c.used == 23 && c.flags == 0 && out.metadata.len() == 20
+    assert std.bytes.load_u32_le(out.metadata, 16) == 13
+    hdr.put_u32_le(12, 37)
+    assert (try c.tcp(mut out, hdr)).is_err()
+}
+
+// Only addresses, interface indices, TTL, hop limit and traffic class
+// from the private network. Never forward unrecognized control data.
+priv fn udp_record(level: u32, kind: u32, size: u64) -> bool {
+    if level == 0 {
+        return (kind == 8 && size == 12) || (kind == 2 && size == 4) || (kind == 1 && size == 1) ||
+            (kind == 20 && size == 16)
+    }
+    level == 41 && ((kind == 50 && size == 20) || ((kind == 52 || kind == 67) && size == 4) ||
+        (kind == 74 && size == 28))
+}
+
+// A sock_extended_err and its fixed-size offender address. Only local
+// and ICMP reports from a verified private UDP socket are eligible.
+priv fn udp_extended_error(level: u32, kind: u32, data: [u8]) -> bool {
+    let v6 = level == 41 && kind == 25 && data.len() == 44
+    if !v6 && !(level == 0 && kind == 11 && data.len() == 32) { return false }
+    let family = std.bytes.load_u16_le(data, 16)
+    (data[4] == 1 || data[4] == 2 || (v6 && data[4] == 3)) &&
+        (family == 0 || family == (if v6 { 10 } else { 2 }))
+}
+
+fn ControlBuffer.udp(mut dest: ControlBuffer, mut out: DatagramOutput, source: [u8], errors: bool)
+    fails { std.os.Errno } {
+    let at = 0u64
+    while at < source.len() {
+        if source.len() - at < 16 { fail std.os.Errno { code: 5 } }
+        let len = std.bytes.load_u64_le(source, at)
+        if len < 16 || len > source.len() - at { fail std.os.Errno { code: 5 } }
+        let level = std.bytes.load_u32_le(source, at + 8)
+        let kind = std.bytes.load_u32_le(source, at + 12)
+        if udp_record(level, kind, len - 16) ||
+            (errors && udp_extended_error(level, kind, source[at + 16..at + len])) {
+            let offset = dest.used
+            let data = dest.encode(level, kind, source[at + 16..at + len])?
+            if !data.is_empty() { out.record(dest.ptr + offset, data) }
+        } else { dest.flags = 8 }
+        at = at + ((len + 7) & 0xfffffffffffffff8)
+    }
+}
+
+test "UDP ancillary allowlist checks level, selector and exact payload size" {
+    let report = std.bytes.Bytes.zeroed(44)
+    report.set(4, 3)
+    report.put_u16_le(16, 10)
+    assert udp_extended_error(41, 25, report)
+    assert !udp_extended_error(41, 25, report.view_range(0, 43))
+    assert !udp_extended_error(0, 11, report.view_range(0, 32))
+    report.set(4, 2)
+    report.put_u16_le(16, 2)
+    assert udp_extended_error(0, 11, report.view_range(0, 32))
+    assert !udp_extended_error(41, 25, report)
+    report.set(4, 5)
+    assert !udp_extended_error(0, 11, report.view_range(0, 32))
+    for record in [(0u32, 8u32, 12u64), (0, 2, 4), (0, 1, 1), (0, 20, 16), (41, 50, 20),
+        (41, 52, 4), (41, 67, 4), (41, 74, 28)] {
+        assert udp_record(record.0, record.1, record.2)
+        assert !udp_record(record.0, record.1, record.2 - 1)
+        assert !udp_record(record.0, record.1, record.2 + 1)
+        assert !udp_record(1, record.1, record.2)
+    }
+    assert !udp_record(1, 1, 4) && !udp_record(1, 2, 12) && !udp_record(0, 11, 48)
+}

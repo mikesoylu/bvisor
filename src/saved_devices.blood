@@ -1,0 +1,115 @@
+namespace bvisor
+
+// Save the access mode and status flags of stateless memory devices.
+// A controlling terminal is process state and cannot be reopened here.
+priv fn memory_device_slot(rdev: u64) -> Option<u64> {
+    match rdev {
+        0x103 => .Some(0),
+        0x105 => .Some(1),
+        0x108 => .Some(2),
+        0x109 => .Some(3),
+        0x107 => .Some(4),
+        _ => .None,
+    }
+}
+
+fn validate_saved_device(f: FileImage) fails { Error } {
+    let allowed = if (f.flags & 0x200000) != 0 { 0x2a0000u64 } else { 0xa8c03u64 }
+    ensure(memory_device_slot(f.mode).is_some() && f.offset == 0 && (f.flags & allowed) == f.flags &&
+        (f.flags & 3) != 3 && f.path.starts_with("/dev/") && absolute(f.path) &&
+        f.path == std.path.normalize(f.path) && f.inode != 0 && f.size == 0 && f.bytes == 0 &&
+        f.backing.is_none() && f.capacity == 0 && f.counter == 0 && !f.semaphore, "invalid saved device")?
+}
+
+fn capture_device(mut f: FileImage, root: i32, st: [u64]) -> bool needs { Linux } fails { Error, std.os.Errno } {
+    let slot = memory_device_slot(st[5]) ?? { return false }
+    f.kind = "device"
+    f.mode = st[5]
+    validate_saved_device(f)?
+    // Require the same inode at the canonical guest path. A detached
+    // mount or a symlink in a component cannot substitute a new device.
+    let pin = saved_node(root, f.path)?
+    defer close(pin)
+    let actual = stat_words(pin)?
+    ensure(standard_device(actual, slot) && actual[0] == f.device && actual[1] == f.inode,
+        "checkpoint device identity changed")?
+    true
+}
+
+fn image_device_count(task: TaskImage) -> u64 {
+    let count = 0u64
+    for f in task.entries { if f.kind == "device" { count = count + 1 } }
+    count
+}
+
+// The image may name only a device granted by the saved policy. Restore
+// also compares that policy to the launch bundle before staging any fd.
+fn check_image_devices(task: TaskImage, spec: RestoreSpec) fails { Error } {
+    let names = default_device_names()
+    let private = for m in spec.mounts {
+        if m.destination == "/dev" && m.kind == "tmpfs" { break true }
+    } else { false }
+    ensure(private, "device checkpoint requires private /dev")?
+    for f in task.entries {
+        if f.kind != "device" { continue }
+        let slot = memory_device_slot(f.mode) ?? { fail Error { message: "invalid device number" } }
+        let granted = f.path == "/dev/${names[slot]}"
+        for d in spec.devices {
+            if d.path == f.path { granted = d.slot() == .Some(slot) && (d.bind_attrs & NODEV) == 0 }
+        }
+        let bit = 1u32 << slot.to_u32()
+        let path_only = (f.flags & 0x200000) != 0
+        let read = path_only || (f.flags & 3) == 1 || (read_devices(spec.device_access) & bit) != 0
+        let write = path_only || (f.flags & 3) == 0 || (write_devices(spec.device_access) & bit) != 0
+        ensure(granted && (spec.device_access & bit) != 0 && read && write,
+            "missing device permission in checkpoint")?
+    }
+}
+
+fn restore_device(f: FileImage) needs { Linux } fails { Error, std.os.Errno } {
+    let slot = memory_device_slot(f.mode) ?? { fail Error { message: "invalid checkpoint device" } }
+    provide { std.mem.Arena } {
+        let path = cstr(f.path)?
+        let pin = Linux.open_in(437, -100, path, [0x280000, 0, 6], 24)?.to_i32()
+        let expected = {
+            defer close(pin)
+            stat_words(pin)?
+        }
+        ensure(standard_device(expected, slot), "unexpected device in guest root")?
+        let fd = Linux.open_in(437, -100, path, [f.flags | 0x80000, 0, 6], 24)?.to_i32()
+        defer { if fd != f.fd { close(fd) } }
+        let st = stat_words(fd)?
+        ensure(standard_device(st, slot) && st[0] == expected[0] && st[1] == expected[1],
+            "guest device changed on open")?
+        install_descriptor(fd, f.fd)?
+    }
+}
+
+test "device image permissions, type and status flags are validated separately" {
+    let f = FileImage { fd: 3, kind: "device", path: "/dev/zero", mode: 0x105, flags: 0x88802,
+        device: 2, inode: 3, offset: 0, size: 0, seconds: 0, nanos: 0 }
+    let t = TaskImage { entries: [f], cwd: "/", umask: 18 }
+    let policy = restore_spec(parse_config(spec(["/init"], "/"))?)
+    validate_saved_device(t.entries[0])?
+    check_image_devices(t, policy)?
+    policy.device_access = 253
+    assert (try check_image_devices(t, policy)).is_err()
+    policy.device_access = pack_device_access(2, 0)
+    assert (try check_image_devices(t, policy)).is_err()
+    t.entries[0].flags = 0
+    check_image_devices(t, policy)?
+    policy.device_access = pack_device_access(0, 2)
+    assert (try check_image_devices(t, policy)).is_err()
+    t.entries[0].flags = 1
+    check_image_devices(t, policy)?
+    t.entries[0].flags = 0x200000
+    check_image_devices(t, policy)?
+    policy.device_access = 255
+    t.entries[0].path = "/dev/null"
+    assert (try check_image_devices(t, policy)).is_err()
+    t.entries[0].flags = 0x240
+    assert (try validate_saved_device(t.entries[0])).is_err()
+    t.entries[0].mode = 0x500
+    t.entries[0].flags = 0
+    assert (try validate_saved_device(t.entries[0])).is_err()
+}

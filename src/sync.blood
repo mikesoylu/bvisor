@@ -1,0 +1,109 @@
+namespace bvisor
+
+// There is no pending disk writeback for tmpfs or the volatile
+// OverlayFS upper layers. Scope sync to this guest's mounted trees.
+// Neither syscall ever issues a host sync or syncfs.
+struct SyncDomain {
+    memory_only: bool = false
+    temporary: Set<u64> = Set.new<u64>()
+    overlays: Set<u64> = Set.new<u64>()
+}
+
+fn volatile_tree(o: Options, c: Config) -> bool {
+    if c.hooks.any() || !o.targets.is_empty() { return false }
+    let empty = o.command == "sandboxexec" || (o.command == "bwrap" && o.wrap.root.is_empty())
+    if !empty && !c.root.readonly && !o.overlay { return false }
+    for i in 0..c.mounts.len() {
+        if o.shim_shm is .Some(slot) && slot == i { continue }
+        let m = c.mounts[i]
+        match m.r#type {
+            "bind" => if !m.read_only() && !private_volume(o, m) { return false },
+            "proc" | "sysfs" | "tmpfs" | "devpts" | "mqueue" | "cgroup" | "cgroup2" | "dir" => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+// Identify actual private superblocks. A writable bind can itself be
+// on a host overlay or tmpfs, so a filesystem type alone is insufficient.
+fn note_volatile(mut domain: SyncDomain, fd: i32) needs { Linux } fails { std.os.Errno } {
+    let words = mount_info(fd)?
+    if words[0] == 0x01021994 { let _ = domain.temporary.insert(stat_words(fd)?[0]) }
+    // OverlayFS can assign different st_dev values to regular files
+    // and directories. Use its f_fsid only for the in-memory tree.
+    if domain.memory_only && words[0] == 0x794c7630 && words[7] != 0 {
+        let _ = domain.overlays.insert(words[7])
+    }
+}
+
+fn sync_domain(root: str, o: Options, c: Config, mounts: Map<str, PinnedMount>) -> SyncDomain
+    needs { Linux } fails { std.os.Errno } {
+    let domain = SyncDomain { memory_only: volatile_tree(o, c) }
+    if o.shim_shm.is_some() {
+        let dir = std.path.parent(root) ?? { fail std.os.Errno { code: 22 } }
+        let fd = open("$dir/pod-shm", O_PATH | DIRECTORY | NOFOLLOW, 0)?
+        defer close(fd)
+        note_volatile(mut domain, fd)?
+    }
+    let empty = o.command == "sandboxexec" || (o.command == "bwrap" && o.wrap.root.is_empty())
+    if empty || (o.overlay && c.root.path != "/") {
+        let fd = open(root, O_PATH | DIRECTORY | NOFOLLOW, 0)?
+        defer close(fd)
+        note_volatile(mut domain, fd)?
+    }
+    for path in mounts.keys_view() {
+        let m = mounts.get_view(path) ?? { continue }
+        note_volatile(mut domain, m.fd)?
+        if m.kind == "volume" && domain.memory_only {
+            let base = open(root, O_PATH | DIRECTORY | NOFOLLOW, 0)?
+            defer close(base)
+            let fd = saved_node(base, path) ?? { continue }
+            defer close(fd)
+            note_volatile(mut domain, fd)?
+        }
+    }
+    domain
+}
+
+fn private_memory_file(domain: SyncDomain, fd: i32, st: [u64], kind: u64) -> bool needs { Linux } {
+    if kind != 0x01021994 { return false }
+    if domain.temporary.contains(st[0]) { return true }
+    // A sealed or sealable anonymous shmem file has no mounted
+    // destination. Reading its seals distinguishes it from a pipe.
+    st[2] == 0 && (st[3] & 0xf000) == 0x8000 && (Linux.fcntl(fd, 1034, 0) ?? -1) >= 0
+}
+
+fn sync_call(domain: SyncDomain, r: Request) needs { Linux } fails { std.os.Errno } {
+    if r.nr == 162 {
+        r.respond(0, if domain.memory_only { 0 } else { 1 })
+        return
+    }
+    let fd = r.held_file()?
+    defer close(fd)
+    let st = stat_words(fd)?
+    let info = mount_info(fd)?
+    let ok = private_memory_file(domain, fd, st, info[0]) ||
+        (info[0] == 0x794c7630 && domain.overlays.contains(info[7]))
+    if !ok && domain.memory_only { ok = (info[10] & 1) != 0 && !kernel_filesystem(info[0]) }
+    if r.valid() { r.respond(0, if ok { 0 } else { 1 }) }
+}
+
+test "sync has no persistent mount target" {
+    let o = Options { root: "/state" }
+    let c = Config { ociVersion: "1.1.0", process: Process { args: ["/cmd"] }, root: Root { path: "/bundle" } }
+    assert !volatile_tree(o, c)
+    c.root.readonly = true
+    c.mounts.push(Mount { destination: "/tmp", r#type: "tmpfs" })
+    assert volatile_tree(o, c)
+    c.mounts.push(Mount { destination: "/output", r#type: "bind", source: "/host" })
+    assert !volatile_tree(o, c)
+    c.mounts[1].options.push("ro")
+    assert volatile_tree(o, c)
+    c.mounts[1].options = ["rw"]
+    o.overlay = true
+    o.overlay_all = true
+    assert volatile_tree(o, c)
+    o.targets.push(3)
+    assert !volatile_tree(o, c)
+}

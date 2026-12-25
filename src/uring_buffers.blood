@@ -1,0 +1,206 @@
+namespace bvisor
+
+// Track virtual ranges, never ask the host to pin guest pages. The maps
+// handle is an address-space lifetime check. Transfers always use the
+// active notification's memory accessors, even for an unchanged slot.
+const RING_BUFFERS: u64 = 256
+const RING_BUFFER_BYTES: u64 = 64 * 1024 * 1024
+
+// An inherited ring still has its files, completions and slot tables,
+// but no longer authorizes use of the previous program's virtual ranges.
+// Preserve the slots for explicit unregister, including resource tags.
+fn detach_ring_memory(mut rings: Vec<IoRing>, group: i32) needs { Linux } {
+    for q in mut rings {
+        if q.creator == group {
+            close(q.creator_maps)
+            q.creator_maps = -1
+            q.creator = 0
+        }
+        if q.buffers.owner == group {
+            close(q.buffers.maps)
+            q.buffers.maps = -1
+            q.buffers.owner = 0
+        }
+        if q.user_buffers.owner == group {
+            close(q.user_buffers.maps)
+            q.user_buffers.maps = -1
+            q.user_buffers.owner = 0
+        }
+    }
+}
+
+@derive(Copy, std.Json)
+struct FixedBuffer {
+    address: u64
+    size: u64
+    tag: u64 = 0
+}
+
+struct BufferTable {
+    owner: i32 = 0
+    maps: i32 = -1
+    slots: Vec<FixedBuffer> = []
+}
+
+fn FixedBuffer.check(b: FixedBuffer) fails { std.os.Errno } {
+    if b.address == 0 && b.size == 0 {
+        if b.tag != 0 { fail std.os.Errno { code: 22 } }
+        return
+    }
+    if b.address == 0 || b.size == 0 || b.size > 0x40000000 { fail std.os.Errno { code: 14 } }
+    if b.address > 0xffffffffffffffff - b.size - 4095 { fail std.os.Errno { code: 75 } }
+    if b.address >= 0x8000000000000000 - b.size { fail std.os.Errno { code: 14 } }
+}
+
+fn FixedBuffer.contains(b: FixedBuffer, address: u64, length: u64) -> bool {
+    b.size != 0 && address >= b.address && length <= b.size && address - b.address <= b.size - length
+}
+
+fn FixedBuffer.accessible(b: FixedBuffer, maps: i32) -> bool needs { Linux } {
+    b.address == 0 || mapped_region(maps, b.address, b.size, 3)
+}
+
+fn buffer_owner(owner: i32, maps: i32, r: Request) -> bool needs { Linux } {
+    maps >= 0 && (r.tid.to_i32() == owner || request_group(r) == owner) && live_space(maps) && r.valid()
+}
+
+fn BufferTable.current(table: BufferTable, r: Request) -> bool needs { Linux } {
+    buffer_owner(table.owner, table.maps, r)
+}
+
+// Prepare all fixed ranges in an entire chain before performing its first
+// file operation. The owner check is valid only within this one enter.
+fn BufferTable.prepare(table: BufferTable, r: Request, mut checked: bool, data: [u8]) -> u32 needs { Linux } {
+    let slot = std.bytes.load_u16_le(data, 40).to_u64()
+    if slot >= table.slots.len() ||
+        !table.slots[slot].contains(std.bytes.load_u64_le(data, 16), std.bytes.load_u32_le(data, 24).to_u64()) {
+        return 14
+    }
+    if !checked {
+        if !table.current(r) { return 14 }
+        checked = true
+    }
+    0
+}
+
+fn buffer_bytes(slots: Vec<FixedBuffer>) -> u64 {
+    let bytes = 0u64
+    for b in slots { bytes = bytes + b.size }
+    bytes
+}
+
+fn stage_buffers(r: Request, maps: i32, span: FileRange, old: Vec<FixedBuffer>)
+    -> Vec<FixedBuffer> needs { Linux } fails { std.os.Errno } {
+    if span.count == 0 || span.count > RING_BUFFERS { fail std.os.Errno { code: 22 } }
+    let data = if span.sparse { std.bytes.Bytes.zeroed(span.count * 16) } else { r.input(span.address, span.count * 16)? }
+    let tags = if span.tags == 0 { std.bytes.Bytes.zeroed(span.count * 8) } else { r.input(span.tags, span.count * 8)? }
+    let next = Vec.new<FixedBuffer>()
+    let bytes = buffer_bytes(old)
+    for i in 0..span.count {
+        let b = FixedBuffer { address: std.bytes.load_u64_le(data, i * 16),
+            size: std.bytes.load_u64_le(data, i * 16 + 8), tag: std.bytes.load_u64_le(tags, i * 8) }
+        if !old.is_empty() { bytes = bytes - old[span.start + i].size }
+        try {
+            b.check()?
+            if b.size > RING_BUFFER_BYTES - bytes { fail std.os.Errno { code: 12 } }
+            if !b.accessible(maps) { fail std.os.Errno { code: 14 } }
+            bytes = bytes + b.size
+            next.push(b)
+        } catch {
+            std.os.Errno { code } => {
+                if old.is_empty() || next.is_empty() { fail std.os.Errno { code } }
+                break
+            },
+        }
+    }
+    next
+}
+
+fn register_buffers(mut q: IoRing, r: Request, span: FileRange) needs { Linux } fails { std.os.Errno } {
+    if !span.sparse && span.address == 0 { fail std.os.Errno { code: 14 } }
+    if !q.buffers.slots.is_empty() { fail std.os.Errno { code: 16 } }
+    let owner = request_group(r)
+    if owner <= 0 { fail std.os.Errno { code: 3 } }
+    let maps = if owner == q.creator && live_space(q.creator_maps) {
+        Linux.fcntl(q.creator_maps, 1030, 3)?
+    } else { open("/proc/${r.tid}/maps", CLOEXEC, 0)? }
+    errdefer close(maps)
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let slots = stage_buffers(r, maps, span, [])?
+    if !r.complete(0, 0) { close(maps); return }
+    q.buffers = BufferTable { owner, maps, slots }
+}
+
+// Linux 6.12 copies the whole slot table and allocates fresh resource
+// tags. Keep an independent reference to the registering address space
+// so updates, unregister and close on either ring cannot affect its peer.
+fn clone_buffers(mut rings: Vec<IoRing>, dest: u64, indices: RingIndex, r: Request, count: u64)
+    needs { Linux } fails { std.os.Errno } {
+    if count != 1 || r.c == 0 { fail std.os.Errno { code: 22 } }
+    if !rings[dest].buffers.slots.is_empty() { fail std.os.Errno { code: 16 } }
+    let arg = r.input(r.c, 32)?
+    let flags = std.bytes.load_u32_le(arg, 4)
+    if flags > 1 { fail std.os.Errno { code: 22 } }
+    for i in 8..32 { if arg.byte(i) != 0 { fail std.os.Errno { code: 22 } } }
+    let src = r
+    src.a = std.bytes.load_u32_le(arg, 0).to_u64()
+    let pin = if flags == 0 { src.held_file()? } else { -1i32 }
+    defer close(pin)
+    let id = if pin < 0 { indices.identity(src)? } else {
+        let st = stat_words(pin)?
+        (st[0], st[1])
+    }
+    let source = for i in 0..rings.len() {
+        if rings[i].device == id.0 && rings[i].inode == id.1 { break i }
+    } else { fail std.os.Errno { code: 95 } }
+    let creator = rings[dest].creator
+    if creator == 0 || creator != rings[source].creator ||
+        !live_space(rings[source].creator_maps) || !live_space(rings[dest].creator_maps) {
+        fail std.os.Errno { code: 22 }
+    }
+    if rings[source].buffers.slots.is_empty() { fail std.os.Errno { code: 6 } }
+    if !rings[source].buffers.current(r) { fail std.os.Errno { code: 22 } }
+    let owner = rings[source].buffers.owner
+    if owner != creator { fail std.os.Errno { code: 22 } }
+    let slots = rings[source].buffers.slots.clone()
+    for b in mut slots { b.tag = 0 }
+    let maps = Linux.fcntl(rings[source].buffers.maps, 1030, 3)?
+    if !r.complete(0, 0) { close(maps); return }
+    rings[dest].buffers = BufferTable { owner, maps, slots }
+}
+
+fn update_buffers(mut q: IoRing, r: Request, span: FileRange, channel: i32) needs { Linux } fails { std.os.Errno } {
+    check_update(q.buffers.slots.len(), span)?
+    if !q.buffers.current(r) { fail std.os.Errno { code: 14 } }
+    let header = ring_load(q.file, 0, CQE_BASE)?
+    let head = std.bytes.load_u32_le(header, 64).to_u64()
+    let previous = q.tail
+    let next = stage_buffers(r, q.buffers.maps, span, q.buffers.slots)?
+    if !r.complete(next.len(), 0) { return }
+    let retired = Vec.new<u64>()
+    for i in 0..next.len() {
+        let tag = q.buffers.slots[span.start + i].tag
+        if tag != 0 { retired.push(tag) }
+        q.buffers.slots[span.start + i] = next[i]
+    }
+    for tag in retired { ring_publish(mut q, head, tag, 0, true)? }
+    if previous != q.tail { ring_notify(mut q, header, previous, channel)? }
+}
+
+test "registered buffers cannot wrap or include holes" {
+    let b = FixedBuffer { address: 8192, size: 16384 }
+    b.check()?
+    assert b.contains(8192, 16384) && b.contains(24575, 1) && b.contains(24576, 0)
+    assert !b.contains(8191, 1) && !b.contains(24576, 1) && !b.contains(8193, 16384)
+    assert !b.contains(0xfffffffffffffffe, 8) && !b.contains(8192, 0xffffffffffffffff)
+    let hole = FixedBuffer { address: 0, size: 0 }
+    hole.check()?
+    assert !hole.contains(0, 0)
+    hole.tag = 1
+    assert (try hole.check()).is_err()
+    b.address = 0xfffffffffffff000
+    assert (try b.check()).is_err()
+    b.address = 1
+    b.size = 0x40000001
+    assert (try b.check()).is_err()
+}

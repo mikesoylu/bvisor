@@ -1,0 +1,92 @@
+namespace bvisor
+
+// IORING_RECV_MULTISHOT. With MSG_DONTWAIT, an empty socket
+// terminates the request with EAGAIN. No user address survives enter.
+fn multishot_receive(data: [u8]) -> bool { (data[0] == 27 || data[0] == 10) && (data[2] & 2) != 0 }
+
+fn prepare_multishot_receive(data: [u8], chained: bool) -> u32 {
+    let mode = std.bytes.load_u16_le(data, 2)
+    let flags = std.bytes.load_u32_le(data, 28)
+    let supported = if data[0] == 27 { 19u16 } else { 3u16 }
+    if (mode & supported) != mode || (flags & 256) != 0 || (data[1] & SQ_BUFFER_SELECT) == 0 ||
+        std.bytes.load_u16_le(data, 42) != 0 || (data[0] == 27 && std.bytes.load_u32_le(data, 24) != 0) { return 22 }
+    if chained || data[1] != SQ_BUFFER_SELECT || (flags & 64) == 0 { return 95 }
+    prepare_datagram(data)
+}
+
+// The input msghdr supplies capacities. All output, including the
+// io_uring_recvmsg_out header, goes into the selected buffer. Ignore
+// the template's data, address and control pointers for output.
+priv fn receive_embedded(mut pins: SubmissionPins, r: Request, mut q: IoRing, fd: i32, dest: SelectedBuffer,
+    template: DatagramHeader, flags: u32, scratch: DatagramScratch) -> FileResult needs { Linux } fails { std.os.Errno } {
+    let prefix = 16 + template.capacity + template.control.capacity
+    if prefix > dest.size || dest.address >= 0x8000000000000000 { fail std.os.Errno { code: 14 } }
+    let control = ControlBuffer { ptr: dest.address + 16 + template.capacity, capacity: template.control.capacity }
+    let msg = DatagramHeader { address: 0, peer: if template.capacity == 0 { 0 } else { dest.address + 16 },
+        capacity: template.capacity, control, transfer: AioTransfer { offset: 0, write: false } }
+    let payload = dest
+    payload.address = dest.address + prefix
+    payload.size = dest.size - prefix
+    let result = receive_message(mut pins, r, fd, msg, flags, .Some(payload), dest.address, scratch)?
+    let used = prefix + result.1
+    FileResult { value: used, flags: q.commit_buffer(mut pins, r, dest, used)?, short: result.0.value == 0 }
+}
+
+// Reserve a final completion before publishing MORE, including any
+// intervening counted timer. If only one slot remains, terminate on the
+// current packet. Never dequeue a datagram with nowhere to report it.
+fn receive_many(mut out: InlineCompletions, mut pins: SubmissionPins, r: Request, mut q: IoRing,
+    head: u64, data: [u8], msg: Option<DatagramHeader>, channel: i32) -> FileResult needs { Linux } fails { std.os.Errno } {
+    let socket = hold_transfer(mut pins, r, mut q, data, channel)?
+    let fd = socket.fd
+    defer { if !socket.tcp { close(fd) } }
+    if socket.tcp { check_stream_operation(fd, data, false)? }
+    poll_transfer_first(fd, data, false)?
+    let id = std.bytes.load_u16_le(data, 40)
+    let tag = std.bytes.load_u64_le(data, 32)
+    let flags = std.bytes.load_u32_le(data, 28)
+    let scratch = datagram_scratch(AIO_TRANSFER)?
+    defer Linux.free(scratch.base)
+    for i in 0..32 {
+        if ring_distance(q.tail, head) + out.records.len() / cqe_size(q.setup) >= q.capacity {
+            fail std.os.Errno { code: 75 }
+        }
+        // Linux uses the template iovec length on the first shot only.
+        let limit = if msg is .Some(h) && i == 0 { h.transfer.size } else { 0u64 }
+        let done = if bundled(data) && socket.tcp {
+            let hint = if i == 0 { 0u64 } else { stream_hint(fd, true) }
+            stream_bundle(mut pins, r, mut q, fd, id, if hint > 1 { hint } else { 0 }, flags, true, scratch)?
+        } else if bundled(data) {
+            receive_bundle(mut pins, r, mut q, fd, id, 0, flags, .Multi, scratch)?
+        } else {
+            let dest = q.choose_buffer(r, id, limit)?
+            if dest.address == 0 { fail std.os.Errno { code: 105 } }
+            if socket.tcp { stream_shot(mut pins, r, fd, mut q, dest, flags, msg, scratch)? }
+            else if msg is .Some(h) { receive_embedded(mut pins, r, mut q, fd, dest, h, flags, scratch)? }
+            else { receive_packet(mut pins, r, mut q, fd, dest, true, flags, scratch)? }
+        }
+        if done.value == 0 || done.short || i == 31 || !out.pair_room(q, head) { return done }
+        out.publish(mut q, head, tag, done.value, done.flags | 2)?
+        // TCP provides a definite in-queue hint. With MSG_DONTWAIT,
+        // draining the stream ends in EAGAIN before a new selection.
+        if socket.tcp && (done.flags & 4) == 0 { fail std.os.Errno { code: 11 } }
+    }
+    fail std.os.Errno { code: 5 }
+}
+
+test "multishot datagrams require buffer selection and an independent nonblocking receive" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.set(0, 27)
+    data.set(2, 2)
+    assert ring_prepare(.None, data, false) == 22
+    data.set(1, SQ_BUFFER_SELECT)
+    assert ring_prepare(.None, data, false) == 95
+    data.put_u32_le(28, 64)
+    assert ring_prepare(.None, data, false) == 0
+    assert ring_prepare(.None, data, true) == 95
+    for pos in [3u64, 8, 24, 29, 42, 44] {
+        data.set(pos, 1)
+        assert ring_prepare(.None, data, false) == 22
+        data.set(pos, 0)
+    }
+}

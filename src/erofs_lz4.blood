@@ -1,0 +1,94 @@
+namespace bvisor
+
+// Decode an independent LZ4 block. The caller has already bounded the
+// physical cluster and the exact logical length. Extension bytes can
+// never grow an allocation or select a destination outside this extent.
+const EROFS_ENCODED_MAX: u64 = 1048576
+const EROFS_DECODED_MAX: u64 = 12582912
+
+priv fn lz4_length(src: [u8], mut pos: u64, initial: u64) -> u64 fails { std.os.Errno } {
+    if initial < 15 { return initial }
+    let length = initial
+    loop {
+        erofs_require(pos < src.len())?
+        let extra = src[pos].to_u64()
+        pos = pos + 1
+        length = length + extra
+        if extra < 255 { return length }
+    }
+}
+
+// With 0padding the first block starts with zeros and the last literal
+// ends exactly at the physical boundary. Older images pad at the end.
+// A deduplicated reference may use only a prefix. Produce that prefix
+// directly, then check the remaining encoded lengths without retaining
+// the suffix. Older end-padded blocks lack a precise compressed length.
+fn lz4_extent(src: [u8], pad: u64, partial: bool, mut dst: [u8]) fails { std.os.Errno } {
+    erofs_require(src.len() <= EROFS_ENCODED_MAX && dst.len() > 0 && dst.len() <= EROFS_DECODED_MAX)?
+    let bound = if partial { EROFS_DECODED_MAX } else { dst.len() }
+    let pos = 0u64
+    let end = std.num.min(src.len(), pad)
+    while pos < end && src[pos] == 0 { pos = pos + 1 }
+    erofs_require(pad == 0 || pos < end)?
+    let written = 0u64
+    loop {
+        erofs_require(pos < src.len())?
+        let token = src[pos]
+        pos = pos + 1
+        let bytes = lz4_length(src, mut pos, (token >> 4).to_u64())?
+        erofs_require(bytes <= src.len() - pos && bytes <= bound - written)?
+        if written < dst.len() {
+            let n = std.num.min(bytes, dst.len() - written)
+            for i in 0..n { dst[written + i] = src[pos + i] }
+        }
+        pos = pos + bytes
+        written = written + bytes
+        if pos == src.len() || (pad == 0 && written >= dst.len()) {
+            erofs_require(written >= dst.len())?
+            return
+        }
+        erofs_require(src.len() - pos >= 2)?
+        let distance = std.bytes.load_u16_le(src, pos).to_u64()
+        pos = pos + 2
+        erofs_require(distance > 0 && distance <= written)?
+        let count = 4 + lz4_length(src, mut pos, (token & 15).to_u64())?
+        erofs_require(count < bound - written)?
+        // Copy forwards to expand runs shorter than the match length.
+        if written < dst.len() {
+            let base = written - distance
+            let n = std.num.min(count, dst.len() - written)
+            for i in 0..n { dst[written + i] = dst[base + i] }
+        }
+        written = written + count
+    }
+}
+
+test "EROFS LZ4 handles overlapping runs and both padding layouts" {
+    let dst = std.bytes.Bytes.zeroed(32)
+    lz4_extent([0, 0, 31, 65, 1, 0, 7, 80, 49, 50, 51, 52, 53], 4096, false, mut dst.slice_mut(0, 32))?
+    assert dst.to_str()? == "AAAAAAAAAAAAAAAAAAAAAAAAAAA12345"
+    lz4_extent([0x50, 104, 101, 108, 108, 111, 0, 0], 0, false, mut dst.slice_mut(0, 5))?
+    assert dst.to_str_range(0, 5)? == "hello"
+    lz4_extent(b"\xf0\0abcdefghijklmno", 4096, false, mut dst.slice_mut(0, 15))?
+    assert dst.to_str_range(0, 15)? == "abcdefghijklmno"
+}
+
+test "EROFS LZ4 rejects invalid lengths, offsets and padding" {
+    let dst = std.bytes.Bytes.zeroed(6)
+    let bad: Vec<Vec<u8>> = [[0, 0], [0xf0, 255], [0x60, 1], [0x10, 65, 0, 0],
+        [0x10, 65, 2, 0], [0x1f, 65, 1, 0, 0], [0x60, 1, 2, 3, 4, 5, 6, 7]]
+    for block in bad {
+        assert (try lz4_extent(block, 4096, false, mut dst.slice_mut(0, 6))).is_err()
+    }
+}
+
+test "EROFS LZ4 shared prefixes can end inside a match or a literal" {
+    let dst = std.bytes.Bytes.zeroed(32)
+    let src = [0u8, 31, 65, 1, 0, 7, 80, 49, 50, 51, 52, 53]
+    lz4_extent(src, 4096, true, mut dst.slice_mut(0, 5))?
+    assert dst.to_str_range(0, 5)? == "AAAAA" && dst.byte(5) == 0
+    lz4_extent(src, 4096, true, mut dst.slice_mut(0, 29))?
+    assert dst.to_str_range(26, 29)? == "A12" && dst.byte(29) == 0
+    assert (try lz4_extent(src, 4096, false, mut dst.slice_mut(0, 29))).is_err()
+    assert (try lz4_extent(src[0..10], 4096, true, mut dst.slice_mut(0, 5))).is_err()
+}

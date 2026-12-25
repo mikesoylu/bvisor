@@ -1,0 +1,200 @@
+namespace bvisor
+
+// Unary ttrpc frames have a 10-byte network-order header followed by
+// protobuf. Keep both sides bounded, including on incomplete requests.
+// https://github.com/containerd/ttrpc/blob/v1.2.7/PROTOCOL.md
+const RPC_LIMIT: u64 = 4194304
+const RPC_HEADER: u64 = 10
+
+struct RpcField {
+    id: u64
+    wire: u64
+    value: u64 = 0
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+struct RpcMessage { fields: Vec<RpcField> = [] }
+
+fn rpc_message(data: [u8]) -> RpcMessage fails { Error } {
+    let msg = RpcMessage {}
+    let pos = 0u64
+    ensure(data.len() <= RPC_LIMIT, "oversized protobuf message")?
+    while pos < data.len() {
+        let key = read_varint(data, mut pos)?
+        let id = key >> 3
+        let wire = key & 7
+        ensure(id > 0 && id <= 0x1fffffff && msg.fields.len() < 1024, "invalid protobuf field")?
+        let f = RpcField { id, wire }
+        let n = read_varint(data, mut pos)?
+        if wire == 0 { f.value = n }
+        else {
+            ensure(wire == 2 && n <= data.len() - pos, "invalid protobuf length or wire type")?
+            f.data.push_bytes(data[pos..pos+n])
+            pos = pos + n
+        }
+        msg.fields.push(f)
+    }
+    msg
+}
+
+fn RpcMessage.only(m: RpcMessage, last: u64) fails { Error } {
+    for f in m.fields { ensure(f.id <= last, "unsupported request field ${f.id}")? }
+}
+
+fn RpcMessage.uint(m: RpcMessage, id: u64) -> u64 fails { Error } {
+    let seen = false
+    let result = 0u64
+    for f in m.fields {
+        if f.id != id { continue }
+        ensure(f.wire == 0 && !seen, "invalid or duplicate integer field $id")?
+        seen = true
+        result = f.value
+    }
+    result
+}
+
+fn RpcMessage.flag(m: RpcMessage, id: u64) -> bool fails { Error } {
+    let value = m.uint(id)?
+    ensure(value <= 1, "invalid boolean field $id")?
+    value == 1
+}
+
+fn RpcMessage.bytes(m: RpcMessage, id: u64) -> std.bytes.Bytes fails { Error } {
+    let seen = false
+    let data = std.bytes.Bytes.new()
+    for f in m.fields {
+        if f.id != id { continue }
+        ensure(f.wire == 2 && !seen, "invalid or duplicate message field $id")?
+        seen = true
+        data.push_bytes(f.data)
+    }
+    data
+}
+
+fn rpc_text(data: [u8]) -> str fails { Error } {
+    let text = std.text.from_utf8_slice(data) ?? { fail Error { message: "non-UTF8 protobuf string" } }
+    ensure(!has_nul(text), "NUL in protobuf string")?
+    text
+}
+
+fn RpcMessage.string(m: RpcMessage, id: u64) -> str fails { Error } { rpc_text(m.bytes(id)?)? }
+
+fn RpcMessage.oci(m: RpcMessage, id: u64, kind: str) -> str fails { Error } {
+    let wrapper = rpc_message(m.bytes(id)?)?
+    wrapper.only(2)?
+    ensure(wrapper.string(1)? == "types.containerd.io/opencontainers/runtime-spec/1/$kind", "expected OCI $kind")?
+    let json = wrapper.string(2)?
+    ensure(!json.is_empty() && json.len() <= 120000, "bad OCI message length")?
+    json
+}
+
+fn rpc_any(name: str, data: [u8]) -> std.bytes.Bytes {
+    let wrapper = std.bytes.Bytes.new()
+    embedded(mut wrapper, 1, name)
+    embedded(mut wrapper, 2, data)
+    wrapper
+}
+
+fn rpc_frame(id: u32, kind: u8, payload: [u8]) -> std.bytes.Bytes {
+    let frame = std.bytes.Bytes.zeroed(RPC_HEADER)
+    frame.put_u32_be(0, payload.len().to_u32())
+    frame.put_u32_be(4, id)
+    frame.set(8, kind)
+    frame.push_bytes(payload)
+    frame
+}
+
+fn rpc_reply(stream: u32, code: u64, message: str, payload: [u8]) -> std.bytes.Bytes {
+    let status = std.bytes.Bytes.new()
+    let result = std.bytes.Bytes.new()
+    if code != 0 {
+        scalar(mut status, 1, code)
+        embedded(mut status, 2, message)
+    }
+    embedded(mut result, 1, status)
+    if code == 0 { embedded(mut result, 2, payload) }
+    rpc_frame(stream, 2, result)
+}
+
+struct RpcInput {
+    fd: i32
+    last: u32 = 0
+    buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(10)
+    have: u64 = 0
+    expires: u64 = 0
+}
+
+fn rpc_header(buf: [u8], kind: u8, last: u32) -> u64 fails { Error } {
+    ensure(buf.len() >= RPC_HEADER && buf[8] == kind && buf[9] == 0, "invalid ttrpc header")?
+    let id = std.bytes.load_u32_be(buf, 4)
+    let n = std.bytes.load_u32_be(buf, 0).to_u64()
+    ensure(id > last && (id & 1) == 1 && n <= RPC_LIMIT, "invalid ttrpc stream or length")?
+    n
+}
+
+fn RpcInput.read(mut input: RpcInput, kind: u8) -> Option<std.bytes.Bytes> needs { Linux, std.sys.Clock }
+    fails { Error, std.os.Errno } {
+    let end = input.buf.len()
+    let n = try { Linux.recv(input.fd, mut input.buf.slice_mut(input.have, end), 0x40)? } catch {
+        std.os.Errno { code: 11 } | std.os.Errno { code: 4 } => return .None,
+        _ => ?,
+    }
+    ensure(n > 0, "ttrpc disconnected")?
+    if input.have == 0 { input.expires = std.sys.Clock.now() + 5000000000 }
+    input.have = input.have + n.to_u64()
+    if input.have < end { return .None }
+    if end == RPC_HEADER {
+        let size = rpc_header(input.buf, kind, input.last)?
+        if size > 0 {
+            input.buf.resize(RPC_HEADER + size, 0)
+            return .None
+        }
+    }
+    input.last = std.bytes.load_u32_be(input.buf, 4)
+    input.have = 0
+    input.expires = 0
+    .Some(std.mem.replace(mut input.buf, std.bytes.Bytes.zeroed(RPC_HEADER)))
+}
+
+// A peer that stops draining its socket cannot stall the server indefinitely.
+fn rpc_send(fd: i32, data: [u8]) -> bool needs { Linux, std.sys.Clock } {
+    if data.len() > RPC_LIMIT + RPC_HEADER { return false }
+    let deadline = std.sys.Clock.now() + 250000000
+    let pos = 0u64
+    while pos < data.len() {
+        let n = try { Linux.send(fd, data[pos..data.len()], 0x4040)? } catch {
+            std.os.Errno { code: 11 } => {
+                let poll = [fd.to_u64() | (4u64 << 32)]
+                if std.sys.Clock.now() >= deadline || (Linux.poll(mut poll, 1, 50) ?? -1) <= 0 { return false }
+                continue
+            },
+            std.os.Errno { .. } => return false,
+        }
+        if n <= 0 { return false }
+        pos = pos + n.to_u64()
+    }
+    true
+}
+
+test "ttrpc framing checks IDs, sizes and duplicate scalar fields" {
+    let payload = std.bytes.Bytes.new()
+    embedded(mut payload, 1, "container")
+    scalar(mut payload, 3, 1234)
+    let msg = rpc_message(payload)?
+    assert msg.string(1)? == "container" && msg.uint(3)? == 1234
+    assert (try msg.uint(1)).is_err()
+    scalar(mut payload, 3, 0)
+    let repeated = rpc_message(payload)?
+    assert (try repeated.uint(3)).is_err()
+    assert (try rpc_message([10, 8, 1])).is_err()
+    assert (try rpc_message([0, 0])).is_err()
+    let frame = rpc_frame(3, 1, payload)
+    assert rpc_header(frame, 1, 1)? == payload.len()
+    assert (try rpc_header(frame, 2, 1)).is_err()
+    assert (try rpc_header(frame, 1, 3)).is_err()
+    frame.put_u32_be(4, 4)
+    assert (try rpc_header(frame, 1, 1)).is_err()
+    frame.put_u32_be(4, 7)
+    frame.put_u32_be(0, 4194305)
+    assert (try rpc_header(frame, 1, 1)).is_err()
+}

@@ -1,0 +1,405 @@
+namespace bvisor
+
+// The remote seccheck sink uses one packet per event on a local Unix
+// socket. Keep its protocol separate from the private JSONL file format.
+// https://github.com/google/gvisor/tree/master/pkg/sentry/seccheck/sinks/remote
+@derive(Copy)
+struct PointContext {
+    time: bool = false
+    thread: bool = false
+    container: bool = false
+    exec: bool = false
+}
+
+struct RemoteSink { path: str, optional: bool }
+
+@derive(Copy)
+struct TraceTarget { fd: i32, dropped: u32 = 0 }
+
+struct RemoteTrace {
+    receivers: u64 = 0
+    calls: Map<u32, PointContext> = Map.new<u32, PointContext>()
+    start: Option<PointContext> = .None
+    exit: Option<PointContext> = .None
+}
+
+priv fn point_context(doc: std.json.Cursor, ignore: bool) -> PointContext fails { Error, std.json.Bad } {
+    let fields = PointContext {}
+    if doc.opt_field("context_fields")? is .Some(items) {
+        while items.next_elem()? is .Some(item) {
+            let name = item.as_str()?
+            match name {
+                "time" => fields.time = true,
+                "container_id" => fields.container = true,
+                "thread_id" => fields.thread = true,
+                "is_exec_session" => fields.exec = true,
+                _ => ensure(ignore, "unsupported context field: $name")?,
+            }
+        }
+    }
+    if doc.opt_field("optional_fields")? is .Some(items) {
+        while items.next_elem()? is .Some(item) {
+            let name = item.as_str()?
+            ensure(ignore, "unsupported optional trace field: $name")?
+        }
+    }
+    fields
+}
+
+fn remote_config(doc: std.json.Cursor) -> (Vec<RemoteSink>, RemoteTrace) fails { Error, std.json.Bad } {
+    check_keys(doc, ["name", "points", "sinks", "ignore_missing", "options"])?
+    ensure(doc.field("name")?.as_str()? == "Default", "expected the Default session")?
+    if doc.opt_field("options")? is .Some(opts) { check_keys(opts, [])? }
+    let ignore = if doc.opt_field("ignore_missing")? is .Some(b) { b.as_bool()? } else { false }
+    let remote = RemoteTrace {}
+    let points = doc.field("points")?
+    while points.next_elem()? is .Some(point) {
+        check_keys(point, ["name", "context_fields", "optional_fields"])?
+        let fields = point_context(point, ignore)?
+        let name = point.field("name")?.as_str()?
+        match name {
+            "container/start" => {
+                ensure(remote.start.is_none(), "duplicate container/start")?
+                remote.start = .Some(fields)
+            },
+            "sentry/task_exit" => {
+                ensure(remote.exit.is_none(), "duplicate sentry/task_exit")?
+                remote.exit = .Some(fields)
+            },
+            _ => {
+                if remote_number(name) is .Some(nr) {
+                    ensure(!remote.calls.contains(nr), "duplicate syscall trace point: $name")?
+                    remote.calls.insert(nr, fields)
+                } else { ensure(ignore, "unsupported pod trace point: $name")? }
+            },
+        }
+    }
+    ensure(ignore || !remote.calls.is_empty() || remote.start.is_some() || remote.exit.is_some(), "missing trace points")?
+    let sinks = doc.field("sinks")?
+    let targets = Vec.new<RemoteSink>()
+    while sinks.next_elem()? is .Some(sink) {
+        ensure(targets.len() < 8, "too many remote trace sinks")?
+        check_keys(sink, ["name", "config", "status", "ignore_setup_error"])?
+        ensure(sink.field("name")?.as_str()? == "remote", "unsupported trace sink")?
+        if sink.opt_field("status")? is .Some(status) {
+            check_keys(status, ["DroppedCount"])?
+            if status.opt_field("DroppedCount")? is .Some(n) { ensure(n.as_u64()? == 0, "nonzero initial drop count")? }
+        }
+        let optional = if sink.opt_field("ignore_setup_error")? is .Some(b) { b.as_bool()? } else { false }
+        let config = sink.field("config")?
+        check_keys(config, ["endpoint"])?
+        let path = config.field("endpoint")?.as_str()?
+        ensure(path.starts_with("/") && path.len() <= 107 && !has_nul(path), "expected a local trace socket path")?
+        for prior in targets { ensure(prior.path != path, "duplicate remote trace endpoint")? }
+        targets.push(RemoteSink { path, optional })
+    }
+    ensure(!targets.is_empty(), "missing remote trace sink")?
+    (targets, remote)
+}
+
+priv fn remote_handshake(data: [u8]) fails { Error } {
+    let pos = 0u64
+    ensure(read_varint(data, mut pos)? == 8, "missing trace protocol version")?
+    ensure(read_varint(data, mut pos)? == 1 && pos == data.len(), "unsupported trace protocol version")?
+}
+
+priv fn trace_socket(path: str) -> i32 needs { Linux } fails { Error, std.os.Errno } {
+    let addr = std.bytes.Bytes.new()
+    addr.push_u16_le(1)
+    addr.push_str(path)
+    addr.push_byte(0)
+    let fd = Linux.socket(1, PACKET | 0x800, 0)?
+    errdefer close(fd)
+    let _ = Linux.connect(fd, addr, addr.len().to_u32())?
+    require_controller(fd)?
+    ensure(Linux.send(fd, [8, 1], 0x4040)? == 2, "remote trace handshake failed")?
+    fd
+}
+
+priv fn trace_handshake(fd: i32, timeout: i32) needs { Linux } fails { Error, std.os.Errno } {
+    ensure(readable(fd, timeout), "remote trace handshake failed")?
+    let data = std.bytes.Bytes.zeroed(16)
+    let n = Linux.recv(fd, mut data.slice_mut(0, 16), 96)?.to_u64()
+    ensure(n <= data.len(), "oversized trace handshake")?
+    remote_handshake(data.view_range(0, n))?
+}
+
+fn prepare_pod_trace(mut o: Options) -> Vec<i32> needs { Linux, std.sys.Fs }
+    fails { Error, std.os.Errno, std.sys.IoError, std.Malformed } {
+    let path = o.pod_init_config.clone()
+    if path.is_empty() { return [] }
+    let text = std.sys.Fs.read_regular_bounded_nofollow(path, 32768)?.to_str()?
+    let doc = std.json.Cursor.new(text)
+    let config = try {
+        check_keys(doc, ["trace_session"])?
+        remote_config(doc.field("trace_session")?)?
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "invalid pod init configuration" },
+        _ => ?,
+    }
+    let fds = trace_sockets(config.0)?
+    if !fds.is_empty() {
+        let remote = config.1
+        remote.receivers = fds.len()
+        o.startup_trace = .Some(remote)
+    }
+    fds
+}
+
+// Receive the connected descriptor only after creating the gated init
+// and all early workers. No worker can keep the endpoint alive after a
+// trace deletion, including between create and start.
+fn install_pod_trace(mut sessions: Vec<TraceSession>, id: str, remote: RemoteTrace, startup: i32)
+    needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
+    send(startup, std.json.encode(Response { output: "trace" }))?
+    let msg = receive_fds(startup, 16)?
+    errdefer close_all(msg.fds)
+    ensure(msg.body == "trace", "missing startup trace descriptors")?
+    remote_sockets(msg.fds, remote.receivers, remote.receivers)?
+    let session = remote_session(id, remote)
+    for fd in msg.fds { session.targets.push(TraceTarget { fd }) }
+    sessions.push(session)
+}
+
+fn remote_session(id: str, remote: RemoteTrace) -> TraceSession {
+    TraceSession { fd: -1, max: 0, stats: TraceStats { container: id.clone(), name: "Default" }, remote: .Some(remote.clone()) }
+}
+
+// Send all version requests first. One slow peer cannot serialize a
+// separate two-second timeout for every sink in the same configuration.
+fn trace_sockets(sinks: Vec<RemoteSink>) -> Vec<i32> needs { Linux } fails { Error, std.os.Errno } {
+    let pending = Vec.new<i32>()
+    defer close_all(pending)
+    let ready = Vec.new<i32>()
+    errdefer close_all(ready)
+    let deadline = ring_clock_now(1)? + 2000000000
+    for sink in sinks {
+        let fd = try { trace_socket(sink.path)? } catch {
+            Error { .. } | std.os.Errno { .. } if sink.optional => -1,
+            _ => ?,
+        }
+        pending.push(fd)
+    }
+    for i in 0..pending.len() {
+        let fd = pending[i]
+        if fd < 0 { continue }
+        let now = ring_clock_now(1)?
+        let ms = if now >= deadline { 0i32 } else { ((deadline - now + 999999) / 1000000).to_i32() }
+        try { trace_handshake(fd, ms)? } catch {
+            Error { .. } | std.os.Errno { .. } if sinks[i].optional => continue,
+            _ => ?,
+        }
+        ready.push(fd)
+        pending[i] = -1
+    }
+    ready
+}
+
+fn remote_sockets(fds: Vec<i32>, required: u64, maximum: u64) needs { Linux } fails { Error, std.os.Errno } {
+    ensure(!fds.is_empty() && fds.len() >= required && fds.len() <= maximum, "wrong trace descriptor count")?
+    for fd in fds {
+        ensure(socket_scalar(fd, 39)? == 1 && socket_scalar(fd, 3)? == 5, "expected a Unix packet trace socket")?
+        require_controller(fd)?
+    }
+}
+
+// Seccheck wire version 1. The 8-byte header precedes one protobuf.
+// A full queue or disconnected receiver drops the point. Keep guest
+// environment, file contents and syscall argument buffers out of it.
+priv fn event_packet(s: TraceSession, tag: u16, fields: PointContext, tid: i32, exec: bool)
+    -> std.bytes.Bytes needs { Linux } {
+    let packet = std.bytes.Bytes.new()
+    packet.push_u16_le(8)
+    packet.push_u16_le(tag)
+    packet.push_u32_le(0) // Filled with the destination's own drop counter.
+    let context = std.bytes.Bytes.new()
+    if fields.time {
+        let now = [0u64, 0u64]
+        if (Linux.realtime(228, 0, mut now) ?? -1) == 0 {
+            scalar(mut context, 1, now[0] * 1000000000 + now[1])
+        }
+    }
+    if fields.thread && tid > 0 { scalar(mut context, 2, tid.to_u64()) }
+    if fields.container { embedded(mut context, 6, s.stats.container) }
+    if fields.exec && exec { scalar(mut context, 11, 1) }
+    embedded(mut packet, 1, context)
+    packet
+}
+
+priv fn emit_packet(mut s: TraceSession, mut packet: std.bytes.Bytes) needs { Linux } {
+    for target in mut s.targets {
+        packet.put_u32_le(4, target.dropped)
+        if packet.len() > 65536 || (Linux.send(target.fd, packet, 0x4040) ?? -1) != packet.len().to_i64() {
+            target.dropped = if target.dropped == 0xffffffff { 0 } else { target.dropped + 1 }
+            s.stats.dropped = s.stats.dropped + 1
+            continue
+        }
+        s.stats.records = s.stats.records + 1
+        s.stats.bytes = s.stats.bytes + packet.len()
+    }
+}
+
+// Typed seccheck enter messages. Encode scalar arguments only. The
+// guest's buffers, path strings and pointer values are never inspected.
+// https://github.com/google/gvisor/blob/master/pkg/sentry/seccheck/points/syscall.proto
+priv fn remote_number(name: str) -> Option<u32> {
+    match name {
+        "syscall/read/enter" => .Some(0),
+        "syscall/write/enter" => .Some(1),
+        "syscall/pread64/enter" => .Some(17),
+        "syscall/pwrite64/enter" => .Some(18),
+        "syscall/socket/enter" => .Some(41),
+        "syscall/pipe/enter" => .Some(22),
+        "syscall/dup/enter" => .Some(32),
+        "syscall/dup2/enter" => .Some(33),
+        "syscall/fork/enter" => .Some(57),
+        "syscall/vfork/enter" => .Some(58),
+        "syscall/inotify_init/enter" => .Some(253),
+        "syscall/timerfd_create/enter" => .Some(283),
+        "syscall/eventfd/enter" => .Some(284),
+        "syscall/eventfd2/enter" => .Some(290),
+        "syscall/dup3/enter" => .Some(292),
+        "syscall/pipe2/enter" => .Some(293),
+        "syscall/inotify_init1/enter" => .Some(294),
+        "syscall/setuid/enter" => .Some(105),
+        "syscall/setgid/enter" => .Some(106),
+        "syscall/setresuid/enter" => .Some(117),
+        "syscall/setresgid/enter" => .Some(119),
+        _ => .None,
+    }
+}
+
+// Only these normally delegated calls can gain a tracing-only rule.
+// The default base filter keeps their ordinary Linux fast path.
+fn trace_bit(nr: u32) -> u32 {
+    match nr {
+        22 => 1, // pipe
+        32 => 2, // dup
+        33 => 4, // dup2
+        57 => 8, // fork
+        58 => 16, // vfork
+        253 => 32, // inotify_init
+        283 => 64, // timerfd_create
+        284 => 128, // eventfd
+        290 => 256, // eventfd2
+        292 => 512, // dup3
+        293 => 1024, // pipe2
+        294 => 2048, // inotify_init1
+        _ => 0,
+    }
+}
+
+fn RemoteTrace.trace_bits(t: RemoteTrace) -> u32 {
+    let bits = 0u32
+    for nr in t.calls.keys_view() { bits = bits | trace_bit(nr) }
+    bits
+}
+
+fn RemoteTrace.needs_io(t: RemoteTrace) -> bool {
+    t.calls.contains(0) || t.calls.contains(1) || t.calls.contains(17) || t.calls.contains(18)
+}
+
+// Protobuf int32 values are sign-extended when encoded as varints.
+priv fn signed_arg(raw: u64) -> u64 {
+    if (raw & 0x80000000) != 0 { raw | 0xffffffff00000000 } else { raw & 0x7fffffff }
+}
+
+fn remote_call(mut s: TraceSession, fields: PointContext, tid: i32, r: Request, exec: bool) needs { Linux } {
+    let tag = match r.nr {
+        0 | 17 => 9u16,
+        1 | 18 => 34u16,
+        41 => 12u16,
+        105 | 106 => 14u16,
+        117 | 119 => 15u16,
+        22 | 293 => 17u16,
+        32 | 33 | 292 => 19u16,
+        284 | 290 => 22u16,
+        283 => 26u16,
+        57 | 58 => 29u16,
+        253 | 294 => 30u16,
+        _ => return,
+    }
+    let packet = event_packet(s, tag, fields, tid, exec)
+    scalar(mut packet, 3, r.nr.to_u64())
+    if tag == 9 || tag == 34 {
+        scalar(mut packet, 4, signed_arg(r.a))
+        scalar(mut packet, 6, r.c)
+        if r.nr == 17 || r.nr == 18 {
+            scalar(mut packet, 7, 1)
+            scalar(mut packet, 8, r.d)
+        }
+    } else if tag == 17 {
+        if r.nr == 293 { scalar(mut packet, 4, r.b & 0xffffffff) }
+    } else if tag == 19 {
+        scalar(mut packet, 4, signed_arg(r.a))
+        if r.nr != 32 { scalar(mut packet, 5, signed_arg(r.b)) }
+        if r.nr == 292 { scalar(mut packet, 7, r.c & 0xffffffff) }
+    } else if tag == 22 {
+        scalar(mut packet, 4, signed_arg(r.a))
+        if r.nr == 290 { scalar(mut packet, 5, r.b & 0xffffffff) }
+    } else if tag == 26 {
+        scalar(mut packet, 4, signed_arg(r.a))
+        scalar(mut packet, 5, signed_arg(r.b))
+    } else if tag == 30 {
+        if r.nr == 294 { scalar(mut packet, 4, signed_arg(r.a)) }
+    } else if tag == 29 {
+        // fork and vfork carry just the context and syscall number.
+    } else if tag == 12 {
+        scalar(mut packet, 4, signed_arg(r.a))
+        scalar(mut packet, 5, signed_arg(r.b))
+        scalar(mut packet, 6, signed_arg(r.c))
+    } else {
+        scalar(mut packet, 4, r.a & 0xffffffff)
+        if tag == 15 {
+            scalar(mut packet, 5, r.b & 0xffffffff)
+            scalar(mut packet, 6, r.c & 0xffffffff)
+        }
+    }
+    emit_packet(mut s, mut packet)
+}
+
+test "remote traces distinguish signed descriptors from unsigned IDs" {
+    assert signed_arg(0xffffffff) == 0xffffffffffffffff
+    assert signed_arg(0x180000000) == 0xffffffff80000000
+    assert signed_arg(0xffffffff00000017) == 23
+    assert remote_number("syscall/socket/enter") == .Some(41)
+    assert remote_number("syscall/socket/exit").is_none()
+}
+
+fn trace_start(mut sessions: Vec<TraceSession>, tid: i32, process: Process) needs { Linux, std.sys.Clock } {
+    task_event(mut sessions, "container/start", tid, 0)
+    for s in mut sessions {
+        let remote = s.remote ?? { continue }
+        let fields = remote.start ?? { continue }
+        let packet = event_packet(s, 1, fields, tid, false)
+        embedded(mut packet, 2, s.stats.container)
+        embedded(mut packet, 3, process.cwd)
+        for arg in process.args {
+            if packet.len() > 65536 { break }
+            embedded(mut packet, 4, arg)
+        }
+        if process.terminal { scalar(mut packet, 6, 1) }
+        emit_packet(mut s, mut packet)
+    }
+}
+
+fn trace_exit(mut sessions: Vec<TraceSession>, tid: i32, code: u8, raw: i32, exec: bool) needs { Linux, std.sys.Clock } {
+    task_event(mut sessions, "sentry/task_exit", tid, code)
+    for s in mut sessions {
+        let remote = s.remote ?? { continue }
+        let fields = remote.exit ?? { continue }
+        let packet = event_packet(s, 5, fields, tid, exec)
+        scalar(mut packet, 2, (raw & 65535).to_u64())
+        emit_packet(mut s, mut packet)
+    }
+}
+
+test "pod traces validate the local protocol before launch" {
+    remote_handshake([8, 1])?
+    assert (try remote_handshake([8, 0])).is_err()
+    assert (try remote_handshake([8, 1, 8, 2])).is_err()
+    let text = r#"{"name":"Default","points":[{"name":"container/start","context_fields":["container_id"]}],"sinks":[{"name":"remote","config":{"endpoint":"/tmp/events"}}]}"#
+    let config = remote_config(std.json.Cursor.new(text))?
+    assert config.0.len() == 1 && config.0[0].path == "/tmp/events" && !config.0[0].optional && config.1.exit.is_none()
+    assert (config.1.start ?? PointContext {}).container
+}

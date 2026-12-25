@@ -1,0 +1,78 @@
+namespace bvisor
+
+// FSETXATTR and FGETXATTR take an ordinary file number, name in addr,
+// and value in addr2. The path-based opcodes remain unsupported.
+fn prepare_attr(data: [u8]) -> u32 {
+    if (data[1] & 1) != 0 { return 9 }
+    let flags = std.bytes.load_u32_le(data, 28)
+    if flags > 3 || (data[0] == 43 && flags != 0) { return 22 }
+    0
+}
+
+// Import names and all set values before the first linked operation,
+// including when an earlier read overlaps one of these buffers.
+fn import_attr(r: Request, data: [u8]) -> ExtendedAttribute needs { Linux } fails { std.os.Errno } {
+    let name = attr_name(r, std.bytes.load_u64_le(data, 16))?
+    let size = std.bytes.load_u32_le(data, 24).to_u64()
+    let value = std.bytes.Bytes.new()
+    if data[0] == 41 && size != 0 {
+        if size > 65536 { fail std.os.Errno { code: 7 } }
+        value = r.input(std.bytes.load_u64_le(data, 8), size)?
+    }
+    ExtendedAttribute { name, value }
+}
+
+fn issue_attr(mut pins: SubmissionPins, r: Request, fd: i32, mut attrs: GuestAttrs, data: [u8],
+    move pair: ExtendedAttribute) -> u64 needs { Linux } fails { std.os.Errno } {
+    let write = data[0] == 41
+    let st = stat_words(fd)?
+    let key = "${st[0]}/${st[1]}"
+    attr_access(fd, st, pair.name, write)?
+    if write {
+        // Never retain the submission's open description as an inode
+        // pin. Doing so could keep a writer or a guest lock alive.
+        let pin = open("/proc/self/fd/$fd", O_PATH, 0)?
+        defer close(pin)
+        let request = r
+        request.e = std.bytes.load_u32_le(data, 28).to_u64()
+        attr_set(mut attrs, request, pin, key, pair, .RingSet)?
+        return 0
+    }
+    let node = attrs.files.get_view(key) ?? { fail std.os.Errno { code: 61 } }
+    let index = attr_index(node, pair.name)
+    if index == ATTR_NAMES { fail std.os.Errno { code: 61 } }
+    let value = node.attributes[index].value.view_of()
+    let size = std.bytes.load_u32_le(data, 24).to_u64()
+    if size != 0 && !value.is_empty() {
+        if value.len() > size { fail std.os.Errno { code: 34 } }
+        let code = pins.output(r, std.bytes.load_u64_le(data, 8), value)
+        if code != 0 { fail std.os.Errno { code: code.to_i32() } }
+    }
+    value.len()
+}
+
+// A bad file number breaks a soft link. Once Linux reaches the xattr
+// operation itself it posts its result without setting REQ_F_FAIL.
+fn ring_attr(mut pins: SubmissionPins, r: Request, files: SyncDomain, mut attrs: GuestAttrs, data: [u8],
+    move pair: ExtendedAttribute) -> FileResult needs { Linux } fails { std.os.Errno } {
+    let fd = pins.hold(r, files, std.bytes.load_u32_le(data, 4))?
+    let result = try { issue_attr(mut pins, r, fd, mut attrs, data, pair)? } catch {
+        std.os.Errno { code } => return FileResult { value: 0x100000000 - code.to_u64(), result_only: true },
+    }
+    FileResult { value: result }
+}
+
+test "attribute ring preparation separates the two flag sets" {
+    let data = std.bytes.Bytes.zeroed(64)
+    for op in [41u8, 43u8] {
+        data.set(0, op)
+        data.set(1, SQ_LINK | 1)
+        assert ring_prepare(.None, data, true) == 9
+        data.set(1, SQ_LINK)
+        for flags in 0..5 {
+            data.put_u32_le(28, flags.to_u32())
+            let allowed = flags == 0 || (op == 41 && flags < 4)
+            assert ring_prepare(.None, data, true) == (if allowed { 0u32 } else { 22u32 })
+        }
+    }
+}

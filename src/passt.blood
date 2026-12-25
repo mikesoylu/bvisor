@@ -1,0 +1,241 @@
+namespace bvisor
+
+// passt is an opt-in host application. The runtime only invokes the
+// same pinned executable for the version check and the real connection.
+struct Passt {
+    pid: i32 = -1
+    fd: i32 = -1
+    local: Set<u32> = Set.new<u32>()
+}
+
+priv fn decimal_byte(c: u8) -> bool { c >= 48 && c <= 57 }
+
+priv fn passt_date(token: str) -> u32 {
+    for pos in 0..token.len() {
+        if token.len() - pos < 8 { break }
+        if (pos != 0 && decimal_byte(token.byte(pos - 1))) || token.byte(pos) != 50 || token.byte(pos + 1) != 48 { continue }
+        let at = pos
+        let date = 0u32
+        for i in 0..8 {
+            if at == token.len() { return 0 }
+            if (i == 4 || i == 6) && (token.byte(at) == 46 || token.byte(at) == 95) { at = at + 1 }
+            if at == token.len() || !decimal_byte(token.byte(at)) { return 0 }
+            date = date * 10 + token.byte(at).to_u32() - 48
+            at = at + 1
+        }
+        if at < token.len() && decimal_byte(token.byte(at)) { return 0 }
+        let month = (date / 100) % 100
+        let day = date % 100
+        let days = match month {
+            2 => if (date / 10000) % 4 == 0 { 29u32 } else { 28u32 },
+            4 | 6 | 9 | 11 => 30u32,
+            _ => 31u32,
+        }
+        if month < 1 || month > 12 || day == 0 || day > days { return 0 }
+        return date
+    }
+    0
+}
+
+fn supported_passt(text: str) -> bool {
+    for line in text.lines() {
+        let fields = line.trim().split(" ")
+        if fields.len() >= 2 && fields[0] == "passt" {
+            for part in fields {
+                if part.is_empty() || part == "passt" { continue }
+                return passt_date(part) >= 20240726
+            }
+        }
+    }
+    false
+}
+
+// Host IPv4 addresses can also be publicly routable. Snapshot them
+// before worker confinement. SIOCGIFCONF returns 40-byte amd64 ifreqs.
+priv fn local_ipv4() -> Set<u32> needs { Linux } fails { Error, std.os.Errno } {
+    let result = Set.new<u32>()
+    let sock = Linux.socket(2, CLOEXEC | 2, 0)?
+    defer close(sock)
+    let limit = 40960u64
+    let address = checked_alloc(limit)?
+    defer Linux.free(address)
+    let request: [u64; 2] = [limit, address]
+    let _ = Linux.ioctl_words(sock, 0x8912, mut request)?
+    let size = request[0]
+    ensure(size < limit && size % 40 == 0, "incomplete local interface table")?
+    let bytes = std.bytes.Bytes.zeroed(size)
+    if size > 0 { let _ = Linux.get(mut bytes.slice_mut(0, size), address, size) }
+    for i in 0..(size / 40) {
+        ensure(std.bytes.load_u16_le(bytes, i * 40 + 16) == 2, "unexpected interface address family")?
+        result.insert(std.bytes.load_u32_be(bytes, i * 40 + 20))
+    }
+    result
+}
+
+priv fn passt_child(parent: i32, binary: i32, io: i32, version: bool)
+    needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    if Linux.parent_pid() != parent { worker_exit(1) }
+    let _ = Linux.prctl(38, 1, 0, 0, 0)?
+    let _ = Linux.caps([0x20080522, 0], [0, 0, 0, 0, 0, 0])?
+    let _ = Linux.session()?
+    let _ = Linux.signal(13, 0)
+    let exe = Linux.fcntl(binary, 1030, 4)?
+    let stream = Linux.fcntl(io, 1030, 4)?
+    let null = open("/dev/null", 2 | CLOEXEC, 0)?
+    for fd in [0i32, 1, 2] { let _ = Linux.dup(if version && fd == 1 { stream } else { null }, fd)? }
+    if !version { let _ = Linux.dup(stream, 3)? }
+    let _ = Linux.close_range(if version { 3 } else { 4 }, 0xffffffff, 4)?
+    provide { std.mem.Arena } {
+        let words: Vec<str> = if version { ["passt", "--version"] } else {
+            ["passt", "--fd", "3", "--one-off", "--foreground", "--ipv4-only", "--mtu", "$PASST_MTU",
+                "--address", "192.0.2.2", "--netmask", "24", "--gateway", "192.0.2.1",
+                "--mac-addr", "02:02:02:02:02:03", "--no-map-gw", "--tcp-ports", "none",
+                "--udp-ports", "none", "--no-dhcp", "--no-dhcp-dns", "--no-dhcp-search",
+                "--no-icmp", "--dns", "none", "--search", "none", "--quiet"]
+        }
+        let _ = Linux.execfd(exe, pointers(words)?, [0])?
+    }
+}
+
+priv fn fork_passt(binary: i32, io: i32, version: bool) -> i32 needs { Linux } fails { std.os.Errno } {
+    let parent = Linux.pid()
+    let pid = Linux.fork()?
+    if pid == 0 {
+        try { passt_child(parent, binary, io, version)? } catch { std.os.Errno { .. } => worker_exit(1) }
+        worker_exit(1)
+    }
+    pid
+}
+
+priv fn check_passt(binary: i32) needs { Linux } fails { Error, std.os.Errno } {
+    // Some releases print the version only on line-buffered stdout.
+    let terminal = console_pair(.None)?
+    defer close(terminal.0)
+    defer close(terminal.1)
+    let pid = fork_passt(binary, terminal.1, true)?
+    errdefer terminate(pid)
+    let pin = Linux.pidfd(434, pid.to_i64(), 0)?.to_i32()
+    defer close(pin)
+    ensure(readable(pin, 1500), "timed out checking passt version")?
+    let status: Vec<i32> = [0]
+    ensure(Linux.wait(pid, mut status, 0)? == pid && status[0] == 0 && readable(terminal.0, 100),
+        "passt version check failed")?
+    let buf = std.bytes.Bytes.zeroed(1025)
+    let n = Linux.read(terminal.0, mut buf.slice_mut(0, 1025))?
+    ensure(n > 0 && n <= 1024, "unexpected passt version output")?
+    buf.resize(n.to_u64(), 0)
+    ensure(supported_passt(buf.to_str() ?? ""), "expected passt 2024_07_26 or newer")?
+}
+
+// A length-prefixed Ethernet stream must never lose framing. Reads do
+// not consume bytes beyond the current header or payload, including
+// when two whole packets arrive in a single stream write.
+struct PasstFrames {
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    used: u64 = 0
+    need: u64 = 4
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    local: Set<u32> = Set.new<u32>()
+}
+
+fn PasstFrames.receive(mut peer: PasstFrames, fd: i32) -> u64 needs { Linux } fails { std.os.Errno } {
+    while peer.used < peer.need {
+        let n = try { Linux.recv(fd, mut peer.input.slice_mut(peer.used, peer.need), 0x40)? } catch {
+            std.os.Errno { code: 11 } | std.os.Errno { code: 4 } => return 0,
+            _ => ?,
+        }
+        if n == 0 { fail std.os.Errno { code: 5 } }
+        peer.used = peer.used + n.to_u64()
+        if peer.used == 4 {
+            let length = std.bytes.load_u32_be(peer.input, 0).to_u64()
+            if length < 14 || length > 65535 { fail std.os.Errno { code: 71 } }
+            peer.need = length + 4
+        }
+    }
+    let end = peer.need
+    peer.used = 0
+    peer.need = 4
+    end
+}
+
+priv fn arp_request() -> std.bytes.Bytes {
+    let msg = std.bytes.Bytes.zeroed(46)
+    msg.put_u32_be(0, 42)
+    msg.put_u32_be(4, 0xffffffff)
+    msg.put_u16_be(8, 0xffff)
+    msg.put_u32_be(10, 0x02020202)
+    msg.put_u16_be(14, 0x0202)
+    msg.put_u16_be(16, 0x0806)
+    msg.put_u32_be(18, 0x00010800)
+    msg.put_u32_be(22, 0x06040001)
+    msg.put_u32_be(26, 0x02020202)
+    msg.put_u16_be(30, 0x0202)
+    msg.put_u32_be(32, GUEST_IP)
+    msg.put_u32_be(42, GATEWAY)
+    msg
+}
+
+priv fn arp_answer(msg: [u8]) -> bool {
+    msg.len() >= 46 && std.bytes.load_u32_be(msg, 4) == 0x02020202 &&
+        std.bytes.load_u16_be(msg, 8) == 0x0202 && std.bytes.load_u32_be(msg, 10) == 0x02020202 &&
+        std.bytes.load_u16_be(msg, 14) == 0x0203 && std.bytes.load_u16_be(msg, 16) == 0x0806 &&
+        std.bytes.load_u32_be(msg, 18) == 0x00010800 && std.bytes.load_u32_be(msg, 22) == 0x06040002 &&
+        std.bytes.load_u32_be(msg, 26) == 0x02020202 && std.bytes.load_u16_be(msg, 30) == 0x0203 &&
+        std.bytes.load_u32_be(msg, 32) == GATEWAY && std.bytes.load_u32_be(msg, 36) == 0x02020202 &&
+        std.bytes.load_u16_be(msg, 40) == 0x0202 && std.bytes.load_u32_be(msg, 42) == GUEST_IP
+}
+
+priv fn passt_ready(fd: i32) needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    let end = std.sys.Clock.now() + 2000000000
+    let msg = arp_request()
+    ensure(Linux.send(fd, msg, 0x4040)? == 46, "cannot initialize passt")?
+    let peer = PasstFrames { input: std.bytes.Bytes.zeroed(65539) }
+    let frames = 0u64
+    while frames < 64 {
+        let wait = deadline_ms(end, std.sys.Clock.now(), 2000)
+        ensure(wait > 0 && readable(fd, wait), "timed out waiting for passt gateway")?
+        let n = peer.receive(fd)?
+        if n == 0 { continue }
+        if arp_answer(peer.input.view_range(0, n)) { return }
+        frames = frames + 1
+    }
+    fail Error { message: "invalid passt gateway response" }
+}
+
+fn start_passt(path: str) -> Passt needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    if path.is_empty() { return Passt {} }
+    let uid = Linux.uid().to_u64()
+    ensure(uid != 0, "use passt with a non-root runtime user")?
+    let binary = Linux.anchored(437, -100, "$path\0", [0x280000, 0, 6], 24)?.to_i32()
+    defer close(binary)
+    let st = stat_words(binary)?
+    let owner = st[3] >> 32
+    ensure(node_kind(st) == 0x8000 && (owner == 0 || owner == uid) && (st[3] & 0xc12) == 0 &&
+        (st[3] & 0x49) != 0 && !kernel_filesystem(fs_type(binary)?), "invalid passt executable permissions")?
+    check_passt(binary)?
+    let local = local_ipv4()?
+    let fds: [i32; 2] = [0, 0]
+    let _ = Linux.pair(1, CLOEXEC | 1, 0, mut fds)?
+    errdefer close(fds[0])
+    let child = fds[1]
+    defer { if child >= 0 { close(child) } }
+    let pid = fork_passt(binary, child, false)?
+    errdefer terminate(pid)
+    close(child)
+    child = -1
+    passt_ready(fds[0])?
+    Passt { pid, fd: fds[0], local }
+}
+
+test "only dated passt builds with connected datagram support pass the release check" {
+    for text in ["passt 2024_07_26\n", "passt 2025.05.03-1\r\n", "passt 0.0~git20260728.f8df3f1-1~bpo13+1"] {
+        assert supported_passt(text)
+    }
+    for text in ["", "other 20260101", "passt 20240725", "passt 2025_02_29", "passt 2026_20_20", "passt 120260101"] {
+        assert !supported_passt(text)
+    }
+    let request = arp_request()
+    assert request.len() == 46 && !arp_answer(request)
+}

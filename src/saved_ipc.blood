@@ -1,0 +1,251 @@
+namespace bvisor
+
+// Serialize only values owned by this supervisor. Waiters have live
+// notification IDs, and must never be reintroduced in a new sandbox.
+@derive(std.Json)
+struct SavedQueue {
+    id: u64
+    key: u32
+    mode: u32
+    changed: u64
+    sent: u64
+    received: u64
+    sender: u32
+    receiver: u32
+    limit: u64
+    messages: Vec<Vec<u8>> = []
+}
+
+@derive(std.Json, Copy)
+struct SavedUndo {
+    index: u64
+    adjustment: i32
+    // Images through RB69 could only carry init's adjustments.
+    pid: u32 = 1
+}
+@derive(std.Json)
+struct SavedSem {
+    id: u64
+    key: u32
+    mode: u32
+    changed: u64
+    operated: u64
+    values: Vec<i32>
+    pids: Vec<u32>
+    undo: Vec<SavedUndo> = []
+}
+
+@derive(std.Json)
+struct KernelImage {
+    proc_listings: bool = false
+    thp_disable: u32 = 0
+    stubs: Vec<str> = []
+    proc_order: Vec<str> = []
+    linux32: bool = false
+    uts: Option<UtsImage> = .None
+    boot_id: str
+    uptime: u64
+    hostname: str
+    domain: str
+    queue_generation: u64
+    sem_generation: u64
+    queues: Vec<SavedQueue> = []
+    sems: Vec<SavedSem> = []
+    numa_mode: u32 = 0
+    numa_initial: u32 = 0
+    bindings: Vec<Binding> = []
+    rings: Vec<SessionRing> = []
+    session_ring: u32 = 0
+    aio: Vec<SavedAio> = []
+}
+
+fn capture_kernel(k: Kernel, t: Task, forks: Vec<StoppedWorker>, leader: ThreadPolicies) -> KernelImage needs { Linux, std.sys.Clock } fails { Error } {
+    let data = KernelImage { boot_id: k.boot_id.clone(), uptime: std.sys.Clock.now() - k.boot,
+        linux32: k.linux32,
+        proc_listings: k.proc_listings, stubs: k.stubs.clone(),
+        thp_disable: k.thp_disable,
+        numa_initial: k.numa.initial, numa_mode: leader.numa ?? k.numa.initial,
+        bindings: saved_bindings(k.numa, t.pid),
+        hostname: k.hostname.clone(), domain: k.domain.clone(),
+        queue_generation: k.queues.generation, sem_generation: k.sems.generation }
+    data.rings = k.rings.rings.clone()
+    data.session_ring = leader.session
+    let budget = 0u64
+    for q in k.queues.queues {
+        ensure(q.waiting.is_empty(), "cannot checkpoint an IPC waiter")?
+        budget = budget + 256 + 4 * q.bytes + 36 * q.inbox.len()
+        ensure(budget < MAX_META, "checkpoint IPC exceeds metadata limit")?
+        let queue = SavedQueue { id: q.id, key: q.key, mode: q.mode, changed: q.changed, sent: q.sent,
+            received: q.received, sender: q.sender, receiver: q.receiver, limit: q.limit }
+        for key in q.inbox.keys_view() {
+            if q.inbox.get_view(key) is .Some(body) {
+                queue.messages.push(std.bytes.Bytes.into_vec(body.to_owned()))
+            }
+        }
+        data.queues.push(queue)
+    }
+    for s in k.sems.sets {
+        ensure(s.pending.is_empty(), "cannot checkpoint active semaphore operations")?
+        budget = budget + 256 + s.values.len() * 17
+        ensure(budget < MAX_META, "checkpoint IPC exceeds metadata limit")?
+        let sem = SavedSem { id: s.id, key: s.key, mode: s.mode, changed: s.changed, operated: s.operated,
+            values: s.values.clone(), pids: s.pids.clone() }
+        for owner in s.undo {
+            if owner.changes.len() == 0 { continue }
+            let task = if owner.host == t.pid { t } else {
+                for child in forks {
+                    if child.task.pid == owner.host { break child.task }
+                } else { fail Error { message: "unexpected owner of semaphore adjustments" } }
+            }
+            ensure(owner.guest == task.internal.to_u32() && host_pidfd(owner.fd)? == task.pid &&
+                !readable(owner.fd, 0), "semaphore owner exited during checkpoint")?
+            budget = budget + owner.changes.len() * 56
+            ensure(budget < MAX_META, "checkpoint IPC exceeds metadata limit")?
+            for index in owner.changes.keys_view() {
+                sem.undo.push(SavedUndo { index, pid: owner.guest, adjustment: owner.changes.lookup(index) ?? 0 })
+            }
+        }
+        data.sems.push(sem)
+    }
+    data
+}
+
+fn check_ipc_slot(mut slots: Set<u64>, mut keys: Set<u32>, id: u64, key: u32, mode: u32) fails { Error } {
+    let slot = id & 0x7fff
+    ensure(mode <= 511 && id <= 0x7fffffff && slot < QUEUE_COUNT, "invalid saved IPC identity")?
+    ensure(!slots.contains(slot) && (key == 0 || !keys.contains(key)), "duplicate saved IPC object")?
+    slots.insert(slot)
+    let _ = keys.insert(key)
+}
+
+// IPC_SET may reduce an individual queue's byte limit below its
+// existing contents. The namespace limit still bounds the queue's
+// stored bytes and number of zero-length messages.
+fn check_ipc_limits(data: KernelImage, q: QueueLimits, s: SemLimits) fails { Error } {
+    ensure(data.queues.len() <= q.queues && data.sems.len() <= s.sets, "too many saved IPC objects")?
+    let total = 0u64
+    for sem in data.sems {
+        total = total + sem.values.len()
+        ensure((sem.id & 0x7fff) < s.sets && sem.values.len() <= s.per_set && total <= s.total,
+            "saved semaphore set exceeds IPC limits")?
+    }
+    let slots = Set.new<u64>()
+    let keys = Set.new<u32>()
+    for queue in data.queues {
+        check_ipc_slot(mut slots, mut keys, queue.id, queue.key, queue.mode)?
+        ensure((queue.id & 0x7fff) < q.queues && queue.limit <= q.bytes &&
+            queue.messages.len() <= q.bytes, "invalid saved queue limits")?
+        let bytes = 0u64
+        for message in queue.messages {
+            ensure(message.len() >= 8 && message.len() <= 8 + q.message, "invalid saved message size")?
+            let kind = std.bytes.load_u64_le(message, 0)
+            ensure(kind > 0 && kind <= 0x7fffffffffffffff, "invalid saved message type")?
+            bytes = bytes + message.len() - 8
+            ensure(bytes <= q.bytes, "saved message queue too large")?
+        }
+    }
+}
+
+// The owner is a process, never a thread or a host PID supplied by an image.
+// Two processes may have different adjustments on the same semaphore.
+fn validate_semaphores(sets: Vec<SavedSem>, task: TaskImage) -> bool fails { Error } {
+    let owners = Set.new<u32>()
+    let _ = owners.insert(1)
+    for child in task.forks {
+        ensure(child.process.tid > 1, "invalid saved semaphore process")?
+        let _ = owners.insert(child.process.tid.to_u32())
+    }
+    let slots = Set.new<u64>()
+    let keys = Set.new<u32>()
+    let family = false
+    for s in sets {
+        check_ipc_slot(mut slots, mut keys, s.id, s.key, s.mode)?
+        ensure(!s.values.is_empty() && s.values.len() <= SEM_PER_SET && s.values.len() == s.pids.len(),
+            "bad saved semaphore count")?
+        for n in s.values { ensure(n >= 0 && n <= SEM_MAX, "bad saved semaphore value")? }
+        let seen = Set.new<u64>()
+        for u in s.undo {
+            ensure(owners.contains(u.pid) && u.index < s.values.len() && u.adjustment != 0 &&
+                u.adjustment >= -32768 && u.adjustment <= SEM_MAX, "invalid semaphore adjustment")?
+            let key = (u.pid.to_u64() << 32) | u.index
+            ensure(!seen.contains(key), "duplicate semaphore adjustment")?
+            let _ = seen.insert(key)
+            if u.pid != 1 { family = true }
+        }
+    }
+    family
+}
+
+// Called after the loader has created and checked every child, before any
+// saved code can run. Resolve guest PIDs only against those stopped tasks.
+fn restore_semaphores(mut domain: SemDomain, sets: Vec<SavedSem>, task: TaskImage, init: Task,
+    children: Vec<i32>) needs { Linux } fails { Error, std.os.Errno } {
+    ensure(children.len() == task.workers.len() + task.forks.len() && domain.sets.is_empty(), "invalid semaphore restore targets")?
+    let hosts = Map.new<u32, i32>()
+    hosts.insert(1, init.pid)
+    for i in 0..task.forks.len() { hosts.insert(task.forks[i].process.tid.to_u32(), children[task.workers.len() + i]) }
+    for s in sets {
+        let sem = SemSet { id: s.id, key: s.key, mode: s.mode, changed: s.changed,
+            operated: s.operated, values: s.values.clone(), pids: s.pids.clone() }
+        for u in s.undo {
+            let index = 0u64
+            while index < sem.undo.len() && sem.undo[index].guest != u.pid { index = index + 1 }
+            if index == sem.undo.len() {
+                let host = hosts.lookup(u.pid) ?? { fail Error { message: "missing semaphore owner" } }
+                let fd = Linux.pidfd(434, host.to_i64(), 0)?.to_i32()
+                sem.undo.push(Adjustment { host, guest: u.pid, fd })
+            }
+            sem.undo[index].changes.insert(u.index, u.adjustment)
+        }
+        domain.sets.push(sem)
+    }
+}
+
+fn resume_kernel(mut k: Kernel, data: KernelImage) needs { std.sys.Clock } fails { Error } {
+    ensure(k.hostname == data.hostname && k.domain == data.domain, "checkpoint UTS configuration mismatch")?
+    ensure(data.queue_generation <= 65535 && data.sem_generation <= 65535, "invalid IPC generations")?
+    ensure(data.boot_id.len() == 36 && valid_id(data.boot_id), "invalid saved boot ID")?
+    k.rings.rings = data.rings.clone()
+    k.boot_id = data.boot_id.clone()
+    let now = std.sys.Clock.now()
+    k.boot = now - std.num.min(now, data.uptime)
+    k.queues.generation = data.queue_generation
+    k.sems.generation = data.sem_generation
+    // decode_image already checked slots, types and cumulative sizes.
+    for q in data.queues {
+        let queue = MsgQueue { id: q.id, key: q.key, mode: q.mode, changed: q.changed, sent: q.sent,
+            received: q.received, sender: q.sender, receiver: q.receiver, limit: q.limit }
+        for message in q.messages {
+            queue.bytes = queue.bytes + message.len() - 8
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(message)
+            queue.inbox.insert(queue.next, b)
+            queue.next = queue.next + 1
+        }
+        k.queues.queues.push(queue)
+    }
+}
+
+test "semaphore adjustments require a unique process and semaphore pair" {
+    let task = TaskImage { cwd: "/", umask: 0 }
+    let undo = SavedUndo { index: 0, adjustment: -1 }
+    let s = SavedSem { id: 0, key: 0, mode: 384, changed: 0, operated: 0,
+        values: [1], pids: [1], undo: [undo] }
+    assert !validate_semaphores([s.clone()], task)?
+    s.undo.push(undo)
+    let duplicate = try validate_semaphores([s.clone()], task)
+    assert duplicate.is_err()
+    s.undo[1].pid = 2
+    let unknown = try validate_semaphores([s], task)
+    assert unknown.is_err()
+}
+
+test "checkpoint IPC slot and key uniqueness" {
+    let slots = Set.new<u64>()
+    let keys = Set.new<u32>()
+    check_ipc_slot(mut slots, mut keys, 32769, 3, 384)?
+    let bad = try check_ipc_slot(mut slots, mut keys, 1, 4, 384)
+    assert bad.is_err()
+    let dup = try check_ipc_slot(mut slots, mut keys, 32770, 3, 384)
+    assert dup.is_err()
+}

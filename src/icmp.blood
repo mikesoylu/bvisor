@@ -1,0 +1,76 @@
+namespace bvisor
+
+// ICMP replies are constructed inside the guest link. We retain only
+// the network and UDP headers, never a host address or a payload.
+@derive(Copy)
+struct IcmpBudget {
+    credit: u64 = 16
+    last: u64 = 0
+}
+
+fn allow_icmp(mut budget: IcmpBudget, now: u64) -> bool {
+    let refill = (now - budget.last) / 100000000
+    if refill > 0 {
+        budget.last = budget.last + refill * 100000000
+        budget.credit = std.num.min(16, budget.credit + refill)
+    }
+    if budget.credit == 0 { return false }
+    budget.credit = budget.credit - 1
+    true
+}
+
+fn udp_error_packet(k: Tuple, quote: [u8], code: i32) -> Option<std.bytes.Bytes> {
+    let offset = if k.v6 { 40u64 } else { 20u64 }
+    let maximum = if k.v6 { 48 + 2 * MAX_V6_OPTIONS } else { 68u64 }
+    if k.protocol != 17 || quote.len() < offset + 8 || quote.len() > maximum { return .None }
+    let error = match code {
+        111 => if k.v6 { 4u8 } else { 3u8 }, // port unreachable
+        101 => 0u8, // no route
+        113 => if k.v6 { 3u8 } else { 1u8 }, // host unreachable
+        _ => return .None,
+    }
+    let outer = k
+    outer.protocol = if k.v6 { 58 } else { 1 }
+    let length = quote.len() + 8
+    let packet = network_reply(outer, offset + length)
+    packet.set(offset, if k.v6 { 1 } else { 3 })
+    packet.set(offset + 1, error)
+    packet.copy_from_slice(offset + 8, quote, 0, quote.len())
+    let initial = if k.v6 { pseudo(outer, length) } else { 0u32 }
+    packet.put_u16_be(offset + 2, internet_checksum(packet.view_range(offset, offset + length), initial))
+    .Some(packet)
+}
+
+fn udp_error(mut f: Flow, mut tun: Tunnel, code: i32, now: u64, mut budget: IcmpBudget) needs { Linux } {
+    if f.quote.is_empty() { return }
+    if udp_error_packet(f.key, f.quote, code) is .Some(packet) {
+        f.quote = std.bytes.Bytes.new()
+        if allow_icmp(mut budget, now) { emit(mut tun, packet) }
+    }
+}
+
+test "UDP errors quote only the IP and UDP headers with valid checksums" {
+    for v6 in [false, true] {
+        let offset = if v6 { 40u64 } else { 20u64 }
+        let k = Tuple { v6, protocol: 17, ip: GATEWAY, high: LINK_PREFIX, low: 1, local: 11, remote: 12 }
+        let header = std.bytes.Bytes.zeroed(offset + 8)
+        header.put_u16_be(offset, k.local)
+        header.put_u16_be(offset + 2, k.remote)
+        let packet = udp_error_packet(k, header, 111) ?? { fail Error { message: "missing ICMP" } }
+        assert packet.len() == 2 * offset + 16
+        let bytes = packet.view_range(0, packet.len())
+        assert std.bytes.load_u16_be(bytes, offset) == if v6 { 0x0104 } else { 0x0303 }
+        let outer = k
+        outer.protocol = if v6 { 58 } else { 1 }
+        let base = if v6 { pseudo(outer, packet.len() - offset) } else { 0u32 }
+        assert internet_checksum(bytes[offset..packet.len()], base) == 0
+        assert std.bytes.load_u16_be(bytes, 2 * offset + 8) == k.local
+        assert std.bytes.load_u16_be(bytes, 2 * offset + 10) == k.remote
+        assert udp_error_packet(k, header, 11).is_none()
+    }
+    let b = IcmpBudget {}
+    for _ in 0..16 { assert allow_icmp(mut b, 0) }
+    assert !allow_icmp(mut b, 99999999)
+    assert allow_icmp(mut b, 100000000)
+    assert !allow_icmp(mut b, 100000001)
+}

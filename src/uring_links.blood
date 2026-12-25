@@ -1,0 +1,434 @@
+namespace bvisor
+
+const SQ_LINK: u8 = 4
+const SQ_HARDLINK: u8 = 8
+const SQ_SKIP_SUCCESS: u8 = 64
+const SQ_LINKS: u8 = SQ_LINK | SQ_HARDLINK
+const RING_CANCELED: u64 = 0xffffff83 // -ECANCELED
+
+// One private copy of a bounded submission. Both passes use this
+// snapshot, including flags, restrictions and the original user data.
+struct RingBatch {
+    data: std.bytes.Bytes
+    stride: u64
+    dropped: u64 = 0
+}
+
+fn RingBatch.missing(b: RingBatch, i: u64) -> bool {
+    (b.dropped & (1u64 << i)) != 0
+}
+
+fn RingBatch.chain_end(b: RingBatch, first: u64, limit: u64) -> u64 {
+    let end = first + 1
+    while end < limit && (b.data.byte((end - 1) * b.stride + 1) & SQ_LINKS) != 0 && !b.missing(end) {
+        end = end + 1
+    }
+    end
+}
+
+fn ring_batch(q: IoRing, limit: u64, header: [u8]) -> RingBatch needs { Linux } fails { std.os.Errno } {
+    let stride = sqe_size(q.setup)
+    let batch = RingBatch { stride, data: std.bytes.Bytes.zeroed(limit * stride) }
+    if limit == 0 { return batch }
+    let indices: [u64; 32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let start = q.head % q.entries
+    if (q.setup & RING_NO_ARRAY) != 0 {
+        for i in 0..limit { indices[i] = (start + i) % q.entries }
+    } else if header.len() > CQE_BASE {
+        let base = q.indices()
+        let mask = q.entries - 1
+        for i in 0..limit {
+            indices[i] = std.bytes.load_u32_le(header, base + ((start + i) & mask) * 4).to_u64()
+        }
+    } else {
+        let first = std.num.min(limit, q.entries - start)
+        let array = ring_load(q.file, q.indices() + start * 4, first * 4)?
+        if first < limit { array.push_bytes(ring_load(q.file, q.indices(), (limit - first) * 4)?) }
+        for i in 0..limit { indices[i] = std.bytes.load_u32_le(array, i * 4).to_u64() }
+    }
+    // Most applications submit adjacent entries. Coalesce only checked
+    // runs. An invalid index must never affect a file offset or length.
+    let i = 0u64
+    while i < limit {
+        let index = indices[i]
+        if index >= q.entries {
+            batch.dropped = batch.dropped | (1u64 << i)
+            i = i + 1
+            continue
+        }
+        let end = i + 1
+        while end < limit && indices[end] < q.entries && indices[end] == indices[end - 1] + 1 {
+            end = end + 1
+        }
+        let n = Linux.pread(q.file, mut batch.data.slice_mut(i * stride, end * stride),
+            (SQE_BASE + index * stride).to_i64())?
+        if n != ((end - i) * stride).to_i64() { fail std.os.Errno { code: 5 } }
+        i = end
+    }
+    batch
+}
+
+fn inline_op(op: u8) -> bool {
+    op <= 5 || op == 8 || op == 9 || op == 10 || op == 17 || op == 19 || op == 21 || op == 22 || op == 23 || op == 24 ||
+        op == 26 || op == 27 || op == 31 || op == 32 || op == 34 || op == 40 || op == 41 || op == 43 ||
+        send_zc(op) || op == 54 || op == 55
+}
+
+// Check every inline link before the first side effect. A failed
+// submission (including a denied opcode) also breaks a hard link.
+// Only an active submit-and-wait can hold a receive buffer description.
+fn ring_prepare(rules: Option<RingRestrictions>, data: [u8], chained: bool) -> u32 {
+    let op = data[0]
+    let flags = data[1]
+    if rules is .Some(mask) {
+        if !mask.permits(op, flags) { return 13 }
+    }
+    if deferred_op(op) || op == 20 {
+        if chained || (flags & SQ_LINKS) != 0 { return 95 }
+        return 0
+    }
+    if !inline_op(op) { return 22 }
+    if send_zc(op) { return prepare_zc(data) }
+    if multishot_receive(data) { return prepare_multishot_receive(data, chained) }
+    if (flags & SQ_BUFFER_SELECT) != 0 && op != 1 && op != 10 && op != 22 && op != 26 && op != 27 { return 95 }
+    let datagram = op == 9 || op == 10 || op == 26 || op == 27
+    let priority = std.bytes.load_u16_le(data, 2)
+    let bundle = bundled(data)
+    let allowed = if bundle { 17u16 } else if datagram { 1u16 } else { 0u16 }
+    if bundle && (flags & SQ_BUFFER_SELECT) == 0 { return 22 }
+    if bundle && op == 26 && (chained || flags != SQ_BUFFER_SELECT) { return 95 }
+    if (flags & (1 | SQ_LINKS | SQ_SKIP_SUCCESS | SQ_BUFFER_SELECT)) != flags ||
+        (priority & allowed) != priority ||
+        std.bytes.load_u16_le(data, 42) != 0 { return 22 }
+    if op == 3 || op == 8 || op == 17 || op == 24 { return prepare_file_range(data) }
+    if op == 31 || op == 32 { return prepare_provided(data) }
+    if op == 19 || op == 54 { return prepare_file_slot(data) }
+    if op == 21 { return prepare_statx(data) }
+    if op == 34 { return prepare_shutdown(data) }
+    if datagram { return prepare_datagram(data) }
+    if op == 40 { return prepare_ring_message(data) }
+    if op == 41 || op == 43 { return prepare_attr(data) }
+    if op == 55 { return prepare_truncate(data) }
+    let extra = std.bytes.load_u32_le(data, 28)
+    if extra != 0 { return 22 }
+    0
+}
+
+@derive(Copy)
+struct RingChain {
+    cancel: bool = false
+    suppress: bool = false
+}
+
+// A short transfer terminates a soft link even at EOF. Skip-success
+// suppresses cancellations caused by the flagged failing link as well.
+fn RingChain.completion(mut chain: RingChain, flags: u8, result: FileResult) -> bool {
+    let failed = !result.result_only && (result.short || result.value >= 0x80000000)
+    let skip = (flags & SQ_SKIP_SUCCESS) != 0
+    if failed && (flags & SQ_HARDLINK) == 0 && (flags & SQ_LINK) != 0 {
+        chain.cancel = true
+        chain.suppress = skip
+    }
+    failed || !skip
+}
+
+// Keep inline records private until the run is complete. Write at most
+// two contiguous spans across a wrap, then publish the producer tail.
+// Counted timeouts need every individual completion in submission order.
+struct InlineCompletions {
+    records: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn InlineCompletions.write_records(mut out: InlineCompletions, mut q: IoRing) needs { Linux } fails { std.os.Errno } {
+    let len = out.records.len()
+    if len == 0 { return }
+    let size = cqe_size(q.setup)
+    let index = q.tail % q.capacity
+    let left = std.num.min(len, (q.capacity - index) * size)
+    ring_store(q.file, CQE_BASE + index * size, out.records.view_range(0, left))?
+    if left < len { ring_store(q.file, CQE_BASE, out.records.view_range(left, len))? }
+    q.tail = (q.tail + len / size) & 0xffffffff
+    out.records.resize(0, 0)
+}
+
+fn InlineCompletions.flush(mut out: InlineCompletions, mut q: IoRing) needs { Linux } fails { std.os.Errno } {
+    if out.records.is_empty() { return }
+    out.write_records(mut q)?
+    ring_counter(q.file, q.cq_tail(), q.tail)?
+}
+
+// The records must reach the file before either producer cursor is
+// published. No guest-owned fields lie between the paired counters.
+// Standalone and mid-batch completions still publish just the CQ tail.
+fn InlineCompletions.finish(mut out: InlineCompletions, mut q: IoRing) needs { Linux } fails { std.os.Errno } {
+    if q.paired && !out.records.is_empty() {
+        out.write_records(mut q)?
+        let cursors: [u32; 2] = [q.head.to_u32(), q.tail.to_u32()]
+        if Linux.pwrite_word(q.file, cursors, 8, 0)? != 8 { fail std.os.Errno { code: 5 } }
+        return
+    }
+    out.flush(mut q)?
+    ring_counter(q.file, 0, q.head)?
+}
+
+fn InlineCompletions.publish(mut out: InlineCompletions, mut q: IoRing, head: u64, tag: u64, result: u64, flags: u32)
+    needs { Linux } fails { std.os.Errno } {
+    if !q.timers.is_empty() {
+        if ring_cqe(mut q, head, tag, result, flags)? { count_completion(mut q, head)? }
+        return
+    }
+    let size = cqe_size(q.setup)
+    if ring_distance(q.tail, head) + out.records.len() / size >= q.capacity {
+        q.overflow = (q.overflow + 1) & 0xffffffff
+        ring_counter(q.file, 80, q.overflow)?
+        return
+    }
+    out.records.push_u64_le(tag)
+    out.records.push_u32_le((result & 0xffffffff).to_u32())
+    out.records.push_u32_le(flags)
+    if size == 32 { out.records.resize(out.records.len() + 16, 0) }
+}
+
+// A batch of independent NOPs touches only this ring. Prepare the entire
+// result from the private SQE snapshot, validate the notification once
+// and publish it together. Mixed batches, overflow and counted timers use
+// the ordinary path. No guest descriptor or memory lookup is elided.
+fn submit_nops(mut q: IoRing, head: u64, r: Request, batch: RingBatch, limit: u64)
+    -> bool needs { Linux } fails { std.os.Errno } {
+    if limit == 0 || batch.dropped != 0 || !q.timers.is_empty() ||
+        batch.data.byte(0) != 0 || ring_distance(q.tail, head) + limit > q.capacity { return false }
+    let size = cqe_size(q.setup)
+    let out = InlineCompletions { records: std.bytes.Bytes.zeroed(size * limit) }
+    let offset = 0u64
+    for i in 0..limit {
+        let data = batch.data.view_range(i * batch.stride, (i + 1) * batch.stride)
+        if data[0] != 0 || (data[1] & SQ_LINKS) != 0 || ring_prepare(q.rules, data, false) != 0 { return false }
+        if (data[1] & SQ_SKIP_SUCCESS) == 0 {
+            out.records.put_u64_le(offset, std.bytes.load_u64_le(data, 32))
+            offset = offset + size
+        }
+    }
+    if !r.valid() { return true }
+    out.records.resize(offset, 0)
+    q.head = (q.head + limit) & 0xffffffff
+    out.finish(mut q)?
+    true
+}
+
+fn submit_batch(mut q: IoRing, mut peers: Vec<IoRing>, mut attrs: GuestAttrs, files: SyncDomain, group: str,
+    head: u64, r: Request, room: u64, channel: i32, batch: RingBatch, access: InlineAccess, mut shutdowns: ShutdownLog)
+    -> bool needs { Linux } fails { std.os.Errno } {
+    let limit = batch.data.len() / batch.stride
+    if submit_nops(mut q, head, r, batch, limit)? { return false }
+    let worker_cqe = false
+    let combine = access.use_vm && q.timers.is_empty() && ring_distance(q.tail, head) + limit <= q.capacity
+    let vectors = prepare_reads(r, batch, limit, q.rules, combine) ?? []
+    let gathered = !vectors.is_empty()
+    let pins = SubmissionPins { access }
+    let attributes = Map.new<u64, ExtendedAttribute>()
+    let messages = Map.new<u64, DatagramHeader>()
+    let checked = false
+    defer release_pins(pins)
+    let out = InlineCompletions {}
+    let first = 0u64
+    if combine && gathered {
+        let maps = if q.creator == r.tid.to_i32() { q.creator_maps } else { -1i32 }
+        let bytes = write_read_batch(mut pins, r, files, q.fixed, batch, vectors, maps) ?? 0
+        // A short kernel copy covers only a prefix of the destination
+        // vectors. Complete that prefix once, then submit the untouched
+        // requests normally, including the first faulting destination.
+        while first < limit && bytes > 0 {
+            let start = first * batch.stride
+            let size = vectors[first].size
+            let copied = std.num.min(bytes, size)
+            if copied < size || (batch.data.byte(start + 1) & SQ_SKIP_SUCCESS) == 0 {
+                out.publish(mut q, head, std.bytes.load_u64_le(batch.data, start + 32), copied, 0)?
+            }
+            bytes = bytes - copied
+            first = first + 1
+            q.head = (q.head + 1) & 0xffffffff
+        }
+    }
+    while first < limit {
+        if batch.missing(first) {
+            q.dropped = (q.dropped + 1) & 0xffffffff
+            ring_counter(q.file, 20, q.dropped)?
+            first = first + 1
+            q.head = (q.head + 1) & 0xffffffff
+            continue
+        }
+        let end = batch.chain_end(first, limit)
+        let next_vector = if gathered { first } else { vectors.len() }
+        let invalid = end
+        let code = 0u32
+        let linked = end > first + 1 && batch.data.byte((end - 1) * batch.stride) == 15
+        let timer: Option<LinkDeadline> = .None
+        for i in first..end {
+            let data = batch.data.view_range(i * batch.stride, (i + 1) * batch.stride)
+            if linked && i + 1 == end {
+                // Copy the timespec before any member of the chain can
+                // write guest memory. Relative deadlines start on arm.
+                try { timer = .Some(link_request(r, q.rules, q.offsets, data)?) } catch {
+                    std.os.Errno { code: err } => code = err.to_u32(),
+                }
+            } else if linked && i + 2 == end && (data[0] == 6 || data[0] == 11) {
+                if q.rules is .Some(mask) && !mask.permits(data[0], data[1]) { code = 13 }
+                else if data[0] == 11 && (std.bytes.load_u32_le(data, 28) & 64) != 0 { code = 95 }
+            } else if !gathered {
+                code = ring_prepare(q.rules, data, end > first + 1)
+                if code == 0 && data[0] == 21 { code = statx_name(r, data) }
+                if code == 0 && (data[0] == 9 || data[0] == 10 || data[0] == 48 ||
+                    ((data[0] == 26 || data[0] == 47) && std.bytes.load_u64_le(data, 8) != 0)) {
+                    try { messages.insert(i, import_datagram(r, data)?) } catch {
+                        std.os.Errno { code: err } => code = err.to_u32(),
+                    }
+                }
+                if code == 0 && (data[0] == 41 || data[0] == 43) {
+                    try { attributes.insert(i, import_attr(r, data)?) } catch {
+                        std.os.Errno { code: err } => code = err.to_u32(),
+                    }
+                }
+                if code == 0 && (data[0] == 1 || data[0] == 2) {
+                    // Linux imports READV and WRITEV tables during prep.
+                    // A bad table cancels the chain before any file I/O.
+                    try {
+                        if (data[1] & SQ_BUFFER_SELECT) != 0 { vectors.push(selected_vector(r, data)?) }
+                        else { vectors.push(aio_transfer(r, ring_request(data)?)?) }
+                    } catch {
+                        std.os.Errno { code: err } => code = err.to_u32(),
+                    }
+                }
+            }
+            if code == 0 && (data[0] == 4 || data[0] == 5 || (data[0] == 47 && (data[2] & 4) != 0)) {
+                code = q.buffers.prepare(r, mut checked, data)
+            }
+            if code != 0 { invalid = i; break }
+        }
+        let chain = RingChain { cancel: invalid < end }
+        let armed = false
+        let worker = false
+        for i in first..end {
+            if !r.valid() { out.finish(mut q)?; return worker_cqe }
+            let data = batch.data.view_range(i * batch.stride, (i + 1) * batch.stride)
+            let tag = std.bytes.load_u64_le(data, 32)
+            let vector = next_vector
+            if data[0] == 1 || data[0] == 2 { next_vector = next_vector + 1 }
+            let zc = send_zc(data[0]) && zc_header(data)
+            if zc && q.rules is .Some(mask) { zc = mask.permits(data[0], data[1]) }
+            let release = zc && out.pair_room(q, head)
+            if i == invalid {
+                out.publish(mut q, head, tag, 0x100000000 - code.to_u64(), if release { 2 } else { 0 })?
+                if i == first && (data[1] & SQ_SKIP_SUCCESS) != 0 { chain.suppress = true }
+            } else if linked && i + 1 == end && invalid == end {
+                if !armed && (data[1] & SQ_SKIP_SUCCESS) == 0 {
+                    out.flush(mut q)?
+                    disarm_link(mut q, head, timer)?
+                }
+            } else if chain.cancel {
+                if !chain.suppress {
+                    out.publish(mut q, head, tag, RING_CANCELED, if release && i == first { 2 } else { 0 })?
+                }
+            } else {
+                // Removal, expiry or fixed-file retirement may post
+                // completions of their own before the operation returns.
+                if deferred_op(data[0]) || data[0] == 19 || data[0] == 20 || data[0] == 40 { out.flush(mut q)? }
+                let result: Option<FileResult> = try {
+                    if zc && !release { fail std.os.Errno { code: 75 } }
+                    if deferred_op(data[0]) {
+                        let value = ring_defer(mut q, head, r, files, data, room, timer, channel)?
+                        armed = value.is_none()
+                        if value is .Some(n) { .Some(FileResult { value: n }) } else { .None }
+                    } else if multishot_receive(data) {
+                        .Some(receive_many(mut out, mut pins, r, mut q, head, data, messages.remove(i), channel)?)
+                    } else if can_wait_receive(q, r, head, limit, data, timer) {
+                        let received = wait_receive(mut pins, r, mut q, room, data, messages.remove(i), timer, channel)?
+                        armed = received.is_none()
+                        received
+                    } else if data[0] == 9 || data[0] == 10 || data[0] == 48 {
+                        let msg = messages.remove(i) ?? { fail std.os.Errno { code: 5 } }
+                        .Some(ring_udp_message(mut pins, r, mut q, data, channel, msg)?)
+                    } else if data[0] == 19 {
+                        .Some(FileResult { value: close_file_slot(mut q, head, data)? })
+                    } else if data[0] == 20 {
+                        let ids = ring_backings(peers)
+                        ids.push((q.device, q.inode))
+                        .Some(FileResult { value: submit_files_update(mut q, ids, files, r, head, data)? })
+                    } else if data[0] == 26 || data[0] == 27 || data[0] == 47 {
+                        let address = if data[0] != 27 && std.bytes.load_u64_le(data, 8) != 0 {
+                            let msg = messages.remove(i) ?? { fail std.os.Errno { code: 5 } }
+                            msg.destination
+                        } else { std.bytes.Bytes.new() }
+                        if data[0] == 26 && bundled(data) {
+                            .Some(send_bundles(mut out, mut pins, r, mut q, head, data, channel, address)?)
+                        } else { .Some(ring_datagram(mut pins, r, mut q, data, channel, address)?) }
+                    } else if data[0] == 34 {
+                        let done = ring_shutdown(access, r, mut q, data, channel, mut shutdowns)?
+                        worker = true
+                        .Some(done)
+                    } else if data[0] == 40 {
+                        .Some(FileResult { value: ring_message(mut q, mut peers, r, head, channel, access, data)? })
+                    } else if data[0] == 41 || data[0] == 43 {
+                        let pair = attributes.remove(i) ?? { fail std.os.Errno { code: 5 } }
+                        .Some(ring_attr(mut pins, r, files, mut attrs, data, pair)?)
+                    } else if (data[0] == 1 || data[0] == 4 || data[0] == 22) && (data[1] & 1) == 0 {
+                        let number = std.bytes.load_u32_le(data, 4)
+                        if pins.resolve(r, files, number, true)? is .Some(endpoint) {
+                            let wait = can_wait_io(q, r, head, limit, data, timer)
+                            let done = submit_endpoint_read(mut pins, r, mut q, endpoint, room, data, vectors, vector, wait, timer, channel)?
+                            armed = done.is_none()
+                            done
+                        } else { .Some(ring_data(mut pins, r, pins.file, group, mut q, data, vectors, vector)?) }
+                    } else { .Some(ring_op(mut pins, r, files, group, mut q, data, vectors, vector)?) }
+                } catch {
+                    std.os.Errno { code: err } => .Some(FileResult { value: 0x100000000 - err.to_u64() }),
+                }
+                if result is .Some(done) && chain.completion(data[1], done) {
+                    // SHUTDOWN forces worker execution, including inline
+                    // successors of this link only. A skipped or dropped
+                    // completion must not notify an async-only counter.
+                    if worker && ring_distance(q.tail, head) + out.records.len() / cqe_size(q.setup) < q.capacity {
+                        worker_cqe = true
+                    }
+                    out.publish(mut q, head, tag, done.value, if release { 2 } else { done.flags })?
+                }
+            }
+            if release { out.release_buffer(mut q, head, tag, data)? }
+            q.head = (q.head + 1) & 0xffffffff
+        }
+        // A malformed unlinked SQE ends submission after its error
+        // completion. A linked error must first consume its successors.
+        if invalid + 1 == end && (q.setup & RING_SUBMIT_ALL) == 0 { break }
+        first = end
+    }
+    out.finish(mut q)?
+    worker_cqe
+}
+
+test "ring chain breakage and suppressed cancellation are local to a chain" {
+    let ok = FileResult { value: 5 }
+    let short = FileResult { value: 3, short: true }
+    for flag in [SQ_LINK, SQ_HARDLINK, SQ_LINK | SQ_HARDLINK] {
+        let chain = RingChain {}
+        assert chain.completion(flag, ok)
+        assert !chain.completion(flag | SQ_SKIP_SUCCESS, ok)
+        assert !chain.cancel
+        assert chain.completion(flag | SQ_SKIP_SUCCESS, short)
+        assert chain.cancel == (flag == SQ_LINK) && chain.suppress == chain.cancel
+        chain = RingChain {}
+        assert chain.completion(flag, FileResult { value: 0xfffffff7 })
+        assert chain.cancel == (flag == SQ_LINK) && !chain.suppress
+    }
+}
+
+test "ring permissions apply to all original SQE flags" {
+    let data = std.bytes.Bytes.zeroed(64)
+    let rules = RingRestrictions { submission: 1, allowed: SQ_LINK }
+    data.set(1, SQ_LINK)
+    assert ring_prepare(.Some(rules), data, true) == 0
+    data.set(1, SQ_LINK | SQ_SKIP_SUCCESS)
+    assert ring_prepare(.Some(rules), data, true) == 13
+    data.set(1, SQ_HARDLINK)
+    assert ring_prepare(.Some(rules), data, true) == 13
+    data.set(0, 255)
+    assert ring_prepare(.None, data, true) == 22
+}

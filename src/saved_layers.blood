@@ -1,0 +1,121 @@
+namespace bvisor
+
+// A submount can hide part of a saved filesystem. Use the identity of
+// the visible mount, not a path prefix or the overlay upper's device.
+fn saved_node(root: i32, path: str) -> i32 needs { Linux } fails { std.os.Errno } {
+    if has_nul(path) { fail std.os.Errno { code: 22 } }
+    Linux.anchored(437, root.to_i64(), "$path\0", [0x280000, 0, 0x16], 24)?.to_i32()
+}
+
+fn saved_mount(fd: i32) -> u64 needs { Linux } fails { Error, std.os.Errno } {
+    let buf = std.bytes.Bytes.zeroed(256)
+    let _ = Linux.statx(332, fd.to_i64(), c"", 0x1000, 0x1000, mut buf.slice_mut(0, 256))?
+    ensure((std.bytes.load_u32_le(buf, 0) & 0x1000) != 0, "missing checkpoint mount id")?
+    std.bytes.load_u64_le(buf, 144)
+}
+
+fn layer_paths(s: Supervisor, paths: Vec<str>) -> Map<str, Layer> needs { std.sys.Fs }
+    fails { Error, std.sys.IoError } {
+    let layers = Map.new<str, Layer>()
+    for path in s.mounts.keys_view() {
+        layers.insert(path.clone(), Layer { path: path.clone(), file: "", kind: "" })
+    }
+    if std.sys.Fs.exists("${s.dir}/layer/upper")? {
+        layers.insert("/", Layer { path: "/", file: "", kind: "" })
+    }
+    if !paths.is_empty() {
+        let plan = snapshot_plan(s.mounts, paths, s.record.state.id)?
+        for l in plan.layers { layers.insert(l.path.clone(), l.clone()) }
+    }
+    layers
+}
+
+fn in_layer(file: str, layer: str) -> bool {
+    layer == "/" || file == layer || file.starts_with("$layer/")
+}
+
+fn save_contents(fd: i32, mut f: FileImage, mut buffers: std.bytes.Bytes) needs { Linux }
+    fails { Error, std.os.Errno } {
+    if f.alias >= 0 { return }
+    save_range(fd, 0, f.size, mut buffers)?
+    f.bytes = f.size
+}
+
+fn save_range(fd: i32, offset: u64, size: u64, mut buffers: std.bytes.Bytes) needs { Linux }
+    fails { Error, std.os.Errno } {
+    let start = buffers.len()
+    ensure(size <= MAX_FD_BYTES - start, "descriptor payloads exceed 64 MiB")?
+    buffers.resize(start + size, 0)
+    let pos = 0u64
+    while pos < size {
+        let n = Linux.pread(fd, mut buffers.slice_mut(start + pos, start + size), (offset + pos).to_i64())?
+        ensure(n > 0, "checkpoint file changed while reading")?
+        pos = pos + n.to_u64()
+    }
+}
+
+fn capture_regular(mut f: FileImage, root: i32, proxied: bool, layers: Map<str, Layer>, mut buffers: std.bytes.Bytes)
+    needs { Linux } fails { Error, std.os.Errno } {
+    file_image_valid(f, 2)?
+    // A donated descriptor can have a valid-looking path outside the
+    // guest. Pin its counterpart inside the root and check both identities.
+    let node = saved_node(root, f.path)?
+    defer close(node)
+    let st = stat_words(node)?
+    ensure(!kernel_filesystem(fs_type(node)?) && same_file(st, f), "descriptor has no matching guest file")?
+    for path in layers.keys_view() {
+        if !in_layer(f.path, path) { continue }
+        let mount = saved_node(root, path)?
+        defer close(mount)
+        if saved_mount(node)? != saved_mount(mount)? { continue }
+        let layer = layers.get_view(path) ?? { fail Error { message: "missing checkpoint layer" } }
+        ensure(!layer.kind.is_empty(), "open file requires --fs-checkpoint-paths=$path")?
+        f.layer = path.clone()
+        f.layer_kind = layer.kind.clone()
+        f.mode = st[3] & 4095
+        if f.directory { return }
+        let input = open("/proc/self/fd/$node", 0x900, 0)?
+        defer close(input)
+        save_contents(input, mut f, mut buffers)?
+        return
+    }
+    if proxied && fs_type(node)? == PROXY_FS { f.backing = .Some(source_identity(node)?) }
+}
+
+// The process image records the original timespec. Match the precision
+// of each source archive, independent of the next container's settings.
+fn FileImage.archive_time(f: FileImage, o: Options, st: [u64]) -> bool fails { Error } {
+    let time = TarTime { seconds: f.seconds, nanos: f.nanos }
+    if o.archive_nanos.get_view(f.layer) is .Some(precise) { time = time.resolve(precise)? }
+    else { time.nanos = 0 }
+    st[11] == time.seconds && st[12] == time.nanos
+}
+
+// A tar archive assigns fresh inodes. Verify
+// the actual contents before binding any descriptor to those new inodes.
+fn verify_layer_file(f: FileImage, root: i32, fd: i32, o: Options, data: [u8]) needs { Linux }
+    fails { Error, std.os.Errno } {
+    if f.layer == "/" { ensure(!o.restore.is_empty(), "checkpoint requires root archive")? }
+    else { ensure(!volume_image(o, f.layer, f.layer_kind)?.is_empty(), "checkpoint requires ${f.layer} archive")? }
+    let mount = saved_node(root, f.layer)?
+    defer close(mount)
+    let st = stat_words(fd)?
+    if f.directory {
+        ensure(saved_mount(fd)? == saved_mount(mount)? && (st[3] & 65535) == (0x4000 | f.mode) &&
+            (f.path == f.layer || f.archive_time(o, st)?), "wrong directory in restored archive")?
+        return
+    }
+    ensure(saved_mount(fd)? == saved_mount(mount)? && (st[3] & 65535) == (0x8000 | f.mode) &&
+        st[6] == f.size && f.archive_time(o, st)?, "wrong file or mount in restored archive")?
+    if data.is_empty() { return }
+    let source = open("/proc/self/fd/$fd", 0x900, 0)?
+    defer close(source)
+    let chunk = std.bytes.Bytes.zeroed(65536)
+    let pos = 0u64
+    while pos < data.len() {
+        let count = std.num.min(data.len() - pos, 65536)
+        let n = Linux.read(source, mut chunk.slice_mut(0, count))?.to_u64()
+        ensure(n > 0 && Linux.compare(chunk, data[pos..pos + n], n) == 0, "checkpoint archive file contents changed")?
+        pos = pos + n
+    }
+}

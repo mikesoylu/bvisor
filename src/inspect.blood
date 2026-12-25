@@ -1,0 +1,505 @@
+namespace bvisor
+
+// Evaluate the forward-only cBPF subset emitted by filter.blood and
+// policy.blood. Use the compiled filter as the source of the support table.
+fn evaluate(program: [u8], input: [u8]) -> u32 fails { Error } {
+    let pc = 0u64
+    let acc = 0u32
+    let x = 0u32
+    while pc + 8 <= program.len() {
+        let op = std.bytes.load_u16_le(program, pc)
+        let k = std.bytes.load_u32_le(program, pc + 4)
+        let yes = program[pc + 2]
+        let no = program[pc + 3]
+        pc = pc + 8
+        match op {
+            6 => return k,
+            0x20 => {
+                ensure(k.to_u64() + 4 <= input.len(), "out-of-bounds seccomp load")?
+                acc = std.bytes.load_u32_le(input, k.to_u64())
+            },
+            0x07 => x = acc,
+            0x54 => acc = acc & k,
+            _ => {
+                let take = match op {
+                    0x15 => acc == k,
+                    0x1d => acc == x,
+                    0x2d => acc > x,
+                    0x25 => acc > k,
+                    0x35 => acc >= k,
+                    0x45 => (acc & k) != 0,
+                    _ => fail Error { message: "unexpected BPF opcode $op" },
+                }
+                pc = pc + (if take { yes } else { no }).to_u64() * 8
+            },
+        }
+    }
+    fail Error { message: "unterminated filter" }
+}
+
+@derive(std.Json)
+struct SyscallDescription { name: str, support: str, note: str }
+
+fn report_syscalls(o: Options) needs { Linux } fails { Error, std.os.Errno } {
+    ensure(o.args.is_empty(), "unexpected argument to help syscalls")?
+    let data = syscall_help(FilterConfig { lock_memory: o.allow_mlock, peer_signals: o.peer_signals, trace_io: o.trace, trace_calls: if o.trace { 0xffffffff } else { 0 },
+        landlock: o.guest_landlock != 0, iouring: o.iouring,
+        isolated: !o.host_network && !o.sandbox_network,
+        sandbox: o.sandbox_network, track_local: o.sandbox_network && o.allow_connected,
+        proc_listings: o.proc_listings,
+        netlink_route: o.netlink_route, netlink_diag: o.netlink_diag, netlink_uevent: o.netlink_uevent, backend: o.backend }, o.format)?
+    let fd = if o.file.is_empty() { 1 } else { open(o.file, NOFOLLOW | 0xc1, 384)? }
+    defer { if fd != 1 { close(fd) } }
+    write_all(fd, data)?
+}
+
+fn syscall_help(config: FilterConfig, format: str) -> str fails { Error } {
+    let program = workload_filter(config)
+    let names = syscall_table()
+    let conditional = conditional_calls()
+    if config.lock_memory { conditional.push(151); conditional.push(325) }
+    if config.peer_signals { for nr in [14u32, 62u32, 200u32, 234u32] { conditional.push(nr) } }
+    if config.isolated || config.track_local { conditional.push(48) }
+    if config.netlink_route || config.netlink_diag || config.netlink_uevent { conditional.push(45) }
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    let descriptions = Map.new<str, SyscallDescription>()
+    let out = if format == "csv" { "OS,Arch,Num,Name,Support,Note\n" }
+        else { "Linux x86_64 base policy before the optional OCI filter\nNR\tNAME\tACTION\n" }
+    for i in 0..names.len() {
+        if names[i].is_empty() { continue }
+        data.put_u32_le(0, i.to_u32())
+        let action = if conditional.contains(i.to_u32()) { "conditional" } else { match evaluate(program, data)? {
+            ALLOW => "Linux",
+            NOTIFY => "supervisor",
+            TRACE_CLONE3 => "ptrace",
+            code if (code & 0xffff0000) == TRACE_SCALAR => "systrap",
+            EPERM => "EPERM",
+            ENOSYS => "ENOSYS",
+            _ => "kill",
+        } }
+        if format == "table" {
+            out.push("$i\t${names[i]}\t$action\n")
+            continue
+        }
+        // Avoid implying full ABI coverage solely from a filter verdict.
+        let support = if i == 431 || action == "EPERM" || action == "ENOSYS" || action == "kill" {
+            "Unimplemented"
+        } else { "Partial Support" }
+        let note = if i == 431 { "Base policy: supervisor (refused)" } else { "Base policy: $action" }
+        if format == "csv" {
+            out.push("linux,amd64,$i,${names[i]},$support,$note\n")
+        } else {
+            descriptions.insert("$i", SyscallDescription { name: names[i].clone(), support, note })
+        }
+    }
+    if format == "json" {
+        let body = std.json.encode(descriptions)
+        return "{\"linux\":{\"amd64\":{\"syscalls\":$body}}}\n"
+    }
+    out
+}
+
+fn cpu_features() -> str needs { Linux } fails { Error } {
+    for line in proc_text("/proc/cpuinfo").lines() {
+        if !line.starts_with("flags") { continue }
+        let fields = line.split(":")
+        if fields.len() == 2 { return fields[1].trim().replace(" ", ",") }
+    }
+    fail Error { message: "cannot read host CPU flags" }
+}
+
+test "new mount API checks flags but never grants a filesystem context" {
+    let b = workload_filter(FilterConfig { backend: .Ptrace, user_log: true })
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [429u32, 430u32, 432u32] {
+        data.put_u32_le(0, nr)
+        for flags in 0..256 {
+            data.put_u64_le(24, 0xffffffff00000000 | flags)
+            data.put_u64_le(48, 0xffffffff00000000 | flags)
+            data.put_u64_le(32, 0)
+            let mask = if nr == 429 { 0x77u64 } else { 1u64 }
+            assert evaluate(b, data)? == (if (flags & mask) == flags { EPERM } else { 0x50016 })
+            if nr == 432 {
+                data.put_u64_le(24, 0)
+                data.put_u64_le(32, 0xffffffff00000000 | flags)
+                assert evaluate(b, data)? == (if flags <= 127 { EPERM } else { 0x50016 })
+            }
+        }
+    }
+    data.put_u32_le(0, 431)
+    assert evaluate(b, data)? == NOTIFY
+}
+
+test "base policy checks architecture, syscall and arguments" {
+    let program = workload_filter(FilterConfig {})
+    let data = std.bytes.Bytes.zeroed(64)
+    assert evaluate(program, data)? == 0x80000000
+    data.put_u32_le(4, 0xc000003e)
+    for nr in notified_calls() {
+        if nr == 9 || nr == 13 || nr == 16 || nr == 25 || nr == 41 || nr == 54 || nr == 55 || nr == 56 || nr == 131 || nr == 157 { continue }
+        data.put_u32_le(0, nr)
+        if trace_bit(nr) != 0 {
+            assert evaluate(program, data)? == ALLOW
+            assert evaluate(workload_filter(FilterConfig { trace_calls: trace_bit(nr) }), data)? == NOTIFY
+        } else if nr == 0 || nr == 1 || nr == 17 || nr == 18 {
+            assert evaluate(program, data)? == ALLOW
+            assert evaluate(workload_filter(FilterConfig { trace_io: true }), data)? == NOTIFY
+        } else if nr == 28 {
+            for value in [0u64, 4, 10, 11, 16, 17, 18, 19, 0x10000000a] {
+                data.put_u64_le(32, value)
+                let selected = value == 10 || value == 16 || value == 18 || value == 0x10000000a
+                assert evaluate(program, data)? == (if selected { NOTIFY } else { ALLOW })
+            }
+            data.put_u64_le(32, 0)
+        } else if nr == 14 || nr == 62 || nr == 200 || nr == 234 { assert evaluate(program, data)? == ALLOW }
+        else if nr == 48 {
+            let isolated = workload_filter(FilterConfig { isolated: true })
+            for how in [0u64, 1u64, 2u64, 3u64, 0x100000001u64] {
+                data.put_u64_le(24, how)
+                assert evaluate(program, data)? == ALLOW
+                assert evaluate(isolated, data)? == (if (how & 0xffffffff) == 1 { NOTIFY } else { ALLOW })
+            }
+            data.put_u64_le(24, 0)
+        } else if (nr >= 42 && nr <= 52) || nr == 299 || nr == 307 {
+            assert evaluate(program, data)? == ALLOW
+            if nr == 45 {
+                assert evaluate(workload_filter(FilterConfig { netlink_route: true }), data)? == ALLOW
+                data.put_u64_le(48, 0x100000000)
+            }
+            assert evaluate(workload_filter(FilterConfig { netlink_route: true }), data)? == NOTIFY
+            data.put_u64_le(48, 0)
+        } else if nr == 78 || nr == 217 {
+            assert evaluate(program, data)? == ALLOW
+            assert evaluate(workload_filter(FilterConfig { proc_listings: true }), data)? == NOTIFY
+        } else if nr == 59 || nr == 322 {
+            assert evaluate(program, data)? == NOTIFY
+        } else if nr == 137 || nr == 138 {
+            assert evaluate(program, data)? == ALLOW
+            assert evaluate(workload_filter(FilterConfig { images: true }), data)? == NOTIFY
+        } else if nr == 125 || nr == 170 || nr == 171 {
+            assert evaluate(program, data)? == (if nr == 125 { ALLOW } else { EPERM })
+            assert evaluate(workload_filter(FilterConfig { backend: .Ptrace }), data)? == NOTIFY
+        } else if nr >= 425 && nr <= 427 {
+            assert evaluate(program, data)? == ENOSYS
+            assert evaluate(workload_filter(FilterConfig { iouring: true }), data)? == NOTIFY
+        } else if nr >= 444 && nr <= 446 {
+            assert evaluate(program, data)? == ENOSYS
+            assert evaluate(workload_filter(FilterConfig { landlock: true }), data)? == NOTIFY
+        } else { assert evaluate(program, data)? == NOTIFY }
+    }
+    for nr in [150u32, 152u32] {
+        data.put_u32_le(0, nr)
+        assert evaluate(program, data)? == ALLOW
+    }
+    for nr in [101u32, 149u32, 151u32, 165u32, 169u32, 298u32, 317u32, 321u32, 325u32] {
+        data.put_u32_le(0, nr)
+        assert evaluate(program, data)? == EPERM
+    }
+    for nr in [425u32, 426u32, 427u32, 435u32, 442u32, 444u32, 0x40000000u32] {
+        data.put_u32_le(0, nr)
+        assert evaluate(program, data)? == ENOSYS
+    }
+    data.put_u32_le(0, 56)
+    assert evaluate(program, data)? == ALLOW
+    let observed = workload_filter(FilterConfig { iouring: true })
+    let traced = workload_filter(FilterConfig { backend: .Ptrace, iouring: true })
+    assert evaluate(observed, data)? == ALLOW
+    data.put_u32_le(16, 0x111)
+    for nr in [56u32, 58u32, 59u32, 322u32] {
+        data.put_u32_le(0, nr)
+        assert evaluate(program, data)? == (if nr == 59 || nr == 322 { NOTIFY } else { ALLOW })
+        assert evaluate(observed, data)? == NOTIFY
+        assert evaluate(traced, data)? == ALLOW
+    }
+    data.put_u32_le(0, 56)
+    data.put_u32_le(16, 0x3d0f00)
+    assert evaluate(program, data)? == NOTIFY
+    data.put_u32_le(16, 0x103d0f00)
+    assert evaluate(program, data)? == EPERM
+    assert evaluate(observed, data)? == EPERM
+    data.put_u32_le(16, 0x10000000)
+    assert evaluate(program, data)? == EPERM
+    data.put_u32_le(0, 16)
+    data.put_u32_le(24, 0x5412)
+    assert evaluate(program, data)? == EPERM
+    data.put_u32_le(24, 0x5413)
+    assert evaluate(program, data)? == ALLOW
+    data.put_u32_le(0, 72)
+    data.put_u32_le(24, 10)
+    assert evaluate(program, data)? == EPERM
+    data.put_u32_le(0, 157)
+    data.put_u32_le(16, 1)
+    assert evaluate(program, data)? == NOTIFY
+    assert evaluate(workload_filter(FilterConfig { install_flags: .Some(0) }), data)? == NOTIFY
+    data.put_u32_le(16, 2)
+    assert evaluate(program, data)? == ALLOW
+    data.put_u32_le(16, 22)
+    assert evaluate(program, data)? == EPERM
+    assert evaluate(workload_filter(FilterConfig { install_flags: .Some(0) }), data)? == EPERM
+    data.put_u32_le(0, 9)
+    for flags in [0x22u32, 0x100022, 0x100032] {
+        data.put_u32_le(40, flags)
+        assert evaluate(program, data)? == ALLOW
+    }
+    data.put_u32_le(40, 0x32)
+    assert evaluate(program, data)? == NOTIFY
+    data.put_u32_le(40, 0x40032)
+    assert evaluate(program, data)? == EPERM
+    data.put_u32_le(40, 0x40000)
+    assert evaluate(program, data)? == EPERM
+    assert syscall_help(FilterConfig {}, "table")?.contains("257\topenat\tsupervisor")
+}
+
+test "signal changes check both words of only the input pointer" {
+    let program = workload_filter(FilterConfig {})
+    for nr in [13u32, 131u32] {
+        let data = std.bytes.Bytes.zeroed(64)
+        data.put_u32_le(4, 0xc000003e)
+        data.put_u32_le(0, nr)
+        let offset = if nr == 13 { 24u64 } else { 16u64 }
+        if nr == 13 { data.put_u64_le(16, 10) }
+        data.put_u64_le(offset + 8, 0x7ffffabc0000)
+        assert evaluate(program, data)? == ALLOW
+        for bit in 0..64 {
+            data.put_u64_le(offset, 1u64 << bit)
+            assert evaluate(program, data)? == NOTIFY
+        }
+    }
+}
+
+test "file table separation and path handles exclude all namespace and clone flags" {
+    let program = workload_filter(FilterConfig {})
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 272)
+    for bits in [0u64, 0x200u64, 0x400u64, 0x600u64] {
+        data.put_u64_le(16, bits)
+        assert evaluate(program, data)? == ALLOW
+        for bit in 0..64 {
+            if bit == 9 || bit == 10 { continue }
+            data.put_u64_le(16, bits | (1u64 << bit))
+            assert evaluate(program, data)? == EPERM
+        }
+    }
+    data.put_u32_le(0, 428)
+    for bits in [0u32, 0x100u32, 0x800u32, 0x1000u32, 0x80000u32, 0x81900u32] {
+        data.put_u32_le(32, bits)
+        assert evaluate(program, data)? == ALLOW
+        data.put_u32_le(32, bits | 1)
+        assert evaluate(program, data)? == EPERM
+        data.put_u32_le(32, bits | 0x8000)
+        assert evaluate(program, data)? == 0x50016
+    }
+}
+
+test "socket filter requires both a supported tuple and supervision" {
+    let program = workload_filter(FilterConfig {})
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 41)
+    for family in [0u64, 1u64, 2u64, 10u64, 16u64, 17u64, 0x100000002u64] {
+        data.put_u64_le(16, family)
+        for ty in [1u64, 2u64, 3u64, 5u64, 0x801u64, 0x80002u64, 0x80801u64, 0x401u64, 0x100000001u64] {
+            data.put_u64_le(24, ty)
+            for proto in [0u64, 1u64, 6u64, 17u64, 58u64, 255u64, 0x100000000u64] {
+                data.put_u64_le(32, proto)
+                let ok = socket_allowed(family, ty, proto) || ping_socket(family, ty, proto)
+                let expected = if ok { NOTIFY } else { EAFNOSUPPORT }
+                assert evaluate(program, data)? == expected
+            }
+        }
+    }
+}
+
+test "route sockets are opt-in and always go to the userspace dispatcher" {
+    let base = workload_filter(FilterConfig {})
+    let guest = workload_filter(FilterConfig { netlink_route: true })
+    let diag = workload_filter(FilterConfig { netlink_diag: true })
+    let both = workload_filter(FilterConfig { netlink_route: true, netlink_diag: true })
+    let events = workload_filter(FilterConfig { netlink_uevent: true })
+    let all = workload_filter(FilterConfig { netlink_route: true, netlink_diag: true, netlink_uevent: true })
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 41)
+    data.put_u64_le(16, 16)
+    for ty in [1u64, 2u64, 3u64, 4u64, 5u64, 0x402u64, 0x802u64, 0x80003u64, 0x80802u64, 0x100000003u64] {
+        data.put_u64_le(24, ty)
+        for proto in [0u64, 1u64, 4u64, 9u64, 12u64, 15u64, 16u64, 0x100000000u64] {
+            data.put_u64_le(32, proto)
+            let allowed = ty == 2 || ty == 3 || ty == 0x802 || ty == 0x80003 || ty == 0x80802
+            let valid = proto == 0 && allowed
+            assert evaluate(base, data)? == EAFNOSUPPORT
+            assert evaluate(guest, data)? == (if valid { NOTIFY } else { EAFNOSUPPORT })
+            assert evaluate(diag, data)? == (if proto == 4 && allowed { NOTIFY } else { EAFNOSUPPORT })
+            assert evaluate(both, data)? == (if (proto == 0 || proto == 4) && allowed { NOTIFY } else { EAFNOSUPPORT })
+            assert evaluate(events, data)? == (if proto == 15 && allowed { NOTIFY } else { EAFNOSUPPORT })
+            assert evaluate(all, data)? == (if (proto == 0 || proto == 4 || proto == 15) && allowed { NOTIFY } else { EAFNOSUPPORT })
+        }
+    }
+    for nr in [299u32, 307u32] {
+        data.put_u32_le(0, nr)
+        assert evaluate(base, data)? == ALLOW
+        assert evaluate(guest, data)? == NOTIFY && evaluate(diag, data)? == NOTIFY
+        assert evaluate(events, data)? == NOTIFY && evaluate(all, data)? == NOTIFY
+    }
+    for nr in [54u32, 55u32] {
+        data.put_u32_le(0, nr)
+        for level in [1u64, 6u64, 270u64, 280u64] {
+            data.put_u64_le(24, level)
+            for opt in 0..70 {
+                data.put_u64_le(32, opt)
+                if level == 270 || (level == 1 && (opt == 16 || (nr == 55 && (opt == 3 || opt == 4 || opt == 38 || opt == 39)))) {
+                    assert evaluate(guest, data)? == NOTIFY
+                } else { assert evaluate(guest, data)? == evaluate(base, data)? }
+                if nr == 54 && level == 1 && (opt == 7 || opt == 8) {
+                    assert evaluate(diag, data)? == NOTIFY
+                } else { assert evaluate(diag, data)? == evaluate(guest, data)? }
+            }
+        }
+    }
+}
+
+test "sandbox path MTU queries and handshake tracking notify only selected socket options" {
+    let ordinary = workload_filter(FilterConfig {})
+    let tracked = workload_filter(FilterConfig { track_local: true, sandbox: true })
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [54u32, 55u32] {
+        data.put_u32_le(0, nr)
+        for level in [0u32, 1u32, 6u32, 41u32, 255u32] {
+            data.put_u32_le(24, level)
+            for key in 0..80 {
+                data.put_u32_le(32, key.to_u32())
+                let changed = (level == 6 && nr == 54 && key == 2) ||
+                    (nr == 55 && ((level == 0 && key == 14) || (level == 41 && key == 24)))
+                assert evaluate(tracked, data)? == (if changed { NOTIFY } else { evaluate(ordinary, data)? })
+            }
+        }
+    }
+    data.put_u32_le(0, 48)
+    for how in 0..4 {
+        data.put_u32_le(24, how.to_u32())
+        assert evaluate(tracked, data)? == (if how == 1 { NOTIFY } else { ALLOW })
+    }
+}
+
+test "Internet option notifications are confined to isolated socket operations" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for netlink in [false, true] {
+        let base = workload_filter(FilterConfig { netlink_diag: netlink })
+        let private = workload_filter(FilterConfig { isolated: true, netlink_diag: netlink })
+        for nr in [54u32, 55u32] {
+            data.put_u32_le(0, nr)
+            for level in [0u64, 1u64, 6u64, 41u64, 270u64] {
+                data.put_u64_le(24, level)
+                for key in 0..80 {
+                    data.put_u64_le(32, key)
+                    let value = evaluate(base, data)?
+                    let membership = (level == 0 && (key == 35 || key == 36)) || (level == 41 && (key == 20 || key == 21)) ||
+                        ((level == 0 || level == 41) && (key == 42 || key == 45))
+                    let setting = (level == 0 && ((key >= 32 && key <= 34) || key == 20 || key == 49)) ||
+                        (level == 41 && ((key >= 17 && key <= 19) || key == 29 || key == 74))
+                    let path = (level == 1 && (key == 6 || key == 25 || key == 42)) || (level == 0 && (key == 10 || (nr == 55 && key == 14))) ||
+                        (level == 41 && (key == 23 || (nr == 55 && key == 24)))
+                    let tcp = (level == 1 && key == 10) || level == 6 && ((key >= 8 && key <= 10) || (key == 13 && nr == 54))
+                    if level == 6 && key == 2 && nr == 54 {
+                        assert value == ALLOW && evaluate(private, data)? == NOTIFY
+                    } else if setting || path || tcp || (nr == 54 && membership) {
+                        assert value == EPERM && evaluate(private, data)? == NOTIFY
+                    } else { assert evaluate(private, data)? == value }
+                }
+            }
+        }
+    }
+}
+
+test "64-bit unsigned comparisons across word boundaries and AND predicates" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(0, 41)
+    let pivot = 0x100000003u64
+    for op in ["EQ", "NE", "LT", "LE", "GT", "GE", "MASKED_EQ"] {
+        let rule = Syscall { names: ["socket"], action: "SCMP_ACT_ERRNO", args: [
+            Argument { index: 0, op: "SCMP_CMP_EQ", value: 7 },
+            Argument { index: 2, op: "SCMP_CMP_$op", value: pivot, valueTwo: pivot },
+        ] }
+        let p = compile_profile(.Some(Profile { defaultAction: "SCMP_ACT_ALLOW", syscalls: [rule] }))?
+        for n in [0u64, 0xffffffffu64, 0x100000002u64, pivot, 0x100000004u64, 0xffffffffffffffffu64] {
+            let matches = match op {
+                "EQ" => n == pivot,
+                "NE" => n != pivot,
+                "LT" => n < pivot,
+                "LE" => n <= pivot,
+                "GT" => n > pivot,
+                "GE" => n >= pivot,
+                _ => (n & pivot) == pivot,
+            }
+            data.put_u64_le(32, n)
+            data.put_u64_le(16, 1)
+            assert evaluate(p.extra, data)? == ALLOW
+            data.put_u64_le(16, 7)
+            assert (evaluate(p.extra, data)? == EPERM) == matches
+        }
+    }
+}
+
+test "file type checks are independent of permissions and device numbers" {
+    let program = workload_filter(FilterConfig {})
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [133u32, 259u32] {
+        data.put_u32_le(0, nr)
+        let offset = if nr == 133 { 24u64 } else { 32u64 }
+        data.put_u64_le(offset + 8, 0xffffffffffffffff)
+        for kind in 0..16 {
+            for bits in [0u64, 0x1b6u64, 0xffffffffffff0fffu64] {
+                data.put_u64_le(offset, (kind << 12) | bits)
+                let ok = kind == 0 || kind == 1 || kind == 8
+                assert evaluate(program, data)? == (if ok { ALLOW } else { EPERM })
+            }
+        }
+    }
+}
+
+test "descriptor transfers, personality and robust lists restrict the correct argument" {
+    let program = workload_filter(FilterConfig {})
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [135u32, 274u32, 275u32, 276u32, 277u32, 326u32] {
+        data.put_u32_le(0, nr)
+        let offset = match nr { 135 | 274 => 16u64, 276 | 277 => 40u64, _ => 56u64 }
+        for flag in [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 0x40000u32, 0xffffffffu32] {
+            let ok = flag == 0 || (nr == 135 && flag == 0xffffffff) ||
+                ((nr == 275 || nr == 277) && flag < 8) || (nr == 276 && flag == 2)
+            data.put_u32_le(offset, flag)
+            assert evaluate(program, data)? == (if ok { ALLOW } else if nr == 277 { 0x50016 } else { EPERM })
+        }
+    }
+}
+
+test "scheduling filters exclude foreign tasks, groups and realtime" {
+    let program = workload_filter(FilterConfig {})
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [141u32, 144u32, 251u32] {
+        data.put_u32_le(0, nr)
+        for who in 0..4 {
+            data.put_u32_le(16, who.to_u32())
+            for pid in [0u32, 1u32, 5u32, 0xffffffffu32] {
+                data.put_u32_le(24, pid)
+                for value in [0u32, 1u32, 19u32, 20u32, 0x2000u32, 0x4003u32, 0x4007u32, 0x6000u32, 0xffffffffu32] {
+                    data.put_u32_le(32, value)
+                    let ok = match nr {
+                        141 => who == 0 && pid == 0 && value < 20,
+                        144 => who == 0 && (pid == 0 || pid == 5),
+                        _ => who == 1 && pid == 0 && (value == 0 || value == 0x4007 || value == 0x6000),
+                    }
+                    let action = if nr == 251 { ALLOW } else { NOTIFY }
+                    assert evaluate(program, data)? == (if ok { action } else { EPERM })
+                }
+            }
+        }
+    }
+}

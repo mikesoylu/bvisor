@@ -1,0 +1,135 @@
+"""Exercise only queues allocated in this test's private IPC namespace."""
+import ctypes as C
+import errno
+import os
+import signal
+import struct
+import time
+
+
+lib = C.CDLL(None, use_errno=True)
+lib.msgrcv.argtypes = [C.c_int, C.c_void_p, C.c_size_t, C.c_long, C.c_int]
+NOWAIT, NOERROR, EXCEPT, COPY = 2048, 4096, 8192, 16384
+KEY = 714907
+queue = lib.msgget(KEY, 0o3600)
+assert queue >= 0
+
+
+def expect_error(code, operation, *args):
+    result = operation(*args)
+    assert result == -1 and C.get_errno() == code, (result, C.get_errno(), code)
+
+
+def send(kind, payload, flags=0):
+    return lib.msgsnd(queue, struct.pack("=q", kind) + payload, len(payload), flags)
+
+
+def receive(selector=0, size=64, flags=0):
+    buf = C.create_string_buffer(8 + size)
+    n = lib.msgrcv(queue, buf, size, selector, flags)
+    if n < 0:
+        return -1
+    return struct.unpack_from("=q", buf.raw)[0], buf.raw[8:8 + n]
+
+
+def delayed(action):
+    pid = os.fork()
+    if pid == 0:
+        time.sleep(.06)
+        os._exit(0 if action() else 1)
+    return pid
+
+
+def reap(pid):
+    assert os.waitpid(pid, 0)[1] == 0
+
+
+try:
+    assert lib.msgget(KEY, 0) == queue
+    expect_error(errno.EEXIST, lib.msgget, KEY, 0o3600)
+    expect_error(errno.ENOMSG, receive, 0, 1, NOWAIT)
+    expect_error(errno.EINVAL, send, 0, b"")
+    assert send(3, b"first") == send(2, b"second") == send(2, b"third") == 0
+    expect_error(errno.E2BIG, receive, 0, 1, NOWAIT)
+    assert receive(1, 64, COPY | NOWAIT) == (2, b"second")
+    assert receive(-3) == (2, b"second")
+    assert receive(3, 64, EXCEPT) == (2, b"third")
+    assert receive(0, 2, NOERROR) == (3, b"fi")
+    meta = C.create_string_buffer(120)
+    assert lib.msgctl(queue, 2, meta) == 0
+    assert struct.unpack_from("=QQQ", meta.raw, 72) == (0, 0, 16384)
+    struct.pack_into("=Q", meta, 88, 4)
+    assert lib.msgctl(queue, 1, meta) == 0
+    assert send(1, b"full") == 0
+    expect_error(errno.EAGAIN, send, 1, b"x", NOWAIT)
+    pid = delayed(lambda: receive() == (1, b"full"))
+    assert send(5, b"next") == 0
+    reap(pid)
+    assert receive() == (5, b"next")
+    pid = delayed(lambda: send(8, b"wake") == 0)
+    assert receive(8) == (8, b"wake")
+    reap(pid)
+    signal.signal(signal.SIGALRM, lambda *_: None)
+    signal.setitimer(signal.ITIMER_REAL, .06)
+    expect_error(errno.EINTR, receive)
+    assert send(1, b"") == 0
+    assert receive() == (1, b"")
+    pid = delayed(lambda: lib.msgctl(queue, 0, 0) == 0)
+    expect_error(errno.EIDRM, receive)
+    reap(pid)
+    expect_error(errno.EINVAL, send, 1, b"")
+    print("queue semantics passed")
+finally:
+    lib.msgctl(queue, 0, 0)
+
+semid = lib.semget(KEY, 2, 0o3600)
+assert semid >= 0
+
+
+def semop(*ops, timeout=None):
+    buf = b"".join(struct.pack("=HhH", *op) for op in ops)
+    if timeout is None:
+        return lib.semop(semid, buf, len(ops))
+    ts = struct.pack("=qq", 0, timeout)
+    return lib.semtimedop(semid, buf, len(ops), ts)
+
+
+def values():
+    result = C.create_string_buffer(4)
+    assert lib.semctl(semid, 0, 13, result) == 0
+    return struct.unpack("=HH", result.raw)
+
+
+try:
+    assert lib.semget(KEY, 0, 0) == semid
+    expect_error(errno.EEXIST, lib.semget, KEY, 2, 0o3600)
+    assert lib.semctl(semid, 0, 17, struct.pack("=HH", 1, 0)) == 0
+    assert values() == (1, 0)
+    expect_error(errno.EAGAIN, semop, (0, -1, 0), (1, -1, NOWAIT))
+    assert values() == (1, 0)
+    expect_error(errno.ERANGE, semop, (0, 32767, 0))
+    expect_error(errno.EFBIG, semop, (2, 1, 0))
+    assert semop((1, -1, 0), timeout=30000000) == -1 and C.get_errno() == errno.EAGAIN
+    pid = delayed(lambda: lib.semctl(semid, 1, 14) == 1 and semop((1, 2, 0)) == 0)
+    assert semop((0, -1, 0), (1, -1, 0), timeout=900000000) == 0
+    reap(pid)
+    assert values() == (0, 1)
+    pid = delayed(lambda: lib.semctl(semid, 1, 15) == 1 and lib.semctl(semid, 1, 16, 0) == 0)
+    assert semop((1, 0, 0), timeout=900000000) == 0
+    reap(pid)
+    pid = os.fork()
+    if pid == 0:
+        assert semop((0, 3, 4096)) == 0
+        assert values() == (3, 0)
+        os._exit(0)
+    reap(pid)
+    assert values() == (0, 0)
+    meta = C.create_string_buffer(104)
+    assert lib.semctl(semid, 0, 2, meta) == 0
+    assert struct.unpack_from("=Q", meta.raw, 80)[0] == 2
+    pid = delayed(lambda: lib.semctl(semid, 0, 0) == 0)
+    expect_error(errno.EIDRM, semop, (0, -1, 0))
+    reap(pid)
+    print("semaphore semantics passed")
+finally:
+    lib.semctl(semid, 0, 0)

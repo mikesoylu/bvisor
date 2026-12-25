@@ -1,0 +1,94 @@
+namespace bvisor
+
+// One read end per open. The supervisor keeps only a nonblocking
+// writer. It cannot consume a result or observe a guest read buffer.
+@derive(Copy)
+struct CheckpointNotice {
+    writer: i32
+    device: u64
+    inode: u64
+}
+
+fn notice_path(k: Kernel, path: str) -> bool {
+    path == "/proc/gvisor/checkpoint" && k.proc && listed_path(k, path)
+}
+
+priv fn reap_notices(mut pending: Vec<CheckpointNotice>) needs { Linux } fails { std.os.Errno } {
+    if pending.is_empty() { return }
+    let poll = Vec.new<u64>()
+    for item in pending { poll.push(item.writer.to_u64()) }
+    if Linux.poll(mut poll, pending.len(), 0)? == 0 { return }
+    let i = pending.len()
+    while i > 0 {
+        i = i - 1
+        if (poll[i] >> 48) == 0 { continue }
+        let old = pending.swap_remove(i) ?? { continue }
+        close(old.writer)
+    }
+}
+
+fn open_notice(mut pending: Vec<CheckpointNotice>, r: Request, flags: u64) needs { Linux } fails { std.os.Errno } {
+    reap_notices(mut pending)?
+    let limits: Vec<u64> = [0, 0]
+    let _ = Linux.get_limit(7, mut limits)?
+    if pending.len() >= std.num.min(64, limits[0] / 8) { fail std.os.Errno { code: 24 } }
+    let pair: Vec<i32> = [0, 0]
+    let _ = Linux.pipe(mut pair, CLOEXEC | 0x800)?
+    defer close(pair[0])
+    errdefer close(pair[1])
+    let _ = Linux.chmod(pair[0], 292)? // 0444
+    if (flags & 0x800) == 0 { let _ = Linux.fcntl(pair[0], 4, 0)? }
+    let st = stat_words(pair[1])?
+    pending.push(CheckpointNotice { writer: pair[1], device: st[0], inode: st[1] })
+    r.inject(pair[0], flags.to_u32())
+}
+
+// A notification fits in a single atomic pipe write. Broken pipes and
+// unread results never affect the outcome of the checkpoint operation.
+fn finish_notices(mut pending: Vec<CheckpointNotice>, result: str) needs { Linux } {
+    for item in pending {
+        if !result.is_empty() { let _ = Linux.write(item.writer, result) ?? -1 }
+        close(item.writer)
+    }
+    pending.clear()
+}
+
+fn notification_reader(pending: Vec<CheckpointNotice>, f: FileImage) -> bool {
+    for item in pending {
+        if item.device == f.device && item.inode == f.inode { return true }
+    }
+    false
+}
+
+// The stopped source sees no change during capture. The restored
+// reader has exactly the same state as a private pipe containing one
+// result whose writer has closed. Reuse the ordinary pipe image format.
+fn save_notification(pending: Vec<CheckpointNotice>, mut f: FileImage, mut data: std.bytes.Bytes) fails { Error } {
+    if f.kind != "pipe" || !notification_reader(pending, f) { return }
+    ensure((f.flags & 3) == 0 && f.bytes == 0, "unexpected checkpoint pipe state")?
+    if f.alias >= 0 { return }
+    ensure(data.len() <= MAX_FD_BYTES - 8, "no space for checkpoint notice")?
+    data.push_str("restore\n")
+    f.bytes = 8
+}
+
+test "checkpoint notifications require the exact pipe and one empty reader" {
+    let pending: Vec<CheckpointNotice> = [CheckpointNotice { writer: 10, device: 4, inode: 7 }]
+    let data = std.bytes.Bytes.new()
+    let f = FileImage { fd: 3, path: "pipe:[7]", kind: "pipe", flags: 0, capacity: 4096,
+        device: 1, inode: 7, size: 0, seconds: 0, nanos: 0, offset: 0 }
+    save_notification(pending, mut f, mut data)?
+    assert data.is_empty() && f.bytes == 0
+    f.device = 4
+    f.flags = 1
+    assert (try save_notification(pending, mut f, mut data)).is_err()
+    f.flags = 0
+    save_notification(pending, mut f, mut data)?
+    assert f.bytes == 8 && data.to_str()? == "restore\n"
+    assert (try save_notification(pending, mut f, mut data)).is_err()
+    f.bytes = 0
+    f.alias = 3
+    f.fd = 4
+    save_notification(pending, mut f, mut data)?
+    assert f.bytes == 0 && data.len() == 8
+}

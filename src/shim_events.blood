@@ -1,0 +1,186 @@
+namespace bvisor
+
+fn shim_time() -> std.bytes.Bytes needs { Linux } {
+    let now = [0u64, 0u64]
+    if (Linux.realtime(228, 0, mut now) ?? -1) != 0 { now[0] = Linux.seconds(0).to_u64() }
+    let result = std.bytes.Bytes.new()
+    scalar(mut result, 1, now[0])
+    scalar(mut result, 2, now[1])
+    result
+}
+
+fn shim_exit(pid: i32, code: i32, time: [u8], deleted: bool) -> std.bytes.Bytes {
+    let result = std.bytes.Bytes.new()
+    let shift = if deleted { 1u64 } else { 0u64 }
+    if deleted { scalar(mut result, 1, pid.to_u64()) }
+    scalar(mut result, 1 + shift, code.to_u64())
+    embedded(mut result, 2 + shift, time)
+    result
+}
+
+struct ShimPublisher {
+    address: str
+    ns: str
+    pending: Vec<std.bytes.Bytes> = []
+    cursor: u64 = 0
+    input: RpcInput = RpcInput { fd: -1 }
+    attempts: u64 = 0
+    next: u64 = 0
+    stream: u32 = 1
+    dropped: u64 = 0
+}
+
+// Events go only to the host socket supplied by containerd at startup.
+// A slow publisher must not block Wait, guest exit or task management.
+fn ShimPublisher.emit(mut p: ShimPublisher, kind: str, topic: str, message: [u8]) needs { Linux } {
+    if p.address.is_empty() { return }
+    if p.pending.len() >= 256 || message.len() > 65536 { p.dropped = p.dropped + 1; return }
+    let envelope = std.bytes.Bytes.new()
+    embedded(mut envelope, 1, shim_time())
+    embedded(mut envelope, 2, p.ns)
+    embedded(mut envelope, 3, "/tasks/$topic")
+    embedded(mut envelope, 4, rpc_any("containerd.events.Task$kind", message))
+    let request = std.bytes.Bytes.new()
+    embedded(mut request, 1, envelope)
+    let rpc = std.bytes.Bytes.new()
+    embedded(mut rpc, 1, "containerd.services.events.ttrpc.v1.Events")
+    embedded(mut rpc, 2, "Forward")
+    embedded(mut rpc, 3, request)
+    scalar(mut rpc, 4, 1000000000)
+    p.pending.push(rpc)
+}
+
+fn ShimPublisher.advance(mut p: ShimPublisher) {
+    p.attempts = 0
+    p.next = 0
+    p.cursor = p.cursor + 1
+    if p.cursor == p.pending.len() {
+        p.pending.clear()
+        p.cursor = 0
+    } else if p.cursor >= 128 {
+        p.pending = p.pending.slice(p.cursor, p.pending.len())
+        p.cursor = 0
+    }
+}
+
+fn ShimPublisher.retry(mut p: ShimPublisher, now: u64) needs { Linux } {
+    close(p.input.fd)
+    p.input = RpcInput { fd: -1 }
+    p.attempts = p.attempts + 1
+    p.next = now + 100000000 * p.attempts
+    if p.attempts >= 3 { p.dropped = p.dropped + 1; p.advance() }
+}
+
+fn ShimPublisher.drive(mut p: ShimPublisher) needs { Linux, std.sys.Clock } {
+    if p.pending.is_empty() { return }
+    let now = std.sys.Clock.now()
+    if p.input.fd >= 0 {
+        if now >= p.next { p.retry(now); return }
+        let frame = try { p.input.read(2)? } catch {
+            Error { .. } | std.os.Errno { .. } => { p.retry(now); return },
+        }
+        if frame is .Some(data) {
+            let accepted = try {
+                let response = rpc_message(data.view_range(10, data.len()))?
+                let status = rpc_message(response.bytes(1)?)?
+                p.input.last == p.stream && status.uint(1)? == 0
+            } catch { Error { .. } => false }
+            if !accepted { p.retry(now); return }
+            close(p.input.fd)
+            p.input = RpcInput { fd: -1 }
+            p.advance()
+        }
+        return
+    }
+    if now < p.next { return }
+    let fd = local_stream(p.address, false) ?? -1
+    if fd < 0 { p.retry(now); return }
+    p.input = RpcInput { fd }
+    p.next = now + 1000000000
+    if !shim_peer(fd) || !rpc_send(fd, rpc_frame(p.stream, 1, p.pending[p.cursor])) { p.retry(now) }
+}
+
+fn shim_stats(u: Usage, limit: u64, pids_limit: u64) -> std.bytes.Bytes {
+    let pids = std.bytes.Bytes.new()
+    scalar(mut pids, 1, u.count)
+    scalar(mut pids, 2, pids_limit)
+    let cpu = std.bytes.Bytes.new()
+    let c = u.counters
+    scalar(mut cpu, 1, c.cpu_total ?? ((u.user + u.system) / 1000))
+    scalar(mut cpu, 2, u.user / 1000)
+    scalar(mut cpu, 3, u.system / 1000)
+    scalar(mut cpu, 4, c.periods)
+    scalar(mut cpu, 5, c.throttled)
+    scalar(mut cpu, 6, c.wait_us)
+    shim_psi(mut cpu, 7, c.cpu_psi)
+    let memory = std.bytes.Bytes.new()
+    scalar(mut memory, 1, u.anonymous)
+    scalar(mut memory, 2, u.cache)
+    scalar(mut memory, 3, c.raw.lookup("kernel_stack") ?? 0)
+    scalar(mut memory, 4, c.raw.lookup("slab") ?? 0)
+    scalar(mut memory, 5, c.raw.lookup("sock") ?? 0)
+    scalar(mut memory, 6, u.shared)
+    scalar(mut memory, 7, u.mapped)
+    // Fields 8..31 in containerd/cgroups v3, cgroup2/stats/metrics.proto.
+    let fields: Vec<str> = ["file_dirty", "file_writeback", "anon_thp", "inactive_anon", "active_anon",
+        "inactive_file", "active_file", "unevictable", "slab_reclaimable", "slab_unreclaimable", "pgfault",
+        "pgmajfault", "workingset_refault", "workingset_activate", "workingset_nodereclaim", "pgrefill",
+        "pgscan", "pgsteal", "pgactivate", "pgdeactivate", "pglazyfree", "pglazyfreed", "thp_fault_alloc",
+        "thp_collapse_alloc"]
+    for i in 0..fields.len() { scalar(mut memory, i + 8, c.raw.lookup(fields[i]) ?? 0) }
+    scalar(mut memory, 32, u.rss)
+    scalar(mut memory, 33, limit)
+    scalar(mut memory, 34, c.swap)
+    scalar(mut memory, 35, c.swap_limit)
+    scalar(mut memory, 36, c.peak)
+    scalar(mut memory, 37, c.swap_peak)
+    shim_psi(mut memory, 38, c.memory_psi)
+    let pressure = std.bytes.Bytes.new()
+    scalar(mut pressure, 1, u.pressure.low)
+    scalar(mut pressure, 2, u.pressure.high)
+    scalar(mut pressure, 3, u.pressure.maximum)
+    scalar(mut pressure, 4, u.pressure.oom)
+    scalar(mut pressure, 5, u.pressure.killed)
+    let metrics = std.bytes.Bytes.new()
+    embedded(mut metrics, 1, pids)
+    embedded(mut metrics, 2, cpu)
+    embedded(mut metrics, 4, memory)
+    if !c.rdma.is_empty() { embedded(mut metrics, 5, c.rdma) }
+    embedded(mut metrics, 6, shim_io_stats(c))
+    shim_huge_stats(mut metrics, c.huge)
+    embedded(mut metrics, 8, pressure)
+    let result = std.bytes.Bytes.new()
+    embedded(mut result, 1, rpc_any("io.containerd.cgroups.v2.Metrics", metrics))
+    result
+}
+
+test "containerd stats use microseconds for CPU counters and bytes for memory" {
+    let result = rpc_message(shim_stats(Usage { count: 4, rss: 98765, user: 15001, system: 7000 }, 123456, 42))?
+    let wrapper = rpc_message(result.bytes(1)?)?
+    assert wrapper.string(1)? == "io.containerd.cgroups.v2.Metrics"
+    let metrics = rpc_message(wrapper.bytes(2)?)?
+    assert rpc_message(metrics.bytes(1)?)?.uint(2)? == 42
+    let cpu = rpc_message(metrics.bytes(2)?)?
+    let memory = rpc_message(metrics.bytes(4)?)?
+    assert cpu.uint(1)? == 22 && cpu.uint(2)? == 15 && cpu.uint(3)? == 7
+    assert memory.uint(32)? == 98765 && memory.uint(33)? == 123456
+}
+
+test "shim metrics carry controller CPU totals, throttle counts, memory counters and events" {
+    let c = GroupStats { cpu_total: .Some(1234), periods: 51, throttled: 4, wait_us: 56,
+        peak: 8192, swap: 4096, swap_limit: 32768, swap_peak: 16384 }
+    c.raw.insert("slab", 256)
+    c.raw.insert("pgfault", 912)
+    c.raw.insert("thp_collapse_alloc", 99)
+    let pressure = MemoryEvents { low: 1, high: 2, maximum: 3, oom: 4, killed: 5 }
+    let result = rpc_message(shim_stats(Usage { counters: c, pressure }, 123456, 42))?
+    let metrics = rpc_message(rpc_message(result.bytes(1)?)?.bytes(2)?)?
+    let cpu = rpc_message(metrics.bytes(2)?)?
+    assert cpu.uint(1)? == 1234 && cpu.uint(4)? == 51 && cpu.uint(5)? == 4 && cpu.uint(6)? == 56
+    let memory = rpc_message(metrics.bytes(4)?)?
+    assert memory.uint(4)? == 256 && memory.uint(18)? == 912 && memory.uint(31)? == 99
+    assert memory.uint(34)? == 4096 && memory.uint(35)? == 32768
+    assert memory.uint(36)? == 8192 && memory.uint(37)? == 16384
+    let events = rpc_message(metrics.bytes(8)?)?
+    for i in 1..6 { assert events.uint(i)? == i }
+}

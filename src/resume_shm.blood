@@ -1,0 +1,110 @@
+namespace bvisor
+
+// All operations execute inside the fresh standalone IPC namespace
+// under the dropped guest credentials and both syscall filters. Never
+// select a kernel ID directly. Consume gaps with private one-byte
+// segments and check each allocation before attempting an attachment.
+@derive(Copy)
+struct ShmCall {
+    nr: u32
+    first: u32
+    second: u64 = 0
+    third: u32 = 0
+    expected: u64 = 0
+}
+
+const SHM_ENTRY: u64 = 27
+
+fn shm_calls(task: TaskImage, regions: Vec<Region>) -> Vec<ShmCall> fails { Error } {
+    let ops = Vec.new<ShmCall>()
+    if task.segments.is_empty() { return ops }
+    validate_segments(task, regions)?
+    let next = 0u64
+    for s in task.segments {
+        while next < s.id {
+            ops.push(ShmCall { nr: 29, first: 0, second: 1, third: 384, expected: next })
+            ops.push(ShmCall { nr: 31, first: next.to_u32() })
+            next = next + 1
+        }
+        // IPC_CREAT | IPC_EXCL for non-private keys. The only other
+        // flags come from the validated nine permission bits.
+        let flags = if s.key == 0 { s.mode } else { s.mode | 0x600 }
+        ops.push(ShmCall { nr: 29, first: s.key, second: s.size, third: flags, expected: s.id })
+        for r in regions {
+            if !s.matches(r) { continue }
+            let readonly = if r.flags == 4 { 0x1000u32 } else { 0u32 }
+            ops.push(ShmCall { nr: 30, first: s.id.to_u32(), second: r.base, third: readonly, expected: r.base })
+        }
+        if s.removed { ops.push(ShmCall { nr: 31, first: s.id.to_u32() }) }
+        next = next + 1
+    }
+    ops
+}
+
+fn emit_shm(mut code: std.bytes.Bytes, ops: Vec<ShmCall>) {
+    for op in ops {
+        code.push_byte(0xbf); code.push_u32_le(op.first)
+        code.push_u16_le(0xbe48); code.push_u64_le(op.second)
+        code.push_byte(0xba); code.push_u32_le(op.third)
+        code.push_byte(0xb8); code.push_u32_le(op.nr)
+        code.push_u16_le(0x050f)
+    }
+}
+
+fn complete_shm(t: Task, start: u64, ops: Vec<ShmCall>) -> u64 needs { Linux } fails { Error, std.os.Errno } {
+    let next = start
+    for op in ops {
+        next = next + SHM_ENTRY
+        let regs = entry_stop(t)?
+        ensure(std.bytes.load_u64_le(regs, 128) == next && std.bytes.load_u64_le(regs, 120) == op.nr.to_u64() &&
+            std.bytes.load_u64_le(regs, 112) == op.first.to_u64() && std.bytes.load_u64_le(regs, 104) == op.second &&
+            std.bytes.load_u64_le(regs, 96) == op.third.to_u64(), "invalid shared memory setup operation")?
+        let done = entry_stop(t)?
+        ensure(std.bytes.load_u64_le(done, 128) == next && std.bytes.load_u64_le(done, 80) == op.expected,
+            "cannot recreate System V shared memory")?
+    }
+    next
+}
+
+// The loader has finished all shmat calls and forked the children.
+// No application code can run until this transfer has completed.
+fn resume_shm(t: Task, task: TaskImage, ops: Vec<ShmCall>, pages: [u8]) needs { Linux } fails { Error, std.os.Errno } {
+    if task.segments.is_empty() { return }
+    ensure(host_pidfd(t.pidfd)? == t.pid && pages.len() == shm_bytes(task.segments)?, "invalid shared memory payload")?
+    let mem = open("/proc/${t.pid}/mem", 1, 0)?
+    defer close(mem)
+    let maps = open("/proc/${t.pid}/maps", 0, 0)?
+    defer close(maps)
+    let cursor = 0u64
+    for s in task.segments {
+        let count = 0u64
+        let addr = 0u64
+        for op in ops {
+            if op.nr != 30 || op.first.to_u64() != s.id { continue }
+            count = count + task.forks.len() + 1
+            if op.third == 0 { addr = op.second }
+        }
+        let actual = segment_stat(s.id, s.key, t.pid, count)?
+        let n = s.bytes()
+        ensure(actual.size == s.size && actual.mode == s.mode && actual.removed == s.removed &&
+            mapped_region(maps, addr, n, 11), "invalid restored shared memory mapping")?
+        ensure(Linux.pwrite(mem, pages[cursor..cursor + n], addr.to_i64())? == n.to_i64(),
+            "incomplete shared memory restore")?
+        cursor = cursor + n
+    }
+}
+
+test "shared memory setup consumes gaps and never requests a replacement mapping" {
+    let task = TaskImage { cwd: "/", umask: 0,
+        segments: [ShmSegment { id: 1, key: 12, size: 16, mode: 384, removed: true }] }
+    let regions: Vec<Region> = [Region { base: 65536, end: 69632, flags: 6, mapped_fd: -3 },
+        Region { base: 131072, end: 135168, flags: 4, mapped_fd: -3 }]
+    let ops = shm_calls(task, regions)?
+    assert ops.len() == 6 && ops[0].first == 0 && ops[1].nr == 31
+    assert ops[2].first == 12 && ops[2].third == 0x780 && ops[2].expected == 1
+    assert ops[3].third == 0 && ops[4].third == 4096 && ops[5].first == 1
+    let code = std.bytes.Bytes.new()
+    emit_shm(mut code, ops)
+    assert code.len() == ops.len() * SHM_ENTRY
+    assert std.bytes.load_u64_le(code, SHM_ENTRY * 4 + 7) == 131072
+}

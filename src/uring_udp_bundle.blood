@@ -1,0 +1,250 @@
+namespace bvisor
+
+// IORING_RECVSEND_BUNDLE. Take one tail snapshot, then at most 256
+// consecutive descriptors. Never recalculate a slot from a bid. Producer
+// descriptors and payload destinations may alias each other.
+const BUNDLE_IMPORT: u64 = 256
+
+@derive(Copy)
+enum BundleReceive { Inline, Wait, Multi }
+
+struct DatagramBundle {
+    buffers: Vec<SelectedBuffer> = []
+    size: u64 = 0
+    last: bool = false
+    partial: bool = false
+}
+
+fn bundled(data: [u8]) -> bool {
+    (data[0] == 26 || data[0] == 27) && (data[2] & 16) != 0
+}
+
+priv fn bundle_count(available: u64, size: u64, length: u64, sending: bool) -> u64 fails { std.os.Errno } {
+    if size == 0 { fail std.os.Errno { code: 105 } }
+    // A fresh receive without a length has one speculative iovec. A
+    // send without a length can collect the entire published prefix.
+    if length == 0 && !sending { return 1 }
+    let needed = if length == 0 { BUNDLE_IMPORT } else { (length + size - 1) / size }
+    std.num.min(std.num.min(available, BUNDLE_IMPORT), needed)
+}
+
+// Linux can shorten the first entry. Later entries that exceed the
+// remaining request are mapped partially only on incremental rings.
+priv fn DatagramBundle.extend(mut group: DatagramBundle, b: UserBufferRing, index: u64, start: u64,
+    data: [u8], limit: u64) -> bool {
+    for i in 0..(data.len() / 16) {
+        let size = std.bytes.load_u32_le(data, i * 16 + 8).to_u64()
+        let left = limit - group.size
+        if size > left && !b.incremental {
+            group.partial = true
+            if !group.buffers.is_empty() { return false }
+        }
+        let n = std.num.min(size, left)
+        group.buffers.push(SelectedBuffer { address: std.bytes.load_u64_le(data, i * 16), index,
+            slot: start + i * 16, available: size, size: n, bid: std.bytes.load_u16_le(data, i * 16 + 12) })
+        group.size = group.size + n
+        if group.size >= limit { return false }
+    }
+    true
+}
+
+fn IoRing.bundle(q: IoRing, r: Request, id: u16, length: u64, sending: bool) -> DatagramBundle
+    needs { Linux } fails { std.os.Errno } {
+    let index = q.user_buffers.find(id)
+    if index == q.user_buffers.rings.len() {
+        // Legacy groups select one record at a time.
+        if !buffer_owner(q.creator, q.creator_maps, r) { fail std.os.Errno { code: 14 } }
+        let buf = q.legacy_buffer(id, if sending { 0 } else { length }, 2)?
+        let last = q.provided[buf.index].ranges.len() == 1 && q.provided[buf.index].ranges[0].count == 1
+        return DatagramBundle { size: buf.size, buffers: [buf], last }
+    }
+    let b = q.user_buffers.rings[index]
+    if !buffer_owner(q.user_buffers.owner, q.user_buffers.maps, r) { fail std.os.Errno { code: 14 } }
+    let tail = std.bytes.load_u16_le(r.input(b.base + 14, 2)?, 0)
+    let ready = b.ready(tail)?
+    let offset = b.head.to_u64() % b.entries.to_u64()
+    let start = b.base + offset * 16
+    let first = r.input(start, 16)?
+    let count = bundle_count(ready, std.bytes.load_u32_le(first, 8).to_u64(), length, sending)?
+    let limit = if length == 0 { 0x7fffffffu64 } else { length }
+    let group = DatagramBundle {}
+    let more = group.extend(b, index, start, first, limit)
+    let span = std.num.min(count, b.entries.to_u64() - offset)
+    if more && span > 1 {
+        more = group.extend(b, index, start + 16, r.input(start + 16, (span - 1) * 16)?, limit)
+    }
+    if more && count > span {
+        more = group.extend(b, index, b.base, r.input(b.base, (count - span) * 16)?, limit)
+    }
+    group.last = more && count == ready
+    group
+}
+
+// SEND claims all selected entries on an ordinary producer ring. RECV
+// stops at the last byte copied. An incremental ring advances by bytes
+// in either case and stops at the first empty or partially used slot.
+fn commit_bundle(mut q: IoRing, mut pins: SubmissionPins, r: Request, group: DatagramBundle, n: u64, sending: bool)
+    -> u32 needs { Linux } fails { std.os.Errno } {
+    if n == 0 { return 0 }
+    if n > group.size { fail std.os.Errno { code: 5 } }
+    let first = group.buffers[0]
+    let bid = first.bid.to_u32() << 16
+    if first.slot != 0 && !q.user_buffers.rings[first.index].incremental {
+        let count = group.buffers.len()
+        if !sending {
+            let end = 0u64
+            for i in 0..count {
+                end = end + group.buffers[i].size
+                if end >= n { count = i + 1; break }
+            }
+        }
+        let head = q.user_buffers.rings[first.index].head.to_u64()
+        q.user_buffers.rings[first.index].head = ((head + count) & 65535).to_u16()
+        return bid | 1
+    }
+    let left = n
+    for slot in group.buffers {
+        let used = std.num.min(slot.size, left)
+        let flags = q.commit_buffer(mut pins, r, slot, used)?
+        left = left - used
+        if left == 0 || used == 0 { return bid | (flags & 17) }
+    }
+    fail std.os.Errno { code: 5 }
+}
+
+fn receive_bundle(mut pins: SubmissionPins, r: Request, mut q: IoRing, fd: i32, id: u16,
+    length: u64, flags: u32, mode: BundleReceive, scratch: DatagramScratch) -> FileResult
+    needs { Linux } fails { std.os.Errno } {
+    let group = q.bundle(r, id, length, false)?
+    let size = std.num.min(group.size, AIO_TRANSFER)
+    let packet = try { scratch.recv(r, fd, flags, size, DatagramMetadata {})? } catch {
+        std.os.Errno { code: 11 } if (flags & 64) == 0 => {
+            if (flags & 0x2000) == 0 && udp_read_closed(fd)? {
+                return FileResult { value: 0, short: (flags & 256) != 0 && size != 0 }
+            }
+            fail std.os.Errno { code: if mode is .Wait { 11 } else { 95 } }
+        },
+        _ => ?,
+    }
+    let remaining = packet.copied
+    let out = DatagramOutput {}
+    for slot in group.buffers {
+        if remaining == 0 { break }
+        let part = std.num.min(remaining, slot.size)
+        out.packet(slot.address, part)
+        remaining = remaining - part
+    }
+    if remaining != 0 { fail std.os.Errno { code: 5 } }
+    out.deliver(mut pins, r, scratch)?
+    let cflags = commit_bundle(mut q, mut pins, r, group, packet.copied, false)?
+    FileResult { value: if (flags & 32) != 0 { packet.full } else { packet.copied }, flags: cflags,
+        short: (mode is .Multi && group.last) || ((flags & 256) != 0 && packet.full != group.size) }
+}
+
+// Gather the selected bytes into one private packet. The worker sees
+// only this bounded copy and an optional validated UDP destination.
+priv fn DatagramBundle.payload(group: DatagramBundle, r: Request) -> std.bytes.Bytes
+    needs { Linux } fails { std.os.Errno } {
+    if group.size > AIO_TRANSFER { fail std.os.Errno { code: 90 } }
+    let sources = Vec.with_capacity<u64>(2 * group.buffers.len())
+    let total = 0u64
+    for slot in group.buffers {
+        if slot.size == 0 { continue }
+        if slot.address == 0 || slot.size > group.size - total ||
+            slot.address > 0x8000000000000000 - slot.size { fail std.os.Errno { code: 14 } }
+        sources.push(slot.address)
+        sources.push(slot.size)
+        total = total + slot.size
+    }
+    if total != group.size { fail std.os.Errno { code: 5 } }
+    r.gather_input(sources, total)?
+}
+
+// SEND takes ownership on selection, including on a later copy or
+// socket error. A retry consumes the next available bundle without
+// the first length limit. Bound work and reserve a final CQE before
+// publishing MORE, even if a producer is continuously adding slots.
+fn send_bundles(mut out: InlineCompletions, mut pins: SubmissionPins, r: Request, mut q: IoRing, head: u64,
+    data: [u8], channel: i32, address: [u8]) -> FileResult needs { Linux } fails { std.os.Errno } {
+    let socket = hold_inet(pins.access, r, mut q, data)?
+    let fd = socket.fd
+    defer { if socket.tcp { release_tcp(channel, fd) } else { close(fd) } }
+    let options = std.bytes.load_u32_le(data, 28)
+    if socket.tcp {
+        check_stream_operation(fd, data, false)?
+        if !address.is_empty() || std.bytes.load_u64_le(data, 8) != 0 { fail std.os.Errno { code: 95 } }
+    }
+    poll_transfer_first(fd, data, false)?
+    let length = std.bytes.load_u32_le(data, 24).to_u64()
+    let id = std.bytes.load_u16_le(data, 40)
+    let tag = std.bytes.load_u64_le(data, 32)
+    for i in 0..32 {
+        if ring_distance(q.tail, head) + out.records.len() / cqe_size(q.setup) >= q.capacity {
+            fail std.os.Errno { code: 75 }
+        }
+        let group = q.bundle(r, id, length, true)?
+        let flags = commit_bundle(mut q, mut pins, r, group, group.size, true)?
+        let value = try {
+            let packet = group.payload(r)?
+            if socket.tcp {
+                // Each send transfers a distinct pin to the worker.
+                // Keep the checked original through the last bundle.
+                let body = std.bytes.Bytes.new()
+                body.push_byte(84)
+                body.push_bytes(packet)
+                let copy = Linux.fcntl(fd, 1030, 3)?
+                send_stream(r, channel, copy, body, options)?
+            } else { send_udp_payload(r, channel, fd, packet, address)? }
+        } catch {
+            std.os.Errno { code } => 0x100000000 - code.to_u64(),
+        }
+        if value < group.size { return FileResult { value, flags, short: (options & 256) != 0 } }
+        if group.last || value == 0 || value >= 0x80000000 || i == 31 ||
+            (data[2] & 1) != 0 || !out.pair_room(q, head) {
+            return FileResult { value, flags }
+        }
+        out.publish(mut q, head, tag, value, flags | 2)?
+        length = 0
+    }
+    fail std.os.Errno { code: 5 }
+}
+
+test "only selected socket send and receive support bundle submission" {
+    let sqe = std.bytes.Bytes.zeroed(64)
+    sqe.set(2, 16)
+    for op in [26u8, 27] {
+        sqe.set(0, op)
+        sqe.set(1, 0)
+        assert ring_prepare(.None, sqe, false) == 22
+        sqe.set(1, SQ_BUFFER_SELECT)
+        assert ring_prepare(.None, sqe, false) == 0
+        sqe.set(2, 17)
+        assert ring_prepare(.None, sqe, false) == 0
+        sqe.set(2, 16)
+    }
+    sqe.set(0, 26)
+    assert ring_prepare(.None, sqe, true) == 95
+    sqe.set(0, 10)
+    assert ring_prepare(.None, sqe, false) == 22
+}
+
+test "datagram bundles bound imports and truncate only eligible slots" {
+    assert bundle_count(1024, 1, 8192, false)? == BUNDLE_IMPORT
+    assert bundle_count(5, 8, 17, false)? == 3
+    assert bundle_count(5, 8, 0, false)? == 1
+    assert bundle_count(5, 8, 0, true)? == 5
+    assert (try bundle_count(1, 0, 4, true)).is_err()
+    let b = UserBufferRing { base: 4096, entries: 4, id: 2, incremental: false, minimum: 0 }
+    let data = std.bytes.Bytes.zeroed(32)
+    data.put_u32_le(8, 3)
+    data.put_u32_le(24, 4)
+    data.put_u16_le(28, 17)
+    let group = DatagramBundle {}
+    assert !group.extend(b, 0, b.base, data, 6)
+    assert group.partial && group.size == 3 && group.buffers.len() == 1
+    group = DatagramBundle {}
+    b.incremental = true
+    assert !group.extend(b, 0, b.base, data, 6)
+    assert !group.partial && group.size == 6 && group.buffers[1].size == 3 && group.buffers[1].bid == 17
+    assert group.buffers[1].slot == b.base + 16 && group.buffers[1].available == 4
+}

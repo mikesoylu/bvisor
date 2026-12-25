@@ -1,0 +1,59 @@
+namespace bvisor
+
+// UDP sockets without a local port are absent from inet_diag. A local
+// SHUT_WR alone is also invisible to poll. Record socket inode numbers
+// at SHUT_WR, including before a UDP disconnect drops the local port.
+// This is checkpoint metadata only. It never authorizes an operation.
+struct ShutdownLog {
+    writes: Set<u64> = Set.new<u64>()
+    lost: bool = false
+}
+
+fn ShutdownLog.record(mut log: ShutdownLog, ino: u64) {
+    if ino == 0 || log.writes.len() >= 4096 { log.lost = true }
+    else { let _ = log.writes.insert(ino) }
+}
+
+// O_PATH avoids keeping a live socket reference in the supervisor.
+// In particular the final TCP close could otherwise wait for SO_LINGER.
+priv fn shutdown_inode(tid: u32, num: u64) -> u64 needs { Linux } fails { std.os.Errno } {
+    let fd = open("/proc/$tid/fd/$num", O_PATH, 0)?
+    defer close(fd)
+    let st = stat_words(fd)?
+    if (st[3] & 0xf000) != 0xc000 { return 0 }
+    st[1]
+}
+
+fn observe_shutdown(mut log: ShutdownLog, r: Request) needs { Linux } {
+    let num = r.a & 0xffffffff
+    if num > 0x7fffffff || (r.b & 0xffffffff) != 1 { r.direct(); return }
+    if !r.valid() { return }
+    let ino = try { shutdown_inode(r.tid, num)? } catch {
+        std.os.Errno { code: 2 } => 0u64,
+        std.os.Errno { .. } => { log.lost = true; 0u64 },
+    }
+    if r.continued() && ino != 0 { log.record(ino) }
+}
+
+// The restore stub has already installed the combined descriptor table.
+// Seed the new log from the fresh sockets before the loader forks or
+// starts the workload. Never use a socket number from the old namespace.
+fn restored_writes(mut log: ShutdownLog, image: TaskImage, pid: i32) needs { Linux } fails { Error, std.os.Errno } {
+    for f in image.entries {
+        let net = f.inet ?? { continue }
+        if net.udp_shutdown != 2 { continue }
+        let ino = shutdown_inode(pid.to_u32(), f.fd.to_u64())?
+        ensure(ino != 0, "missing restored UDP socket")?
+        log.record(ino)
+    }
+}
+
+test "shutdown observation bounds unique sockets and keeps overflow visible" {
+    let log = ShutdownLog {}
+    for _ in 0..5000 { log.record(7) }
+    assert !log.lost && log.writes.len() == 1 && log.writes.contains(7)
+    for i in 8..4103 { log.record(i) }
+    assert !log.lost && log.writes.len() == 4096
+    log.record(4103)
+    assert log.lost && log.writes.len() == 4096
+}

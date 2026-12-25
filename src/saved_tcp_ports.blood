@@ -1,0 +1,175 @@
+namespace bvisor
+
+// A TCP port can be used by several loopback connections, even if the
+// client never requested SO_REUSEADDR. Index whole directional tuples
+// for matching. Port numbers alone identify roles, never connections.
+struct PortPlan {
+    number: u16 = 0
+    modes: u8 = 0
+    listener: Option<u64> = .None
+    idle: bool = false
+    edges: Vec<u64> = []
+    role: u8 = 0
+}
+
+priv fn port_id(net: SavedInet, port: u16) -> u32 {
+    port.to_u32() + (if net.ipv6 { 65536u32 } else { 0u32 })
+}
+
+priv fn tuple_id(net: SavedInet, port: u16, peer: u16) -> u64 {
+    (port_id(net, port).to_u64() << 16) | peer.to_u64()
+}
+
+// Reconstruct each connected component with one listener per server
+// port. A recorded listener fixes the direction of every edge in its
+// component. Without one, start at a high-degree port to minimize the
+// number of temporary listeners for a typical fan-out.
+priv fn assign_servers(mut ports: Vec<PortPlan>, start: u64) fails { Error } {
+    let stack: Vec<u64> = [start]
+    ports[start].role = 1
+    while !stack.is_empty() {
+        let i = stack.pop() ?? { break }
+        let role = if ports[i].role == 1 { 2u8 } else { 1u8 }
+        for j in 0..ports[i].edges.len() {
+            let other = ports[i].edges[j]
+            ensure(role == 1 || ports[other].listener.is_none(), "TCP client port also has a listener")?
+            if ports[other].role == 0 {
+                ports[other].role = role
+                stack.push(other)
+            } else { ensure(ports[other].role == role, "conflicting loopback TCP port roles")? }
+        }
+    }
+}
+
+priv fn plan_ports(mut ports: Vec<PortPlan>) fails { Error } {
+    for i in 0..ports.len() {
+        if ports[i].listener.is_some() && ports[i].role == 0 { assign_servers(mut ports, i)? }
+    }
+    // All accepted sockets inherit the same IPV6_V6ONLY setting.
+    // A mixture at one port requires distinct outgoing connections.
+    for i in 0..ports.len() {
+        if ports[i].modes != 3 { continue }
+        ensure(!ports[i].edges.is_empty(), "inconsistent TCP listener modes")?
+        let neighbor = ports[i].edges[0]
+        if ports[i].role == 0 { assign_servers(mut ports, neighbor)? }
+        ensure(ports[i].role == 2, "inconsistent TCP listener modes")?
+    }
+    for i in 0..ports.len() {
+        if ports[i].role != 0 || ports[i].edges.is_empty() { continue }
+        let start = i
+        for neighbor in ports[i].edges {
+            let degree = ports[neighbor].edges.len()
+            if degree > ports[start].edges.len() ||
+                (degree == ports[start].edges.len() && ports[neighbor].number < ports[start].number) {
+                start = neighbor
+            }
+        }
+        assign_servers(mut ports, start)?
+    }
+}
+
+fn tcp_pairs(entries: Vec<FileImage>) -> Vec<TcpPair> fails { Error } {
+    let reuse = reuse_plan(entries, true)?
+    let ports = Vec.new<PortPlan>()
+    let ids = Map.new<u32, u64>()
+    let sockets = Map.new<u64, u64>()
+    for i in 0..entries.len() {
+        let net = entries[i].inet ?? { continue }
+        if !net.tcp || net.port == 0 || reuse.later.contains(entries[i].fd) { continue }
+        let id = port_id(net, net.port)
+        let slot = ids.lookup(id) ?? {
+            let next = ports.len()
+            ports.push(PortPlan { number: net.port })
+            ids.insert(id, next)
+            next
+        }
+        if net.idle { ports[slot].idle = true; continue }
+        if net.ipv6 { ports[slot].modes = ports[slot].modes | (if net.v6only { 1u8 } else { 2u8 }) }
+        if net.peer_port == 0 {
+            ensure(ports[slot].listener.is_none(), "ambiguous TCP listener")?
+            ports[slot].listener = .Some(i)
+        } else {
+            let key = tuple_id(net, net.port, net.peer_port)
+            ensure(!sockets.contains(key), "duplicate connected TCP tuple")?
+            sockets.insert(key, i)
+        }
+    }
+    let waiting = Set.new<u64>()
+    let pairs = Vec.new<TcpPair>()
+    for i in 0..entries.len() {
+        let net = entries[i].inet ?? { continue }
+        if !net.tcp || net.peer_port == 0 { continue }
+        let local = ids.lookup(port_id(net, net.port)) ?? { fail Error { message: "missing TCP port" } }
+        let remote = ids.lookup(port_id(net, net.peer_port)) ?? { fail Error { message: "missing loopback TCP peer" } }
+        ensure(local != remote && !ports[local].idle && !ports[remote].idle, "invalid connected TCP port")?
+        if sockets.lookup(tuple_id(net, net.peer_port, net.port)) is .Some(j) {
+            if j < i { continue }
+            let peer = entries[j].inet ?? { fail Error { message: "missing TCP peer" } }
+            ensure(entries[i].inode != entries[j].inode, "duplicate TCP peer")?
+            // A local read shutdown sends no FIN. Each sent FIN still
+            // requires a peer in CLOSE_WAIT, in either orientation.
+            let a = net.fin & 3
+            let b = peer.fin & 3
+            ensure((a == 0 && b == 0) || (a == 1 && b == 2) ||
+                (a == 2 && b == 1), "inconsistent TCP shutdown state")?
+            pairs.push(TcpPair { server: j, client: i })
+        } else {
+            let queue = ports[remote].listener ?? { fail Error { message: "missing pending TCP listener" } }
+            let listener = entries[queue].inet ?? { fail Error { message: "missing TCP listener" } }
+            ensure(listener.pending && (net.fin == 0 || net.fin == 1 || net.fin == 4 || net.fin == 5) &&
+                entries[i].bytes == 0 && waiting.insert(queue),
+                "missing or ambiguous pending TCP peer")?
+            pairs.push(TcpPair { server: queue, client: i, waiting: true })
+        }
+        ports[local].edges.push(remote)
+        ports[remote].edges.push(local)
+    }
+    ensure(waiting.len() == tcp_waiting(entries), "missing waiting TCP client")?
+    plan_ports(mut ports)?
+    for pair in mut pairs {
+        let net = entries[pair.client].inet ?? { fail Error { message: "missing TCP pair" } }
+        let local = ids.lookup(port_id(net, net.port)) ?? { fail Error { message: "missing TCP endpoint" } }
+        let remote = ids.lookup(port_id(net, net.peer_port)) ?? { fail Error { message: "missing TCP endpoint" } }
+        let reverse = ports[local].role == 1
+        if reverse {
+            ensure(!pair.waiting, "invalid pending TCP direction")?
+            let index = pair.client
+            pair.client = pair.server
+            pair.server = index
+        }
+        let server = if reverse { local } else { remote }
+        let client = if reverse { remote } else { local }
+        if ports[server].listener is .Some(index) { pair.listener = entries[index].fd }
+        pair.shared = ports[client].edges.len() > 1
+    }
+    pairs
+}
+
+fn shared_tcp_clients(pairs: Vec<TcpPair>) -> u64 {
+    let count = 0u64
+    for pair in pairs { if pair.shared { count = count + 1 } }
+    count
+}
+
+test "TCP port plans respect listeners, shared clients and conflicting roles" {
+    let ports: Vec<PortPlan> = [
+        PortPlan { edges: [1, 3] }, PortPlan { edges: [0, 2], listener: .Some(9) },
+        PortPlan { edges: [1, 3] }, PortPlan { edges: [0, 2] },
+    ]
+    plan_ports(mut ports)?
+    assert ports[0].role == 2 && ports[1].role == 1 && ports[2].role == 2 && ports[3].role == 1
+    let invalid: Vec<PortPlan> = [
+        PortPlan { edges: [1], listener: .Some(1) }, PortPlan { edges: [0], listener: .Some(2) },
+    ]
+    assert (try plan_ports(mut invalid)).is_err()
+    let cycle: Vec<PortPlan> = [PortPlan { edges: [1, 2] }, PortPlan { edges: [2, 0] }, PortPlan { edges: [0, 1] }]
+    assert (try plan_ports(mut cycle)).is_err()
+    let alone: Vec<PortPlan> = [PortPlan { number: 2000, edges: [1] }, PortPlan { number: 7, edges: [0] }]
+    plan_ports(mut alone)?
+    assert alone[1].role == 1 && alone[0].role == 2
+    let mixed: Vec<PortPlan> = [
+        PortPlan { modes: 3, edges: [1, 2] }, PortPlan { edges: [0] }, PortPlan { edges: [0] },
+    ]
+    plan_ports(mut mixed)?
+    assert mixed[0].role == 2
+}

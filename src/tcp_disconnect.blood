@@ -1,0 +1,104 @@
+namespace bvisor
+
+test "discard TCP payloads in descriptor order while keeping unrelated data" {
+    let net = SavedInet { port: 5000, tcp: true, ipv6: true, wildcard: false, peer_port: 4000, fin: 1,
+        sndbuf: 1048576, rcvbuf: 65536, keepalive: true }
+    let stream = FileImage { fd: 4, path: "socket:[1]", device: 7, inode: 1, offset: 0, flags: 2, bytes: 4,
+        seconds: 0, nanos: 0, kind: "inet", size: 0, inet: .Some(net) }
+    let pipe = FileImage { fd: 3, path: "pipe:[2]", device: 7, inode: 2, offset: 0, flags: 0, bytes: 1,
+        seconds: 0, nanos: 0, kind: "pipe", size: 0 }
+    let last = pipe.clone()
+    last.fd = 5
+    last.bytes = 3
+    let task = TaskImage { cwd: "/", umask: 0, entries: [pipe, stream, last] }
+    let data = std.bytes.Bytes.new()
+    data.push_str("aDROPbc")
+    assert (try disconnect_tcp(mut task, mut data)).is_err()
+    data.push_str("d")
+    disconnect_tcp(mut task, mut data)?
+    assert task.entries[1].bytes == 0 && descriptor_bytes(task)? == 4 && data.to_str()? == "abcd"
+    let idle = task.entries[1].inet ?? { assert false; return }
+    assert idle.idle && idle.wildcard && idle.ipv6 && idle.keepalive && idle.peer_port == 0 && idle.port == 0 && idle.fin == 0
+    disconnect_tcp(mut task, mut data)?
+    assert data.to_str()? == "abcd"
+}
+
+// The capture-only set is discarded before encoding. Mark sockets by
+// inode so a duplicated or inherited descriptor has the same disposition.
+struct DetachedStreams {
+    enabled: bool = false
+    inodes: Set<u64> = Set.new<u64>()
+}
+
+fn SavedInet.disconnect(mut net: SavedInet) {
+    net.idle = true
+    net.port = 0
+    net.wildcard = true
+    net.peer_port = 0
+    net.fin = 0
+    net.tuning.peek_offset = -1
+    // TCP autotuning can exceed the limits for an unconnected socket.
+    net.sndbuf = 0
+    net.rcvbuf = 0
+}
+
+fn disconnect_tcp(mut task: TaskImage, mut buffers: std.bytes.Bytes) fails { Error } {
+    disconnect_streams(mut task, mut buffers, DetachedStreams {})?
+}
+
+// Only change the saved descriptions. On restore compact the descriptor
+// payloads after the original image has passed validation. During capture
+// no receive payloads have been copied yet.
+fn disconnect_streams(mut task: TaskImage, mut buffers: std.bytes.Bytes, detached: DetachedStreams) fails { Error } {
+    let changed = Set.new<i32>()
+    let queued = for f in task.entries {
+        if connected_tcp(f) && f.bytes > 0 { break true }
+    } else { false }
+    let data = std.bytes.Bytes.new()
+    if queued {
+        ensure(descriptor_bytes(task)? == buffers.len(), "missing descriptor data at TCP disconnect")?
+        data = std.mem.replace(mut buffers, std.bytes.Bytes.new())
+    }
+    let pos = 0u64
+    for i in 0..task.entries.len() {
+        let start = pos
+        pos = pos + task.entries[i].bytes
+        if queued && !connected_tcp(task.entries[i]) && pos > start { buffers.push_bytes(data.view_range(start, pos)) }
+        if task.entries[i].kind == "inet" && detached.inodes.contains(task.entries[i].inode) {
+            changed.insert(task.entries[i].fd)
+        }
+        if changed.contains(task.entries[i].alias) { changed.insert(task.entries[i].fd) }
+        let net = task.entries[i].inet.clone() ?? { continue }
+        if !net.tcp || (net.peer_port == 0 && !net.pending) { continue }
+        if net.peer_port != 0 {
+            net.disconnect()
+            task.entries[i].bytes = 0
+        } else {
+            // Keep the listen backlog and install SO_BINDTODEVICE at
+            // creation time since no pending connections are replayed.
+            net.pending = false
+            net.late_loopback = false
+        }
+        validate_inet(net)?
+        task.entries[i].inet = .Some(net)
+        changed.insert(task.entries[i].fd)
+    }
+    if changed.is_empty() { return }
+    // An old edge does not describe the new disconnected endpoint.
+    // Keep EPOLLONESHOT disables and unrelated consumed edges intact.
+    for i in 0..task.entries.len() {
+        for j in 0..task.entries[i].interests.len() {
+            if changed.contains(task.entries[i].interests[j].target) {
+                task.entries[i].interests[j].consumed = false
+            }
+        }
+    }
+    for i in 0..task.rings.len() {
+        for j in 0..task.rings[i].polls.len() {
+            let p = task.rings[i].polls[j]
+            if !changed.contains(p.fd) { continue }
+            ensure(p.read_group.is_none(), "cannot disconnect a pending TCP multishot read")?
+            if p.edge_consumed.is_some() { task.rings[i].polls[j].edge_consumed = .Some(false) }
+        }
+    }
+}

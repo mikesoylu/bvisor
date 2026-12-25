@@ -1,0 +1,89 @@
+namespace bvisor
+
+// Rebuild a group in two stages. Only the original owner of the accept
+// or receive queue is bound during replay. Bind the idle siblings after
+// that, before any workload runs. Linux can choose any group member for
+// future traffic, as it can after a fresh start.
+struct ReusePlan {
+    later: Set<i32> = Set.new<i32>()
+    shared: Set<u32> = Set.new<u32>()
+}
+
+fn reused_endpoints(entries: Vec<FileImage>) -> u64 {
+    let count = 0u64
+    for f in entries { if f.inet is .Some(net) && net.reuse_port { count = count + 1 } }
+    count
+}
+
+fn reuse_plan(entries: Vec<FileImage>, tcp: bool) -> ReusePlan fails { Error } {
+    let first = Map.new<u32, u64>()
+    let owners = Set.new<u64>()
+    let dual = Set.new<u16>()
+    let plan = ReusePlan {}
+    for i in 0..entries.len() {
+        let net = entries[i].inet ?? { continue }
+        if net.tcp != tcp || net.port == 0 || (tcp && (net.idle || net.peer_port != 0)) { continue }
+        ensure(owners.insert(entries[i].inode), "duplicate socket in port table")?
+        // An IPv6 wildcard also claims IPv4 traffic unless V6ONLY.
+        // Do not rely on the kernel's cross-family lookup order.
+        if net.ipv6 && net.wildcard && !net.v6only {
+            ensure(!first.contains(udp_key(false, net.port)), "overlapping dual stack bindings")?
+            dual.insert(net.port)
+        }
+        ensure(net.ipv6 || !dual.contains(net.port), "overlapping dual stack bindings")?
+        let id = udp_key(net.ipv6, net.port)
+        let old = first.lookup(id) ?? { first.insert(id, i); continue }
+        let prev = entries[old].inet ?? { fail Error { message: "missing port group member" } }
+        ensure(net.reuse_port && prev.reuse_port && net.wildcard == prev.wildcard && net.v6only == prev.v6only &&
+            net.peer_port == 0 && prev.peer_port == 0,
+            "ambiguous shared port")?
+        let queued = net.pending || net.udp_charge != 0
+        ensure(!queued || (!prev.pending && prev.udp_charge == 0), "multiple active queues on one port")?
+        plan.shared.insert(id)
+        if queued {
+            plan.later.insert(entries[old].fd)
+            first.insert(id, i)
+        } else { plan.later.insert(entries[i].fd) }
+    }
+    plan
+}
+
+fn restore_reuse_port(fd: i32, net: SavedInet) needs { Linux } fails { Error, std.os.Errno } {
+    let expected = if net.reuse_port { 1u32 } else { 0u32 }
+    if socket_setting(fd, 15)?[0] == expected { return }
+    let _ = Linux.set_sock_int(54, fd.to_i64(), 1, 15, [expected.to_i32()], 4)?
+    ensure(socket_setting(fd, 15)?[0] == expected, "cannot restore port reuse")?
+}
+
+test "queue owners take precedence over earlier reuse port listeners" {
+    let net = SavedInet { port: 8000, tcp: true, ipv6: false, wildcard: true, reuse_port: true }
+    let a = FileImage { fd: 3, path: "socket:[1]", device: 7, inode: 1, offset: 0, flags: 2,
+        seconds: 0, nanos: 0, kind: "inet", size: 0, inet: .Some(net.clone()) }
+    let b = a.clone()
+    b.fd = 4
+    b.inode = 2
+    net.pending = true
+    b.inet = .Some(net.clone())
+    let p = reuse_plan([a.clone(), b.clone()], true)?
+    assert p.later.contains(3) && !p.later.contains(4) && p.shared.contains(8000)
+    a.inet = .Some(net.clone())
+    assert (try reuse_plan([a.clone(), b.clone()], true)).is_err()
+    net.pending = false
+    net.reuse_port = false
+    a.inet = .Some(net.clone())
+    assert (try reuse_plan([a.clone(), b.clone()], true)).is_err()
+    net.reuse_port = true
+    net.wildcard = false
+    a.inet = .Some(net.clone())
+    assert (try reuse_plan([a.clone(), b.clone()], true)).is_err()
+    net.ipv6 = true
+    a.inet = .Some(net.clone())
+    assert reuse_plan([a.clone(), b.clone()], true)?.later.is_empty()
+    net.wildcard = true
+    a.inet = .Some(net.clone())
+    assert (try reuse_plan([a.clone(), b.clone()], true)).is_err()
+    assert (try reuse_plan([b.clone(), a.clone()], true)).is_err()
+    net.v6only = true
+    a.inet = .Some(net)
+    assert reuse_plan([a, b], true)?.later.is_empty()
+}

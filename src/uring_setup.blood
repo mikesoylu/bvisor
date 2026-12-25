@@ -1,0 +1,111 @@
+namespace bvisor
+
+const RING_CQSIZE: u32 = 8
+const RING_CLAMP: u32 = 16
+const RING_DISABLED: u32 = 64
+const RING_SUBMIT_ALL: u32 = 128
+const RING_SQE128: u32 = 1024
+const RING_CQE32: u32 = 2048
+const RING_SINGLE_ISSUER: u32 = 4096
+const RING_NO_ARRAY: u32 = 65536
+const MAX_CQ: u64 = 2048
+
+fn ring_count(n: u64, bound: u64, clamp: bool) -> u64 fails { std.os.Errno } {
+    if n == 0 || (n > bound && !clamp) { fail std.os.Errno { code: 22 } }
+    let size = 1u64
+    while size < n && size < bound { size = size * 2 }
+    size
+}
+
+// Validate against private capacities before calculating any offsets.
+// All counts returned are powers of two, even with CLAMP.
+fn ring_geometry(sq: u64, cq: u64, flags: u32) -> (u64, u64) fails { std.os.Errno } {
+    let allowed = RING_CQSIZE | RING_CLAMP | RING_DISABLED | RING_SUBMIT_ALL | RING_SQE128 | RING_CQE32 |
+        RING_SINGLE_ISSUER | RING_NO_ARRAY
+    if (flags & allowed) != flags { fail std.os.Errno { code: 22 } }
+    let clamp = (flags & RING_CLAMP) != 0
+    let entries = ring_count(sq, MAX_SQ, clamp)?
+    let completions = if (flags & RING_CQSIZE) == 0 { entries * 2 } else { ring_count(cq, MAX_CQ, clamp)? }
+    if completions < entries { fail std.os.Errno { code: 22 } }
+    (entries, completions)
+}
+
+fn sqe_size(flags: u32) -> u64 { if (flags & RING_SQE128) != 0 { 128 } else { 64 } }
+fn cqe_size(flags: u32) -> u64 { if (flags & RING_CQE32) != 0 { 32 } else { 16 } }
+
+// Linux 6.12 registration and submission opcode namespaces. Allowing
+// an opcode in this mask never enables an unsupported engine operation.
+const RING_REG_OPS: u64 = 31
+const RING_SQ_OPS: u64 = 58
+
+@derive(std.Json, Copy)
+struct RingRestrictions {
+    registration: u64 = 0
+    submission: u64 = 0
+    allowed: u8 = 0
+    required: u8 = 0
+}
+
+fn RingRestrictions.permits(rules: RingRestrictions, opcode: u8, flags: u8) -> bool {
+    opcode.to_u64() < RING_SQ_OPS &&
+        (rules.submission & (1u64 << opcode.to_u64())) != 0 &&
+        (flags & rules.required) == rules.required &&
+        (flags & (rules.allowed | rules.required)) == flags
+}
+
+fn ring_rules(data: [u8]) -> RingRestrictions fails { std.os.Errno } {
+    let rules = RingRestrictions {}
+    for i in 0..(data.len() / 16) {
+        let kind = std.bytes.load_u16_le(data, i * 16)
+        let value = data[i * 16 + 2]
+        let n = value.to_u64()
+        match kind {
+            0 if n < RING_REG_OPS => rules.registration = rules.registration | (1u64 << n),
+            1 if n < RING_SQ_OPS => rules.submission = rules.submission | (1u64 << n),
+            2 => rules.allowed = value,
+            3 => rules.required = value,
+            _ => fail std.os.Errno { code: 22 },
+        }
+    }
+    rules
+}
+
+fn restrict_ring(mut q: IoRing, r: Request, count: u64) needs { Linux } fails { std.os.Errno } {
+    if (q.setup & RING_DISABLED) == 0 { fail std.os.Errno { code: 77 } }
+    if q.rules.is_some() { fail std.os.Errno { code: 16 } }
+    if r.c == 0 || count > RING_SQ_OPS + RING_REG_OPS + 4 { fail std.os.Errno { code: 22 } }
+    let rules = if count == 0 { RingRestrictions {} } else { ring_rules(r.input(r.c, count * 16)?)? }
+    if r.complete(0, 0) { q.rules = .Some(rules) }
+}
+
+fn enable_ring(mut q: IoRing, mut table: RingIndex, r: Request, count: u64) needs { Linux } fails { std.os.Errno } {
+    if r.c != 0 || count != 0 { fail std.os.Errno { code: 22 } }
+    if (q.setup & RING_DISABLED) == 0 { fail std.os.Errno { code: 77 } }
+    let setup = q.setup ^ RING_DISABLED
+    let issuer = if (setup & RING_SINGLE_ISSUER) != 0 { table.issuer(r.tid.to_i32())? } else { 0u64 }
+    if r.complete(0, 0) {
+        q.setup = setup
+        q.issuer = issuer
+    }
+}
+
+test "io_uring private capacities, clamping and disabled ring restrictions" {
+    let full = ring_geometry(4294967295, 4294967295, RING_CLAMP | RING_CQSIZE)?
+    assert full.0 == MAX_SQ && full.1 == MAX_CQ
+    assert ring_geometry(5, 6, RING_CQSIZE)?.1 == 8
+    assert (try ring_geometry(9, 4, RING_CQSIZE)).is_err()
+    assert (try ring_geometry(1, 0, RING_CQSIZE)).is_err()
+    assert (try ring_geometry(9, 0, 1)).is_err()
+    let data = std.bytes.Bytes.zeroed(48)
+    data.set(2, 8)
+    data.set(16, 1)
+    data.set(18, 22)
+    data.set(32, 3)
+    data.set(34, 1)
+    let rules = ring_rules(data)?
+    assert rules.registration == 256 && rules.permits(22, 1)
+    assert !rules.permits(22, 0) && !rules.permits(22, 3)
+    assert !rules.permits(23, 1) && !rules.permits(255, 1)
+    data.set(18, 255)
+    assert (try ring_rules(data)).is_err()
+}

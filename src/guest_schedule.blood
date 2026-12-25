@@ -1,0 +1,220 @@
+namespace bvisor
+
+// A guest sched_setattr changes advisory state. Never give the host
+// scheduler a pointer supplied by the guest or a PID from a guest call.
+const SCHED_LIMIT: u64 = 256
+const SCHED_ATTR_SIZE: u64 = 56
+
+@derive(std.Json, Copy)
+struct GuestSchedule {
+    policy: u32
+    nice: i32
+}
+
+@derive(Copy)
+struct ScheduleOwner {
+    tid: u32
+    pin: i32
+    value: GuestSchedule
+}
+
+fn ordinary_policy(n: u32) -> bool { n == 0 || n == 3 || n == 5 }
+
+fn validate_schedule_image(value: Option<GuestSchedule>) fails { Error } {
+    if value is .Some(v) {
+        ensure(ordinary_policy(v.policy) && v.nice >= -20 && v.nice <= 19, "invalid guest scheduling attributes")?
+    }
+}
+
+fn decode_guest_schedule(data: [u8]) -> GuestSchedule fails { std.os.Errno } {
+    if data.len() < 48 || data.len() > 4096 { fail std.os.Errno { code: 7 } }
+    // Version 0 ends at byte 48. Version 1 adds the two utilization
+    // hints. Unknown fields are accepted only when entirely zero.
+    for i in std.num.min(data.len(), SCHED_ATTR_SIZE)..data.len() {
+        if data[i] != 0 { fail std.os.Errno { code: 7 } }
+    }
+    let policy = std.bytes.load_u32_le(data, 4)
+    if !ordinary_policy(policy) || std.bytes.load_u64_le(data, 8) != 0 { fail std.os.Errno { code: 22 } }
+    for i in 20..std.num.min(data.len(), SCHED_ATTR_SIZE) {
+        if data[i] != 0 { fail std.os.Errno { code: 22 } }
+    }
+    let raw = std.bytes.load_u32_le(data, 16).to_i64()
+    let signed = if raw > 2147483647 { raw - 4294967296 } else { raw }
+    GuestSchedule { policy, nice: std.num.max(-20i64, std.num.min(19i64, signed)).to_i32() }
+}
+
+fn guest_schedule_bytes(value: GuestSchedule, count: u64) -> std.bytes.Bytes fails { std.os.Errno } {
+    if count < 48 || count > 4096 { fail std.os.Errno { code: 22 } }
+    let data = std.bytes.Bytes.zeroed(std.num.min(count, SCHED_ATTR_SIZE))
+    data.put_u32_le(0, data.len().to_u32())
+    data.put_u32_le(4, value.policy)
+    let nice = value.nice.to_i64()
+    data.put_u32_le(16, (if nice < 0 { nice + 4294967296 } else { nice }).to_u32())
+    data
+}
+
+fn read_guest_schedule(r: Request) -> GuestSchedule needs { Linux } fails { std.os.Errno } {
+    let size = std.bytes.load_u32_le(r.input(r.b, 4)?, 0).to_u64()
+    if size == 0 { size = 48 }
+    if size < 48 || size > 4096 { fail std.os.Errno { code: 7 } }
+    // Use the length from the first copy to bound the second, even if
+    // a different guest thread changes the structure during the call.
+    decode_guest_schedule(r.input(r.b, size)?)?
+}
+
+fn reap_schedules(mut owners: Vec<ScheduleOwner>) needs { Linux } {
+    let i = owners.len()
+    while i > 0 {
+        i = i - 1
+        if !readable(owners[i].pin, 0) { continue }
+        let old = owners.swap_remove(i) ?? { continue }
+        close(old.pin)
+    }
+}
+
+fn schedule_index(owners: Vec<ScheduleOwner>, tid: u32) -> u64 {
+    for i in 0..owners.len() { if owners[i].tid == tid { return i } }
+    owners.len()
+}
+
+// Queries only depend on the target and, for first use in notify mode,
+// its possible ancestor. Sweep other pidfds before growing the table.
+priv fn live_schedule_index(mut owners: Vec<ScheduleOwner>, tid: u32) -> u64 needs { Linux } {
+    let i = schedule_index(owners, tid)
+    if i == owners.len() || !readable(owners[i].pin, 0) { return i }
+    if (try owners.swap_remove(i)) is .Ok(old) { close(old.pin) }
+    owners.len()
+}
+
+// Resolve inherited state on first use. Only a live thread group
+// leader or direct parent already tracked by this supervisor qualifies.
+fn inherited_schedule(owners: Vec<ScheduleOwner>, r: Request) -> Option<GuestSchedule> needs { Linux } {
+    if owners.is_empty() { return .None }
+    let status = proc_numeric("/proc/${r.tid}/status")
+    for field in ["Tgid:", "PPid:"] {
+        let pid = id_number(descriptor_info(status, field) ?? { continue }) ?? { continue }
+        let i = schedule_index(owners, pid.to_u32())
+        if i < owners.len() && !readable(owners[i].pin, 0) { return .Some(owners[i].value) }
+    }
+    .None
+}
+
+fn request_target(r: Request, target: u32) -> u32 needs { Linux } {
+    if target == 0 { return r.tid }
+    if target > 2147483647 { return 0 }
+    let ns = open("/proc/${r.tid}/ns/pid", 0, 0) ?? { return 0 }
+    defer close(ns)
+    let pid = Linux.ioctl_arg(ns, 0x8004b706, target.to_i32()) ?? { return 0 }
+    if pid > 0 && r.valid() { pid.to_u32() } else { 0 }
+}
+
+priv fn inherited_nice(r: Request) -> i32 needs { Linux } fails { std.os.Errno } {
+    let parts = proc_numeric("/proc/${r.tid}/stat").split(") ")
+    let fields = parts[parts.len() - 1].split(" ")
+    if fields.len() < 17 { fail std.os.Errno { code: 3 } }
+    let nice = std.num.parse_i64(fields[16]) ?? { fail std.os.Errno { code: 3 } }
+    if nice < -20 || nice > 19 || !r.valid() { fail std.os.Errno { code: 3 } }
+    nice.to_i32()
+}
+
+fn set_schedule(mut owners: Vec<ScheduleOwner>, r: Request, i: u64, value: GuestSchedule)
+    needs { Linux } fails { std.os.Errno } {
+    if i < owners.len() {
+        if r.complete(0, 0) { owners[i].value = value }
+        return
+    }
+    reap_schedules(mut owners)
+    if owners.len() >= SCHED_LIMIT { fail std.os.Errno { code: 11 } }
+    let pin = Linux.pidfd(434, r.tid.to_i64(), 128)?.to_i32()
+    if r.complete(0, 0) {
+        owners.push(ScheduleOwner { tid: r.tid, pin, value })
+    } else { close(pin) }
+}
+
+fn guest_scheduling(mut owners: Vec<ScheduleOwner>, r: Request, traced: bool) needs { Linux } fails { std.os.Errno } {
+    if (r.nr == 140 && (r.a & 0xffffffff) != 0) || (r.nr != 314 && owners.is_empty()) {
+        r.direct()
+        return
+    }
+    if r.nr == 314 && ((r.c & 0xffffffff) != 0 || r.b == 0 || (r.a & 0x80000000) != 0) {
+        fail std.os.Errno { code: 22 }
+    }
+    let id = if r.nr == 140 || r.nr == 141 { r.b } else { r.a }
+    let tid = request_target(r, (id & 0xffffffff).to_u32())
+    if r.nr == 314 && tid != r.tid { fail std.os.Errno { code: 1 } }
+    let i = live_schedule_index(mut owners, tid)
+    let current: Option<GuestSchedule> = if i < owners.len() { .Some(owners[i].value) }
+        else if !traced && tid == r.tid { inherited_schedule(owners, r) } else { .None }
+    if r.nr == 314 {
+        let value = try { read_guest_schedule(r)? } catch {
+            std.os.Errno { code: 7 } => {
+                let size = std.bytes.Bytes.new()
+                size.push_u32_le(SCHED_ATTR_SIZE.to_u32())
+                let code = r.copy_out(r.b, size)
+                r.respond(0, if code == 0 { 7 } else { code })
+                return
+            },
+            _ => ?,
+        }
+        if value.policy == 5 {
+            value.nice = if current is .Some(v) { v.nice } else { inherited_nice(r)? }
+        }
+        set_schedule(mut owners, r, i, value)?
+        return
+    }
+    // Existing scalar-filtered operations keep their native behavior
+    // until the task has a virtual scheduling policy.
+    let .Some(v) = current else { r.direct(); return }
+    if i == owners.len() && (r.nr == 140 || r.nr == 145 || r.nr == 315) {
+        // Once observed, the inherited setting belongs to this thread
+        // even after the leader changes policy or the parent exits.
+        reap_schedules(mut owners)
+        if owners.len() >= SCHED_LIMIT { fail std.os.Errno { code: 11 } }
+        let pin = Linux.pidfd(434, r.tid.to_i64(), 128)?.to_i32()
+        if !r.valid() { close(pin); return }
+        owners.push(ScheduleOwner { tid: r.tid, pin, value: v })
+    }
+    match r.nr {
+        140 => r.respond((20 - v.nice).to_u64(), 0),
+        145 => r.respond(v.policy.to_u64(), 0),
+        315 => {
+            if r.b == 0 || (r.d & 0xffffffff) != 0 { fail std.os.Errno { code: 22 } }
+            let data = guest_schedule_bytes(v, r.c & 0xffffffff)?
+            r.respond(0, r.copy_out(r.b, data))
+        },
+        141 => {
+            v.nice = (r.c & 0xffffffff).to_i32()
+            set_schedule(mut owners, r, i, v)?
+        },
+        144 => {
+            if std.bytes.load_u32_le(r.input(r.c, 4)?, 0) != 0 { fail std.os.Errno { code: 22 } }
+            v.policy = (r.b & 0xffffffff).to_u32()
+            set_schedule(mut owners, r, i, v)?
+        },
+        _ => fail std.os.Errno { code: 1 },
+    }
+}
+
+test "guest schedule attributes bound the versioned ABI before reading extensions" {
+    let value = GuestSchedule { nice: -12, policy: 3 }
+    for size in [48u64, 49u64, 56u64, 4096u64] {
+        let data = guest_schedule_bytes(value, size)?
+        assert data.len() == std.num.min(size, 56)
+        let decoded = decode_guest_schedule(data)?
+        assert decoded.nice == value.nice && decoded.policy == value.policy
+        data.put_u32_le(16, 0x80000000)
+        assert decode_guest_schedule(data)?.nice == -20
+        data.put_u32_le(16, 0x7fffffff)
+        assert decode_guest_schedule(data)?.nice == 19
+        data.put_u32_le(20, 1)
+        assert (try decode_guest_schedule(data)).is_err()
+    }
+    for size in [0u64, 47u64, 4097u64] {
+        assert (try guest_schedule_bytes(value, size)).is_err()
+    }
+    let extended = std.bytes.Bytes.zeroed(80)
+    extended.set(79, 1)
+    assert (try decode_guest_schedule(extended)).is_err()
+    assert (try validate_schedule_image(.Some(GuestSchedule { policy: 1, nice: 0 }))).is_err()
+    assert (try validate_schedule_image(.Some(GuestSchedule { policy: 3, nice: 20 }))).is_err()
+}

@@ -1,0 +1,335 @@
+namespace bvisor
+
+// Inspect a child only after all its parent's threads have
+// stopped. Verify the namespace translation and the pidfd around the
+// stop. Never take a host PID from the checkpoint or controller.
+fn fork_identity(t: Task, parent: Task, ns: i32, status: str) -> u64 needs { Linux } fails { Error, std.os.Errno } {
+    ensure(host_pidfd(t.pidfd)? == t.pid && t.internal > 1 && t.internal <= MAX_GUEST_TID &&
+        Linux.ioctl_arg(ns, 0x8004b706, t.internal)? == t.pid &&
+        id_number(descriptor_info(status, "PPid:")?)? == parent.pid, "checkpoint needs stable descendants")?
+    number(descriptor_info(status, "Threads:")?)?
+}
+
+// KCMP_VM, KCMP_FILES, KCMP_FS and KCMP_SIGHAND each have an
+// independent ordering. Only compare tasks after the entire tree is
+// stopped. Reject equal objects and any result without an ordering.
+// Binary insertion bounds kernel comparisons to O(n log n) per kind.
+priv fn separate_forks(leader: i32, children: Vec<StoppedWorker>) needs { Linux } fails { Error, std.os.Errno } {
+    let order = Vec.with_capacity<i32>(children.len() + 1)
+    for kind in 1..5 {
+        order.clear()
+        order.push(leader)
+        for child in children {
+            let pid = child.task.pid
+            let low = 0u64
+            let high = order.len()
+            while low < high {
+                let mid = low + (high - low) / 2
+                let cmp = Linux.compare_files(312, pid.to_i64(), order[mid].to_i64(), kind.to_i64(), 0, 0)?
+                ensure(cmp == 1 || cmp == 2, "fork children must have separate address, file and signal tables")?
+                if cmp == 1 { high = mid } else { low = mid + 1 }
+            }
+            let pos = order.len()
+            order.push(pid)
+            while pos > low {
+                order[pos] = order[pos - 1]
+                pos = pos - 1
+            }
+            order[low] = pid
+        }
+    }
+}
+
+fn stop_forks(s: Supervisor, leader: Task, ids: Vec<i32>, mut children: Vec<StoppedWorker>,
+    mut pins: Vec<i32>, mut workers: Vec<StoppedWorker>) needs { Linux } fails { Error, std.os.Errno } {
+    let ns = guest_namespace(leader.pid)?
+    defer close(ns)
+    let status = proc_numeric("/proc/${leader.pid}/status")
+    ensure((image_number(descriptor_info(status, "SigIgn:")?)? & 65536) == 0 &&
+        (image_number(descriptor_info(status, "SigCgt:")?)? & 65536) == 0 &&
+        !s.tracer.siglog.leader.child_changed, "fork checkpoint needs default child handling")?
+    // The private procfs lists guest process IDs directly. Verify each
+    // translation against the pinned task both before and after stopping.
+    for i in 1..ids.len() {
+        let id = ids[i]
+        ensure(id > ids[i - 1] && id <= MAX_GUEST_TID, "invalid guest process ID")?
+        let pid = Linux.ioctl_arg(ns, 0x8004b706, id)?
+        ensure(pid > 1 && pid != leader.pid, "fork family changed")?
+        let pin = Linux.pidfd(434, pid.to_i64(), 0)?.to_i32()
+        pins.push(pin)
+        let task = Task { pid, runner: pid, pidfd: pin, gate: -1, notify: leader.notify, internal: id }
+        let before = proc_numeric("/proc/$pid/status")
+        let ppid = id_number(descriptor_info(before, "PPid:")?)?
+        let parent = if ppid == leader.pid { leader } else {
+            for earlier in children {
+                if earlier.task.pid == ppid { break earlier.task }
+            } else { fail Error { message: "missing stopped fork parent" } }
+        }
+        let count = fork_identity(task, parent, ns, before)?
+        capture_stop(task, s.tracer, EXITKILL)?
+        children.push(StoppedWorker { task, parent: parent.internal })
+        ensure(count != 0 && count == fork_identity(task, parent, ns, proc_numeric("/proc/$pid/status"))?, "fork threads changed")?
+        if count > 1 {
+            let start = workers.len()
+            stop_workers(task, s.tracer, mut workers)?
+            ensure(workers.len() - start + 1 == count, "fork threads changed during capture")?
+        }
+    }
+    ensure(children.len() + 1 == ids.len() && proc_leaders(s.dir, FORK_LIMIT)? == ids,
+        "fork family changed during capture")?
+    separate_forks(leader.pid, children)?
+}
+
+fn fork_status(filters: str, t: Task, b: str) -> u32 needs { Linux } fails { Error } {
+    let child = "/proc/${t.pid}"
+    ensure(filters == descriptor_info(b, "Seccomp_filters:")?,
+        "fork children need matching seccomp filters")?
+    let parts = proc_numeric("$child/stat").split(") ")
+    let fields = parts[parts.len() - 1].split(" ")
+    // Fields 7 and 38 are the controlling terminal and exit_signal.
+    ensure(fields.len() > 35 && fields[4] == "0" && fields[35] == "17",
+        "fork child has a controlling terminal or changed exit signal")?
+    let mask = descriptor_info(b, "Umask:")?
+    read_oct(mask, 0, mask.len())?.to_u32()
+}
+
+// Keep each child's pages in ascending address order for the existing
+// image format. Count intervals and bytes across the whole family.
+struct ForkDelta {
+    spans: Vec<MemoryExtent> = []
+    pages: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+@derive(Copy)
+struct ForkBudget { bytes: u64 = 0, spans: u64 = 0 }
+
+fn record_changes(mut delta: ForkDelta, mut budget: ForkBudget, r: Region, cursor: u64, a: [u8], b: [u8])
+    needs { Linux } fails { Error } {
+    ensure(r.flags == 6 && r.mapped_fd == 0, "fork changed a non-writable private mapping")?
+    ensure(a.len() == b.len() && b.len() % 4096 == 0 && cursor >= r.base && cursor < r.end &&
+        b.len() <= r.end - cursor, "invalid fork page comparison")?
+    let pos = 0u64
+    while pos < b.len() {
+        let page = b[pos..pos + 4096]
+        if Linux.compare(a[pos..pos + 4096], page, 4096) != 0 {
+            ensure(budget.bytes <= FORK_BYTES - 4096, "fork differences exceed 64 MiB")?
+            budget.bytes = budget.bytes + 4096
+            let start = cursor + pos
+            let count = delta.spans.len()
+            if start > r.base && count != 0 && delta.spans[count-1].end == start {
+                delta.spans[count-1].end = start + 4096
+            } else {
+                ensure(budget.spans < MAX_EXTENTS, "too many child memory ranges")?
+                budget.spans = budget.spans + 1
+                delta.spans.push(MemoryExtent { start, end: start + 4096 })
+            }
+            delta.pages.push_bytes(page)
+        }
+        pos = pos + 4096
+    }
+}
+
+const FORK_CHUNK: u64 = 65536
+
+// A hole may start or end partway through a comparison chunk. Never
+// read across it, even if the pages on either side have the same flags.
+priv fn compare_inherited(mut delta: ForkDelta, mut budget: ForkBudget, r: Region, cursor: u64, a: [u8],
+    fd: i32, mut b: std.bytes.Bytes, zero: [u8], mut space: ForkSpace, mut walk: ForkWalk,
+    layout: MemoryLayout, line: str, pid: i32)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let pos = cursor
+    let limit = cursor + a.len()
+    while pos < limit {
+        let end = limit
+        if walk.removed < space.removed.len() {
+            let hole = space.removed[walk.removed]
+            if hole.start <= pos {
+                if hole.end <= limit { walk.removed = walk.removed + 1 }
+                pos = std.num.max(pos, hole.end)
+                continue
+            }
+            end = std.num.min(end, hole.start)
+        }
+        let n = end - pos
+        if fd >= 0 {
+            ensure(Linux.pread(fd, mut b.slice_mut(0, n), pos.to_i64())? == n.to_i64(), "cannot read child memory")?
+        }
+        let previous = a[pos - cursor..end - cursor]
+        let next = if fd < 0 { zero[0..n] } else { b.view_range(0, n) }
+        if Linux.compare(previous, next, n) != 0 {
+            let source = r
+            if r.flags == 4 || r.flags == 0 {
+                prepare_private_delta(mut space, r, layout, line, pid)?
+                source.flags = 6
+            }
+            record_changes(mut delta, mut budget, source, pos, previous, next)?
+        }
+        pos = end
+    }
+}
+
+// Each memory descriptor belongs to a stopped process. Read each chunk
+// of the parent once and compare it to all children while it is hot.
+// Shared mappings already belong to the restored descriptor table.
+fn fork_changes(parent: i32, children: Vec<Task>, files: Vec<i32>, pagemaps: Vec<i32>, maps: str, regions: Vec<Region>, layout: MemoryLayout,
+    mut forks: Vec<SavedFork>, mut buffers: std.bytes.Bytes) needs { Linux } fails { Error, std.os.Errno } {
+    let deltas = Vec.new<ForkDelta>()
+    for t in children {
+        ensure(host_pidfd(t.pidfd)? == t.pid && !readable(t.pidfd, 0), "fork child no longer stopped")?
+        deltas.push(ForkDelta {})
+    }
+    let budget = ForkBudget {}
+    let a = std.bytes.Bytes.zeroed(FORK_CHUNK)
+    let b = std.bytes.Bytes.zeroed(FORK_CHUNK)
+    let index = 0u64
+    let growth = false
+    let walks = Vec.new<ForkWalk>()
+    for child in forks {
+        let walk = fork_walk(child, layout.heap_end)
+        if !walk.fresh.is_empty() { growth = true }
+        walks.push(walk)
+    }
+    let zero = std.bytes.Bytes.zeroed(FORK_CHUNK)
+    for line in maps.lines() {
+        if line.is_empty() || line.ends_with(" [vsyscall]") { continue }
+        let r = regions[index]
+        index = index + 1
+        if growth { capture_growth(files, pagemaps, mut walks, r.base, mut deltas, mut budget, mut b, zero)? }
+        if (r.mapped_fd != 0 && !r.external) || line.ends_with(" [vvar]") || line.ends_with(" [vvar_vclock]") { continue }
+        if r.external && inherited_input(pagemaps, r) { continue }
+        let ranges = fork_ranges(pagemaps, r, line) ?? [ForkSpan { start: r.base, end: r.end }]
+        for span in ranges {
+            let parent_data = span.contains(0)
+            let cursor = span.start
+            while cursor < span.end {
+                let n = std.num.min(FORK_CHUNK, span.end - cursor)
+                if parent_data {
+                    ensure(Linux.pread(parent, mut a.slice_mut(0, n), cursor.to_i64())? == n.to_i64(), "cannot read parent memory")?
+                }
+                let before = if parent_data { a.view_range(0, n) } else { zero.view_range(0, n) }
+                for i in 0..children.len() {
+                    // An absent page over parent data needs a zero delta
+                    // only where the child retained the mapping.
+                    let present = span.contains(i + 1)
+                    if !present && !parent_data { continue }
+                    let bytes = n
+                    let end = forks[i].heap_end
+                    if end != 0 && r.base >= layout.heap && r.end <= layout.heap_end {
+                        if cursor >= end { continue }
+                        bytes = std.num.min(n, end - cursor)
+                    }
+                    let fd = if present { files[i] } else { -1 }
+                    compare_inherited(mut deltas[i], mut budget, r, cursor, before[0..bytes], fd,
+                        mut b, zero, mut forks[i].space, mut walks[i], layout, line, children[i].pid)?
+                }
+                cursor = cursor + n
+            }
+        }
+    }
+    if growth { capture_growth(files, pagemaps, mut walks, 0x800000000000, mut deltas, mut budget, mut b, zero)? }
+    for t in children {
+        ensure(host_pidfd(t.pidfd)? == t.pid && !readable(t.pidfd, 0), "fork child exited during memory capture")?
+    }
+    for i in 0..deltas.len() {
+        forks[i].changes = std.mem.replace(mut deltas[i].spans, Vec.new<MemoryExtent>())
+        let pages = std.mem.replace(mut deltas[i].pages, std.bytes.Bytes.new())
+        buffers.push_bytes(pages)
+    }
+}
+
+fn capture_forks(mut task: TaskImage, leader: Task, dir: str, children: Vec<StoppedWorker>, log: ForkLog, memory: i32, text: str,
+    layout: MemoryLayout, regions: Vec<Region>, leader_regs: [u8], xsize: u64, numa: Numa,
+    mut interrupted: Map<i32, std.bytes.Bytes>, mut buffers: std.bytes.Bytes, mut states: Vec<CpuState>)
+    needs { Linux, std.sys.Fs } fails { Error, std.os.Errno, std.sys.IoError, std.Malformed } {
+    ensure(task.thread.clear_tid != 0, "fork checkpoint needs a tracked TID")?
+    check_worker_tid(leader, task.thread.clear_tid)?
+    let root = open("$dir/fs", O_PATH | DIRECTORY, 0)?
+    defer close(root)
+    let child_memory = Vec.new<i32>()
+    let order = Vec.new<Task>()
+    defer close_all(child_memory)
+    ensure(states.len() == task.workers.len(), "inconsistent saved thread count")?
+    let sparse = true
+    let parent_rights = fork_view_rights(leader, regions)?
+    let filters = descriptor_info(proc_numeric("/proc/${leader.pid}/status"), "Seccomp_filters:")?
+    for entry in children {
+        let t = entry.task
+        let id = t.internal
+        let status = proc_numeric("/proc/${t.pid}/status")
+        require_unlocked(status)?
+        let umask = fork_status(filters, t, status)?
+        let pending = capture_pending(t.pid, id, true, status)?
+        let cwd = checked_cwd(root, "/proc/${t.pid}")?
+        let space = ForkSpace {}
+        let maps = stopped_maps(t, "maps", MAX_META)?
+        let actual = if maps == text && parent_rights.is_empty() { capture_layout(t, text, regions)? } else {
+            child_layout(t, task, text, maps, regions, layout, parent_rights, mut space, mut sparse)?
+        }
+        let heap_end = if actual.heap_end == layout.heap_end { 0u64 } else { actual.heap_end }
+        actual.heap_end = layout.heap_end
+        let name = std.mem.replace(mut actual.name, Vec.new<u8>())
+        ensure(layout_words(actual) == layout_words(layout) && actual.auxv == layout.auxv, "fork process bounds differ")?
+        let fd = open("/proc/${t.pid}/mem", 0, 0)?
+        child_memory.push(fd)
+        order.push(t)
+        let pending_fd = InterruptedFd {}
+        let regs = stopped_regs(t, fd, mut interrupted, mut pending_fd)?
+        validate_interrupted_fd(task, id, pending_fd)?
+        let state = ThreadState { clear_tid: task.thread.clear_tid }
+        if heap_end != 0 || space.count() != 0 {
+            let writable = child_regions(regions, layout, heap_end, space)?
+            let final = protected_layout(writable, layout, heap_end, space.protected)?
+            let _ = image_size(final, regs)?
+            capture_thread(mut state, t, final)?
+        } else { capture_thread(mut state, t, regions)? }
+        check_worker_tid(t, state.clear_tid)?
+        let mask = [0u64]
+        let _ = Linux.trace_vec(101, 0x420a, t.pid.to_i64(), 8, mut mask)?
+        let process = SavedWorker { tid: id, tls: std.bytes.load_u64_le(regs, 168), name, pending,
+            blocked: mask[0], state, affinity: capture_affinity(t.pid)?, native_schedule: .Some(read_schedule(t.pid)?) }
+        let saved = SavedFork { process, heap_end, space, parent: entry.parent, limits: capture_limits(t)?,
+            bindings: saved_bindings(numa, t.pid),
+            session: job_id(status, "NSsid:")?, group: job_id(status, "NSpgid:")? }
+        saved.signals = capture_fork_signals(task, log, t.pid, status)?
+        if cwd != task.cwd { saved.cwd = cwd }
+        if umask != task.umask { saved.umask = .Some(umask) }
+        task.forks.push(saved)
+        states.push(CpuState { regs, extended: get_extended(t)? })
+    }
+    let _ = fork_map_count(task.forks)?
+    let pagemaps = Vec.new<i32>()
+    defer close_all(pagemaps)
+    if sparse {
+        pagemaps.push(open("/proc/${leader.pid}/pagemap", 0, 0) ?? -1)
+        for t in order { pagemaps.push(open("/proc/${t.pid}/pagemap", 0, 0) ?? -1) }
+    }
+    fork_changes(memory, order, child_memory, pagemaps, text, regions, layout, mut task.forks, mut buffers)?
+    validate_forks(task, regions, layout, leader_regs, states, xsize)?
+    ensure(image_payload(task)? == buffers.len(), "fork memory payload mismatch")?
+}
+
+test "child differences coalesce across chunks and share one memory budget" {
+    let area = Region { base: 65536, end: 81920, flags: 6 }
+    let a = std.bytes.Bytes.zeroed(8192)
+    let b = std.bytes.Bytes.zeroed(8192)
+    let first = ForkDelta {}
+    let second = ForkDelta {}
+    let budget = ForkBudget { bytes: FORK_BYTES - 12288 }
+    provide { Linux } {
+        b.set(8191, 7)
+        record_changes(mut first, mut budget, area, 65536, a, b)?
+        b.set(8191, 0)
+        b.set(0, 12)
+        record_changes(mut first, mut budget, area, 73728, a, b)?
+        record_changes(mut second, mut budget, area, 65536, a, b)?
+        assert first.spans.len() == 1 && first.spans[0].start == 69632 && first.spans[0].end == 77824
+        assert first.pages.len() == 8192 && std.bytes.load_u16_le(first.pages, 4095) == 0x0c07
+        assert second.spans.len() == 1 && second.pages.len() == 4096 && budget.spans == 2
+        assert (try record_changes(mut second, mut budget, area, 73728, a, b)).is_err()
+        budget = ForkBudget { spans: MAX_EXTENTS }
+        assert (try record_changes(mut second, mut budget, area, 73728, a, b)).is_err()
+        budget = ForkBudget {}
+        area.flags = 4
+        assert (try record_changes(mut second, mut budget, area, 73728, a, b)).is_err()
+    }
+}

@@ -1,0 +1,234 @@
+namespace bvisor
+
+@derive(Copy)
+struct PortMapping { host: u64 = 0, guest: u64 = 0, udp: bool = false, ingress: bool = false, ipv6: bool = false }
+
+fn map_port(mut ports: Vec<PortMapping>, raw: [u8]) fails { Error } {
+    let item = PortMapping {}
+    for field in proto_entries("port_mappings", raw)? {
+        match field.key {
+            "sandbox_port" => item.guest = field.value,
+            "host_port" => item.host = field.value,
+            _ => {
+                ensure(field.value <= 1, "invalid port mapping type")?
+                item.udp = field.value == 1
+            },
+        }
+    }
+    ensure(item.host > 0 && item.host <= 65535 && item.guest > 0 && item.guest <= 65535, "invalid mapped port")?
+    ensure(ports.len() < 32, "too many port mappings")?
+    for prior in ports {
+        ensure(prior.udp != item.udp || prior.host != item.host, "duplicate host port mapping")?
+    }
+    ports.push(item)
+}
+
+struct PortBinding { fd: i32, udp: bool, target: std.bytes.Bytes, ingress: bool = false }
+struct MappedSender { host: i32, remote: i32, client: std.bytes.Bytes, expires: u64 }
+struct MappedPorts {
+    bindings: Vec<PortBinding> = []
+    streams: Vec<Forward> = []
+    senders: Vec<MappedSender> = []
+    packet: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn close_bindings(ports: MappedPorts) needs { Linux } {
+    for p in ports.bindings { close(p.fd) }
+}
+
+// Bind in the selected outer network before creating the private guest
+// network. The CNI worker transfers ownership to the supervisor.
+fn bind_ports(ports: Vec<PortMapping>, pod: u32, v6: PodIPv6) -> MappedPorts needs { Linux } fails { Error, std.os.Errno } {
+    let result = MappedPorts {}
+    errdefer close_bindings(result)
+    for item in ports {
+        let endpoint = forward_addr(item.host, item.ipv6)?
+        let target = if item.ipv6 {
+            endpoint.put_u64_be(8, v6.high)
+            endpoint.put_u64_be(16, v6.low)
+            let checked = v6
+            pod_target6(item, endpoint, mut checked)?
+        } else if item.ingress {
+            ensure(!item.udp && item.host == item.guest && pod_unicast(pod), "invalid ingress binding")?
+            endpoint.put_u32_be(4, pod)
+            let dest = loopback_addr(item.guest)?
+            dest.put_u32_be(4, GUEST_IP)
+            dest
+        } else { loopback_addr(item.guest)? }
+        let fd = Linux.socket(if item.ipv6 { 10 } else { 2 }, CLOEXEC | 0x800 | (if item.udp { 2 } else { 1 }), 0)?
+        errdefer close(fd)
+        if item.ipv6 { let _ = Linux.set_sock_int(54, fd.to_i64(), 41, 26, [1], 4)? }
+        let _ = Linux.bind(fd, endpoint, endpoint.len().to_u32())?
+        if !item.udp { let _ = Linux.listen(fd, 64)? }
+        result.bindings.push(PortBinding { fd, target, udp: item.udp, ingress: item.ingress })
+    }
+    result
+}
+
+fn mapped_client(addr: [u8], len: u32) -> bool {
+    len == 16 && addr.len() == 16 && std.bytes.load_u16_le(addr, 0) == 2 &&
+        std.bytes.load_u16_be(addr, 2) > 0 && addr[4] == 127
+}
+
+fn mapped_accept(binding: PortBinding, now: u64) -> Forward needs { Linux } fails { std.os.Errno, Error } {
+    let local = Linux.accept(binding.fd, 0, 0, CLOEXEC | 0x800)?
+    errdefer close(local)
+    let size = binding.target.len()
+    let ipv6 = size == 28
+    let addr = std.bytes.Bytes.zeroed(size)
+    let len = [size.to_u32()]
+    let _ = Linux.remote_addr(52, local.to_i64(), mut addr.slice_mut(0, size), mut len)?
+    if ipv6 { ensure(binding.ingress && pod_peer6(addr, len[0]), "expected an IPv6 CNI peer")? }
+    else if binding.ingress { ensure(pod_peer(addr, len[0]), "expected a CNI peer")? }
+    else { ensure(mapped_client(addr, len[0]), "expected a loopback peer")? }
+    let remote = Linux.socket(if ipv6 { 10 } else { 2 }, 0x801 | CLOEXEC, 0)?
+    errdefer close(remote)
+    let deadline = try {
+        let _ = Linux.connect(remote, binding.target, size.to_u32())?
+        0u64
+    } catch {
+        std.os.Errno { code: 115 } => now + 15000000000,
+        _ => ?,
+    }
+    Forward { local, remote, control: -1, deadline }
+}
+
+fn MappedPorts.watch_ports(p: MappedPorts, mut fds: Vec<u64>, timeout: i32) -> i32 needs { std.sys.Clock } {
+    let next = timeout
+    for b in p.bindings {
+        fds.push(if b.udp || p.streams.len() < 64 { watch(b.fd) } else { 0xffffffff })
+    }
+    for f in p.streams {
+        let pair = f.watchers()
+        fds.push(pair.0)
+        fds.push(pair.1)
+        next = deadline_timeout(f.deadline, next)
+    }
+    for sender in p.senders {
+        fds.push(watch(sender.remote))
+        next = deadline_timeout(sender.expires, next)
+    }
+    next
+}
+
+// Each loopback sender gets one connected socket in the private network.
+// The guest never supplies a host address. At capacity, new senders lose
+// packets. An idle tuple is discarded after 30 seconds.
+fn mapped_datagram(binding: PortBinding, mut senders: Vec<MappedSender>, mut packet: std.bytes.Bytes, now: u64)
+    needs { Linux } fails { std.os.Errno } {
+    if packet.is_empty() { packet.resize(65536, 0) }
+    let client = std.bytes.Bytes.zeroed(16)
+    let size = [16u32]
+    let n = Linux.receive_from(45, binding.fd.to_i64(), mut packet.slice_mut(0, 65536), 65536, 0x40,
+        mut client.slice_mut(0, 16), mut size)?.to_u64()
+    if !mapped_client(client, size[0]) { return }
+    let expires = now + 30000000000
+    for peer in mut senders {
+        if peer.host != binding.fd || Linux.compare(client, peer.client, 8) != 0 { continue }
+        peer.expires = expires
+        let _ = Linux.send(peer.remote, packet.view_range(0, n), 0x4040)?
+        return
+    }
+    if senders.len() >= 128 { return }
+    let remote = Linux.socket(2, 0x802 | CLOEXEC, 0)?
+    errdefer close(remote)
+    let _ = Linux.connect(remote, binding.target, 16)?
+    let _ = Linux.send(remote, packet.view_range(0, n), 0x4040)?
+    senders.push(MappedSender { host: binding.fd, remote, client, expires })
+}
+
+fn relay_datagram(mut sender: MappedSender, mut packet: std.bytes.Bytes, now: u64) -> bool needs { Linux } {
+    let n = try { Linux.recv(sender.remote, mut packet.slice_mut(0, 65536), 0x40)? } catch {
+        std.os.Errno { code: 11 } | std.os.Errno { code: 4 } => return true,
+        std.os.Errno { .. } => return false,
+    }
+    let _ = Linux.send_to(sender.host, packet.view_range(0, n.to_u64()), 0x4040, sender.client, 16) ?? -1
+    sender.expires = now + 30000000000
+    true
+}
+
+// One bounded step per ready socket. Drain the previous poll set before
+// appending new peers, so descriptor reuse cannot redirect readiness.
+fn MappedPorts.service(mut p: MappedPorts, fds: Vec<u64>, base: u64) needs { Linux, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let tcp = base + p.bindings.len()
+    let udp = tcp + 2*p.streams.len()
+    let i = p.senders.len()
+    while i > 0 {
+        i = i - 1
+        if now < p.senders[i].expires && (!ready(fds[udp+i]) ||
+            relay_datagram(mut p.senders[i], mut p.packet, now)) { continue }
+        let old = p.senders.swap_remove(i) ?? { continue }
+        close(old.remote)
+    }
+    i = p.streams.len()
+    while i > 0 {
+        i = i - 1
+        let up = ready(fds[tcp + 2*i])
+        let down = ready(fds[tcp + 2*i + 1])
+        if !up && !down && p.streams[i].deadline == 0 { continue }
+        // These peers already own their connected or connecting socket.
+        // The control-socket path in forward_step is never used.
+        if !(forward_step(mut p.streams[i], [], up, down, now) ?? false) {
+            let old = p.streams.swap_remove(i) ?? { continue }
+            old.release()
+        }
+    }
+    for index in 0..p.bindings.len() {
+        if !ready(fds[base+index]) { continue }
+        let b = p.bindings[index]
+        if b.udp {
+            mapped_datagram(b, mut p.senders, mut p.packet, now) ?? { continue }
+        } else if p.streams.len() < 64 {
+            let peer = mapped_accept(b, now) ?? { continue }
+            p.streams.push(peer)
+        }
+    }
+}
+
+// init may exit as soon as its last write completes. Give the already
+// connected peers a bounded chance to receive replies in kernel queues.
+// No new host traffic is accepted during this phase.
+fn MappedPorts.finish(mut p: MappedPorts) needs { Linux, std.sys.Clock } {
+    let end = std.sys.Clock.now() + 1000000000
+    for sender in mut p.senders {
+        while readable(sender.remote, 0) && std.sys.Clock.now() < end {
+            if !relay_datagram(mut sender, mut p.packet, std.sys.Clock.now()) { break }
+        }
+    }
+    let fds = Vec.new<u64>()
+    while true {
+        fds.clear()
+        let count = 0u64
+        for f in p.streams {
+            fds.push(f.down.events(f.remote, f.local))
+            if !f.down.done { count = count + 1 }
+        }
+        let remaining = deadline_timeout(end, 1000)
+        let size = fds.len()
+        if count == 0 || remaining == 0 || (Linux.poll(mut fds, size, remaining) ?? 0) <= 0 { return }
+        for i in 0..size {
+            if ready(fds[i]) {
+                let src = p.streams[i].remote
+                let dst = p.streams[i].local
+                try { pump(mut p.streams[i].down, src, dst)? } catch {
+                    std.os.Errno { .. } => p.streams[i].down.done = true,
+                }
+            }
+        }
+    }
+}
+
+test "sandbox port mappings validate transport, ports and local peer addresses" {
+    let ports = Vec.new<PortMapping>()
+    let msg = sandbox_message("networking_options { port_mappings {host_port:8000 sandbox_port:80} port_mappings {host_port:8000 sandbox_port:81 port_mapping_type: PORT_MAPPING_TYPE_UDP} }")?
+    let fields = proto_entries("networking_options", msg[0].bytes)?
+    for part in fields { map_port(mut ports, part.bytes)? }
+    assert ports.len() == 2 && ports[0].guest == 80 && ports[1].udp
+    assert (try map_port(mut ports, fields[0].bytes)).is_err()
+    assert (try map_port(mut ports, [])).is_err()
+    let addr = loopback_addr(8000)?
+    assert mapped_client(addr, 16) && !mapped_client(addr, 8)
+    addr.set(4, 192)
+    assert !mapped_client(addr, 16)
+}

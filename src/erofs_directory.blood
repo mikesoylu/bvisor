@@ -1,0 +1,97 @@
+namespace bvisor
+
+// Directory entries are 12-byte records followed by a packed string
+// table. A full block may have NUL padding after the last name.
+@derive(Copy)
+struct ErofsEntry {
+    nid: u64
+    start: u64
+    end: u64
+    kind: u8
+}
+
+fn erofs_count(page: [u8]) -> u64 fails { std.os.Errno } {
+    erofs_require(page.len() > 12)?
+    let names = std.bytes.load_u16_le(page, 8).to_u64()
+    erofs_require(names >= 12 && names % 12 == 0 && names < page.len())?
+    names / 12
+}
+
+fn erofs_entry(page: [u8], i: u64) -> ErofsEntry fails { std.os.Errno } {
+    let count = erofs_count(page)?
+    erofs_require(i < count)?
+    let pos = i * 12
+    let start = std.bytes.load_u16_le(page, pos + 8).to_u64()
+    erofs_require(start >= count * 12 && start < page.len())?
+    let end = if i + 1 < count { std.bytes.load_u16_le(page, pos + 20).to_u64() }
+        else { std.bytes.find_byte(page, start, page.len(), 0) }
+    erofs_require(end > start && end <= page.len() && end - start <= 255)?
+    for b in page[start..end] { erofs_require(b != 0 && b != 47)? }
+    ErofsEntry { nid: std.bytes.load_u64_le(page, pos), start, end, kind: page[pos + 10] }
+}
+
+fn erofs_page(fs: Erofs, node: ErofsInode, offset: u64) -> std.bytes.Bytes
+    needs { Linux } fails { std.os.Errno } {
+    let buf = std.bytes.Bytes.with_capacity(fs.block)
+    erofs_append(fs, node, offset, fs.block, mut buf)?
+    buf
+}
+
+priv fn erofs_order(page: [u8], entry: ErofsEntry, name: [u8]) -> i32 needs { Linux } {
+    let len = entry.end - entry.start
+    let order = Linux.compare(page[entry.start..entry.end], name, std.num.min(len, name.len()))
+    if order != 0 { return order }
+    len.to_i32() - name.len().to_i32()
+}
+
+// Both block starts and the records within each block are sorted.
+// Searching both levels bounds a lookup even on multi-gigabyte images.
+fn erofs_lookup(fs: Erofs, dir: ErofsInode, name: [u8]) -> ErofsInode
+    needs { Linux } fails { std.os.Errno } {
+    if (dir.mode & 0xf000) != 0x4000 { fail std.os.Errno { code: 20 } }
+    if name.len() == 0 || name.len() > 255 ||
+        (name[0] == 46 && (name.len() == 1 || (name.len() == 2 && name[1] == 46))) {
+        fail std.os.Errno { code: 22 }
+    }
+    let lo = 0u64
+    let hi = (dir.size + fs.block - 1) / fs.block
+    while hi - lo > 1 {
+        let mid = (hi + lo) / 2
+        let block = erofs_page(fs, dir, mid * fs.block)?
+        let order = erofs_order(block, erofs_entry(block, 0)?, name)
+        if order > 0 { hi = mid } else { lo = mid }
+    }
+    let page = erofs_page(fs, dir, lo * fs.block)?
+    lo = 0
+    hi = erofs_count(page)?
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let entry = erofs_entry(page, mid)?
+        let order = erofs_order(page, entry, name)
+        if order == 0 {
+            erofs_require(entry.nid != dir.nid && entry.nid != fs.root)?
+            return erofs_inode(fs, entry.nid)?
+        }
+        if order < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    fail std.os.Errno { code: 2 }
+}
+
+test "EROFS directory name table rejects overlapping and truncated records" {
+    let data = std.bytes.Bytes.zeroed(30)
+    data.put_u16_le(8, 24)
+    data.put_u16_le(20, 25)
+    data.set(24, 46)
+    data.set(25, 255)
+    assert erofs_count(data)? == 2
+    let last = erofs_entry(data, 1)?
+    assert last.start == 25 && last.end == 26
+    data.put_u16_le(20, 24)
+    assert (try erofs_entry(data, 0)).is_err()
+    data.put_u16_le(20, 65535)
+    assert (try erofs_entry(data, 1)).is_err()
+    assert (try erofs_entry(data, 0)).is_err()
+    assert (try erofs_entry(data.view_range(0, 24), 0)).is_err()
+    data.put_u16_le(8, 65535)
+    assert (try erofs_count(data)).is_err()
+}

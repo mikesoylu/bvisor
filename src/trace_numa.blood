@@ -1,0 +1,85 @@
+namespace bvisor
+
+fn forget_policy(mut state: Numa, tid: i32) needs { Linux } {
+    for i in 0..state.threads.len() {
+        if state.threads[i].tid != tid.to_u32() { continue }
+        let old = state.threads.swap_remove(i) ?? { return }
+        close(old.pin)
+        return
+    }
+}
+
+// A fork does not inherit MADV_DONTFORK pages. Walk the stopped
+// child's actual VMAs before publishing its address-space metadata.
+priv fn inherit_extent(mut copy: NumaSpace, start: u64, end: u64, mode: u32, label: Option<str>, mut remaining: u64)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let cursor = start
+    while cursor < end {
+        ensure(remaining != 0, "too many inherited memory policy segments")?
+        remaining = remaining - 1
+        let q: [u64; 13] = [104, 16, cursor, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let result = try { Linux.ioctl_words(copy.maps, 0xc0686611, mut q)? } catch {
+            std.os.Errno { code: 2 } => return,
+            _ => ?,
+        }
+        ensure(result == 0 && q[4] > q[3] && q[4] > cursor, "invalid fork mapping query")?
+        if q[3] >= end { break }
+        let first = std.num.max(cursor, q[3])
+        let last = std.num.min(end, q[4])
+        if label is .Some(name) {
+            if (q[5] & 8) == 0 && q[8] == 0 && q[9] == 0 {
+                append_label(mut copy.labels, first, last, name)
+                ensure(copy.labels.len() <= LABEL_LIMIT, "too many inherited named ranges")?
+            }
+        } else {
+            append_binding(mut copy.ranges, first, last, mode)
+            ensure(copy.ranges.len() <= NUMA_RANGES, "too many inherited NUMA ranges")?
+        }
+        cursor = q[4]
+    }
+}
+
+priv fn inherit_mapped(mut state: Numa, child: i32, ranges: Vec<Binding>, labels: Vec<VmaLabel>)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let maps = open("/proc/$child/maps", CLOEXEC, 0)?
+    errdefer close(maps)
+    let remaining = 16384u64
+    let copy = NumaSpace { group: child, maps }
+    for p in ranges { inherit_extent(mut copy, p.start, p.end, p.mode, .None, mut remaining)? }
+    for p in labels { inherit_extent(mut copy, p.start, p.end, 0, .Some(p.name.clone()), mut remaining)? }
+    if copy.ranges.is_empty() && copy.labels.is_empty() { close(maps); return }
+    ensure(state.spaces.len() < NUMA_SPACES, "too many inherited memory policies")?
+    state.spaces.push(copy)
+}
+
+// Copy address bindings only across independent memory maps.
+fn inherit_bindings(mut state: Numa, parent: i32, child: i32, advised: bool) needs { Linux } fails { Error } {
+    let id = descriptor_info(proc_numeric("/proc/$child/status"), "Tgid:")?
+    if id_number(id)? != child { return } // A pthread already uses the same bindings.
+    let group = id_number(descriptor_info(proc_numeric("/proc/$parent/status"), "Tgid:")?)?
+    let ranges = saved_bindings(state, group)
+    let labels = saved_labels(state, group)
+    if ranges.is_empty() && labels.is_empty() { return }
+    // A vfork or other separate CLONE_VM owner has no private map to copy.
+    let result = Linux.compare_files(312, parent.to_i64(), child.to_i64(), 1, 0, 0) ?? -1
+    if result == 0 { return }
+    ensure(result == 1 || result == 2, "invalid child memory comparison")?
+    if state.spaces.len() >= NUMA_SPACES { reap_numa(mut state) }
+    if advised {
+        try { inherit_mapped(mut state, child, ranges, labels)? } catch {
+            std.os.Errno { .. } => fail Error { message: "cannot read inherited memory policies" },
+            _ => ?,
+        }
+        return
+    }
+    install_bindings(mut state, child, ranges, labels) ?? { fail Error { message: "cannot pin inherited NUMA bindings" } }
+}
+
+fn forget_bindings(mut state: Numa, tid: i32) needs { Linux } {
+    for i in 0..state.spaces.len() {
+        if state.spaces[i].group != tid { continue }
+        let space = state.spaces.swap_remove(i) ?? { return }
+        close(space.maps)
+        return
+    }
+}

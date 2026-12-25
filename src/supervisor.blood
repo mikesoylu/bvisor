@@ -1,0 +1,1085 @@
+namespace bvisor
+
+// Negative keys cannot collide with guest PIDs in the wait queue.
+const WAIT_PROCESS: i32 = -1
+const WAIT_FS: i32 = -2
+
+struct Supervisor {
+    device_dir: i32 = -1
+    diagnostics: Diagnostics = Diagnostics {}
+    watchdog: i32 = -1
+    checkpoint_network: NetworkCheckpoint = NetworkCheckpoint {}
+    wire: bool = false
+    points: TraceAvailability = TraceAvailability {}
+    tar_nanos: bool = false
+    check_memory: bool = false
+    memlock: MemlockBudget = MemlockBudget {}
+    shim_group: str = ""
+    shim_sandboxes: bool = false
+    pod_memory: i32 = -1
+    tracer: CloneTracer = CloneTracer {}
+    exporter: Export = Export {}
+    ports: MappedPorts = MappedPorts {}
+    dir: str
+    group: str
+    record: Record
+    config: Config
+    kernel: Kernel
+    listener: i32
+    filter: GuestFilters
+    inherited: HostFiles
+    tasks: Vec<Task>
+    // A filter remains attached to every fork descendant, even after the
+    // process that installed it exits. POLLHUP ends the filter's lifetime.
+    listeners: Vec<i32>
+    exited: Map<i32, u8> = Map.new<i32, u8>()
+    waiters: Vec<(i32, i32)> = []
+    pending: Vec<(i32, u64)> = []
+    control_grace: u64 = 15000000000
+    events: Observers = Observers {}
+    final_metrics: i32 = -1
+    sampler: Sampler = Sampler {}
+    lifetime: Lifetime = Lifetime {}
+    boot_trace: BootTrace = BootTrace {}
+    coverage_fd: i32 = -1
+    worker: i32
+    worker_scope: i32 = -1
+    worker_net: i32 = -1
+    relays: Vec<Broker> = []
+    packet_writer: i32 = -1
+    link_stats: bool = false
+    proxy_pidfd: i32 = -1
+    owners: Vec<i32> = []
+    mounts: Map<str, PinnedMount>
+    saved: bool = false
+    interrupted: Map<i32, std.bytes.Bytes> = Map.new<i32, std.bytes.Bytes>()
+    pending_resume: Option<Resume> = .None
+}
+
+fn transition(mut s: Supervisor, status: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.record.state.status = status.clone()
+    save(s.dir, s.record)?
+}
+
+fn thaw(mut s: Supervisor) needs { Linux, std.sys.Clock } fails { std.os.Errno, Error } {
+    if s.tracer.pausing { trace_thaw(mut s.tracer, mut s.kernel, s.tasks[0].pidfd) }
+    else if s.group.is_empty() { signal_members(s.dir, s.tasks, 18, 0, 0, true)? }
+    else { write_file("${s.group}/cgroup.freeze", "0")? }
+}
+
+// Freezing a cgroup is asynchronous. Wait for its completion before
+// acknowledging pause or opening a filesystem snapshot for export.
+fn freeze(mut s: Supervisor) needs { Linux, std.sys.Clock, std.sys.Fs }
+    fails { Error, std.os.Errno } {
+    let tracing = s.group.is_empty() && s.tracer.signals >= 0
+    if tracing {
+        try { trace_pause(mut s.tracer, s.tasks)? } catch {
+            std.os.Errno { code } => {
+                trace_thaw(mut s.tracer, mut s.kernel, s.tasks[0].pidfd)
+                fail std.os.Errno { code }
+            },
+        }
+    } else if s.group.is_empty() { signal_members(s.dir, s.tasks, 19, 0, 0, true)? }
+    else { write_file("${s.group}/cgroup.freeze", "1")? }
+    errdefer {
+        try { thaw(mut s)? } catch {
+            std.os.Errno { .. } | Error { .. } => print(2, "runb: thaw failed after pause\n"),
+        }
+    }
+    for i in 0..200 {
+        if s.tracer.signals >= 0 && (s.tracer.more || readable(s.tracer.signals, 0)) {
+            service_tracer(mut s.tracer, mut s.kernel, s.tasks)?
+        }
+        if tracing {
+            if trace_frozen(s.tracer) { note_restart(mut s); return }
+        } else if s.group.is_empty() {
+            if processes_stopped(s.dir)? { note_restart(mut s); return }
+            if i % 10 == 9 { signal_members(s.dir, s.tasks, 19, 0, 0, true)? }
+        } else if proc_text("${s.group}/cgroup.events").contains("frozen 1") { note_restart(mut s); return }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5000000 })
+    }
+    fail Error { message: "timed out waiting for tasks to freeze" }
+}
+
+fn exec_process(init: Process, r: Control) -> Process fails { Error, std.json.Bad } {
+    let p = if r.process.is_empty() {
+        let process = init.clone()
+        process.args = r.args.clone()
+        process.terminal = r.terminal
+        if !r.cwd.is_empty() { process.cwd = r.cwd.clone() }
+        merge_env(mut process, r.env)?
+        if !r.user.is_empty() {
+            let parts = r.user.split(":")
+            ensure(parts.len() <= 2, "expected UID[:GID]")?
+            process.user.uid = id_number(parts[0])?.to_u32()
+            if parts.len() == 2 { process.user.gid = id_number(parts[1])?.to_u32() }
+        }
+        process
+    } else {
+        ensure(r.args.is_empty(), "--process and a command are mutually exclusive")?
+        ensure(r.cwd.is_empty() && r.user.is_empty() && r.env.is_empty(), "--process cannot be combined with --cwd, --env or --user")?
+        process_fields(std.json.Cursor.new(r.process))?
+        std.json.decode<Process>(r.process)?
+    }
+    validate_process(p)?
+    ensure(p.terminal == r.terminal, "exec terminal requires --console-socket and vice versa")?
+    ensure(p.user.uid == init.user.uid && p.user.gid == init.user.gid, "exec requires the mapped uid and gid")?
+    p
+}
+
+// Return true only if ownership of the connection has moved into the wait
+// queue or the task table. Other requests receive one response and close.
+fn handle(mut s: Supervisor, fd: i32, r: Control, fds: Vec<i32>) -> bool
+    needs { Linux, std.sys.Clock, std.sys.Fs } fails { Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let status = s.record.state.status.clone()
+    // No live task remains when draining the final control packets.
+    // Wait reads only recorded statuses. Delete is already satisfied.
+    if status == "stopped" {
+        if r.op == "delete" { success(fd, Response {}); return false }
+        ensure(r.op == "wait", "container has stopped")?
+    }
+    let result = Response {}
+    match r.op {
+        "join" => {
+            share_sandbox(s, fd, r.path, fds)?
+            return false
+        },
+        "start" => {
+            ensure(status == "created", "cannot start a $status container")?
+            if s.config.process.args.is_empty() {
+                // Reap the waiting init via the normal exit path, without
+                // releasing its gate or running startContainer hooks.
+                let _ = Linux.signal_fd(424, s.tasks[0].pidfd.to_i64(), 9, 0, 0)?
+                fail Error { message: "missing OCI process" }
+            }
+            s.boot_trace.mark("start signal received")
+            let delayed = s.tasks[0].notify < 0
+            if s.record.restored {
+                // A failed loader can never be retried as a normal init.
+                errdefer { let _ = Linux.signal_fd(424, s.tasks[0].pidfd.to_i64(), 9, 0, 0) ?? -1 }
+                let .Some(image) = std.mem.replace(mut s.pending_resume, .None) else {
+                    fail Error { message: "missing pending restore" }
+                }
+                resume_task(mut s.tasks[0], mut image, mut s.kernel, mut s.tracer)?
+            } else { start_task(mut s.tasks[0], s.kernel.launch)? }
+            if delayed {
+                attach_listener(s.kernel.broker, s.tasks[0].notify)?
+                s.listeners.push(s.tasks[0].notify)
+            }
+            s.record.bootError = s.boot_trace.finish()
+            transition(mut s, "running")?
+            trace_start(mut s.kernel.sessions, s.tasks[0].internal, s.config.process)
+        },
+        "trace-create" => {
+            start_trace(mut s.kernel.sessions, s.record.state.id, r, fds, s.points)?
+        },
+        "trace-list" => result.output = std.json.encode(trace_list(s.kernel.sessions)),
+        "profile-sample" => result.output = std.json.encode(profile_tasks(s.dir, s.worker, r.all)?),
+        "profile-waits" => result.output = std.json.encode(waiting_threads(s.dir)?),
+        "trace-procfs" => result.output = std.json.encode(usage(s.dir)?.processes),
+        "trace-dump" => {
+            ensure(status == "running" || status == "paused", "trace dump requires a live container")?
+            let file = procfs_dump(s.dir, s.config.process.user, s.kernel.numa)?
+            defer close(file)
+            send_fds(fd, std.json.encode(result), [file])?
+            return false
+        },
+        "strace" => {
+            ensure(s.kernel.trace, "stderr was detached, start with --strace or use trace create")?
+            s.kernel.trace_filter = strace_filter(r.path, s.tracer.backend)?
+        },
+        "trace-delete" => remove_trace(mut s.kernel.sessions, r.path)?,
+        "network-pause" | "network-resume" => external_network(mut s, r.op == "network-pause")?,
+        "pause" => {
+            ensure(status == "running", "cannot pause a $status container")?
+            freeze(mut s)?
+            transition(mut s, "paused")?
+        },
+        "resume" => {
+            ensure(status == "paused", "cannot resume a $status container")?
+            ensure(s.exporter.fd < 0, "filesystem checkpoint in progress")?
+            release_pause(mut s)?
+        },
+        "kill" => {
+            ensure(r.signal >= 0 && r.signal <= 64 && r.pid >= 0 && r.pgid >= 0, "invalid signal or process")?
+            deliver_signal(mut s, r.signal, r.pid, r.pgid, r.all)?
+        },
+        "delete" => {
+            ensure(status == "created" || r.all, "container is $status (use delete --force)")?
+            signal_members(s.dir, s.tasks, 9, 0, 0, false)?
+        },
+        "exec" => {
+            ensure(!s.record.infrastructure, "sandbox has no root container")?
+            ensure(status == "running", "cannot exec in a $status container")?
+            ensure(fds.len() == 3 + r.targets.len(), "exec descriptor count mismatch")?
+            let p = exec_process(s.config.process, r)?
+            s.memlock.exec_limit(mut p)?
+            s.tracer.only_init = false
+            let files = Files { netlink: s.kernel.routes.enabled(), inherited: s.inherited, new_pidns: r.new_pidns,
+                device_dir: s.device_dir, thp_disable: s.kernel.thp_disable,
+                fds: fds.clone(), launch_mask: s.tracer.mask.clone(),
+                targets: r.targets.clone(), exec_path: r.exec_path.clone(), trace_nested: s.tracer.signals >= 0 }
+            let t = spawn_task("${s.dir}/fs", s.config, p, s.group, files, s.filter)?
+            errdefer { terminate(t.runner); release(t) }
+            ready_task(mut t, s.config, files)?
+            start_task(mut t, s.kernel.launch)?
+            s.tracer.grants.start(t.pid, p)
+            attach_listener(s.kernel.broker, t.notify)?
+            success(fd, Response { pid: t.pid, internal: t.internal })
+            if !r.detach { t.client = fd }
+            let _ = s.exited.remove(t.internal)
+            s.listeners.push(t.notify)
+            s.tasks.push(t)
+            task_event(mut s.kernel.sessions, "sentry/execve", t.internal, 0)
+            return !r.detach
+        },
+        "wait-image" => {
+            ensure(!s.saved && (r.path == "checkpoint" || r.path == "fscheckpoint"), "invalid checkpoint wait")?
+            s.waiters.push((if r.path == "checkpoint" { WAIT_PROCESS } else { WAIT_FS }, fd))
+            return true
+        },
+        "wait" => {
+            if s.exited.lookup(r.pid) is .Some(code) {
+                result.code = code.to_i32()
+            } else {
+                for task in s.tasks {
+                    if task.internal == r.pid {
+                        s.waiters.push((r.pid, fd))
+                        return true
+                    }
+                }
+                fail Error { message: "no such supervised PID ${r.pid}" }
+            }
+        },
+        "read" => {
+            ensure(absolute(r.path), "read requires an absolute guest path")?
+            let virtual = if r.path.ends_with("/") || r.path.ends_with("/.") { "" } else { std.path.normalize(r.path) }
+            let file = if s.kernel.cgroup_mount && virtual.starts_with("/sys/fs/cgroup/") {
+                for hidden in s.kernel.masks {
+                    ensure(virtual != hidden && !virtual.starts_with("$hidden/"), "masked path")?
+                }
+                sealed(group_control(s.group, virtual[15..virtual.len()])?)?
+            } else if lookup_virtual(s.kernel, virtual, 0, .None)? is .Some(data) {
+                sealed(data)?
+            } else { open_guest_file("${s.dir}/fs", r.path)? }
+            defer close(file)
+            send_fds(fd, std.json.encode(result), [file])?
+            return false
+        },
+        "update" => {
+            let doc = std.json.Cursor.new(r.process)
+            let limits = if s.shim_group.is_empty() { parse_limits(doc)? }
+                else { task_resources(doc, .Some(s.config.linux.device_access))? }
+            s.memlock.check_update(limits.pids, limits.memory)?
+            if limits.check_memory.is_none() { limits.check_memory = .Some(s.check_memory) }
+            apply_limits(s.group, limits)?
+            s.check_memory = limits.check_memory ?? false
+            refresh_cpu(mut s.kernel)?
+            if !limits.memory.is_empty() { s.kernel.memory = group_memory(s.group) }
+        },
+        "checkpoint" => {
+            ensure(fds.len() == 1, "missing process image descriptor")?
+            errdefer finish_notices(mut s.kernel.notices, "error\n")
+            checkpoint_process(mut s, fds[0], fd, r)?
+            finish_notices(mut s.kernel.notices, if r.leave_running { "resume\n" } else { "" })
+            complete_wait(mut s.waiters, WAIT_PROCESS, result)
+            if !r.args.is_empty() { complete_wait(mut s.waiters, WAIT_FS, result) }
+        },
+        "snapshot" => {
+            begin_export(mut s, fd, r)?
+            return true
+        },
+        "upper" => {
+            let upper = open("${s.dir}/layer/upper", DIRECTORY | NOFOLLOW, 0) ?? -1
+            ensure(upper >= 0, "start the container with --overlay2=root:memory")?
+            defer close(upper)
+            if s.tar_nanos { result.output = "nanoseconds" }
+            let attrs = upper_attributes(s, upper)?
+            defer close(attrs)
+            let handles: Vec<i32> = [upper]
+            if attrs >= 0 { handles.push(attrs) }
+            send_fds(fd, std.json.encode(result), handles)?
+            return false
+        },
+        "port-forward" => {
+            ensure(status == "running", "container is not running")?
+            ensure(s.kernel.network < 0, "port-forward needs an isolated network")?
+            if r.path == "watch" {
+                send_fds(fd, std.json.encode(result), [s.tasks[0].pidfd])?
+                return false
+            }
+            ensure(r.path.is_empty() || r.path == "ipv4" || r.path == "ipv6", "invalid forwarding family")?
+            let family = if r.path == "ipv6" { 10i32 } else { 2i32 }
+            let flags = if r.path.is_empty() { 1 | CLOEXEC } else { 0x801 | CLOEXEC }
+            let sock = Linux.socket(family, flags, 0)?
+            defer close(sock)
+            send_fds(fd, std.json.encode(result), [sock])?
+            return false
+        },
+        "write-control" if r.path == "rdma.max" => {
+            ensure(r.args.len() == 1, "expected one RDMA limit")?
+            let limits = Limits {}
+            rdma_line(mut limits.rdma, r.args[0], false)?
+            apply_limits(s.group, limits)?
+        },
+        "write-control" if r.path.starts_with("hugetlb.") => {
+            ensure(r.args.len() == 1, "expected one HugeTLB limit")?
+            let limits = Limits {}
+            huge_unified(mut limits.huge, r.path, r.args[0])?
+            apply_limits(s.group, limits)?
+        },
+        "write-control" if r.path == "memory.max" && s.check_memory => {
+            ensure(r.args.len() == 1, "expected one memory limit")?
+            s.memlock.check_update("", r.args[0])?
+            apply_limits(s.group, Limits { memory: checked_memory_value(r.args[0])?, check_memory: .Some(true) })?
+            s.kernel.memory = group_memory(s.group)
+        },
+        "write-control" if r.path == "io.max" || r.path == "io.weight" => {
+            ensure(r.args.len() == 1, "expected one IO controller value")?
+            let limits = Limits {}
+            io_unified(mut limits.io, r.path, r.args[0])?
+            apply_limits(s.group, limits)?
+        },
+        "write-control" => {
+            let allowed: Vec<str> = ["cpuset.cpus", "cpuset.mems", "memory.max", "pids.max", "memory.swap.max",
+                "memory.swap.high", "memory.oom.group", "memory.low", "memory.min", "memory.high",
+                "cpu.weight", "cpu.weight.nice", "cpu.max", "cpu.idle", "cpu.max.burst"]
+            ensure(!s.group.is_empty() && allowed.contains(r.path) && r.args.len() == 1, "unsupported control")?
+            if s.memlock.hard != 0 && (r.path == "memory.max" || r.path == "pids.max") {
+                let memory = r.path == "memory.max"
+                let value = if memory { checked_memory_value(r.args[0])? } else { "${number(r.args[0].trim())?}" }
+                s.memlock.check_update(if memory { "" } else { value }, if memory { value } else { "" })?
+                write_file("${s.group}/${r.path}", value)?
+            } else { write_file("${s.group}/${r.path}", r.args[0])? }
+            if r.path == "cpu.max" || r.path == "cpuset.cpus" { refresh_cpu(mut s.kernel)? }
+            if r.path == "memory.max" { s.kernel.memory = group_memory(s.group) }
+        },
+        "read-control" => result.output = group_control(s.group, r.path)?,
+        "subscribe" => {
+            subscribe(mut s, fd)?
+            return true
+        },
+        "usage" => result.output = "${std.json.encode(memory_snapshot(s.kernel, r.all))}\n",
+        "shim-pids" => result.output = std.json.encode(guest_processes(s.dir, s.tasks[0].pid)?),
+        "shim-stats" => {
+            let u = sample_usage(s.kernel, .Shim)
+            if !s.group.is_empty() {
+                u.counters.cpu_psi = proc_text("${s.group}/cpu.pressure")
+                u.counters.memory_psi = proc_text("${s.group}/memory.pressure")
+                u.counters.io_psi = proc_text("${s.group}/io.pressure")
+                u.counters.huge = huge_stats(s.group)
+                u.counters.rdma = shim_rdma_stats(s.group) ?? std.bytes.Bytes.new()
+            }
+            let data = shim_stats(u, u.counters.limit ?? s.kernel.memory, u.counters.pids_limit)
+            let _ = Linux.send(fd, data, 0x4000)?
+            return false
+        },
+        "usage-fd" => {
+            send_usage(fd, memory_snapshot(s.kernel, false))?
+            return false
+        },
+        "debug" => result.output = (usage(s.dir) ?? Usage {}).table,
+        "events" => result.output = stats_text(s.record.state, s.kernel, sample_usage(s.kernel, .Events)),
+        "export-metrics" => {
+            ensure(valid_prefix(r.path) && r.path.len() <= 128, "invalid metric prefix")?
+            result.output = export_metrics(s.record.state, s.kernel, sample_usage(s.kernel, .Metrics), r.path)
+        },
+        _ => fail Error { message: "unknown request" },
+    }
+    ensure(result.output.len() < MAX_REQUEST / 2, "control response too large")?
+    success(fd, result)
+    false
+}
+
+fn dispatch(mut s: Supervisor, fd: i32) needs { Linux, std.sys.Clock, std.sys.Fs } {
+    try {
+        let msg = receive_fds(fd, MAX_REQUEST)?
+        defer close_all(msg.fds)
+        require_controller(fd)?
+        let r = std.json.decode<Control>(msg.body)?
+        if handle(mut s, fd, r, msg.fds)? { return }
+    } catch {
+        Error { message } => fail_request(fd, message),
+        std.os.Errno { code } => fail_request(fd, "Linux errno $code"),
+        std.sys.IoError { path, kind } => fail_request(fd, "$path: ${kind.message()}"),
+        std.json.Bad { .. } => fail_request(fd, "invalid JSON"),
+        std.Malformed { .. } => fail_request(fd, "invalid UTF-8"),
+    }
+    close(fd)
+}
+
+fn finish_task(mut s: Supervisor, index: u64, code: u8, raw: i32) needs { Linux, std.sys.Clock } {
+    let t = s.tasks.swap_remove(index) ?? { return }
+    trace_exit(mut s.kernel.sessions, t.internal, code, raw, index != 0)
+    let result = Response { code: code.to_i32() }
+    if t.client >= 0 { success(t.client, result) }
+    close(t.pidfd)
+    close(t.console)
+    close(t.net_dir)
+    close(t.gate)
+    close(t.client)
+    if s.exited.len() >= 4096 { s.exited = Map.new<i32, u8>() }
+    s.exited.insert(t.internal, code)
+    complete_wait(mut s.waiters, t.internal, result)
+}
+
+fn complete_wait(mut waiters: Vec<(i32, i32)>, key: i32, result: Response) needs { Linux } {
+    let n = waiters.len()
+    while n > 0 {
+        n = n - 1
+        if waiters[n].0 == key {
+            let waiter = waiters.swap_remove(n) ?? { continue }
+            success(waiter.1, result)
+            close(waiter.1)
+        }
+    }
+}
+
+// A syscall may create work for the next poll. Outstanding timers need
+// service even when the same listener is continuously readable.
+priv fn simple_wait(s: Supervisor) -> bool {
+    // A queue whose requests completed inline contributes neither
+    // poll descriptors nor deadlines. Check again after each syscall:
+    // one submission can arm another ring or wake a waiting thread.
+    for q in s.kernel.io_rings { if q.needs_service() { return false } }
+    for q in s.kernel.aio { if !q.waiting.is_empty() || !q.polls.is_empty() { return false } }
+    s.pending.is_empty() && s.exporter.fd < 0 && s.ports.bindings.is_empty() &&
+        s.kernel.peer_waiting.is_empty() &&
+        s.kernel.sems.sets.is_empty() &&
+        s.kernel.routes.sockets.is_empty() && s.kernel.routes.waiting.is_empty() &&
+        !s.tracer.more && s.tracer.reaped.is_empty()
+}
+
+// Reuse the complete descriptor list across consecutive notifications.
+// Every iteration still polls all the control, lifecycle and worker
+// channels, and hands simultaneous events to the ordinary dispatcher.
+priv fn poll_supervisor(mut s: Supervisor, mut fds: Vec<u64>, base: u64, timeout: i32)
+    -> bool needs { Linux, std.sys.Clock, std.sys.Fs } fails { std.os.Errno } {
+    let count = fds.len()
+    let delay = timeout
+    while true {
+        let n = Linux.poll(mut fds, count, delay)?
+        if n != 1 || s.listeners.is_empty() || (fds[base] >> 48) != 1 || !simple_wait(s) { return true }
+        s.kernel.tasks = s.tasks.len()
+        service_call(mut s.kernel, s.listeners[0], s.tasks, mut s.tracer)
+        if !simple_wait(s) { return false }
+        delay = load_timeout(mut s.kernel)
+    }
+    false
+}
+
+fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
+    fails { std.os.Errno, std.sys.IoError } {
+    defer { s.tracer.window.invalidate() }
+    defer { finish_references(s.kernel.audit) }
+    let fds = Vec.new<u64>()
+    while true {
+        fds.clear()
+        fds.push(watch(s.listener))
+        for task in s.tasks { fds.push(watch(task.pidfd)) }
+        let base = fds.len()
+        for fd in s.listeners { fds.push(watch(fd)) }
+        let waits = fds.len()
+        for waiter in s.waiters { fds.push(watch(waiter.1)) }
+        let requests = fds.len()
+        for conn in s.pending { fds.push(watch(conn.0)) }
+        let owner = fds.len()
+        for fd in s.owners { fds.push(watch(fd)) }
+        // Losing a worker can leave a pending guest request without
+        // a responder. Watch the private channels for hangup even when
+        // all application tasks are asleep.
+        let counters = fds.len()
+        fds.push(s.kernel.completions.to_u64())
+        let workers = fds.len()
+        if s.proxy_pidfd >= 0 { fds.push(watch(s.proxy_pidfd)) }
+        else { fds.push(s.kernel.broker.to_u64()) }
+        for relay in s.relays { fds.push(relay.channel.to_u64()) }
+        let watchdog = fds.len()
+        if s.watchdog >= 0 { fds.push(watch(s.watchdog)) }
+        let exporting = fds.len()
+        if s.exporter.fd >= 0 { fds.push(watch(s.exporter.fd)) }
+        let profiles = fds.len()
+        if s.lifetime.timer >= 0 && s.lifetime.error == 0 && s.record.state.status != "created" {
+            if s.lifetime.started == 0 { s.lifetime.collect(s.dir, s.worker) }
+            if s.lifetime.error == 0 { fds.push(watch(s.lifetime.timer)) }
+        }
+        let tick = fds.len()
+        if s.sampler.timer >= 0 && s.sampler.error == 0 && s.record.state.status != "created" {
+            if s.sampler.planned == 0 { s.sampler.collect(s.kernel, false) }
+            if s.sampler.error == 0 { fds.push(watch(s.sampler.timer)) }
+        }
+        let event_base = fds.len()
+        observe_fds(s.events, mut fds)
+        let sem_base = fds.len()
+        if !s.kernel.peer_waiting.is_empty() { service_peer_waits(mut s.kernel, s.tasks[0]) }
+        let interval = load_timeout(mut s.kernel)
+        let deadline = if s.pending.is_empty() && s.exporter.fd < 0 { interval } else { std.num.min(interval, 250) }
+        let timeout = wait_sem(s.kernel.sems, mut fds, aio_timeout(s.kernel.aio, deadline))
+        let aio_base = fds.len()
+        watch_aio(s.kernel.aio, mut fds)
+        let ring_base = fds.len()
+        timeout = watch_io_rings(s.kernel.io_rings, mut fds, timeout)?
+        let ports = fds.len()
+        if !s.ports.bindings.is_empty() { timeout = s.ports.watch_ports(mut fds, timeout) }
+        let diagnostics = fds.len()
+        if s.diagnostics.signals >= 0 { fds.push(watch(s.diagnostics.signals)) }
+        let tracing = fds.len()
+        if s.tracer.signals >= 0 { fds.push(watch(s.tracer.signals)) }
+        let routes = fds.len()
+        if !s.kernel.routes.sockets.is_empty() || !s.kernel.routes.waiting.is_empty() {
+            timeout = watch_routes(s.kernel.routes, mut fds, timeout)
+        }
+        let count = fds.len()
+        if !s.kernel.peer_waiting.is_empty() && timeout > 1 { timeout = 1 }
+        if s.tracer.more || !s.tracer.reaped.is_empty() { timeout = 0 }
+        try { if !poll_supervisor(mut s, mut fds, base, timeout)? { continue } } catch {
+            std.os.Errno { code: 4 } => continue,
+            _ => ?,
+        }
+        if watchdog != exporting && ready(fds[watchdog]) && !answer_watchdog(s.watchdog) {
+            let _ = Linux.signal_fd(424, s.tasks[0].pidfd.to_i64(), 9, 0, 0) ?? -1
+            s.watchdog = -1
+        }
+        if s.tracer.signals >= 0 && (s.tracer.more || ready(fds[tracing])) { service_tracer(mut s.tracer, mut s.kernel, s.tasks)? }
+        if diagnostics != tracing && ready(fds[diagnostics]) { service_diagnostics(s)? }
+        if tick != event_base && ready(fds[tick]) { s.sampler.collect(s.kernel, false) }
+        if profiles != tick && ready(fds[profiles]) { s.lifetime.collect(s.dir, s.worker) }
+        service_sem(mut s.kernel.sems, fds, sem_base)
+        if ring_base != aio_base { service_aio(mut s.kernel.aio, fds, aio_base, s.kernel.completions)? }
+        if !s.kernel.io_rings.is_empty() {
+            service_io_rings(mut s.kernel.io_rings, fds, ring_base, s.kernel.completions)?
+        }
+        expire_aio(mut s.kernel.aio)
+        if !s.ports.bindings.is_empty() { s.ports.service(fds, ports) }
+        if routes < count { service_routes(mut s.kernel.routes, fds, routes) }
+        if !s.events.clients.is_empty() {
+            service_observers(mut s.events, s.record.state.id, fds, event_base)
+        }
+        // Owner pidfds survive PID reuse. A departing sandbox owner or
+        // either monitored bwrap ancestor ends the guest PID namespace.
+        for index in owner..counters {
+            if !ready(fds[index]) { continue }
+            close_all(s.owners)
+            s.owners.clear()
+            let _ = Linux.signal_fd(424, s.tasks[0].pidfd.to_i64(), 9, 0, 0) ?? -1
+            break
+        }
+        let lost_worker = ready(fds[counters])
+        for index in workers..watchdog {
+            if ready(fds[index]) { lost_worker = true; break }
+        }
+        if lost_worker {
+            let _ = Linux.signal_fd(424, s.tasks[0].pidfd.to_i64(), 9, 0, 0) ?? -1
+        }
+        // The protocol allows one request per connection. A closed
+        // waiter should not consume a descriptor for the life of init.
+        let i = s.waiters.len()
+        while i > 0 {
+            i = i - 1
+            if ready(fds[waits + i]) {
+                let client = s.waiters.swap_remove(i) ?? { continue }
+                close(client.1)
+            }
+        }
+        if s.exporter.fd >= 0 && (ready(fds[exporting]) || std.sys.Clock.now() >= s.exporter.deadline) {
+            finish_export(mut s)
+        }
+        i = s.tasks.len()
+        // Remove completed tasks from the end to keep earlier poll indices valid.
+        while i > 0 {
+            i = i - 1
+            let task = s.tasks[i]
+            if ready(fds[i + 1]) || s.tracer.reaped.contains(task.runner) {
+                let status: Vec<i32> = [0]
+                if s.tracer.reaped.remove(task.runner) is .Some(raw) { status[0] = raw }
+                else { let _ = Linux.wait(task.runner, mut status, 0)? }
+                let code = if i == 0 && s.saved { 0u8 }
+                    else if i == 0 && s.kernel.init_signal != 0 && (status[0] & 127) == 9 { (128 + s.kernel.init_signal).to_u8() }
+                    else { exit_code(status[0]) }
+                if i == 0 {
+                    while s.tasks.len() > 1 {
+                        let index = s.tasks.len() - 1
+                        terminate(s.tasks[index].runner)
+                        finish_task(mut s, index, 137, 9)
+                    }
+                    publish_oom(mut s.events, s.record.state.id)
+                    for client in s.events.clients { success(client, Response { code: -1 }); close(client) }
+                    close(s.events.source)
+                    if s.coverage_fd >= 0 {
+                        s.record.coverageError = write_coverage(s.coverage_fd, s.kernel.coverage)
+                        close(s.coverage_fd)
+                    }
+                    if s.sampler.timer >= 0 { s.record.profilingError = s.sampler.finish(s.kernel) }
+                    if s.lifetime.timer >= 0 { s.lifetime.finish(mut s.record) }
+                    if s.packet_writer >= 0 { finish_capture(s.packet_writer, s.relays, mut s.record) }
+                    else if s.link_stats { s.record.linkStatsError = finish_relay(s.relays, mut s.record) }
+                    if s.final_metrics >= 0 {
+                        s.record.metricsError = write_final_metrics(s.final_metrics, s.record.state, s.kernel)
+                        close(s.final_metrics)
+                    }
+                    s.record.exitStatus = code.to_i32()
+                    if !s.ports.bindings.is_empty() { s.ports.finish() }
+                    transition(mut s, "stopped")?
+                    let raw = if s.saved { 0i32 }
+                        else if s.kernel.init_signal != 0 && (status[0] & 127) == 9 { s.kernel.init_signal }
+                        else { status[0] }
+                    finish_task(mut s, 0, code, raw)
+                    close(s.exporter.fd)
+                    for waiter in s.waiters {
+                        fail_request(waiter.1, "container exited before wait condition")
+                        close(waiter.1)
+                    }
+                    drain_control(mut s)
+                    return code
+                }
+                finish_task(mut s, i, code, status[0])
+            }
+        }
+        i = s.listeners.len()
+        while i > 0 {
+            i = i - 1
+            let events = fds[base + i] >> 48
+            if (events & 1) == 1 {
+                s.kernel.tasks = s.tasks.len()
+                service_call(mut s.kernel, s.listeners[i], s.tasks, mut s.tracer)
+            } else if events != 0 {
+                let fd = s.listeners.swap_remove(i) ?? { continue }
+                forget_requests(mut s.kernel.queues, fd)
+                forget_aio(mut s.kernel.aio, fd)
+                forget_io_rings(mut s.kernel.io_rings, fd, s.kernel.completions)?
+                forget_routes(mut s.kernel.routes, fd)
+                forget_peer_waits(mut s.kernel.peer_waiting, fd)
+                let _ = s.kernel.restricted.remove(fd)
+                detach_listener(s.kernel.broker, fd)
+                close(fd)
+            }
+        }
+        // A client that connects without sending a complete packet must
+        // never block guest syscalls or prevent another client from running.
+        if !s.pending.is_empty() {
+            let now = std.sys.Clock.now()
+            i = s.pending.len()
+            while i > 0 {
+                i = i - 1
+                let events = fds[requests + i] >> 48
+                if events == 0 && now < s.pending[i].1 { continue }
+                let conn = s.pending.swap_remove(i) ?? { continue }
+                if (events & 1) != 0 { dispatch(mut s, conn.0) } else { close(conn.0) }
+            }
+        }
+        if ready(fds[0]) {
+            let fd = Linux.accept(s.listener, 0, 0, CLOEXEC | 0x800) ?? -1
+            if fd >= 0 {
+                if s.pending.len() >= 128 { close(fd) }
+                else { s.pending.push((fd, std.sys.Clock.now() + 2000000000)) }
+            }
+        }
+    }
+    1
+}
+
+// The supervisor is a fresh child. Create the cookie before any
+// worker, guest or exec child can fork and inherit the caller's tag.
+priv fn tag_supervisor() needs { Linux } fails { Error } {
+    let tag: Vec<u64> = [0]
+    try {
+        let _ = Linux.prctl(62, 1, 0, 1, 0)? // PR_SCHED_CORE_CREATE, self TGID
+        let _ = Linux.get_core_tag(62, 0, 0, 0, mut tag)?
+    } catch {
+        std.os.Errno { code } => fail Error { message: "cannot enable Linux core scheduling (errno $code)" },
+    }
+    ensure(tag[0] != 0, "Linux core scheduling returned an empty core tag")?
+}
+
+fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, listener: i32, startup: i32, lock: i32) -> u8
+    needs { Linux, std.sys.Clock, std.sys.Fs } fails { Error, std.os.Errno, std.sys.IoError, std.Malformed } {
+    let boot_trace = o.boot_trace.clone()
+    let _ = Linux.session()?
+    if o.core_tags { tag_supervisor()? }
+    if o.command != "create" && !o.detach { let _ = Linux.prctl(1, 9, 0, 0, 0)? }
+    check_memory_api()?
+    prepare_groups(o.require_empty_groups)?
+    ensure(mapping_allowed(c.linux.uidMappings, Linux.uid(), c.process.user.uid), "expected one uid mapping to caller")?
+    ensure(mapping_allowed(c.linux.gidMappings, Linux.gid(), c.process.user.gid), "expected one gid mapping to caller")?
+    let filter = compile_profile(c.linux.seccomp)?
+    let sandbox = sandbox_id(id, o, c)?
+    ensure(o.command != "restore" || sandbox.is_empty(), "restore requires a standalone container")?
+    boot_trace.mark("creating loader")
+    let resume = load_resume(o, c)?
+    let scope = worker_scope(o, sandbox)?
+    defer close(scope)
+    let m = membership(id, sandbox, c, o, scope)?
+    defer close(m.worker_net)
+    // Project the actual shared hostname into a member's private /etc.
+    let config = c.clone()
+    config.hostname = m.hostname.clone()
+    config.domainname = m.domain.clone()
+    if m.owner >= 0 { config.annotations.insert(PRODUCT_NAME.clone(), m.product.clone()) }
+    let kernel = Kernel.new(m.hostname, m.domain, m.boot_id, o.trace)
+    kernel.numa.initial = launch_policy(c.linux.memoryPolicy)?
+    kernel.linux32 = domain32(c.linux)
+    kernel.stubs = o.stubs.clone()
+    kernel.proc_listings = o.proc_listings
+    kernel.gvisor_marker = o.gvisor_marker
+    if o.guest_landlock != 0 {
+        let host = Linux.landlock_version(444, 0, 0, 1)?
+        ensure(host >= o.guest_landlock.to_i64(), "requested guest Landlock ABI unavailable")?
+        kernel.landlock_abi = o.guest_landlock
+    }
+    kernel.user_log.fd = o.user_log_fd
+    kernel.user_log.debug = o.logs.debug_user && debug_selected(o.logs.commands, o.command)
+    if o.coverage_fd >= 0 { kernel.coverage = std.bytes.Bytes.zeroed(512) }
+    if o.trace { kernel.trace_output = o.logs.debug.clone() }
+    kernel.trace_size = o.trace_size
+    kernel.trace_event = o.trace_event
+    if o.diagnostics.references != "disabled" {
+        kernel.audit = RefAudit { fd: o.diagnostics.fd, trace: o.diagnostics.references == "log-traces" }
+    }
+    if o.trace || !o.trace_calls.is_empty() { kernel.trace_filter = strace_filter(o.trace_calls, o.backend)? }
+    if m.owner >= 0 { kernel.boot = m.boot }
+    kernel.queues = QueueDomain { uid: c.process.user.uid, gid: c.process.user.gid, shared: !sandbox.is_empty() }
+    if !kernel.queues.shared && !c.linux.sysctl.is_empty() {
+        let ipc = ipc_limits(c.linux.sysctl)?
+        kernel.queues.limits = ipc.0
+        kernel.sems.limits = ipc.1
+    }
+    let group = if o.systemd { systemd_group(c.linux.cgroupsPath)? }
+        else if o.ignore_cgroups { "" }
+        else { cgroup_leaf(o.cgroup_root, c.linux.cgroupsPath)? }
+    let identity = remember_group(lock, group)?
+    defer drop_group(identity)
+    let guard = protect_devices(o.device_cgroup, group, c.linux.device_access)?
+    defer guard.release()
+    kernel.dir = dir.clone()
+    kernel.group = group.clone()
+    apply_limits(group, limits)?
+    let memlock = if o.allow_mlock { prepare_memlock(group, c.process, resume.task)? } else { MemlockBudget {} }
+    kernel.memory = if limits.memory.is_empty() { memory_total() } else { group_memory(group) }
+    kernel.cpu.from_quota = o.cpu_quota
+    // The temporary createRuntime mask does not define guest topology.
+    if o.inherited_cpus.is_empty() { refresh_cpu(mut kernel)? }
+    else {
+        let mask = o.inherited_cpus.clone()
+        configure_cpus(mut kernel, mut mask)?
+    }
+    ensure(!o.pause_network || (o.sandbox_network && m.owner < 0 && !o.shim_cni && o.execution.ports.is_empty()),
+        "external networking pause needs a sandbox link owned by this container without port mappings")?
+    ensure(o.qdisc.mode != "tbf" || (o.sandbox_network && m.owner < 0),
+        "tbf requires a sandbox link owned by this container")?
+    ensure(o.execution.ports.is_empty() || (m.owner < 0 && !o.host_network && !o.shim_cni),
+        "port mappings require a private network namespace")?
+    let ports = MappedPorts {}
+    ensure((o.pcap_log.is_empty() && !o.log_packets) || (o.sandbox_network && m.owner < 0),
+        "packet capture requires a sandbox link owned by this container")?
+    ensure(o.netgofer == "off" || (o.sandbox_network && m.owner < 0 && !o.shim_cni && !o.host_network &&
+        o.network_proxy.is_empty()), "--netgofer requires its own sandbox link without CNI or an external proxy")?
+    ensure((o.network_proxy.is_empty() && o.passt.is_empty()) || (o.sandbox_network && m.owner < 0 && !o.shim_cni && !o.host_network &&
+        o.execution.ports.is_empty() && o.network_queues == 1 && !o.host_loopback && !o.checksums.gso && !o.gro),
+        "network proxy needs its own sandbox link without CNI, mapped ports, host loopback or segmentation offload")?
+    let capture = start_capture(o)?
+    close(o.packet_stderr)
+    if o.log_packets && !o.trace { close(o.logs.debug.fd) }
+    defer stop_broker(capture)
+    ensure(m.owner < 0 || o.network_queues == 1, "only the sandbox owner may configure network queues")?
+    let net = if m.owner < 0 || o.host_network { network_workers(o, c.linux.cni_handle, mut ports, capture.channel)? }
+        else { Vec.new<Broker>() }
+    defer stop_network(net)
+    if o.host_network { kernel.network = net[0].channel }
+    if !o.execution.ports.is_empty() { ports = bind_ports(o.execution.ports, 0, PodIPv6 {})? }
+    try {
+        if m.owner < 0 {
+            isolate(c)?
+            if kernel.queues.shared && !c.linux.sysctl.is_empty() { configure_shared_ipc(c.linux.sysctl)? }
+        } else { join_sandbox(m)? }
+    } catch {
+        std.os.Errno { code } => fail Error { message: "namespace setup failed (errno $code), check user namespace support" },
+    }
+    boot_trace.mark("namespaces configured")
+    let pod_memory = if o.shim_shm.is_some() { stage_pod_memory(dir, m.owner >= 0, m.memory)? } else { -1 }
+    defer close(pod_memory)
+    time_namespace(c.linux)?
+    kernel.offsets = RingOffsets {
+        mono: c.linux.timeOffsets.lookup("monotonic") ?? TimeOffset {},
+        boot: c.linux.timeOffsets.lookup("boottime") ?? TimeOffset {},
+    }
+    if o.sandbox_network && m.owner < 0 {
+        // Captures and byte shaping operate on each original packet.
+        let mode = o.checksums
+        if capture.channel >= 0 || o.qdisc.rate != 0 { mode.gso = false }
+        configure_nic(net, mode)?
+        if o.netgofer == "proxy-loopback" { route_loopback_aliases()? }
+        for p in o.cni_ports {
+            if !p.ipv6 { continue }
+            ensure(proc_text("/proc/self/net/if_inet6").contains("20010db8000000000000000000000002 "),
+                "IPv6 ingress requires IPv6 on the guest link")?
+            break
+        }
+    }
+    if o.netlink_route { kernel.routes.links = route_links(m.queues, m.vnet)? }
+    kernel.routes.diagnostics = o.netlink_diag
+    kernel.routes.uevent = o.netlink_uevent
+    let host_limits = cap_host_files(o.fdlimit)?
+    if !o.layers.store.is_empty() {
+        mount_snapshot(o.layers, config.root.path, config.root.readonly || o.overlay)?
+    }
+    let root = "$dir/fs"
+    let mounts = Map.new<str, PinnedMount>()
+    let watchdog = start_watchdog(id, o.diagnostics)?
+    defer stop_broker(watchdog)
+    let completions = start_completions(o.iouring)?
+    defer stop_broker(completions)
+    kernel.completions = completions.channel
+    kernel.launch = if o.backend.traced() { .Trace } else { .Observe }
+    let worker_plan = if !o.separate_gofer_net { WorkerNetwork.Inherit }
+        else if m.worker_net >= 0 { WorkerNetwork.Join(m.worker_net) }
+        else if scope >= 0 && m.owner < 0 { WorkerNetwork.Publish }
+        else { WorkerNetwork.New }
+    let proxy = prepare_proxy(dir, o, config, worker_plan)?
+    defer stop_broker(proxy)
+    defer close(proxy.worker_net)
+    if !o.erofs.is_empty() || !o.erofs_mounts.is_empty() { kernel.image_device = image_device(dir)? }
+    filesystem(root, o, config, mut mounts, mut kernel.attrs)?
+    let next = mount_segment(root, o, config, kernel.cpu, mut mounts, mut kernel.devpts, 0)?
+    let staged = next < config.mounts.len()
+    if !staged {
+        kernel.filesystems = sync_domain(root, o, config, mounts)?
+        restore_attributes(mut kernel.attrs, root, o.attribute_sources)?
+    }
+    // FUSE already mediates the complete lower tree. Avoid a second
+    // worker and a descriptor transfer on every read-only open.
+    let broker = if o.directfs { start_broker(root, c, worker_plan)? } else { Broker { pid: -1, channel: -1 } }
+    defer stop_broker(broker)
+    kernel.broker = broker.channel
+    if o.netlink_diag {
+        for fd in [kernel.completions, kernel.broker, watchdog.channel] {
+            if fd >= 0 { hide_channel(mut kernel.routes, fd)? }
+        }
+    }
+    kernel.proxied = !o.directfs
+    if o.dcache is .Some(limit) { kernel.probes.limit = std.num.min(limit, 4096) }
+    let sampler = start_sampler(o.sampling, mut kernel.routes)?
+    close(o.sampling.fd)
+    let writer = sampler.writer
+    let timer = sampler.timer
+    defer stop_broker(writer)
+    defer close(timer)
+    let _ = Linux.unshare(0x20000000)? // first child becomes the container init
+    for mask in c.linux.maskedPaths { kernel.masks.push(std.path.normalize(mask)) }
+    for mount in c.mounts {
+        if mount.r#type == "cgroup" || mount.r#type == "cgroup2" {
+            ensure(!group.is_empty(), "a guest cgroup mount requires a private cgroup v2 leaf")?
+            kernel.cgroup_mount = true
+        }
+        if mount.r#type == "proc" { kernel.proc = true }
+        if mount.system_view() { kernel.sysfs = true }
+    }
+    // Never clear a restriction inherited from the launcher or the
+    // original image. The supervisor and workers keep their own policy.
+    kernel.thp_disable = if o.app_huge_pages { inherited_thp()? } else { 1 }
+    if resume.kernel is .Some(saved) {
+        resume_proc_settings(mut kernel, saved)?
+        kernel.thp_disable = restrict_thp(kernel.thp_disable, saved.thp_disable)
+    }
+    prepare_proc_files(mut kernel, config.process)
+    kernel.private_tcp_options = m.network == "none"
+    let track_local = m.network == "sandbox" && o.allow_connected
+    let trace_io = o.trace || (o.startup_trace is .Some(session) && session.needs_io())
+    let trace_calls = if o.trace { 0xffffffffu32 }
+        else if o.startup_trace is .Some(session) { session.trace_bits() }
+        else { 0u32 }
+    // Never compete with an inherited or OCI filter's errno or hide
+    // credential calls from tracing and coverage selected at launch.
+    let inline_ids = o.backend is .Systrap && !o.trace && o.coverage_fd < 0 &&
+        o.startup_trace.is_none() && c.linux.seccomp.is_none() && Linux.prctl(21, 0, 0, 0, 0)? == 0
+    filter.base = workload_filter(FilterConfig { install_flags: filter.install_flags, images: kernel.image_device != 0,
+        lock_memory: memlock.hard != 0,
+        fixed_ids: if inline_ids { .Some((kernel.queues.uid, kernel.queues.gid)) } else { .None },
+        trace_io, trace_calls,
+        peer_signals: o.peer_signals,
+        proc_listings: kernel.proc && kernel.proc_listings,
+        sandbox: m.network == "sandbox", track_local, isolated: kernel.private_tcp_options, linux32: kernel.linux32,
+        landlock: o.guest_landlock != 0, iouring: o.iouring, backend: o.backend,
+        user_log: o.user_log_fd >= 0, netlink_route: o.netlink_route, netlink_diag: o.netlink_diag,
+        netlink_uevent: o.netlink_uevent,
+        setup: if resume.stack.is_some() { resume.setup } else { 0 } })
+    let state = State { id: id.clone(), status: "creating", pid: 0, bundle: o.bundle.clone(), annotations: c.annotations.clone() }
+    let files = Files {
+        device_dir: guard.dir, netlink: kernel.routes.enabled(), inherited: host_limits,
+        thp_disable: kernel.thp_disable,
+        fds: inherited(o, [0, 1, 2]), targets: o.targets.clone(), exec_path: o.exec_path.clone(),
+        infrastructure: o.infrastructure, startup, state: .Some(state.clone()),
+    }
+    if resume.fd >= 0 {
+        if resume.task is .Some(original) {
+            let image = original.clone()
+            if !staged { rebind_inputs(mut image, root, o, resume.buffers, mounts, kernel.devpts)? }
+            if o.peer_signals {
+                for event in image.pending { kernel.peer_pending = kernel.peer_pending | action_bit(event.number) }
+            }
+            files.saved_task = .Some(image)
+            files.buffers = std.mem.replace(mut resume.buffers, std.bytes.Bytes.new())
+        }
+        files.image_copy = resume.plan.temporary
+        files.fds.push(resume.fd)
+        files.targets.push(-1)
+    }
+    files.route_inputs = prepare_routes(mut kernel.routes, files)?
+    errdefer close_all(files.route_inputs)
+    files.proc_inputs = prepare_proc_directories(mut kernel, files)?
+    errdefer close_all(files.proc_inputs)
+    if boot_trace.fd >= 0 { boot_trace.root = .Some(std.sys.Clock.wall()) }
+    // Only the loader runs in this fresh leaf before ready_task. Never
+    // widen the quota around user-provided hooks or shared sandboxes.
+    let setup = if o.command == "restore" { o.lifecycle_cpu } else { o.creation_cpu }
+    let original_cpu = if sandbox.is_empty() && !c.hooks.any() {
+        setup_cpu_limit(group, limits, setup)?
+    } else { "" }
+    if !original_cpu.is_empty() { boot_trace.mark("loader CPU quota applied") }
+    let task = spawn_task(root, c, c.process, group, files, filter)?
+    close_all(files.proc_inputs)
+    files.proc_inputs.clear()
+    close_all(files.route_inputs)
+    files.route_inputs.clear()
+    kernel.init_pid = task.pid
+    task.peer_signals = o.peer_signals
+    errdefer terminate(task.runner)
+    while next < config.mounts.len() {
+        ensure(readable(task.gate, 10000), "timed out waiting for procfs")?
+        let result = recv(task.gate)?
+        ensure(result == "proc", if result.is_empty() { "guest died mounting procfs" } else { result.clone() })?
+        next = mount_segment(root, o, config, kernel.cpu, mut mounts, mut kernel.devpts, next)?
+        if next == config.mounts.len() {
+            kernel.filesystems = sync_domain(root, o, config, mounts)?
+            restore_attributes(mut kernel.attrs, root, o.attribute_sources)?
+            if files.saved_task is .Some(original) {
+                let rebound = original.clone()
+                rebind_inputs(mut rebound, root, o, files.buffers, mounts, kernel.devpts)?
+                send_bindings(task.gate, rebound)?
+                continue
+            }
+        }
+        send(task.gate, "ok")?
+    }
+    ready_task(mut task, c, files)?
+    // No gate opens on a failed transition. The normal error path
+    // terminates the blocked loader and removes the leaf.
+    if !original_cpu.is_empty() {
+        set_setup_cpu(group, original_cpu)?
+        boot_trace.mark("application CPU quota restored")
+    }
+    boot_trace.mark("root container created")
+    if !o.inherited_cpus.is_empty() {
+        let original = o.inherited_cpus.clone()
+        set_self_cpus(mut original)?
+    }
+    if files.saved_task is .Some(image) {
+        restored_writes(mut kernel.shutdowns, image, task.pid)?
+        restore_memberships(mut kernel.memberships, image, task)?
+        restored_tcp_segments(mut kernel.tcp_segments, image, task)?
+    }
+    files.buffers = std.bytes.Bytes.new()
+    // Only anonymous page replay still needs the sealed image. In
+    // deferred shim restores the pending Resume owns it until Start.
+    if resume.plan.anonymous.is_empty() { close(resume.fd); resume.fd = -1 }
+    let direct_net = if o.directfs { pivot_broker(broker, worker_plan)? } else { -1 }
+    defer close(direct_net)
+    let worker = if o.directfs { broker.pid } else { proxy.pid }
+    let worker_net = if o.directfs { direct_net } else { proxy.worker_net }
+    if resume.kernel is .Some(saved) { resume_kernel(mut kernel, saved)? }
+    // Only the guest should keep pipe ends, donated files and its PTY.
+    for fd in o.sources { if fd > 2 { close(fd) } }
+    let null = open("/dev/null", 2, 0)?
+    for i in 0..3 {
+        if i == 2 && o.trace && !o.trace_event && (o.logs.debug.fd < 0 || o.logs.debug.stderr) { continue }
+        let _ = Linux.dup(null, i.to_i32())?
+    }
+    close(null)
+    if o.execution.debug_fd >= 0 {
+        let _ = Linux.dup(o.execution.debug_fd, 2)?
+        close(o.execution.debug_fd)
+    }
+    // Retain KILL, SETPCAP, SYS_PTRACE and SYS_ADMIN in the private
+    // user namespace for exec setup and supervision. In particular the
+    // supervisor has no DAC override when opening ordinary guest files.
+    let _ = Linux.caps([0x20080522, 0], [0x280120, 0x280120, 0, 0, 0, 0])?
+    if o.directfs && c.root.readonly && c.root.path != "/" {
+        kernel.root_fd = open(root, O_PATH | DIRECTORY | NOFOLLOW, 0)?
+    }
+    state.status = "created"
+    state.pid = task.pid
+    let rec = Record {
+        deviceCgroup: guard.dir >= 0,
+        state, restored: o.command == "restore", fs_restored: !o.images.is_empty(),
+        poststart: c.hooks.poststart.clone(), poststop: c.hooks.poststop.clone(),
+        sandbox, owner: o.display_owner.clone(), network: m.network.clone(), infrastructure: o.infrastructure,
+        goferNetworkShared: m.worker_net >= 0,
+        linkQueues: m.queues, linkVnet: m.vnet,
+        externalNetworkPaused: o.pause_network,
+        signalUnkillablePolicy: if o.peer_signals { "none" } else { "linux" },
+        supervisor: Linux.pid(), internal: task.internal, created: std.time.format_rfc3339(std.sys.Clock.wall()),
+    }
+    // A shim Create with a checkpoint has to return the PID without
+    // releasing the restore loader until the corresponding Start RPC.
+    let deferred = o.command == "restore" && o.deferred_restore
+    let owners = o.wrap.parents.clone()
+    if m.owner >= 0 { owners.push(m.owner) }
+    for handle in owners { ensure(!readable(handle, 0), "container owner exited during startup")? }
+    boot_trace.mark("loader created")
+    if o.startup_trace is .Some(remote) { install_pod_trace(mut kernel.sessions, id, remote, startup)? }
+    let tracer = start_tracer(o.backend)?
+    let diagnostics = start_diagnostics(o.diagnostics, mut tracer)?
+    let diagnostic_fd = diagnostics.signals
+    defer close(diagnostic_fd)
+    if o.backend.traced() { tracer.siglog.init = task.pid }
+    tracer.grants.enabled = o.backend.traced() && rec.sandbox.is_empty() && uts_requested(c.process)
+    if o.command != "restore" { tracer.grants.start(task.pid, c.process) }
+    let trace_fd = tracer.signals
+    defer close(trace_fd)
+    if o.command != "create" && !deferred {
+        boot_trace.mark("start signal received")
+        if o.command == "restore" { resume_task(mut task, mut resume, mut kernel, mut tracer)? }
+        else { start_task(mut task, kernel.launch)? }
+        rec.state.status = "running"
+    }
+    let listeners = Vec.new<i32>()
+    if task.notify >= 0 {
+        attach_listener(kernel.broker, task.notify)?
+        listeners.push(task.notify)
+    }
+    if rec.state.status == "running" {
+        rec.bootError = boot_trace.finish()
+        trace_start(mut kernel.sessions, task.internal, config.process)
+    }
+    save(dir, rec)?
+    let lifetime = lifetime_profile(o.lifetime)?
+    let profile_timer = lifetime.timer
+    defer close(profile_timer)
+    let mutator = Supervisor {
+        device_dir: guard.dir,
+        lifetime,
+        diagnostics,
+        watchdog: watchdog.channel,
+        checkpoint_network: network_checkpoint(o),
+        wire: o.state_engine == "wire",
+        points: TraceAvailability { trace_io, trace_calls, inline_ids },
+        sampler,
+        boot_trace,
+        control_grace: o.control_grace,
+        tar_nanos: o.tar_nanos,
+        check_memory: limits.check_memory ?? false, memlock,
+        shim_group: o.shim_group.clone(), shim_sandboxes: o.shim_sandboxes, pod_memory,
+        tracer,
+        dir: dir.clone(), group: group.clone(), record: rec, config, kernel, listener, filter, owners,
+        pending_resume: if deferred { .Some(resume) } else { .None }, ports,
+        packet_writer: capture.channel,
+        link_stats: o.sandbox_network && !net.is_empty() && (!o.network_proxy.is_empty() || !o.passt.is_empty() || net.len() > 1 || o.gro || o.checksums.size() != 0),
+        worker, worker_net, worker_scope: scope, relays: net.clone(),
+        inherited: host_limits, proxy_pidfd: proxy.channel, mounts, tasks: [task], listeners, final_metrics: o.metrics_fd, coverage_fd: o.coverage_fd,
+    }
+    if watchdog.channel >= 0 {
+        ensure(Linux.send(watchdog.channel, [1], 0x4000)? == 1, "watchdog activation failed")?
+    }
+    send(startup, std.json.encode(Response { pid: task.pid, output: guard.warning.clone() }))?
+    close(startup)
+    supervise(mut mutator)?
+}

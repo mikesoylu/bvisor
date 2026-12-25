@@ -1,0 +1,125 @@
+namespace bvisor
+
+// A write-only shutdown has no distinct poll bit on UDP. Use the
+// kernel's INET_DIAG_SHUTDOWN byte from a fixed private namespace dump.
+// Match the socket inode and both ports before interpreting the record.
+priv fn udp_closure(row: [u8]) -> u8 fails { Error } {
+    let at = 88u64
+    let bits = 4u8
+    while at < row.len() {
+        ensure(row.len() - at >= 4, "truncated UDP socket attribute")?
+        let size = std.bytes.load_u16_le(row, at).to_u64()
+        let step = (size + 3) & 0xfffffffffffffffc
+        ensure(size >= 4 && step <= row.len() - at, "invalid UDP socket attribute size")?
+        if std.bytes.load_u16_le(row, at + 2) == 8 {
+            ensure(bits == 4 && size == 5 && row[at + 4] <= 3, "invalid UDP shutdown value")?
+            bits = row[at + 4]
+        }
+        at = at + step
+    }
+    ensure(bits <= 3, "missing UDP shutdown value")?
+    bits
+}
+
+fn udp_closures(entries: Vec<FileImage>) -> u64 {
+    let count = 0u64
+    for f in entries {
+        if f.inet is .Some(net) && net.udp_shutdown != 0 { count = count + 1 }
+    }
+    count
+}
+
+// No guest-controlled netlink payloads. The stopped task can have
+// aliases or forks, but only one primary entry for each description.
+fn capture_udp_shutdown(mut entries: Vec<FileImage>, log: ShutdownLog) needs { Linux } fails { Error, std.os.Errno } {
+    for v6 in [false, true] {
+        let wanted = Map.new<u64, u64>()
+        for i in 0..entries.len() {
+            let net = entries[i].inet.clone() ?? { continue }
+            if net.tcp || net.ipv6 != v6 { continue }
+            let ino = entries[i].inode
+            if net.port == 0 {
+                if net.udp_shutdown == 0 {
+                    ensure(!log.lost, "incomplete unbound UDP shutdown history")?
+                    if log.writes.contains(ino) {
+                        net.udp_shutdown = 2
+                        entries[i].inet = .Some(net)
+                    }
+                }
+                continue
+            }
+            ensure(ino != 0 && ino <= 0xffffffff && !wanted.contains(ino), "ambiguous UDP inode")?
+            wanted.insert(ino, i)
+        }
+        if wanted.is_empty() { continue }
+        let rows = local_inet_diagnostics(v6, 17)?
+        let data = rows.view_of()
+        let pos = 0u64
+        let seen = Set.new<u64>()
+        while pos < data.len() {
+            ensure(data.len() - pos >= 88, "short UDP diagnostic header")?
+            let size = std.bytes.load_u32_le(data, pos).to_u64()
+            ensure(size >= 88 && size <= data.len() - pos, "invalid UDP diagnostic size")?
+            let row = data[pos..pos + size]
+            pos = pos + size
+            let ino = std.bytes.load_u32_le(row, 84).to_u64()
+            let i = wanted.lookup(ino) ?? { continue }
+            let net = entries[i].inet.clone() ?? { fail Error { message: "missing UDP endpoint" } }
+            ensure(seen.insert(ino) && row[16] == (if v6 { 10 } else { 2 }) &&
+                std.bytes.load_u16_be(row, 20) == net.port && std.bytes.load_u16_be(row, 22) == net.peer_port &&
+                diagnostic_local(row, 24, net, net.wildcard) && diagnostic_local(row, 40, net, net.peer_port == 0),
+                "UDP endpoint changed")?
+            let bits = udp_closure(row)?
+            ensure(net.udp_shutdown == (if bits == 2 { 0 } else { bits }), "UDP shutdown changed")?
+            net.udp_shutdown = bits
+            entries[i].inet = .Some(net)
+        }
+        ensure(seen.len() == wanted.len(), "missing UDP endpoint")?
+    }
+}
+
+// shutdown on a bound but unconnected datagram socket records the
+// requested bits even though it returns ENOTCONN. Recreate that result
+// only after every packet has been sent, including self-addressed ones.
+fn restore_udp_shutdown(entries: Vec<FileImage>) needs { Linux } fails { Error, std.os.Errno } {
+    for f in entries {
+        let net = f.inet ?? { continue }
+        if net.udp_shutdown == 0 { continue }
+        let how = net.udp_shutdown.to_i32() - 1
+        let unconnected = try { let _ = Linux.checked_shutdown(f.fd, how)?; false } catch {
+            std.os.Errno { code: 107 } => true,
+            _ => ?,
+        }
+        ensure(unconnected == (net.peer_port == 0), "UDP peer changed during shutdown")?
+        let poll: [u64; 1] = [f.fd.to_u64() | (0x2003u64 << 32)]
+        let _ = Linux.poll(mut poll, 1, 0)?
+        ensure((poll[0] >> 48) == udp_events(net), "UDP readiness changed after shutdown")?
+    }
+}
+
+fn udp_events(net: SavedInet) -> u64 {
+    if net.udp_shutdown == 3 { return 0x2011 }
+    if net.udp_shutdown == 1 { return 0x2001 }
+    if net.udp_charge > 0 { 1 } else { 0 }
+}
+
+test "UDP diagnostics require a unique shutdown attribute with a bounded byte" {
+    let row = std.bytes.Bytes.zeroed(96)
+    row.put_u16_le(88, 5)
+    row.put_u16_le(90, 8)
+    for i in 0..4 {
+        row.set(92, i.to_u8())
+        assert udp_closure(row)? == i.to_u8()
+    }
+    assert (try udp_closure(row.view_range(0, 95))).is_err()
+    row.set(92, 4)
+    assert (try udp_closure(row)).is_err()
+    row.set(92, 0)
+    row.resize(104, 0)
+    row.put_u16_le(96, 5)
+    row.put_u16_le(98, 8)
+    assert (try udp_closure(row)).is_err()
+    row.put_u16_le(90, 1)
+    row.put_u16_le(98, 1)
+    assert (try udp_closure(row)).is_err()
+}

@@ -1,0 +1,165 @@
+namespace bvisor
+
+// containerd netns_mounts_under_state_dir puts a random name in this
+// sibling directory. Derive the base from the resolved shim bundle.
+const CNI_DIRECTORY: str = "io.containerd.grpc.v1.cri/netns"
+
+// containerd's CRI port forwarder dials localhost in the CNI namespace.
+// Only the daemon may list ports, with identical numbers on both sides.
+fn cni_forwards(cni: bool, raw: str) -> Vec<PortMapping> fails { Error } {
+    let ports = Vec.new<PortMapping>()
+    if raw.is_empty() { return ports }
+    ensure(cni && raw.len() <= 191, "a port list requires CNI and at most 32 TCP ports")?
+    for field in raw.split(",") {
+        let p = number(field)?
+        ensure(field == "$p" && p > 0 && p <= 65535 && ports.len() < 32, "invalid CNI forward port")?
+        for prior in ports { ensure(prior.host != p, "duplicate CNI forward port")? }
+        ports.push(PortMapping { host: p, guest: p })
+    }
+    ports
+}
+
+// Run after entering the pinned network and clearing capabilities. No
+// TUN descriptor or guest bytes have reached this worker at this point.
+fn send_cni_ports(channel: i32, ports: Vec<PortMapping>) needs { Linux } fails { std.os.Errno, Error } {
+    let v6 = cni_address6(ports)?
+    let listeners = bind_ports(ports, cni_address(ports)?, v6)?
+    defer close_bindings(listeners)
+    let fds = Vec.new<i32>()
+    for b in listeners.bindings { fds.push(b.fd) }
+    send_fds(channel, "ports", fds)?
+}
+
+fn receive_cni_ports(channel: i32, ports: Vec<PortMapping>) -> MappedPorts needs { Linux }
+    fails { std.os.Errno, std.Malformed, Error } {
+    ensure(readable(channel, 5000), "CNI forward setup timed out")?
+    let msg = receive_fds(channel, 16)?
+    errdefer close_all(msg.fds)
+    ensure(msg.body == "ports" && msg.fds.len() == ports.len(), "CNI forward setup failed")?
+    let result = MappedPorts {}
+    let ip = 0u32
+    let v6 = PodIPv6 {}
+    for i in 0..ports.len() {
+        let fd = msg.fds[i]
+        let size = if ports[i].ipv6 { 28u64 } else { 16u64 }
+        let addr = std.bytes.Bytes.zeroed(size)
+        let len = [size.to_u32()]
+        let _ = Linux.sockname(fd, mut addr.slice_mut(0, size), mut len)?
+        ensure(len[0].to_u64() == size && socket_setting(fd, 30)?[0] == 1, "expected a listening CNI socket")?
+        let target = if ports[i].ipv6 {
+            ensure(socket_option(fd, 41, 26)?[0] == 1, "expected an IPv6-only CNI listener")?
+            pod_target6(ports[i], addr, mut v6)?
+        } else { pod_target(ports[i], addr, mut ip)? }
+        result.bindings.push(PortBinding { fd, target, udp: false, ingress: ports[i].ingress })
+    }
+    result
+}
+
+test "CNI port forwards require a bounded list of unique TCP ports" {
+    assert cni_forwards(false, "")?.is_empty()
+    assert (try cni_forwards(false, "5000")).is_err()
+    for bad in ["0", "65536", "05", "-8", "91:92", "1,1", "2/udp", "9,", ",9", "7,,8", "127.0.0.1:8", " 8",
+        "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33"] {
+        assert (try cni_forwards(true, bad)).is_err()
+    }
+    let ports = cni_forwards(true, "80,65535")?
+    assert ports.len() == 2 && !ports[0].udp && ports[0].guest == 80 && ports[1].host == 65535
+}
+
+fn cni_name(o: Options, owner: str, path: str) -> str fails { Error } {
+    ensure(o.shim_cni && o.sandbox_network && !o.host_network && !o.host_loopback, "expected a CNI relay")?
+    let root = shim_state_root(o)?
+    let prefix = "$root/$CNI_DIRECTORY/"
+    ensure(valid_id(owner) && o.shim_group.ends_with("/$owner") && path.starts_with(prefix) &&
+        path.len() == prefix.len() + 40, "invalid sandbox network handle")?
+    let name = path[prefix.len()..path.len()]
+    ensure(cni_label(name), "expected a containerd CNI handle")?
+    name.clone()
+}
+
+priv fn cni_label(name: str) -> bool {
+    if name.len() != 40 || !name.starts_with("cni-") { return false }
+    for i in 4..40 {
+        let b = name.byte(i)
+        if i == 12 || i == 17 || i == 22 || i == 27 {
+            if b != 45 { return false }
+        } else if !(std.text.is_ascii_digit(b) || (b >= 97 && b <= 102)) { return false }
+    }
+    true
+}
+
+priv fn cni_directory(parent: i32, name: str) -> i32 needs { Linux } fails { std.os.Errno, Error } {
+    let dir = provide { std.mem.Arena } {
+        // No symlinks on the way to the trusted root. Beneath it, do
+        // not cross mounts before the single nsfs entry itself.
+        let resolve = if parent == -100 { 6u64 } else { 15u64 }
+        Linux.open_in(437, parent.to_i64(), cstr(name)?, [0x290000, 0, resolve], 24)?.to_i32()
+    }
+    errdefer close(dir)
+    let mode = stat_words(dir)?[3]
+    ensure(mode >> 32 == Linux.uid().to_u64() && (mode & 18) == 0, "unsafe CNI directory")?
+    dir
+}
+
+fn same_namespace(a: i32, b: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    let x = stat_words(a)?
+    let y = stat_words(b)?
+    x[0] == y[0] && x[1] == y[1]
+}
+
+fn pin_cni(o: Options, label: str) -> i32 needs { Linux } fails { std.os.Errno, Error } {
+    ensure(cni_label(label), "missing CNI network handle")?
+    let state = cni_directory(-100, shim_state_root(o)?)?
+    defer close(state)
+    let plugin = cni_directory(state, "io.containerd.grpc.v1.cri")?
+    defer close(plugin)
+    let dir = cni_directory(plugin, "netns")?
+    defer close(dir)
+    let entry = provide { std.mem.Arena } {
+        Linux.open_in(437, dir.to_i64(), cstr(label)?, [0x280000, 0, 14], 24)?.to_i32()
+    }
+    defer close(entry)
+    ensure(fs_type(entry)? == 0x6e736673, "expected a mounted network namespace")?
+    let fd = open("/proc/self/fd/$entry", CLOEXEC, 0)?
+    errdefer close(fd)
+    check_pod_network(fd)?
+    fd
+}
+
+priv fn check_pod_network(fd: i32) needs { Linux } fails { std.os.Errno, Error } {
+    ensure(Linux.ioctl_arg(fd, 0xb703, 0)? == 0x40000000, "expected a network namespace")?
+    let current = open("/proc/self/ns/net", CLOEXEC, 0)?
+    defer close(current)
+    ensure(!same_namespace(current, fd)?, "refusing the daemon network namespace")?
+    let owner = Linux.ioctl_arg(fd, 0xb701, 0)?
+    defer close(owner)
+    let user = open("/proc/self/ns/user", CLOEXEC, 0)?
+    defer close(user)
+    ensure(same_namespace(user, owner)?, "unexpected CNI namespace owner")?
+}
+
+test "CNI label is relative to this daemon and must identify a separate network" {
+    let o = Options { root: "", shim_group: "/tenant/pod", shim_cni: true, shim_sandboxes: true,
+        sandbox_network: true, bundle: "/state/io.containerd.runtime.v2.task/tenant/pod" }
+    let label = "cni-bb842abc-1195-87e3-05ce-84fff3821100"
+    let path = "/state/$CNI_DIRECTORY/$label"
+    assert cni_name(o, "pod", path)? == label
+    for other in ["/proc/1/ns/net", "/var/run/netns/$label", "/other/$CNI_DIRECTORY/$label", "$path/",
+        path.replace("-05ce-", "/05ce/"), path.replace("-05ce-", "-05eF-")] {
+        assert (try cni_name(o, "pod", other)).is_err()
+    }
+    assert (try cni_name(o, "od", path)).is_err()
+    o.shim_sandboxes = false
+    assert (try cni_name(o, "pod", path)).is_err()
+    provide { Linux } {
+        for kind in ["net", "user", "ipc"] {
+            let ns = open("/proc/self/ns/$kind", CLOEXEC, 0)?
+            defer close(ns)
+            let invalid = try { check_pod_network(ns)?; false } catch {
+                Error { .. } => true,
+                _ => ?,
+            }
+            assert invalid
+        }
+    }
+}

@@ -1,0 +1,120 @@
+namespace bvisor
+
+// Only standalone containers use the supervisor's queue and semaphore
+// domains. These controls reduce the fixed resource ceilings. They do
+// not change the size or encoding of the low slot bits in an IPC ID.
+@derive(Copy)
+struct QueueLimits {
+    message: u64 = MSG_MAX
+    bytes: u64 = QUEUE_BYTES
+    queues: u64 = QUEUE_COUNT
+}
+
+const SEM_TOTAL: u64 = SEM_PER_SET * QUEUE_COUNT
+
+@derive(Copy)
+struct SemLimits {
+    per_set: u64 = SEM_PER_SET
+    total: u64 = SEM_TOTAL
+    batch: u64 = SEM_BATCH
+    sets: u64 = QUEUE_COUNT
+}
+
+fn SemLimits.text(l: SemLimits) -> str {
+    "${l.per_set}\t${l.total}\t${l.batch}\t${l.sets}\n"
+}
+
+fn queue_or_sem_control(key: str) -> bool {
+    key == "kernel.msgmax" || key == "kernel.msgmnb" || key == "kernel.msgmni" || key == "kernel.sem"
+}
+
+fn ipc_control_count(values: Map<str, str>) -> u64 {
+    let count = 0u64
+    for key in values.keys_view() {
+        if queue_or_sem_control(key) || key == SHM_CLEANUP || ipc_control(key).is_some() { count = count + 1 }
+    }
+    count
+}
+
+priv fn sem_limits(value: str) -> SemLimits fails { Error } {
+    parse_sem_limits(value, SemLimits {})?
+}
+
+priv fn parse_sem_limits(value: str, bound: SemLimits) -> SemLimits fails { Error } {
+    let ceilings = [bound.per_set, bound.total, bound.batch, bound.sets]
+    let fields = Vec.new<u64>()
+    for word in value.replace("\t", " ").split(" ") {
+        if word.is_empty() { continue }
+        ensure(fields.len() < 4, "extra field in kernel.sem")?
+        let n = control_number(word, 0, ceilings[fields.len()])?
+        fields.push(n)
+    }
+    ensure(fields.len() == 4, "kernel.sem needs four values")?
+    SemLimits { per_set: fields[0], total: fields[1], batch: fields[2], sets: fields[3] }
+}
+
+fn ipc_limits(values: Map<str, str>) -> (QueueLimits, SemLimits) fails { Error } {
+    let q = QueueLimits {}
+    let s = SemLimits {}
+    if values.get_view("kernel.msgmax") is .Some(raw) { q.message = control_number(raw.trim(), 0, MSG_MAX)? }
+    if values.get_view("kernel.msgmnb") is .Some(raw) { q.bytes = control_number(raw.trim(), 0, QUEUE_BYTES)? }
+    if values.get_view("kernel.msgmni") is .Some(raw) { q.queues = control_number(raw.trim(), 0, QUEUE_COUNT)? }
+    if values.get_view("kernel.sem") is .Some(raw) { s = sem_limits(raw.trim())? }
+    (q, s)
+}
+
+// Shared IPC already uses Linux in the pod's private namespace. Only
+// the owner calls this function, after successful CLONE_NEWIPC. Never
+// construct a procfs path from a supplied name. Verify the value Linux
+// accepted before making the namespace available to other containers.
+fn configure_shared_ipc(values: Map<str, str>) needs { Linux } fails { std.os.Errno } {
+    for option in [("kernel.msgmax", "/proc/sys/kernel/msgmax"), ("kernel.msgmnb", "/proc/sys/kernel/msgmnb"),
+        ("kernel.msgmni", "/proc/sys/kernel/msgmni")] {
+        let raw = values.get_view(option.0) ?? { continue }
+        let path = option.1
+        let initial = number(proc_text(path).trim()) ?? { fail std.os.Errno { code: 22 } }
+        let n = control_number(raw.trim(), 0, initial) ?? { fail std.os.Errno { code: 22 } }
+        write_file(path, "$n")?
+        if proc_text(path).trim() != "$n" { fail std.os.Errno { code: 22 } }
+    }
+    if values.get_view("kernel.sem") is .Some(raw) {
+        let path = "/proc/sys/kernel/sem"
+        let initial = read_sem_limits() ?? { fail std.os.Errno { code: 22 } }
+        let limits = parse_sem_limits(raw.trim(), initial) ?? { fail std.os.Errno { code: 22 } }
+        let text = limits.text()
+        write_file(path, text.trim())?
+        if proc_text(path) != text { fail std.os.Errno { code: 22 } }
+    }
+}
+
+fn read_sem_limits() -> Option<SemLimits> needs { Linux } {
+    let max = 2147483647u64
+    let bounds = SemLimits { per_set: max, total: max, batch: max, sets: max }
+    .Some(parse_sem_limits(proc_text("/proc/sys/kernel/sem").trim(), bounds) ?? { return .None })
+}
+
+test "IPC limits can lower every dimension independently" {
+    let values = Map.new<str, str>()
+    values.insert("kernel.msgmax", "0")
+    values.insert("kernel.msgmnb", "130")
+    values.insert("kernel.msgmni", "3")
+    values.insert("kernel.sem", "8  17\t5 3")
+    values.insert("net.core.somaxconn", "128")
+    validate_sysctls(values)?
+    let limits = ipc_limits(values)?
+    assert limits.0.message == 0 && limits.0.bytes == 130 && limits.0.queues == 3
+    assert limits.1.text() == "8\t17\t5\t3\n"
+    assert ipc_control_count(values) == 4
+    values.insert(SHM_CLEANUP.clone(), "0")
+    assert ipc_control_count(values) == 5
+    for item in [("kernel.msgmax", "8193"), ("kernel.msgmnb", "16385"), ("kernel.msgmni", "257"),
+        ("kernel.msgmni", "-1"), ("kernel.msgmax", "00"), ("kernel.sem", "32001 1 1 1"),
+        ("kernel.sem", "1 8192001 1 1"), ("kernel.sem", "1 1 501 1"), ("kernel.sem", "1 1 1 257"),
+        ("kernel.sem", "1 1 1 1 1"), ("kernel.sem", "1 2 3"), ("kernel.sem", "2 2\n2 2")] {
+        values.clear()
+        values.insert(item.0.clone(), item.1.clone())
+        assert (try validate_sysctls(values)).is_err()
+    }
+    assert sem_limits("0 0 0 0")?.text() == "0\t0\t0\t0\n"
+    assert sem_limits("32000 8192000 500 256")?.text() == SemLimits {}.text()
+}

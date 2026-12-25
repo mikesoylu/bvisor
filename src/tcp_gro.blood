@@ -1,0 +1,176 @@
+namespace bvisor
+
+// The largest admitted header is IPv6 plus TCP with timestamps.
+// Both read buffers have room for a full window after that header.
+const GRO_FRAME: u64 = RX_WINDOW + 72 + VNET_BYTES
+
+// One run per relay, confined to a single TUN drain. Original packets have
+// already passed packet capture, shaping, IP validation and TCP checksums.
+// Only payload bytes reach ingest, so there is no synthetic IP packet with
+// stale lengths or checksums. SACK offsets never refer into a joined run.
+struct TcpReceiveRun {
+    first: Option<Segment> = .None
+    index: u64 = 0
+    header: u64 = 0
+    latest: u64 = 0
+    length: u64 = 0
+    received: u64 = 0
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+// Accept a plain IP header and either no TCP options or only the standard
+// aligned timestamp. Keep the traffic class, flow label, hop limit and DF.
+priv fn gro_header(s: Segment, pkt: [u8]) -> Option<u64> {
+    if s.key.protocol != 6 || (s.flags != ACK && s.flags != (ACK | PSH)) ||
+        s.offset >= pkt.len() || s.sack.is_some() { return .None }
+    let pos = if s.key.v6 { 40u64 } else { 20u64 }
+    if s.offset != pos + 20 && (s.offset != pos + 32 || s.timestamp.is_none() ||
+        std.bytes.load_u32_be(pkt, pos + 20) != 0x0101080a) { return .None }
+    if (pkt[pos + 12] & 15) != 0 || std.bytes.load_u16_be(pkt, pos + 18) != 0 { return .None }
+    if s.key.v6 {
+        if pkt[6] != 6 { return .None }
+        .Some((std.bytes.load_u32_be(pkt, 0).to_u64() << 8) | pkt[7].to_u64())
+    } else {
+        if pkt[0] != 0x45 { return .None }
+        .Some((pkt[1].to_u64() << 16) | (pkt[6].to_u64() << 8) | pkt[8].to_u64())
+    }
+}
+
+fn TcpReceiveRun.start(mut run: TcpReceiveRun, f: Flow, i: u64, s: Segment,
+    mut frame: std.bytes.Bytes, n: u64, info: FrameInfo, now: u64) -> bool {
+    if frame.len() != GRO_FRAME || run.data.len() != GRO_FRAME || run.first.is_some() { return false }
+    let pkt = frame.view_range(info.prefix, n)
+    if s.flags != ACK || f.connecting || f.syn || f.input_closed || f.done || f.ack_pending ||
+        s.seq != f.rx || s.ack != f.tx || !f.upload.is_empty() ||
+        !f.future.spans.is_empty() || f.future.fin.is_some() { return false }
+    let tag = gro_header(s, pkt) ?? { return false }
+    let size = pkt.len() - s.offset
+    if size > LINK_MSS { return false }
+    // Keep the TUN read in place. Swap ownership with the empty buffer
+    // before the next read, so a one-packet run never copies its payload.
+    let spare = std.mem.replace(mut run.data, std.mem.take(mut frame))
+    frame = move spare
+    let head = s.clone()
+    head.offset = head.offset + info.prefix
+    run.first = .Some(head)
+    run.length = size
+    run.received = now
+    run.index = i
+    run.header = tag
+    run.latest = s.seq
+    true
+}
+
+priv fn gro_timestamp(a: Option<TcpTimestamp>, b: Option<TcpTimestamp>) -> bool {
+    if a is .Some(first) {
+        let next = b ?? { return false }
+        return first.value == next.value && first.echo == next.echo
+    }
+    b.is_none()
+}
+
+fn TcpReceiveRun.append(mut run: TcpReceiveRun, f: Flow, s: Segment, pkt: [u8], now: u64) -> bool {
+    let first = run.first ?? { return false }
+    if first.flags != ACK || !f.matches(s.key) || first.ack != s.ack || first.window != s.window ||
+        distance(first.seq, s.seq) != run.length || !gro_timestamp(first.timestamp, s.timestamp) ||
+        gro_header(s, pkt) != .Some(run.header) { return false }
+    let size = pkt.len() - s.offset
+    if size > RX_WINDOW - run.length { return false }
+    run.data.copy_from_slice(first.offset + run.length, pkt, s.offset, size)
+    run.length = run.length + size
+    run.received = now
+    run.latest = s.seq
+    if (s.flags & PSH) != 0 { first.flags = first.flags | PSH; run.first = .Some(first) }
+    true
+}
+
+fn TcpReceiveRun.flush(mut run: TcpReceiveRun, mut flows: Vec<Flow>, mut tun: Tunnel,
+    mut budget: IcmpBudget) needs { Linux } {
+    let s = run.first ?? { return }
+    // No insertion, removal or other flow processing occurs during a run.
+    let i = run.index
+    let packet = run.data.view_range(0, s.offset + run.length)
+    ingest(mut flows[i], mut tun, s, packet, run.received, mut budget)
+    // Window updates on an older sequence must not undo the last segment.
+    if distance(s.seq, flows[i].rx) == run.length && flows[i].window_seq == .Some(s.seq) {
+        flows[i].window_seq = .Some(run.latest)
+    }
+    run.first = .None
+    run.length = 0
+}
+
+test "GRO combines contiguous payloads and acknowledges the last wrapped sequence" {
+    provide { Linux } {
+        let devices = socket_pair()?
+        defer close(devices.0)
+        defer close(devices.1)
+        let link = Tunnel { fd: devices.0 }
+        let upstream = socket_pair()?
+        defer close(upstream.0)
+        defer close(upstream.1)
+        let key = Tuple { protocol: 6, ip: GUEST_IP, local: 80, remote: 80 }
+        let flows: Vec<Flow> = [Flow { key, fd: upstream.0, seen: 0, rx: 0xfffffffe, tx: 200, una: 200, delayed_ack: false }]
+        let policy = RelayPolicy { gro: true }
+        let group = TcpReceiveRun { data: std.bytes.Bytes.zeroed(GRO_FRAME) }
+        let budget = IcmpBudget {}
+        let a = reply_packet(key, 0xfffffffe, 200, ACK, b"abc")
+        let b = reply_packet(key, 1, 200, ACK | PSH, b"defg")
+        let n = a.len()
+        a.resize(GRO_FRAME, 0)
+        a.put_u16_le(GRO_FRAME - 2, 0x1234)
+        handle_packet(mut flows, mut link, mut a, n, FrameInfo {}, policy, 10, mut budget, mut group)
+        assert std.bytes.load_u16_le(group.data, GRO_FRAME - 2) == 0x1234
+        assert a.len() == GRO_FRAME && std.bytes.load_u16_le(a, GRO_FRAME - 2) == 0
+        assert group.first.is_some() && !readable(upstream.1, 0)
+        let m = b.len()
+        handle_packet(mut flows, mut link, mut b, m, FrameInfo {}, policy, 12, mut budget, mut group)
+        assert flows[0].seen == 12
+        assert group.first.is_none() && flows[0].rx == 5 && flows[0].window_seq == .Some(1)
+        let data = std.bytes.Bytes.zeroed(40)
+        assert Linux.recv(upstream.1, mut data.slice_mut(0, 40), 64)? == 7
+        assert data.to_str_range(0, 7)? == "abcdefg"
+        assert Linux.recv(devices.1, mut data.slice_mut(0, 40), 64)? == 40
+        let ack = parse_packet(data) ?? { fail Error { message: "missing cumulative ACK" } }
+        assert ack.ack == 5 && !readable(devices.1, 0)
+    }
+}
+
+test "GRO respects flow, timestamp, window, sequence and flag boundaries" {
+    let key = Tuple { protocol: 6, ip: GUEST_IP, local: 80, remote: 80 }
+    let f = Flow { key, fd: -1, seen: 0, rx: 8, tx: 15, una: 15 }
+    let run = TcpReceiveRun { data: std.bytes.Bytes.zeroed(GRO_FRAME) }
+    let packet = reply_packet(key, 8, 15, ACK, b"one")
+    let head = parse_packet(packet) ?? { fail Error { message: "bad test packet" } }
+    let original = packet.clone()
+    original.resize(GRO_FRAME, 0)
+    assert run.start(f, 0, head, mut original, packet.len(), FrameInfo {}, 1)
+    let next = head.clone()
+    assert !run.append(f, next, packet, 2)
+    next.seq = 11
+    next.window = 4096
+    assert !run.append(f, next, packet, 2)
+    next.window = head.window
+    next.flags = FIN | ACK
+    assert !run.append(f, next, packet, 2)
+    next.flags = ACK
+    next.key.remote = 90
+    assert !run.append(f, next, packet, 2)
+    next.key.remote = 80
+    next.timestamp = .Some(TcpTimestamp { value: 1, echo: 2 })
+    assert !run.append(f, next, packet, 2)
+    next.timestamp = .None
+    assert run.append(f, next, packet, 2)
+    assert run.length == 6 && run.received == 2
+}
+
+test "software segmentation changes read size without exceeding window or slot budget" {
+    let key = Tuple { protocol: 6, ip: GUEST_IP, local: 80, remote: 80 }
+    let f = Flow { key, fd: -1, seen: 0, tx: 15, una: 15, window: 8000, mss: 500, budget: 5 }
+    assert f.allowance() == 2500
+    f.software_gso = false
+    assert f.allowance() == 500
+    f.window = 111
+    assert f.allowance() == 111
+    f.pending = 5
+    assert f.allowance() == 0
+}

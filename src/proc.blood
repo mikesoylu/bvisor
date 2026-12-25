@@ -1,0 +1,539 @@
+namespace bvisor
+
+fn proc_text(path: str) -> str needs { Linux } {
+    proc_string(path, false)
+}
+
+// The bytes of a Linux task name need not be UTF-8. Numerical readers
+// still need the ASCII fields following it. Keep the strict reader for
+// all paths that return strings to the caller or use them for policy.
+fn proc_numeric(path: str) -> str needs { Linux } {
+    proc_string(path, true)
+}
+
+priv fn proc_string(path: str, numeric: bool) -> str needs { Linux } {
+    let fd = open(path, 0, 0) ?? -1
+    if fd < 0 { return "" }
+    defer close(fd)
+    let buf = std.bytes.Bytes.zeroed(8192)
+    let n = Linux.read(fd, mut buf.slice_mut(0, 8192)) ?? 0
+    buf.resize(n.to_u64(), 0)
+    if !numeric { return buf.to_str() ?? "" }
+    if (try buf.to_str()) is .Ok(text) { return text }
+    for i in 0..buf.len() {
+        if buf.view_range(i, i + 1)[0] >= 128 { buf.set(i, 63) }
+    }
+    buf.to_str() ?? ""
+}
+
+fn host_pidfd(fd: i32) -> i32 needs { Linux } fails { Error } {
+    for line in proc_text("/proc/self/fdinfo/$fd").lines() {
+        if line.starts_with("Pid:") { return id_number(line[4..line.len()].trim())? }
+    }
+    fail Error { message: "cannot identify nested process" }
+}
+
+fn internal_pid(pid: i32) -> i32 needs { Linux } {
+    for line in proc_numeric("/proc/$pid/status").lines() {
+        if line.starts_with("NSpid:") {
+            let values = line.split("\t")
+            // Index 2 is the PID in the outer container even if an
+            // exec job has its own additional PID namespace.
+            if values.len() > 2 { return id_number(values[2].trim()) ?? 0 }
+        }
+    }
+    0
+}
+
+@derive(std.Json)
+struct TaskView {
+    pid: u64
+    ppid: u64
+    start: u64
+    heap: u64 = 0
+    state: str
+    name: str
+    threads: u64
+    rss_bytes: u64
+    user_ns: u64
+    system_ns: u64
+}
+
+struct Usage {
+    processes: Vec<TaskView> = []
+    pressure: MemoryEvents = MemoryEvents {}
+    counters: GroupStats = GroupStats {}
+    has_memory: bool = false
+    count: u64 = 0
+    rss: u64 = 0
+    cache: u64 = 0
+    shared: u64 = 0
+    anonymous: u64 = 0
+    kernel: u64 = 0
+    mapped: u64 = 0
+    user: u64 = 0
+    system: u64 = 0
+    read_bytes: u64 = 0
+    write_bytes: u64 = 0
+    table: str = "PID\tPPID\tSTATE\tCOMMAND\n"
+}
+
+fn memory_bytes(text: str, field: str) -> u64 {
+    // Status and smaps_rollup can have dozens of lines. Scan their
+    // delimiters in place instead of allocating every line per field.
+    let raw = std.bytes.of_str(text)
+    let at = 0u64
+    while at < raw.len() {
+        let next = std.bytes.find_byte(raw, at, raw.len(), 10)
+        if text[at..next].starts_with(field) {
+            let value = text[at + field.len()..next].trim()
+            let end = 0u64
+            while end < value.len() && std.text.is_ascii_digit(value.byte(end)) { end = end + 1 }
+            if end == 0 || value[end..value.len()].trim() != "kB" { return 0 }
+            let kib = number(value[0..end]) ?? 0
+            return if kib < (1u64 << 54) { kib * 1024 } else { 0 }
+        }
+        at = next + 1
+    }
+    0
+}
+
+fn memory_total() -> u64 needs { Linux } {
+    memory_bytes(proc_text("/proc/meminfo"), "MemTotal:")
+}
+
+// Only the name can contain closing parentheses. Scan to the last
+// delimiter so a comm containing spaces, newlines or ") " is harmless.
+fn stat_start(raw: [u8]) -> u64 {
+    let i = 0u64
+    let end = 0u64
+    while i < raw.len() {
+        let next = std.bytes.find_byte(raw, i, raw.len(), 41)
+        if next == raw.len() { break }
+        end = next + 1
+        i = end
+    }
+    if end == 0 || end + 2 >= raw.len() || raw[end] != 32 || raw[end + 2] != 32 { return raw.len() }
+    end + 1
+}
+
+// Stop at rss (field 24). The remaining fields include addresses that
+// have no use in the task table or the accounting path.
+fn task_stat(line: str, pid: u64) -> Option<TaskView> {
+    let raw = std.bytes.of_str(line)
+    let i = stat_start(raw)
+    if i >= raw.len() || raw[i] >= 128 { return .None }
+    let t = TaskView { pid, state: line[i..i + 1].clone(), name: "", ppid: 0, start: 0,
+        threads: 0, rss_bytes: 0, user_ns: 0, system_ns: 0 }
+    i = i + 2
+    for field in 4..25 {
+        if i >= raw.len() { return .None }
+        let end = std.bytes.find_byte(raw, i, raw.len(), 32)
+        if end == i { return .None }
+        match field {
+            4 => t.ppid = number(line[i..end]) ?? 0,
+            14 => t.user_ns = (number(line[i..end]) ?? 0).saturating_mul(10000000),
+            15 => t.system_ns = (number(line[i..end]) ?? 0).saturating_mul(10000000),
+            20 => t.threads = number(line[i..end]) ?? 0,
+            22 => t.start = number(line[i..end]) ?? 0,
+            24 => t.rss_bytes = (number(line[i..end]) ?? 0).saturating_mul(4096),
+            _ => {},
+        }
+        i = end + 1
+    }
+    .Some(t)
+}
+
+test "live accounting reads through RSS past an ambiguous task name" {
+    let row = "27 (x) R 9\n ) c) D 5 3 1 0 -1 0 12 7 3 2 15 16 1 2 20 -3 8 0 101 65536 6 1 2\n"
+    let t = task_stat(row, 27) ?? { assert false; return }
+    assert t.pid == 27 && t.ppid == 5 && t.state == "D" && t.start == 101 && t.threads == 8
+    assert t.rss_bytes == 24576 && t.user_ns == 150000000 && t.system_ns == 160000000
+    assert task_stat("", 0).is_none() && task_stat("1 (a) Z 0 1 2", 1).is_none()
+    assert task_stat("9 (a) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20", 9).is_none()
+}
+
+priv fn task_rss(base: str, t: TaskView) -> u64 needs { Linux } {
+    // Linux batches RSS counters. Tiny processes can report zero resident
+    // pages even after exec. Pay for a page walk only in that case.
+    if t.rss_bytes == 0 && t.state != "Z" && t.state != "X" {
+        return memory_bytes(proc_text("$base/smaps_rollup"), "Rss:")
+    }
+    t.rss_bytes
+}
+
+fn task_view(base: str, pid: u64) -> Option<TaskView> needs { Linux } {
+    let t = task_stat(proc_numeric("$base/stat"), pid) ?? { return .None }
+    t.name = proc_text("$base/comm").trim().replace("\n", " ")
+    t.rss_bytes = task_rss(base, t)
+    .Some(t)
+}
+
+test "process memory readings use the requested field and convert KiB to bytes" {
+    let data = "header\nRss:                1792 kB\nPss:  15 kB\n"
+    assert memory_bytes(data, "Rss:") == 1835008
+    assert memory_bytes(data, "MemTotal:") == 0
+    assert memory_bytes("RssAnon:\t10240000 kB\n", "RssAnon:") == 10485760000
+    assert memory_bytes("VmPTE:\t18014398509481984 kB\n", "VmPTE:") == 0
+    assert memory_bytes("Rss: -10 kB\n", "Rss:") == 0
+    assert memory_bytes("Name:\tRss: 93 kB\nRss: 5 kB", "Rss:") == 5120
+    assert memory_bytes("Rss: 7 kB\nPss: 2 KB\n", "Pss:") == 0
+    assert memory_bytes("Name:\tRss:\nRssFile: 13 kB\nRss: 0 kB\n", "Rss:") == 0
+}
+
+// Keep PID namespace scans bounded even when the host has a large
+// pid_max. Checkpointing has its own, much smaller limit.
+fn live_leaders(dir: str) -> Vec<i32> needs { Linux } fails { Error, std.os.Errno } {
+    proc_leaders(dir, 4194304)?
+}
+
+fn processes_stopped(dir: str) -> bool needs { Linux } fails { Error, std.os.Errno } {
+    for pid in live_leaders(dir)? {
+        let text = proc_numeric("$dir/proc/$pid/stat")
+        let raw = std.bytes.of_str(text)
+        let start = stat_start(raw)
+        // Retry a disappearing or unreadable entry on the next pass.
+        if start >= raw.len() { return false }
+        match raw[start] {
+            84 | 116 | 90 | 88 => {}, // T, t, Z, X
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn usage(dir: str) -> Usage needs { Linux } fails { Error, std.os.Errno } {
+    let stats = Usage {}
+    for pid in live_leaders(dir)? {
+        let t = task_view("$dir/proc/$pid", pid.to_u64()) ?? { continue }
+        stats.table.push("$pid\t${t.ppid}\t${t.state}\t${t.name}\n")
+        stats.processes.push(t)
+    }
+    stats
+}
+
+// Only the event stream needs fallback byte totals. The shim reports
+// per-device I/O, which cannot be reconstructed from per-process sums.
+priv fn Usage.task_io(mut stats: Usage, data: str) {
+    for entry in data.lines() {
+        if entry.starts_with("read_bytes: ") {
+            stats.read_bytes = stats.read_bytes.saturating_add(number(entry[12..entry.len()]) ?? 0)
+        } else if entry.starts_with("write_bytes: ") {
+            stats.write_bytes = stats.write_bytes.saturating_add(number(entry[13..entry.len()]) ?? 0)
+        }
+    }
+}
+
+@derive(Copy)
+enum UsageKind { Memory, FullMemory, Metrics, Events, Shim }
+
+// Collect just the requested totals. No name lookup, process list or
+// debug output is needed for aggregate accounting.
+priv fn sample_live(mut u: Usage, dir: str, kind: UsageKind, stat: bool, io: bool) needs { Linux }
+    fails { Error, std.os.Errno } {
+    for pid in live_leaders(dir)? {
+        let base = "$dir/proc/$pid"
+        if io { u.task_io(proc_text("$base/io")) }
+        if !stat { continue }
+        let t = task_stat(proc_numeric("$base/stat"), pid.to_u64()) ?? { continue }
+        u.count = u.count + 1
+        u.user = u.user.saturating_add(t.user_ns)
+        u.system = u.system.saturating_add(t.system_ns)
+        if u.has_memory { continue }
+        if kind is .FullMemory {
+            let data = proc_text("$base/smaps_rollup")
+            if !data.is_empty() {
+                u.rss = u.rss + memory_bytes(data, "Pss:")
+                u.anonymous = u.anonymous + memory_bytes(data, "Pss_Anon:")
+                u.mapped = u.mapped + memory_bytes(data, "Pss_File:")
+                u.shared = u.shared + memory_bytes(data, "Pss_Shmem:")
+                continue
+            }
+        }
+        u.rss = u.rss.saturating_add(task_rss(base, t))
+        if kind is .Memory || kind is .FullMemory {
+            u.mapped = u.mapped + memory_bytes(proc_numeric("$base/status"), "RssFile:")
+        }
+    }
+    if !u.has_memory { u.cache = u.mapped + u.shared }
+}
+
+// A cgroup accounts for threads and completed tasks too. Reading the
+// live task table for every scrape is costly and unnecessary when the
+// corresponding controllers supply the requested totals.
+fn sample_usage(k: Kernel, kind: UsageKind) -> Usage needs { Linux } {
+    let group = k.group
+    let details = (kind is .Events) || (kind is .Shim)
+    let want_cpu = !(kind is .Memory) && !(kind is .FullMemory)
+    let mem: Option<u64> = if group.is_empty() { .None } else { try number(proc_text("$group/memory.current").trim()) }
+    let pids: Option<u64> = if group.is_empty() { .None } else { try number(proc_text("$group/pids.current").trim()) }
+    let cpu = if want_cpu && !group.is_empty() { proc_text("$group/cpu.stat") } else { "" }
+    let live = mem.is_none() || pids.is_none() || (want_cpu && (!cpu.contains("user_usec ") || !cpu.contains("system_usec ")))
+    let io: Option<IOUsage> = if !details || group.is_empty() { .None } else {
+        try { io_usage(controller_table(group, "io.stat")?, kind is .Shim)? }
+    }
+    let need_io = kind is .Events && io.is_none()
+    let u = Usage { has_memory: mem.is_some() }
+    if live || need_io {
+        try { sample_live(mut u, k.dir, kind, live, need_io)? } catch {
+            Error { .. } | std.os.Errno { .. } => u.count = k.tasks,
+        }
+    }
+    if !group.is_empty() {
+        u.rss = mem ?? u.rss
+        u.count = pids ?? u.count
+        if want_cpu {
+            u.cpu_fields(cpu)
+            u.pressure = memory_events(proc_text("$group/memory.events"))
+        }
+        if !(kind is .Metrics) && (want_cpu || u.has_memory) {
+            u.memory_fields(proc_text("$group/memory.stat"), details)
+        }
+        if details { u.counters.read_limits(group) }
+    }
+    if io is .Some(value) {
+        u.read_bytes = value.reads
+        u.write_bytes = value.writes
+        u.counters.devices = value.devices
+    }
+    u
+}
+
+test "event byte totals fall back to live IO only when the device controller is absent" {
+    provide { Linux, std.sys.Host } {
+        let dir = "/tmp/bvisor-events-${Linux.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer discard_pid(dir)
+        std.sys.Fs.create_dir_mode("$dir/proc", 448)?
+        defer discard_pid("$dir/proc")
+        std.sys.Fs.create_dir_mode("$dir/proc/1", 448)?
+        defer discard_pid("$dir/proc/1")
+        defer discard_pid("$dir/proc/1/io")
+        defer discard_pid("$dir/io.stat")
+        defer discard_pid("$dir/memory.current")
+        defer discard_pid("$dir/pids.current")
+        defer discard_pid("$dir/cpu.stat")
+        std.sys.Fs.write_atomic("$dir/proc/1/io", "read_bytes: 1536\nwrite_bytes: 2048\ncancelled_write_bytes: 0\n")?
+        std.sys.Fs.write_atomic("$dir/memory.current", "912384\n")?
+        std.sys.Fs.write_atomic("$dir/pids.current", "3\n")?
+        std.sys.Fs.write_atomic("$dir/cpu.stat", "user_usec 17\nsystem_usec 13\nusage_usec 30\n")?
+        let k = Kernel.new("", "", "", false)
+        k.dir = dir.clone()
+        k.group = dir.clone()
+        let a = sample_usage(k, .Events)
+        assert a.read_bytes == 1536 && a.write_bytes == 2048 && a.count == 3 && a.rss == 912384
+        assert a.user == 17000 && a.system == 13000 && a.has_memory && a.processes.is_empty()
+        assert sample_usage(k, .Metrics).read_bytes == 0
+        std.sys.Fs.write_atomic("$dir/io.stat", "8:1 rbytes=123 wbytes=45 rios=2 wios=1\n")?
+        let b = sample_usage(k, .Events)
+        assert b.read_bytes == 123 && b.write_bytes == 45 && b.counters.devices.is_empty()
+        let c = sample_usage(k, .Shim)
+        assert c.counters.devices.len() == 1 && c.counters.devices[0].rios == 2
+    }
+}
+
+fn Usage.cpu_fields(mut u: Usage, data: str) {
+    for line in data.lines() {
+        let pair = line.split(" ")
+        if pair.len() != 2 { continue }
+        let n = number(pair[1]) ?? { continue }
+        match pair[0] {
+            "user_usec" => u.user = to_nanoseconds(n),
+            "system_usec" => u.system = to_nanoseconds(n),
+            "usage_usec" => u.counters.cpu_total = .Some(n),
+            "nr_periods" => u.counters.periods = n,
+            "nr_throttled" => u.counters.throttled = n,
+            "throttled_usec" => u.counters.wait_us = n,
+            _ => {},
+        }
+    }
+}
+
+fn Usage.free(u: Usage, total: u64) -> u64 { total - std.num.min(total, u.rss) }
+
+fn Usage.memory_fields(mut u: Usage, data: str, details: bool) {
+    for line in data.lines() {
+        let pair = line.split(" ")
+        if pair.len() != 2 { continue }
+        let n = number(pair[1]) ?? { continue }
+        if details { u.counters.raw.insert(pair[0].clone(), n) }
+        match pair[0] {
+            "anon" => u.anonymous = n,
+            "file" => u.cache = n,
+            "kernel" => u.kernel = n,
+            "shmem" => u.shared = n,
+            "file_mapped" => u.mapped = n,
+            _ => {},
+        }
+    }
+}
+
+// A PID namespace init ignores externally delivered default-fatal
+// signals. Preserve explicit handlers, ignored signals and blocked
+// signals. For an unhandled termination requested by the controller,
+// use the init pidfd and translate its exit status back to the request.
+fn terminating_signal(sig: i32) -> bool {
+    match sig {
+        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 15 | 16 |
+        24 | 25 | 26 | 27 | 29 | 30 | 31 => true,
+        _ => false,
+    }
+}
+
+fn init_default(pid: i32, sig: i32) -> bool needs { Linux } {
+    terminating_signal(sig) && default_disposition(pid, sig)
+}
+
+fn default_disposition(pid: i32, sig: i32) -> bool needs { Linux } {
+    disposition(pid, sig) == 1
+}
+
+// A single status snapshot distinguishes a blocked default action
+// from an installed handler. Unknown status stays with Linux.
+fn disposition(pid: i32, sig: i32) -> i32 needs { Linux } {
+    let blocked = false
+    let bit = 1u64 << (sig - 1).to_u64()
+    let count = 0u64
+    for line in proc_numeric("/proc/$pid/status").lines() {
+        if !line.starts_with("SigCgt:") && !line.starts_with("SigIgn:") && !line.starts_with("SigBlk:") { continue }
+        let value = image_number(line[7..line.len()].trim()) ?? { return 0 }
+        if (value & bit) != 0 {
+            if !line.starts_with("SigBlk:") { return 0 }
+            blocked = true
+        }
+        count = count + 1
+    }
+    if count != 3 { 0 } else if blocked { -1 } else { 1 }
+}
+
+fn deliver_signal(mut s: Supervisor, sig: i32, guest: i32, pgid: i32, all: bool)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let init = s.tasks[0]
+    let includes_init = all || (pgid == 0 && (guest == 0 || guest == init.internal)) || pgid == init.internal
+    if includes_init && init_default(init.pid, sig) {
+        let _ = Linux.signal_fd(424, init.pidfd.to_i64(), 9, 0, 0)?
+        s.kernel.init_signal = sig
+        return
+    }
+    signal_members(s.dir, s.tasks, sig, guest, pgid, all)?
+}
+
+// The supervisor unshares CLONE_NEWPID once, immediately before init.
+// Pin that namespace and translate only entries from its private procfs.
+// NS_GET_PID_FROM_PIDNS and NS_GET_PID_IN_PIDNS are available since 6.11.
+fn guest_namespace(init: i32) -> i32 needs { Linux } fails { std.os.Errno, Error } {
+    let ns = open("/proc/self/ns/pid_for_children", 0, 0)?
+    errdefer close(ns)
+    ensure(init > 1 && Linux.ioctl_arg(ns, 0x8004b706, 1)? == init, "missing private PID namespace")?
+    ns
+}
+
+fn guest_processes(dir: str, init: i32) -> Vec<i32> needs { Linux } fails { Error, std.os.Errno } {
+    let ns = guest_namespace(init)?
+    defer close(ns)
+    let pids = Vec.new<i32>()
+    for inner in live_leaders(dir)? {
+        let pid = try { Linux.ioctl_arg(ns, 0x8004b706, inner)? } catch {
+            std.os.Errno { code: 3 } => continue,
+            _ => ?,
+        }
+        pids.push(pid)
+    }
+    pids.sort()
+    pids
+}
+
+// Pin each target and verify the reverse mapping after pidfd_open.
+// If the host PID was reused outside this guest the lookup fails. If it
+// changes again after verification the original pidfd cannot follow it.
+fn signal_members(dir: str, tasks: Vec<Task>, sig: i32, guest: i32, pgid: i32, all: bool)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let init = tasks[0]
+    if !all && pgid == 0 && (guest == 0 || guest == init.internal) {
+        let _ = Linux.signal_fd(424, init.pidfd.to_i64(), sig.to_i64(), 0, 0)?
+        return
+    }
+    let ns = guest_namespace(init.pid)?
+    defer close(ns)
+    let reapers = Vec.new<i32>()
+    for t in tasks {
+        if t.runner != t.pid { reapers.push(t.runner) }
+    }
+    let matched = false
+    for inner in live_leaders(dir)? {
+        if inner < 1 || (!all && pgid == 0 && guest != inner) { continue }
+        let pid = Linux.ioctl_arg(ns, 0x8004b706, inner) ?? { continue }
+        if reapers.contains(pid) && !(all && (sig == 18 || sig == 19)) { continue }
+        let handle = Linux.pidfd(434, pid.to_i64(), 0) ?? { continue }
+        defer close(handle.to_i32())
+        if (Linux.ioctl_arg(ns, 0x8004b708, pid) ?? -1) != inner { continue }
+        let path = "/proc/$pid"
+        if pgid > 0 {
+            let group = false
+            for line in proc_numeric("$path/status").lines() {
+                if line.starts_with("NSpgid:") {
+                    let ids = line.split("\t")
+                    if ids.len() > 2 && ids[2] == "$pgid" { group = true }
+                }
+            }
+            if !group { continue }
+        }
+        if (Linux.signal_fd(424, handle, sig.to_i64(), 0, 0) ?? -1) == 0 { matched = true }
+    }
+    ensure(matched, "no matching guest process")?
+}
+
+fn open_guest_file(root: str, path: str) -> i32 needs { Linux } fails { std.os.Errno, Error } {
+    ensure(absolute(path), "read requires an absolute guest path")?
+    let base = open(root, O_PATH | DIRECTORY | NOFOLLOW, 0)?
+    defer close(base)
+    provide { std.mem.Arena } {
+        // RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS
+        let raw = Linux.open_in(437, base.to_i64(), cstr(path)?, [0x80800, 0, 0x12], 24)?
+        let fd = raw.to_i32()
+        errdefer close(fd)
+        let st = stat_words(fd)?
+        ensure((st[3] & 0xf000) == 0x8000, "expected a regular file")?
+        fd
+    }
+}
+
+fn stream_file(fd: i32, offset: u64, size: u64) needs { Linux } fails { Error, std.os.Errno } {
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let sent = 0u64
+    while size == 0 || sent < size {
+        let length = if size == 0 { 65536u64 } else { std.num.min(65536, size - sent) }
+        ensure(offset <= 0x7fffffffffffffff - sent, "offset overflow")?
+        let n = Linux.pread(fd, mut buf.slice_mut(0, length), (offset + sent).to_i64())?
+        if n == 0 { break }
+        write_all(1, buf.view_range(0, n.to_u64()))?
+        sent = sent + n.to_u64()
+    }
+}
+
+fn host_peer(pid: u32) -> bool needs { Linux } {
+    for line in proc_text("/proc/$pid/status").lines() {
+        if line.starts_with("NSpid:") {
+            return line.split("\t").len() == 2
+        }
+    }
+    false
+}
+
+fn require_controller(fd: i32) needs { Linux } fails { std.os.Errno, Error } {
+    let cred: Vec<u32> = [0, 0, 0]
+    let size: Vec<u32> = [12]
+    let _ = Linux.peer(fd, 1, 17, mut cred, mut size)?
+    ensure(size[0] == 12 && cred[1] == Linux.uid() && cred[0] != 0, "unauthorized controller")?
+    // SO_PEERPIDFD ties this check to the original peer even if it
+    // closes its connection and the kernel reuses its numeric PID.
+    let peer: Vec<u32> = [0]
+    size[0] = 4
+    let _ = Linux.peer(fd, 1, 77, mut peer, mut size)?
+    defer close(peer[0].to_i32())
+    // The host procfs mounted in the supervisor's PID namespace lists
+    // additional NSpid entries for all processes in child namespaces.
+    ensure(host_peer(cred[0]), "controller must be outside the guest")?
+    let alive: Vec<u64> = [watch(peer[0].to_i32())]
+    ensure(size[0] == 4 && Linux.poll(mut alive, 1, 0)? == 0, "controller exited")?
+}

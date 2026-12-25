@@ -1,0 +1,162 @@
+namespace bvisor
+
+@derive(std.Json)
+struct Hook {
+    path: str
+    args: Vec<str> = []
+    env: Vec<str> = []
+    timeout: Option<u32> = .None
+}
+
+@derive(std.Json)
+struct Hooks {
+    prestart: Vec<Hook> = []
+    createRuntime: Vec<Hook> = []
+    createContainer: Vec<Hook> = []
+    startContainer: Vec<Hook> = []
+    poststart: Vec<Hook> = []
+    poststop: Vec<Hook> = []
+}
+
+fn Hooks.runtime(h: Hooks) -> bool {
+    !h.prestart.is_empty() || !h.createRuntime.is_empty()
+}
+
+fn Hooks.any(h: Hooks) -> bool {
+    h.runtime() || !h.createContainer.is_empty() || !h.startContainer.is_empty() ||
+        !h.poststart.is_empty() || !h.poststop.is_empty()
+}
+
+fn validate_hooks(h: Hooks) fails { Error } {
+    for stage in [h.prestart.clone(), h.createRuntime.clone(), h.createContainer.clone(),
+                  h.startContainer.clone(), h.poststart.clone(), h.poststop.clone()] {
+        for hook in stage {
+            ensure(absolute(hook.path), "OCI hook needs an absolute executable path")?
+            if hook.timeout is .Some(t) { ensure(t > 0 && t <= 2147483, "invalid hook timeout")? }
+            for arg in hook.args { ensure(!has_nul(arg), "NUL in hook argument")? }
+            for env in hook.env {
+                ensure(!has_nul(env) && !env.starts_with("=") && env.contains("="), "invalid hook environment")?
+            }
+        }
+    }
+}
+
+// A sealed input FD avoids pipe deadlock if the hook reads only part of a
+// state document. All inherited control, logging and guest files above
+// stderr close before the external hook executes.
+fn hook_child(h: Hook, input: i32, mask: [u64]) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.session()?
+    if !mask.is_empty() { let _ = Linux.sigmask(2, mask, 0)? }
+    let _ = Linux.signal(13, 0)
+    let _ = Linux.dup(input, 0)?
+    let _ = Linux.close_range(3, 0xffffffff, 0)?
+    provide { std.mem.Arena } {
+        let args: Vec<str> = if h.args.is_empty() { [h.path.clone()] } else { h.args.clone() }
+        let argv = pointers(args)?
+        let env = pointers(h.env)?
+        let _ = Linux.exec(cstr(h.path)?, argv, env)?
+    }
+}
+
+fn invoke(h: Hook, state: State, mask: [u64]) needs { Linux } fails { Error, std.os.Errno } {
+    let input = Linux.memfd(c"oci-hook-state", 3)?
+    defer close(input)
+    write_all(input, "${std.json.encode(state)}\n")?
+    let _ = Linux.seek(input, 0, 0)?
+    let _ = Linux.fcntl(input, 1033, 15)?
+    let pid = Linux.fork()?
+    if pid == 0 {
+        try { hook_child(h, input, mask)? } catch {
+            std.os.Errno { code } => print(2, "runb: hook ${h.path}: errno $code\n"),
+        }
+        Linux.exit(127)
+    }
+    errdefer terminate(pid)
+    if h.timeout is .Some(seconds) {
+        let fd = Linux.pidfd(434, pid.to_i64(), 0)?.to_i32()
+        defer close(fd)
+        if !readable(fd, seconds.to_i32() * 1000) {
+            // The unreaped session leader pins the process-group ID.
+            let _ = Linux.kill(-pid, 9) ?? -1
+            fail Error { message: "hook ${h.path} timed out after ${seconds}s" }
+        }
+    }
+    let status: Vec<i32> = [0]
+    let _ = Linux.wait(pid, mut status, 0)?
+    let code = exit_code(status[0])
+    ensure(code == 0, "hook ${h.path} exited $code")?
+}
+
+fn post_hooks(hooks: Vec<Hook>, state: State, status: str, mask: [u64]) needs { Linux } {
+    if hooks.is_empty() { return }
+    let doc = state.clone()
+    doc.status = status.clone()
+    for hook in hooks {
+        try { invoke(hook, doc, mask)? } catch {
+            Error { message } => print(2, "runb: warning: $message\n"),
+            std.os.Errno { code } => print(2, "runb: warning: hook ${hook.path}: errno $code\n"),
+        }
+    }
+}
+
+// The initial process is gated before pivot_root. It sends a pidfd to
+// the original client, which resolves it in the runtime PID namespace.
+// No guest-controlled executable names travel over this channel.
+fn runtime_hooks(fd: i32, c: Config, state: State, mask: [u64]) needs { Linux }
+    fails { Error, std.os.Errno, std.Malformed, std.json.Bad } {
+    let packet = receive_fds(fd, 4096)?
+    defer close_all(packet.fds)
+    if packet.body != "hooks" {
+        let result = std.json.decode<Response>(packet.body)?
+        fail Error { message: if result.error.is_empty() { "expected hook request" } else { result.error.clone() } }
+    }
+    ensure(packet.fds.len() == 1, "expected init pidfd")?
+    let doc = state.clone()
+    doc.pid = host_pidfd(packet.fds[0])?
+    let answer = try {
+        for hook in c.hooks.prestart { invoke(hook, doc, mask)? }
+        for hook in c.hooks.createRuntime { invoke(hook, doc, mask)? }
+        "go"
+    } catch {
+        Error { message } => message,
+        std.os.Errno { code } => "runtime hook errno $code",
+    }
+    send(fd, answer)?
+}
+
+fn before_pivot(files: Files, hooks: Hooks) needs { Linux }
+    fails { Error, std.os.Errno, std.Malformed } {
+    if hooks.runtime() {
+        let me = Linux.pidfd(434, Linux.pid().to_i64(), 0)?.to_i32()
+        defer close(me)
+        send_fds(files.startup, "hooks", [me])?
+        let reply = recv(files.startup)?
+        ensure(reply == "go", reply)?
+    }
+    if !hooks.createContainer.is_empty() {
+        let state = files.state ?? { fail Error { message: "missing hook state" } }
+        state.pid = Linux.pid()
+        for hook in hooks.createContainer { invoke(hook, state, [])? }
+    }
+}
+
+fn before_exec(gate: i32, files: Files, c: Config) needs { Linux }
+    fails { Error, std.os.Errno, std.Malformed } {
+    let state = files.state ?? { fail Error { message: "missing hook state" } }
+    send(gate, "prepared")?
+    ensure(recv(gate)? == "start", "launch cancelled")?
+    start_affinity(c.process)?
+    state.status = "created"
+    state.pid = Linux.pid()
+    for hook in c.hooks.startContainer { invoke(hook, state, [])? }
+}
+
+test "hook paths, timeouts and environments" {
+    let h = std.json.decode<Hooks>(r#"{"createRuntime":[{"path":"/bin/true","timeout":1,"env":["HELLO=world"]}]}"#)?
+    assert h.runtime() && h.any()
+    validate_hooks(h)?
+    h.createRuntime[0].path = "relative"
+    let bad = try validate_hooks(h)
+    assert bad.is_err()
+}

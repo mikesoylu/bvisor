@@ -1,0 +1,128 @@
+namespace bvisor
+
+// execve of the sealed ELF adds its own stack and optional x86 clock
+// pages. Neither belongs to the saved layout. Inspect them at the exec
+// stop while the original RSP still identifies the kernel's stack.
+// Delayed MAP_FIXED_NOREPLACE and shmat calls must see those holes.
+@derive(Copy)
+struct ExecPages {
+    stack: MemoryExtent = MemoryExtent { start: 0, end: 0 }
+    clock: MemoryExtent = MemoryExtent { start: 0, end: 0 }
+}
+
+priv fn exec_pages(text: str, base: u64, plan: MappingPlan) -> ExecPages fails { Error } {
+    let pages = ExecPages {}
+    let saw_vdso = false
+    let saw_clock = false
+    for line in text.lines() {
+        let stack = line.ends_with(" [stack]")
+        let vdso = line.ends_with(" [vdso]")
+        let vvar = line.ends_with(" [vvar]")
+        let clock = line.ends_with(" [vvar_vclock]")
+        if !stack && !vdso && !vvar && !clock { continue }
+        let parts = line.split(" ")
+        let mode = if stack { "rw-p" } else if vdso { "r-xp" } else { "r--p" }
+        ensure(parts.len() >= 6 && parts[1] == mode && parts[2] == "00000000" &&
+            parts[3] == "00:00" && parts[4] == "0", "unexpected exec mapping type")?
+        for i in 5..(parts.len() - 1) { ensure(parts[i].is_empty(), "unexpected exec mapping name")? }
+        let r = parse_regions(line)?[0]
+        ensure(r.base >= 65536 && r.base < r.end && r.end <= 0x800000000000 &&
+            (r.base | r.end) % 4096 == 0 && (r.end <= base || r.base >= base + plan.span()),
+            "invalid exec mapping bounds")?
+        for load in plan.loads {
+            ensure(r.end <= load.base || r.base >= load.end, "exec mapping obscures saved memory")?
+        }
+        if stack {
+            ensure(pages.stack.start == 0, "duplicate exec stack")?
+            pages.stack = MemoryExtent { start: r.base, end: r.end }
+        } else {
+            ensure(!saw_vdso, "unexpected exec clock order")?
+            if vvar {
+                ensure(pages.clock.start == 0, "duplicate exec clock data")?
+                pages.clock.start = r.base
+            } else {
+                ensure(pages.clock.end == r.base && !(clock && saw_clock), "invalid exec clock range")?
+                if clock { saw_clock = true }
+                if vdso { saw_vdso = true }
+            }
+            pages.clock.end = r.end
+        }
+    }
+    ensure(pages.stack.start != 0 && (pages.clock.start == 0 || saw_vdso), "incomplete exec mappings")?
+    pages
+}
+
+// Pass two address/length pairs in the disposable exec argument block.
+// Only the single-threaded launcher can read it, before any workload
+// instruction. The saved stack and its arguments are a separate PT_LOAD.
+fn prepare_exec_pages(t: Task, base: u64, plan: MappingPlan) -> ExecPages
+    needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
+    ensure(host_pidfd(t.pidfd)? == t.pid && !readable(t.pidfd, 0), "lost resume launcher")?
+    let pages = exec_pages(stopped_maps(t, "maps", 65536)?, base, plan)?
+    let regs = std.bytes.Bytes.zeroed(REG_SIZE)
+    let _ = Linux.trace_buf(101, 12, t.pid.to_i64(), 0, mut regs.slice_mut(0, REG_SIZE))?
+    let rsp = std.bytes.load_u64_le(regs, 152)
+    ensure(std.bytes.load_u64_le(regs, 128) == base && rsp >= pages.stack.start &&
+        rsp <= pages.stack.end - 32 && rsp % 16 == 0, "unexpected resume entry state")?
+    let args = std.bytes.Bytes.new()
+    for area in [pages.clock, pages.stack] {
+        args.push_u64_le(area.start)
+        args.push_u64_le(area.end - area.start)
+    }
+    let src = copy_in(args)?
+    defer Linux.free(src)
+    ensure(Linux.write_init(t.pid, [src, 32], 1, [rsp, 32], 1, 0)? == 32, "cannot prepare exec cleanup")?
+    pages
+}
+
+const CLOCK_RELEASE: u64 = 14
+const STACK_RELEASE: u64 = 19
+
+fn emit_exec_cleanup(mut code: std.bytes.Bytes, staging_end: u64) {
+    // pop rdi, pop rsi, test rsi,rsi, jz past the optional clock munmap
+    code.push_u16_le(0x5e5f)
+    code.push_u16_le(0x8548); code.push_byte(0xf6)
+    code.push_u16_le(0x0774)
+    code.push_byte(0xb8); code.push_u32_le(11)
+    code.push_u16_le(0x050f)
+    // No further stack accesses until the saved stack is mapped.
+    // Park RSP over the read-only staging area for the short interval.
+    code.push_u16_le(0x5e5f)
+    code.push_u16_le(0xbc48); code.push_u64_le(staging_end - 16)
+    code.push_byte(0xb8); code.push_u32_le(11)
+    code.push_u16_le(0x050f)
+}
+
+fn complete_exec_cleanup(t: Task, ip: u64, pages: ExecPages) -> u64 needs { Linux } fails { Error, std.os.Errno } {
+    let next = ip + CLOCK_RELEASE
+    if pages.clock.start != 0 {
+        check_release(t, next, pages.clock.start, pages.clock.end - pages.clock.start)?
+    }
+    next = next + STACK_RELEASE
+    check_release(t, next, pages.stack.start, pages.stack.end - pages.stack.start)?
+    next
+}
+
+test "only separate kernel exec mappings are reclaimed" {
+    let stack = "800000-820000 rw-p 00000000 00:00 0  [stack]\n"
+    let clock = "600000-604000 r--p 00000000 00:00 0  [vvar]\n"
+    let extra = "604000-605000 r--p 00000000 00:00 0  [vvar_vclock]\n"
+    let vdso = "605000-607000 r-xp 00000000 00:00 0  [vdso]\n"
+    let plan = MappingPlan {}
+    let pages = exec_pages("$clock$extra$vdso$stack", 65536, plan)?
+    assert pages.stack.start == 0x800000 && pages.stack.end == 0x820000
+    assert pages.clock.start == 0x600000 && pages.clock.end == 0x607000
+    assert exec_pages(stack, 65536, plan)?.clock.end == 0
+    assert (exec_pages("$clock$vdso$stack", 65536, plan) ?? ExecPages {}).stack.end == 0
+    assert (exec_pages("$clock$stack", 65536, plan) ?? ExecPages {}).stack.end == 0
+    assert (exec_pages("$stack$stack", 65536, plan) ?? ExecPages {}).stack.end == 0
+    assert (exec_pages("800000-820000 rw-p 00000000 00:01 7  [stack]", 65536, plan) ?? ExecPages {}).stack.end == 0
+    assert (exec_pages(stack, 0x800000, plan) ?? ExecPages {}).stack.end == 0
+    // This saved range may coincide with the temporary kernel stack
+    // because there is no PT_LOAD at the saved stack address.
+    plan.stack_load = .Some(Region { base: 0x800000, end: 0x820000, flags: 6 })
+    assert exec_pages(stack, 65536, plan)?.stack.start == 0x800000
+    assert (try exec_pages(stack, 0x7ff000, plan)).is_err()
+    plan.loads.push(Region { base: 0x810000, end: 0x820000, flags: 6 })
+    assert (exec_pages(stack, 65536, plan) ?? ExecPages {}).stack.end == 0
+}

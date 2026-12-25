@@ -1,0 +1,152 @@
+namespace bvisor
+
+struct Metric {
+    name: str
+    help: str
+    counter: bool = false
+    live: bool = false
+}
+
+fn metrics() -> Vec<Metric> {
+    [
+        Metric { name: "tasks", help: "Live tasks in the container.", live: true },
+        Metric { name: "memory_bytes", help: "Cgroup memory usage, or summed RSS of live processes.", live: true },
+        Metric { name: "syscalls_emulated_total", help: "Seccomp notifications handled, including continued calls.", counter: true },
+        Metric { name: "open_requests_total", help: "Absolute read opens routed to the worker or the proxied mount tree.", counter: true },
+        Metric { name: "socket_requests_total", help: "Supervised socket requests, including denials.", counter: true },
+        Metric { name: "cached_opens_total", help: "Cached regular file lookups routed to the caller under guest restrictions.", counter: true },
+        Metric { name: "memory_limit_bytes", help: "Memory size reported to the guest." },
+        Metric { name: "oom_kills_total", help: "Tasks killed by the cgroup OOM killer.", counter: true, live: true },
+        Metric { name: "cpu_nanoseconds", help: "CPU time charged to the cgroup, or live process CPU time.", live: true },
+        Metric { name: "open_probe_skips_total", help: "Read-only root opens that reused an earlier regular file name.", counter: true },
+    ]
+}
+
+fn metadata(prometheus: bool, prefix: str) -> str {
+    let out = ""
+    for metric in metrics() {
+        let name = "$prefix${metric.name}"
+        if prometheus {
+            let kind = if metric.counter { "counter" } else { "gauge" }
+            out.push("# HELP $name ${metric.help}\n# TYPE $name $kind\n")
+        } else {
+            out.push("metrics: {\n  name: \"/${metric.name}\"\n  prometheus_name: \"$name\"\n  description: \"${metric.help}\"\n  cumulative: ${metric.counter}\n}\n")
+        }
+    }
+    out
+}
+
+fn valid_prefix(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alpha(b) || b == 95 || b == 58 { continue }
+        if i == 0 || !std.text.is_ascii_digit(b) { return false }
+    }
+    true
+}
+
+fn metric_values(k: Kernel, u: Usage) -> Vec<u64> {
+    [u.count, u.rss, k.calls, k.opens, k.sockets, k.cached_opens, k.memory, u.pressure.killed, u.user + u.system, k.probes.hits]
+}
+
+fn export_metrics(state: State, k: Kernel, u: Usage, prefix: str) -> str {
+    let values = metric_values(k, u)
+    let fields = metrics()
+    let out = ""
+    for i in 0..fields.len() {
+        out.push("$prefix${fields[i].name}{container=\"${state.id}\"} ${values[i]}\n")
+    }
+    out
+}
+
+// Sample after the last wait and before publishing the stopped state.
+// A failed write must not suppress the actual exit status or leave a
+// controller waiting for teardown. Save its errno in the runtime record.
+fn write_final_metrics(fd: i32, state: State, k: Kernel) -> i32 needs { Linux } {
+    let u = sample_usage(k, .Metrics)
+    u.count = 0
+    let text = metadata(true, "bvisor_")
+    text.push(export_metrics(state, k, u, "bvisor_"))
+    try {
+        write_all(fd, text)?
+        let _ = Linux.sync_file(fd)?
+        0i32
+    } catch { std.os.Errno { code } => code }
+}
+
+fn scrape(o: Options) -> str needs { Linux, std.sys.Fs } fails { std.sys.IoError } {
+    let body = metadata(true, o.prefix)
+    for id in ids(o.root)? {
+        let dir = "${o.root}/$id"
+        let rec = current(dir) ?? { continue }
+        if rec.state.status == "stopped" { continue }
+        let r = request(dir, Control { op: "export-metrics", path: o.prefix.clone() }) ?? { continue }
+        body.push(r.output)
+    }
+    body
+}
+
+fn serve_metrics(o: Options, fd: i32) needs { Linux, std.sys.Fs }
+    fails { std.os.Errno, std.sys.IoError, std.Malformed } {
+    let data = std.bytes.Bytes.zeroed(8192)
+    let pos = 0u64
+    let end = 0u64
+    while pos < 8192 && end == 0 {
+        if !readable(fd, 2000) { return }
+        let n = Linux.read(fd, mut data.slice_mut(pos, 8192))?
+        if n <= 0 { return }
+        pos = pos + n.to_u64()
+        let i = if pos > n.to_u64() + 3 { pos - n.to_u64() - 3 } else { 0u64 }
+        while i + 4 <= pos {
+            if std.bytes.load_u32_le(data, i) == 0x0a0d0a0d { end = i + 4; break }
+            i = i + 1
+        }
+    }
+    if end == 0 { return }
+    let head = std.text.from_utf8_slice(data.view_range(0, end))?
+    let parts = head.split(" ")
+    let status = "200 OK"
+    let body = if parts.len() >= 3 && parts[0] == "GET" && (parts[1] == "/metrics" || parts[1] == "/runb-metrics/metrics") {
+        scrape(o)?
+    } else if parts.len() >= 3 && parts[0] == "GET" && parts[1] == "/healthz" { "ok\n" }
+    else { status = "404 Not Found"; "not found\n" }
+    write_all(fd, "HTTP/1.1 $status\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n")?
+    write_all(fd, body)?
+}
+
+fn metric_server(o: Options) needs { Linux, std.sys.Fs }
+    fails { Error, std.os.Errno } {
+    let parts = o.metrics.split(":")
+    ensure(parts.len() == 2 && parts[0] == "127.0.0.1", "use --metric-server=127.0.0.1:PORT")?
+    let addr = loopback_addr(number(parts[1])?)?
+    let fd = Linux.socket(2, 1 | CLOEXEC, 0)?
+    defer close(fd)
+    let _ = Linux.bind(fd, addr, 16)?
+    let _ = Linux.listen(fd, 32)?
+    let pid = reserve_pid(o.pid_file)?
+    publish_pid(pid, Linux.pid())?
+    close(pid)
+    let _ = Linux.signal(17, 1)
+    while true {
+        let client = Linux.accept(fd, 0, 0, CLOEXEC)?
+        defer close(client)
+        let child = Linux.fork()?
+        if child == 0 {
+            close(fd)
+            let _ = Linux.prctl(1, 9, 0, 0, 0)?
+            let _ = Linux.alarm(5)
+            try { serve_metrics(o, client)? } catch {
+                std.os.Errno { .. } | std.sys.IoError { .. } | std.Malformed { .. } => Linux.exit(1),
+            }
+            Linux.exit(0)
+        }
+    }
+}
+
+test "Prometheus naming" {
+    assert valid_prefix("bvisor_")
+    assert valid_prefix("")
+    assert !valid_prefix("0test")
+    assert !valid_prefix("bad\n")
+    assert metadata(true, "svc_").contains("# TYPE svc_socket_requests_total counter")
+}

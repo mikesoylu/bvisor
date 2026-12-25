@@ -1,0 +1,130 @@
+namespace bvisor
+
+// MSG_RING transfers either a CQE or a reference already held in a
+// private fixed-file table. No guest number names a supervisor fd.
+const MSG_SKIP: u32 = 1
+const MSG_FLAGS_PASS: u32 = 2
+
+fn prepare_ring_message(data: [u8]) -> u32 {
+    if std.bytes.load_u16_le(data, 40) != 0 || std.bytes.load_u32_le(data, 28) > 3 { return 22 }
+    0
+}
+
+@derive(Copy)
+struct RingMessage {
+    command: u32
+    flags: u32
+    tag: u64
+    result: u32
+    source: u64
+    destination: u32
+}
+
+fn decode_message(data: [u8]) -> RingMessage fails { std.os.Errno } {
+    let msg = RingMessage {
+        command: std.bytes.load_u32_le(data, 16), flags: std.bytes.load_u32_le(data, 28),
+        tag: std.bytes.load_u64_le(data, 8), result: std.bytes.load_u32_le(data, 24),
+        source: std.bytes.load_u32_le(data, 48).to_u64(), destination: std.bytes.load_u32_le(data, 44),
+    }
+    if msg.command == 0 {
+        if msg.source != 0 || (msg.flags & MSG_SKIP) != 0 ||
+            ((msg.flags & MSG_FLAGS_PASS) == 0 && msg.destination != 0) { fail std.os.Errno { code: 22 } }
+    } else if msg.command != 1 || msg.result != 0 { fail std.os.Errno { code: 22 } }
+    msg
+}
+
+fn message_completion(mut q: IoRing, head: u64, tag: u64, result: u64, flags: u32)
+    needs { Linux } fails { std.os.Errno } {
+    if !ring_cqe(mut q, head, tag, result, flags)? { fail std.os.Errno { code: 75 } }
+    count_completion(mut q, head)?
+}
+
+fn send_registered_file(source: IoRing, mut target: IoRing, head: u64, msg: RingMessage)
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    if msg.source >= source.fixed.len() || source.fixed[msg.source] < 0 { fail std.os.Errno { code: 9 } }
+    let auto = msg.destination == 0xffffffff
+    let slot = if auto { target.allocation.available(target.fixed)? } else {
+        if target.fixed.is_empty() { fail std.os.Errno { code: 6 } }
+        if msg.destination == 0 || msg.destination.to_u64() > target.fixed.len() { fail std.os.Errno { code: 22 } }
+        msg.destination.to_u64() - 1
+    }
+    // The target slot owns the duplicate as soon as it is replaced,
+    // even if posting a retirement tag or the message later fails.
+    let copy = Linux.fcntl(source.fixed[msg.source], 1030, 3)?
+    replace_fixed(mut target, slot, FixedBatch { pins: [copy], tags: [0] }, head)?
+    if auto { slot } else { 0 }
+}
+
+fn deliver_message(source: IoRing, mut target: IoRing, msg: RingMessage, channel: i32)
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    if (target.setup & RING_DISABLED) != 0 { fail std.os.Errno { code: 77 } }
+    let header = ring_load(target.file, 0, CQE_BASE)?
+    let head = std.bytes.load_u32_le(header, 64).to_u64()
+    let previous = target.tail
+    let value = 0u64
+    let error = 0i32
+    try {
+        if msg.command == 0 {
+            message_completion(mut target, head, msg.tag, msg.result.to_u64(), msg.destination)?
+        } else {
+            value = send_registered_file(source, mut target, head, msg)?
+            if (msg.flags & MSG_SKIP) == 0 { message_completion(mut target, head, msg.tag, value, 0)? }
+        }
+    } catch {
+        std.os.Errno { code } => error = code,
+    }
+    // Replacing a tagged file can publish a CQE even when the message
+    // itself was skipped or the target ran out of completion slots.
+    if previous != target.tail { ring_notify(mut target, header, previous, channel)? }
+    if error != 0 { fail std.os.Errno { code: error } }
+    value
+}
+
+fn ring_message(mut q: IoRing, mut peers: Vec<IoRing>, r: Request, head: u64, channel: i32,
+    access: InlineAccess, data: [u8]) -> u64 needs { Linux } fails { std.os.Errno } {
+    let request = r
+    request.a = std.bytes.load_u32_le(data, 4).to_u64()
+    if (data[1] & 1) != 0 {
+        // Ring backings cannot be registered in a fixed table.
+        if request.a >= q.fixed.len() || q.fixed[request.a] < 0 { fail std.os.Errno { code: 9 } }
+        fail std.os.Errno { code: 77 }
+    }
+    let fd = access.hold(request)?
+    defer close(fd)
+    let st = stat_words(fd)?
+    if (Linux.fcntl(fd, 3, 0)? & 3) != 2 { fail std.os.Errno { code: 77 } }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    if st[0] == q.device && st[1] == q.inode {
+        let msg = decode_message(data)?
+        if msg.command != 0 { fail std.os.Errno { code: 22 } }
+        message_completion(mut q, head, msg.tag, msg.result.to_u64(), msg.destination)?
+        return 0
+    }
+    for target in mut peers {
+        if st[0] == target.device && st[1] == target.inode {
+            return deliver_message(q, mut target, decode_message(data)?, channel)?
+        }
+    }
+    fail std.os.Errno { code: 77 }
+}
+
+test "MSG_RING distinguishes bad preparation from invalid message payloads" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.set(0, 40)
+    assert ring_prepare(.None, data, true) == 0
+    data.put_u32_le(44, 21)
+    assert (try decode_message(data)).is_err()
+    data.put_u32_le(28, MSG_FLAGS_PASS)
+    assert decode_message(data)?.destination == 21
+    data.put_u32_le(48, 4)
+    assert (try decode_message(data)).is_err()
+    data.put_u32_le(16, 1)
+    assert decode_message(data)?.source == 4
+    data.put_u32_le(24, 2)
+    assert (try decode_message(data)).is_err()
+    data.put_u32_le(28, 4)
+    assert ring_prepare(.None, data, true) == 22
+    data.put_u32_le(28, 0)
+    data.put_u16_le(40, 1)
+    assert ring_prepare(.None, data, false) == 22
+}

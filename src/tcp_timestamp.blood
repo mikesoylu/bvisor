@@ -1,0 +1,136 @@
+namespace bvisor
+
+@derive(Copy)
+struct TcpTimestamp {
+    value: u32
+    echo: u32
+}
+
+@derive(Copy)
+struct TcpClock {
+    offset: u32
+    recent: u32
+    last_ack: u64
+    updated: u64
+}
+
+fn timestamp_option(options: [u8]) -> Option<TcpTimestamp> {
+    let result: Option<TcpTimestamp> = .None
+    let i = 0u64
+    while i < options.len() {
+        let kind = options[i]
+        if kind == 0 { break }
+        if kind == 1 { i = i + 1; continue }
+        if options.len() - i < 2 { return .None }
+        let length = options[i + 1].to_u64()
+        if length < 2 || length > options.len() - i { return .None }
+        if kind == 8 {
+            if length != 10 || result.is_some() { return .None }
+            result = .Some(TcpTimestamp { value: std.bytes.load_u32_be(options, i + 2),
+                echo: std.bytes.load_u32_be(options, i + 6) })
+        }
+        i = i + length
+    }
+    result
+}
+
+// RFC 7323 PAWS. The sender's clock wraps at 32 bits. Discard an
+// expired reference before comparing timestamps on a long-lived flow.
+fn TcpClock.stale(clock: TcpClock, incoming: u32, now: u64) -> bool {
+    if now >= clock.updated && now - clock.updated >= 2073600000000000 { return false }
+    distance(clock.recent.to_u64(), incoming.to_u64()) >= 0x80000000
+}
+
+fn TcpClock.stamp(clock: TcpClock, now: u64) -> TcpTimestamp {
+    TcpTimestamp { value: ((now / 1000000 + clock.offset.to_u64()) & 0xffffffff).to_u32(), echo: clock.recent }
+}
+
+// A delayed ACK must echo the first segment that advanced RCV.NXT.
+// An out-of-order segment cannot replace the current echo value.
+fn remember_timestamp(mut f: Flow, s: Segment, now: u64) {
+    let clock = f.timestamps ?? { return }
+    let ts = s.timestamp ?? { return }
+    if distance(s.seq, clock.last_ack) >= 0x80000000 { return }
+    clock.recent = ts.value
+    clock.updated = now
+    f.timestamps = .Some(clock)
+}
+
+test "TCP timestamps reject truncated and duplicate options and compare across wrap" {
+    let bytes = [1u8, 1, 8, 10, 0, 0, 2, 3, 0, 0, 1, 2]
+    for n in 0..12 { assert timestamp_option(bytes[0..n]).is_none() }
+    let opt = timestamp_option(bytes) ?? { fail Error { message: "missing timestamp" } }
+    assert opt.value == 515 && opt.echo == 258
+    let twice = std.bytes.Bytes.new()
+    twice.push_bytes(bytes)
+    twice.push_bytes(bytes)
+    assert timestamp_option(twice).is_none()
+    let clock = TcpClock { recent: 0xfffffff0, offset: 0xfffffffe, updated: 1, last_ack: 7 }
+    assert !clock.stale(3, 5) && !clock.stale(0xfffffff0, 5)
+    assert clock.stale(0xffffffef, 5) && !clock.stale(0xffffffef, 2073600000000001)
+    assert clock.stamp(1000000).value == 0xffffffff && clock.stamp(2000000).value == 0
+}
+
+test "timestamp and three selective ACK blocks fit an IPv4 or IPv6 TCP header" {
+    for v6 in [false, true] {
+        let key = Tuple { protocol: 6, v6, ip: GUEST_IP, high: LINK_PREFIX, low: 2, local: 11, remote: 22 }
+        let clock = TcpClock { recent: 39, offset: 5, updated: 0, last_ack: 0 }
+        let f = Flow { key, fd: -1, seen: 0, timestamps: .Some(clock), sack: true, shift: .Some(4), rx: 100 }
+        let handshake = flow_packet(mut f, 41, SYN | ACK, b"", 5000000)
+        let syn = parse_packet(handshake) ?? { fail Error { message: "malformed SYN" } }
+        assert syn.sack.is_some() && syn.shift == .Some(0) && syn.mss == LINK_MSS
+        let ts = syn.timestamp ?? { fail Error { message: "missing SYN timestamp" } }
+        assert ts.value == 10 && ts.echo == 39
+        for i in [4u64, 8, 12, 16] { f.future.insert(100, i, b"ab", false) }
+        let packet = flow_packet(mut f, 42, ACK, b"", 7000000)
+        let ack = parse_packet(packet) ?? { fail Error { message: "malformed ACK" } }
+        assert ack.offset == if v6 { 100 } else { 80 }
+        let blocks = ack.sack ?? { fail Error { message: "missing selective ACK" } }
+        assert blocks.end == packet.len() && blocks.first + 24 == blocks.end
+        assert std.bytes.load_u32_be(packet, blocks.first) == 116
+        let stamp = ack.timestamp ?? { fail Error { message: "missing ACK timestamp" } }
+        assert stamp.value == 12 && stamp.echo == 39
+    }
+}
+
+test "TCP rejects stale or missing timestamps before applying ACKs and echoes the oldest delayed segment" {
+    provide { Linux } {
+        let tun = socket_pair()?
+        let link = Tunnel { fd: tun.0 }
+        defer close(tun.0)
+        defer close(tun.1)
+        let upstream = socket_pair()?
+        defer close(upstream.0)
+        defer close(upstream.1)
+        let key = Tuple { protocol: 6, ip: GUEST_IP, local: 80, remote: 32 }
+        let clock = TcpClock { recent: 0xfffffffc, offset: 10, last_ack: 50, updated: 0 }
+        let f = Flow { key, fd: upstream.0, seen: 0, rx: 50, tx: 200, una: 200, timestamps: .Some(clock) }
+        let s = Segment { key, seq: 50, ack: 200, window: 4096, flags: ACK, offset: 0 }
+        let budget = IcmpBudget {}
+        let reply = std.bytes.Bytes.zeroed(100)
+        ingest(mut f, mut link, s, b"missing", 1000000, mut budget)
+        assert f.rx == 50 && f.window == 0 && !readable(tun.1, 0) && !readable(upstream.1, 0)
+        s.timestamp = .Some(TcpTimestamp { value: 0xfffffffb, echo: 0 })
+        ingest(mut f, mut link, s, b"old", 2000000, mut budget)
+        assert f.rx == 50 && f.window == 0 && !readable(upstream.1, 0)
+        assert Linux.recv(tun.1, mut reply.slice_mut(0, 100), 64)? == 52
+        let stale = parse_packet(reply.view_range(0, 52)) ?? { fail Error { message: "invalid PAWS ACK" } }
+        assert stale.ack == 50 && stale.flags == ACK
+        s.timestamp = .Some(TcpTimestamp { value: 1, echo: 10 })
+        ingest(mut f, mut link, s, b"first", 3000000, mut budget)
+        assert f.rx == 55 && f.ack_pending && !readable(tun.1, 0)
+        s.seq = 55
+        s.timestamp = .Some(TcpTimestamp { value: 2, echo: 10 })
+        ingest(mut f, mut link, s, b"second", 4000000, mut budget)
+        assert f.rx == 61 && !f.ack_pending && f.window == 4096
+        assert Linux.recv(tun.1, mut reply.slice_mut(0, 100), 64)? == 52
+        let ack = parse_packet(reply.view_range(0, 52)) ?? { fail Error { message: "invalid delayed ACK" } }
+        let ts = ack.timestamp ?? { fail Error { message: "missing timestamp" } }
+        assert ts.value == 14 && ts.echo == 1 && ack.ack == 61
+        s.seq = 61
+        s.flags = RST
+        s.timestamp = .None
+        ingest(mut f, mut link, s, b"", 5000000, mut budget)
+        assert f.done
+    }
+}

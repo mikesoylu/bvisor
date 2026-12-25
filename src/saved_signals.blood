@@ -1,0 +1,350 @@
+namespace bvisor
+
+// The x86-64 rt_sigaction kernel ABI is four 64-bit words. Only the
+// guest installs these values, under the ordinary guest filters.
+@derive(std.Json, Copy)
+struct SavedAction {
+    number: u32
+    handler: u64
+    flags: u64
+    restorer: u64
+    mask: u64
+}
+
+@derive(std.Json, Copy)
+struct SignalStack { base: u64, size: u64, flags: u32 = 0 }
+
+@derive(Copy)
+struct WorkerStack { tid: i32, pin: i32, stack: SignalStack }
+
+struct ThreadLog {
+    clear_tid: u64 = 0
+    children: Map<u64, u64> = Map.new<u64, u64>()
+    changed: bool = false
+    child_changed: bool = false
+    seen_actions: u64 = 0
+    ambiguous: u64 = 0
+    had_stack: bool = false
+    maps: i32 = -1
+    caught: Map<u32, SavedAction> = Map.new<u32, SavedAction>()
+    stack: Option<SignalStack> = .None
+    stacks: Vec<WorkerStack> = []
+    unknown_stack: bool = false
+}
+
+fn user_signal(number: u32) -> bool {
+    number >= 1 && number <= 64 && number != 9 && number != 19
+}
+
+fn action_bit(number: u32) -> u64 { 1u64 << (number - 1).to_u64() }
+
+// The kernel resets custom actions and alternate stacks at exec. A
+// handle on the previous address space must never supply the new log.
+fn thread_space(mut log: ThreadLog, pid: i32) -> bool needs { Linux } {
+    if log.maps >= 0 {
+        if live_space(log.maps) { return true }
+        log.close_pins()
+        log = ThreadLog {}
+    }
+    log.maps = open("/proc/$pid/maps", 0, 0) ?? -1
+    log.maps >= 0
+}
+
+// Keep pidfds in the supervisor only. An exited worker cannot donate
+// its alternate stack to another thread that reuses the same TID.
+fn worker_stack(log: ThreadLog, pid: i32) -> Option<SignalStack> needs { Linux } fails { std.os.Errno } {
+    for entry in log.stacks {
+        if entry.tid != pid { continue }
+        let state = [watch(entry.pin)]
+        if Linux.poll(mut state, 1, 0)? == 0 { return .Some(entry.stack) }
+    }
+    .None
+}
+
+fn record_stack(mut log: ThreadLog, pid: i32, stack: Option<SignalStack>) needs { Linux }
+    fails { Error, std.os.Errno } {
+    let i = log.stacks.len()
+    while i > 0 {
+        i = i - 1
+        let old = log.stacks[i]
+        if old.tid == pid || readable(old.pin, 0) {
+            let _ = log.stacks.swap_remove(i) ?? { continue }
+            close(old.pin)
+        }
+    }
+    if stack is .Some(ss) {
+        ensure(log.stacks.len() < THREAD_LIMIT - 1, "too many worker signal stacks")?
+        let pin = Linux.pidfd(434, pid.to_i64(), 128)?.to_i32()
+        log.stacks.push(WorkerStack { tid: pid, pin, stack: ss })
+    }
+}
+
+fn read_signal_stack(r: Request) -> Option<SignalStack> needs { Linux } fails { Error, std.os.Errno } {
+    let data = r.input(r.a, 24)?
+    let flags = std.bytes.load_u32_le(data, 8)
+    ensure((flags & 0x7ffffffd) == 0, "unsupported signal stack flags")?
+    if (flags & 2) != 0 { Option<SignalStack>.None } else {
+        Option.Some(SignalStack { base: std.bytes.load_u64_le(data, 0), flags, size: std.bytes.load_u64_le(data, 16) })
+    }
+}
+
+fn observe_stack(mut log: ThreadLog, r: Request, leader: i32) needs { Linux } fails { Error, std.os.Errno } {
+    let value = read_signal_stack(r)?
+    if r.tid == leader.to_u32() { log.stack = value; log.unknown_stack = false }
+    else {
+        record_stack(mut log, r.tid.to_i32(), value)?
+        ensure(r.valid(), "thread changed during alternate stack registration")?
+    }
+}
+
+fn ThreadLog.close_pins(log: ThreadLog) needs { Linux } {
+    close(log.maps)
+    for entry in log.stacks { close(entry.pin) }
+}
+
+// Each fork can reuse the very same TLS addresses as init. Keep these
+// observations separate and discard records for exited address spaces.
+fn ForkLog.prune_threads(mut family: ForkLog) needs { Linux } {
+    let expired = Vec.new<i32>()
+    for pid in family.threads.keys_view() {
+        let entry = family.threads.get_view(pid) ?? { continue }
+        if entry.maps < 0 || !live_space(entry.maps) { expired.push(pid) }
+    }
+    for pid in expired {
+        if family.threads.remove(pid) is .Some(old) { old.close_pins() }
+    }
+}
+
+// This observation is only for checkpoint compatibility. The kernel
+// repeats the copy from guest memory and enforces its own permissions.
+// No copied value is used to authorize the syscall or invoke a handler
+// in the supervisor. Invalidate an action changed by a sibling thread.
+fn observe_registration(mut family: ForkLog, r: Request, tasks: Vec<Task>) needs { Linux } {
+    defer r.direct()
+    if tasks.is_empty() || tasks[0].notify != r.fd { return }
+    let pid = tasks[0].pid
+    if r.tid != pid.to_u32() && (r.nr == 56 || r.nr == 131 || r.nr == 218) {
+        let group = request_group(r)
+        if group != pid && (r.nr == 56 || r.tid != group.to_u32()) {
+            if group <= 0 || !r.valid() { family.leader.child_changed = true; return }
+            let threads = family.threads.remove(group) ?? {
+                if family.threads.len() >= FORK_LIMIT { family.prune_threads() }
+                if family.threads.len() >= FORK_LIMIT { family.leader.child_changed = true; return }
+                ThreadLog {}
+            }
+            observe_leader(mut threads, r, group)
+            family.threads.insert(group, threads)
+            return
+        }
+    }
+    if r.tid != pid.to_u32() && family.init != 0 && r.nr != 56 {
+        let tid = r.tid.to_i32()
+        if family.children.remove(tid) is .Some(child) {
+            observe_child_signal(mut child, r)
+            family.children.insert(tid, child)
+            return
+        }
+        // An untracked worker may be changing a descendant's shared
+        // dispositions. Do not reuse a stale observation from its leader.
+        if r.nr == 13 && !family.children.is_empty() {
+            let group = request_group(r)
+            if group != pid { let _ = family.children.remove(group) }
+        }
+    }
+    observe_leader(mut family.leader, r, pid)
+}
+
+fn read_action(r: Request, number: u32) -> Option<SavedAction> needs { Linux } fails { std.os.Errno } {
+    let data = r.input(r.b, 32)?
+    let handler = std.bytes.load_u64_le(data, 0)
+    if handler <= 1 { return .None }
+    .Some(SavedAction { number, handler, flags: std.bytes.load_u64_le(data, 8),
+        restorer: std.bytes.load_u64_le(data, 16), mask: std.bytes.load_u64_le(data, 24) & 0xfffffffffffbfeff })
+}
+
+priv fn observe_leader(mut log: ThreadLog, r: Request, pid: i32) needs { Linux } {
+    if r.tid != pid.to_u32() && (r.nr == 131 || r.nr == 218) && request_group(r) != pid {
+        log.child_changed = true
+        return
+    }
+    if r.nr == 131 {
+        if r.a == 0 { return }
+        let leader = r.tid == pid.to_u32()
+        if !leader && request_group(r) != pid { return }
+        if thread_space(mut log, pid) {
+            log.had_stack = true
+            let observed = try { observe_stack(mut log, r, pid)?; true } catch {
+                Error { .. } | std.os.Errno { .. } => false,
+            }
+            if observed { return }
+        }
+        if leader { log.unknown_stack = true } else { log.changed = true }
+        return
+    }
+    if r.nr == 56 || (r.tid != pid.to_u32() && r.nr != 13) {
+        if r.tid != pid.to_u32() && request_group(r) != pid { return }
+        if !thread_space(mut log, pid) || !r.valid() { return }
+        // For the standard pthread clone flags, the fourth argument
+        // is the address to clear and the fifth is the new TLS base.
+        // Recheck both against the stopped thread at capture. Keep a
+        // bounded log, and reject worker registrations we cannot track.
+        if r.nr == 56 && r.a == 0x3d0f00 && r.e != 0 && r.d != 0 &&
+            (log.children.len() < 256 || log.children.contains(r.e)) {
+            log.children.insert(r.e, r.d)
+        } else { log.changed = true }
+        return
+    }
+    if r.nr == 218 {
+        // The scalar argument is the address itself. Linux accepts a
+        // null address to clear this setting. Exec clears it as well.
+        if r.tid == pid.to_u32() && thread_space(mut log, pid) && r.valid() { log.clear_tid = r.a }
+        return
+    }
+    let number = (r.a & 0xffffffff).to_u32()
+    if r.b == 0 || r.d != 8 || !user_signal(number) { return }
+    if r.tid != pid.to_u32() {
+        log.ambiguous = log.ambiguous | action_bit(number)
+        if !log.caught.is_empty() && r.valid() && (Linux.compare_files(312, pid.to_i64(), r.tid.to_i64(), 4, 0, 0) ?? -1) <= 0 {
+            let _ = log.caught.remove(number)
+        }
+        return
+    }
+    if !thread_space(mut log, pid) { let _ = log.caught.remove(number); return }
+    let old = log.caught.remove(number)
+    let bit = action_bit(number)
+    let value = read_action(r, number) ?? { log.ambiguous = log.ambiguous | bit; return }
+    let .Some(saved) = value else { return }
+    if !r.valid() { log.ambiguous = log.ambiguous | bit; return }
+    if (log.seen_actions & bit) != 0 && !same_action(old, saved) { log.ambiguous = log.ambiguous | bit }
+    log.seen_actions = log.seen_actions | bit
+    log.caught.insert(number, saved)
+}
+
+fn capture_observed(mut task: TaskImage, log: ThreadLog, caught: u64) needs { Linux } fails { Error } {
+    let live = log.maps >= 0 && live_space(log.maps)
+    if live {
+        ensure(!log.unknown_stack, "unrecognized alternate signal stack")?
+        task.thread.clear_tid = log.clear_tid
+        task.signal_stack = log.stack
+    } else {
+        ensure(caught == 0 && !log.unknown_stack, "unobserved signal state")?
+        return
+    }
+    for bit in 0..64 {
+        if (caught & (1u64 << bit)) == 0 { continue }
+        let sig = bit.to_u32() + 1
+        let action = log.caught.lookup(sig) ?? { fail Error { message: "unknown action for signal $sig" } }
+        task.handlers.push(action)
+    }
+}
+
+fn executable_address(regions: Vec<Region>, ptr: u64) -> bool {
+    for r in regions {
+        if ptr >= r.base && ptr < r.end { return (r.flags & 1) != 0 }
+    }
+    false
+}
+
+fn validate_handlers(task: TaskImage, regions: Vec<Region>, rsp: u64) fails { Error } {
+    validate_actions(task.handlers, task.ignored, regions)?
+    validate_signal_stack(task.signal_stack, regions, rsp)?
+}
+
+fn validate_actions(handlers: Vec<SavedAction>, ignored: u64, regions: Vec<Region>) fails { Error } {
+    let previous = 0u32
+    ensure(handlers.len() <= 62 && (ignored & 0x40100) == 0, "invalid signal disposition count or mask")?
+    for a in handlers {
+        ensure(user_signal(a.number) && a.number > previous && (ignored & action_bit(a.number)) == 0 &&
+            (a.mask & 0x40100) == 0, "invalid signal handler number or mask")?
+        ensure((a.flags & 0xdc000007) == a.flags && (a.flags & 0x04000000) != 0 &&
+            executable_address(regions, a.handler) && executable_address(regions, a.restorer),
+            "invalid signal handler flags or code address")?
+        previous = a.number
+    }
+}
+
+fn validate_signal_stack(value: Option<SignalStack>, regions: Vec<Region>, rsp: u64) fails { Error } {
+    if value is .Some(stack) {
+        ensure(stack.flags == 0 || stack.flags == 0x80000000, "invalid alternate signal stack flags")?
+        ensure(stack.base >= 65536 && stack.size >= 2048 && stack.size <= MAX_PAGES_BYTES &&
+            stack.base <= 0x800000000000 - stack.size, "invalid alternate signal stack")?
+        let end = stack.base + stack.size
+        // A static stack may start in the executable's last data page
+        // and continue into an adjacent anonymous BSS mapping.
+        let cursor = stack.base
+        for r in regions {
+            if cursor >= end { break }
+            if cursor < r.base || cursor >= r.end { continue }
+            ensure(r.flags == 6, "alternate stack must be readable, writable and non-executable")?
+            cursor = r.end
+        }
+        ensure(cursor >= end && (rsp < stack.base || rsp >= end), "alternate signal stack in use or unavailable")?
+    }
+}
+
+test "signal handler records require sorted distinct signals and executable code" {
+    let task = TaskImage { cwd: "/", umask: 0 }
+    let maps: Vec<Region> = [Region { base: 65536, end: 69632, flags: 5 }]
+    let a = SavedAction { number: 64, handler: 65536, flags: 0x14000000, restorer: 69631, mask: 0 }
+    task.handlers.push(a)
+    validate_handlers(task, maps, 99999)?
+    task.ignored = 1u64 << 63
+    assert (try validate_handlers(task, maps, 99999)).is_err()
+    task.ignored = 0
+    task.handlers.push(a)
+    assert (try validate_handlers(task, maps, 99999)).is_err()
+    task.handlers[0].number = 2
+    validate_handlers(task, maps, 99999)?
+    task.handlers[1].restorer = 69632
+    assert (try validate_handlers(task, maps, 99999)).is_err()
+}
+
+test "alternate signal stacks require continuous writable non-executable coverage" {
+    let task = TaskImage { cwd: "/", umask: 0, signal_stack: .Some(SignalStack { base: 65536 + 128, size: 8192 }) }
+    let maps: Vec<Region> = [Region { base: 65536, end: 69632, flags: 6 }, Region { base: 69632, end: 81920, flags: 6 }]
+    validate_handlers(task, maps, 99999)?
+    assert (try validate_handlers(task, maps, 73218)).is_err()
+    maps[1].base = 73728
+    assert (try validate_handlers(task, maps, 99999)).is_err()
+    maps[1].base = 69632
+    maps[0].flags = 7
+    assert (try validate_handlers(task, maps, 99999)).is_err()
+    maps[0].flags = 6
+    task.signal_stack = .Some(SignalStack { base: 65536, size: 8192, flags: 0x80000000 })
+    validate_handlers(task, maps, 99999)?
+    task.signal_stack = .Some(SignalStack { base: 65536, size: 8192, flags: 2 })
+    assert (try validate_handlers(task, maps, 99999)).is_err()
+}
+
+fn resume_observed(mut family: ForkLog, t: Task, image: TaskImage, children: Vec<i32>) needs { Linux } fails { Error, std.os.Errno } {
+    ensure(children.len() == image.workers.len() + image.forks.len(), "missing worker signal state")?
+    resume_thread_log(mut family.leader, t.pid, 1, image, children)?
+    for i in 0..image.forks.len() {
+        let group = image.forks[i].process.tid
+        if !has_workers(image, group) { continue }
+        let pid = children[image.workers.len() + i]
+        let threads = ThreadLog {}
+        resume_thread_log(mut threads, pid, group, image, children)?
+        family.threads.insert(pid, threads)
+    }
+}
+
+priv fn resume_thread_log(mut log: ThreadLog, pid: i32, group: i32, image: TaskImage, children: Vec<i32>)
+    needs { Linux } fails { Error, std.os.Errno } {
+    if image.workers.is_empty() && image.thread.clear_tid == 0 && image.handlers.is_empty() && image.signal_stack.is_none() { return }
+    ensure(thread_space(mut log, pid), "cannot track restored signal handlers")?
+    log.clear_tid = image.thread.clear_tid
+    for i in 0..image.workers.len() {
+        let w = image.workers[i]
+        if w.group != group { continue }
+        log.children.insert(w.tls, w.state.clear_tid)
+        if w.signal_stack.is_some() { record_stack(mut log, children[i], w.signal_stack)? }
+    }
+    if group != 1 { return }
+    log.stack = image.signal_stack
+    log.had_stack = image.signal_stack.is_some()
+    for a in image.handlers {
+        log.seen_actions = log.seen_actions | action_bit(a.number)
+        log.caught.insert(a.number, a)
+    }
+}

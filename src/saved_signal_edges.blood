@@ -1,0 +1,65 @@
+namespace bvisor
+
+// Reading or polling a signalfd from the supervisor would see the
+// supervisor's own pending signals. For edge watches, require that the
+// saved mask has no pending signal in any process or thread. Otherwise
+// a delivered edge cannot be distinguished from one still in epoll.
+fn validate_signal_edges(task: TaskImage) fails { Error } {
+    let any = for f in task.entries { if f.kind == "signalfd" { break true } } else { false }
+    if !any { return }
+    let watched = epoll_sources(task.entries)?.watched
+    if watched == 0 { return }
+    let pending = occupied_signals(task.pending)?
+    for w in task.workers { pending = pending | occupied_signals(w.pending)? }
+    for t in task.posix { if t.pending { pending = pending | pending_bit(t.signal)? } }
+    for child in task.forks {
+        pending = pending | occupied_signals(child.process.pending)?
+        for t in child.posix { if t.pending { pending = pending | pending_bit(t.signal)? } }
+    }
+    ensure((watched & pending) == 0, "ambiguous pending signalfd edge")?
+}
+
+// The single-threaded loader has no replayed signals or live watches
+// yet. Block SIGWINCH and signal only this loader. Each disabled watch
+// can now deliver once using a temporary mask. Restore the mask on the
+// same open description and drain the one private signal before any
+// guest signal, worker or live epoll registration can be installed.
+fn restore_disabled_signals(task: TaskImage, order: Vec<u64>, mut record: std.bytes.Bytes)
+    -> Set<i32> needs { Linux } fails { Error, std.os.Errno } {
+    let descriptors = Map.new<i32, u64>()
+    for f in task.entries { if f.kind == "signalfd" { descriptors.insert(f.fd, f.counter) } }
+    let disabled = Set.new<i32>()
+    if descriptors.is_empty() { return disabled }
+    for i in order {
+        for item in task.entries[i].interests {
+            if item.disabled() && descriptors.contains(item.target) { disabled.insert(item.target) }
+        }
+    }
+    if disabled.is_empty() { return disabled }
+    let mask = [0x8000000u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let old = [0u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let _ = Linux.save_sigmask(0, mask, mut old)?
+    let drain = Linux.signalfd(-1, mask, CLOEXEC | 0x800)?
+    defer close(drain)
+    let poll = [drain.to_u64() | (1u64 << 32)]
+    ensure(Linux.poll(mut poll, 1, 0)? == 0, "unexpected loader signal")?
+    let pid = Linux.pid()
+    ensure(pid == 1, "expected private restore loader")?
+    let _ = Linux.kill(pid, 28)?
+    for i in order {
+        for item in task.entries[i].interests {
+            if !item.disabled() || !disabled.contains(item.target) { continue }
+            let saved = descriptors.lookup(item.target) ?? { fail Error { message: "missing signalfd mask" } }
+            let _ = Linux.signalfd(item.target, mask, 0)?
+            install_interest(task.entries[i].fd, item, original_number(task.replacements, item.target), true, mut record)?
+            let _ = Linux.signalfd(item.target, [saved, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0)?
+        }
+    }
+    let info = std.bytes.Bytes.zeroed(128)
+    ensure(Linux.read(drain, mut info.slice_mut(0, 128))? == 128 && std.bytes.load_u32_le(info, 0) == 28 &&
+        std.bytes.load_u32_le(info, 8) == 0 && std.bytes.load_u32_le(info, 12) == pid.to_u32() &&
+        std.bytes.load_u32_le(info, 16) == Linux.uid() && Linux.poll(mut poll, 1, 0)? == 0,
+        "unexpected signal while restoring epoll state")?
+    let _ = Linux.sigmask(2, old, 0)?
+    disabled
+}

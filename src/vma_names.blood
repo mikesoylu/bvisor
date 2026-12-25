@@ -1,0 +1,262 @@
+namespace bvisor
+
+// Virtual PR_SET_VMA names are per address space. The host kernel need
+// not have CONFIG_ANON_VMA_NAME. Empty names and a null pointer differ.
+const SET_VMA: u32 = 0x53564d41
+const LABEL_LIMIT: u64 = 512
+
+@derive(std.Json)
+struct VmaLabel {
+    start: u64
+    end: u64
+    name: str
+}
+
+fn valid_vma_name(name: str) -> bool {
+    if name.len() >= 80 { return false }
+    for i in 0..name.len() {
+        let x = name.byte(i)
+        if x < 32 || x > 126 || x == 36 || x == 91 || x == 92 || x == 93 || x == 96 { return false }
+    }
+    true
+}
+
+fn append_label(mut out: Vec<VmaLabel>, start: u64, end: u64, name: str) {
+    if end <= start { return }
+    let n = out.len()
+    if n != 0 && out[n - 1].end == start && out[n - 1].name == name {
+        out[n - 1].end = end
+        return
+    }
+    out.push(VmaLabel { start, end, name: name.clone() })
+}
+
+fn relabel(items: Vec<VmaLabel>, start: u64, end: u64, name: Option<str>) -> Vec<VmaLabel> {
+    let out = Vec.new<VmaLabel>()
+    for p in items {
+        if p.start >= start { break }
+        append_label(mut out, p.start, std.num.min(start, p.end), p.name)
+    }
+    if name is .Some(value) { append_label(mut out, start, end, value) }
+    for p in items {
+        if p.end > end { append_label(mut out, std.num.max(end, p.start), p.end, p.name) }
+    }
+    out
+}
+
+// PROCMAP_QUERY gives current permissions and file identity under
+// mmap_lock. An anonymous mapping has no inode or backing device.
+priv fn check_label_range(maps: i32, start: u64, end: u64) needs { Linux } fails { std.os.Errno } {
+    let address = start
+    while address < end {
+        let q: [u64; 13] = [104, 0, address, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let n = Linux.ioctl_words(maps, 0xc0686611, mut q) ?? -1
+        if n != 0 || q[3] > address || q[4] <= address { fail std.os.Errno { code: 12 } }
+        if (q[5] & 8) != 0 || q[8] != 0 || q[9] != 0 { fail std.os.Errno { code: 9 } }
+        address = q[4]
+    }
+}
+
+fn set_vma_name(mut state: Numa, r: Request) needs { Linux } fails { std.os.Errno } {
+    if r.b != 0 || (r.c & 4095) != 0 || r.c >= 0x800000000000 || r.d > 0x800000000000 - r.c {
+        fail std.os.Errno { code: 22 }
+    }
+    let name = Option<str>.None
+    if r.e != 0 {
+        let bytes = try { r.string_bytes(r.e, 128)? } catch {
+            std.os.Errno { code: 36 } => fail std.os.Errno { code: 22 },
+            _ => ?,
+        }
+        let value = bytes.to_str() ?? { fail std.os.Errno { code: 22 } }
+        if !valid_vma_name(value) { fail std.os.Errno { code: 22 } }
+        name = .Some(value)
+    }
+    if r.d == 0 { r.respond(0, 0); return }
+    let end = (r.c + r.d + 4095) & 0xfffffffffffff000
+    let group = request_group(r)
+    if group <= 0 { fail std.os.Errno { code: 3 } }
+    let maps = open("/proc/${r.tid}/maps", CLOEXEC, 0)?
+    defer close(maps)
+    if !r.valid() { return }
+    check_label_range(maps, r.c, end)?
+    reap_numa(mut state)
+    for space in mut state.spaces {
+        if space.group != group { continue }
+        let items = relabel(space.labels, r.c, end, name)
+        if items.len() > LABEL_LIMIT { fail std.os.Errno { code: 12 } }
+        if r.complete(0, 0) { space.labels = items }
+        return
+    }
+    let .Some(value) = name else { r.respond(0, 0); return }
+    if state.spaces.len() >= NUMA_SPACES { fail std.os.Errno { code: 12 } }
+    let held = Linux.fcntl(maps, 1030, 3)?
+    if !r.complete(0, 0) { close(held); return }
+    state.spaces.push(NumaSpace { group, maps: held, labels: [VmaLabel { start: r.c, end, name: value }] })
+}
+
+fn saved_labels(state: Numa, group: i32) -> Vec<VmaLabel> {
+    for space in state.spaces { if space.group == group { return space.labels.clone() } }
+    []
+}
+
+priv fn address_hex(mut out: std.bytes.Bytes, value: u64) {
+    let shift = 60u64
+    while shift > 28 && (value >> shift) == 0 { shift = shift - 4 }
+    loop {
+        out.push_byte("0123456789abcdef".byte((value >> shift) & 15))
+        if shift == 0 { break }
+        shift = shift - 4
+    }
+}
+
+priv fn emit_map_line(mut out: std.bytes.Bytes, start: u64, end: u64, fields: str, name: str) {
+    if start == end { return }
+    let origin = out.len()
+    address_hex(mut out, start)
+    out.push_byte(45)
+    address_hex(mut out, end)
+    out.push_byte(32)
+    out.push_str(fields)
+    if !name.is_empty() {
+        out.push_byte(32)
+        while out.len() - origin < 73 { out.push_byte(32) }
+        out.push_str(name)
+    }
+    out.push_byte(10)
+}
+
+// A path from the caller's mount namespace can also be guest-relative.
+// Resolve only regular guest paths, rooted under the guest mount tree with
+// no symlinks. The original string is printable only for the same inode.
+@derive(Copy)
+struct MapIdentity {
+    device: u64 = 0
+    inode: u64 = 0
+}
+
+priv fn map_identity(root: i32, path: str) -> MapIdentity needs { Linux } {
+    if !absolute(path) || path.len() >= 4096 || in_layer(path, "/proc") || in_layer(path, "/sys") || in_layer(path, "/dev") {
+        return MapIdentity {}
+    }
+    let fd = saved_node(root, path) ?? { return MapIdentity {} }
+    defer close(fd)
+    let st = stat_words(fd) ?? { return MapIdentity {} }
+    if (st[3] & 0xf000) != 0x8000 { return MapIdentity {} }
+    MapIdentity { device: st[0], inode: st[1] }
+}
+
+priv fn guest_paths(root: i32, text: str, prefix: str) -> Map<str, MapIdentity> needs { Linux } {
+    let known = Map.new<str, MapIdentity>()
+    for line in text.lines() {
+        let pos = std.bytes.find_byte(std.bytes.of_str(line), 0, line.len(), 47)
+        if pos == line.len() { continue }
+        let path = line[pos..line.len()]
+        if path.starts_with(prefix) || known.contains(path) { continue }
+        known.insert(path.clone(), map_identity(root, path))
+        if known.len() >= 1024 { break }
+    }
+    known
+}
+
+priv fn map_display(m: DumpMapping, prefix: str, known: Map<str, MapIdentity>) -> str {
+    let path = m.pathname
+    if path.starts_with(prefix) { return path[prefix.len() - 1..path.len()].clone() }
+    if m.inode != 0 && known.get_view(path) is .Some(node) {
+        let major = ((node.device >> 8) & 4095) | ((node.device >> 32) & 0xfffff000)
+        if node.inode == m.inode && major == m.deviceMajor && device_minor(node.device) == m.deviceMinor {
+            return path.clone()
+        }
+    }
+    match path {
+        "[vdso]" | "[vvar]" | "[vvar_vclock]" | "[vsyscall]" | "[heap]" | "[stack]" => path.clone(),
+        _ => "",
+    }
+}
+
+// Both maps readers consume monotonically increasing VMAs. Intersect
+// each one only with the names still in range, preserving real holes.
+fn named_segments(m: DumpMapping, names: Vec<VmaLabel>, mut next: u64) -> Vec<VmaLabel> {
+    let out = Vec.new<VmaLabel>()
+    if m.private != "p" || m.inode != 0 || m.deviceMinor != 0 || m.deviceMajor != 0 || !m.pathname.is_empty() {
+        return out
+    }
+    let start = m.address.Start
+    let end = m.address.End
+    while next < names.len() && names[next].end <= start { next = next + 1 }
+    let i = next
+    while i < names.len() && names[i].start < end {
+        let item = names[i]
+        append_label(mut out, std.num.max(start, item.start), std.num.min(end, item.end), item.name)
+        i = i + 1
+    }
+    out
+}
+
+fn labelled_maps(text: str, prefix: str, names: Vec<VmaLabel>, known: Map<str, MapIdentity>) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let next = 0u64
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let m = dump_mapping(line)?
+        let pos = std.bytes.find_byte(std.bytes.of_str(line), 0, line.len(), 32)
+        let fields = line[pos..line.len() - m.pathname.len()].trim()
+        let start = m.address.Start
+        let end = m.address.End
+        ensure(start < end && out.len() <= 4194304, "invalid guest mapping range")?
+        let display = map_display(m, prefix, known)
+        for item in named_segments(m, names, mut next) {
+            emit_map_line(mut out, start, item.start, fields, "")
+            emit_map_line(mut out, item.start, item.end, fields, "[anon:${item.name}]")
+            start = item.end
+        }
+        emit_map_line(mut out, start, end, fields, display)
+    }
+    out.to_str() ?? { fail Error { message: "invalid guest maps" } }
+}
+
+fn map_snapshot(k: Kernel, r: Request, path: str) -> Option<str> needs { Linux } fails { std.os.Errno } {
+    if !path.starts_with("/proc/") || !path.ends_with("/maps") || !r.valid() { return .None }
+    if path != "/proc/self/maps" && path != "/proc/thread-self/maps" {
+        let ids = caller_ids(proc_numeric("/proc/${r.tid}/status")) ?? { return .None }
+        if path != "/proc/${ids.0}/maps" && path != "/proc/${ids.1}/maps" &&
+            path != "/proc/${ids.0}/task/${ids.1}/maps" && path != "/proc/self/task/${ids.1}/maps" { return .None }
+    }
+    for mask in k.masks { if in_layer(path, mask) { return .None } }
+    let group = request_group(r)
+    for space in k.numa.spaces {
+        if space.group != group || space.labels.is_empty() || !live_space(space.maps) { continue }
+        let fd = open("/proc/${r.tid}/maps", CLOEXEC, 0)?
+        defer close(fd)
+        if !r.valid() { fail std.os.Errno { code: 2 } }
+        let data = std.bytes.Bytes.zeroed(8192)
+        let text = read_proc_records(fd, mut data, 2097152, false) ?? { fail std.os.Errno { code: 5 } }
+        if !r.valid() { fail std.os.Errno { code: 2 } }
+        let root = open("${k.dir}/fs", O_PATH | DIRECTORY | NOFOLLOW, 0)?
+        defer close(root)
+        let prefix = "${k.dir}/fs/"
+        let known = guest_paths(root, text, prefix)
+        let body = labelled_maps(text, prefix, space.labels, known) ?? { fail std.os.Errno { code: 5 } }
+        return .Some(body)
+    }
+    .None
+}
+
+test "named ranges split, merge and clear without exposing supervisor pathnames" {
+    let one = relabel([], 65536, 81920, .Some("label x"))
+    let two = relabel(one, 69632, 77824, .Some(""))
+    assert two.len() == 3 && two[1].name.is_empty()
+    let same = relabel(two, 69632, 77824, .Some("label x"))
+    assert same.len() == 1 && same[0].end == 81920
+    let split = relabel(same, 69632, 77824, .None)
+    assert split.len() == 2 && split[0].end == 69632 && split[1].start == 77824
+    let text = "10000-14000 rw-p 00000000 00:00 0\n20000-21000 r--p 00000000 00:02 4   /runtime/private\n22000-23000 r--p 00000000 00:03 5 /runtime/root/lib/a b.so\n"
+    let known = Map.new<str, MapIdentity>()
+    known.insert("/runtime/private", MapIdentity { device: 2, inode: 3 })
+    let view = labelled_maps(text, "/runtime/root/", split, known)?
+    assert view.contains("00011000-00013000 rw-p 00000000 00:00 0\n")
+    assert view.contains("[anon:label x]") && view.contains("/lib/a b.so\n") && !view.contains("/runtime/")
+    known.insert("/runtime/private", MapIdentity { device: 2, inode: 4 })
+    assert labelled_maps(text, "/runtime/root/", split, known)?.contains("/runtime/private")
+    assert valid_vma_name("a !:#=") && valid_vma_name("")
+    for name in ["[", "]", "\\", "\n", "é", "bad\tname"] { assert !valid_vma_name(name) }
+}

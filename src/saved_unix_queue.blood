@@ -1,0 +1,183 @@
+namespace bvisor
+
+// The source of a Unix datagram is a one-based index in the sorted
+// descriptor list. Transient mappings are only ever appended to it.
+// Addresses used for replay must name another endpoint in this image.
+struct UnixSender {
+    index: u16
+    name: Vec<u8>
+}
+
+fn unix_senders(files: Vec<FileImage>) -> Vec<UnixSender> {
+    let sources = Vec.new<UnixSender>()
+    for i in 0..files.len() {
+        let .Some(s) = files[i].unix else { continue }
+        if s.datagram() {
+            sources.push(UnixSender { index: (i + 1).to_u16(), name: s.wire_name() })
+        }
+    }
+    sources
+}
+
+fn unix_source(sources: Vec<UnixSender>, addr: [u8]) -> u16 fails { Error } {
+    ensure(addr.len() >= 3 && addr.len() <= 110, "invalid Unix sender address")?
+    for src in sources {
+        if unix_address_matches(addr, src.name) { return src.index }
+    }
+    fail Error { message: "missing Unix datagram sender" }
+}
+
+fn queued_unix(f: FileImage) -> bool {
+    if f.unix is .Some(s) { return s.readable }
+    false
+}
+
+fn inspect_unix_queue(f: FileImage) -> bool {
+    if f.unix is .Some(s) { return s.readable || ((s.closed & 1) != 0 && s.datagram()) }
+    false
+}
+
+fn abstract_address(name: Vec<u8>) -> std.bytes.Bytes fails { Error } {
+    ensure(!name.is_empty() && name.len() <= 108 && name[0] == 0, "expected abstract Unix address")?
+    let address = std.bytes.Bytes.new()
+    address.push_u16_le(1)
+    address.push_bytes(name)
+    address
+}
+
+priv fn unix_target(entries: Vec<FileImage>, peer: u64) -> std.bytes.Bytes fails { Error } {
+    for f in entries {
+        if f.inode != peer || f.alias >= 0 { continue }
+        if f.unix is .Some(s) {
+            if !s.datagram() { continue }
+            if s.node is .Some(n) {
+                n.validate()?
+                ensure((n.mode & 128) != 0, "Unix datagram target is not writable")?
+                return node_address(n)
+            }
+            return abstract_address(s.name)?
+        }
+    }
+    fail Error { message: "missing connected Unix datagram peer" }
+}
+
+fn extended_unix_datagrams(task: TaskImage) -> bool {
+    for f in task.entries {
+        let .Some(s) = f.unix else { continue }
+        if !s.datagram() { continue }
+        if s.peer != 0 && s.peer == f.inode { return true }
+        if s.node.is_some() && (s.peer != 0 || s.readable || s.send_charge > 0) { return true }
+        // A connected abstract sender may point to an idle filesystem
+        // socket, which has neither a receive queue nor an outgoing peer.
+        if s.peer != 0 {
+            for p in task.entries {
+                if p.inode != s.peer { continue }
+                let .Some(dst) = p.unix else { continue }
+                if dst.node.is_some() { return true }
+            }
+        }
+    }
+    false
+}
+
+// Each message consumes charge on its sender, even a zero-byte
+// message. Keep a second index by sender so multi-sender queues are
+// checked without relying on a kernel-specific skb allocation size.
+struct UnixOutput {
+    sizes: Vec<u32> = []
+    bytes: u64 = 0
+}
+
+fn unix_outputs(entries: Vec<FileImage>) -> Vec<UnixOutput> fails { Error } {
+    let outputs = Vec.new<UnixOutput>()
+    for _ in entries { outputs.push(UnixOutput {}) }
+    for f in entries {
+        let .Some(s) = f.unix else { continue }
+        if s.peer != 0 { let _ = unix_target(entries, s.peer)? }
+        if s.readable { let _ = unix_target(entries, f.inode)? }
+        ensure(s.readable == !f.datagrams.is_empty() && f.datagrams.len() <= SOCKET_QUEUE_MESSAGES, "invalid Unix message count")?
+        let total = 0u64
+        for packet in f.datagrams {
+            ensure(packet.hops.is_none() && packet.traffic.is_none(), "unexpected IP fields on Unix datagram")?
+            let number = packet.source.to_u64()
+            ensure(number > 0 && number <= entries.len(), "invalid Unix datagram source")?
+            let i = number - 1
+            let .Some(src) = entries[i].unix else { fail Error { message: "missing Unix datagram source" } }
+            ensure(src.datagram() && !src.passcred && src.send_charge != 0 &&
+                (s.peer == 0 || entries[i].inode == s.peer), "invalid Unix datagram sender")?
+            let n = packet.size.to_u64()
+            ensure(n <= SOCKET_QUEUE_LIMIT - outputs[i].bytes && outputs[i].sizes.len() < SOCKET_QUEUE_MESSAGES,
+                "Unix send queue exceeds limit")?
+            outputs[i].bytes = outputs[i].bytes + n
+            outputs[i].sizes.push(packet.size)
+            total = total + n
+        }
+        ensure(total == f.bytes && total <= SOCKET_QUEUE_LIMIT, "invalid Unix receive payload")?
+    }
+    for i in 0..entries.len() {
+        if entries[i].unix is .Some(s) {
+            ensure((s.send_charge == 0) == outputs[i].sizes.is_empty(), "incomplete Unix datagram queue")?
+        }
+    }
+    outputs
+}
+
+fn capture_unix_queue(mut f: FileImage, fd: i32, sources: Vec<UnixSender>, mut out: std.bytes.Bytes)
+    needs { Linux } fails { Error, std.os.Errno } {
+    ensure(!sources.is_empty(), "missing Unix datagram sources")?
+    let start = out.len()
+    f.datagrams = read_packets(fd, .None, sources, mut out)?
+    f.bytes = out.len() - start
+    let .Some(s) = f.unix else { fail Error { message: "missing Unix datagram socket" } }
+    let status = inspect_unix(fd, f.inode)?
+    let first = if f.datagrams.is_empty() { 0u64 } else { f.datagrams[0].size.to_u64() }
+    ensure(status.queued == first && s.closed == status.closed && (!f.datagrams.is_empty() || (s.closed & 1) != 0),
+        "Unix datagram queue changed")?
+    let end = s.clone()
+    end.readable = !f.datagrams.is_empty()
+    end.validate()?
+    f.unix = .Some(end)
+}
+
+fn check_unix_output(entries: Vec<FileImage>) needs { Linux } fails { Error, std.os.Errno } {
+    let outputs = unix_outputs(entries)?
+    for i in 0..entries.len() {
+        if outputs[i].sizes.is_empty() { continue }
+        let .Some(s) = entries[i].unix else { fail Error { message: "missing Unix socket" } }
+        let pair: Vec<i32> = [0, 0]
+        let _ = Linux.pair(1, 2 | CLOEXEC, 0, mut pair)?
+        defer close_all(pair)
+        socket_buf(pair[0], 7, s.sndbuf)?
+        let _ = stage_unix_output(pair[0], s.send_charge >= s.sndbuf)?
+        let end = SocketEnd { kind: 2, peer: 0, closed: 0, packets: outputs[i].sizes.clone() }
+        replay_packets(pair[0], std.bytes.Bytes.zeroed(outputs[i].bytes), end)?
+        ensure(packet_charge(pair[0])? == s.send_charge, "incomplete Unix datagram output")?
+    }
+}
+
+fn restore_unix_datagrams(entries: Vec<FileImage>, data: [u8]) needs { Linux } fails { Error, std.os.Errno } {
+    for f in entries {
+        let .Some(s) = f.unix else { continue }
+        if s.send_charge >= s.sndbuf { let _ = stage_unix_output(f.fd, true)? }
+        if s.peer == 0 { continue }
+        let target = unix_target(entries, s.peer)?
+        let _ = Linux.connect(f.fd, target, target.len().to_u32())?
+    }
+    let pos = 0u64
+    for f in entries {
+        if !queued_unix(f) { pos = pos + f.bytes; continue }
+        let target = unix_target(entries, f.inode)?
+        for packet in f.datagrams {
+            let sender = entries[packet.source.to_u64() - 1].fd
+            let end = pos + packet.size.to_u64()
+            replay_datagram(sender, target, data[pos..end])?
+            pos = end
+        }
+    }
+    for f in entries {
+        if f.unix is .Some(s) {
+            if s.send_charge >= s.sndbuf { socket_buf(f.fd, 7, s.sndbuf)? }
+            if s.kind == 2 { ensure(packet_charge(f.fd)? == s.send_charge, "incomplete Unix datagram replay")? }
+        }
+    }
+}

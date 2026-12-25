@@ -1,0 +1,142 @@
+namespace bvisor
+
+fn shim_drop(mut s: Shim, fd: i32) needs { Linux } {
+    // Remove delayed replies before the kernel can reuse a descriptor.
+    for process in mut s.processes {
+        let i = process.waits.len()
+        while i > 0 {
+            i = i - 1
+            if process.waits[i].fd == fd { let _ = process.waits.swap_remove(i) ?? { continue } }
+        }
+    }
+    close(fd)
+}
+
+fn shim_expire(mut p: ShimProcess, now: u64) needs { Linux, std.sys.Clock } {
+    let i = p.waits.len()
+    while i > 0 {
+        i = i - 1
+        let waiter = p.waits[i]
+        if waiter.deadline == 0 || now < waiter.deadline { continue }
+        let _ = p.waits.swap_remove(i) ?? { continue }
+        if !rpc_send(waiter.fd, rpc_reply(waiter.stream, 4, "wait deadline exceeded", [])) {
+            let _ = Linux.shutdown(waiter.fd, 2)
+        }
+    }
+}
+
+fn shim_client(mut s: Shim, mut input: RpcInput) -> bool needs { Linux, std.sys.Fs, std.sys.Clock } {
+    let frame = input.read(1) ?? { return false }
+    if frame is .Some(data) {
+        return shim_dispatch(mut s, input.fd, input.last, data.view_range(RPC_HEADER, data.len()))
+    }
+    true
+}
+
+fn shim_reap() needs { Linux } {
+    let status = [0i32]
+    while (Linux.wait(-1, mut status, 1) ?? -1) > 0 {}
+}
+
+fn shim_progress(mut p: ShimProcess, completion: u64, up: u64, down: u64, now: u64, id: str,
+    mut publisher: ShimPublisher) needs { Linux, std.sys.Clock } {
+    if p.status == 3 { return }
+    p.pty.relay(up, down)
+    if p.completion >= 0 && ready(completion) {
+        let exit = response(p.completion) ?? Response { code: 137 }
+        close(p.completion)
+        p.completion = -1
+        p.code = exit.code
+        // Wait for the last PTY output, even if the supervisor delivered
+        // the exit first. Bound the wait when an abandoned FIFO is full.
+        p.drain = now + 1000000000
+        p.pty.up.done = true
+    }
+    if p.drain != 0 && (p.pty.master < 0 || now >= p.drain) {
+        let code = p.code
+        shim_finish(mut p, code, id, mut publisher)
+    } else { shim_expire(mut p, now) }
+}
+
+// Multiplex task notifications and independent unary streams. Wait never
+// consumes a server thread, including Wait issued before an exec Start.
+fn shim_serve(c: ShimConfig, listener: i32) -> i32 needs { Linux, std.sys.Fs, std.sys.Clock } {
+    let s = Shim { config: c.clone(), publisher: ShimPublisher { address: c.events.clone(), ns: c.ns.clone() } }
+    let peers = Vec.new<RpcInput>()
+    let fds = Vec.new<u64>()
+    let shutdown_at = 0u64
+    let requester = -1i32
+    while true {
+        shim_reap()
+        if s.closing {
+            let now = std.sys.Clock.now()
+            if shutdown_at == 0 { shutdown_at = now }
+            if s.publisher.pending.is_empty() || now >= shutdown_at + 2000000000 {
+                // A ttrpc client can observe EOF before dispatching the
+                // final reply. Give it up to 100 ms from Shutdown to
+                // close first, including time spent flushing events.
+                let ms = deadline_ms(shutdown_at + 100000000, now, 100)
+                if requester >= 0 && ms > 0 { let _ = readable(requester, ms) }
+                break
+            }
+        }
+        fds.clear()
+        let timeout = if s.closing { 50i32 } else { 1000i32 }
+        if !s.closing {
+            fds.push(watch(listener))
+            for input in peers {
+                fds.push(watch(input.fd))
+                timeout = deadline_timeout(input.expires, timeout)
+            }
+        }
+        let base = fds.len()
+        for p in s.processes {
+            fds.push(if p.completion < 0 { 0xffffffffu64 } else { watch(p.completion) })
+            p.pty.watch_io(mut fds)
+            timeout = deadline_timeout(p.drain, timeout)
+            for w in p.waits { timeout = deadline_timeout(w.deadline, timeout) }
+        }
+        let oom = fds.len()
+        if s.oom >= 0 { fds.push(watch(s.oom)) }
+        if !s.publisher.pending.is_empty() {
+            if s.publisher.input.fd >= 0 { fds.push(watch(s.publisher.input.fd)) }
+            timeout = if s.publisher.next == 0 { 0 } else { deadline_timeout(s.publisher.next, timeout) }
+        }
+        let count = fds.len()
+        try { let _ = Linux.poll(mut fds, count, timeout)? } catch {
+            std.os.Errno { code: 4 } => continue,
+            std.os.Errno { .. } => return 1,
+        }
+        if s.oom >= 0 && ready(fds[oom]) {
+            let msg = response(s.oom) ?? Response { code: -1 }
+            if msg.code < 0 { close(s.oom); s.oom = -1 }
+            else { s.publisher.emit("OOM", "oom", shim_event(c.id)) }
+        }
+        let now = std.sys.Clock.now()
+        let i = s.processes.len()
+        while i > 0 {
+            i = i - 1
+            let at = base + 3*i
+            shim_progress(mut s.processes[i], fds[at], fds[at+1], fds[at+2], now, c.id, mut s.publisher)
+        }
+        s.publisher.drive()
+        if s.closing { continue }
+        i = peers.len()
+        while i > 0 {
+            i = i - 1
+            let expires = peers[i].expires
+            if (expires != 0 && now >= expires) || (ready(fds[1+i]) && !shim_client(mut s, mut peers[i])) {
+                let dropped = peers.swap_remove(i) ?? { continue }
+                shim_drop(mut s, dropped.fd)
+            } else if s.closing { requester = peers[i].fd }
+            if s.closing { break }
+        }
+        if ready(fds[0]) && !s.closing {
+            let fd = Linux.accept(listener, 0, 0, 0x80800) ?? { continue }
+            if peers.len() >= 8 || !shim_peer(fd) { close(fd); continue }
+            peers.push(RpcInput { fd })
+        }
+    }
+    shim_reap()
+    0
+}

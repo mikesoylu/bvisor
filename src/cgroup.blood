@@ -1,0 +1,536 @@
+namespace bvisor
+
+// Only operate on a fresh leaf. Never enable controllers on a parent,
+// move the caller, or allow the bundle to choose the parent directory.
+struct Limits {
+    devices: u32 = 255
+    io: Vec<IoSetting> = []
+    huge: Vec<HugeLimit> = []
+    rdma: Vec<RdmaEntry> = []
+    memory: str = ""
+    check_memory: Option<bool> = .None
+    low: str = ""
+    high: str = ""
+    minimum: str = ""
+    swap: str = ""
+    swap_high: str = ""
+    oom_group: str = ""
+    pids: str = ""
+    cpus: str = ""
+    mems: str = ""
+    quota: str = ""
+    period: str = ""
+    weight: str = ""
+    nice: str = ""
+    burst: str = ""
+    idle: str = ""
+}
+
+fn max_value(n: i64) -> str fails { Error } {
+    ensure(n >= -1, "resource limits must be nonnegative or -1")?
+    if n == -1 { "max" } else { "$n" }
+}
+
+fn check_keys(node: std.json.Cursor, allowed: Vec<str>) fails { Error, std.json.Bad } {
+    let it = node
+    let seen = Vec.new<str>()
+    while it.next_field()? is .Some(f) {
+        let key = std.text.from_utf8_slice(f.key_raw) ?? ""
+        ensure(allowed.contains(key), "unsupported configuration field: $key")?
+        ensure(!seen.contains(key), "duplicate configuration field: $key")?
+        seen.push(key)
+    }
+}
+
+fn controller_set(previous: str, value: str) -> str fails { Error } {
+    ensure(previous.is_empty(), "duplicate cpuset control")?
+    if value.is_empty() { return "\n" }
+    let _ = cpu_list(value)?
+    value.clone()
+}
+
+fn parse_limits(doc: std.json.Cursor) -> Limits fails { Error, std.json.Bad } {
+    check_keys(doc, ["memory", "pids", "cpu", "blockIO", "hugepageLimits", "rdma", "unified"])?
+    controller_limits(doc)?
+}
+
+fn controller_limits(doc: std.json.Cursor) -> Limits fails { Error, std.json.Bad } {
+    let l = Limits {}
+    if doc.opt_field("pids")? is .Some(p) {
+        check_keys(p, ["limit"])?
+        if p.opt_i64("limit")? is .Some(n) { l.pids = max_value(n)? }
+    }
+    if doc.opt_field("memory")? is .Some(m) {
+        check_keys(m, ["limit", "reservation", "swap", "checkBeforeUpdate", "disableOOMKiller", "useHierarchy"])?
+        if m.opt_field("checkBeforeUpdate")? is .Some(v) { l.check_memory = .Some(v.as_bool()?) }
+        if m.opt_field("disableOOMKiller")? is .Some(v) {
+            ensure(!v.as_bool()?, "cannot disable the OOM killer on cgroup v2")?
+        }
+        if m.opt_field("useHierarchy")? is .Some(v) {
+            ensure(v.as_bool()?, "cannot disable hierarchical accounting on cgroup v2")?
+        }
+        if m.opt_i64("limit")? is .Some(n) { l.memory = max_value(n)? }
+        if m.opt_i64("reservation")? is .Some(n) { l.low = max_value(n)? }
+        if m.opt_i64("swap")? is .Some(n) {
+            if n == -1 { l.swap = "max" } else {
+                let ram = m.i64_or("limit", -1)?
+                ensure(ram >= 0 && n >= ram, "memory.swap must include the memory limit")?
+                l.swap = max_value(n - ram)?
+            }
+        }
+    }
+    if doc.opt_field("cpu")? is .Some(c) {
+        check_keys(c, ["quota", "period", "shares", "burst", "idle", "cpus", "mems"])?
+        if c.opt_field("cpus")? is .Some(n) { l.cpus = controller_set(l.cpus, n.as_str()?)? }
+        if c.opt_field("mems")? is .Some(n) { l.mems = controller_set(l.mems, n.as_str()?)? }
+        if c.opt_u64("burst")? is .Some(n) { l.burst = "$n" }
+        if c.opt_u64("idle")? is .Some(n) {
+            ensure(n < 2, "cpu.idle must be 0 or 1")?
+            l.idle = "$n"
+        }
+        if c.opt_i64("quota")? is .Some(n) {
+            ensure(n == -1 || n >= 1000, "invalid cpu.quota")?
+            l.quota = max_value(n)?
+        }
+        if c.opt_u64("period")? is .Some(n) {
+            ensure(n >= 1000 && n <= 1000000, "invalid cpu.period")?
+            l.period = "$n"
+        }
+        if c.opt_u64("shares")? is .Some(n) {
+            ensure(n >= 2 && n <= 262144, "invalid cpu.shares")?
+            l.weight = "${1 + (n - 2) * 9999 / 262142}"
+        }
+    }
+    if doc.opt_field("blockIO")? is .Some(node) { block_limits(mut l.io, node)? }
+    if doc.opt_field("hugepageLimits")? is .Some(node) { huge_limits(mut l.huge, node)? }
+    if doc.opt_field("rdma")? is .Some(node) { rdma_limits(mut l.rdma, node)? }
+    if doc.opt_field("unified")? is .Some(node) { unified_limits(mut l, node)? }
+    ensure(l.nice.is_empty() || l.weight.is_empty(), "cpu.weight.nice conflicts with cpu.weight or cpu.shares")?
+    ensure(l.idle != "1" || (l.nice.is_empty() && l.weight.is_empty()), "idle CPU groups have a fixed weight")?
+    l
+}
+
+// Whitelist exact v2 filenames. Reject aliases, ambiguous duplicates and
+// malformed values before touching any controller. In particular, unified
+// memory.swap.max refers to swap alone, unlike the OCI memory.swap value.
+fn unified_number(old: str, value: str, unlimited: bool) -> str fails { Error } {
+    ensure(old.is_empty(), "control specified twice")?
+    if value == "max" && unlimited { return "max" }
+    let n = number(value)?
+    "$n"
+}
+
+fn unified_limits(mut l: Limits, doc: std.json.Cursor) fails { Error, std.json.Bad } {
+    let it = doc
+    let seen = Set.new<str>()
+    while it.next_field()? is .Some(item) {
+        let key = std.text.from_utf8_slice(item.key_raw) ?? ""
+        ensure(!seen.contains(key), "duplicate unified control: $key")?
+        let _ = seen.insert(key.clone())
+        let value = doc.field(key)?.as_str()?
+        match key {
+            "io.weight" | "io.max" => io_unified(mut l.io, key, value)?,
+            "rdma.max" => rdma_line(mut l.rdma, value, false)?,
+            _ if key.starts_with("hugetlb.") => huge_unified(mut l.huge, key, value)?,
+            "memory.max" => l.memory = unified_number(l.memory, value, true)?,
+            "memory.high" => l.high = unified_number(l.high, value, true)?,
+            "memory.low" => l.low = unified_number(l.low, value, false)?,
+            "memory.min" => l.minimum = unified_number(l.minimum, value, false)?,
+            "memory.swap.max" => l.swap = unified_number(l.swap, value, true)?,
+            "memory.swap.high" => l.swap_high = unified_number(l.swap_high, value, true)?,
+            "memory.oom.group" => {
+                ensure(value == "0" || value == "1", "invalid memory.oom.group")?
+                l.oom_group = value.clone()
+            },
+            "pids.max" => l.pids = unified_number(l.pids, value, true)?,
+            "cpuset.cpus" => l.cpus = controller_set(l.cpus, value)?,
+            "cpuset.mems" => l.mems = controller_set(l.mems, value)?,
+            "cpu.max.burst" => l.burst = unified_number(l.burst, value, false)?,
+            "cpu.weight.nice" => {
+                let n = std.num.parse_i64(value) ?? { fail Error { message: "invalid cpu.weight.nice" } }
+                ensure(n >= -20 && n <= 19, "cpu.weight.nice outside -20 to 19")?
+                l.nice = "$n"
+            },
+            "cpu.weight" => {
+                let n = number(value)?
+                ensure(n > 0 && n <= 10000, "invalid cpu.weight")?
+                l.weight = unified_number(l.weight, value, false)?
+            },
+            "cpu.idle" => {
+                ensure(value == "0" || value == "1", "invalid cpu.idle")?
+                l.idle = unified_number(l.idle, value, false)?
+            },
+            "cpu.max" => {
+                let fields = value.split(" ")
+                ensure(fields.len() <= 2 && l.period.is_empty(), "invalid or duplicate cpu.max")?
+                ensure(fields[0] == "max" || number(fields[0])? >= 1000, "invalid CPU quota")?
+                l.quota = unified_number(l.quota, fields[0], true)?
+                if fields.len() == 2 {
+                    let n = number(fields[1])?
+                    ensure(n >= 1000 && n <= 1000000, "invalid CPU period")?
+                    l.period = "$n"
+                }
+            },
+            _ => fail Error { message: "unsupported unified control: $key" },
+        }
+    }
+}
+
+// containerd sends the full LinuxResources on update. Device access
+// was installed at launch, so an update may only repeat the effective
+// permissions. Validate the entire request before writing controls.
+fn task_resources(res: std.json.Cursor, installed: Option<u32>) -> Limits fails { Error, std.json.Bad } {
+    check_keys(res, ["memory", "pids", "cpu", "blockIO", "hugepageLimits", "rdma", "unified", "devices"])?
+    let limits = controller_limits(res)?
+    if res.opt_field("devices")? is .Some(list) {
+        limits.devices = device_access(list)?
+        if installed is .Some(mask) {
+            ensure(limits.devices == mask, "device access cannot change after launch")?
+        }
+    }
+    limits
+}
+
+fn resources(raw: str) -> Limits fails { Error, std.json.Bad } {
+    let doc = std.json.Cursor.new(raw)
+    if doc.opt_field("linux")? is .Some(linux) {
+        if linux.opt_field("resources")? is .Some(res) {
+            return task_resources(res, .None)?
+        }
+    }
+    Limits {}
+}
+
+test "shim resource updates can restate but never alter the installed devices" {
+    let denied = std.json.Cursor.new(r#"{"devices":[{"allow":false,"access":"rwm"}],"memory":{"limit":4096}}"#)
+    assert task_resources(denied, .Some(0))?.memory == "4096"
+    let restrict: Option<Limits> = try task_resources(denied, .Some(255))
+    let grant: Option<Limits> = try task_resources(std.json.Cursor.new(r#"{"devices":[]}"#), .Some(0))
+    assert restrict.is_none() && grant.is_none()
+    assert task_resources(std.json.Cursor.new(r#"{"pids":{"limit":15}}"#), .Some(0))?.pids == "15"
+}
+
+fn nonempty(l: Limits) -> bool {
+    !l.huge.is_empty() || !l.rdma.is_empty() ||
+    !l.swap_high.is_empty() || !l.oom_group.is_empty() || !l.nice.is_empty() ||
+    !l.io.is_empty() || !l.memory.is_empty() || !l.low.is_empty() || !l.high.is_empty() || !l.minimum.is_empty() || !l.swap.is_empty() || !l.pids.is_empty() ||
+    !l.cpus.is_empty() || !l.mems.is_empty() || !l.quota.is_empty() || !l.period.is_empty() || !l.weight.is_empty() || !l.burst.is_empty() || !l.idle.is_empty()
+}
+
+const CGROUP_MOUNT: str = "/sys/fs/cgroup"
+
+// The caller delegates one parent. Relative names are a single child.
+// Absolute OCI paths start at the cgroup mount and must name a child of
+// that exact same parent. Do not normalize a bundle's path across "..".
+fn group_name(parent: str, path: str) -> str fails { Error } {
+    if !path.starts_with("/") {
+        ensure(valid_id(path), "expected one cgroup leaf name")?
+        return path.clone()
+    }
+    let prefix = "${parent[CGROUP_MOUNT.len()..parent.len()]}/"
+    ensure(path.starts_with(prefix), "cgroup path outside delegated parent")?
+    let name = path[prefix.len()..path.len()]
+    ensure(valid_id(name), "expected one cgroup leaf name")?
+    name.clone()
+}
+
+// Creation can run with host privileges. Removal runs after entering
+// the private user namespace and dropping DAC override. In particular,
+// do not create a leaf in a mode 0555 hierarchy root as host root.
+priv fn parent_mode(mode: u64, owner: bool, group: bool) -> bool {
+    if owner { return (mode & 0xc0) == 0xc0 }
+    if group { return (mode & 0x18) == 0x18 }
+    // A supplementary group can also supply write and search.
+    (mode & 3) == 3 || (mode & 0x18) == 0x18
+}
+
+fn cgroup_leaf(requested: str, path: str) -> str needs { Linux, std.sys.Clock, std.sys.Fs }
+    fails { Error, std.sys.IoError, std.os.Errno } {
+    ensure(path.is_empty() || !requested.is_empty(), "missing cgroup delegation")?
+    let cg = proc_text("/proc/self/cgroup").trim()
+    if !cg.starts_with("0::/") || cg.contains("..") {
+        ensure(requested.is_empty(), "expected a unified cgroup v2 hierarchy")?
+        return ""
+    }
+    let parent = "/sys/fs/cgroup${cg[3..cg.len()]}"
+    let name = "bvisor-${Linux.pid()}-${std.sys.Clock.now()}"
+    if !requested.is_empty() {
+        parent = std.sys.Fs.resolve(requested)?
+        ensure(parent == "/sys/fs/cgroup" || parent.starts_with("/sys/fs/cgroup/"), "expected a cgroup v2 directory")?
+        if !path.is_empty() { name = group_name(parent, path)? }
+    }
+    let fd = try { open(parent, O_PATH | DIRECTORY | NOFOLLOW | CLOEXEC, 0)? } catch {
+        std.os.Errno { .. } if requested.is_empty() => return "",
+        _ => ?,
+    }
+    defer close(fd)
+    let info = stat_words(fd)?
+    let writable = parent_mode(info[3], (info[3] >> 32) == Linux.uid().to_u64(),
+        (info[4] & 0xffffffff) == Linux.gid().to_u64())
+    if !writable || fs_type(fd)? != 0x63677270 {
+        ensure(requested.is_empty(), "expected a writable delegated cgroup v2 directory")?
+        return ""
+    }
+    // mkdirat is both the create and the exclusivity check. An
+    // existing group, including an empty group, is never modified.
+    let made = provide { std.mem.Arena } {
+        Linux.mkdirat(fd, cstr(name)?, 448) ?? -1
+    }
+    if made == 0 { return "$parent/$name" }
+    ensure(requested.is_empty(), "cannot create fresh cgroup $name in $parent")?
+    ""
+}
+
+test "cgroup delegation survives dropping DAC override" {
+    assert !parent_mode(0x16d, true, true)
+    assert !parent_mode(0x17f, true, false)
+    assert !parent_mode(0x1ad, true, true)
+    assert parent_mode(0x1c0, true, false)
+    assert parent_mode(0x1f8, false, true)
+    assert !parent_mode(0x1ed, false, true)
+}
+
+test "OCI cgroup paths stay in one delegated directory" {
+    let parent = "/sys/fs/cgroup/user.slice/user-1000.slice"
+    assert group_name(parent, "demo")? == "demo"
+    assert group_name(parent, "/user.slice/user-1000.slice/demo")? == "demo"
+    assert group_name(CGROUP_MOUNT, "/demo")? == "demo"
+    for path in ["", ".", "..", "../demo", "p/demo", "/demo", "/user.slice/user-1000.slice",
+                 "/user.slice/user-1000.slice2/demo", "/user.slice/user-1000.slice/../demo",
+                 "/user.slice/user-1000.slice//demo", "/user.slice/user-1000.slice/"] {
+        let value = try group_name(parent, path)
+        assert value.is_err()
+    }
+}
+
+fn apply_limits(dir: str, l: Limits) needs { Linux } fails { Error } {
+    if !nonempty(l) { return }
+    ensure(!dir.is_empty(), "a delegated cgroup v2 subtree is required for resource limits")?
+    let cpu = ""
+    if !l.quota.is_empty() || !l.period.is_empty() {
+        let current = proc_text("$dir/cpu.max").trim().split(" ")
+        ensure(current.len() == 2, "cpu controller unavailable")?
+        let q = if l.quota.is_empty() { current[0].clone() } else { l.quota.clone() }
+        let period = if l.period.is_empty() { current[1].clone() } else { l.period.clone() }
+        cpu = "$q $period"
+    }
+    let changes: Vec<(str, str)> = [("cpuset.mems", l.mems.clone()), ("cpuset.cpus", l.cpus.clone()),
+        ("pids.max", l.pids.clone())]
+    // Linux checks burst against quota on both writes. Lower the burst
+    // first when shrinking both, raise the quota first when growing.
+    let lower = !l.burst.is_empty() && !cpu.is_empty() &&
+        number(l.burst)? < number(proc_text("$dir/cpu.max.burst").trim())?
+    if lower { changes.push(("cpu.max.burst", l.burst.clone())) }
+    changes.push(("cpu.max", cpu))
+    if !lower { changes.push(("cpu.max.burst", l.burst.clone())) }
+    // Idle groups must leave idle scheduling before accepting weights.
+    if l.idle == "0" { changes.push(("cpu.idle", "0")) }
+    changes.push(("cpu.weight", l.weight.clone()))
+    changes.push(("cpu.weight.nice", l.nice.clone()))
+    changes.push(("memory.low", l.low.clone()))
+    changes.push(("memory.min", l.minimum.clone()))
+    changes.push(("memory.high", l.high.clone()))
+    changes.push(("memory.swap.high", l.swap_high.clone()))
+    changes.push(("memory.swap.max", l.swap.clone()))
+    changes.push(("memory.oom.group", l.oom_group.clone()))
+    changes.push(("memory.max", l.memory.clone()))
+    if l.idle == "1" { changes.push(("cpu.idle", "1")) }
+    stage_huge(dir, l.huge, mut changes)?
+    let keys = Vec.new<str>()
+    let values = Vec.new<str>()
+    let previous = Vec.new<str>()
+    stage_io(dir, l.io, mut keys, mut values, mut previous)?
+    stage_rdma(dir, l.rdma, mut keys, mut values, mut previous)?
+    for change in changes {
+        if change.1.is_empty() { continue }
+        let key = change.0
+        let old = proc_text("$dir/$key")
+        ensure(!old.is_empty(), "controller unavailable: $key")?
+        // A nice read rounds the weight. Keep the previous numeric
+        // weight so a later failed write can undo an arbitrary value.
+        if key == "cpu.weight.nice" {
+            old = proc_text("$dir/cpu.weight")
+            ensure(!old.is_empty(), "cannot read previous CPU weight")?
+        }
+        keys.push(key.clone())
+        values.push(change.1.clone())
+        previous.push(old)
+    }
+    // Read usage after staging and before writing *any* control. This
+    // sample cannot prevent allocations racing a subsequent write.
+    if l.check_memory == .Some(true) && !l.memory.is_empty() && l.memory != "max" {
+        memory_preflight(l.memory, proc_text("$dir/memory.current").trim())?
+    }
+    commit_controls(dir, keys, values, previous)?
+}
+
+priv fn memory_preflight(limit: str, usage: str) fails { Error } {
+    let current = number(usage) ?? { fail Error { message: "cannot read memory.current" } }
+    // memory.max on amd64 rounds down to whole 4 KiB pages.
+    let ceiling = number(limit)? / 4096 * 4096
+    ensure(ceiling >= current, "memory.max $ceiling below current usage $current")?
+}
+
+// A checked write-control accepts a decimal byte count or one binary
+// suffix. Give Linux the exact decimal value that passed the check.
+fn checked_memory_value(text: str) -> str fails { Error } {
+    let value = text.trim()
+    if value == "max" { return "max" }
+    ensure(!value.is_empty(), "expected a memory limit")?
+    let end = value.len() - 1
+    let shift = match value.byte(end) {
+        75 | 107 => 10u8, 77 | 109 => 20u8, 71 | 103 => 30u8,
+        84 | 116 => 40u8, 80 | 112 => 50u8, 69 | 101 => 60u8,
+        _ => 0u8,
+    }
+    let digits = if shift == 0 { value.len() } else { end }
+    for i in 0..digits {
+        ensure(value.byte(i) >= 48 && value.byte(i) <= 57, "invalid memory limit")?
+    }
+    let n = number(value[0..digits])?
+    ensure(n <= (0xffffffffffffffffu64 >> shift), "memory limit too large")?
+    "${n << shift}"
+}
+
+test "checked memory updates use effective pages and canonical controller values" {
+    let l = parse_limits(std.json.Cursor.new(r#"{"memory":{"disableOOMKiller":false,"useHierarchy":true,"checkBeforeUpdate":true},"pids":{},"unified":{"memory.max":"4097"}}"#))?
+    assert l.check_memory == .Some(true) && l.memory == "4097" && l.pids.is_empty()
+    memory_preflight(l.memory, "4096")?
+    assert (try memory_preflight(l.memory, "4097")).is_err()
+    assert (try memory_preflight(l.memory, "")).is_err()
+    assert checked_memory_value("96M")? == "100663296"
+    assert checked_memory_value("1g")? == "1073741824"
+    assert checked_memory_value("max")? == "max"
+    for value in ["", "1K2", "M", "2MB", "-1", "16E", "1.5M", "1 0"] {
+        assert (try checked_memory_value(value)).is_err()
+    }
+    for doc in [r#"{"memory":{"disableOOMKiller":true}}"#, r#"{"memory":{"useHierarchy":false}}"#,
+        r#"{"memory":{"checkBeforeUpdate":1}}"#, r#"{"memory":{"checkBeforeUpdate":false,"checkBeforeUpdate":true}}"#] {
+        let bad: Option<Limits> = try parse_limits(std.json.Cursor.new(doc))
+        assert bad.is_none()
+    }
+}
+
+fn commit_controls(dir: str, keys: Vec<str>, values: Vec<str>, previous: Vec<str>) needs { Linux } fails { Error } {
+    for i in 0..keys.len() {
+        try { write_file("$dir/${keys[i]}", values[i])? } catch {
+            std.os.Errno { code } => {
+                let j = i
+                let error = "failed to set ${keys[i]} (errno $code)"
+                while j > 0 {
+                    j = j - 1
+                    let key = if keys[j] == "cpu.weight.nice" { "cpu.weight" } else { keys[j].clone() }
+                    // Zero denotes the idle group. Restoring cpu.idle
+                    // below reestablishes its implicit weight.
+                    if key == "cpu.weight" && previous[j].trim() == "0" { continue }
+                    try { write_file("$dir/$key", previous[j])? } catch {
+                        std.os.Errno { .. } => error.push(", rollback failed for $key"),
+                    }
+                }
+                fail Error { message: error }
+            },
+        }
+    }
+}
+
+// The controller normalizes units and rounds to whole pages. Report the
+// installed ceiling to the guest, including after a write-control call.
+fn group_memory(dir: str) -> u64 needs { Linux } {
+    if dir.is_empty() { return memory_total() }
+    number(proc_text("$dir/memory.max").trim()) ?? memory_total()
+}
+
+fn group_control(dir: str, name: str) -> str needs { Linux } fails { Error } {
+    ensure(!dir.is_empty(), "cgroups unavailable")?
+    if name == "io.max" || name == "io.weight" || name == "io.stat" || name == "rdma.current" || name == "rdma.max" {
+        return controller_table(dir, name)?
+    }
+    let allowed: Vec<str> = ["cpuset.cpus", "cpuset.cpus.effective", "cpuset.mems", "cpuset.mems.effective",
+        "cpu.stat", "cpu.stat.local", "cpu.max", "cpu.weight", "cpu.weight.nice", "cpu.max.burst", "cpu.idle",
+        "memory.current", "memory.max", "memory.low", "memory.min", "memory.high", "memory.peak", "memory.stat",
+        "memory.events", "memory.events.local", "memory.oom.group", "memory.swap.max", "memory.swap.high",
+        "memory.swap.current", "memory.swap.peak", "memory.swap.events", "pids.current", "pids.max",
+        "pids.peak", "pids.events", "pids.events.local", "cgroup.events", "cgroup.freeze", "cgroup.stat",
+        "cpu.pressure", "memory.pressure", "io.pressure"]
+    ensure(allowed.contains(name) || (name.starts_with("hugetlb.") && huge_readable(name)), "unsupported cgroup control file")?
+    let text = proc_text("$dir/$name")
+    ensure(!text.is_empty(), "controller unavailable")?
+    text
+}
+
+fn update_doc(o: Options) -> str needs { Linux, std.sys.Fs }
+    fails { Error, std.os.Errno, std.sys.IoError, std.Malformed } {
+    if o.resources.is_empty() {
+        ensure(o.updates.len() != 0 || o.sets.len() != 0, "update requires --resources FILE or individual limits")?
+        let fields = Map.new<str, str>()
+        for key in o.updates.keys_view() {
+            if o.updates.get_view(key) is .Some(values) { fields.insert(key.clone(), std.json.encode(values)) }
+        }
+        if o.sets.len() != 0 { fields.insert("unified", std.json.encode(o.sets)) }
+        return json_object(fields)
+    }
+    if o.resources != "-" { return std.sys.Fs.read_regular_bounded(o.resources, 100000)?.to_str()? }
+    let buf = std.bytes.Bytes.zeroed(100001)
+    let pos = 0u64
+    while pos < buf.len() {
+        let n = Linux.read(0, mut buf.slice_mut(pos, 100001))?
+        if n == 0 { break }
+        pos = pos + n.to_u64()
+    }
+    ensure(pos <= 100000, "resources JSON exceeds 100000 bytes")?
+    buf.resize(pos, 0)
+    buf.to_str()?
+}
+
+test "resource options share the JSON validation path" {
+    let o = options(["update", "--memory", "512", "--memory-swap=1024", "--pids-limit=-1", "--cpu-share=2", "demo"], "/r")?
+    let l = parse_limits(std.json.Cursor.new(std.json.encode(o.updates)))?
+    assert l.memory == "512"
+    assert l.swap == "512"
+    assert l.pids == "max"
+    assert l.weight == "1"
+}
+
+test "OCI to cgroup v2" {
+    let l = resources(r#"{"linux":{"resources":{"memory":{"limit":1000000,"swap":1200000},"pids":{"limit":-1},"cpu":{"shares":262144,"period":50000,"quota":25000}}}}"#)?
+    assert l.memory == "1000000"
+    assert l.swap == "200000"
+    assert l.pids == "max"
+    assert l.weight == "10000"
+    assert l.period == "50000"
+}
+
+test "v2 unified validation and conflicts" {
+    let unified = parse_limits(std.json.Cursor.new(r#"{"unified":{"memory.max":"max","memory.high":"10000","cpu.max":"150000 100000","memory.swap.max":"5000"}}"#))?
+    assert unified.quota == "150000"
+    assert unified.period == "100000"
+    assert unified.memory == "max"
+    assert unified.high == "10000"
+    assert unified.swap == "5000"
+    for doc in [r#"{"memory":{"limit":123},"unified":{"memory.max":"456"}}"#,
+                r#"{"unified":{"cpu.max":"15 100000"}}"#, r#"{"unified":{"../memory.max":"5000"}}"#] {
+        let bad: Option<Limits> = try parse_limits(std.json.Cursor.new(doc))
+        assert bad.is_none()
+    }
+}
+
+test "unified CPU nice, swap throttle and group OOM policy are bounded" {
+    let limits = parse_limits(std.json.Cursor.new(r#"{"unified":{"cpu.weight.nice":"-20","memory.swap.high":"max","memory.oom.group":"1"}}"#))?
+    assert nonempty(limits) && limits.nice == "-20" && limits.swap_high == "max" && limits.oom_group == "1"
+    for doc in [r#"{"unified":{"cpu.weight.nice":"-21"}}"#, r#"{"unified":{"cpu.weight.nice":"20"}}"#,
+        r#"{"unified":{"cpu.weight.nice":"2","cpu.weight":"110"}}"#,
+        r#"{"cpu":{"shares":2},"unified":{"cpu.weight.nice":"19"}}"#,
+        r#"{"cpu":{"idle":1},"unified":{"cpu.weight.nice":"2"}}"#,
+        r#"{"unified":{"memory.swap.high":"-1"}}"#, r#"{"unified":{"memory.oom.group":"2"}}"#,
+        r#"{"unified":{"cpu.pressure":"1"}}"#] {
+        let bad: Option<Limits> = try parse_limits(std.json.Cursor.new(doc))
+        assert bad.is_none()
+    }
+}
+
+test "CPU and NUMA set parsing and typed vs unified conflicts" {
+    let limits = parse_limits(std.json.Cursor.new(r#"{"cpu":{"cpus":"0-3,6","mems":"1"}}"#))?
+    assert limits.cpus == "0-3,6" && limits.mems == "1"
+    let duplicate: Option<Limits> = try parse_limits(std.json.Cursor.new(r#"{"cpu":{"cpus":"1"},"unified":{"cpuset.cpus":"3"}}"#))
+    assert duplicate.is_none()
+}

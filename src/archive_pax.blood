@@ -1,0 +1,166 @@
+namespace bvisor
+
+// Only local extended headers apply, to exactly one following entry.
+// The two names can each fill a Linux pathname. The remaining space
+// covers record lengths, keys, directory slashes and the opaque bit.
+const MAX_PAX_BYTES: u64 = 8704
+// The checkpoint opacity marker appends /.wh..wh..opq to a directory.
+const MAX_TAR_NAME: u64 = 4108
+
+struct TarExtension {
+    path: str = ""
+    link: str = ""
+    logical: Option<u64> = .None
+    time: Option<TarTime> = .None
+    opaque: bool = false
+    attrs: AttrNode = AttrNode { pin: -1 }
+}
+
+fn pax_record(mut data: std.bytes.Bytes, key: [u8], value: [u8]) {
+    // Count UTF-8 bytes, including the decimal length itself. Crossing
+    // a power of ten can add one more digit.
+    let base = key.len() + value.len() + 3
+    let n = base + 1
+    while n != base + "$n".len() { n = base + "$n".len() }
+    data.push_str("$n ")
+    data.push_bytes(key)
+    data.push_byte(61)
+    data.push_bytes(value)
+    data.push_byte(10)
+}
+
+fn ustar_start(path: str) -> Option<u64> {
+    if path.len() <= 100 { return .Some(0) }
+    if path.len() > 256 { return .None }
+    for i in (path.len() - 101)..std.num.min(path.len() - 1, 156u64) {
+        if i > 0 && path.byte(i) == 47 { return .Some(i + 1) }
+    }
+    .None
+}
+
+priv fn needs_utf8(name: str) -> bool {
+    for i in 0..name.len() {
+        if name.byte(i) >= 128 { return true }
+    }
+    false
+}
+
+fn tar_header(path: str, kind: u8, size: u64, mode: u64, time: TarTime, link: str, hidden: bool)
+    -> std.bytes.Bytes fails { Error } {
+    tar_entry_header(path, kind, size, mode, time, link, hidden, "")?
+}
+
+fn tar_entry_header(path: str, kind: u8, size: u64, mode: u64, time: TarTime, link: str, hidden: bool, attrs: [u8])
+    -> std.bytes.Bytes fails { Error } {
+    let long_path = ustar_start(path).is_none() || needs_utf8(path)
+    let long_link = link.len() > 100 || needs_utf8(link)
+    let extended_time = time.nanos != 0 || time.seconds > 0x1ffffffff
+    if !long_path && !long_link && !hidden && !extended_time && attrs.is_empty() {
+        return header(path, kind, size, mode, time.seconds, link)?
+    }
+    ensure(path.len() <= MAX_TAR_NAME && link.len() <= MAX_TAR_NAME, "archive name too long")?
+    let data = std.bytes.Bytes.new()
+    if hidden { pax_record(mut data, "SCHILY.xattr.trusted.overlay.opaque", "y") }
+    if long_path { pax_record(mut data, "path", path) }
+    if long_link { pax_record(mut data, "linkpath", link) }
+    if extended_time { pax_record(mut data, "mtime", time.decimal()?) }
+    ensure(data.len() <= MAX_PAX_BYTES, "extended header too large")?
+    ensure(data.len() + attrs.len() <= MAX_ROOT_PAX, "tar attributes exceed PAX header limit")?
+    data.push_bytes(attrs)
+    let bytes = header("PaxHeaders.0", 120, data.len(), 0, 0, "")?
+    bytes.push_bytes(data)
+    bytes.resize((bytes.len() + 511) & 0xfffffffffffffe00, 0)
+    let name = if long_path { "PaxEntry" } else { path.clone() }
+    let target = if long_link { "PaxTarget" } else { link.clone() }
+    let seconds = if time.seconds <= 0x1ffffffff { time.seconds } else { 0u64 }
+    bytes.push_bytes(header(name, kind, size, mode, seconds, target)?)
+    bytes
+}
+
+fn parse_tar_extension(data: [u8], imported: bool) -> TarExtension fails { Error } {
+    let limit = if imported { MAX_ROOT_PAX } else { MAX_PAX_BYTES }
+    ensure(!data.is_empty() && data.len() <= limit, "invalid PAX length")?
+    let ext = TarExtension {}
+    let pos = 0u64
+    let major = false
+    let minor = false
+    let named = false
+    let atime = false
+    let ctime = false
+    while pos < data.len() {
+        let space = std.bytes.find_byte(data, pos, data.len(), 32)
+        ensure(space > pos && space - pos <= 7 && space < data.len() && data[pos] != 48, "invalid PAX length")?
+        let n = 0u64
+        for i in pos..space {
+            ensure(std.text.is_ascii_digit(data[i]), "invalid PAX length digit")?
+            n = n * 10 + data[i].to_u64() - 48
+        }
+        ensure(n <= data.len() - pos && n >= space - pos + 4 && data[pos + n - 1] == 10,
+            "incomplete PAX record")?
+        let end = pos + n - 1
+        let eq = std.bytes.find_byte(data, space + 1, end, 61)
+        if imported && eq < end && pax_user_key(data[space + 1..eq]) {
+            parse_tar_attr(mut ext.attrs, data[space + 1..eq], data[eq + 1..end])?
+            pos = pos + n
+            continue
+        }
+        ensure(eq > space + 1 && eq + 1 < end && end - eq - 1 <= MAX_TAR_NAME &&
+            std.bytes.find_byte(data, space + 1, end, 0) == end, "invalid PAX field")?
+        let key = field_text(data, space + 1, eq - space - 1)?
+        let value = field_text(data, eq + 1, end - eq - 1)?
+        match key {
+            "path" if ext.path.is_empty() => ext.path = value,
+            "linkpath" if ext.link.is_empty() => ext.link = value,
+            "mtime" if ext.time.is_none() => ext.time = .Some(parse_tar_time(value)?),
+            // GNU tar normally supplies these times as well. Validate
+            // them but only restore modification times, as for ustar.
+            "atime" if imported && !atime => { let _ = parse_tar_time(value)?; atime = true },
+            "ctime" if imported && !ctime => { let _ = parse_tar_time(value)?; ctime = true },
+            "GNU.sparse.major" if !major && value == "1" => major = true,
+            "GNU.sparse.minor" if !minor && value == "0" => minor = true,
+            "GNU.sparse.name" if ext.path.is_empty() => { ext.path = value; named = true },
+            "GNU.sparse.realsize" if ext.logical.is_none() => ext.logical = .Some(sparse_tar_number(value)?),
+            "SCHILY.xattr.trusted.overlay.opaque" | "SCHILY.xattr.user.overlay.opaque" => {
+                ensure(imported && !ext.opaque && value == "y", "invalid PAX opacity")?
+                ext.opaque = true
+            },
+            _ => fail Error { message: "unsupported or duplicate PAX field" },
+        }
+        pos = pos + n
+    }
+    ensure(major == minor && major == named && major == ext.logical.is_some(), "incomplete sparse PAX header")?
+    ext
+}
+
+fn read_tar_extension(input: i32, block: [u8], imported: bool) -> TarExtension needs { Linux }
+    fails { Error, std.os.Errno } {
+    ensure(checksum(block) == read_oct(block, 148, 8)? && field_text(block, 257, 6)? == "ustar",
+        "invalid PAX header")?
+    let n = read_oct(block, 124, 12)?
+    ensure(n > 0 && n <= (if imported { MAX_ROOT_PAX } else { MAX_PAX_BYTES }), "invalid PAX size")?
+    let total = (n + 511) & 0xfffffffffffffe00
+    let data = read_image(input, total)?
+    for b in data.view_range(n, total) { ensure(b == 0, "invalid PAX padding")? }
+    parse_tar_extension(data.view_range(0, n), imported)?
+}
+
+test "local PAX length counts bytes across decimal boundaries and embedded newlines" {
+    for size in [1u64, 2, 3, 89, 90, 91, 92, 93, 95, 99, 100, 101, 990, 991, 995, 4095] {
+        let name = std.bytes.Bytes.zeroed(size)
+        for i in 0..size { name.set(i, 97) }
+        let value = name.to_str()?
+        let data = std.bytes.Bytes.new()
+        pax_record(mut data, "path", value)
+        pax_record(mut data, "linkpath", "a\n=b/é")
+        let ext = parse_tar_extension(data, false)?
+        assert ext.path == value && ext.link == "a\n=b/é"
+        assert ustar_start(value).is_some() == (size <= 100)
+    }
+    let marker = "41 SCHILY.xattr.trusted.overlay.opaque=y\n"
+    assert parse_tar_extension(marker, true)?.opaque
+    assert (try parse_tar_extension(marker, false)).is_err()
+    for bad in ["", "9 path=a", "9 path=a!", "9 path=\0\n", "8 path=\n", "8 path=a\n", "9 path=a\n9 path=b\n",
+        "09 path=a\n", "9 size=1\n", "9 path=a\n!", "X path=a\n", "99999 path=a\n", "1 "] {
+        assert (try parse_tar_extension(bad, true)).is_err()
+    }
+}

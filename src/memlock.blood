@@ -1,0 +1,96 @@
+namespace bvisor
+
+// Linux accounts memory locks per address space. Pair the hard limit
+// with a delegated PID ceiling so creating more processes cannot turn
+// a small per-process permission into an unlimited one.
+@derive(Copy)
+struct MemlockBudget {
+    soft: u64 = 0
+    hard: u64 = 0
+    tasks: u64 = 0
+}
+
+priv fn lock_budget(limit: Limit, pids: u64, memory: u64) -> MemlockBudget fails { Error } {
+    ensure(limit.hard >= 4096 && limit.soft <= limit.hard && pids > 0 && pids <= 0x7fffffff &&
+        limit.hard <= memory / pids, "RLIMIT_MEMLOCK times pids.max must fit within memory.max")?
+    MemlockBudget { soft: limit.soft, hard: limit.hard, tasks: pids }
+}
+
+fn prepare_memlock(group: str, p: Process, saved: Option<TaskImage>) -> MemlockBudget
+    needs { Linux } fails { Error, std.os.Errno } {
+    ensure(!group.is_empty(), "--allow-mlock needs a delegated cgroup")?
+    let tasks = number(proc_text("$group/pids.max").trim()) ?? { fail Error { message: "mlock needs a finite pids.max" } }
+    let memory = number(proc_text("$group/memory.max").trim()) ?? { fail Error { message: "mlock needs a finite memory.max" } }
+    for limit in p.rlimits {
+        if limit.r#type != "RLIMIT_MEMLOCK" { continue }
+        let budget = lock_budget(limit, tasks, memory)?
+        let inherited: [u64; 2] = [0, 0]
+        let _ = Linux.get_limit(8, mut inherited)?
+        ensure(budget.hard <= inherited[1], "requested memory locking exceeds caller hard limit")?
+        if saved is .Some(image) {
+            budget.check_limits(image.limits)?
+            for child in image.forks { budget.check_limits(child.limits)? }
+        }
+        return budget
+    }
+    fail Error { message: "--allow-mlock requires an explicit RLIMIT_MEMLOCK" }
+}
+
+priv fn MemlockBudget.check_limits(b: MemlockBudget, limits: Vec<SavedLimit>) fails { Error } {
+    ensure(limits.len() == LIMIT_COUNT && limits[8].hard <= b.hard,
+        "saved process lacks a compatible memory lock limit")?
+}
+
+fn MemlockBudget.exec_limit(b: MemlockBudget, mut p: Process) fails { Error } {
+    if b.hard == 0 { return }
+    for limit in p.rlimits {
+        if limit.r#type != "RLIMIT_MEMLOCK" { continue }
+        ensure(limit.hard <= b.hard, "exec exceeds the sandbox memory lock limit")?
+        return
+    }
+    p.rlimits.push(Limit { r#type: "RLIMIT_MEMLOCK", soft: b.soft, hard: b.hard })
+}
+
+fn MemlockBudget.check_update(b: MemlockBudget, pids: str, memory: str) fails { Error } {
+    if b.hard == 0 { return }
+    if !pids.is_empty() {
+        ensure(number(pids.trim())? <= b.tasks, "cannot raise the PID ceiling with memory locking enabled")?
+    }
+    if !memory.is_empty() {
+        let size = number(checked_memory_value(memory)?)?
+        ensure(size / 4096 * 4096 >= b.tasks * b.hard, "memory.max would undercut the memory lock budget")?
+    }
+}
+
+// No MCL_FUTURE or MAP_LOCKED. VmLck includes resident locks and
+// deferred MLOCK_ONFAULT ranges. Refuse to restore them as pageable.
+fn require_unlocked(status: str) fails { Error } {
+    for line in status.lines() {
+        if line.starts_with("VmLck:") {
+            ensure(line[6..line.len()].trim() == "0 kB", "unlock memory before checkpoint")?
+            return
+        }
+    }
+    fail Error { message: "cannot check for locked pages" }
+}
+
+test "memory locking stays bounded across updates, exec and restore" {
+    let limit = Limit { r#type: "RLIMIT_MEMLOCK", soft: 4096, hard: 8192 }
+    let b = lock_budget(limit, 8, 65536)?
+    assert (try lock_budget(limit, 9, 65536)).is_err()
+    assert (try lock_budget(limit, 0, 65536)).is_err()
+    assert (try lock_budget(Limit { r#type: "RLIMIT_MEMLOCK", soft: 0, hard: 0xffffffffffffffff }, 2, 65536)).is_err()
+    let p = Process { args: ["/bin/true"] }
+    b.exec_limit(mut p)?
+    assert p.rlimits.len() == 1 && p.rlimits[0].hard == 8192 && p.rlimits[0].soft == 4096
+    p.rlimits[0].hard = 16384
+    assert (try b.exec_limit(mut p)).is_err()
+    b.check_update("7", "64K")?
+    assert (try b.check_update("9", "")).is_err()
+    assert (try b.check_update("", "65535")).is_err()
+    assert (try b.check_update("max", "max")).is_err()
+    assert (try b.check_limits([])).is_err()
+    require_unlocked("VmLck:\t      0 kB\n")?
+    assert (try require_unlocked("VmLck:\t4 kB\n")).is_err()
+    assert (try require_unlocked("")).is_err()
+}

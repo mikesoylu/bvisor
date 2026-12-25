@@ -1,0 +1,125 @@
+namespace bvisor
+
+// Per timer, one 64-byte sigevent and one 32-byte itimerspec in the
+// sealed RX setup. The kernel writes the resulting ID into a separate,
+// non-executable private page. It is removed with the rest of setup.
+const POSIX_DATA: u64 = 96
+const POSIX_CALL: u64 = 35
+
+fn posix_code(timers: Vec<PosixTimer>) -> u64 {
+    let n = 0u64
+    let next = 0u64
+    for t in timers {
+        n = n + (t.id.to_u64() - next) * (POSIX_CALL + WORKER_CALL) + POSIX_CALL
+        if t.value() != 0 { n = n + POSIX_CALL }
+        next = t.id.to_u64() + 1
+    }
+    n
+}
+
+fn emit_posix_data(mut code: std.bytes.Bytes, timers: Vec<PosixTimer>) {
+    for t in timers {
+        let start = code.len()
+        code.push_u64_le(t.payload)
+        code.push_u32_le(t.signal)
+        code.push_u32_le(t.notify)
+        code.push_u32_le(t.target.to_u32())
+        code.resize(start + 64, 0)
+        code.push_u64_le(t.period / 1000000000)
+        code.push_u64_le(t.period % 1000000000)
+        code.push_u64_le(t.value() / 1000000000)
+        code.push_u64_le(t.value() % 1000000000)
+    }
+}
+
+priv fn emit_posix_call(mut code: std.bytes.Bytes, nr: u32, first: u32, second: u64, third: u64) {
+    code.push_byte(0xbf); code.push_u32_le(first)
+    code.push_u16_le(0xbe48); code.push_u64_le(second)
+    code.push_u16_le(0xba48); code.push_u64_le(third)
+    code.push_u16_le(0x3145); code.push_byte(0xd2)
+    code.push_byte(0xb8); code.push_u32_le(nr)
+    code.push_u16_le(0x050f)
+}
+
+// Keep timer IDs embedded in libc handles valid. Recreate gaps using
+// disarmed timers and immediately delete them before proceeding.
+fn emit_posix(mut code: std.bytes.Bytes, timers: Vec<PosixTimer>, data: u64, scratch: u64) {
+    let id = 0u64
+    for i in 0..timers.len() {
+        let t = timers[i]
+        while id < t.id.to_u64() {
+            emit_posix_call(mut code, 222, 1, 0, scratch)
+            emit_worker_call(mut code, 226, id)
+            id = id + 1
+        }
+        let event = data + i * POSIX_DATA
+        emit_posix_call(mut code, 222, t.clock, event, scratch)
+        if t.value() > 0 { emit_posix_call(mut code, 223, t.id, t.flags(), event + 64) }
+        id = id + 1
+    }
+}
+
+priv fn check_posix_call(t: Task, ip: u64, nr: u32, first: u64, second: u64, third: u64)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let regs = entry_stop(t)?
+    ensure(std.bytes.load_u64_le(regs, 128) == ip && std.bytes.load_u64_le(regs, 120) == nr.to_u64() &&
+        std.bytes.load_u64_le(regs, 112) == first && std.bytes.load_u64_le(regs, 104) == second &&
+        std.bytes.load_u64_le(regs, 96) == third && std.bytes.load_u64_le(regs, 56) == 0,
+        "invalid POSIX timer setup")?
+    continue_setup(t, ip, nr, first, second, third, 0)?
+    ensure(((stop_status(t)? >> 8) & 255) == 133, "unexpected POSIX timer setup stop")?
+    let _ = Linux.trace_buf(101, 12, t.pid.to_i64(), 0, mut regs.slice_mut(0, REG_SIZE))?
+    ensure(std.bytes.load_u64_le(regs, 128) == ip && std.bytes.load_u64_le(regs, 80) == 0,
+        "cannot set up POSIX timer")?
+}
+
+fn complete_posix(mut log: PosixLog, t: Task, start: u64, timers: Vec<PosixTimer>, data: u64, scratch: u64)
+    -> u64 needs { Linux } fails { Error, std.os.Errno } {
+    let ip = start
+    let id = 0u64
+    for i in 0..timers.len() {
+        let timer = timers[i]
+        let event = data + i * POSIX_DATA
+        while id <= timer.id.to_u64() {
+            let gap = id < timer.id.to_u64()
+            ip = ip + POSIX_CALL
+            check_posix_call(t, ip, 222, if gap { 1 } else { timer.clock.to_u64() }, if gap { 0 } else { event }, scratch)?
+            let word = [0u64]
+            let _ = Linux.trace_vec(101, 2, t.pid.to_i64(), scratch, mut word)?
+            ensure(word[0] == id, "unexpected restored POSIX timer ID")?
+            if gap {
+                ip = ip + WORKER_CALL
+                complete_worker_call(t, ip, 226, id, 0)?
+            }
+            id = id + 1
+        }
+        if timer.value() == 0 { continue }
+        if (timer.deadline != 0 || timer.pending) && timer.notify != 1 {
+            let mask = [0u64]
+            let _ = Linux.trace_vec(101, 0x420a, t.pid.to_i64(), 8, mut mask)?
+            ensure((mask[0] & pending_bit(timer.signal)?) != 0, "unblocked POSIX timer at restore")?
+        }
+        ip = ip + POSIX_CALL
+        let owner = log.owner(t.pid, true)? ?? { fail Error { message: "missing POSIX timer owner" } }
+        let arm = TimerArm { value: timer.value(), absolute: timer.deadline != 0, period: timer.period,
+            mono: ring_clock_now(1)?, boot: ring_clock_now(7)? }
+        check_posix_call(t, ip, 223, timer.id.to_u64(), timer.flags(), event + 64)?
+        log.owners[owner].remember(timer.id.to_u64(), arm)
+    }
+    ip
+}
+
+test "POSIX setup uses only fixed calls and one separate output page" {
+    let timers: Vec<PosixTimer> = [PosixTimer { id: 1, clock: 7, notify: 0, signal: 15, payload: 42 },
+        PosixTimer { id: 3, clock: 1, notify: 1, signal: 0, payload: 55, remaining: 9000000023, period: 17 }]
+    let plan = plan_mappings([], .None, TaskImage { cwd: "/", umask: 18, posix: timers.clone() }, 0)?
+    assert plan.scratch == 4096 && entry_size(plan) == 12288
+    let code = std.bytes.Bytes.new()
+    emit_posix(mut code, timers, 65536, 69632)
+    assert code.len() == posix_code(timers) && code.len() == POSIX_CALL * 5 + WORKER_CALL * 2
+    let values = std.bytes.Bytes.new()
+    emit_posix_data(mut values, timers)
+    assert values.len() == 2 * POSIX_DATA && std.bytes.load_u64_le(values, 0) == 42
+    assert std.bytes.load_u64_le(values, POSIX_DATA + 72) == 17
+    assert std.bytes.load_u64_le(values, POSIX_DATA + 88) == 23
+}

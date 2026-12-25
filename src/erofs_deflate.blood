@@ -1,0 +1,117 @@
+namespace bvisor
+
+@derive(Copy)
+struct ErofsCodecs {
+    lz4_blocks: u64 = 1
+    deflate_window: u64 = 0
+    zstd_window: u64 = 0
+}
+
+// The compression descriptors follow the superblock in algorithm order.
+// Each length excludes its own two bytes. Entries start on four-byte
+// boundaries. A zero window from mkfs.erofs -zlibdeflate uses 32 KiB.
+fn erofs_codecs(sb: [u8], block: u64) -> ErofsCodecs fails { std.os.Errno } {
+    erofs_require(sb.len() >= 128 && block >= 512 && block <= 65536)?
+    let mask = std.bytes.load_u16_le(sb, 84)
+    if mask == 0 || (mask & 0xfff2) != 0 { fail std.os.Errno { code: 95 } }
+    let result = ErofsCodecs { lz4_blocks: 0 }
+    let at = 128u64
+    if (mask & 1) != 0 {
+        erofs_require(at + 6 <= sb.len())?
+        let len = std.bytes.load_u16_le(sb, at).to_u64()
+        erofs_require(len >= 4 && at + 2 + len <= sb.len())?
+        result.lz4_blocks = std.num.max(1u64, std.bytes.load_u16_le(sb, at + 4).to_u64())
+        erofs_require(result.lz4_blocks * block <= EROFS_ENCODED_MAX)?
+        at = (at + 2 + len + 3) & 0xfffffffffffffffc
+    }
+    if (mask & 4) != 0 {
+        erofs_require(at + 8 <= sb.len())?
+        let len = std.bytes.load_u16_le(sb, at).to_u64()
+        erofs_require(len >= 6 && at + 2 + len <= sb.len())?
+        let bits = sb[at + 2]
+        erofs_require(bits == 0 || (bits >= 8 && bits <= 15))?
+        result.deflate_window = if bits == 0 { 32768u64 } else { 1u64 << bits.to_u64() }
+        at = (at + 2 + len + 3) & 0xfffffffffffffffc
+    }
+    if (mask & 8) != 0 {
+        erofs_require(at + 8 <= sb.len())?
+        let len = std.bytes.load_u16_le(sb, at).to_u64()
+        erofs_require(len >= 6 && at + 2 + len <= sb.len())?
+        // Format 0 uses a standard frame and stores windowLog minus 10.
+        if sb[at + 2] != 0 || sb[at + 3] > 10 { fail std.os.Errno { code: 95 } }
+        result.zstd_window = 1024u64 << sb[at + 3].to_u64()
+    }
+    result
+}
+
+// A compressed frame starts inside the first physical block, even
+// for a large physical cluster with leading zero padding.
+fn frame_offset(src: [u8], block: u64) -> u64 fails { std.os.Errno } {
+    let end = std.num.min(src.len(), block)
+    let pos = 0u64
+    while pos < end && src[pos] == 0 { pos = pos + 1 }
+    erofs_require(pos < end)?
+    pos
+}
+
+// The raw stream must occupy the rest of the cluster. Only a partial
+// reference may select fewer bytes than the complete stream contains.
+fn deflate_extent(src: [u8], block: u64, window: u64, size: u64, partial: bool,
+    mut scratch: std.compress.deflate.InflateScratch, mut data: std.bytes.Bytes) fails { std.os.Errno } {
+    erofs_require(src.len() <= EROFS_ENCODED_MAX && size > 0 && size <= EROFS_DECODED_MAX &&
+        window >= 256 && window <= 32768)?
+    let pos = frame_offset(src, block)?
+    let limit = if partial { EROFS_DECODED_MAX } else { size }
+    let options = std.compress.deflate.Options { max_out: limit, size_hint: size, max_blocks: 8192 }
+    let bytes = std.bytes.Bytes.into_vec(std.mem.replace(mut data, std.bytes.Bytes.new()))
+    bytes.clear()
+    let result = std.compress.deflate.inflate_consumed_with_scratch_into(src[pos..src.len()], options, window,
+        mut scratch, mut bytes) ?? { fail std.os.Errno { code: 5 } }
+    erofs_require(result.consumed == src.len() - pos && result.written >= size &&
+        result.written <= limit && result.written == bytes.len())?
+    data = std.bytes.Bytes.from_vec(bytes)
+    data.resize(size, 0)
+}
+
+test "EROFS compression descriptors select one or both bounded codecs" {
+    let sb = std.bytes.Bytes.zeroed(152)
+    sb.put_u16_le(84, 5)
+    sb.put_u16_le(128, 14)
+    sb.put_u16_le(132, 256)
+    sb.put_u16_le(144, 6)
+    sb.set(146, 14)
+    let both = erofs_codecs(sb, 4096)?
+    assert both.lz4_blocks == 256 && both.deflate_window == 16384
+    assert (try erofs_codecs(sb.view_range(0, 151), 4096)).is_err()
+    sb.set(146, 16)
+    assert (try erofs_codecs(sb, 4096)).is_err()
+    sb.set(146, 0)
+    sb.put_u16_le(132, 257)
+    assert (try erofs_codecs(sb, 4096)).is_err()
+    sb.put_u16_le(84, 4)
+    sb.put_u16_le(128, 6)
+    let single = erofs_codecs(sb, 4096)?
+    assert single.lz4_blocks == 0 && single.deflate_window == 32768
+    sb.put_u16_le(84, 6)
+    assert (try erofs_codecs(sb, 4096)).is_err()
+}
+
+test "EROFS DEFLATE rejects trailing, truncated, mis-sized and overpadded clusters" {
+    let data = std.bytes.Bytes.new()
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let src = [0u8, 0, 203, 72, 205, 201, 201, 7, 0]
+    deflate_extent(src, 512, 32768, 5, false, mut scratch, mut data)?
+    assert data.to_str()? == "hello"
+    assert (try deflate_extent(src, 2, 32768, 5, false, mut scratch, mut data)).is_err()
+    assert (try deflate_extent(src, 512, 0, 5, false, mut scratch, mut data)).is_err()
+    assert (try deflate_extent(src, 512, 32768, 4, false, mut scratch, mut data)).is_err()
+    assert (try deflate_extent(src, 512, 32768, 6, false, mut scratch, mut data)).is_err()
+    assert (try deflate_extent(src[0..8], 512, 32768, 5, false, mut scratch, mut data)).is_err()
+    assert (try deflate_extent([203, 72, 205, 201, 201, 7, 0, 0], 512, 32768, 5, false, mut scratch, mut data)).is_err()
+    deflate_extent(src, 512, 256, 5, false, mut scratch, mut data)?
+    assert data.to_str()? == "hello"
+    deflate_extent(src, 512, 32768, 3, true, mut scratch, mut data)?
+    assert data.to_str()? == "hel"
+    assert (try deflate_extent(src, 512, 32768, 6, true, mut scratch, mut data)).is_err()
+    assert (try deflate_extent(src[0..8], 512, 32768, 3, true, mut scratch, mut data)).is_err()
+}

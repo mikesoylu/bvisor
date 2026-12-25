@@ -1,0 +1,513 @@
+namespace bvisor
+
+// One setup block per worker, plus per-child setup calls. Each new
+// thread shares the group resources, with CHILD_CLEARTID for pthread_join.
+// Neither path uses a stack until it receives its own saved registers.
+const WORKER_FLAGS: u32 = 0x250f00
+const FORK_FLAGS: u32 = 0x200011 // CHILD_CLEARTID | SIGCHLD
+const WORKER_CLONE: u64 = 29
+const WORKER_ENTRY: u64 = 224
+const WORKER_NAME: u64 = 176
+const WORKER_STACK: u64 = 192
+const WORKER_EXIT: u64 = WORKER_CLONE + 8 + 9
+const WORKER_CALL: u64 = 17
+
+// Recreate gaps left by exited threads or children inside the fresh
+// PID namespace. Each empty slot runs just a fixed exit(0) and is
+// reaped before the next clone. Never write ns_last_pid or request a
+// host PID. Treat any unexpected ID allocation as a failed restore.
+struct ThreadSlot {
+    advice: Vec<PageAdvice> = []
+    domain: Option<u64> = .None
+    tid: i32
+    parent: i32 = 1
+    new_session: bool = false
+    joining: bool = false
+    heap_end: u64 = 0
+    space: ForkSpace = ForkSpace {}
+    changes: Vec<MemoryExtent> = []
+    page_offset: u64 = 0
+    parent_jump: Option<u32> = .None
+    child_jump: Option<u32> = .None
+    worker: Option<SavedWorker> = .None
+    registrations: Vec<Registration> = []
+    interval: Option<SavedInterval> = .None
+    posix: Vec<PosixTimer> = []
+    forked: bool = false
+    closes: Vec<i32> = []
+    descriptors: Vec<DescriptorOp> = []
+    cwd: str = ""
+    umask: Option<u32> = .None
+    inherited_mask: u32 = 0
+}
+
+fn ThreadSlot.session_bytes(slot: ThreadSlot) -> u64 {
+    if slot.new_session { WORKER_CALL } else { 0 }
+}
+
+fn ThreadSlot.setup_bytes(slot: ThreadSlot) -> u64 {
+    let n = slot.session_bytes() + slot.closes.len() * 12 + slot.descriptors.len() * DESCRIPTOR_ENTRY
+    if slot.child_jump.is_some() { n = n + 5 }
+    if !slot.cwd.is_empty() { n = n + WORKER_CALL }
+    if slot.umask.is_some() { n = n + WORKER_CALL }
+    if slot.domain.is_some() { n = n + WORKER_CALL }
+    if slot.heap_end != 0 { n = n + WORKER_CALL }
+    n = n + slot.advice.len() * ADVICE_ENTRY
+    n = n + (slot.space.removed.len() + slot.space.unmapped.len()) * 22
+    n = n + (slot.space.added.len() + slot.space.shared.len()) * MAPPING_ENTRY
+    n = n + (slot.space.reopened.len() + slot.space.protected.len()) * FORK_PROTECT_ENTRY
+    if slot.interval.is_some() { n = n + REGISTRATION_ENTRY }
+    n = n + posix_code(slot.posix)
+    n = n + slot.registrations.len() * REGISTRATION_ENTRY
+    if slot.worker is .Some(w) { n = n + w.pending.len() * SIGNAL_ENTRY }
+    n
+}
+
+fn ThreadSlot.registration_offset(slot: ThreadSlot) -> u64 {
+    if slot.cwd.is_empty() { WORKER_ENTRY } else { WORKER_ENTRY + slot.cwd.len() + 1 }
+}
+
+fn ThreadSlot.signal_offset(slot: ThreadSlot) -> u64 {
+    slot.registration_offset() + slot.registrations.len() * 32
+}
+
+fn ThreadSlot.posix_offset(slot: ThreadSlot) -> u64 {
+    let n = slot.signal_offset()
+    if slot.interval.is_some() { n = n + 32 }
+    if slot.worker is .Some(w) { n + signal_bytes(w.pending) } else { n }
+}
+
+fn ThreadSlot.storage(slot: ThreadSlot) -> u64 {
+    slot.setup_bytes() + slot.posix_offset() + POSIX_DATA * slot.posix.len()
+}
+
+// Descendants are created before the parent's per-task setup calls.
+// Every task therefore starts in the restored init's execution domain.
+priv fn domain_slots(workers: Vec<SavedWorker>, linux32: bool) -> Vec<ThreadSlot> fails { Error } {
+    let slots = thread_slots(workers)?
+    for slot in mut slots {
+        if slot.worker is .Some(w) && w.linux32 != linux32 {
+            slot.domain = .Some(if w.linux32 { 8 } else { 0 })
+        }
+    }
+    slots
+}
+
+fn process_slots(task: TaskImage) -> Vec<ThreadSlot> fails { Error } {
+    if task.forks.is_empty() { return domain_slots(task.workers, task.linux32)? }
+    let _ = job_counts(task.forks)?
+    // PID allocation in the new namespace must follow guest ID order
+    // even though the two tables are stored separately in the image.
+    let members = Vec.with_capacity<SavedWorker>(task.workers.len() + task.forks.len())
+    let index = 0u64
+    for p in task.forks {
+        while index < task.workers.len() && task.workers[index].tid < p.process.tid {
+            members.push(task.workers[index].clone())
+            index = index + 1
+        }
+        members.push(p.process.clone())
+    }
+    for i in index..task.workers.len() { members.push(task.workers[i].clone()) }
+    let slots = domain_slots(members, task.linux32)?
+    let offset = 0u64
+    for slot in mut slots {
+        if slot.worker.is_none() { continue }
+        for child in task.forks {
+            if child.process.tid != slot.tid { continue }
+            slot.forked = true
+            slot.parent = child.parent
+            slot.new_session = child.session == slot.tid
+            slot.heap_end = child.heap_end
+            slot.space = child.space.clone()
+            slot.advice = child.advice.clone()
+            slot.changes = child.changes.clone()
+            slot.page_offset = offset
+            for span in child.changes { offset = offset + (span.end - span.start) }
+            slot.registrations = fork_signal_ops(task, child)
+            control_ops(mut slot.registrations, child.controls)
+            // All forks happen in the session's initial group. Once
+            // cloning is complete, create groups before joining them.
+            if child.group != child.session {
+                slot.joining = child.group != slot.tid
+                slot.registrations.push(Registration { call: 109, length: child.group.to_u64() })
+            }
+            lock_ops(mut slot.registrations, task, slot.tid)
+            slot.interval = child.interval
+            slot.posix = child.posix.clone()
+            slot.cwd = child.cwd.clone()
+            slot.umask = child.umask
+            slot.inherited_mask = task.umask
+            break
+        }
+        // Threads share their leader's table. Apply the descriptor
+        // changes exactly once from the process leader.
+        if !slot.forked {
+            let worker = slot.worker ?? { fail Error { message: "missing thread in fork plan" } }
+            slot.parent = worker.group
+            control_ops(mut slot.registrations, ChildControls { parent_signal: worker.parent_signal })
+            continue
+        }
+        for op in task.closes { if op.tid == slot.tid { slot.closes.push(op.fd) } }
+        for op in task.replacements {
+            slot.closes.push(op.source)
+            if op.tid != slot.tid { continue }
+            let flags = for f in task.entries {
+                if f.fd == op.source && replacement_file(f) { break f.flags }
+            } else { fail Error { message: "missing fork replacement file" } }
+            slot.descriptors.push(DescriptorOp { call: 292, first: op.source.to_u32(), second: op.fd.to_u32(),
+                flags: (flags & SAVED_CLOEXEC).to_u32() })
+        }
+        for op in task.cloexec_changes {
+            if op.tid != slot.tid { continue }
+            let flags = for f in task.entries {
+                if f.fd == op.fd && !f.transient { break f.flags }
+            } else { fail Error { message: "missing inherited descriptor" } }
+            let bit = if (flags & SAVED_CLOEXEC) == 0 { 1u32 } else { 0u32 }
+            slot.descriptors.push(DescriptorOp { call: 72, first: op.fd.to_u32(), second: 2, flags: bit })
+        }
+    }
+    plan_fork_tree(mut slots)?
+    slots
+}
+
+fn thread_slots(workers: Vec<SavedWorker>) -> Vec<ThreadSlot> fails { Error } {
+    check_worker_ids(workers)?
+    let next = 2i32
+    let slots = Vec.new<ThreadSlot>()
+    for w in workers {
+        while next < w.tid {
+            slots.push(ThreadSlot { tid: next })
+            next = next + 1
+        }
+        slots.push(ThreadSlot { tid: next, worker: .Some(w.clone()) })
+        next = next + 1
+    }
+    slots
+}
+
+fn ThreadSlot.clear_tid(slot: ThreadSlot) -> u64 {
+    if slot.worker is .Some(w) { w.state.clear_tid } else { 0 }
+}
+
+// After a group kill, the last thread may wait in PID namespace
+// teardown for its traced siblings. Reap ready workers in any order.
+// Leave the init itself waitable for the ordinary pidfd event loop.
+fn reap_traced_threads(children: Vec<i32>) needs { Linux } {
+    if children.is_empty() { return }
+    let pending = children.clone()
+    let status = [0i32]
+    let delay = [0u64]
+    while !pending.is_empty() {
+        let i = 0u64
+        while i < pending.len() {
+            let pid = try { Linux.wait(pending[i], mut status, 0x40000001)? } catch {
+                std.os.Errno { code: 4 } => 0,
+                std.os.Errno { .. } => -1,
+            }
+            if pid == 0 { i = i + 1; continue }
+            if pid > 0 && (status[0] & 255) == 127 {
+                let _ = Linux.trace(101, 7, pid.to_i64(), 0, 9) ?? -1
+                i = i + 1
+                continue
+            }
+            let _ = pending.swap_remove(i) ?? { return }
+        }
+        if !pending.is_empty() { let _ = Linux.poll(mut delay, 0, 1) ?? 0 }
+    }
+}
+
+fn abort_resume(t: Task, children: Vec<i32>) needs { Linux } {
+    let _ = Linux.signal_fd(424, t.pidfd.to_i64(), 9, 0, 0) ?? -1
+    reap_traced_threads(children)
+}
+
+// Only the child executes these calls. Path bytes follow the fixed
+// worker block in the sealed segment and are never used as instructions.
+fn emit_worker_call(mut code: std.bytes.Bytes, nr: u32, arg: u64) {
+    code.push_u16_le(0xbf48); code.push_u64_le(arg)
+    code.push_byte(0xb8); code.push_u32_le(nr)
+    code.push_u16_le(0x050f)
+}
+
+fn complete_worker_call(child: Task, next: u64, nr: u64, arg: u64, result: u64)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let regs = entry_stop(child)?
+    ensure(std.bytes.load_u64_le(regs, 128) == next && std.bytes.load_u64_le(regs, 120) == nr &&
+        std.bytes.load_u64_le(regs, 112) == arg, "invalid fork setup operation")?
+    let done = entry_stop(child)?
+    ensure(std.bytes.load_u64_le(done, 128) == next && std.bytes.load_u64_le(done, 80) == result,
+        "cannot restore fork context")?
+}
+
+fn emit_worker(mut code: std.bytes.Bytes, base: u64, slot: ThreadSlot, size: u64) fails { Error } {
+    let start = code.len()
+    code.push_byte(0xbf); code.push_u32_le(if slot.forked { FORK_FLAGS } else { WORKER_FLAGS })
+    code.push_u16_le(0xf631); code.push_u16_le(0xd231)
+    code.push_u16_le(0xba49); code.push_u64_le(slot.clear_tid())
+    code.push_u16_le(0x3145); code.push_byte(0xc0)
+    code.push_byte(0xb8); code.push_u32_le(56)
+    code.push_u16_le(0x050f)
+    ensure(code.len() == start + WORKER_CLONE, "incorrect thread setup length")?
+    // The parent advances to its next clone or its own cleanup. A
+    // non-leaf child first visits its own descendants' clone blocks.
+    code.push_u16_le(0xc085); code.push_u16_le(0x850f)
+    code.push_u32_le(slot.parent_jump ?? (slot.storage() - WORKER_CLONE - 8).to_u32())
+    // A session must exist before its leader creates its descendants.
+    if slot.new_session { emit_worker_call(mut code, 112, 0) }
+    if slot.child_jump is .Some(distance) { code.push_byte(0xe9); code.push_u32_le(distance) }
+    let .Some(worker) = slot.worker else {
+        code.push_u16_le(0xff31)
+        code.push_byte(0xb8); code.push_u32_le(60)
+        code.push_u16_le(0x050f)
+        ensure(code.len() == start + WORKER_EXIT, "incorrect thread exit length")?
+        code.push_u16_le(0x0b0f)
+        code.resize(start + WORKER_ENTRY, 0)
+        return
+    }
+    emit_descriptor_ops(mut code, slot.descriptors)
+    emit_closes(mut code, slot.closes)
+    start = start + slot.setup_bytes()
+    if !slot.cwd.is_empty() { emit_worker_call(mut code, 80, base + start + WORKER_ENTRY) }
+    if slot.umask is .Some(mask) { emit_worker_call(mut code, 95, mask.to_u64()) }
+    if slot.domain is .Some(value) { emit_worker_call(mut code, 135, value) }
+    if slot.heap_end != 0 { emit_worker_call(mut code, 12, slot.heap_end) }
+    for p in slot.space.reopened { emit_private_mode(mut code, p, 3) }
+    for p in slot.space.unmapped { emit_release(mut code, p.start, p.end - p.start) }
+    for p in slot.space.removed { emit_release(mut code, p.start, p.end - p.start) }
+    for p in slot.space.added { emit_mapping(mut code, private_region(p), 0) }
+    for r in slot.space.shared { emit_mapping(mut code, r, 0) }
+    for p in slot.space.protected { emit_protection(mut code, p) }
+    emit_advice(mut code, slot.advice)
+    for i in 0..slot.registrations.len() {
+        emit_registration(mut code, slot.registrations[i], base + start + slot.registration_offset() + i * 32)
+    }
+    let group = if slot.forked { slot.tid.to_u32() } else { slot.parent.to_u32() }
+    emit_pending(mut code, worker.pending, group, slot.tid.to_u32(), base + start + slot.signal_offset())
+    if slot.interval is .Some(timer) {
+        let data = base + start + slot.signal_offset() + signal_bytes(worker.pending)
+        emit_registration(mut code, timer_registration(timer), data)
+    }
+    emit_posix(mut code, slot.posix, base + start + slot.posix_offset(), base + size - 4096)
+    ensure(code.len() == start + WORKER_CLONE + 8, "incorrect worker setup length")?
+    emit_name_call(mut code, base + start + WORKER_NAME - NAME_OFFSET)
+    if worker.signal_stack.is_some() {
+        emit_registration(mut code, Registration { call: 131 }, base + start + WORKER_STACK)
+    }
+    for op in thread_ops(worker.state) {
+        // Linux copies the rseq registration when CLONE_VM is absent.
+        if slot.forked && op.call == 334 { continue }
+        emit_registration(mut code, op, 0)
+    }
+    if slot.forked { emit_release(mut code, base, size) }
+    // Stop before any fall-through into the name or the next block.
+    code.push_u16_le(0x0b0f)
+    ensure(code.len() <= start + WORKER_NAME && worker.name.len() <= 15, "oversized thread setup")?
+    code.resize(start + WORKER_NAME, 0)
+    code.push_bytes(worker.name)
+    if worker.signal_stack is .Some(ss) {
+        code.resize(start + WORKER_STACK, 0)
+        code.push_u64_le(ss.base)
+        code.push_u64_le(ss.flags.to_u64())
+        code.push_u64_le(ss.size)
+    }
+    code.resize(start + WORKER_ENTRY, 0)
+    if !slot.cwd.is_empty() { code.push_str(slot.cwd); code.push_byte(0) }
+    for op in slot.registrations { emit_registration_data(mut code, op) }
+    emit_signal_info(mut code, worker.pending, group)
+    if slot.interval is .Some(timer) { emit_registration_data(mut code, timer_registration(timer)) }
+    emit_posix_data(mut code, slot.posix)
+}
+
+fn restore_cpu(pid: i32, mut regs: std.bytes.Bytes, extended: [u8]) needs { Linux } fails { std.os.Errno } {
+    let ptr = copy_in(extended)?
+    defer Linux.free(ptr)
+    let vec: Vec<u64> = [ptr, extended.len()]
+    let _ = Linux.trace_vec(101, 0x4205, pid.to_i64(), 0x202, mut vec)?
+    let _ = Linux.trace_buf(101, 13, pid.to_i64(), 0, mut regs.slice_mut(0, REG_SIZE))?
+}
+
+fn spawn_worker(t: Task, start: u64, slot: ThreadSlot, mut children: Vec<i32>) -> Task
+    needs { Linux } fails { Error, std.os.Errno } {
+    let ip = start + WORKER_CLONE
+    let clear = slot.clear_tid()
+    let flags = if slot.forked { FORK_FLAGS } else { WORKER_FLAGS }
+    let regs = entry_stop(t)?
+    ensure(std.bytes.load_u64_le(regs, 128) == ip && std.bytes.load_u64_le(regs, 120) == 56 &&
+        std.bytes.load_u64_le(regs, 112) == flags.to_u64() && std.bytes.load_u64_le(regs, 104) == 0 &&
+        std.bytes.load_u64_le(regs, 96) == 0 && std.bytes.load_u64_le(regs, 56) == clear &&
+        std.bytes.load_u64_le(regs, 72) == 0, "incorrect thread setup operation")?
+    if slot.forked { let _ = Linux.trace(101, 24, t.pid.to_i64(), 0, 0)? }
+    else { continue_setup(t, ip, 56, flags.to_u64(), 0, 0, clear)? }
+    let kind = if slot.forked { 1i32 } else { 3i32 }
+    ensure(stop_status(t)? >> 16 == kind, "missing task creation event")?
+    let event = [0u64]
+    let _ = Linux.trace_vec(101, 0x4201, t.pid.to_i64(), 0, mut event)?
+    ensure(event[0] > 0 && event[0] < 2147483648, "invalid thread creation event")?
+    // The host ID comes exclusively from a kernel creation event on this
+    // stopped child. The image holds only the expected namespace ID.
+    let pid = event[0].to_i32()
+    children.push(pid)
+    let child = Task { pid, runner: pid, pidfd: -1, gate: -1, notify: t.notify, internal: slot.tid }
+    ensure((stop_status(child)? >> 16) == 128, "unexpected thread creation stop")?
+    let identity = proc_numeric("/proc/$pid/status")
+    ensure(job_id(identity, "NSpid:")? == slot.tid &&
+        job_id(identity, "NStgid:")? == (if slot.forked { slot.tid } else { slot.parent }),
+        "unexpected restored thread group")?
+    let done = entry_stop(t)?
+    ensure(std.bytes.load_u64_le(done, 128) == ip && std.bytes.load_u64_le(done, 80) == slot.tid.to_u64(),
+        "unexpected guest thread ID")?
+    if slot.new_session {
+        complete_worker_call(child, start + TREE_PARENT_IP + slot.session_bytes(), 112, 0, slot.tid.to_u64())?
+    }
+    if slot.worker.is_none() {
+        let exit_regs = entry_stop(child)?
+        ensure(std.bytes.load_u64_le(exit_regs, 128) == start + WORKER_EXIT &&
+            std.bytes.load_u64_le(exit_regs, 120) == 60 && std.bytes.load_u64_le(exit_regs, 112) == 0,
+            "unexpected thread exit operation")?
+        let _ = Linux.trace(101, 24, pid.to_i64(), 0, 0)?
+        let status = [0i32]
+        ensure(Linux.wait(pid, mut status, 0x40000000)? == pid && status[0] == 0,
+            "temporary thread did not exit")?
+        let last = children.len() - 1
+        let _ = children.swap_remove(last) ?? { fail Error { message: "missing temporary thread" } }
+    }
+    child
+}
+
+fn prepare_worker(child: Task, start: u64, slot: ThreadSlot, leader: i32, pages: [u8], mut process_log: ProcessLog)
+    -> u64 needs { Linux } fails { Error, std.os.Errno } {
+    let w = slot.worker ?? { fail Error { message: "missing saved worker" } }
+    if !slot.forked { check_worker_tid(child, slot.clear_tid())? }
+    let setup = start + TREE_PARENT_IP + slot.session_bytes() + (if slot.child_jump.is_some() { 5 } else { 0 })
+    let after = complete_descriptor_ops(child, setup, slot.descriptors)?
+    after = complete_closes(child, after, slot.closes)?
+    let worker_base = start + slot.setup_bytes()
+    if !slot.cwd.is_empty() {
+        after = after + WORKER_CALL
+        complete_worker_call(child, after, 80, worker_base + WORKER_ENTRY, 0)?
+    }
+    if slot.umask is .Some(value) {
+        after = after + WORKER_CALL
+        complete_worker_call(child, after, 95, value.to_u64(), slot.inherited_mask.to_u64())?
+    }
+    if slot.domain is .Some(value) {
+        after = after + WORKER_CALL
+        complete_worker_call(child, after, 135, value, if value == 0 { 8 } else { 0 })?
+    }
+    if slot.heap_end != 0 {
+        after = after + WORKER_CALL
+        complete_worker_call(child, after, 12, slot.heap_end, slot.heap_end)?
+    }
+    for p in slot.space.reopened {
+        after = after + FORK_PROTECT_ENTRY
+        complete_private_mode(child, after, p, 3)?
+    }
+    for p in slot.space.unmapped {
+        complete_release(child, after, p.start, p.end - p.start)?
+        after = after + 22
+    }
+    for p in slot.space.removed {
+        complete_release(child, after, p.start, p.end - p.start)?
+        after = after + 22
+    }
+    for p in slot.space.added {
+        after = after + MAPPING_ENTRY
+        complete_mapping(child, after, private_region(p), 0)?
+    }
+    for r in slot.space.shared {
+        after = after + MAPPING_ENTRY
+        complete_mapping(child, after, r, 0)?
+    }
+    if slot.forked { restore_child_pages(leader, child, slot, pages)? }
+    for p in slot.space.protected {
+        after = after + FORK_PROTECT_ENTRY
+        complete_protection(child, after, p)?
+    }
+    after = complete_advice(child, after, slot.advice)?
+    let mask = [w.blocked]
+    let _ = Linux.trace_vec(101, 0x420b, child.pid.to_i64(), 8, mut mask)?
+    for i in 0..slot.registrations.len() {
+        after = after + REGISTRATION_ENTRY
+        restore_registration(mut process_log, child, after, slot.registrations[i], worker_base + slot.registration_offset() + i * 32)?
+    }
+    after
+}
+
+fn finish_worker(child: Task, start: u64, slot: ThreadSlot, ready: u64, base: u64, size: u64,
+    mut process_log: ProcessLog, mut batch: Vec<WorkerSetup>)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let w = slot.worker ?? { fail Error { message: "missing saved worker" } }
+    let worker_base = start + slot.setup_bytes()
+    let group = if slot.forked { w.tid.to_u32() } else { slot.parent.to_u32() }
+    let after = complete_pending(child, ready, w.pending, group, worker_base + slot.signal_offset())?
+    if slot.interval is .Some(timer) {
+        after = after + REGISTRATION_ENTRY
+        let data = worker_base + slot.signal_offset() + signal_bytes(w.pending)
+        resume_interval(mut process_log, child, after, timer_registration(timer), data)?
+    }
+    after = complete_posix(mut process_log.posix, child, after, slot.posix, worker_base + slot.posix_offset(), base + size - 4096)?
+    if !slot.forked && w.signal_stack.is_none() && w.state.size <= 32 {
+        batch.push(WorkerSetup { child, ip: after, name: worker_base + WORKER_NAME, state: w.state })
+        return
+    }
+    let next = complete_name(child, worker_base + WORKER_NAME - NAME_OFFSET, after)?
+    if w.signal_stack.is_some() {
+        next = next + REGISTRATION_ENTRY
+        complete_registration(child, next, Registration { call: 131 }, worker_base + WORKER_STACK)?
+    }
+    for op in thread_ops(w.state) {
+        if slot.forked && op.call == 334 { continue }
+        next = next + REGISTRATION_ENTRY
+        complete_registration(child, next, op, 0)?
+    }
+    if slot.forked { complete_release(child, next, base, size)? }
+}
+
+test "thread setup block contains only fixed calls and a terminated name" {
+    let w = SavedWorker { tid: 2, tls: 0x11000, name: [65,66], blocked: 0,
+        signal_stack: .Some(SignalStack { base: 131072, flags: 0x80000000, size: 32768 }),
+        state: ThreadState { clear_tid: 0x11800, robust: 0x11810, rseq: 0x11700, size: 32, signature: 9 } }
+    let code = std.bytes.Bytes.new()
+    emit_worker(mut code, 65536, ThreadSlot { tid: w.tid, worker: .Some(w.clone()) }, 8192)?
+    assert code.len() == WORKER_ENTRY
+    assert std.bytes.load_u32_le(code, 1) == WORKER_FLAGS
+    assert std.bytes.load_u64_le(code, 11) == w.state.clear_tid
+    assert std.bytes.load_u16_le(code, WORKER_CLONE - 2) == 0x050f
+    assert std.bytes.load_u32_le(code, WORKER_NAME) == 0x4241
+    assert std.bytes.load_u64_le(code, WORKER_STACK) == 131072
+    assert std.bytes.load_u64_le(code, WORKER_STACK + 8) == 0x80000000
+    assert std.bytes.load_u64_le(code, WORKER_STACK + 16) == 32768
+}
+
+test "fork setup separates the sealed path from the next worker" {
+    let w = SavedWorker { tid: 2, tls: 0x11000, name: [99], blocked: 0,
+        state: ThreadState { clear_tid: 0x11800 } }
+    let slot = ThreadSlot { tid: 2, worker: .Some(w), forked: true, cwd: "/usr/bin", umask: .Some(511), closes: [44] }
+    let code = std.bytes.Bytes.zeroed(4096)
+    emit_worker(mut code, 65536, slot, 8192)?
+    let first = 4096 + WORKER_CLONE + 8
+    let target = code.len() - slot.cwd.len() - 1
+    assert code.len() == 4096 + slot.storage()
+    assert first + std.bytes.load_u32_le(code, first - 4).to_u64() == code.len()
+    assert std.bytes.load_u64_le(code, first + 12 + 2) == 65536 + target
+    assert std.bytes.load_u64_le(code, first + 12 + WORKER_CALL + 2) == 511
+    assert field_text(code, target, 9)? == "/usr/bin"
+}
+
+test "gaps in worker IDs generate bounded exit operations" {
+    let w = SavedWorker { tid: 5, tls: 0x11000, name: [], blocked: 0,
+        state: ThreadState { clear_tid: 0x11800 } }
+    let slots = thread_slots([w.clone()])?
+    assert slots.len() == 4 && slots[3].clear_tid() == 0x11800
+    for i in 0..3 {
+        assert slots[i].tid == i.to_i32() + 2 && slots[i].worker.is_none()
+        let code = std.bytes.Bytes.new()
+        emit_worker(mut code, 65536, slots[i], 8192)?
+        assert code.len() == WORKER_ENTRY && std.bytes.load_u64_le(code, 11) == 0
+        assert std.bytes.load_u32_le(code, WORKER_EXIT - 6) == 60
+        assert std.bytes.load_u16_le(code, WORKER_EXIT) == 0x0b0f
+    }
+    assert (try thread_slots([w.clone(), w.clone()])).is_err()
+    w.tid = MAX_GUEST_TID + 1
+    assert (try thread_slots([w])).is_err()
+}

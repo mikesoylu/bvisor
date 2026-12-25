@@ -1,0 +1,145 @@
+namespace bvisor
+
+// A virtual address is not a stable mapping identifier. Discard any
+// attributes that could otherwise follow an address through reuse.
+// Seccomp CONTINUE has no return-value notification. A failed operation
+// may therefore discard metadata, never transfer it to a new allocation.
+priv fn mapping_end(start: u64, length: u64) -> u64 {
+    if (start & 4095) != 0 || start >= 0x800000000000 || length > 0x800000000000 - start {
+        return start
+    }
+    (start + length + 4095) & 0xfffffffffffff000
+}
+
+priv fn has_attributes(space: NumaSpace, start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    for item in space.labels {
+        if item.start >= end { break }
+        if item.end > start { return true }
+    }
+    for item in space.ranges {
+        if item.start >= end { break }
+        if item.end > start { return true }
+    }
+    false
+}
+
+priv fn forget_attributes(mut space: NumaSpace, start: u64, end: u64) {
+    if start >= end { return }
+    if !space.labels.is_empty() { space.labels = relabel(space.labels, start, end, .None) }
+    if !space.ranges.is_empty() { space.ranges = rebind(space.ranges, start, end, 0) }
+}
+
+fn replace_mapping(mut state: Numa, r: Request) needs { Linux } {
+    if state.spaces.is_empty() { r.direct(); return }
+    let start = r.a
+    let end = mapping_end(start, r.b)
+    let dest = 0u64
+    let limit = 0u64
+    if r.nr == 25 {
+        let new_end = mapping_end(start, r.c)
+        if r.c == 0 || (r.d & 0xfffffff8) != 0 || ((r.d & 6) != 0 && (r.d & 1) == 0) {
+            r.direct()
+            return
+        }
+        if (r.d & 2) != 0 {
+            dest = r.e
+            limit = mapping_end(dest, r.c)
+            if dest == limit { r.direct(); return }
+        } else if r.c <= r.b || (r.d & 1) == 0 {
+            // An in-place resize preserves the portion that remains.
+            if new_end >= end { r.direct(); return }
+            start = new_end
+        }
+        if (r.d & 4) != 0 { end = start }
+    }
+    let group = 0i32
+    for space in mut state.spaces {
+        if !has_attributes(space, start, end) && !has_attributes(space, dest, limit) { continue }
+        if space.group.to_u32() != r.tid {
+            if group == 0 { group = request_group(r) }
+            if space.group != group { continue }
+        }
+        let next = NumaSpace { group: space.group, maps: space.maps, labels: space.labels.clone(), ranges: space.ranges.clone() }
+        forget_attributes(mut next, start, end)
+        forget_attributes(mut next, dest, limit)
+        if next.labels.len() > LABEL_LIMIT || next.ranges.len() > NUMA_RANGES {
+            r.respond(0, 12)
+            return
+        }
+        if r.continued() {
+            space.labels = next.labels
+            space.ranges = next.ranges
+        }
+        return
+    }
+    r.direct()
+}
+
+// Both lengths are immutable 64-bit seccomp arguments. Only a shrink,
+// a possible move or a fixed replacement can retire old addresses.
+fn remap_filter(mut b: std.bytes.Bytes) {
+    let block = std.bytes.Bytes.new()
+    insn(mut block, 0x20, 0, 0, 40) // flags
+    insn(mut block, 0x45, 0, 1, 6) // FIXED or DONTUNMAP
+    ret(mut block, NOTIFY)
+    insn(mut block, 0x20, 0, 0, 28) // old_size high half
+    insn(mut block, 0x07, 0, 0, 0) // TAX
+    insn(mut block, 0x20, 0, 0, 36)
+    insn(mut block, 0x2d, 9, 0, 0) // new high > old high
+    insn(mut block, 0x1d, 1, 0, 0)
+    ret(mut block, NOTIFY)
+    insn(mut block, 0x20, 0, 0, 24) // old_size low half
+    insn(mut block, 0x07, 0, 0, 0)
+    insn(mut block, 0x20, 0, 0, 32)
+    insn(mut block, 0x1d, 0, 1, 0)
+    ret(mut block, ALLOW)
+    insn(mut block, 0x2d, 1, 0, 0)
+    ret(mut block, NOTIFY)
+    insn(mut block, 0x20, 0, 0, 40) // growth with MAYMOVE
+    insn(mut block, 0x45, 0, 1, 1)
+    ret(mut block, NOTIFY)
+    ret(mut block, ALLOW)
+    guarded(mut b, 25, block)
+}
+
+test "remap filter compares both size words before allowing in-place changes" {
+    let b = workload_filter(FilterConfig {})
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 25)
+    for src in [4096u64, 8192, 0x100000000, 0x100001000, 0x300000000] {
+        data.put_u64_le(24, src)
+        for dst in [4096u64, 8192, 0x100000000, 0x100001000, 0x300000000] {
+            data.put_u64_le(32, dst)
+            for flags in [0u64, 1, 3, 5, 7] {
+                data.put_u64_le(40, flags)
+                let safe = (flags == 0 && dst >= src) || (flags == 1 && dst == src)
+                assert evaluate(b, data)? == (if safe { ALLOW } else { NOTIFY })
+            }
+        }
+    }
+}
+
+fn mmap_filter(mut b: std.bytes.Bytes) {
+    let block = std.bytes.Bytes.new()
+    insn(mut block, 0x20, 0, 0, 40)
+    insn(mut block, 0x45, 0, 1, 0xffffffff ^ 0x0013d973)
+    ret(mut block, EPERM)
+    // MAP_FIXED_NOREPLACE refuses collisions even with MAP_FIXED.
+    insn(mut block, 0x54, 0, 0, 0x100010)
+    rule(mut block, 0x10, NOTIFY)
+    ret(mut block, ALLOW)
+    guarded(mut b, 9, block)
+}
+
+test "discarded address metadata is split at page boundaries" {
+    assert mapping_end(0x10000, 1) == 0x11000 && mapping_end(0x10000, 4096) == 0x11000
+    assert mapping_end(0x10001, 1) == 0x10001 && mapping_end(0x10000, 0xffffffffffffffff) == 0x10000
+    let space = NumaSpace { group: 1, maps: -1, ranges: rebind([], 65536, 81920, 3), labels: relabel([], 65536, 81920, .Some("old")) }
+    forget_attributes(mut space, 69632, 77824)
+    assert space.labels.len() == 2 && space.ranges.len() == 2
+    assert !has_attributes(space, 69632, 77824) && has_attributes(space, 77824, 81920)
+    forget_attributes(mut space, 65536, 81920)
+    assert !has_attributes(space, 65536, 81920)
+}

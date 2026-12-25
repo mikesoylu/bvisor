@@ -1,0 +1,111 @@
+namespace bvisor
+
+// Gather only the iovec tables of independent positional READV requests.
+// No file data, permissions or guest memory writes are cached here.
+struct VectorTables {
+    sources: Vec<u64> = []
+    offsets: Vec<u64> = []
+    size: u64 = 0
+    first: u64 = 0x8000000000000000
+    end: u64 = 0
+}
+
+fn VectorTables.add(mut t: VectorTables, ptr: u64, count: u64) -> bool {
+    if count == 0 || count > 64 || ptr == 0 || ptr > 0x8000000000000000 - count * 16 ||
+        t.offsets.len() >= AIO_BATCH { return false }
+    let bytes = count * 16
+    let n = t.sources.len()
+    // A reused table needs only one private snapshot. Consecutive
+    // disjoint tables can use one remote iovec when contiguous.
+    if n >= 2 && t.sources[n - 2] == ptr && t.sources[n - 1] == bytes {
+        t.offsets.push(t.size - bytes)
+        return true
+    }
+    t.offsets.push(t.size)
+    if n >= 2 && t.sources[n - 2] + t.sources[n - 1] == ptr {
+        t.sources[n - 1] = t.sources[n - 1] + bytes
+    } else {
+        t.sources.push(ptr)
+        t.sources.push(bytes)
+    }
+    t.first = std.num.min(t.first, ptr)
+    t.end = std.num.max(t.end, ptr + bytes)
+    t.size = t.size + bytes
+    true
+}
+
+fn VectorTables.separate(t: VectorTables, part: AioSlice) -> bool {
+    if part.address >= 0x8000000000000000 || part.size > 0x8000000000000000 - part.address { return false }
+    let end = part.address + part.size
+    if part.address >= t.end || end <= t.first { return true }
+    for i in 0..(t.sources.len() / 2) {
+        let base = t.sources[i * 2]
+        if end > base && part.address < base + t.sources[i * 2 + 1] { return false }
+    }
+    true
+}
+
+// On a short process_vm_readv or an invalid table the normal path
+// handles each SQE independently. Nothing is published before fallback.
+fn Request.gather_input(r: Request, sources: [u64], size: u64) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    if size == 0 || size > AIO_TRANSFER || sources.is_empty() || sources.len() > 2048 || sources.len() % 2 != 0 {
+        fail std.os.Errno { code: 14 }
+    }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let ptr = checked_alloc(size)?
+    defer Linux.free(ptr)
+    let n = Linux.peek(r.tid.to_i32(), [ptr, size], 1, sources, sources.len() / 2, 0)?
+    if n != size.to_i64() || !r.valid() { fail std.os.Errno { code: 14 } }
+    let data = std.bytes.Bytes.zeroed(size)
+    let _ = Linux.get(mut data.slice_mut(0, size), ptr, size)
+    data
+}
+
+fn prepare_reads(r: Request, batch: RingBatch, limit: u64, rules: Option<RingRestrictions>, scalar: bool) -> Vec<AioTransfer>
+    needs { Linux } fails { std.os.Errno } {
+    if limit < 2 || batch.dropped != 0 { return [] }
+    if scalar && batch.data.byte(0) == 22 {
+        let reads = Vec.with_capacity<AioTransfer>(limit)
+        for i in 0..limit {
+            let data = batch.data.view_range(i * batch.stride, (i + 1) * batch.stride)
+            if data[0] != 22 || (data[1] & (SQ_LINKS | SQ_BUFFER_SELECT)) != 0 ||
+                ring_prepare(rules, data, false) != 0 { return [] }
+            let request = ring_request(data)?
+            if request.current { return [] }
+            reads.push(aio_transfer(r, request)?)
+        }
+        return reads
+    }
+    if batch.data.byte(0) != 1 { return [] }
+    let tables = VectorTables {}
+    for i in 0..limit {
+        let data = batch.data.view_range(i * batch.stride, (i + 1) * batch.stride)
+        if data[0] != 1 || (data[1] & (SQ_LINKS | SQ_BUFFER_SELECT)) != 0 || ring_prepare(rules, data, false) != 0 ||
+            std.bytes.load_u64_le(data, 8) == 0xffffffffffffffff ||
+            !tables.add(std.bytes.load_u64_le(data, 16), std.bytes.load_u32_le(data, 24).to_u64()) { return [] }
+    }
+    let snapshot = r.gather_input(tables.sources, tables.size)?
+    let reads = Vec.with_capacity<AioTransfer>(limit)
+    for i in 0..limit {
+        let data = batch.data.view_range(i * batch.stride, (i + 1) * batch.stride)
+        let transfer = AioTransfer { offset: std.bytes.load_u64_le(data, 8), write: false }
+        let start = tables.offsets[i]
+        let count = std.bytes.load_u32_le(data, 24).to_u64()
+        aio_vectors(mut transfer, snapshot.view_range(start, start + count * 16))?
+        for part in transfer.buffers { if !tables.separate(part) { return [] } }
+        reads.push(transfer)
+    }
+    reads
+}
+
+test "readv table snapshot bounds, reuse and overlapping outputs" {
+    let t = VectorTables {}
+    assert !t.add(0, 1) && !t.add(4096, 65) && !t.add(0x7ffffffffffffff8, 1)
+    assert t.add(4096, 1) && t.add(4096, 1) && t.add(4112, 3) && t.add(5120, 2)
+    assert t.sources.len() == 4 && t.size == 96 && t.offsets[1] == 0 && t.offsets[2] == 16 && t.offsets[3] == 64
+    assert t.separate(AioSlice { address: 4160, size: 960 })
+    assert !t.separate(AioSlice { address: 4095, size: 2 })
+    assert !t.separate(AioSlice { address: 4160, size: 961 })
+    assert !t.separate(AioSlice { address: 0xffffffffffffffff, size: 1 })
+    assert t.separate(AioSlice { address: 5152, size: 1 })
+}

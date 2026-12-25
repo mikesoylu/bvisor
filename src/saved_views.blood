@@ -1,0 +1,79 @@
+namespace bvisor
+
+// A read-only shared mapping may still permit a later mprotect(WRITE).
+// Inspect VM_MAYWRITE while all threads in the task are stopped. Reject
+// an ambiguous result instead of silently changing the backing rights.
+fn writable_views(t: Task) -> Map<u64, bool> needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
+    let views = Map.new<u64, bool>()
+    let base = 0u64
+    for line in stopped_maps(t, "smaps", 4194304)?.lines() {
+        if line.starts_with("VmFlags:") {
+            if base != 0 { views.insert(base, line.split(" ").contains("mw")) }
+            base = 0
+            continue
+        }
+        let stop = 0u64
+        while stop < line.len() && line.byte(stop) != 32 && line.byte(stop) != 45 { stop = stop + 1 }
+        if stop == line.len() || line.byte(stop) != 45 { continue }
+        base = image_number(line[0..stop])?
+    }
+    views
+}
+
+fn mapped_path(line: str, prefix: str) -> str fails { Error } {
+    let start = 0u64
+    while start < line.len() && line.byte(start) != 47 { start = start + 1 }
+    ensure(start < line.len() && start > 0 && line.byte(start - 1) == 32, "mapped input has no stable path")?
+    let path = guest_file_path(line[start..line.len()].clone(), prefix)
+    ensure(absolute(path) && std.path.normalize(path) == path && !path.ends_with(" (deleted)") &&
+        !in_layer(path, "/proc") && !in_layer(path, "/dev") && !in_layer(path, "/sys"),
+        "unsupported mapped input path")?
+    path
+}
+
+// The VMA can be the last reference to a read-only library cache. Pin
+// the guest path without following symlinks. Use the ordinary file
+// validation, including the FUSE source identity when applicable.
+fn capture_view(mut task: TaskImage, root: i32, prefix: str, proxied: bool, layers: Map<str, Layer>,
+    line: str, mut buffers: std.bytes.Bytes) needs { Linux } fails { Error, std.os.Errno } {
+    let path = mapped_path(line, prefix)?
+    ensure(task.entries.len() < IMAGE_FILES, "too many temporary mapping descriptors")?
+    let node = saved_node(root, path)?
+    defer close(node)
+    let st = stat_words(node)?
+    ensure((st[3] & 0xf000) == 0x8000, "mapped input is not a regular file")?
+    let fd = if task.entries.is_empty() { 3i32 } else { task.entries[task.entries.len() - 1].fd + 1 }
+    let f = FileImage { fd, path, transient: true, offset: 0, flags: 0,
+        device: st[0], inode: st[1], size: st[6], seconds: st[11], nanos: st[12] }
+    capture_regular(mut f, root, proxied, layers, mut buffers)?
+    task.entries.push(f)
+}
+
+fn capture_mappings(mut task: TaskImage, t: Task, root: i32, prefix: str, proxied: bool, layers: Map<str, Layer>,
+    text: str, mut regions: Vec<Region>, mut buffers: std.bytes.Bytes) needs { Linux }
+    fails { Error, std.os.Errno, std.Malformed } {
+    let any = false
+    let views = Map.new<u64, bool>()
+    for r in regions {
+        if r.mapped_fd != -1 { continue }
+        any = true
+        if (r.flags & 2) == 0 { views = writable_views(t)?; break }
+    }
+    if !any { return }
+    let i = 0u64
+    for line in text.lines() {
+        if line.is_empty() || line.ends_with(" [vsyscall]") { continue }
+        let index = i
+        i = i + 1
+        let r = regions[index]
+        if r.mapped_fd != -1 { continue }
+        let parts = line.split(" ")
+        let writable = (r.flags & 2) != 0 || (views.lookup(r.base) ?? { fail Error { message: "missing VMA access flags" } })
+        if !bind_mapping(mut r, task.entries, parts, writable)? {
+            ensure(!writable && r.flags == 4, "writable shared mapping needs an open saved file covering the entire range")?
+            capture_view(mut task, root, prefix, proxied, layers, line, mut buffers)?
+            ensure(bind_mapping(mut r, task.entries, parts, false)?, "mapped input has changed or is too short")?
+        }
+        regions[index] = r
+    }
+}

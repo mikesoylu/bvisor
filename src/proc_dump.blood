@@ -1,0 +1,312 @@
+namespace bvisor
+
+// Detailed trace output is returned only to an authenticated control
+// client. Read the guest PID namespace, never the supervisor's process
+// list, and never read environ. Bound both work and output.
+const DUMP_BYTES: u64 = 8388608
+
+@derive(Copy, std.Json)
+struct DumpIDs { real: u32, effective: u32, saved: u32, filesystem: u32 }
+
+@derive(std.Json)
+struct DumpStatus {
+    comm: str
+    pid: u64
+    ppid: u64
+    uid: DumpIDs
+    gid: DumpIDs
+    vm_size: u64
+    vm_rss: u64
+}
+
+@derive(Copy, std.Json)
+struct DumpStat { pgid: u64, sid: u64 }
+
+@derive(Copy, std.Json)
+struct DumpFiles { cur: u64, max: u64 }
+
+@derive(Copy, std.Json)
+struct DumpLimits { RLIMIT_NOFILE: DumpFiles }
+
+@derive(std.Json)
+struct DumpFD { number: i32, path: str, mode: u16 }
+
+@derive(std.Json)
+struct DumpGroup { hierarchy_id: u32 = 0, path: str = "/" }
+
+@derive(std.Json)
+struct ProcessDump {
+    maps: Vec<DumpMapping>
+    exe: str
+    args: Vec<str>
+    cwd: str
+    fdlist: Vec<DumpFD>
+    clone_ts: u64
+    root: str = "/"
+    limits: DumpLimits
+    cgroup: Vec<DumpGroup>
+    status: DumpStatus
+    stat: DumpStat
+}
+
+// A pinned process can still exec. During exec Linux can already
+// report the new comm while cmdline and the stack are not installed.
+// Sample the image addresses around the walk and skip that transition.
+// The addresses used to check identity never enter the output.
+priv fn dump_identity(text: str) -> Option<(u64, u64, u64, u64)> {
+    let start = stat_start(std.bytes.of_str(text))
+    if start >= text.len() { return .None }
+    let fields = text[start..text.len()].clone().split(" ")
+    if fields.len() < 47 { return .None }
+    let code = number(fields[23]) ?? 0
+    let stack = number(fields[25]) ?? 0
+    let first = number(fields[45]) ?? 0
+    let last = number(fields[46]) ?? 0
+    if stack == 0 || last == 0 { return .None }
+    .Some((code, stack, first, last))
+}
+
+priv fn dump_stat(line: str) -> Option<DumpStat> {
+    let start = stat_start(std.bytes.of_str(line))
+    if start >= line.len() { return .None }
+    let fields = line[start..line.len()].clone().split(" ")
+    if fields.len() < 4 { return .None }
+    .Some(DumpStat { pgid: number(fields[2]) ?? 0, sid: number(fields[3]) ?? 0 })
+}
+
+// A command line may span several pages. Refuse an oversized one
+// instead of silently omitting trailing arguments.
+priv fn dump_command(base: str) -> Vec<str> needs { Linux } fails { Error, std.os.Errno } {
+    let fd = open("$base/cmdline", CLOEXEC, 0)?
+    defer close(fd)
+    let data = std.bytes.Bytes.zeroed(4096)
+    let used = 0u64
+    loop {
+        if used == data.len() {
+            ensure(used < 131073, "trace command line exceeds 128 KiB")?
+            data.resize(std.num.min(131073, 2 * used), 0)
+        }
+        let cap = data.len()
+        let n = Linux.read(fd, mut data.slice_mut(used, cap))?
+        if n == 0 { break }
+        used = used + n.to_u64()
+    }
+    let text = data.to_str_range(0, used) ?? { return [] }
+    dump_args(text)
+}
+
+priv fn dump_args(data: str) -> Vec<str> {
+    let result = Vec.new<str>()
+    let raw = std.bytes.of_str(data)
+    let start = 0u64
+    while start < raw.len() {
+        let end = std.bytes.find_byte(raw, start, raw.len(), 0)
+        if end == raw.len() { break }
+        result.push(data[start..end].clone())
+        start = end + 1
+    }
+    result
+}
+
+priv fn dump_limits(data: str) -> DumpLimits {
+    let values = Vec.new<u64>()
+    for line in data.lines() {
+        if !line.starts_with("Max open files ") { continue }
+        for part in line[15..line.len()].clone().split(" ") {
+            if part.is_empty() { continue }
+            values.push(if part == "unlimited" { 0xffffffffffffffffu64 } else { number(part) ?? 0 })
+            if values.len() == 2 { return DumpLimits { RLIMIT_NOFILE: DumpFiles { cur: values[0], max: values[1] } } }
+        }
+    }
+    DumpLimits { RLIMIT_NOFILE: DumpFiles { cur: 0, max: 0 } }
+}
+
+priv fn dump_mode(path: str) -> u16 needs { Linux } fails { std.os.Errno } {
+    // Metadata only. Reopening a pipe or device here could block or
+    // change guest state. Avoid synchronizing with backing storage.
+    let buf = std.bytes.Bytes.zeroed(256)
+    provide { std.mem.Arena } {
+        let _ = Linux.statx(332, -100, cstr(path)?, 0x4800, 3, mut buf.slice_mut(0, 256))?
+    }
+    std.bytes.load_u16_le(buf, 28)
+}
+
+priv fn dump_files(base: str, mut quota: DumpQuota) -> Vec<DumpFD> needs { Linux, std.sys.Fs } fails { Error, std.os.Errno } {
+    let fds = Vec.new<DumpFD>()
+    let ids = proc_ids("$base/fd", quota.descriptors, "trace descriptor limit exceeded")?
+    quota.descriptors = quota.descriptors - ids.len()
+    ids.sort()
+    for id in ids {
+        let path = "$base/fd/$id"
+        let target = std.sys.Fs.read_link(path) ?? { continue }
+        ensure(target.len() <= quota.names, "trace descriptor paths too long")?
+        quota.names = quota.names - target.len()
+        fds.push(DumpFD { number: id, path: target, mode: dump_mode(path) ?? 0 })
+    }
+    fds
+}
+
+priv fn mapped_ids(id: u32) -> DumpIDs {
+    DumpIDs { real: id, effective: id, saved: id, filesystem: id }
+}
+
+priv fn dump_leader(base: str, pid: u64, epoch: u64, user: User, labels: Vec<VmaLabel>, mut quota: DumpQuota) -> Option<ProcessDump>
+    needs { Linux, std.sys.Fs } fails { Error, std.os.Errno } {
+    let line = proc_numeric("$base/stat")
+    let image = dump_identity(line) ?? { return .None }
+    let t = task_stat(line, pid) ?? { return .None }
+    let stat = dump_stat(line) ?? { return .None }
+    if t.state == "Z" || t.state == "X" { return .None }
+    let comm = proc_text("$base/comm").trim().clone()
+    let info = proc_text("$base/status")
+    let status = DumpStatus { comm, pid, ppid: t.ppid, uid: mapped_ids(user.uid), gid: mapped_ids(user.gid),
+        vm_size: memory_bytes(info, "VmSize:") / 1024, vm_rss: memory_bytes(info, "VmRSS:") / 1024 }
+    let exe = std.sys.Fs.read_link("$base/exe") ?? { return .None }
+    let cwd = std.sys.Fs.read_link("$base/cwd") ?? ""
+    let args = dump_command(base)?
+    let limits = dump_limits(proc_text("$base/limits"))
+    let fdlist = dump_files(base, mut quota)?
+    let maps = dump_maps(base, labels, mut quota)?
+    let current = dump_identity(proc_numeric("$base/stat")) ?? { return .None }
+    if current != image { return .None }
+    let clone_ts = epoch.saturating_add(t.start.saturating_mul(10000000))
+    .Some(ProcessDump { maps, exe, cwd, args, limits, fdlist, status, stat, clone_ts, cgroup: [DumpGroup {}] })
+}
+
+fn procfs_dump(dir: str, user: User, numa: Numa) -> i32 needs { Linux, std.sys.Fs } fails { Error, std.os.Errno } {
+    let output = std.bytes.Bytes.new()
+    output.push_str("PROCFS DUMP\n")
+    let wall = ring_clock_now(0)?
+    let epoch = wall - std.num.min(wall, ring_clock_now(7)?)
+    let quota = DumpQuota {}
+    let owners = Map.new<i32, i32>()
+    for space in numa.spaces {
+        if space.labels.is_empty() || !live_space(space.maps) { continue }
+        let pid = internal_pid(space.group)
+        if pid > 0 { owners.insert(pid, space.group) }
+    }
+    for pid in proc_leaders(dir, 256)? {
+        // Pin the PID directory so PID reuse cannot combine different
+        // processes' records. Exits during the walk are expected.
+        let pin = open("$dir/proc/$pid", DIRECTORY | O_PATH | NOFOLLOW, 0) ?? { continue }
+        defer close(pin)
+        let labels = saved_labels(numa, owners.lookup(pid) ?? 0)
+        let record = try { dump_leader("/proc/self/fd/$pin", pid.to_u64(), epoch, user, labels, mut quota)? } catch {
+            std.os.Errno { code: 2 } => continue,
+            std.os.Errno { code: 3 } => continue,
+            _ => ?,
+        }
+        let item = record ?? { continue }
+        let row = std.json.encode(item)
+        ensure(output.len() + row.len() + 2 <= DUMP_BYTES, "trace dump too large")?
+        output.push_str("\n")
+        output.push_str(row)
+        output.push_str("\n")
+    }
+    sealed(output)?
+}
+
+test "procfs trace handles ambiguous names and soft and hard descriptor limits" {
+    let row = dump_stat("13 (task) S 10 4\n) R 2 19 7 0") ?? { assert false; return }
+    assert row.pgid == 19 && row.sid == 7
+    let files = dump_limits("Max open files            321                  543                  files\n")
+    assert files.RLIMIT_NOFILE.cur == 321 && files.RLIMIT_NOFILE.max == 543
+    assert dump_stat("malformed").is_none()
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(b"demo\0\0two words\0partial")
+    assert dump_args(data.to_str()?) == ["demo", "", "two words"]
+}
+
+@derive(Copy, std.Json)
+struct DumpRange { Start: u64, End: u64 }
+
+@derive(Copy, std.Json)
+struct DumpAccess { Read: bool, Write: bool, Execute: bool }
+
+@derive(std.Json)
+struct DumpMapping {
+    address: DumpRange
+    permissions: DumpAccess
+    private: str
+    offset: u64
+    deviceMajor: u64
+    deviceMinor: u64
+    inode: u64
+    pathname: str
+}
+
+// Split only the five numeric fields. Spaces and tabs inside an
+// absolute pathname must be preserved in the JSON trace.
+fn dump_mapping(line: str) -> DumpMapping fails { Error } {
+    let fields = Vec.new<str>()
+    let pos = 0u64
+    let raw = std.bytes.of_str(line)
+    for _ in 0..5 {
+        let end = std.bytes.find_byte(raw, pos, raw.len(), 32)
+        ensure(end > pos, "invalid process mapping")?
+        fields.push(line[pos..end].clone())
+        pos = end
+        while pos < raw.len() && raw[pos] == 32 { pos = pos + 1 }
+    }
+    let range = fields[0].split("-")
+    let mode = fields[1]
+    let dev = fields[3].split(":")
+    ensure(range.len() == 2 && mode.len() == 4 && dev.len() == 2 && (mode.byte(3) == 112 || mode.byte(3) == 115),
+        "invalid process mapping fields")?
+    let address = DumpRange { Start: image_number(range[0])?, End: image_number(range[1])? }
+    let permissions = DumpAccess { Read: mode.byte(0) == 114, Write: mode.byte(1) == 119, Execute: mode.byte(2) == 120 }
+    DumpMapping { address, permissions, private: mode[3..4].clone(), offset: image_number(fields[2])?,
+        deviceMajor: image_number(dev[0])?, deviceMinor: image_number(dev[1])?, inode: number(fields[4])?,
+        pathname: line[pos..line.len()].clone() }
+}
+
+@derive(Copy)
+struct DumpQuota {
+    descriptors: u64 = 4096
+    names: u64 = 1048576
+    regions: u64 = 16384
+}
+
+priv fn dump_segment(mut maps: Vec<DumpMapping>, mut quota: DumpQuota, m: DumpMapping, start: u64, end: u64, path: str)
+    fails { Error } {
+    if end <= start { return }
+    ensure(quota.regions > 0, "trace mapping limit exceeded")?
+    quota.regions = quota.regions - 1
+    maps.push(DumpMapping { address: DumpRange { Start: start, End: end }, permissions: m.permissions,
+        private: m.private.clone(), offset: m.offset, deviceMajor: m.deviceMajor, deviceMinor: m.deviceMinor,
+        inode: m.inode, pathname: path.clone() })
+}
+
+priv fn dump_maps(base: str, labels: Vec<VmaLabel>, mut quota: DumpQuota) -> Vec<DumpMapping> needs { Linux } fails { Error, std.os.Errno } {
+    let maps = Vec.new<DumpMapping>()
+    let fd = open("$base/maps", CLOEXEC, 0)?
+    defer close(fd)
+    let data = std.bytes.Bytes.zeroed(8192)
+    let text = read_proc_records(fd, mut data, 2097152, true)?
+    let next = 0u64
+    for line in text.lines() {
+        if line.is_empty() || line.ends_with(" [vsyscall]") { continue }
+        let m = dump_mapping(line)?
+        let start = m.address.Start
+        if !labels.is_empty() {
+            for item in named_segments(m, labels, mut next) {
+                dump_segment(mut maps, mut quota, m, start, item.start, "")?
+                dump_segment(mut maps, mut quota, m, item.start, item.end, "[anon:${item.name}]")?
+                start = item.end
+            }
+        }
+        dump_segment(mut maps, mut quota, m, start, m.address.End, m.pathname)?
+    }
+    maps
+}
+
+test "procfs trace preserves mapping addresses, permissions and pathname spaces" {
+    let image = dump_mapping("a000-b000 r-xp 0000a000 00:af 329   /opt/hello  world (deleted)")?
+    assert image.address.Start == 40960 && image.address.End == 45056 && image.offset == 40960
+    assert image.permissions.Read && !image.permissions.Write && image.permissions.Execute
+    assert image.deviceMajor == 0 && image.deviceMinor == 175 && image.inode == 329
+    assert image.pathname == "/opt/hello  world (deleted)" && image.private == "p"
+    let anon = dump_mapping("1000-2000 rw-s 00000000 00:00 0")?
+    assert anon.private == "s" && anon.permissions.Write && anon.pathname.is_empty()
+    assert (try dump_mapping("1000-2000 rw-p")).is_err()
+}

@@ -1,0 +1,145 @@
+namespace bvisor
+
+// Guest-only per-thread settings. Do not derive host scheduler parameters,
+// key operations or page placement from this record.
+@derive(Copy)
+struct ThreadPolicies {
+    numa: Option<u32> = .None
+    session: u32 = 0
+    schedule: Option<GuestSchedule> = .None
+}
+
+fn task_policies(k: Kernel, pid: i32) -> ThreadPolicies {
+    let p = ThreadPolicies { numa: saved_policy(k.numa, pid) }
+    let member = member_index(k.rings, pid.to_u32())
+    if member < k.rings.members.len() { p.session = k.rings.members[member].serial }
+    let owner = schedule_index(k.schedules, pid.to_u32())
+    if owner < k.schedules.len() { p.schedule = .Some(k.schedules[owner].value) }
+    p
+}
+
+fn attach_policies(mut k: Kernel, pid: i32, p: ThreadPolicies) needs { Linux } fails { std.os.Errno } {
+    if p.numa is .Some(mode) { install_policy(mut k.numa, pid, mode)? }
+    if p.session != 0 {
+        if k.rings.members.len() >= RING_USERS { fail std.os.Errno { code: 12 } }
+        let pin = Linux.pidfd(434, pid.to_i64(), 128)?.to_i32()
+        k.rings.members.push(RingMember { tid: pid.to_u32(), pin, serial: p.session })
+    }
+    if p.schedule is .Some(value) {
+        if k.schedules.len() >= SCHED_LIMIT { fail std.os.Errno { code: 12 } }
+        let pin = Linux.pidfd(434, pid.to_i64(), 128)?.to_i32()
+        k.schedules.push(ScheduleOwner { tid: pid.to_u32(), pin, value })
+    }
+}
+
+// Ptrace reports the thread's exit before its ID can be reused.
+fn forget_policies(mut k: Kernel, pid: i32) needs { Linux } {
+    forget_policy(mut k.numa, pid)
+    let i = member_index(k.rings, pid.to_u32())
+    if i < k.rings.members.len() {
+        let member = k.rings.members.swap_remove(i) ?? { return }
+        close(member.pin)
+    }
+    let j = schedule_index(k.schedules, pid.to_u32())
+    if j < k.schedules.len() {
+        let owner = k.schedules.swap_remove(j) ?? { return }
+        close(owner.pin)
+    }
+}
+
+fn inherit_policies(mut k: Kernel, parent: i32, child: i32) needs { Linux } fails { Error } {
+    if !k.numa.threads.is_empty() || !k.rings.members.is_empty() || !k.schedules.is_empty() {
+        let p = task_policies(k, parent)
+        attach_policies(mut k, child, p) ?? { fail Error { message: "cannot pin inherited guest policies" } }
+    }
+    if !k.numa.spaces.is_empty() { inherit_bindings(mut k.numa, parent, child, k.has_advice)? }
+}
+
+fn exec_policies(mut k: Kernel, old: i32, tid: i32) needs { Linux } fails { Error } {
+    if old != tid {
+        let inherited = task_policies(k, old)
+        forget_policies(mut k, old)
+        forget_policies(mut k, tid)
+        attach_policies(mut k, tid, inherited) ?? { fail Error { message: "cannot pin guest policies after exec" } }
+    }
+    forget_bindings(mut k.numa, tid)
+}
+
+priv fn worker_policies(w: SavedWorker) -> ThreadPolicies {
+    ThreadPolicies { numa: w.numa_policy, session: w.session_ring, schedule: w.schedule }
+}
+
+@derive(Copy)
+struct PolicyCounts {
+    schedules: u64 = 0
+    sessions: u64 = 0
+    threads: u64 = 0
+    spaces: u64 = 0
+}
+
+priv fn PolicyCounts.record(mut counts: PolicyCounts, p: ThreadPolicies) {
+    if p.numa.is_some() { counts.threads = counts.threads + 1 }
+    if p.session != 0 { counts.sessions = counts.sessions + 1 }
+    if p.schedule.is_some() { counts.schedules = counts.schedules + 1 }
+}
+
+priv fn save_policies(mut w: SavedWorker, mut counts: PolicyCounts, p: ThreadPolicies) {
+    w.numa_policy = p.numa
+    w.session_ring = p.session
+    w.schedule = p.schedule
+    counts.record(p)
+}
+
+// Stopped workers are the only authority for relating host task IDs to
+// saved IDs. Joining the three tables here avoids reopening /proc for
+// every task with a virtual scheduler setting.
+fn capture_family_policies(mut task: TaskImage, k: Kernel, init: i32, workers: Vec<StoppedWorker>, forks: Vec<StoppedWorker>)
+    -> ThreadPolicies needs { Linux } fails { Error } {
+    if !k.linux32 && k.numa.threads.is_empty() && k.numa.spaces.is_empty() && k.rings.members.is_empty() && k.schedules.is_empty() {
+        return ThreadPolicies {}
+    }
+    for p in k.numa.threads { ensure(!readable(p.pin, 0), "NUMA owner exited during checkpoint")? }
+    for p in k.rings.members { ensure(!readable(p.pin, 0), "session owner exited during checkpoint")? }
+    for p in k.schedules { ensure(!readable(p.pin, 0), "scheduler owner exited during checkpoint")? }
+    let counts = PolicyCounts {}
+    let leader = task_policies(k, init)
+    counts.record(leader)
+    task.schedule = leader.schedule
+    if k.linux32 { task.linux32 = task_domain32(init)? }
+    task.labels = saved_labels(k.numa, init)
+    for space in k.numa.spaces { if space.group == init { counts.spaces = 1 } }
+    let tids = Map.new<i32, i32>()
+    for worker in workers { tids.insert(worker.task.internal, worker.task.pid) }
+    for w in mut task.workers {
+        let pid = tids.lookup(w.tid) ?? { fail Error { message: "missing thread policy owner" } }
+        save_policies(mut w, mut counts, task_policies(k, pid))
+        if k.linux32 { w.linux32 = task_domain32(pid)? }
+    }
+    ensure(forks.len() == task.forks.len(), "missing child policy owners")?
+    for i in 0..forks.len() {
+        ensure(task.forks[i].process.tid == forks[i].task.internal, "misordered child policy owner")?
+        save_policies(mut task.forks[i].process, mut counts, task_policies(k, forks[i].task.pid))
+        if k.linux32 { task.forks[i].process.linux32 = task_domain32(forks[i].task.pid)? }
+        task.forks[i].labels = saved_labels(k.numa, forks[i].task.pid)
+        if !task.forks[i].bindings.is_empty() || !task.forks[i].labels.is_empty() { counts.spaces = counts.spaces + 1 }
+    }
+    ensure(counts.threads == k.numa.threads.len() && counts.spaces == k.numa.spaces.len() &&
+        counts.schedules == k.schedules.len() && counts.sessions == k.rings.members.len(), "unexpected guest policy owner")?
+    leader
+}
+
+fn resume_family_policies(mut k: Kernel, task: TaskImage, saved: KernelImage, init: i32, children: Vec<i32>)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let n = task.workers.len()
+    ensure(children.len() == n + task.forks.len(), "missing guest policy restore targets")?
+    let leader = ThreadPolicies { schedule: task.schedule, session: saved.session_ring }
+    if saved.numa_mode != k.numa.initial { leader.numa = .Some(saved.numa_mode) }
+    attach_policies(mut k, init, leader)?
+    install_bindings(mut k.numa, init, saved.bindings, task.labels)?
+    for i in 0..n { attach_policies(mut k, children[i], worker_policies(task.workers[i]))? }
+    for i in 0..task.forks.len() {
+        let pid = children[n + i]
+        attach_policies(mut k, pid, worker_policies(task.forks[i].process))?
+        install_bindings(mut k.numa, pid, task.forks[i].bindings, task.forks[i].labels)?
+    }
+}

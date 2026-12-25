@@ -1,0 +1,160 @@
+namespace bvisor
+
+// One line per registered adapter. The Linux controller uses INT_MAX
+// internally for unlimited. containerd represents "max" as UINT32_MAX.
+const RDMA_MAX: u64 = 0xffffffff
+const RDMA_ROWS: u64 = 64
+
+struct RdmaEntry {
+    device: str
+    handles: Option<u64> = .None
+    objects: Option<u64> = .None
+}
+
+priv fn rdma_count(value: u64) -> u64 fails { Error } {
+    ensure(value < 2147483647, "RDMA limit exceeds the finite controller range")?
+    value
+}
+
+priv fn add_rdma(mut entries: Vec<RdmaEntry>, entry: RdmaEntry) fails { Error } {
+    ensure(entries.len() < RDMA_ROWS && entry.device.len() < 64 && valid_id(entry.device), "invalid or excessive RDMA devices")?
+    ensure(entry.handles.is_some() || entry.objects.is_some(), "missing RDMA limit")?
+    for prior in entries { ensure(prior.device != entry.device, "duplicate RDMA device")? }
+    entries.push(entry.clone())
+}
+
+fn rdma_limits(mut entries: Vec<RdmaEntry>, doc: std.json.Cursor) fails { Error, std.json.Bad } {
+    let it = doc
+    while it.next_field()? is .Some(item) {
+        let key = std.text.from_utf8_slice(item.key_raw) ?? ""
+        let device = std.json.decode<str>("\"$key\"")?
+        let value = item.value
+        check_keys(value, ["hcaHandles", "hcaObjects"])?
+        let entry = RdmaEntry { device }
+        if value.opt_u64("hcaHandles")? is .Some(n) { entry.handles = .Some(rdma_count(n)?) }
+        if value.opt_u64("hcaObjects")? is .Some(n) { entry.objects = .Some(rdma_count(n)?) }
+        add_rdma(mut entries, entry)?
+    }
+}
+
+fn rdma_line(mut entries: Vec<RdmaEntry>, line: str, full: bool) fails { Error } {
+    let parts = line.split(" ")
+    ensure(parts.len() >= 2 && parts.len() <= 3, "invalid RDMA controller row")?
+    let entry = RdmaEntry { device: parts[0].clone() }
+    for i in 1..parts.len() {
+        let pair = parts[i].split("=")
+        ensure(pair.len() == 2 && !parts[i].ends_with("="), "invalid RDMA controller field")?
+        let n = if pair[1] == "max" { RDMA_MAX } else { rdma_count(number(pair[1])?)? }
+        match pair[0] {
+            "hca_handle" if entry.handles.is_none() => entry.handles = .Some(n),
+            "hca_object" if entry.objects.is_none() => entry.objects = .Some(n),
+            _ => fail Error { message: "duplicate or unknown RDMA field" },
+        }
+    }
+    ensure(!full || (entry.handles.is_some() && entry.objects.is_some()), "incomplete RDMA controller row")?
+    add_rdma(mut entries, entry)?
+}
+
+priv fn rdma_table(text: str) -> Vec<RdmaEntry> fails { Error } {
+    let entries = Vec.new<RdmaEntry>()
+    for line in text.lines() {
+        if !line.is_empty() { rdma_line(mut entries, line.trim(), true)? }
+    }
+    entries
+}
+
+priv fn rdma_value(n: u64) -> str { if n == RDMA_MAX { "max" } else { "$n" } }
+
+// Reading the whole table up front permits a missing device to fail
+// before a single limit changes. Rollback only writes requested fields.
+priv fn rdma_command(request: RdmaEntry, source: RdmaEntry) -> str fails { Error } {
+    let line = request.device.clone()
+    if request.handles.is_some() {
+        let n = source.handles ?? { fail Error { message: "missing RDMA handle count" } }
+        line.push(" hca_handle=${rdma_value(n)}")
+    }
+    if request.objects.is_some() {
+        let n = source.objects ?? { fail Error { message: "missing RDMA object count" } }
+        line.push(" hca_object=${rdma_value(n)}")
+    }
+    line
+}
+
+fn stage_rdma(dir: str, settings: Vec<RdmaEntry>, mut keys: Vec<str>, mut values: Vec<str>, mut previous: Vec<str>)
+    needs { Linux } fails { Error } {
+    if settings.is_empty() { return }
+    let old = rdma_table(controller_table(dir, "rdma.max")?)?
+    for entry in settings {
+        let before = for row in old {
+            if row.device == entry.device { break rdma_command(entry, row)? }
+        } else { fail Error { message: "RDMA device unavailable: ${entry.device}" } }
+        keys.push("rdma.max")
+        values.push(rdma_command(entry, entry)?)
+        previous.push(before)
+    }
+}
+
+priv fn rdma_records(mut out: std.bytes.Bytes, key: u64, rows: Vec<RdmaEntry>) {
+    for row in rows {
+        let record = std.bytes.Bytes.new()
+        embedded(mut record, 1, row.device)
+        scalar(mut record, 2, row.handles ?? 0)
+        scalar(mut record, 3, row.objects ?? 0)
+        embedded(mut out, key, record)
+    }
+}
+
+fn shim_rdma_stats(dir: str) -> std.bytes.Bytes needs { Linux } fails { Error } {
+    let result = std.bytes.Bytes.new()
+    rdma_records(mut result, 1, rdma_table(controller_table(dir, "rdma.current")?)?)
+    rdma_records(mut result, 2, rdma_table(controller_table(dir, "rdma.max")?)?)
+    result
+}
+
+test "RDMA limits require named adapters and disjoint typed and unified rows" {
+    let l = parse_limits(std.json.Cursor.new(r#"{"rdma":{"mlx5_0":{"hcaHandles":0},"mlx5_1":{"hcaObjects":4}},"unified":{"rdma.max":"rxe0 hca_object=max"}}"#))?
+    assert nonempty(l) && l.rdma.len() == 3
+    assert l.rdma[0].handles == .Some(0) && l.rdma[0].objects.is_none() && l.rdma[1].objects == .Some(4)
+    assert l.rdma[2].objects == .Some(RDMA_MAX)
+    for doc in [r#"{"rdma":{"dev":{}}}"#, r#"{"rdma":{"dev":{"hcaHandles":-1}}}"#,
+        r#"{"rdma":{"dev":{"hcaObjects":2147483647}}}"#, r#"{"rdma":{"dev name":{"hcaObjects":8}}}"#,
+        r#"{"rdma":{"dev":{"hcaHandles":2},"d\u0065v":{"hcaObjects":3}}}"#,
+        r#"{"rdma":{"mlx5_0":{"hcaHandles":2}},"unified":{"rdma.max":"mlx5_0 hca_object=1"}}"#,
+        r#"{"unified":{"rdma.max":"rxe0 hca_handle=2 hca_handle=3"}}"#,
+        r#"{"unified":{"rdma.max":"rxe0 hca_handle=2\nrxe1 hca_object=5"}}"#,
+        r#"{"unified":{"rdma.max":"rxe0 hca_handle=1="}}"#, r#"{"unified":{"rdma.max":"rxe0 hca_handle=10 extra=2"}}"#] {
+        let bad: Option<Limits> = try parse_limits(std.json.Cursor.new(doc))
+        assert bad.is_none()
+    }
+    assert (try rdma_table("mlx5_0 hca_handle=5\n")).is_err()
+    let rows = ""
+    for i in 0..65 { rows.push("dev$i hca_handle=max hca_object=max\n") }
+    assert (try rdma_table(rows)).is_err()
+}
+
+test "RDMA staging tracks only affected fields and emits containerd adapter rows" {
+    provide { Linux, std.sys.Host } {
+        let dir = "/tmp/bvisor-rdma-${Linux.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer discard_pid(dir)
+        defer discard_pid("$dir/rdma.current")
+        defer discard_pid("$dir/rdma.max")
+        std.sys.Fs.write_atomic("$dir/rdma.current", "mlx5_1 hca_handle=1 hca_object=2 \n")?
+        std.sys.Fs.write_atomic("$dir/rdma.max", "mlx5_1 hca_handle=max hca_object=100 \n")?
+        let l = parse_limits(std.json.Cursor.new(r#"{"rdma":{"mlx5_1":{"hcaHandles":5}}}"#))?
+        let keys = Vec.new<str>()
+        let values = Vec.new<str>()
+        let before = Vec.new<str>()
+        stage_rdma(dir, l.rdma, mut keys, mut values, mut before)?
+        assert keys.len() == 1 && keys[0] == "rdma.max"
+        assert values[0] == "mlx5_1 hca_handle=5" && before[0] == "mlx5_1 hca_handle=max"
+        let stats = rpc_message(shim_rdma_stats(dir)?)?
+        let current = rpc_message(stats.bytes(1)?)?
+        let limit = rpc_message(stats.bytes(2)?)?
+        assert current.string(1)? == "mlx5_1" && current.uint(2)? == 1 && current.uint(3)? == 2
+        assert limit.uint(2)? == RDMA_MAX && limit.uint(3)? == 100
+        let missing = parse_limits(std.json.Cursor.new(r#"{"rdma":{"mlx5_0":{"hcaHandles":0}}}"#))?
+        assert (try apply_limits(dir, missing)).is_err()
+        assert group_control(dir, "rdma.max")? == "mlx5_1 hca_handle=max hca_object=100 \n"
+    }
+}

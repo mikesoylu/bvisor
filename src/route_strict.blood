@@ -1,0 +1,148 @@
+namespace bvisor
+
+// NETLINK_GET_STRICT_CHK is local to the socket. These filters apply
+// only to records generated from the private, fixed interface list.
+@derive(Copy)
+struct RouteSelection {
+    index: u32 = 0
+    table: u32 = 0
+    protocol: u8 = 0
+    kind: u8 = 0
+    empty: bool = false
+    strict_dump: bool = false
+    filtered: bool = false
+}
+
+fn RouteSelection.flags(s: RouteSelection) -> u16 {
+    if s.filtered { 34 } else { 2 } // MULTI | DUMP_FILTERED
+}
+
+fn RouteSelection.includes(s: RouteSelection, row: RoutePrefix) -> bool {
+    if s.table != 0 && s.table != (if row.local { 255u32 } else { 254u32 }) { return false }
+    if s.kind != 0 && s.kind != (if row.local { 2u8 } else { 1u8 }) { return false }
+    s.protocol == 0 || s.protocol == (if row.width == 0 { 4u8 } else { 2u8 })
+}
+
+fn route_done(mut out: std.bytes.Bytes, flags: u16, seq: u32, port: u32, error: u32, extended: bool) {
+    let detail = extended && error == 22
+    let start = route_start(mut out, 3, if detail { flags | 512 } else { flags }, seq, port)
+    out.push_u32_le(if error == 0 { 0 } else { (0x100000000u64 - error.to_u64()).to_u32() })
+    if detail { route_attr(mut out, 1, b"Invalid dump request\0") }
+    route_end(mut out, start)
+}
+
+priv fn strict_check(ok: bool) fails { std.os.Errno } {
+    if !ok { fail std.os.Errno { code: 22 } }
+}
+
+priv fn strict_index(links: Vec<RouteLink>, index: u32) fails { std.os.Errno } {
+    for link in links { if link.index == index { return } }
+    fail std.os.Errno { code: 19 }
+}
+
+priv fn strict_route_header(msg: [u8], dump: bool, mut s: RouteSelection) fails { std.os.Errno } {
+    let flags = std.bytes.load_u32_le(msg, 24)
+    if dump {
+        strict_check(msg[17] == 0 && msg[18] == 0 && msg[19] == 0 && msg[22] == 0 && (flags & 0xa00) == flags)?
+        s.empty = (flags & 0x200) != 0
+        s.table = msg[20].to_u32()
+        s.protocol = msg[21]
+        s.kind = msg[23]
+        return
+    }
+    let width = if msg[16] == 2 { 32u8 } else { 128u8 }
+    let allowed = if msg[16] == 2 { 0x3100u32 } else { 0x2000u32 }
+    strict_check((msg[17] == 0 || msg[17] == width) && (msg[18] == 0 || msg[18] == width) &&
+        std.bytes.load_u32_le(msg, 20) == 0 && (flags & allowed) == flags)?
+}
+
+priv fn lookup_field(msg: [u8], attr: u16, size: u64) -> bool {
+    match attr {
+        1 | 2 => msg[16 + attr.to_u64()] != 0 && size == (if msg[16] == 2 { 4u64 } else { 16u64 }),
+        4 | 16 | 25 => size == 4, // OIF, MARK, UID
+        27 => size == 1, // IP_PROTO
+        28 | 29 => size == 2, // SPORT, DPORT
+        _ => false,
+    }
+}
+
+fn strict_route(links: Vec<RouteLink>, msg: [u8], kind: u16, dump: bool, mut s: RouteSelection)
+    fails { std.os.Errno } {
+    let start = match kind {
+        18 => 32u64,
+        22 => 24u64,
+        _ => 28u64,
+    }
+    strict_check(msg.len() >= start)?
+    let index = std.bytes.load_u32_le(msg, 20)
+    let last = if start == 24 { 0u32 } else { std.bytes.load_u32_le(msg, 24) }
+    if kind != 26 { strict_check(std.bytes.load_u32_le(msg, 16) <= 255)? }
+    match kind {
+        18 => strict_check((!dump || index == 0) && std.bytes.load_u64_le(msg, 24) == 0)?,
+        22 => {
+            if index != 0 {
+                s.index = index
+                s.filtered = true
+                strict_index(links, index)?
+            }
+        },
+        26 => strict_route_header(msg, dump, mut s)?,
+        34 => strict_check(index == 0 && last == 0)?,
+        94 => {}, // route_stats checks index and group mask.
+        _ => fail std.os.Errno { code: 95 },
+    }
+    let pos = start
+    let seen = Set.new<u16>()
+    while pos < msg.len() {
+        strict_check(msg.len() - pos >= 4)?
+        let size = std.bytes.load_u16_le(msg, pos).to_u64()
+        let tag = std.bytes.load_u16_le(msg, pos + 2)
+        let attr = if kind == 18 && dump && tag == 0x8012 { 18u16 } else { tag }
+        strict_check(size >= 4 && size <= msg.len() - pos && !seen.contains(attr))?
+        seen.insert(attr)
+        if kind == 18 {
+            strict_check((attr == 29 && size == 8) || (!dump && attr == 3 && size > 4 && size <= 20) ||
+                (dump && (attr == 10 || attr == 18)))?
+        } else if kind == 26 && dump {
+            strict_check((attr == 4 || attr == 15) && size == 8)?
+            let value = std.bytes.load_u32_le(msg, pos + 4)
+            if attr == 15 { s.table = value }
+            else { strict_index(links, value)?; s.index = value }
+        } else if kind == 26 {
+            strict_check(lookup_field(msg, attr, size - 4))?
+        } else { fail std.os.Errno { code: 22 } }
+        pos = pos + ((size + 3) / 4) * 4
+    }
+    if kind == 26 && dump {
+        s.filtered = s.index != 0 || s.table != 0 || s.protocol != 0 || s.kind != 0 || last != 0
+        if s.table != 0 && s.table != 253 && s.table != 254 && s.table != 255 {
+            fail std.os.Errno { code: 2 }
+        }
+    }
+}
+
+test "strict route dumps validate lengths and limit the selected table, protocol and device" {
+    let links: Vec<RouteLink> = [RouteLink { index: 1, mtu: 65536, hardware: 772, flags: 9, local: true, ipv6: true }]
+    let message = std.bytes.Bytes.zeroed(36)
+    message.set(16, 2)
+    message.set(20, 255)
+    message.set(21, 2)
+    message.put_u16_le(28, 8)
+    message.put_u16_le(30, 4)
+    message.put_u32_le(32, 1)
+    let s = RouteSelection {}
+    for end in 0..36 {
+        if end == 28 { continue }
+        assert (try strict_route(links, message.view_range(0, end), 26, true, mut s)).is_err()
+    }
+    strict_route(links, message, 26, true, mut s)?
+    assert s.flags() == 34 && s.index == 1 && s.table == 255
+    let row = RoutePrefix { link: links[0], family: 2, width: 8, local: true }
+    assert s.includes(row)
+    row.local = false
+    assert !s.includes(row)
+    message.put_u32_le(32, 2)
+    assert (try strict_route(links, message, 26, true, mut s)).is_err()
+    message.put_u16_le(30, 0xffff)
+    assert (try strict_route(links, message, 26, true, mut s)).is_err()
+}

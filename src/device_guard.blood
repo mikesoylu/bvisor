@@ -1,0 +1,211 @@
+namespace bvisor
+
+// A fixed cgroup v2 device program. The OCI mask selects the
+// permitted opens. It cannot supply instructions, arbitrary device
+// numbers or helpers.
+// bpf_cgroup_dev_ctx starts with access_type, major and minor (u32).
+priv fn dev_insn(mut code: std.bytes.Bytes, op: u8, regs: u8, off: u16, imm: u32) {
+    code.push_byte(op)
+    code.push_byte(regs)
+    code.push_u16_le(off)
+    code.push_u32_le(imm)
+}
+
+priv fn device_program(access: u32) -> std.bytes.Bytes {
+    let code = std.bytes.Bytes.new()
+    dev_insn(mut code, 0xb7, 0, 0, 0) // r0 = deny
+    if access != 0 {
+        dev_insn(mut code, 0x61, 0x14, 0, 0) // r4 = ctx->access_type
+        // Only character devices opened for read, write or both.
+        dev_insn(mut code, 0x15, 4, 3, 0x20002)
+        dev_insn(mut code, 0x15, 4, 2, 0x40002)
+        dev_insn(mut code, 0x15, 4, 1, 0x60002)
+        dev_insn(mut code, 0x95, 0, 0, 0)
+        dev_insn(mut code, 0x61, 0x12, 4, 0) // r2 = ctx->major
+        dev_insn(mut code, 0x61, 0x13, 8, 0) // r3 = ctx->minor
+        let ids = default_device_ids()
+        let read = read_devices(access)
+        let write = write_devices(access)
+        for i in 0..8 {
+            let bit = 1u32 << i.to_u32()
+            if (access & bit) == 0 { continue }
+            // A one-way grant requires the exact access type. Combined
+            // opens are valid only when the caller has both grants.
+            let only = if (read & bit) == 0 { 0x40002u32 } else if (write & bit) == 0 { 0x20002u32 } else { 0u32 }
+            let skip = if only == 0 { 2u16 } else { 3u16 }
+            if i == 7 {
+                dev_insn(mut code, 0x55, 2, skip, 136) // private devpts slaves
+            } else {
+                dev_insn(mut code, 0x55, 2, skip + 1, ids[i].0)
+                dev_insn(mut code, 0x55, 3, skip, ids[i].1)
+            }
+            if only != 0 { dev_insn(mut code, 0x55, 4, 2, only) }
+            dev_insn(mut code, 0xb7, 0, 0, 1)
+            dev_insn(mut code, 0x95, 0, 0, 0)
+        }
+    }
+    dev_insn(mut code, 0x95, 0, 0, 0)
+    code
+}
+
+const DEVICE_HOOK: u32 = 6 // BPF_CGROUP_DEVICE
+
+priv fn device_call(command: i64, mut attr: std.bytes.Bytes) -> i32 needs { Linux } fails { std.os.Errno } {
+    let n = attr.len()
+    Linux.device_bpf(321, command, mut attr.slice_mut(0, n), n)?.to_i32()
+}
+
+priv fn load_device_program(access: u32) -> i32 needs { Linux } fails { std.os.Errno } {
+    let program = device_program(access)
+    let insns = copy_in(program.view_of())?
+    defer Linux.free(insns)
+    let attr = std.bytes.Bytes.zeroed(72)
+    attr.put_u32_le(0, 15) // BPF_PROG_TYPE_CGROUP_DEVICE
+    attr.put_u32_le(4, (program.len() / 8).to_u32())
+    attr.put_u64_le(8, insns)
+    attr.put_u64_le(16, c"".as_ptr())
+    attr.put_u32_le(68, DEVICE_HOOK)
+    device_call(5, mut attr)? // BPF_PROG_LOAD
+}
+
+priv fn device_chain(dir: i32) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    let ids = checked_alloc(1024)?
+    defer Linux.free(ids)
+    let query = std.bytes.Bytes.zeroed(32)
+    query.put_u32_le(0, dir.to_u32())
+    query.put_u32_le(4, DEVICE_HOOK)
+    query.put_u32_le(8, 1) // BPF_F_QUERY_EFFECTIVE, including ancestors
+    query.put_u64_le(16, ids)
+    query.put_u32_le(24, 256)
+    let _ = device_call(16, mut query)? // BPF_PROG_QUERY
+    let count = std.bytes.load_u32_le(query, 24).to_u64()
+    if count > 256 { fail std.os.Errno { code: 7 } }
+    let n = count * 4
+    let out = std.bytes.Bytes.zeroed(n)
+    if n != 0 { let _ = Linux.get(mut out.slice_mut(0, n), ids, n) }
+    out
+}
+
+// The fresh leaf contributes one program ahead of any parent programs.
+// In particular, reject a hierarchy in which our attachment would
+// suppress an ancestor's BPF_F_ALLOW_OVERRIDE rule.
+priv fn keeps_device_chain(before: [u8], after: [u8]) -> bool {
+    after.len() == before.len() + 4 && std.bytes.load_u32_le(after, 0) != 0 &&
+        after[4..after.len()] == before
+}
+
+struct DeviceGuard {
+    dir: i32 = -1
+    warning: str = ""
+}
+
+fn DeviceGuard.release(guard: DeviceGuard) needs { Linux } {
+    close(guard.dir)
+}
+
+// All fallible operations that may be skipped in best-effort mode
+// precede attachment. The kernel releases the program with the fresh
+// leaf, including when the supervisor dies before its guests.
+priv fn attach_device_guard(group: str, access: u32, mut before: std.bytes.Bytes)
+    -> DeviceGuard needs { Linux } fails { std.os.Errno } {
+    if group.is_empty() { fail std.os.Errno { code: 19 } }
+    let dir = Linux.anchored(437, -100, "$group\0", [0x90000, 0, 6], 24)?.to_i32()
+    errdefer close(dir)
+    if fs_type(dir)? != 0x63677270 { fail std.os.Errno { code: 19 } }
+    before = device_chain(dir)?
+    if before.len() == 1024 { fail std.os.Errno { code: 7 } }
+    let program = load_device_program(access)?
+    defer close(program)
+    let attach = std.bytes.Bytes.zeroed(16)
+    attach.put_u32_le(0, dir.to_u32())
+    attach.put_u32_le(4, program.to_u32())
+    attach.put_u32_le(8, DEVICE_HOOK)
+    attach.put_u32_le(12, 2) // BPF_F_ALLOW_MULTI
+    let _ = device_call(8, mut attach)? // BPF_PROG_ATTACH
+    DeviceGuard { dir }
+}
+
+fn protect_devices(policy: str, group: str, access: u32) -> DeviceGuard
+    needs { Linux } fails { Error, std.os.Errno } {
+    ensure(valid_device_access(access), "invalid device permissions")?
+    ensure(access <= 255 || policy == "enforce", "separate device permissions require --device-cgroup=enforce")?
+    if policy == "skip" { return DeviceGuard {} }
+    let before = std.bytes.Bytes.new()
+    let guard = try { attach_device_guard(group, access, mut before)? } catch {
+        std.os.Errno { code } => {
+            let warning = "could not attach guest cgroup device filter (errno $code)"
+            if policy == "best-effort" { return DeviceGuard { warning } }
+            fail Error { message: warning }
+        },
+    }
+    errdefer guard.release()
+    let after = device_chain(guard.dir)?
+    ensure(keeps_device_chain(before.view_of(), after.view_of()), "guest device filter would change inherited rules")?
+    guard
+}
+
+fn enter_guest_group(group: str, dir: i32) needs { Linux } fails { std.os.Errno } {
+    if dir < 0 {
+        if !group.is_empty() { write_file("$group/cgroup.procs", "0")? }
+        return
+    }
+    // Use the same open directory on every launch and exec.
+    let member = Linux.openat(dir, c"cgroup.procs", 1 | NOFOLLOW | CLOEXEC, 0)?
+    defer close(member)
+    write_all(member, "0")?
+}
+
+// Execute only the fixed set of instructions emitted above, for unit tests
+// on machines where the runtime cannot attach a kernel BPF program.
+priv fn device_decision(code: [u8], kind: u32, major: u32, minor: u32) -> bool {
+    let regs = [0u32, 0, 0, 0, 0]
+    let at = 0u64
+    while at + 8 <= code.len() {
+        let op = code[at]
+        let dst = (code[at + 1] & 15).to_u64()
+        let off = std.bytes.load_u16_le(code, at + 2).to_u64()
+        let imm = std.bytes.load_u32_le(code, at + 4)
+        at = at + 8
+        if op == 0x61 {
+            assert (code[at - 7] >> 4) == 1 && (off == 0 || off == 4 || off == 8)
+            regs[dst] = if off == 0 { kind } else if off == 4 { major } else { minor }
+        } else if op == 0xb7 { regs[dst] = imm }
+        else if op == 0x95 { return regs[0] == 1 }
+        else {
+            assert op == 0x15 || op == 0x55
+            if (op == 0x15) == (regs[dst] == imm) { at = at + 8 * off }
+        }
+    }
+    assert false
+    false
+}
+
+test "device filters allow only selected standard character opens" {
+    let ids = default_device_ids()
+    for mask in [0u32, 1, 2, 4, 8, 16, 32, 63, 192, 255, pack_device_access(255, 0),
+        pack_device_access(0, 255), pack_device_access(219, 38), pack_device_access(37, 220)] {
+        let code = device_program(mask)
+        for op in [0u32, 1, 2, 3, 4, 5, 6, 7, 8] {
+            let open = op == 2 || op == 4 || op == 6
+            let grants = if op == 2 { read_devices(mask) } else if op == 4 { write_devices(mask) }
+                else { read_devices(mask) & write_devices(mask) }
+            let kind = (op << 16) | 2
+            for i in 0..ids.len() {
+                let allowed = open && (grants & (1u32 << i.to_u32())) != 0
+                assert device_decision(code.view_of(), kind, ids[i].0, ids[i].1) == allowed
+                assert !device_decision(code.view_of(), (op << 16) | 1, ids[i].0, ids[i].1)
+            }
+            assert device_decision(code.view_of(), kind, 136, 128) == (open && (grants & 128) != 0)
+            assert !device_decision(code.view_of(), kind, 5, 1)
+            assert !device_decision(code.view_of(), kind, 1, 11)
+            assert !device_decision(code.view_of(), kind, 10, 200)
+        }
+    }
+}
+
+test "guest device policy preserves the effective parent chain" {
+    let parent = [9u8, 0, 0, 0, 7, 0, 0, 0]
+    assert keeps_device_chain(parent, [1u8, 0, 0, 0, 9, 0, 0, 0, 7, 0, 0, 0])
+    assert !keeps_device_chain(parent, [1u8, 0, 0, 0, 7, 0, 0, 0])
+    assert !keeps_device_chain(parent, [1u8, 0, 0, 0, 8, 0, 0, 0, 7, 0, 0, 0])
+}

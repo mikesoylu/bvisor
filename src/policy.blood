@@ -1,0 +1,414 @@
+namespace bvisor
+
+@derive(std.Json)
+struct Argument {
+    index: u64
+    value: u64
+    valueTwo: u64 = 0
+    op: str
+}
+@derive(std.Json)
+struct Syscall {
+    names: Vec<str>
+    action: str
+    errnoRet: u32 = 1
+    args: Vec<Argument> = []
+}
+@derive(std.Json)
+struct Profile {
+    defaultAction: str
+    defaultErrnoRet: u32 = 1
+    architectures: Vec<str> = []
+    flags: Vec<str> = []
+    listenerPath: str = ""
+    listenerMetadata: str = ""
+    syscalls: Vec<Syscall> = []
+}
+@derive(std.Json, Copy)
+struct Mapping { containerID: u32, hostID: u32, size: u32 }
+@derive(std.Json)
+struct Platform {
+    device_access: u32 = 255
+    devices: Vec<GuestDevice> = []
+    cgroupsPath: str = ""
+    rootfsPropagation: str = "private"
+    seccomp: Option<Profile> = .None
+    maskedPaths: Vec<str> = []
+    readonlyPaths: Vec<str> = []
+    uidMappings: Vec<Mapping> = []
+    gidMappings: Vec<Mapping> = []
+    sysctl: Map<str, str> = Map.new<str, str>()
+    memoryPolicy: Option<MemoryPolicy> = .None
+    personality: Option<Personality> = .None
+    timeOffsets: Map<str, TimeOffset> = Map.new<str, TimeOffset>()
+    private_time: bool = false
+    sandbox_pid: i32 = 0
+    cni_handle: str = ""
+}
+
+fn mapping_allowed(maps: Vec<Mapping>, host: u32, guest: u32) -> bool {
+    maps.is_empty() || (maps.len() == 1 && maps[0].size == 1 && maps[0].containerID == guest && maps[0].hostID == host)
+}
+
+fn network_control(key: str) -> bool {
+    match key {
+        "net.ipv4.ip_unprivileged_port_start" | "net.ipv4.ping_group_range" | "net.ipv4.ip_forward" |
+        "net.ipv4.ip_local_port_range" | "net.ipv4.ip_local_reserved_ports" | "net.ipv4.ip_default_ttl" |
+        "net.ipv4.tcp_keepalive_time" | "net.ipv4.tcp_keepalive_intvl" | "net.ipv4.tcp_keepalive_probes" |
+        "net.ipv4.tcp_fin_timeout" | "net.ipv4.tcp_syncookies" |
+        "net.ipv4.tcp_rmem" | "net.ipv4.tcp_wmem" | "net.ipv4.tcp_notsent_lowat" |
+        "net.ipv4.tcp_slow_start_after_idle" |
+        "net.ipv6.conf.all.disable_ipv6" | "net.ipv6.conf.default.disable_ipv6" | "net.core.somaxconn" => true,
+        _ => false,
+    }
+}
+
+fn validate_platform(p: Platform) fails { Error } {
+    match p.rootfsPropagation {
+        "private" | "rprivate" | "shared" | "unbindable" => {},
+        _ => fail Error { message: "unsupported rootfs propagation: ${p.rootfsPropagation}" },
+    }
+    for path in p.maskedPaths { ensure(absolute(path) && std.path.normalize(path) != "/", "invalid masked path")? }
+    for path in p.readonlyPaths { ensure(absolute(path) && std.path.normalize(path) != "/", "invalid readonly path")? }
+    validate_sysctls(p.sysctl)?
+    let _ = launch_policy(p.memoryPolicy)?
+}
+
+fn action(name: str, error: u32) -> u32 fails { Error } {
+    match name {
+        "SCMP_ACT_ALLOW" => ALLOW,
+        "SCMP_ACT_KILL_PROCESS" => 0x80000000,
+        "SCMP_ACT_KILL" | "SCMP_ACT_KILL_THREAD" => 0,
+        "SCMP_ACT_TRAP" => 0x30000,
+        "SCMP_ACT_LOG" => 0x7ffc0000,
+        "SCMP_ACT_ERRNO" => {
+            ensure(error > 0 && error <= 4095, "invalid seccomp errno")?
+            0x50000 | error
+        },
+        _ => fail Error { message: "unsupported seccomp action $name" },
+    }
+}
+
+// On mismatch branch past the return action to the syscall-number reload.
+// Unsigned 64-bit comparisons first compare the high words. The low words
+// matter only when the high words match.
+fn predicate(mut code: std.bytes.Bytes, a: Argument, skip: u8) fails { Error } {
+    ensure(a.index < 6, "invalid syscall argument index")?
+    let base = 16u32 + 8 * a.index.to_u32()
+    let hi = (a.value >> 32).to_u32()
+    let lo = (a.value & 0xffffffff).to_u32()
+    insn(mut code, 0x20, 0, 0, base + 4)
+    match a.op {
+        "SCMP_CMP_EQ" | "SCMP_CMP_NE" => {
+            let neg = a.op == "SCMP_CMP_NE"
+            insn(mut code, 0x15, 0, if neg { 2 } else { skip + 2 }, hi)
+            insn(mut code, 0x20, 0, 0, base)
+            insn(mut code, 0x15, if neg { skip } else { 0 }, if neg { 0 } else { skip }, lo)
+        },
+        "SCMP_CMP_MASKED_EQ" => {
+            insn(mut code, 0x54, 0, 0, hi)
+            insn(mut code, 0x15, 0, skip + 3, (a.valueTwo >> 32).to_u32())
+            insn(mut code, 0x20, 0, 0, base)
+            insn(mut code, 0x54, 0, 0, lo)
+            insn(mut code, 0x15, 0, skip, (a.valueTwo & 0xffffffff).to_u32())
+        },
+        "SCMP_CMP_LT" | "SCMP_CMP_LE" | "SCMP_CMP_GT" | "SCMP_CMP_GE" => {
+            let less = a.op == "SCMP_CMP_LT" || a.op == "SCMP_CMP_LE"
+            insn(mut code, 0x15, 1, 0, hi)
+            insn(mut code, 0x25, if less { skip + 2 } else { 2 }, if less { 2 } else { skip + 2 }, hi)
+            insn(mut code, 0x20, 0, 0, base)
+            let opcode = if a.op == "SCMP_CMP_GE" || a.op == "SCMP_CMP_LT" { 0x35u16 } else { 0x25u16 }
+            insn(mut code, opcode, if less { skip } else { 0 }, if less { 0 } else { skip }, lo)
+        },
+        _ => fail Error { message: "unsupported seccomp comparison: ${a.op}" },
+    }
+}
+
+// Some mixed x86 allowlists also name i386-only entries, including
+// legacy socketcall operations. There is no matching amd64 number.
+// Never discard an untranslatable restriction from the profile.
+fn compat_permission(name: str) -> bool {
+    match name {
+        "_llseek" | "_newselect" | "chown32" | "fadvise64_64" | "fchown32" | "fcntl64" |
+        "fstat64" | "fstatat64" | "fstatfs64" | "ftruncate64" | "getegid32" | "geteuid32" |
+        "getgid32" | "getgroups32" | "getresgid32" | "getresuid32" | "getuid32" | "ipc" |
+        "lchown32" | "lstat64" | "mmap2" | "recv" | "send" | "sendfile64" | "setfsgid32" |
+        "setfsuid32" | "setgid32" | "setgroups32" | "setregid32" | "setresgid32" | "setresuid32" |
+        "setreuid32" | "setuid32" | "sigreturn" | "socketcall" | "stat64" | "statfs64" |
+        "truncate64" | "ugetrlimit" | "waitpid" | "sigprocmask" |
+        // Docker also includes the i386 time64 calls. None of these
+        // grant access to their native x86-64 counterparts.
+        "clock_adjtime64" | "clock_getres_time64" | "clock_gettime64" | "clock_nanosleep_time64" |
+        "futex_time64" | "io_pgetevents_time64" | "mq_timedreceive_time64" | "mq_timedsend_time64" |
+        "ppoll_time64" | "pselect6_time64" | "recvmmsg_time64" | "rt_sigtimedwait_time64" |
+        "sched_rr_get_interval_time64" | "semtimedop_time64" | "timer_gettime64" | "timer_settime64" |
+        "timerfd_gettime64" | "timerfd_settime64" | "utimensat_time64" => true,
+        _ => false,
+    }
+}
+
+// Compile once per container. Every launch and exec inherits both programs.
+struct GuestFilters {
+    base: std.bytes.Bytes = std.bytes.Bytes.new()
+    extra: std.bytes.Bytes = std.bytes.Bytes.new()
+    install_flags: Option<u32> = .None
+}
+
+priv fn seccomp_flags(names: Vec<str>) -> u32 fails { Error } {
+    let flags = 0u32
+    for name in names {
+        let bit = match name {
+            "SECCOMP_FILTER_FLAG_TSYNC" => 1u32,
+            "SECCOMP_FILTER_FLAG_LOG" => 2u32,
+            "SECCOMP_FILTER_FLAG_SPEC_ALLOW" => fail Error { message: "cannot disable speculative store bypass mitigation" },
+            _ => fail Error { message: "unsupported seccomp filter flag $name" },
+        }
+        ensure((flags & bit) == 0, "duplicate seccomp filter flag $name")?
+        flags = flags | bit
+    }
+    flags
+}
+
+// All syscall names in one OCI rule have the same action and argument
+// tests. Share that block, coalescing only consecutive native numbers.
+// Preserve rule order across different actions or predicates.
+priv fn profile_select(mut code: std.bytes.Bytes, mut ids: Vec<u32>, block: [u8], reload: bool) fails { Error } {
+    ensure(block.len() > 0 && block.len() % 8 == 0 && block.len() / 8 <= 253, "invalid OCI predicate block")?
+    ids.sort()
+    let runs = Vec.new<(u32, u32)>()
+    for nr in ids {
+        if !runs.is_empty() {
+            let last = runs.len() - 1
+            if nr == runs[last].1 { continue }
+            if nr == runs[last].1 + 1 {
+                runs[last].1 = nr
+                continue
+            }
+        }
+        runs.push((nr, nr))
+    }
+    // A classic BPF conditional jump has two unsigned byte offsets.
+    // Keep every selector at most 255 instructions from its block.
+    let first = 0u64
+    while first < runs.len() {
+        let end = first
+        let width = 0u64
+        while end < runs.len() {
+            let slots = if runs[end].0 == runs[end].1 { 1u64 } else { 2u64 }
+            if width + slots > 256 { break }
+            width = width + slots
+            end = end + 1
+        }
+        for i in first..end {
+            // A number mismatch never overwrote the accumulator, so it
+            // can skip both the predicates and the syscall reload.
+            let skip = if i + 1 == end { (block.len() / 8).to_u8() + (if reload { 1u8 } else { 0u8 }) } else { 0u8 }
+            let row = runs[i]
+            if row.0 == row.1 {
+                width = width - 1
+                insn(mut code, 0x15, width.to_u8(), skip, row.0)
+            } else {
+                width = width - 2
+                insn(mut code, 0x35, 0, skip + 1, row.0)
+                insn(mut code, 0x25, skip, width.to_u8(), row.1)
+            }
+        }
+        code.push_bytes(block)
+        if reload { insn(mut code, 0x20, 0, 0, 0) }
+        // Reserve one instruction for the default action.
+        ensure(code.len() < 4096 * 8, "seccomp program exceeds Linux instruction limit")?
+        first = end
+    }
+}
+
+fn compile_profile(profile: Option<Profile>) -> GuestFilters fails { Error } {
+    let .Some(p) = profile else { return GuestFilters {} }
+    ensure(p.listenerPath.is_empty() && p.listenerMetadata.is_empty(), "seccomp listeners are not supported")?
+    let flags = seccomp_flags(p.flags)?
+    // The mandatory filter kills other audit architectures and has no
+    // allow or notify verdicts for x32 syscall numbers. The extra filter
+    // must cover the native ABI and cannot switch either facility on.
+    ensure(p.architectures.is_empty() || p.architectures.contains("SCMP_ARCH_X86_64"),
+        "seccomp profile lacks the x86-64 architecture")?
+    for arch in p.architectures {
+        ensure(arch == "SCMP_ARCH_X86_64" || arch == "SCMP_ARCH_X86" || arch == "SCMP_ARCH_X32",
+            "unsupported seccomp architecture $arch")?
+    }
+    let compat = p.architectures.contains("SCMP_ARCH_X86")
+    let table = syscall_table()
+    let numbers = Map.new<str, u32>()
+    for i in 0..table.len() {
+        if !table[i].is_empty() { numbers.insert(table[i].clone(), i.to_u32()) }
+    }
+    let code = std.bytes.Bytes.new()
+    // Deny SET_MODE_FILTER for every workload, regardless of the OCI
+    // default action. Linux interprets the operation as an unsigned int.
+    insn(mut code, 0x20, 0, 0, 0)
+    insn(mut code, 0x15, 0, 3, 317)
+    insn(mut code, 0x20, 0, 0, 16)
+    rule(mut code, 1, EPERM)
+    insn(mut code, 0x20, 0, 0, 0)
+    for sc in p.syscalls {
+        let act = action(sc.action, sc.errnoRet)?
+        let block = std.bytes.Bytes.new()
+        ret(mut block, act)
+        ensure(sc.args.len() <= 32, "too many seccomp predicates")?
+        let i = sc.args.len()
+        while i > 0 {
+            i = i - 1
+            let prefix = std.bytes.Bytes.new()
+            predicate(mut prefix, sc.args[i], (block.len() / 8).to_u8())?
+            prefix.push_bytes(block)
+            block = prefix
+        }
+        let ids = Vec.new<u32>()
+        for name in sc.names {
+            let .Some(nr) = numbers.lookup(name) else {
+                if compat && act == ALLOW && compat_permission(name) { continue }
+                fail Error { message: "unknown syscall $name" }
+            }
+            ids.push(nr)
+        }
+        profile_select(mut code, mut ids, block, !sc.args.is_empty())?
+    }
+    ret(mut code, action(p.defaultAction, p.defaultErrnoRet)?)
+    GuestFilters { extra: code, install_flags: .Some(flags) }
+}
+
+// Stack the OCI policy last. Linux combines both filters using the most
+// restrictive action, so profiles cannot weaken the runtime filter.
+fn apply_profile(filters: GuestFilters) needs { Linux } fails { Error, std.os.Errno } {
+    let .Some(flags) = filters.install_flags else { return }
+    let ptr = copy_in(filters.extra)?
+    defer Linux.free(ptr)
+    let rc = Linux.seccomp(317, 1, flags.to_i64(), [filters.extra.len() / 8, ptr])?
+    // TSYNC can return a positive TID on failure.
+    ensure(rc == 0, "could not synchronize seccomp filters")?
+}
+
+test "OCI selectors share predicates across names and preserve holes and later rules" {
+    let data = std.bytes.Bytes.zeroed(64)
+    let names = syscall_table()
+    let nr = 0u64
+    let allowed = Vec.new<str>()
+    let selected = Set.new<u64>()
+    for name in names {
+        if !name.is_empty() && nr % 3 != 0 {
+            allowed.push(name.clone())
+            allowed.push(name.clone())
+            selected.insert(nr)
+        }
+        nr = nr + 1
+    }
+    let args = Vec.new<Argument>()
+    for i in 0..32 {
+        args.push(Argument { index: i % 6, value: 255, valueTwo: 19, op: "SCMP_CMP_MASKED_EQ" })
+    }
+    let p = Profile { defaultAction: "SCMP_ACT_ERRNO", defaultErrnoRet: 3, syscalls: [
+        Syscall { names: allowed, action: "SCMP_ACT_ERRNO", errnoRet: 11, args },
+        Syscall { names: ["getuid", "write", "read"], action: "SCMP_ACT_ALLOW" }
+    ] }
+    let program = compile_profile(.Some(p))?.extra
+    assert program.len() <= 1024 * 8
+    for pass in [false, true] {
+        for i in 0..6 { data.put_u64_le(16 + i * 8, 19) }
+        if !pass { data.put_u64_le(16 + 5 * 8, 18) }
+        for i in 0..(names.len() + 5) {
+            data.put_u32_le(0, i.to_u32())
+            let expected = if pass && selected.contains(i) { 0x5000bu32 }
+                else if i == 0 || i == 1 || i == 102 { ALLOW } else { 0x50003u32 }
+            assert evaluate(program, data)? == expected
+        }
+    }
+}
+
+test "OCI selector jumps at byte boundaries preserve the entire action" {
+    for size in [254u64, 255u64, 256u64, 257u64, 512u64] {
+        let ids = Vec.new<u32>()
+        for i in 0..size { ids.push((i * 2).to_u32()) }
+        let code = std.bytes.Bytes.new()
+        insn(mut code, 0x20, 0, 0, 0)
+        let block = std.bytes.Bytes.new()
+        ret(mut block, EPERM)
+        profile_select(mut code, mut ids, block, false)?
+        ret(mut code, ALLOW)
+        let data = std.bytes.Bytes.zeroed(64)
+        for i in 0..(size * 2 + 2) {
+            data.put_u32_le(0, i.to_u32())
+            assert evaluate(code, data)? == if i % 2 == 0 && i < size * 2 { EPERM } else { ALLOW }
+        }
+    }
+}
+
+test "seccomp compiles names and validates the whole profile" {
+    let p = std.json.decode<Platform>(r#"{"seccomp":{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["getuid"],"action":"SCMP_ACT_ERRNO","errnoRet":13}]}}"#)?
+    let filters = compile_profile(p.seccomp)?
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(0, 102)
+    assert evaluate(filters.extra, data)? == 0x5000d
+    assert filters.extra.len() == 72
+}
+
+test "only the launch stub can install the exact optional workload filter" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    let log = "SECCOMP_FILTER_FLAG_LOG"
+    let sync = "SECCOMP_FILTER_FLAG_TSYNC"
+    for mask in 0..4 {
+        let p = Profile { defaultAction: "SCMP_ACT_ALLOW" }
+        if (mask & 2) != 0 { p.flags.push(log.clone()) }
+        if (mask & 1) != 0 { p.flags.push(sync.clone()) }
+        let filters = compile_profile(.Some(p))?
+        let program = workload_filter(FilterConfig { install_flags: filters.install_flags })
+        data.put_u32_le(0, 317)
+        for op in 0..5 {
+            data.put_u64_le(16, op)
+            for flags in 0..16 {
+                data.put_u64_le(24, flags)
+                let setup = op == 1 && flags == mask
+                let query = op == 2 || op == 3
+                assert evaluate(program, data)? == if query || setup { ALLOW } else { EPERM }
+                assert evaluate(filters.extra, data)? == if op == 1 { EPERM } else { ALLOW }
+            }
+        }
+        data.put_u64_le(16, 1)
+        data.put_u64_le(24, mask | 0x100000000)
+        assert evaluate(program, data)? == EPERM
+        data.put_u64_le(24, mask)
+        data.put_u64_le(16, 0x100000001)
+        assert evaluate(program, data)? == EPERM && evaluate(filters.extra, data)? == EPERM
+        data.put_u64_le(16, 22)
+        data.put_u32_le(0, 157)
+        assert evaluate(program, data)? == EPERM
+    }
+    assert (try seccomp_flags([log.clone(), log.clone()])).is_err()
+    assert (try seccomp_flags(["SECCOMP_FILTER_FLAG_SPEC_ALLOW"])).is_err()
+    assert (try seccomp_flags(["SECCOMP_FILTER_FLAG_NEW_LISTENER"])).is_err()
+}
+
+test "mixed x86 profiles retain native predicates and cannot enable compat execution" {
+    let p = std.json.decode<Profile>(r#"{"architectures":["SCMP_ARCH_X86","SCMP_ARCH_X86_64","SCMP_ARCH_X32"],"defaultAction":"SCMP_ACT_ERRNO","syscalls":[{"names":["_llseek","getuid","recv","fstat64"],"action":"SCMP_ACT_ALLOW"}]}"#)?
+    let filters = compile_profile(.Some(p.clone()))?
+    let base = workload_filter(FilterConfig { install_flags: filters.install_flags })
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(0, 102)
+    assert evaluate(filters.extra, data)? == ALLOW
+    data.put_u32_le(4, 0x40000003)
+    assert evaluate(base, data)? == 0x80000000
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 0x40000066)
+    assert evaluate(base, data)? == ENOSYS
+    data.put_u32_le(0, 140)
+    assert evaluate(filters.extra, data)? == EPERM
+    p.syscalls[0].names = ["clock_gettime64", "sigprocmask", "futex_time64"]
+    let compat = compile_profile(.Some(p.clone()))?
+    for nr in [228u32, 14u32, 202u32] {
+        data.put_u32_le(0, nr)
+        assert evaluate(compat.extra, data)? == EPERM
+    }
+    p.syscalls[0].action = "SCMP_ACT_ERRNO"
+    assert (try compile_profile(.Some(p.clone()))).is_err()
+    p.syscalls.clear()
+    p.architectures = ["SCMP_ARCH_X86"]
+    assert (try compile_profile(.Some(p))).is_err()
+}

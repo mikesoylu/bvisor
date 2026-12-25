@@ -1,0 +1,146 @@
+namespace bvisor
+
+// Cache only the init process. The traced platforms invalidate both
+// handles on successful exec. With notifications, reuse only the
+// read-only maps handle until the first post-launch exec attempt.
+
+@derive(Copy)
+struct InitMemory {
+    traced: bool = false
+    changed: bool = false
+    use_vm: bool = true
+    owner: i32 = -1
+    directory: i32 = -1
+    memory: i32 = -1
+    maps: i32 = -1
+}
+
+fn InitMemory.invalidate(mut window: InitMemory) needs { Linux } {
+    close(window.memory)
+    close(window.maps)
+    close(window.directory)
+    window.owner = -1
+    window.memory = -1
+    window.maps = -1
+    window.directory = -1
+}
+
+// The notification precedes the image replacement and has no matching
+// success event. Retire the cache permanently before continuing the
+// first attempt, even one by a different thread or one that may fail.
+// A sibling can keep the old address space alive after exec.
+fn InitMemory.before_exec(mut window: InitMemory) needs { Linux } {
+    if window.traced || window.changed { return }
+    window.changed = true
+    close(window.maps)
+    window.maps = -1
+}
+
+// Borrow the supervisor's existing process handle for a synchronous
+// operation on the matching leader only. Never store it with a waiter.
+@derive(Copy)
+struct InlineAccess {
+    pidfd: i32 = -1
+    use_vm: bool = false
+}
+
+fn InitMemory.access(window: InitMemory, init: Task, r: Request) -> InlineAccess {
+    if init.pid <= 1 || init.notify != r.fd || init.pid != r.tid.to_i32() ||
+        init.runner != init.pid || init.pidfd < 0 { return InlineAccess {} }
+    InlineAccess { pidfd: init.pidfd, use_vm: window.use_vm }
+}
+
+// A single page needs one writable pin. Linux checks the current
+// address space and FOLL_WRITE in the same call, without FOLL_FORCE.
+// A page boundary needs the ordinary whole-range check so a bad second
+// mapping cannot leave a partial first page. The supervisor is the only
+// waiter for the direct child and resets SIGCHLD before creating it.
+// It never dispatches another request after reaping that child.
+fn InlineAccess.write_page(mut access: InlineAccess, r: Request, address: u64, data: [u8])
+    -> Option<u32> needs { Linux } {
+    if !access.use_vm || data.is_empty() ||
+        data.len() > 4096 - (address & 4095) { return .None }
+    if address == 0 || address >= 0x8000000000000000 { return .Some(14) }
+    let source = copy_in(data) ?? { return .None }
+    defer Linux.free(source)
+    access.write_page_from(r, address, source, data.len())
+}
+
+fn InlineAccess.write_page_from(mut access: InlineAccess, r: Request, address: u64, source: u64, size: u64)
+    -> Option<u32> needs { Linux } {
+    if !access.use_vm || size == 0 || size > 4096 - (address & 4095) { return .None }
+    if address == 0 || address >= 0x8000000000000000 { return .Some(14) }
+    write_validated(mut access, r, address, source, size)
+}
+
+// The caller has either checked the full range or limited the write
+// to a single page. Recheck the notification immediately before
+// process_vm_writev, which enforces current write permissions itself.
+priv fn write_validated(mut access: InlineAccess, r: Request, address: u64, source: u64, size: u64)
+    -> Option<u32> needs { Linux } {
+    if !r.valid() { return .Some(2) }
+    let local: [u64; 2] = [source, size]
+    let remote: [u64; 2] = [address, size]
+    let n = try { Linux.write_init(r.tid.to_i32(), local, 1, remote, 1, 0)? } catch {
+        std.os.Errno { code } => {
+            if code == 1 || code == 13 || code == 38 {
+                access.use_vm = false
+                return .None
+            }
+            return .Some(14)
+        },
+    }
+    .Some(if n == size.to_i64() { 0u32 } else { 14u32 })
+}
+
+// Only use this from a synchronous dispatch. No queued request receives
+// a borrowed descriptor. Each transfer still validates its notification
+// and queries current permissions on every affected mapping.
+fn InitMemory.output(mut window: InitMemory, init: Task, r: Request, address: u64, data: [u8])
+    -> u32 needs { Linux } {
+    if init.notify != r.fd || init.pid != r.tid.to_i32() || init.runner != init.pid {
+        return r.copy_out(address, data)
+    }
+    let access = window.access(init, r)
+    if access.write_page(r, address, data) is .Some(code) { return code }
+    window.use_vm = access.use_vm
+    if window.owner == init.pid && window.memory >= 0 {
+        return r.write_memory(window.memory, window.maps, address, data)
+    }
+    if window.directory < 0 {
+        window.directory = open("/proc/${r.tid}", O_PATH | DIRECTORY, 0) ?? -1
+        if window.directory < 0 { return 14 }
+        window.owner = init.pid
+    }
+    // Reuse the descriptor only, never a previous permission check.
+    let maps = if window.maps >= 0 { window.maps }
+        else { Linux.openat(window.directory, c"maps", CLOEXEC, 0) ?? -1 }
+    if maps < 0 {
+        window.invalidate()
+        return r.copy_out(address, data)
+    }
+    let retain_maps = window.traced || !window.changed
+    if retain_maps { window.maps = maps }
+    defer { if !retain_maps { close(maps) } }
+    // Validate the entire range before a multi-page write. Use the
+    // same permission-checked transfer as for single-page outputs.
+    if access.use_vm && !data.is_empty() && data.len() > 4096 - (address & 4095) {
+        if !r.valid() { return 2 }
+        if !writable_region(maps, address, data.len()) { return 14 }
+        if (try copy_in(data)) is .Ok(source) {
+            defer Linux.free(source)
+            if write_validated(mut access, r, address, source, data.len()) is .Some(code) { return code }
+            window.use_vm = access.use_vm
+        }
+    }
+    let mem = Linux.openat(window.directory, c"mem", CLOEXEC | 1, 0) ?? -1
+    if mem < 0 {
+        window.invalidate()
+        return r.copy_out(address, data)
+    }
+    // /proc/pid/mem can force writes, so retain it only on platforms
+    // that observe successful image replacement before resuming.
+    if window.traced { window.memory = mem }
+    defer { if !window.traced { close(mem) } }
+    r.write_memory(mem, maps, address, data)
+}

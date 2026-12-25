@@ -1,0 +1,137 @@
+namespace bvisor
+
+// The memory controller reports bytes for memory types and event
+// counts for faults and reclaim. Never expose the host vmstat table.
+priv fn Usage.stat(u: Usage, name: str) -> u64 { u.counters.raw.lookup(name) ?? 0 }
+
+priv fn Usage.live_memory(mut u: Usage, status: str) {
+    let anon = memory_bytes(status, "RssAnon:")
+    let file = memory_bytes(status, "RssFile:")
+    let shared = memory_bytes(status, "RssShmem:")
+    u.rss = u.rss + anon + file + shared
+    u.anonymous = u.anonymous + anon
+    u.cache = u.cache + file + shared
+    u.mapped = u.mapped + file + shared
+    u.shared = u.shared + shared
+    let tables = u.stat("pagetables") + memory_bytes(status, "VmPTE:")
+    u.counters.raw.insert("pagetables", tables)
+}
+
+priv fn Usage.live_faults(mut u: Usage, text: str) {
+    // A task's name can itself contain spaces and closing parentheses.
+    let fields = text.split(") ")
+    if fields.len() < 2 { return }
+    let stat = fields[fields.len() - 1].split(" ")
+    if stat.len() < 10 { return }
+    let minor = number(stat[7]) ?? { return }
+    let major = number(stat[9]) ?? { return }
+    let all = u.stat("pgfault") + minor + major
+    let heavy = u.stat("pgmajfault") + major
+    u.counters.raw.insert("pgfault", all)
+    u.counters.raw.insert("pgmajfault", heavy)
+}
+
+// This path needs neither the CPU and I/O files nor the full process
+// table. Without memory.current the per-process estimates can count
+// shared pages more than once. Exited processes no longer contribute.
+fn proc_memory(k: Kernel, faults: bool) -> Usage needs { Linux } {
+    let u = Usage {}
+    if !k.group.is_empty() {
+        if (try number(proc_text("${k.group}/memory.current").trim())) is .Ok(total) {
+            u.rss = total
+            u.memory_fields(proc_text("${k.group}/memory.stat"), true)
+            return u
+        }
+    }
+    if k.dir.is_empty() { return u }
+    let processes = live_leaders(k.dir) ?? { return u }
+    for pid in processes {
+        let base = "${k.dir}/proc/$pid"
+        u.live_memory(proc_numeric("$base/status"))
+        if faults { u.live_faults(proc_numeric("$base/stat")) }
+    }
+    // No per-process LRU information is available. Classify resident
+    // pages as active, with shmem on the anonymous LRU.
+    u.counters.raw.insert("active_anon", u.anonymous + u.shared)
+    u.counters.raw.insert("active_file", u.cache - u.shared)
+    u
+}
+
+// Only three aggregate counters from the current supervisor. Anonymous
+// resident pages approximate live allocations, including mmap-backed
+// arenas. Blood has no Go object, total allocation or collection counters.
+fn sentry_meminfo(status: str) -> str {
+    let anon = memory_bytes(status, "RssAnon:")
+    let data = memory_bytes(status, "VmData:")
+    let size = memory_bytes(status, "VmSize:")
+    let text = "Alloc: ${anon / 1024} kB\nTotalAlloc: 0 kB\nSys: ${size / 1024} kB\n"
+    text.push("Mallocs: 0\nFrees: 0\nLive Objects: 0\n")
+    text.push("HeapAlloc: ${anon / 1024} kB\nHeapSys: ${data / 1024} kB\nHeapObjects: 0\n")
+    text.push("HeapIdle: 0 B\nHeapInuse: $anon B\nHeapReleased: 0 B\nNextGC: 0 B\n")
+    text.push("LastGC: 0 ns\nPauseTotalNs: 0 ns\nLastPauseNs: 0 ns\nNumGC: 0\nNumForcedGC: 0\nGCCPUPPM: 0 ppm\n")
+    text
+}
+
+test "supervisor memory exposes only selected counts" {
+    let info = sentry_meminfo("Name:\tguest\nPid: 789\nVmSize: 1024 kB\nVmData: 10 kB\nRssAnon: 4 kB\n")
+    assert info.contains("HeapInuse: 4096 B\n") && info.contains("HeapSys: 10 kB\n")
+    assert info.contains("Sys: 1024 kB\n") && !info.contains("789") && !info.contains("guest")
+}
+
+fn meminfo(total: u64, u: Usage) -> str {
+    let free = u.free(total)
+    let available = free + std.num.min(total - free, u.cache - std.num.min(u.shared, u.cache))
+    let aa = u.stat("active_anon") / 1024
+    let af = u.stat("active_file") / 1024
+    let ia = u.stat("inactive_anon") / 1024
+    let fi = u.stat("inactive_file") / 1024
+    let text = "MemTotal: ${total / 1024} kB\nMemFree: ${free / 1024} kB\nMemAvailable: ${available / 1024} kB\n"
+    text.push("Buffers: 0 kB\nCached: ${u.cache / 1024} kB\nSwapCached: 0 kB\n")
+    text.push("Active: ${aa + af} kB\nInactive: ${ia + fi} kB\nActive(anon): $aa kB\nInactive(anon): $ia kB\n")
+    text.push("Active(file): $af kB\nInactive(file): $fi kB\nUnevictable: ${u.stat("unevictable") / 1024} kB\n")
+    text.push("Mlocked: 0 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n")
+    text.push("Dirty: ${u.stat("file_dirty") / 1024} kB\nWriteback: ${u.stat("file_writeback") / 1024} kB\n")
+    text.push("AnonPages: ${u.anonymous / 1024} kB\nMapped: ${u.mapped / 1024} kB\nShmem: ${u.shared / 1024} kB\n")
+    text.push("Slab: ${u.stat("slab") / 1024} kB\nSReclaimable: ${u.stat("slab_reclaimable") / 1024} kB\n")
+    text.push("SUnreclaim: ${u.stat("slab_unreclaimable") / 1024} kB\nKernelStack: ${u.stat("kernel_stack") / 1024} kB\n")
+    text.push("PageTables: ${u.stat("pagetables") / 1024} kB\nAnonHugePages: ${u.stat("anon_thp") / 1024} kB\n")
+    text
+}
+
+fn vmstat(total: u64, u: Usage) -> str {
+    let text = "nr_free_pages ${u.free(total) / 4096}\n"
+    for name in ["inactive_anon", "active_anon", "inactive_file", "active_file", "unevictable", "shmem"] {
+        let n = if name == "shmem" { u.shared } else { u.stat(name) }
+        text.push("nr_$name ${n / 4096}\n")
+    }
+    text.push("nr_anon_pages ${u.anonymous / 4096}\nnr_mapped ${u.mapped / 4096}\nnr_file_pages ${u.cache / 4096}\n")
+    text.push("nr_dirty ${u.stat("file_dirty") / 4096}\nnr_writeback ${u.stat("file_writeback") / 4096}\n")
+    text.push("nr_page_table_pages ${u.stat("pagetables") / 4096}\n")
+    for name in ["pgfault", "pgmajfault", "pgactivate", "pgdeactivate", "pglazyfree", "pglazyfreed",
+        "pgscan_kswapd", "pgscan_direct", "pgsteal_kswapd", "pgsteal_direct", "pgrefill",
+        "workingset_refault_anon", "workingset_refault_file", "workingset_activate_anon", "workingset_activate_file"] {
+        text.push("$name ${u.stat(name)}\n")
+    }
+    text
+}
+
+test "memory snapshots distinguish bytes, page counts and fault counts" {
+    let u = Usage { rss: 81920 }
+    u.memory_fields("anon 8192\nfile 12288\nshmem 4096\nactive_anon 4096\nactive_file 8192\nfile_dirty 4096\npgfault 99\nother 27\n", true)
+    let info = meminfo(98304, u)
+    assert info.contains("MemFree: 16 kB\nMemAvailable: 24 kB\n")
+    assert info.contains("Active: 12 kB\n") && info.contains("Dirty: 4 kB\n")
+    let vm = vmstat(98304, u)
+    assert vm.contains("nr_free_pages 4\n") && vm.contains("nr_active_file 2\n")
+    assert vm.contains("pgfault 99\n") && !vm.contains("other")
+    assert meminfo(4096, u).contains("MemFree: 0 kB\nMemAvailable: 4 kB\n")
+}
+
+test "live memory excludes virtual size and child fault fields" {
+    let u = Usage {}
+    u.live_memory("VmSize:\t123456 kB\nRssAnon:\t12 kB\nRssFile: 4 kB\nRssShmem: 8 kB\nVmPTE: 16 kB\n")
+    u.live_faults("1 (a ) b) R 1 1 2 0 0 0 20 918 5 77 0 0\n")
+    u.live_faults("2 (two) S 1 1 2 0 0 0 3 0 1 0 0 0\n")
+    assert u.rss == 24576 && u.cache == 12288 && u.shared == 8192 && u.anonymous == 12288
+    assert u.stat("pagetables") == 16384 && u.stat("pgfault") == 29 && u.stat("pgmajfault") == 6
+}

@@ -1,0 +1,277 @@
+namespace bvisor
+
+// mount(2) and mount_setattr(2) use different bit values for atime
+// and symlink policy. Never pass an MS_* timestamp bit as a mount
+// attribute. The only attributes cleared here are the atime group.
+@derive(Copy)
+struct MountFlags {
+    mount: u64 = 0
+    set: u64 = 0
+    clear: u64 = 0
+}
+
+fn common_mount_options() -> Vec<str> {
+    ["defaults", "ro", "rw", "nodev", "noexec", "exec", "nosuid", "nosymfollow", "symfollow",
+        "atime", "noatime", "diratime", "nodiratime", "relatime", "norelatime",
+        "strictatime", "nostrictatime", "private", "rprivate", "shared", "rshared", "unbindable", "runbindable"]
+}
+
+fn bind_mount_options() -> Vec<str> {
+    ["bind", "rbind", "rro", "rrw", "rnodev", "rnosuid", "rnoexec", "rexec", "rnosymfollow",
+        "rsymfollow", "ratime", "rnoatime", "rrelatime", "rnorelatime", "rstrictatime",
+        "rnostrictatime", "rdiratime", "rnodiratime"]
+}
+
+// These flags can affect the entire filesystem. Allow them only on
+// private tmpfs instances created here, never on a host bind mount.
+fn tmpfs_mount_options() -> Vec<str> {
+    ["tmpcopyup", "sync", "async", "dirsync", "iversion", "noiversion", "lazytime", "nolazytime", "silent", "loud"]
+}
+
+fn mount_option_names() -> Vec<str> {
+    let names = common_mount_options()
+    for option in bind_mount_options() { names.push(option.clone()) }
+    for option in tmpfs_mount_options() { names.push(option.clone()) }
+    names.push("newinstance")
+    names
+}
+
+// Linux permits a dummy type for a bind. Normalize before interpreting
+// proxy, overlay, device and snapshot policies so every path sees the
+// same mount kind.
+fn bundle_mounts(mut mounts: Vec<Mount>, doc: std.json.Cursor, unified: bool) fails { Error, std.json.Bad } {
+    let it = doc
+    let group = false
+    let legacy = false
+    for m in mut mounts {
+        let entry = it.next_elem()? ?? { fail Error { message: "missing mount entry" } }
+        for name in ["uidMappings", "gidMappings"] {
+            if entry.opt_field(name)? is .Some(mappings) {
+                ensure(mappings.next_elem()?.is_none(), "mount ID mappings are unavailable")?
+            }
+        }
+        if (m.r#type.is_empty() || m.r#type == "none") && (m.options.contains("bind") || m.options.contains("rbind")) {
+            m.r#type = "bind"
+        }
+        if unified && (m.r#type == "cgroup" || m.r#type == "cgroup2") {
+            // Controller submounts are ignored in unified mode. Consume
+            // their original JSON entries above, including mapping checks,
+            // before filtering so later bind sources retain their order.
+            if m.destination.starts_with("/sys/fs/cgroup/") {
+                ensure(absolute(m.destination) && !has_nul(m.source) &&
+                    std.path.normalize(m.destination) == m.destination &&
+                    !m.options.contains("bind") && !m.options.contains("rbind"),
+                    "invalid legacy cgroup submount")?
+                legacy = true
+                continue
+            }
+            m.r#type = "cgroup2"
+        }
+        validate_mount(m)?
+        if m.r#type == "cgroup" || m.r#type == "cgroup2" {
+            ensure(!group, "duplicate guest cgroup mount")?
+            group = true
+        }
+    }
+    ensure(it.next_elem()?.is_none(), "unexpected mount entry")?
+    if legacy {
+        let kept = Vec.new<Mount>()
+        for m in mounts {
+            if (m.r#type == "cgroup" || m.r#type == "cgroup2") &&
+                m.destination.starts_with("/sys/fs/cgroup/") { continue }
+            kept.push(m.clone())
+        }
+        mounts = kept
+    }
+}
+
+test "unified cgroups skip legacy controllers and keep the mount document aligned" {
+    let unified = Options { root: "", unified_guest: true }
+    let head = r#"{"ociVersion":"1.2.1","root":{"path":"rootfs"},"mounts":[{"type":"cgroup","destination":"/sys/fs/cgroup/cpu","options":["cpu"]},"#
+    let body = r#"{"type":"cgroup","destination":"/sys/fs/cgroup","options":["ro"]},{"destination":"/a","source":"/b","options":["bind","ro"]"#
+    let valid = "$head$body}]}"
+    let legacy: Option<Config> = try parse_config(valid)
+    assert legacy.is_none()
+    let c = parse_bundle(valid, unified)?
+    assert c.mounts.len() == 2 && c.mounts[0].r#type == "cgroup2" && c.mounts[1].r#type == "bind"
+    let mappings = r#","gidMappings":[{"containerID":1,"hostID":1,"size":1}]}]}"#
+    let misaligned: Option<Config> = try parse_bundle("$head$body$mappings", unified)
+    assert misaligned.is_none()
+    let bad = r#"{"type":"cgroup","destination":"/sys/fs/cgroup","options":["rw"]}]}"#
+    let writable: Option<Config> = try parse_bundle("$head$bad", unified)
+    assert writable.is_none()
+}
+
+test "Linux mount type aliases still pass through bind and mapping policy" {
+    let start = r#"{"ociVersion":"1.2.1","root":{"path":"rootfs"},"mounts":[{"source":"foo","destination":"/m","#
+    for fields in [r#""type":"none","options":["bind","ro"]"#, r#""options":["rbind","rro"]"#,
+        r#""type":"","options":["bind"],"uidMappings":[],"gidMappings":[]"#] {
+        let m = parse_config("$start$fields}]}")?.mounts
+        assert m.len() == 1 && m[0].r#type == "bind"
+    }
+    for fields in [r#""type":"none","options":["ro"]"#, r#""options":["ro"]"#,
+        r#""type":"tmpfs","options":["bind"]"#, r#""type":"bind","options":["idmap"]"#,
+        r#""type":"bind","uidMappings":[{"containerID":1,"hostID":1,"size":1}]"#,
+        r#""options":["rbind"],"gidMappings":[{"containerID":1,"hostID":1,"size":1}]"#] {
+        let bad: Option<Config> = try parse_config("$start$fields}]}")
+        assert bad.is_none()
+    }
+}
+
+// Propagation is independent of read-only and timestamp restrictions.
+// The guest gets a detached copy of the staging tree. Apply these modes
+// only in that namespace, after pivot_root and before dropping privilege.
+fn Mount.propagation(m: Mount) -> (u64, bool) {
+    let mode = 0u64
+    let recursive = false
+    for option in m.options {
+        match option {
+            "shared" | "rshared" => mode = 0x100000,
+            "private" | "rprivate" => mode = 0x40000,
+            "unbindable" | "runbindable" => mode = 0x20000,
+            _ => continue,
+        }
+        recursive = option.starts_with("r")
+    }
+    (mode, recursive)
+}
+
+fn guest_mount_propagation(mounts: Vec<Mount>) needs { Linux } fails { std.os.Errno } {
+    let changed = false
+    for m in mounts {
+        let mode = m.propagation()
+        if mode.0 == 0 || (mode.0 == 0x40000 && !changed) { continue }
+        provide { std.mem.Arena } {
+            // The cwd is the new root. Resolve under it and refuse
+            // symlinks, including an indirect procfs magic link.
+            let fd = Linux.open_in(437, -100, cstr(m.destination)?, [0x280000, 0, 0x14], 24)?
+            defer close(fd.to_i32())
+            let at = if mode.1 { 0x9000i64 } else { 0x1000i64 }
+            let _ = Linux.attr(442, fd, c"", at, [0, 0, mode.0, 0], 32)?
+        }
+        changed = true
+    }
+}
+
+test "mount propagation uses the last requested operation" {
+    let m = Mount { r#type: "tmpfs", destination: "/private", options: ["rshared", "private"] }
+    validate_mount(m)?
+    assert m.propagation().0 == 0x40000 && !m.propagation().1
+    m.options.push("runbindable")
+    assert m.propagation().0 == 0x20000 && m.propagation().1
+    for unsupported in ["slave", "rslave"] {
+        m.options = [unsupported.clone()]
+        assert (try validate_mount(m)).is_err()
+    }
+}
+
+fn Mount.read_only(m: Mount) -> bool { m.options.contains("ro") || m.options.contains("rro") }
+
+fn Mount.flags(m: Mount) -> MountFlags {
+    let common = if m.read_only() { 1u64 } else { 0u64 }
+    if m.options.contains("noexec") || m.options.contains("rnoexec") { common = common | NOEXEC }
+    // NODEV and NOSUID are mandatory on guest binds and tmpfs mounts.
+    // Callers choose their own stricter defaults for special filesystems.
+    let flags = MountFlags { mount: common, set: common }
+    let timestamp = 0u64
+    let dirs = 0u64
+    let sync = false
+    let version = false
+    let lazy = false
+    let silent = false
+    for option in m.options {
+        match option {
+            "noatime" | "rnoatime" => timestamp = 1,
+            "relatime" | "rrelatime" => timestamp = 2,
+            "strictatime" | "rstrictatime" => timestamp = 3,
+            "atime" | "ratime" if timestamp != 3 => timestamp = 2,
+            "nostrictatime" | "rnostrictatime" if timestamp != 1 => timestamp = 2,
+            "norelatime" | "rnorelatime" if timestamp != 1 => timestamp = 3,
+            "nodiratime" | "rnodiratime" => dirs = 1,
+            "diratime" | "rdiratime" => dirs = 2,
+            "sync" => sync = true,
+            "async" => sync = false,
+            "dirsync" => flags.mount = flags.mount | 128,
+            "iversion" => version = true,
+            "noiversion" => version = false,
+            "lazytime" => lazy = true,
+            "nolazytime" => lazy = false,
+            "silent" => silent = true,
+            "loud" => silent = false,
+            "nosymfollow" | "rnosymfollow" => {
+                flags.mount = flags.mount | 256
+                flags.set = flags.set | 0x200000
+            },
+            _ => {},
+        }
+    }
+    if sync { flags.mount = flags.mount | 16 }
+    if version { flags.mount = flags.mount | 0x800000 }
+    if lazy { flags.mount = flags.mount | 0x2000000 }
+    if silent { flags.mount = flags.mount | 0x8000 }
+    if dirs == 1 {
+        flags.mount = flags.mount | 2048
+        flags.set = flags.set | 0x80
+    } else if dirs == 2 { flags.clear = 0x80 }
+    if timestamp != 0 {
+        flags.clear = flags.clear | 0x70
+        flags.set = flags.set | (if timestamp == 1 { 0x10 } else if timestamp == 2 { 0 } else { 0x20 })
+        flags.mount = flags.mount | (if timestamp == 1 { 1024 } else if timestamp == 2 { 0x200000 } else { 0x1000000 })
+    }
+    flags
+}
+
+fn feature_info(backend: TrapPlatform) -> str {
+    let result = r#"{"ociVersionMin":"1.0.0","ociVersionMax":"1.2.1","hooks":["prestart","createRuntime","createContainer","startContainer","poststart","poststop"],"mountOptions":"#
+    result.push(std.json.encode(mount_option_names()))
+    result.push(r#","linux":{"namespaces":["user","mount","pid","network","ipc","uts","cgroup","time"],"seccomp":{"enabled":true"#)
+    result.push(r#","actions":["SCMP_ACT_ALLOW","SCMP_ACT_ERRNO","SCMP_ACT_KILL","SCMP_ACT_KILL_PROCESS","SCMP_ACT_KILL_THREAD","SCMP_ACT_LOG","SCMP_ACT_TRAP"]"#)
+    result.push(r#","operators":["SCMP_CMP_EQ","SCMP_CMP_GE","SCMP_CMP_GT","SCMP_CMP_LE","SCMP_CMP_LT","SCMP_CMP_MASKED_EQ","SCMP_CMP_NE"]"#)
+    result.push(r#","archs":["SCMP_ARCH_X86_64"],"knownFlags":["SECCOMP_FILTER_FLAG_LOG","SECCOMP_FILTER_FLAG_TSYNC","SECCOMP_FILTER_FLAG_SPEC_ALLOW"]"#)
+    result.push(r#","supportedFlags":["SECCOMP_FILTER_FLAG_LOG","SECCOMP_FILTER_FLAG_TSYNC"]}},"annotations":{"bvisor.platform":"#)
+    result.push(std.json.encode(backend.label()))
+    result.push(r#","bvisor.experimental":"true"}}"#)
+    result.push("\n")
+    result
+}
+
+test "tmpfs superblock options cannot apply to a bind source" {
+    let m = Mount { r#type: "tmpfs", destination: "/data", source: "tmpfs",
+        options: ["defaults", "sync", "dirsync", "iversion", "lazytime", "silent"] }
+    validate_mount(m)?
+    assert m.flags().mount == 0x2808090
+    m.r#type = "bind"
+    assert (try validate_mount(m)).is_err()
+    m.r#type = "tmpfs"
+    for option in ["async", "noiversion", "nolazytime", "loud"] { m.options.push(option.clone()) }
+    assert m.flags().mount == 128
+}
+
+test "timestamp resets are independent from access restrictions" {
+    let m = Mount { r#type: "bind", destination: "/test", source: "x",
+        options: ["rbind", "ro", "noexec", "nosymfollow", "rrw", "rexec", "rsymfollow",
+            "rnoatime", "ratime", "rnodiratime", "rdiratime"] }
+    validate_mount(m)?
+    assert m.flags().set == 0x200009 && m.flags().clear == 0xf0 && m.flags().mount == 0x200109
+    m.options.push("rnorelatime")
+    assert m.flags().set == 0x200029
+    m.options.push("nostrictatime")
+    assert m.flags().set == 0x200009
+}
+
+test "recursive mount flags retain access restrictions and translate the time mask" {
+    let m = Mount { destination: "/m", r#type: "bind", source: "/source",
+        options: ["rbind", "rro", "rnoexec", "rnosymfollow", "rnodiratime", "rnoatime"] }
+    validate_mount(m)?
+    let f = m.flags()
+    assert m.read_only() && f.set == 0x200099 && f.mount == 0xd09 && f.clear == 0x70
+    m.options.push("strictatime")
+    assert m.flags().set == 0x2000a9
+    m.options.push("relatime")
+    assert m.flags().set == 0x200089 && m.flags().clear == 0x70
+    m.r#type = "tmpfs"
+    assert (try validate_mount(m)).is_err()
+    m.options = ["nodiratime", "nosymfollow"]
+    validate_mount(m)?
+    assert m.flags().clear == 0 && m.flags().set == 0x200080
+}

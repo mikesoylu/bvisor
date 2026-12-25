@@ -1,0 +1,169 @@
+namespace bvisor
+
+// Linux stores ring indices in the submitting task, independently of
+// both the descriptor table and the ring used for registration. Exec
+// and exit stops remove that task's references before its TID can run
+// again. An entry pins the original open description across close/dup.
+const RING_INDICES: u64 = 16
+const RING_PIN_LIMIT: u64 = 256
+const ENTER_INDEX: u64 = 16
+const REGISTER_INDEX: u64 = 0x80000000
+
+@derive(Copy)
+struct RingSlot {
+    pin: i32 = -1
+    device: u64 = 0
+    inode: u64 = 0
+}
+
+struct RingIndex {
+    enabled: bool = false
+    count: u64 = 0
+    threads: Map<i32, Vec<RingSlot>> = Map.new<i32, Vec<RingSlot>>()
+    issuers: Map<i32, u64> = Map.new<i32, u64>()
+    serial: u64 = 1
+}
+
+// Zero means unbound. One is reserved for restored orphaned rings.
+// An issuer follows the task across exec, even when a different thread
+// previously used its new TID. Fork and clone never inherit the token.
+fn RingIndex.issuer(mut table: RingIndex, tid: i32) -> u64 fails { std.os.Errno } {
+    if !table.enabled { fail std.os.Errno { code: 22 } }
+    if table.issuers.lookup(tid) is .Some(id) { return id }
+    if table.issuers.len() >= 1024 || table.serial == 0xffffffffffffffff { fail std.os.Errno { code: 12 } }
+    table.serial = table.serial + 1
+    table.issuers.insert(tid, table.serial)
+    table.serial
+}
+
+fn RingIndex.check_issuer(table: RingIndex, id: u64, tid: i32) fails { std.os.Errno } {
+    if id != 0 && (table.issuers.lookup(tid) ?? 0) != id { fail std.os.Errno { code: 17 } }
+}
+
+fn RingIndex.remember(mut table: RingIndex, tid: i32) {
+    if table.enabled && table.threads.len() < 1024 && !table.threads.contains(tid) {
+        table.threads.insert(tid, [])
+    }
+}
+
+fn RingIndex.release(mut table: RingIndex, tid: i32) needs { Linux } {
+    let _ = table.issuers.remove(tid)
+    if table.threads.remove(tid) is .Some(slots) {
+        for slot in slots {
+            if slot.pin < 0 { continue }
+            close(slot.pin)
+            table.count = table.count - 1
+        }
+    }
+}
+
+fn RingIndex.identity(table: RingIndex, r: Request) -> (u64, u64) needs { Linux } fails { std.os.Errno } {
+    let offset = r.a & 0xffffffff
+    if offset >= RING_INDICES { fail std.os.Errno { code: 22 } }
+    let slots = table.threads.get_view(r.tid.to_i32()) ?? { fail std.os.Errno { code: 22 } }
+    if offset >= slots.len() || slots[offset].pin < 0 { fail std.os.Errno { code: 9 } }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    (slots[offset].device, slots[offset].inode)
+}
+
+priv fn available_index(slots: Vec<RingSlot>, offset: u64) -> u64 fails { std.os.Errno } {
+    if offset == 0xffffffff {
+        for i in 0..RING_INDICES { if slots[i].pin < 0 { return i } }
+    } else if offset >= RING_INDICES { fail std.os.Errno { code: 22 } }
+    else if slots[offset].pin < 0 { return offset }
+    fail std.os.Errno { code: 16 }
+}
+
+priv fn stage_index(mut slots: Vec<RingSlot>, rings: Vec<IoRing>, r: Request, pos: u64, adding: bool, full: bool)
+    -> bool needs { Linux } fails { std.os.Errno } {
+    if r.c >= 0x8000000000000000 { fail std.os.Errno { code: 14 } }
+    let address = r.c + pos * 16
+    let item = r.input(address, 16)?
+    if std.bytes.load_u32_le(item, 4) != 0 { fail std.os.Errno { code: 22 } }
+    let offset = std.bytes.load_u32_le(item, 0).to_u64()
+    if !adding {
+        if offset >= RING_INDICES || std.bytes.load_u64_le(item, 8) != 0 { fail std.os.Errno { code: 22 } }
+        let used = slots[offset].pin >= 0
+        slots[offset] = RingSlot {}
+        return used
+    }
+    if offset != 0xffffffff && offset >= RING_INDICES { fail std.os.Errno { code: 22 } }
+    let target = r
+    target.a = std.bytes.load_u32_le(item, 8).to_u64()
+    let pin = target.held_file()?
+    errdefer close(pin)
+    let st = stat_words(pin)?
+    let found = for q in rings {
+        if q.device == st[0] && q.inode == st[1] { break true }
+    } else { false }
+    if !found { fail std.os.Errno { code: 95 } }
+    let i = available_index(slots, offset)?
+    if full { fail std.os.Errno { code: 24 } }
+    item.put_u32_le(0, i.to_u32())
+    let code = r.copy_out(address, item)
+    if code != 0 { fail std.os.Errno { code: code.to_i32() } }
+    slots[i] = RingSlot { pin, device: st[0], inode: st[1] }
+    true
+}
+
+// Commit the successful prefix only if its notification was delivered.
+// Old and staged slots can share a pin. Close only the changed side.
+fn update_ring_indices(mut table: RingIndex, rings: Vec<IoRing>, r: Request, adding: bool, count: u64)
+    needs { Linux } fails { std.os.Errno } {
+    if !table.enabled || count == 0 || count > RING_INDICES { fail std.os.Errno { code: 22 } }
+    let tid = r.tid.to_i32()
+    if !adding && !table.threads.contains(tid) { r.respond(0, 0); return }
+    table.remember(tid)
+    let previous = table.threads.remove(tid) ?? { fail std.os.Errno { code: 12 } }
+    for _ in previous.len()..RING_INDICES { previous.push(RingSlot {}) }
+    let next = previous.clone()
+    let used = table.count
+    let done = 0u64
+    let error = 0u32
+    for i in 0..count {
+        try {
+            if stage_index(mut next, rings, r, i, adding, used >= RING_PIN_LIMIT)? {
+                used = if adding { used + 1 } else { used - 1 }
+            }
+            done = done + 1
+        } catch {
+            std.os.Errno { code } => { error = code.to_u32(); break },
+        }
+    }
+    let commit = r.complete(done, if done == 0 { error } else { 0 }) && done != 0
+    for i in 0..RING_INDICES {
+        if previous[i].pin != next[i].pin { close(if commit { previous[i].pin } else { next[i].pin }) }
+    }
+    if commit {
+        table.count = used
+        table.threads.insert(tid, next)
+    } else { table.threads.insert(tid, previous) }
+}
+
+test "single issuer tokens never follow a recycled thread number" {
+    let table = RingIndex {}
+    assert (try table.issuer(7)).is_err()
+    table.enabled = true
+    let id = table.issuer(7)?
+    assert id > 1 && table.issuer(7)? == id && table.issuer(8)? != id
+    table.check_issuer(id, 7)?
+    assert (try table.check_issuer(id, 8)).is_err()
+    assert (try table.check_issuer(1, 7)).is_err()
+    let _ = table.issuers.remove(7)
+    assert table.issuer(7)? != id
+    assert (try table.check_issuer(id, 7)).is_err()
+    table.serial = 0xffffffffffffffff
+    assert (try table.issuer(9)).is_err()
+}
+
+test "ring index assignment honors explicit slots, automatic search and table bounds" {
+    let slots = Vec.new<RingSlot>()
+    for _ in 0..RING_INDICES { slots.push(RingSlot { pin: 4 }) }
+    assert (try available_index(slots, 0xffffffff)).is_err()
+    assert (try available_index(slots, 0)).is_err()
+    assert (try available_index(slots, RING_INDICES)).is_err()
+    slots[12] = RingSlot {}
+    slots[3] = RingSlot {}
+    assert available_index(slots, 0xffffffff)? == 3
+    assert available_index(slots, 12)? == 12
+}

@@ -1,0 +1,88 @@
+namespace bvisor
+
+// Go's archive/tar limits a local PAX header to one MiB. The name
+// fields and the supervisor's per-attribute limits remain independent.
+const MAX_ROOT_PAX: u64 = 1048576
+const PAX_ATTR: str = "SCHILY.xattr."
+
+fn starts_bytes(bytes: [u8], prefix: str) -> bool {
+    if bytes.len() < prefix.len() { return false }
+    for i in 0..prefix.len() { if bytes[i] != prefix.byte(i) { return false } }
+    true
+}
+
+fn pax_user_key(key: [u8]) -> bool {
+    starts_bytes(key, "SCHILY.xattr.user.") && !starts_bytes(key, "SCHILY.xattr.user.overlay.")
+}
+
+// An attribute can have an empty or binary value and a non-UTF8 name.
+// Only the record delimiter after the declared value terminates it.
+fn parse_tar_attr(mut node: AttrNode, key: [u8], value: [u8]) fails { Error } {
+    let name = key[PAX_ATTR.len()..key.len()]
+    ensure(!(try attr_namespace(name, true)).is_err() && value.len() <= 65536 &&
+        std.bytes.find_byte(name, 0, name.len(), 0) == name.len(), "invalid PAX user attribute")?
+    ensure(node.attributes.len() < ATTR_NAMES && attr_index(node, name) == ATTR_NAMES,
+        "too many or duplicate PAX attributes")?
+    let pair = ExtendedAttribute { name: std.bytes.Bytes.new(), value: std.bytes.Bytes.new() }
+    pair.name.push_bytes(name)
+    pair.value.push_bytes(value)
+    node.attributes.push(pair)
+}
+
+struct TarAttributeTarget { path: str, directory: bool, node: AttrNode }
+struct TarAttributes {
+    files: Vec<TarAttributeTarget> = []
+    used: u64 = 0
+}
+
+fn TarAttributes.add(mut attrs: TarAttributes, path: str, kind: u8, node: AttrNode) fails { Error } {
+    if node.attributes.is_empty() { return }
+    ensure((kind == 48 || kind == 53) && attrs.files.len() < ATTR_INODES, "invalid PAX attribute target")?
+    for pair in node.attributes {
+        attrs.used = attrs.used + attr_charge(pair)
+        ensure(attrs.used <= ATTR_BUDGET, "archive attribute budget exceeded")?
+    }
+    attrs.files.push(TarAttributeTarget { path: path.clone(), directory: kind == 53, node: node.clone() })
+}
+
+// Resolve through the merged root after mounting the overlay and before
+// adding any child mounts. OverlayFS may report different device and
+// inode numbers from its upper. Only the virtual attribute table changes.
+fn install_tar_attrs(mut store: GuestAttrs, root: str, attrs: TarAttributes) needs { Linux }
+    fails { std.os.Errno, Error } {
+    if attrs.files.is_empty() { return }
+    ensure(store.used + attrs.used <= ATTR_BUDGET && store.files.len() + attrs.files.len() <= ATTR_INODES,
+        "too many root archive attributes")?
+    let base = open(root, O_PATH | DIRECTORY | NOFOLLOW | CLOEXEC, 0)?
+    defer close(base)
+    for item in attrs.files {
+        let pin = archive_pin(base, item.path)?
+        errdefer close(pin)
+        let st = stat_words(pin)?
+        let key = "${st[0]}/${st[1]}"
+        ensure(!store.files.contains(key) && (st[3] & 0xf000) == (if item.directory { 0x4000 } else { 0x8000 }),
+            "wrong root archive attribute target")?
+        store.files.insert(key, AttrNode { pin, attributes: item.node.attributes.clone() })
+    }
+    store.used = store.used + attrs.used
+}
+
+test "PAX attributes preserve binary values and reject duplicate names and other namespaces" {
+    let records = std.bytes.Bytes.new()
+    records.push_str("28 SCHILY.xattr.user.key=")
+    records.push_byte(0)
+    records.push_byte(255)
+    records.push_byte(10)
+    records.push_str("28 SCHILY.xattr.user.empty=\n")
+    let ext = parse_tar_extension(records, true)?
+    assert ext.attrs.attributes.len() == 2
+    assert ext.attrs.attributes[0].value.byte(1) == 255 && ext.attrs.attributes[1].value.is_empty()
+    assert (try parse_tar_extension(records, false)).is_err()
+    records.push_str("28 SCHILY.xattr.user.empty=\n")
+    assert (try parse_tar_extension(records, true)).is_err()
+    for key in ["security.capability", "trusted.x", "user.", "user.overlay.redirect", "user.x\0y"] {
+        let data = std.bytes.Bytes.new()
+        pax_record(mut data, "SCHILY.xattr.$key", "v")
+        assert (try parse_tar_extension(data, true)).is_err()
+    }
+}

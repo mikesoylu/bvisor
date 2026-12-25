@@ -1,0 +1,82 @@
+namespace bvisor
+
+// The Docker entry point is a dedicated symlink. The native containerd
+// entry point and the OCI CLI keep their usual hook and cgroup policies.
+const DOCKER_SHIM: str = "io.containerd.runb.v1"
+
+fn docker_shim_name() -> bool needs { std.sys.Env } {
+    let .Some(path) = std.os.argv0_bytes() else { return false }
+    let name = b"containerd-shim-runb-v1"
+    let n = path.len()
+    if n < name.len() { return false }
+    let at = n - name.len()
+    path.view_range(at, n) == name && (at == 0 || path.view_range(at - 1, at) == b"/")
+}
+
+fn docker_hex(s: str, size: u64) -> bool {
+    if s.len() != size { return false }
+    for i in 0..size {
+        let ch = s.byte(i)
+        if !(ch >= 48 && ch <= 57) && !(ch >= 97 && ch <= 102) { return false }
+    }
+    true
+}
+
+// Docker Engine supplies a prestart call even for --network=none. Accept
+// only the standard libnetwork registration of this particular task.
+// The bundle cannot provide a shell, environment, socket or extra flags.
+fn docker_network_hook(hooks: Hooks, id: str) -> Hook fails { Error } {
+    ensure(hooks.prestart.len() == 1 && hooks.createRuntime.is_empty() && hooks.createContainer.is_empty() &&
+        hooks.startContainer.is_empty() && hooks.poststart.is_empty() && hooks.poststop.is_empty(),
+        "unexpected Docker hooks")?
+    let hook = hooks.prestart[0]
+    ensure(hook.env.is_empty() && hook.args.len() == 4 && hook.args[0] == "libnetwork-setkey" &&
+        (hook.args[1] == "-exec-root=/var/run/docker" || hook.args[1] == "-exec-root=/run/docker") &&
+        docker_hex(id, 64) && hook.args[2] == id && docker_hex(hook.args[3], 12),
+        "unexpected Docker network hook arguments")?
+    let parts = hook.path.split("/")
+    ensure(parts.len() == 4 && parts[0].is_empty() && parts[1] == "proc" && parts[3] == "exe" &&
+        parts[2].len() <= 10 && id_number(parts[2])? > 0, "expected a Docker daemon process")?
+    hook.clone()
+}
+
+fn docker_prestart(mut hooks: Hooks, id: str) needs { Linux, std.sys.Fs }
+    fails { Error, std.os.Errno, std.sys.IoError } {
+    let hook = docker_network_hook(hooks, id)?
+    let daemon = std.sys.Fs.read_link(hook.path)?
+    ensure(daemon == "/usr/bin/dockerd" || daemon == "/usr/sbin/dockerd",
+        "expected the system Docker daemon")?
+    let process = open(hook.path, O_PATH | CLOEXEC, 0)?
+    defer close(process)
+    let file = open(daemon, O_PATH | NOFOLLOW | CLOEXEC, 0)?
+    defer close(file)
+    let expected = stat_words(file)?
+    let active = stat_words(process)?
+    ensure((expected[3] >> 32) == 0 && (expected[3] & 0xf012) == 0x8000 &&
+        expected[0] == active[0] && expected[1] == active[1], "untrusted Docker daemon executable")?
+    // Do not follow the process link again. Use the fixed system path.
+    hooks.prestart[0].path = daemon
+    hooks.prestart[0].timeout = .Some(30)
+}
+
+test "only Docker network registration for the current task is allowed" {
+    let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let h = Hook { path: "/proc/100/exe", args: ["libnetwork-setkey", "-exec-root=/var/run/docker", id.clone(), "deadbeef1234"] }
+    let hooks = Hooks { prestart: [h.clone()] }
+    assert docker_network_hook(hooks, id)?.path == h.path
+    assert (try docker_network_hook(hooks, "other")).is_err()
+    hooks.poststop.push(h.clone())
+    assert (try docker_network_hook(hooks, id)).is_err()
+    hooks.poststop.clear()
+    hooks.prestart[0].env = ["EXTRA=1"]
+    assert (try docker_network_hook(hooks, id)).is_err()
+    hooks.prestart[0] = h.clone()
+    hooks.prestart[0].path = "/bin/true"
+    assert (try docker_network_hook(hooks, id)).is_err()
+    hooks.prestart[0] = h
+    hooks.prestart[0].args[1] = "-exec-root=/tmp/untrusted"
+    assert (try docker_network_hook(hooks, id)).is_err()
+    let o = Options { root: "/state", shim_group: "/moby/$id", shim_docker: true }
+    assert shim_cgroup_path(o, Config { ociVersion: "1.1.0", root: Root { path: "/" } }, "/docker/$id")? == ""
+    assert (try shim_cgroup_path(o, Config { ociVersion: "1.1.0", root: Root { path: "/" } }, "/docker/other")).is_err()
+}

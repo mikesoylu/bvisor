@@ -1,0 +1,153 @@
+namespace bvisor
+
+// READ_MULTISHOT keeps only a group number and a verified description.
+// Each copy uses the notification of a live enter in the creator's mm.
+// An inherited ring can still be used to cancel the request.
+priv fn read_shot_fields(data: [u8]) -> u32 {
+    if (data[1] & SQ_BUFFER_SELECT) == 0 || std.bytes.load_u32_le(data, 24) != 0 ||
+        std.bytes.load_u64_le(data, 16) != 0 || std.bytes.load_u16_le(data, 42) != 0 { return 22 }
+    let off = std.bytes.load_u64_le(data, 8)
+    if off != 0 && off != 0xffffffffffffffff { return 29 }
+    if data[1] != SQ_BUFFER_SELECT || std.bytes.load_u16_le(data, 2) != 0 ||
+        std.bytes.load_u32_le(data, 28) != 0 { return 95 }
+    0
+}
+
+fn arm_read_shot(mut q: IoRing, r: Request, files: SyncDomain, data: [u8], room: u64, channel: i32)
+    needs { Linux } fails { std.os.Errno } {
+    let code = read_shot_fields(data)
+    if code != 0 { fail std.os.Errno { code: code.to_i32() } }
+    if !buffer_owner(q.creator, q.creator_maps, r) { fail std.os.Errno { code: 14 } }
+    let id = std.bytes.load_u16_le(data, 40)
+    let op = FileOperation { target: std.bytes.load_u32_le(data, 4), op: 5, address: 1, count: 0, offset: 0 }
+    let event = AioEvent { tag: std.bytes.load_u64_le(data, 32), object: 0, result: 0 }
+    let p = prepare_poll(r, files, op, event, -1, q.pending() >= room, .Ring, channel)?
+    errdefer release_poll(p)
+    if p.socket {
+        let family = socket_scalar(p.fd, 39)?
+        if family != 2 && family != 10 { fail std.os.Errno { code: 95 } }
+        if p.tcp_closer >= 0 { check_stream_operation(p.fd, data, true)? }
+    } else {
+        let kind = stat_words(p.fd)?[3] & 0xf000
+        if kind == 0x8000 { fail std.os.Errno { code: 77 } }
+        if kind != 0x1000 { fail std.os.Errno { code: 95 } }
+        pipe_access(p.fd)?
+    }
+    let _ = q.choose_buffer(r, id, 0)?
+    p.event.result = 0
+    p.read_group = .Some(id)
+    q.polls.push(p)
+}
+
+// Another reader can win the race after POLLIN. Use SPLICE_F_NONBLOCK
+// between two pipe descriptions, never modify the guest's status flags.
+// Drain the private pipe completely before reuse. A short read or
+// error ends the request and closes the pair before any later shot.
+struct ReadScratch {
+    ends: [i32; 2] = [-1, -1]
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn read_shot_pipe(fd: i32, mut scratch: ReadScratch, size: u64) -> u64 needs { Linux } fails { std.os.Errno } {
+    if scratch.ends[0] < 0 { let _ = Linux.pipe(mut scratch.ends, CLOEXEC | 0x800)? }
+    let count = Linux.splice(fd, 0, scratch.ends[1], 0, size, 2)?.to_u64()
+    if count == 0 { return 0 }
+    let copied = Linux.read(scratch.ends[0], mut scratch.data.slice_mut(0, count))?.to_u64()
+    if copied != count { fail std.os.Errno { code: 5 } }
+    copied
+}
+
+priv fn next_read_shot(mut q: IoRing, r: Request, mut pins: SubmissionPins, index: u64, group: u16, mut scratch: ReadScratch)
+    -> FileResult needs { Linux } fails { std.os.Errno } {
+    // read_waiter or enter_read_shots already verified the creator
+    // for this batch. User rings have a separate registration owner.
+    let chosen = if q.user_buffers.rings.is_empty() {
+        q.legacy_buffer(group, AIO_TRANSFER, 105)?
+    } else { q.choose_buffer(r, group, AIO_TRANSFER)? }
+    if chosen.size == 0 || chosen.address == 0 { fail std.os.Errno { code: 105 } }
+    if !mapped_region(q.creator_maps, chosen.address, chosen.size, 2) || !r.valid() {
+        fail std.os.Errno { code: 14 }
+    }
+    if scratch.data.len() < chosen.size { scratch.data.resize(chosen.size, 0) }
+    let fd = q.polls[index].fd
+    let count = if q.polls[index].socket {
+        Linux.recv(fd, mut scratch.data.slice_mut(0, chosen.size), 64)?.to_u64()
+    } else { read_shot_pipe(fd, mut scratch, chosen.size)? }
+    if count == 0 { return FileResult { value: 0 } }
+    let err = pins.output(r, chosen.address, scratch.data.view_range(0, count))
+    if err != 0 { fail std.os.Errno { code: err.to_i32() } }
+    let flags = q.commit_buffer(mut pins, r, chosen, count)?
+    FileResult { value: count, flags: flags | 2 }
+}
+
+fn read_waiter(q: IoRing) -> Option<Request> needs { Linux } {
+    for w in q.wait {
+        if buffer_owner(q.creator, q.creator_maps, w.request) { return .Some(w.request) }
+    }
+    .None
+}
+
+fn read_shots(mut q: IoRing, head: u64, r: Request, index: u64, mut budget: u64)
+    needs { Linux } fails { std.os.Errno } {
+    let group = q.polls[index].read_group ?? { return }
+    let tag = q.polls[index].event.tag
+    let pins = SubmissionPins {}
+    defer release_pins(pins)
+    let scratch = ReadScratch {}
+    defer { close(scratch.ends[0]); close(scratch.ends[1]) }
+    let out = InlineCompletions {}
+    let size = cqe_size(q.setup)
+    while budget > 0 && ring_distance(q.tail, head) + out.records.len() / size < q.capacity {
+        let check = [poll_entry(q.polls[index])]
+        if (Linux.poll(mut check, 1, 0) ?? 0) == 0 || !r.valid() { break }
+        budget = budget - 1
+        let done = try {
+            next_read_shot(mut q, r, mut pins, index, group, mut scratch)?
+        } catch {
+            std.os.Errno { code: 11 } if (check[0] >> 48 & 56) == 0 => break,
+            std.os.Errno { code } => FileResult { value: 0x100000000 - code.to_u64() },
+        }
+        if (done.flags & 2) == 0 {
+            let p = q.polls.swap_remove(index) ?? { fail std.os.Errno { code: 5 } }
+            release_poll(p)
+        }
+        out.publish(mut q, head, tag, done.value, done.flags)?
+        if (done.flags & 2) == 0 { break }
+    }
+    out.flush(mut q)?
+}
+
+// Limit work per enter, leave unconsumed input on its original file
+// when the completion queue fills, and let cancellation run first.
+fn enter_read_shots(mut q: IoRing, head: u64, r: Request) needs { Linux } fails { std.os.Errno } {
+    let budget = 32u64
+    let i = q.polls.len()
+    let checked = false
+    while i > 0 && budget > 0 {
+        i = i - 1
+        if q.polls[i].read_group.is_none() { continue }
+        if !checked {
+            if !buffer_owner(q.creator, q.creator_maps, r) { return }
+            checked = true
+        }
+        read_shots(mut q, head, r, i, mut budget)?
+    }
+}
+
+test "multishot reads require buffer selection, zero length and a stream offset" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.set(0, 49)
+    assert read_shot_fields(data) == 22
+    data.set(1, SQ_BUFFER_SELECT)
+    assert read_shot_fields(data) == 0
+    data.put_u64_le(8, 1)
+    assert read_shot_fields(data) == 29
+    data.put_u64_le(8, 0xffffffffffffffff)
+    assert read_shot_fields(data) == 0
+    data.put_u32_le(24, 1)
+    assert read_shot_fields(data) == 22
+    data.put_u32_le(24, 0)
+    data.set(1, SQ_BUFFER_SELECT | SQ_SKIP_SUCCESS)
+    assert read_shot_fields(data) == 95
+    assert ring_prepare(.None, data, true) == 95
+}

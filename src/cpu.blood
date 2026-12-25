@@ -1,0 +1,177 @@
+namespace bvisor
+
+struct CpuView {
+    from_quota: bool = true
+    limit: u64 = 0
+    ids: Vec<u64> = []
+}
+
+// CPU quotas control time, not CPU placement. Expose a worker count
+// rounded up to whole CPUs with a two-CPU floor. Retain the actual ID
+// numbers so an application can use the returned mask for pinning.
+fn quota_cpus(text: str) -> u64 {
+    let fields = text.trim().split(" ")
+    if fields.len() != 2 { return 0 }
+    let quota = number(fields[0]) ?? 0
+    let period = number(fields[1]) ?? 0
+    if quota == 0 || period == 0 { return 0 }
+    std.num.max(2, 1 + (quota - 1) / period)
+}
+
+fn limit_mask(mut mask: std.bytes.Bytes, limit: u64) -> Vec<u64> {
+    let ids = Vec.new<u64>()
+    for i in 0..mask.len() {
+        let byte = mask.view_range(i, i + 1)[0]
+        let keep = 0u8
+        for bit in 0..8 {
+            let flag = 1u8 << bit.to_u8()
+            if (byte & flag) == 0 || (limit != 0 && ids.len() >= limit) { continue }
+            keep = keep | flag
+            ids.push(i * 8 + bit)
+        }
+        mask.set(i, keep)
+    }
+    ids
+}
+
+fn read_mask(tid: i32) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    let mask = std.bytes.Bytes.zeroed(128)
+    let n = try { Linux.affinity(204, tid.to_i64(), 128, mut mask.slice_mut(0, 128))? } catch {
+        std.os.Errno { code: 22 } => {
+            // A kernel configured for more than 1024 CPUs may require a wider mask.
+            mask.resize(4096, 0)
+            Linux.affinity(204, tid.to_i64(), 4096, mut mask.slice_mut(0, 4096))?
+        },
+        _ => ?,
+    }
+    mask.resize(n.to_u64(), 0)
+    mask
+}
+
+fn refresh_cpu(mut k: Kernel) needs { Linux } fails { std.os.Errno } {
+    let mask = read_mask(0)?
+    configure_cpus(mut k, mut mask)?
+}
+
+fn configure_cpus(mut k: Kernel, mut mask: std.bytes.Bytes) needs { Linux } fails { std.os.Errno } {
+    let value = if k.cpu.from_quota && !k.group.is_empty() { proc_text("${k.group}/cpu.max") } else { "" }
+    if !k.group.is_empty() {
+        let cpus = proc_text("${k.group}/cpuset.cpus.effective").trim()
+        if !cpus.is_empty() {
+            let effective = cpu_list(cpus) ?? { fail std.os.Errno { code: 22 } }
+            for i in 0..mask.len() {
+                mask.set(i, mask.view_range(i, i + 1)[0] & effective.view_range(i, i + 1)[0])
+            }
+        }
+    }
+    k.cpu.limit = quota_cpus(value)
+    k.cpu.ids = limit_mask(mut mask, k.cpu.limit)
+}
+
+fn cpu_ranges(ids: Vec<u64>) -> str {
+    let ranges = Vec.new<str>()
+    let i = 0u64
+    while i < ids.len() {
+        let first = ids[i]
+        while i + 1 < ids.len() && ids[i + 1] == ids[i] + 1 { i = i + 1 }
+        if first == ids[i] { ranges.push("$first") } else { ranges.push("$first-${ids[i]}") }
+        i = i + 1
+    }
+    std.text.join(ranges, ",")
+}
+
+fn cpuinfo(ids: Vec<u64>) -> str needs { Linux } {
+    let fields = ""
+    for line in proc_text("/proc/cpuinfo").lines() {
+        if line.is_empty() { break }
+        let name = line.split(":")[0].trim()
+        match name {
+            "vendor_id" | "cpu family" | "model" | "model name" | "stepping" | "cpu MHz" |
+            "flags" | "cache size" | "bogomips" | "clflush size" | "address sizes" => fields.push("$line\n"),
+            _ => {},
+        }
+    }
+    let text = ""
+    for id in ids {
+        text.push("processor\t: $id\n$fields")
+        text.push("physical id\t: 0\ncore id\t\t: $id\ncpu cores\t: ${ids.len()}\nsiblings\t: ${ids.len()}\n\n")
+    }
+    text
+}
+
+fn Request.affinity(r: Request, cpu: CpuView, init: Task, mut window: InitMemory) needs { Linux } {
+    // Foreign PID arguments are interpreted by Linux in the caller's PID
+    // namespace. Never pass an untrusted PID to the host affinity API.
+    if r.a != 0 || cpu.limit == 0 { r.direct(); return }
+    let mask = read_mask(r.tid.to_i32()) ?? { r.respond(0, 5); return }
+    if r.b < mask.len() || (r.b & 7) != 0 { r.respond(0, 22); return }
+    if !r.valid() { return }
+    let _ = limit_mask(mut mask, cpu.limit)
+    let result = window.output(init, r, r.c, mask)
+    r.respond(if result == 0 { mask.len() } else { 0 }, result)
+}
+
+test "CPU quota, sparse masks and ranges" {
+    assert quota_cpus("max 100000") == 0
+    assert quota_cpus("50000 100000") == 2
+    assert quota_cpus("220000 100000") == 3
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(0x8e)
+    bytes.push_byte(0x89)
+    let ids = limit_mask(mut bytes, 5)
+    assert cpu_ranges(ids) == "1-3,7-8"
+    assert bytes.view_range(0, 2)[1] == 1
+}
+
+// stat field 39 is the processor on which the blocked thread last ran.
+// Respect the caller's effective affinity when a quota trims that set.
+fn Request.getcpu(r: Request, cpu: CpuView, init: Task, mut window: InitMemory) needs { Linux } {
+    if !r.valid() { return }
+    let text = proc_numeric("/proc/${r.tid}/stat")
+    let parts = text.split(") ")
+    if parts.len() < 2 { r.respond(0, 5); return }
+    let fields = parts[parts.len() - 1].split(" ")
+    if fields.len() < 37 { r.respond(0, 5); return }
+    let current = number(fields[36]) ?? { r.respond(0, 5); return }
+    if cpu.limit != 0 {
+        let mask = read_mask(r.tid.to_i32()) ?? { r.respond(0, 5); return }
+        let allowed = limit_mask(mut mask, cpu.limit)
+        if !allowed.is_empty() && !allowed.contains(current) { current = allowed[0] }
+    }
+    if !r.valid() { return }
+    if current > 0xffffffff { r.respond(0, 5); return }
+    let buf = std.bytes.Bytes.zeroed(4)
+    buf.put_u32_le(0, current.to_u32())
+    let e = if r.a == 0 { 0u32 } else { window.output(init, r, r.a, buf) }
+    if e == 0 && r.b != 0 {
+        buf.put_u32_le(0, 0)
+        e = window.output(init, r, r.b, buf)
+    }
+    r.respond(0, e)
+}
+
+// sysfs cpumap is a high-word-first list of 32-bit hexadecimal masks.
+// cpu.ids is already sorted by limit_mask.
+fn cpu_map(ids: Vec<u64>) -> str {
+    if ids.is_empty() { return "0" }
+    let hex = "0123456789abcdef"
+    let result = std.bytes.Bytes.new()
+    let n = ids.len()
+    let digit = ids[n - 1] / 4 + 1
+    while digit > 0 {
+        digit = digit - 1
+        let mask = 0u64
+        while n > 0 && ids[n - 1] / 4 == digit {
+            n = n - 1
+            mask = mask | (1u64 << (ids[n] % 4))
+        }
+        result.push_byte(hex.byte(mask))
+        if digit > 0 && digit % 8 == 0 { result.push_byte(44) }
+    }
+    result.to_str() ?? ""
+}
+
+test "node CPU maps keep sparse CPU IDs in the correct word" {
+    assert cpu_map([0, 1, 2, 3]) == "f"
+    assert cpu_map([0, 3, 31, 32, 65]) == "2,00000001,80000009"
+}

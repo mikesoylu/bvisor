@@ -1,0 +1,679 @@
+namespace bvisor
+
+// A flow terminates the guest-side transport. The external connection is
+// a nonblocking, unprivileged socket owned solely by this worker. A small
+// retransmit ring bounds queued bytes independently of advertised windows.
+const TX_SLOTS: u64 = 16
+const LINK_READ: u64 = 65536
+const RX_WINDOW: u64 = 65535
+
+struct Flight {
+    sacked: bool = false
+    fast: bool = false
+    end: u64
+    packet: std.bytes.Bytes
+    sent: u64
+}
+
+fn distance(start: u64, end: u64) -> u64 {
+    (end + 0x100000000 - start) & 0xffffffff
+}
+
+struct Flow {
+    checksums: LinkChecksums = LinkChecksums {}
+    key: Tuple
+    fd: i32
+    seen: u64
+    connecting: bool = false
+    tx: u64 = 0
+    rx: u64 = 0
+    future: Reorder = Reorder {}
+    window_seq: Option<u64> = .None
+    challenge_due: u64 = 0
+    ack_pending: bool = false
+    delayed_ack: bool = true
+    software_gso: bool = true
+    sack: bool = false
+    timestamps: Option<TcpClock> = .None
+    duplicates: u32 = 0
+    recover: Option<u64> = .None
+    window: u64 = 0
+    shift: Option<u8> = .None
+    upload: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    una: u64 = 0
+    syn: bool = false
+    ring: Vec<Flight> = []
+    quote: std.bytes.Bytes = std.bytes.Bytes.new()
+    first: u64 = 0
+    pending: u64 = 0
+    mss: u64 = 1460
+    budget: u64 = 4
+    timer: LossTimer = LossTimer {}
+    retries: u32 = 0
+    probe_due: u64 = 0
+    probes: u64 = 0
+    input_closed: bool = false
+    output_closed: bool = false
+    done: bool = false
+}
+
+fn Tuple.same(a: Tuple, b: Tuple) -> bool {
+    a.local == b.local && a.remote == b.remote && a.ip == b.ip && a.protocol == b.protocol &&
+        a.v6 == b.v6 && a.high == b.high && a.low == b.low
+}
+
+fn Flow.matches(f: Flow, k: Tuple) -> bool { f.key.same(k) }
+
+fn Flow.allowance(f: Flow) -> u64 {
+    // At most 256 KiB of retained payload, including a partially
+    // acknowledged segment. A smaller negotiated MSS can use all slots.
+    let limit = if f.mss > 16384 { std.num.min(f.budget, 8u64) } else { f.budget }
+    if f.syn || f.output_closed || f.pending >= limit { return 0 }
+    let used = distance(f.una, f.tx)
+    if used >= f.window { return 0 }
+    std.num.min(if f.software_gso { LINK_READ } else { f.mss }, std.num.min(f.window - used, (limit - f.pending) * f.mss))
+}
+
+fn Flow.watch_fd(f: Flow) -> u64 {
+    if f.connecting { return f.fd.to_u64() | (4u64 << 32) }
+    if f.key.protocol == 17 { return watch(f.fd) }
+    let read = f.allowance() != 0
+    let write = !f.upload.is_empty()
+    if !read && !write { return 0xffffffff }
+    let flags = (if read { 1u64 } else { 0u64 }) | (if write { 4u64 } else { 0u64 })
+    f.fd.to_u64() | (flags << 32)
+}
+
+// Locally constructed frames carry their own link prefix. Record only
+// the IP packet and only when the complete write succeeded.
+fn emit_frame(mut tun: Tunnel, frame: [u8]) needs { Linux } {
+    let written = Linux.write(tun.fd, frame) ?? -1
+    if written != frame.len().to_i64() { return }
+    if tun.checksums.rx && frame[0] == 1 { tun.stats.rxPartial = tun.stats.rxPartial + 1 }
+    if tun.capture >= 0 {
+        tun.record(frame[tun.checksums.size()..frame.len()], true)
+    }
+}
+
+fn emit(mut tun: Tunnel, packet: [u8]) needs { Linux } {
+    // A full link queue is packet loss. Never stall unrelated connections.
+    let size = tun.checksums.size()
+    if size == 0 { emit_frame(mut tun, packet); return }
+    tun.staging.clear()
+    tun.staging.resize(size, 0)
+    tun.staging.push_bytes(packet)
+    let written = Linux.write(tun.fd, tun.staging) ?? -1
+    if tun.capture >= 0 && written == tun.staging.len().to_i64() { tun.record(packet, true) }
+}
+
+fn queue_segment(mut f: Flow, flags: u8, move packet: std.bytes.Bytes, advance: u64, now: u64) {
+    if (flags & SYN) != 0 { f.syn = true }
+    if f.pending == 0 {
+        f.retries = 0
+        f.duplicates = 0
+        f.una = f.tx
+        f.timer.due = now + f.timer.interval
+    }
+    f.tx = (f.tx + advance) & 0xffffffff
+    let next = (f.first + f.pending) % TX_SLOTS
+    let flight = Flight { end: f.tx, packet, sent: now }
+    if next == f.ring.len() { f.ring.push(flight) } else { f.ring[next] = flight }
+    f.pending = f.pending + 1
+}
+
+fn acknowledge(mut f: Flow, ack: u64, window: u64, seq: u64) {
+    let used = distance(f.una, f.tx)
+    let delta = distance(f.una, ack)
+    if delta > used { return }
+    // An older segment can advance SND.UNA but must not replace a
+    // window advertised by a newer segment. ACK is already >= SND.UNA.
+    if distance(f.window_seq ?? seq, seq) < 0x80000000 {
+        f.window_seq = .Some(seq)
+        let offered = window << (f.shift ?? 0).to_u64()
+        if f.window != offered { f.duplicates = 0 }
+        f.window = offered
+        if window != 0 { f.probe_due = 0; f.probes = 0 }
+    }
+    if delta == 0 {
+        arm_probe(mut f)
+        return
+    }
+    f.duplicates = 0
+    let latest: Option<u64> = .None
+    while f.pending > 0 && distance(f.una, f.ring[f.first].end) <= delta {
+        // Release the payload immediately. At most one partly acked
+        // segment and the rest of the bounded transmit ring remain.
+        latest = .Some(f.ring[f.first].sent)
+        f.ring[f.first].packet = std.bytes.Bytes.new()
+        f.first = (f.first + 1) % TX_SLOTS
+        f.pending = f.pending - 1
+        if f.syn {
+            // After a SYN timeout start data with at least three seconds.
+            if f.retries > 0 { f.timer.interval = std.num.max(f.timer.interval, 3000000000u64) }
+            f.syn = false
+        }
+        else if f.budget < TX_SLOTS && f.recover.is_none() { f.budget = f.budget + 1 }
+    }
+    if f.recover is .Some(end) {
+        if distance(f.una, end) <= delta { f.recover = .None }
+    }
+    f.timer.advance(f.una, delta, latest, f.pending, f.seen)
+    f.una = ack
+    f.retries = 0
+    arm_probe(mut f)
+}
+
+priv fn arm_probe(mut f: Flow) {
+    if f.pending == 0 && !f.connecting && !f.output_closed && f.window == 0 && f.probe_due == 0 {
+        f.probe_due = f.seen + RTO_MIN
+    }
+}
+
+fn flow_packet(mut f: Flow, seq: u64, flags: u8, payload: [u8], now: u64) -> std.bytes.Bytes {
+    if (flags & ACK) != 0 { f.ack_pending = false }
+    let stamp: Option<TcpTimestamp> = .None
+    if f.timestamps is .Some(clock) {
+        stamp = .Some(clock.stamp(now))
+        clock.last_ack = f.rx
+        f.timestamps = .Some(clock)
+    }
+    let window = (RX_WINDOW - f.upload.len()).to_u16()
+    if f.sack && (flags & SYN) != 0 {
+        timed_frame(f.key, seq, f.rx, flags, payload, window, f.shift.is_some(), [1, 1, 4, 2], stamp, f.checksums)
+    } else if f.sack && flags == ACK && payload.is_empty() && !f.future.spans.is_empty() {
+        let blocks = f.future.blocks(f.rx, stamp.is_some())
+        timed_frame(f.key, seq, f.rx, flags, payload, window, false, blocks, stamp, f.checksums)
+    } else { timed_frame(f.key, seq, f.rx, flags, payload, window, f.shift.is_some(), b"", stamp, f.checksums) }
+}
+
+fn segment(mut f: Flow, mut tun: Tunnel, flags: u8, payload: [u8], now: u64) needs { Linux } {
+    let seq = f.tx
+    let p = flow_packet(mut f, seq, flags, payload, now)
+    emit_frame(mut tun, p)
+    let advance = payload.len() + (if (flags & (FIN | SYN)) != 0 { 1u64 } else { 0u64 })
+    if advance != 0 { queue_segment(mut f, flags, p, advance, now) }
+}
+
+fn reset_stream(mut f: Flow, mut tun: Tunnel) needs { Linux } {
+    emit(mut tun, reply_packet(f.key, f.tx, f.rx, RST | ACK, ""))
+    f.done = true
+}
+
+fn flow_open(s: Segment, addr: [u8], now: u64) -> Flow needs { Linux } fails { std.os.Errno } {
+    let tcp = s.key.protocol == 6
+    let fd = Linux.socket(if s.key.v6 { 10 } else { 2 }, CLOEXEC | 0x800 | (if tcp { 1 } else { 2 }), 0)?
+    errdefer close(fd)
+    // Even an immediately connected stream is checked for SO_ERROR on
+    // POLLOUT before sending SYN-ACK. EINPROGRESS is normal for TCP.
+    let _ = try { Linux.connect(fd, addr, addr.len().to_u32())? } catch {
+        std.os.Errno { code: 115 } if tcp => 0i32,
+        _ => ?,
+    }
+    let f = Flow { key: s.key, fd, seen: now, connecting: tcp }
+    if tcp {
+        let seq = std.bytes.Bytes.zeroed(8)
+        if Linux.random(mut seq.slice_mut(0, 8), 0)? != 8 { fail std.os.Errno { code: 5 } }
+        f.shift = s.shift
+        f.sack = s.sack.is_some()
+        f.tx = std.bytes.load_u32_le(seq, 0).to_u64()
+        f.rx = (s.seq + 1) & 0xffffffff
+        // RFC 6691 subtracts actual option bytes from the peer MSS.
+        // LINK_MSS is an independent cap on this relay's data payload.
+        let overhead = 0u64
+        if s.timestamp is .Some(ts) && s.mss > 12 {
+            f.timestamps = .Some(TcpClock { recent: ts.value, offset: std.bytes.load_u32_le(seq, 4),
+                last_ack: f.rx, updated: now })
+            overhead = 12
+        }
+        f.mss = std.num.min(LINK_MSS, s.mss - overhead)
+    }
+    f
+}
+
+// Keep the normal guest-to-host path copy-free. A short nonblocking
+// write consumes receive-window space until the socket is writable.
+fn push_upstream(fd: i32, data: [u8]) -> u64 needs { Linux } fails { std.os.Errno } {
+    let n = try { Linux.send(fd, data, 0x4000)? } catch {
+        std.os.Errno { code: 11 } | std.os.Errno { code: 4 } => 0i64,
+        _ => ?,
+    }
+    n.to_u64()
+}
+
+fn receive_stream(mut f: Flow, payload: [u8]) -> u64 needs { Linux } fails { std.os.Errno } {
+    let base = f.upload.len()
+    let n = std.num.min(payload.len(), RX_WINDOW - base)
+    if n == 0 { return 0 }
+    let written = if base == 0 { push_upstream(f.fd, payload[0..n])? } else { 0u64 }
+    if written < n {
+        f.upload.resize(base + n - written, 0)
+        f.upload.copy_from_slice(base, payload, written, n - written)
+    }
+    n
+}
+
+fn flush_stream(mut f: Flow, mut tun: Tunnel, now: u64) needs { Linux } {
+    let n = push_upstream(f.fd, f.upload.view_range(f.sent, f.upload.len())) ?? { reset_stream(mut f, mut tun); return }
+    f.sent = f.sent + n
+    if f.sent != f.upload.len() { return }
+    f.sent = 0
+    f.upload = std.bytes.Bytes.new()
+    if f.input_closed {
+        let _ = Linux.shutdown(f.fd, 1)
+        if f.output_closed && f.pending == 0 { f.done = true }
+    } else {
+        // Reopen the receive window independently of traffic arriving
+        // in the opposite direction.
+        segment(mut f, mut tun, ACK, "", now)
+    }
+}
+
+fn ingest(mut f: Flow, mut tun: Tunnel, s: Segment, pkt: [u8], now: u64, mut budget: IcmpBudget) needs { Linux } {
+    let payload = pkt[s.offset..pkt.len()]
+    if s.key.protocol == 17 {
+        f.seen = now
+        let sent = try { Linux.send(f.fd, payload, 0x4000)? } catch {
+            std.os.Errno { code } => { udp_error(mut f, mut tun, code, now, mut budget); return },
+        }
+        if sent.to_u64() == payload.len() {
+            f.quote.resize(s.offset, 0)
+            f.quote.copy_from_slice(0, pkt, 0, s.offset)
+        }
+        return
+    }
+    let space = RX_WINDOW - f.upload.len()
+    if (s.flags & RST) != 0 {
+        if s.seq == f.rx { f.done = true }
+        else if !f.connecting && distance(f.rx, s.seq) < space && now >= f.challenge_due {
+            f.challenge_due = now + 100000000
+            segment(mut f, mut tun, ACK, "", now)
+        }
+        return
+    }
+    if f.connecting { return }
+    if f.timestamps is .Some(clock) {
+        let ts = s.timestamp ?? { return }
+        if clock.stale(ts.value, now) { segment(mut f, mut tun, ACK, "", now); return }
+    }
+    if (s.flags & SYN) != 0 {
+        if f.syn && distance(s.seq, f.rx) == 1 {
+            if f.timestamps.is_some() { remember_timestamp(mut f, s, now) }
+            f.timer.uncertain = .Some(f.tx)
+            let seq = f.una
+            emit_frame(mut tun, flow_packet(mut f, seq, SYN | ACK, "", now))
+        }
+        else if now >= f.challenge_due {
+            f.challenge_due = now + 100000000
+            segment(mut f, mut tun, ACK, "", now)
+        }
+        return
+    }
+    if (s.flags & ACK) == 0 { return }
+    let part = receive_part(f.rx, space, s.seq, payload.len(), (s.flags & FIN) != 0) ?? {
+        segment(mut f, mut tun, ACK, "", now)
+        return
+    }
+    if s.ack != f.tx && distance(f.tx, s.ack) < 0x80000000 {
+        segment(mut f, mut tun, ACK, "", now)
+        return
+    }
+    if f.timestamps.is_some() { remember_timestamp(mut f, s, now) }
+    f.seen = now
+    let duplicate = s.ack == f.una && s.seq == f.rx && payload.is_empty() && (s.flags & FIN) == 0 &&
+        (s.window << (f.shift ?? 0).to_u64()) == f.window
+    acknowledge(mut f, s.ack, s.window, s.seq)
+    if f.syn { return }
+    if duplicate || s.sack.is_some() { check_loss(mut f, mut tun, s, pkt, duplicate, now) }
+    if payload.len() > 0 || (s.flags & FIN) != 0 {
+        // A normal in-order segment can share a cumulative ACK with
+        // the next one in this batch. Gaps, fills, retransmissions,
+        // PUSH, FIN and backpressure get an immediate reply.
+        let batch = f.delayed_ack && !f.ack_pending && !f.input_closed && (s.flags & (FIN | PSH)) == 0 &&
+            s.seq == f.rx && part.count == payload.len() && payload.len() <= LINK_MSS &&
+            f.future.spans.is_empty() && f.future.fin.is_none()
+        try { ordered_stream(mut f, part, payload)? } catch {
+            std.os.Errno { .. } => { reset_stream(mut f, mut tun); return },
+        }
+        if batch && f.upload.is_empty() { f.ack_pending = true }
+        else { segment(mut f, mut tun, ACK, "", now) }
+    }
+    if f.input_closed && f.output_closed && f.pending == 0 && f.upload.is_empty() { f.done = true }
+}
+
+fn handle_packet(mut flows: Vec<Flow>, mut tun: Tunnel, mut frame: std.bytes.Bytes, n: u64, info: FrameInfo, policy: RelayPolicy, now: u64,
+    mut budget: IcmpBudget, mut run: TcpReceiveRun) needs { Linux } {
+    let pkt = frame.view_range(info.prefix, n)
+    let decoded = if info.partial == 0 { parse_packet(pkt) } else { parse_checked(pkt, info.partial) }
+    let .Some(s) = decoded else {
+        if run.first.is_some() { run.flush(mut flows, mut tun, mut budget) }
+        return
+    }
+    if run.first.is_some() {
+        if info.segment == 0 && run.append(flows[run.index], s, pkt, now) {
+            tun.stats.groMerged = tun.stats.groMerged + 1
+            if (s.flags & PSH) != 0 || run.length == RX_WINDOW {
+                run.flush(mut flows, mut tun, mut budget)
+            }
+            return
+        }
+        run.flush(mut flows, mut tun, mut budget)
+    }
+    if s.key.protocol == 1 || s.key.protocol == 58 {
+        link_emit(mut tun, echo_reply(s, pkt))
+        return
+    }
+    let i = 0u64
+    while i < flows.len() && !flows[i].matches(s.key) { i = i + 1 }
+    if i == flows.len() {
+        if s.key.protocol == 6 && (s.flags & (SYN | ACK | RST | FIN)) != SYN { return }
+        let addr = upstream_address(s.key, policy)
+        if addr.is_empty() || i >= policy.flow_limit {
+            if s.key.protocol == 6 { emit(mut tun, reply_packet(s.key, 0, s.seq + 1, RST | ACK, "")) }
+            return
+        }
+        let f = flow_open(s, addr, now) ?? {
+            if s.key.protocol == 6 { emit(mut tun, reply_packet(s.key, 0, s.seq + 1, RST | ACK, "")) }
+            return
+        }
+        f.delayed_ack = policy.delayed_ack
+        f.software_gso = policy.software_gso
+        f.checksums = tun.checksums
+        flows.push(f)
+        tun.stats.queuesUsed = 1
+    }
+    if policy.gro && info.segment == 0 && run.start(flows[i], i, s, mut frame, n, info, now) { return }
+    if flows[i].done { return }
+    ingest(mut flows[i], mut tun, s, frame.view_range(info.prefix, n), now, mut budget)
+    // A combined in-order write advances the window sequence as far
+    // as the start of the last accepted TCP segment, including wrap.
+    if info.segment != 0 && flows[i].window_seq == .Some(s.seq) {
+        let count = n - info.prefix - s.offset
+        let consumed = count + (if (s.flags & FIN) != 0 { 1u64 } else { 0u64 })
+        if count != 0 && distance(s.seq, flows[i].rx) == consumed {
+            let advance = ((count - 1) / info.segment) * info.segment
+            flows[i].window_seq = .Some((s.seq + advance) & 0xffffffff)
+        }
+    }
+}
+
+fn handle_remote(mut f: Flow, mut tun: Tunnel, mut buf: std.bytes.Bytes, now: u64, mut budget: IcmpBudget) needs { Linux } {
+    if f.connecting {
+        let result: Vec<u32> = [1]
+        let size: Vec<u32> = [4]
+        if (Linux.peer(f.fd, 1, 4, mut result, mut size) ?? -1) != 0 || result[0] != 0 {
+            reset_stream(mut f, mut tun)
+            return
+        }
+        f.connecting = false
+        f.seen = now
+        segment(mut f, mut tun, SYN | ACK, "", now)
+        return
+    }
+    let udp = f.key.protocol == 17
+    let n = if !udp { f.allowance() } else if f.key.v6 { 65527u64 } else { 65507u64 }
+    let count = try { Linux.recv(f.fd, mut buf.slice_mut(0, n), if udp { 32 } else { 0 })? } catch {
+        std.os.Errno { code: 11 } | std.os.Errno { code: 4 } => return,
+        std.os.Errno { code } => {
+            if udp { udp_error(mut f, mut tun, code, now, mut budget) }
+            else { reset_stream(mut f, mut tun) }
+            return
+        },
+    }
+    f.seen = now
+    if count.to_u64() > n { return }
+    let payload = buf.view_range(0, count.to_u64())
+    if udp && payload.len() + (if f.key.v6 { 48u64 } else { 28u64 }) <= LINK_MTU {
+        let packet = timed_frame(f.key, 0, 0, 0, payload, 65535, false, b"", .None, f.checksums)
+        emit_frame(mut tun, packet)
+    } else if udp { link_emit(mut tun, reply_packet(f.key, 0, 0, 0, payload)) }
+    else if count == 0 {
+        f.output_closed = true
+        segment(mut f, mut tun, FIN | ACK, "", now)
+    } else {
+        let pos = 0u64
+        while pos < payload.len() {
+            let end = std.num.min(pos + f.mss, payload.len())
+            let flags = if end == payload.len() { PSH | ACK } else { ACK }
+            segment(mut f, mut tun, flags, payload[pos..end], now)
+            pos = end
+        }
+    }
+}
+
+fn expire(mut f: Flow, mut tun: Tunnel, now: u64) needs { Linux } {
+    if f.key.protocol == 17 { f.done = now >= f.idle_limit(); return }
+    if now >= f.idle_limit() {
+        reset_stream(mut f, mut tun)
+        return
+    }
+    if f.pending == 0 {
+        // A guest window update can be lost just like a data packet.
+        // Solicit a fresh ACK using an empty segment at SND.UNA - 1.
+        // The probe neither consumes sequence space nor reads upstream.
+        if f.connecting || f.output_closed || f.window != 0 { return }
+        if f.probe_due == 0 || now < f.probe_due { return }
+        let seq = (f.una + 0xffffffff) & 0xffffffff
+        emit_frame(mut tun, flow_packet(mut f, seq, ACK, "", now))
+        if f.probes < 8 { f.probes = f.probes + 1 }
+        f.probe_due = now + (RTO_MIN << f.probes)
+        return
+    }
+    if now < f.timer.due { return }
+    if f.retries == 6 && (f.window != 0 || f.syn) { reset_stream(mut f, mut tun); return }
+    for i in 0..f.pending { f.ring[(f.first + i) % TX_SLOTS].sacked = false }
+    f.duplicates = 0
+    f.recover = .None
+    f.timer.interval = std.num.min(RTO_MAX, f.timer.interval * 2)
+    repeat_first(mut f, mut tun, now)
+    f.budget = 1
+    if f.retries < 6 { f.retries = f.retries + 1 }
+}
+
+priv fn from_guest(mut flows: Vec<Flow>, mut tun: Tunnel, mut frame: std.bytes.Bytes, n: u64, info: FrameInfo, policy: RelayPolicy, now: u64,
+    mut budget: IcmpBudget, mut fragments: Vec<Assembly>, mut run: TcpReceiveRun) needs { Linux } {
+    let pkt = frame.view_range(info.prefix, n)
+    if fragmented(pkt) {
+        if run.first.is_some() { run.flush(mut flows, mut tun, mut budget) }
+        if reassemble(mut fragments, pkt, now) is .Some(packet) {
+            let size = packet.len()
+            handle_packet(mut flows, mut tun, mut packet, size, FrameInfo {}, policy, now, mut budget, mut run)
+        }
+    } else { handle_packet(mut flows, mut tun, mut frame, n, info, policy, now, mut budget, mut run) }
+}
+
+fn transport(control: i32, policy: RelayPolicy, qdisc: QueueDiscipline, capture: i32, binary: bool) needs { Linux, std.sys.Clock }
+    fails { std.os.Errno, std.Malformed } {
+    let msg = receive_fds(control, 16)?
+    if msg.fds.len() != 1 || msg.body != "link" { return }
+    let tun = Tunnel { fd: msg.fds[0], checksums: policy.checksums, capture, binary }
+    // PCAP and packet logging observe fully checksummed packets. Keep
+    // framing enabled on an RX-only link even while calculating sums.
+    tun.checksums.capture = capture >= 0
+    if capture >= 0 {
+        tun.row = std.bytes.Bytes.with_capacity(17 + (if binary { LINK_MTU } else { MAX_PACKET_HEAD }))
+    }
+    let _ = Linux.fcntl(tun.fd, 4, 0x800)?
+    let flows = Vec.new<Flow>()
+    let fragments = Vec.new<Assembly>()
+    let run = TcpReceiveRun {}
+    let batch = if qdisc.mode == "none" { 1u64 } else { 8u64 }
+    let aggregate = policy.gro && batch > 1
+    if aggregate { run.data = std.bytes.Bytes.zeroed(GRO_FRAME) }
+    let bucket = qdisc.bucket()
+    let paused = policy.initial_pause
+    let budget = IcmpBudget {}
+    let poll = Vec.new<u64>()
+    let limit = LINK_MTU + policy.checksums.size()
+    let buf = std.bytes.Bytes.zeroed(if aggregate { GRO_FRAME } else { std.num.max(limit, LINK_READ) })
+    send(control, "up")?
+    while true {
+        poll.clear()
+        poll.push(watch(control))
+        let delayed = bucket.due != 0
+        poll.push(if delayed { 0xffffffffu64 } else { watch(tun.fd) })
+        let deadline = 0xffffffffffffffffu64
+        for f in mut flows {
+            // Never wait for a timer or a second packet before replying.
+            if f.ack_pending && !f.done { segment(mut f, mut tun, ACK, "", std.sys.Clock.now()) }
+            poll.push(f.watch_fd())
+            deadline = std.num.min(deadline, f.deadline())
+        }
+        for q in fragments { deadline = std.num.min(deadline, q.created + FRAGMENT_LIFETIME) }
+        let count = poll.len()
+        if delayed {
+            wait_packet(mut poll, std.num.min(deadline, bucket.due), std.sys.Clock.now())?
+        } else {
+            let timeout = if flows.is_empty() && fragments.is_empty() { -1i32 }
+                else { deadline_ms(deadline, std.sys.Clock.now(), -1) }
+            let _ = Linux.poll(mut poll, count, timeout)?
+        }
+        if ready(poll[0]) {
+            paused = relay_change(control, tun, mut buf, mut flows, mut fragments, mut bucket, true)? ?? { return }
+            continue
+        }
+        if paused {
+            if ready(poll[1]) { let _ = discard_link(tun.fd, mut buf, 16)? }
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if !fragments.is_empty() && now >= deadline { expire_fragments(mut fragments, now) }
+        let i = flows.len()
+        while i > 0 {
+            i = i - 1
+            let events = poll[i + 2] >> 48
+            if !flows[i].done && events != 0 {
+                if !flows[i].upload.is_empty() && (events & 0x3c) != 0 { flush_stream(mut flows[i], mut tun, now) }
+                if !flows[i].done && (flows[i].connecting || flows[i].key.protocol == 17 ||
+                    ((events & 0x39) != 0 && flows[i].allowance() > 0)) {
+                    handle_remote(mut flows[i], mut tun, mut buf, now, mut budget)
+                }
+            }
+            if !flows[i].done { expire(mut flows[i], mut tun, now) }
+            if flows[i].done {
+                let old = flows.swap_remove(i) ?? { continue }
+                close(old.fd)
+            }
+        }
+        if delayed && now >= bucket.due {
+            let size = bucket.packet.len()
+            if bucket.claim(policy.credit_page, size, now)? {
+                from_guest(mut flows, mut tun, mut bucket.packet, size, FrameInfo {}, policy, now, mut budget, mut fragments, mut run)
+                bucket.packet.clear()
+            }
+        }
+        if !delayed && ready(poll[1]) {
+            // Bound TUN work between control polls. Avoid another read
+            // on a stream of small requests or download acknowledgments.
+            for _ in 0..batch {
+                let n = try { Linux.read(tun.fd, mut buf.slice_mut(0, limit))? } catch {
+                    std.os.Errno { code: 11 } | std.os.Errno { code: 4 } => break,
+                    _ => ?,
+                }
+                if n == 0 { return }
+                let info = tun_input(mut buf, n.to_u64(), policy.checksums, tun.capture >= 0 || bucket.rate != 0) ?? { continue }
+                if info.prefix != 0 && buf.byte(0) == 1 {
+                    tun.stats.txPartial = tun.stats.txPartial + 1
+                    if buf.byte(1) != 0 { tun.stats.txGSO = tun.stats.txGSO + 1 }
+                }
+                let pkt = buf.view_range(info.prefix, n.to_u64())
+                if tun.capture >= 0 { tun.record(pkt, false) }
+                let received = if bucket.rate == 0 { now } else { std.sys.Clock.now() }
+                if bucket.rate != 0 && !bucket.claim(policy.credit_page, pkt.len(), received)? {
+                    bucket.packet.push_bytes(pkt)
+                    break
+                }
+                from_guest(mut flows, mut tun, mut buf, n.to_u64(), info, policy, received, mut budget, mut fragments, mut run)
+                if n.to_u64() - info.prefix < 1024 && run.first.is_none() { break }
+            }
+        }
+        // Never wait for another packet to finish the current run.
+        if run.first.is_some() { run.flush(mut flows, mut tun, mut budget) }
+    }
+}
+
+test "TCP window sequence wrap, partial ACK, stale ACK and ring reuse" {
+    let key = Tuple { protocol: 6, ip: GATEWAY, local: 1, remote: 2 }
+    let flow = Flow { key, fd: -1, seen: 0, tx: 0xfffffffe, window: 65535, una: 0xfffffffe }
+    let b = std.bytes.Bytes.zeroed(4)
+    for i in 0..4 { queue_segment(mut flow, ACK, b.clone(), 4, i) }
+    assert flow.tx == 14 && flow.allowance() == 0
+    acknowledge(mut flow, 1, 16, 0)
+    assert flow.pending == 4 && flow.una == 1
+    acknowledge(mut flow, 6, 16, 0)
+    assert flow.pending == 2 && flow.allowance() == 8
+    acknowledge(mut flow, 3, 0, 0)
+    acknowledge(mut flow, 17, 0, 0)
+    assert flow.window == 16
+    acknowledge(mut flow, 14, 0, 0)
+    assert flow.pending == 0 && flow.allowance() == 0
+    acknowledge(mut flow, 14, 65535, 0)
+    for i in 0..48 {
+        queue_segment(mut flow, ACK, b.clone(), 4, i)
+        let ack = flow.tx
+        acknowledge(mut flow, ack, 65535, 0)
+    }
+    assert flow.ring.len() == TX_SLOTS && flow.pending == 0 && flow.allowance() == 1460 * TX_SLOTS
+}
+
+test "TCP negotiates window scaling within bounded reads" {
+    assert (window_scale([2, 4, 5, 180, 1, 3, 3, 9]) ?? 0) == 9
+    assert (window_scale([3, 3, 255]) ?? 0) == 14
+    assert window_scale([0, 3, 3, 1]).is_none()
+    assert window_scale([3, 2]).is_none()
+    assert window_scale([3, 3, 1, 3, 3, 2]).is_none()
+    let key = Tuple { protocol: 6, ip: GUEST_IP, local: 1, remote: 2 }
+    let p = link_packet(key, 9, 10, SYN | ACK, "", 65535, true)
+    let s = parse_packet(p) ?? { fail Error { message: "bad scaled SYN" } }
+    assert s.offset == 48 && s.window == 65535 && s.mss == LINK_MSS && (s.shift ?? 1) == 0
+    let f = Flow { key, fd: -1, seen: 0, shift: .Some(14), mss: LINK_MSS, budget: TX_SLOTS }
+    acknowledge(mut f, 0, 65535, 0)
+    assert f.window == 1073725440 && f.allowance() == LINK_READ
+    acknowledge(mut f, 0, 1, 0)
+    assert f.allowance() == 16384
+}
+
+test "large TCP payloads retain the same upper bound per flow" {
+    let key = Tuple { protocol: 6, ip: GUEST_IP, local: 101, remote: 123 }
+    let f = Flow { key, fd: -1, seen: 0, window: 1000000, budget: TX_SLOTS, mss: LINK_MSS }
+    f.pending = 7
+    assert f.allowance() == 32768
+    f.pending = 8
+    assert f.allowance() == 0
+    f.mss = 16385
+    assert f.allowance() == 0
+    f.mss = 16384
+    assert f.allowance() == LINK_READ
+    f.pending = 15
+    assert f.allowance() == 16384
+    f.budget = 1
+    assert f.allowance() == 0
+}
+
+test "TCP window probes retry and do not advance the stream" {
+    provide { Linux } {
+        let pair = socket_pair()?
+        let link = Tunnel { fd: pair.0 }
+        defer close(pair.0)
+        defer close(pair.1)
+        let k = Tuple { protocol: 6, ip: GUEST_IP, local: 30, remote: 40 }
+        let f = Flow { key: k, fd: -1, seen: 1, rx: 7, window: 800 }
+        acknowledge(mut f, 0, 0, 0)
+        assert f.probe_due == 200000001 && f.probes == 0 && f.deadline() == f.probe_due
+        f.seen = 2
+        acknowledge(mut f, 0, 0, 0)
+        assert f.probe_due == 200000001
+        let due = f.probe_due
+        expire(mut f, mut link, due)
+        assert readable(pair.1, 10)
+        let data = std.bytes.Bytes.zeroed(40)
+        assert Linux.read(pair.1, mut data.slice_mut(0, 40))? == 40
+        let probe = parse_packet(data) ?? { fail Error { message: "bad window probe" } }
+        assert probe.seq == 0xffffffff && probe.ack == 7 && probe.flags == ACK
+        assert f.tx == 0 && f.pending == 0 && f.probe_due == due + 400000000
+        acknowledge(mut f, 0, 800, 0)
+        expire(mut f, mut link, 2000000000)
+        assert f.probe_due == 0 && f.probes == 0 && f.allowance() == 800
+        assert !readable(pair.1, 0)
+    }
+}

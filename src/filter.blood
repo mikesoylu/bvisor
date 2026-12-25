@@ -1,0 +1,566 @@
+namespace bvisor
+
+// Classic BPF over struct seccomp_data (x86-64). The kernel caches unconditional
+// allows. Only calls requiring virtual state wake the Blood supervisor.
+const ALLOW: u32 = 0x7fff0000
+const NOTIFY: u32 = 0x7fc00000
+const TRACE_CLONE3: u32 = 0x7ff001b3 // SECCOMP_RET_TRACE, data = 435
+const SAFE_CLONE_FLAGS: u32 = 0x013d5f00
+const EPERM: u32 = 0x50001
+const ENOSYS: u32 = 0x50026
+const EAFNOSUPPORT: u32 = 0x50061
+
+fn insn(mut b: std.bytes.Bytes, code: u16, yes: u8, no: u8, k: u32) {
+    b.push_u16_le(code)
+    b.push_byte(yes)
+    b.push_byte(no)
+    b.push_u32_le(k)
+}
+
+fn ret(mut b: std.bytes.Bytes, action: u32) { insn(mut b, 6, 0, 0, action) }
+fn rule(mut b: std.bytes.Bytes, nr: u32, action: u32) {
+    insn(mut b, 0x15, 0, 1, nr)
+    ret(mut b, action)
+}
+
+fn notified_calls() -> Vec<u32> {
+    [0, 1, 9, 11, 17, 18, 25, 28, 22, 32, 33, 57, 253, 283, 284, 290, 292, 293, 294, 14, 62, 200, 234, 2, 257, 13, 37, 38, 41, 42, 44, 45, 46, 47, 48, 49, 51, 52, 54, 55, 56, 63, 64, 65, 66, 218, 220, 68, 69, 70, 71, 99, 103, 105, 106, 131,
+        58, 59, 322, 113, 114, 117, 119, 122, 123, 125, 126, 157, 162, 170, 171, 204, 237, 238, 239, 250, 306, 309, 310, 311, 437, 4, 6, 21, 262, 269, 332, 439,
+        78, 217, 89, 267, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 299, 307,
+        16, 137, 138, 140, 141, 144, 145, 222, 223, 308, 314, 315, 206, 207, 208, 209, 210, 333, 425, 426, 427, 431, 438, 444, 445, 446]
+}
+
+// Keep every unconditional permission explicit. New kernel calls, gaps
+// in the ABI and unsupported x32 calls never inherit a nearby allow.
+fn delegated_calls() -> Vec<u32> {
+    [
+        // Descriptor I/O, directory iteration and readiness.
+        0, 1, 3, 5, 7, 8, 17, 18, 19, 20, 22, 23, 32, 33, 40, 73, 74, 75, 77, 78,
+        138, 187, 213, 217, 221, 232, 233, 270, 271, 281, 282, 283, 284, 285, 286, 287,
+        289, 290, 291, 292, 293, 295, 296, 327, 328, 436, 441,
+        // Memory local to this process and its children.
+        10, 12, 26, 27, 150, 152, 324,
+        // Signal handling, sleep, clocks, timers and thread synchronization.
+        14, 15, 24, 34, 35, 36, 62, 96, 127, 128, 129, 130,
+        200, 201, 202, 219, 224, 225, 226, 228, 229, 230, 234,
+        273, 297, 334, 449,
+        // PID namespace, process identity, wait, execution and accounting.
+        39, 57, 58, 59, 60, 61, 97, 98, 100, 102, 104, 107, 108, 109, 110,
+        111, 112, 115, 118, 120, 121, 124, 125, 143, 146, 147, 148,
+        160, 186, 203, 231, 247, 252, 302, 318, 322, 424, 434,
+        // File operations inside the pivoted tree with Landlock enforced.
+        76, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 90, 91,
+        92, 93, 94, 95, 132, 137, 235, 253, 254, 255, 258, 260, 261,
+        263, 264, 265, 266, 268, 280, 294, 316, 452,
+        // Existing sockets. Creation and options are checked separately.
+        42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 288, 299, 307,
+        // Shared memory and POSIX queues in the private IPC namespace.
+        30, 67, 240, 241, 242, 243, 245,
+    ]
+}
+
+fn conditional_calls() -> Vec<u32> {
+    [9, 13, 16, 25, 28, 29, 31, 41, 53, 54, 55, 56, 72, 131, 133, 135, 141, 144, 157, 158, 251, 259, 272, 274, 275, 276, 277, 317, 319, 326, 428]
+}
+
+// A conditional block either returns a verdict or skips the entire
+// block with the syscall number still in the accumulator.
+fn guarded(mut b: std.bytes.Bytes, nr: u32, block: [u8]) {
+    insn(mut b, 0x15, 0, (block.len() / 8).to_u8(), nr)
+    b.push_bytes(block)
+}
+
+fn scalar_choices(mut b: std.bytes.Bytes, nr: u32, offset: u32, values: Vec<u32>, denied: u32) {
+    let block = std.bytes.Bytes.new()
+    insn(mut block, 0x20, 0, 0, offset)
+    for value in values { rule(mut block, value, ALLOW) }
+    ret(mut block, denied)
+    guarded(mut b, nr, block)
+}
+
+fn scalar_flags(mut b: std.bytes.Bytes, nr: u32, offset: u32, allowed: u32) {
+    flag_mask(mut b, nr, offset, allowed, EPERM)
+}
+
+fn flag_mask(mut b: std.bytes.Bytes, nr: u32, offset: u32, allowed: u32, denied: u32) {
+    let block = std.bytes.Bytes.new()
+    insn(mut block, 0x20, 0, 0, offset)
+    insn(mut block, 0x45, 0, 1, 0xffffffff ^ allowed)
+    ret(mut block, denied)
+    ret(mut block, ALLOW)
+    guarded(mut b, nr, block)
+}
+
+// Linux decodes the type from mode & S_IFMT. Allow only regular files
+// (including the implicit type) and FIFOs in the guest's writable trees.
+fn node_filter(mut b: std.bytes.Bytes, nr: u32, offset: u32) {
+    let block = std.bytes.Bytes.new()
+    insn(mut block, 0x20, 0, 0, offset)
+    insn(mut block, 0x54, 0, 0, 0xf000)
+    for kind in [0u32, 0x8000u32, 0x1000u32] { rule(mut block, kind, ALLOW) }
+    ret(mut block, EPERM)
+    guarded(mut b, nr, block)
+}
+
+fn require_scalar(mut block: std.bytes.Bytes, offset: u32, expected: u32) {
+    insn(mut block, 0x20, 0, 0, offset)
+    insn(mut block, 0x15, 1, 0, expected)
+    ret(mut block, EPERM)
+}
+
+// A null pointer to the selected argument keeps the call in Linux.
+fn notify_pointer(mut b: std.bytes.Bytes, nr: u32, offset: u32) {
+    let block = std.bytes.Bytes.new()
+    insn(mut block, 0x20, 0, 0, offset + 4)
+    insn(mut block, 0x15, 0, 2, 0)
+    insn(mut block, 0x20, 0, 0, offset)
+    insn(mut block, 0x15, 1, 0, 0)
+    ret(mut block, NOTIFY)
+    ret(mut block, ALLOW)
+    guarded(mut b, nr, block)
+}
+
+fn file_context_filter(mut b: std.bytes.Bytes) {
+    // Validate the scalar flags before refusing mount privileges. No
+    // path is read, even when the caller has the virtual UTS grant.
+    for (nr, offset, allowed) in [(429u32, 48u32, 0x77u32), (430u32, 24u32, 1u32), (432u32, 24u32, 1u32)] {
+        let block = std.bytes.Bytes.new()
+        insn(mut block, 0x20, 0, 0, offset)
+        insn(mut block, 0x45, 0, 1, 0xffffffff ^ allowed)
+        ret(mut block, 0x50016)
+        if nr == 432 {
+            // fsmount validates the attribute mask as well as CLOEXEC.
+            insn(mut block, 0x20, 0, 0, 32)
+            insn(mut block, 0x45, 0, 1, 0xffffff80)
+            ret(mut block, 0x50016)
+        }
+        ret(mut block, EPERM)
+        guarded(mut b, nr, block)
+    }
+    // unshare takes unsigned long. Permit only CLONE_FS and CLONE_FILES.
+    // No namespace or change of root, credentials or address space.
+    let split = std.bytes.Bytes.new()
+    require_scalar(mut split, 20, 0)
+    insn(mut split, 0x20, 0, 0, 16)
+    insn(mut split, 0x45, 0, 1, 0xfffff9ff)
+    ret(mut split, EPERM)
+    ret(mut split, ALLOW)
+    guarded(mut b, 272, split)
+
+    // Without OPEN_TREE_CLONE the result is an O_PATH handle. Permit
+    // only CLOEXEC, EMPTY_PATH, NO_AUTOMOUNT and SYMLINK_NOFOLLOW.
+    let path = std.bytes.Bytes.new()
+    insn(mut path, 0x20, 0, 0, 32)
+    insn(mut path, 0x45, 0, 1, 1)
+    ret(mut path, EPERM)
+    insn(mut path, 0x45, 0, 1, 0xffffffff ^ 0x81900)
+    ret(mut path, 0x50016)
+    ret(mut path, ALLOW)
+    guarded(mut b, 428, path)
+}
+
+// Only the calling thread, with non-real-time policies. All selectors
+// are scalars. The kernel still checks permissions and resource limits.
+fn scheduling_filter(mut b: std.bytes.Bytes) {
+    let nice = std.bytes.Bytes.new()
+    require_scalar(mut nice, 16, 0) // PRIO_PROCESS
+    require_scalar(mut nice, 24, 0)
+    insn(mut nice, 0x20, 0, 0, 32)
+    insn(mut nice, 0x25, 0, 1, 19) // unsigned, excludes negative nice
+    ret(mut nice, EPERM)
+    ret(mut nice, NOTIFY)
+    guarded(mut b, 141, nice)
+
+    let policy = std.bytes.Bytes.new()
+    require_scalar(mut policy, 16, 0)
+    insn(mut policy, 0x20, 0, 0, 24)
+    for mode in [0u32, 3u32, 5u32] { rule(mut policy, mode, NOTIFY) } // OTHER, BATCH, IDLE
+    ret(mut policy, EPERM)
+    guarded(mut b, 144, policy)
+
+    let io = std.bytes.Bytes.new()
+    require_scalar(mut io, 16, 1) // IOPRIO_WHO_PROCESS
+    require_scalar(mut io, 24, 0)
+    insn(mut io, 0x20, 0, 0, 32)
+    // Default, best-effort levels 4..7 and idle, without I/O hints.
+    for level in [0u32, 0x4004u32, 0x4005u32, 0x4006u32, 0x4007u32, 0x6000u32] { rule(mut io, level, ALLOW) }
+    ret(mut io, EPERM)
+    guarded(mut b, 251, io)
+}
+
+// Check the entire tuple before reaching the supervisor. Even a
+// CONTINUE response cannot create a socket outside this list.
+fn socket_family(mut block: std.bytes.Bytes, family: u32, pairs: Vec<(u32, u32)>, action: u32) {
+    let choices = std.bytes.Bytes.new()
+    for pair in pairs {
+        insn(mut choices, 0x20, 0, 0, 24)
+        insn(mut choices, 0x54, 0, 0, 0xfff7f7ff) // CLOEXEC and NONBLOCK
+        insn(mut choices, 0x15, 0, 3, pair.0)
+        insn(mut choices, 0x20, 0, 0, 32)
+        rule(mut choices, pair.1, action)
+    }
+    ret(mut choices, EAFNOSUPPORT)
+    guarded(mut block, family, choices)
+}
+
+@derive(Copy)
+enum SocketPolicy { Worker, Guest(FilterConfig) }
+
+fn socket_filter(mut b: std.bytes.Bytes, policy: SocketPolicy) {
+    let block = std.bytes.Bytes.new()
+    for off in [20u32, 28u32, 36u32] {
+        insn(mut block, 0x20, 0, 0, off)
+        insn(mut block, 0x15, 1, 0, 0)
+        ret(mut block, EAFNOSUPPORT)
+    }
+    insn(mut block, 0x20, 0, 0, 16)
+    if policy is .Worker {
+        for family in [2u32, 10u32] {
+            socket_family(mut block, family, [(1, 0), (1, 6), (2, 0), (2, 17)], ALLOW)
+        }
+    } else {
+        socket_family(mut block, 1, [(1, 0), (2, 0), (5, 0)], NOTIFY)
+        socket_family(mut block, 2, [(1, 0), (1, 6), (2, 0), (2, 17), (2, 1)], NOTIFY)
+        socket_family(mut block, 10, [(1, 0), (1, 6), (2, 0), (2, 17), (2, 58)], NOTIFY)
+        if policy is .Guest(config) {
+            let pairs = Vec.new<(u32, u32)>()
+            if config.netlink_route { pairs.push((2, 0)); pairs.push((3, 0)) }
+            if config.netlink_diag { pairs.push((2, 4)); pairs.push((3, 4)) }
+            if config.netlink_uevent { pairs.push((2, 15)); pairs.push((3, 15)) }
+            if !pairs.is_empty() { socket_family(mut block, 16, pairs, NOTIFY) }
+        }
+    }
+    ret(mut block, EAFNOSUPPORT)
+    guarded(mut b, 41, block)
+}
+
+// Only AF_UNIX stream, datagram and sequenced packet pairs. Restrict
+// protocol too, so no second family can request an out-of-policy socket.
+fn pair_filter(mut b: std.bytes.Bytes) {
+    let block = std.bytes.Bytes.new()
+    insn(mut block, 0x20, 0, 0, 16)
+    insn(mut block, 0x15, 1, 0, 1)
+    ret(mut block, EPERM)
+    insn(mut block, 0x20, 0, 0, 32)
+    insn(mut block, 0x15, 1, 0, 0)
+    ret(mut block, EPERM)
+    insn(mut block, 0x20, 0, 0, 24)
+    insn(mut block, 0x54, 0, 0, 0xfff7f7ff)
+    for ty in [1u32, 2u32, 5u32] { rule(mut block, ty, ALLOW) }
+    ret(mut block, EPERM)
+    guarded(mut b, 53, block)
+}
+
+fn socket_level(mut block: std.bytes.Bytes, level: u32, options: Vec<u32>) {
+    insn(mut block, 0x15, 0, (options.len() * 2 + 2).to_u8(), level)
+    insn(mut block, 0x20, 0, 0, 32)
+    for option in options { rule(mut block, option, ALLOW) }
+    ret(mut block, EPERM)
+}
+
+// Restrict socket options by both level and selector. No filter program
+// attachment, host device binding, IP routing controls or protocol plugins.
+priv fn socket_options(mut b: std.bytes.Bytes, get: bool, netlink: bool, config: FilterConfig) {
+    let diagnostics = config.netlink_diag
+    let isolated = config.isolated
+    let block = std.bytes.Bytes.new()
+    insn(mut block, 0x20, 0, 0, 24)
+    if netlink {
+        // The supervisor handles SOL_NETLINK only on virtual sockets.
+        rule(mut block, 270, NOTIFY)
+        // Never expose the local transport's sender credentials.
+        insn(mut block, 0x15, 0, if get { 11 } else if diagnostics { 7 } else { 3 }, 1)
+        insn(mut block, 0x20, 0, 0, 32)
+        rule(mut block, 16, NOTIFY) // SO_PASSCRED
+        if get { for option in [3u32, 4u32, 38u32, 39u32] { rule(mut block, option, NOTIFY) } }
+        else if diagnostics { for option in [7u32, 8u32] { rule(mut block, option, NOTIFY) } }
+        insn(mut block, 0x20, 0, 0, 24)
+    }
+    if isolated {
+        // These controls require a pinned, private Internet socket.
+        for level in [0u32, 1u32, 6u32, 41u32] {
+            let options: Vec<u32> = if level == 0 { [10, 20, 32, 33, 34, 49] }
+                else if level == 1 { [6, 10, 25, 42] } else if level == 6 { [8, 9, 10] } else { [17, 18, 19, 23, 29, 74] }
+            if !get && level == 6 { options.push(2); options.push(13) }
+            if get && (level == 0 || level == 41) { options.push(if level == 0 { 14 } else { 24 }) }
+            if !get && (level == 0 || level == 41) {
+                options.push(if level == 0 { 35 } else { 20 })
+                options.push(if level == 0 { 36 } else { 21 })
+                options.push(42) // MCAST_JOIN_GROUP
+                options.push(45) // MCAST_LEAVE_GROUP
+            }
+            insn(mut block, 0x15, 0, (options.len() * 2 + 2).to_u8(), level)
+            insn(mut block, 0x20, 0, 0, 32)
+            for key in options { rule(mut block, key, NOTIFY) }
+            insn(mut block, 0x20, 0, 0, 24)
+        }
+    }
+    if config.sandbox && get && !isolated {
+        // Path MTU is a read-only query on a pinned TCP or UDP socket
+        // in the sandbox network namespace. Leave all setters unchanged.
+        for (level, key) in [(0u32, 14u32), (41u32, 24u32)] {
+            insn(mut block, 0x15, 0, 3, level)
+            insn(mut block, 0x20, 0, 0, 32)
+            rule(mut block, key, NOTIFY)
+            insn(mut block, 0x20, 0, 0, 24)
+        }
+    }
+    if config.track_local && !get && !isolated {
+        // A fresh socket and an explicit TCP_MAXSEG of 536 read back
+        // identically. Record sets without exposing other IP controls.
+        insn(mut block, 0x15, 0, 3, 6)
+        insn(mut block, 0x20, 0, 0, 32)
+        rule(mut block, 2, NOTIFY)
+        insn(mut block, 0x20, 0, 0, 24)
+    }
+    let socket: Vec<u32> = [2, 7, 8, 9, 13, 15, 16, 18, 19, 20, 21, 66, 67]
+    if get {
+        for n in [3u32, 4u32, 17u32, 30u32, 38u32, 39u32] { socket.push(n) }
+    }
+    socket_level(mut block, 1, socket)
+    let tcp: Vec<u32> = [1, 2, 3, 4, 5, 6, 7, 12, 18, 25, 36] // TCP_INQ
+    // TCP_INFO and TCP_CONGESTION getters need no supervisor state.
+    if get { tcp.push(11); tcp.push(13) }
+    socket_level(mut block, 6, tcp)
+    socket_level(mut block, 0, [1, 2, 8, 11, 12, 13])
+    // IPV6_RECVERR (25) enables the per-socket extended error queue,
+    // like IP_RECVERR (11) above. glibc requires it for IPv6 DNS.
+    socket_level(mut block, 41, [16, 25, 26, 49, 51, 66, 67])
+    ret(mut block, EPERM)
+    guarded(mut b, if get { 55 } else { 54 }, block)
+}
+
+fn filter_header() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    insn(mut b, 0x20, 0, 0, 4)
+    insn(mut b, 0x15, 1, 0, 0xc000003e)
+    ret(mut b, 0x80000000)
+    insn(mut b, 0x20, 0, 0, 0)
+    b
+}
+
+@derive(Copy)
+struct FilterConfig {
+    lock_memory: bool = false
+    linux32: bool = false
+    backend: TrapPlatform = .Notify
+    fixed_ids: Option<(u32, u32)> = .None
+    user_log: bool = false
+    install_flags: Option<u32> = .None
+    images: bool = false
+    isolated: bool = false
+    sandbox: bool = false
+    track_local: bool = false
+    setup: u64 = 0
+    landlock: bool = false
+    iouring: bool = false
+    netlink_route: bool = false
+    netlink_diag: bool = false
+    netlink_uevent: bool = false
+    proc_listings: bool = false
+    peer_signals: bool = false
+    trace_io: bool = false
+    trace_calls: u32 = 0
+}
+
+fn workload_filter(config: FilterConfig) -> std.bytes.Bytes {
+    let b = filter_header()
+    let setup = config.setup
+    let netlink = config.netlink_route || config.netlink_diag || config.netlink_uevent
+    // A separate task can keep an old mm alive past exec. With ptrace
+    // the exec stop handles this. Otherwise observe sharing and exec
+    // attempts while buffer registration is enabled. Also observe
+    // exec for the lifetime of the init maps descriptor.
+    let watch_sharing = config.iouring && !config.backend.traced()
+    for nr in notified_calls() {
+        if nr == 9 { mmap_filter(mut b); continue }
+        if nr == 25 { remap_filter(mut b); continue }
+        if nr == 28 { advice_filter(mut b); continue }
+        if config.backend.scalar(nr) { identity_filter(mut b, nr, config); continue }
+        let bit = trace_bit(nr)
+        if bit != 0 {
+            if (bit & config.trace_calls) != 0 || (nr == 58 && watch_sharing) { rule(mut b, nr, NOTIFY) }
+            continue
+        }
+        if nr == 0 || nr == 1 || nr == 17 || nr == 18 {
+            if config.trace_io { rule(mut b, nr, NOTIFY) }
+            continue
+        }
+        if nr == 14 {
+            if config.peer_signals { notify_pointer(mut b, nr, 24) }
+            continue
+        }
+        if nr == 62 || nr == 200 || nr == 234 {
+            if config.peer_signals { peer_signal_filter(mut b, nr) }
+            continue
+        }
+        if !config.proc_listings && (nr == 78 || nr == 217) { continue }
+        if !config.images && (nr == 137 || nr == 138) { continue }
+        if config.backend.traced() && (nr == 59 || nr == 322) { continue }
+        if !config.backend.traced() && (nr == 125 || nr == 170 || nr == 171) { continue }
+        // Disabled handlers must never reach the dispatcher, even when
+        // logging redirects the final ENOSYS verdict to the supervisor.
+        if (!config.iouring && nr >= 425 && nr <= 427) || (!config.landlock && nr >= 444 && nr <= 446) {
+            if config.user_log { rule(mut b, nr, ENOSYS) }
+            continue
+        }
+        if nr >= 42 && nr <= 55 && (!netlink || nr == 45 || nr == 48 || nr >= 54) { continue }
+        if !netlink && (nr == 299 || nr == 307) { continue }
+        if nr == 13 || nr == 16 || nr == 41 || nr == 56 || nr == 131 || nr == 141 || nr == 144 || nr == 157 { continue }
+        rule(mut b, nr, NOTIFY)
+    }
+    socket_filter(mut b, .Guest(config))
+    // recv without a source address reads the underlying packet directly.
+    if netlink { notify_pointer(mut b, 45, 48) }
+    // Only SHUT_WR is invisible to a checkpoint poll. The guest makes
+    // the actual call under its installed policy and credentials.
+    if config.isolated || config.track_local {
+        let shutdown = std.bytes.Bytes.new()
+        insn(mut shutdown, 0x20, 0, 0, 24)
+        rule(mut shutdown, 1, NOTIFY)
+        ret(mut shutdown, ALLOW)
+        guarded(mut b, 48, shutdown)
+    }
+    // Only observe changes to signal registrations for checkpointing.
+    notify_pointer(mut b, 13, 24)
+    notify_pointer(mut b, 131, 16)
+    // No tracer means ENOSYS. Never continue clone3 with a mutable
+    // flags pointer. The tracer translates it to scalar clone or errno.
+    if config.backend.traced() { rule(mut b, 435, TRACE_CLONE3) }
+    // Legacy clone has a scalar flags argument. Exclude all namespace,
+    // tracing, parent substitution and shared I/O context flags.
+    // Observe CLONE_THREAD to remember the child TID address and,
+    // when required, any use of CLONE_VM outside a thread group.
+    let spawn = std.bytes.Bytes.new()
+    insn(mut spawn, 0x20, 0, 0, 16)
+    insn(mut spawn, 0x45, 0, 1, 0xffffffff ^ (SAFE_CLONE_FLAGS | 0x7f))
+    ret(mut spawn, EPERM)
+    insn(mut spawn, 0x45, 0, 1, if watch_sharing { 0x10100 } else { 0x10000 })
+    ret(mut spawn, NOTIFY)
+    ret(mut spawn, ALLOW)
+    guarded(mut b, 56, spawn)
+    if config.lock_memory {
+        rule(mut b, 149, ALLOW)
+        scalar_choices(mut b, 325, 32, [0, 1], EPERM) // mlock2, MLOCK_ONFAULT
+        scalar_choices(mut b, 151, 16, [1, 5], EPERM) // MCL_CURRENT [| MCL_ONFAULT]
+    }
+    // SysV segments may use ordinary pages. Exclude hugetlb requests
+    // and operations that pin pages outside the process's working set.
+    scalar_flags(mut b, 29, 32, 0x17ff) // permissions, CREAT, EXCL, NORESERVE
+    scalar_choices(mut b, 31, 24, [0, 1, 2, 3, 13, 14, 15], EPERM)
+    scalar_flags(mut b, 319, 24, 0x0b)
+    scheduling_filter(mut b)
+    file_context_filter(mut b)
+    node_filter(mut b, 133, 24)
+    node_filter(mut b, 259, 32)
+    // Allow only the two exact domain values and the query. All
+    // execution flags, including flags combined with LINUX32, fail.
+    if config.linux32 { scalar_choices(mut b, 135, 16, [0, 8, 0xffffffff], EPERM) }
+    else { scalar_choices(mut b, 135, 16, [0, 0xffffffff], EPERM) }
+    scalar_choices(mut b, 274, 16, [0], EPERM) // calling thread's robust list
+    // Transfer in the caller's fd table under guest permissions and
+    // file limits. No path or descriptor is resolved by the supervisor.
+    scalar_flags(mut b, 275, 56, 7) // splice MOVE, NONBLOCK, MORE
+    scalar_flags(mut b, 276, 40, 2) // tee NONBLOCK
+    // sync_file_range confines writeback to a held file like fdatasync.
+    // Accept WAIT_BEFORE, WRITE and WAIT_AFTER. Unknown bits get EINVAL.
+    flag_mask(mut b, 277, 40, 7, 0x50016)
+    scalar_choices(mut b, 326, 56, [0], EPERM) // copy_file_range
+    // Only the launch stub may stack the optional profile. Require its
+    // exact flags. The profile itself closes this permission before exec.
+    let seccomp = std.bytes.Bytes.new()
+    insn(mut seccomp, 0x20, 0, 0, 16)
+    rule(mut seccomp, 2, ALLOW) // GET_ACTION_AVAIL
+    rule(mut seccomp, 3, ALLOW) // GET_NOTIF_SIZES
+    if config.install_flags is .Some(flags) && flags <= 3 {
+        require_scalar(mut seccomp, 16, 1)
+        require_scalar(mut seccomp, 20, 0)
+        require_scalar(mut seccomp, 24, flags)
+        require_scalar(mut seccomp, 28, 0)
+        ret(mut seccomp, ALLOW)
+    }
+    ret(mut seccomp, EPERM)
+    guarded(mut b, 317, seccomp)
+    ioctl_filter(mut b)
+    // F_DUPFD_QUERY and F_CREATED_QUERY inspect the calling task's
+    // existing open descriptions. Keep leases, dnotify, async owner
+    // changes and pipe resizing outside this allowlist.
+    scalar_choices(mut b, 72, 24, [0, 1, 2, 3, 4, 5, 6, 7, 36, 37, 38,
+        1027, 1028, 1030, 1032, 1033, 1034], EPERM)
+    let prctl: Vec<u32> = [2, 3, 7, 15, 16, 21, 23, 27, 30, 37, 38, 39, 40, 42]
+    let process = std.bytes.Bytes.new()
+    insn(mut process, 0x20, 0, 0, 16)
+    rule(mut process, 1, NOTIFY) // PR_SET_PDEATHSIG
+    rule(mut process, 36, NOTIFY) // PR_SET_CHILD_SUBREAPER
+    rule(mut process, 47, NOTIFY) // PR_CAP_AMBIENT
+    rule(mut process, SET_VMA, NOTIFY)
+    if config.backend.traced() { rule(mut process, 23, NOTIFY) } // PR_CAPBSET_READ
+    for option in prctl { rule(mut process, option, ALLOW) }
+    if setup == 0 { ret(mut process, EPERM) } else { layout_filter(mut process, setup) }
+    guarded(mut b, 157, process)
+    scalar_choices(mut b, 158, 16, [0x1001, 0x1002, 0x1003, 0x1004, 0x1011], EPERM)
+    pair_filter(mut b)
+    socket_options(mut b, true, netlink, config)
+    socket_options(mut b, false, netlink, config)
+    for nr in delegated_calls() {
+        rule(mut b, nr, if config.backend.scalar(nr) { TRACE_SCALAR | nr } else { ALLOW })
+    }
+    // Explicit policy refusals are distinct from missing Linux ABIs.
+    // New libc implementations rely on ENOSYS to fall back from clone3.
+    for nr in [101u32, 116u32, 139u32, 142u32,
+        149u32, 151u32, 153u32, 154u32, 155u32, 156u32, 159u32, 161u32,
+        163u32, 164u32, 165u32, 166u32, 167u32, 168u32, 169u32, 170u32, 171u32,
+        172u32, 173u32, 174u32, 175u32, 176u32, 179u32,
+        216u32, 227u32, 244u32, 246u32,
+        248u32, 249u32, 256u32, 279u32,
+        298u32, 300u32, 301u32, 303u32, 304u32, 305u32,
+        312u32, 313u32, 320u32, 321u32, 323u32, 325u32] {
+        rule(mut b, nr, EPERM)
+    }
+    ret(mut b, if config.user_log { NOTIFY } else { ENOSYS })
+    b
+}
+
+test "memory-lock permission leaves future, file mapping and SysV lock requests blocked" {
+    let blocked = workload_filter(FilterConfig {})
+    let enabled = workload_filter(FilterConfig { lock_memory: true })
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [149u32, 151, 325] {
+        data.put_u32_le(0, nr)
+        for flags in 0..8 {
+            data.put_u32_le(if nr == 151 { 16 } else { 32 }, flags.to_u32())
+            assert evaluate(blocked, data)? == EPERM
+            let ok = nr == 149 || (nr == 151 && (flags == 1 || flags == 5)) || (nr == 325 && flags <= 1)
+            assert (evaluate(enabled, data)? == ALLOW) == ok
+        }
+    }
+    data.put_u32_le(0, 9)
+    data.put_u32_le(40, 0x2022)
+    assert evaluate(enabled, data)? == EPERM
+    data.put_u32_le(0, 31)
+    data.put_u32_le(24, 11)
+    assert evaluate(enabled, data)? == EPERM
+}
+
+test "descriptor identity queries leave nearby mutating commands blocked" {
+    let b = workload_filter(FilterConfig {})
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(0, 72)
+    data.put_u32_le(4, 0xc000003e)
+    for op in [1027u32, 1028u32] {
+        data.put_u32_le(24, op)
+        assert evaluate(b, data)? == ALLOW
+    }
+    for op in [8u32, 10u32, 15u32, 1024u32, 1026u32, 1029u32, 1031u32] {
+        data.put_u32_le(24, op)
+        assert evaluate(b, data)? == EPERM
+    }
+}
+
+fn install_filter(program: [u8]) -> i32 needs { Linux } fails { std.os.Errno } {
+    let code = copy_in(program)?
+    defer Linux.free(code)
+    let fd = Linux.seccomp(317, 1, 8, [program.len() / 8, code])?
+    fd.to_i32()
+}

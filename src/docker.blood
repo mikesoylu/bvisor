@@ -1,0 +1,103 @@
+namespace bvisor
+
+struct DockerOptions {
+    file: str = "/etc/docker/daemon.json"
+    runtime: str = ""
+    clobber: bool = false
+    shim: bool = false
+    experimental: Option<bool> = .None
+    driver: str = ""
+}
+
+@derive(std.Json)
+struct DockerRuntime { path: str, runtimeArgs: Vec<str> }
+
+// Decode only object keys. Preserve unknown values, including numbers
+// that cannot round-trip through a floating point JSON representation.
+fn object_fields(text: str) -> Map<str, str> fails { Error, std.json.Bad, std.Malformed } {
+    let it = std.json.Cursor.new(text)
+    ensure(it.raw()?.len() == text.trim().len(), "unexpected data after JSON object")?
+    let values = Map.new<str, str>()
+    while it.next_field()? is .Some(f) {
+        let key = std.text.from_utf8_slice(f.key_raw)?
+        let decoded = std.json.decode<str>("\"$key\"")?
+        ensure(!values.contains(decoded), "ambiguous duplicate key in daemon configuration")?
+        values.insert(decoded, std.text.from_utf8_slice(f.value.raw()?)?)
+    }
+    values
+}
+
+fn json_object(values: Map<str, str>) -> str {
+    let pairs = Vec.new<str>()
+    for key in values.keys_view() {
+        if values.get_view(key) is .Some(value) {
+            pairs.push("${std.json.encode(key)}:$value")
+        }
+    }
+    let entries = std.text.join(pairs, ",")
+    "{$entries}"
+}
+
+fn docker_change(doc: str, exe: str, o: Options) -> str fails { Error, std.json.Bad, std.Malformed } {
+    let d = o.docker
+    let name = if d.runtime.is_empty() { "runb" } else { d.runtime.clone() }
+    if o.command == "uninstall" && !o.args.is_empty() {
+        ensure(d.runtime.is_empty() && o.args.len() == 1, "expected one runtime name")?
+        name = o.args[0].clone()
+    }
+    ensure(valid_id(name), "invalid Docker runtime name")?
+    let top = object_fields(doc)?
+    let runtimes = object_fields(top.lookup("runtimes") ?? "{}")?
+    if o.command == "install" {
+        ensure(!d.shim || o.args.is_empty(), "Docker shim registration does not accept runtime arguments")?
+        let runtime = if d.shim { "{\"runtimeType\":\"$DOCKER_SHIM\"}" }
+            else { std.json.encode(DockerRuntime { path: exe.clone(), runtimeArgs: o.args.clone() }) }
+        if runtimes.get_view(name) is .Some(old) {
+            ensure(d.clobber || std.json.format_pretty(old)? == std.json.format_pretty(runtime)?, "runtime already exists (use --clobber to replace it)")?
+        }
+        runtimes.insert(name, runtime)
+        if d.experimental is .Some(enabled) { top.insert("experimental", std.json.encode(enabled)) }
+        if !d.driver.is_empty() {
+            ensure(d.driver == "systemd" || d.driver == "cgroupfs", "expected systemd or cgroupfs")?
+            let args = std.json.decode<Vec<str>>(top.lookup("exec-opts") ?? "[]")?
+            args.retain { item => !item.starts_with("native.cgroupdriver=") }
+            args.push("native.cgroupdriver=${d.driver}")
+            top.insert("exec-opts", std.json.encode(args))
+        }
+    } else {
+        ensure(runtimes.contains(name), "unknown Docker runtime")?
+        if top.get_view("default-runtime") is .Some(current) {
+            ensure(std.json.decode<str>(current)? != name, "change the default runtime before removing this entry")?
+        }
+        let _ = runtimes.remove(name)
+    }
+    top.insert("runtimes", json_object(runtimes))
+    let result = std.json.format_pretty(json_object(top))?
+    "$result\n"
+}
+
+fn configure_docker(o: Options) needs { Linux, std.sys.Fs, std.os.Libc }
+    fails { Error, std.os.Errno, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let file = o.docker.file
+    ensure(!file.is_empty() && !has_nul(file), "invalid daemon configuration path")?
+    let parent = std.path.parent(file) ?? "."
+    let lock = directory_lock(if parent.is_empty() { "." } else { parent }, 2)?
+    defer close(lock)
+    let text = try { std.sys.Fs.read_regular_bounded_nofollow(file, 4194304)?.to_str()? } catch {
+        std.sys.IoError { kind: .NotFound, .. } if o.command == "install" => "{}",
+        _ => ?,
+    }
+    let exe = std.sys.Fs.read_link("/proc/self/exe")?
+    ensure(exe.starts_with("/") && !exe.ends_with(" (deleted)"), "cannot resolve the runtime executable")?
+    let result = docker_change(text, exe, o)?
+    std.os.save_atomic(file, result)?
+}
+
+test "daemon JSON retains unknown values and rejects duplicate keys" {
+    let o = options(["install", "--runtime=sandbox", "--", "--network=none"], "/root")?
+    let text = docker_change(r#"{"n":9007199254740993,"other":{"enabled":true},"runtimes":{}}"#, "/runb", o)?
+    let doc = object_fields(text)?
+    assert (doc.lookup("n") ?? "") == "9007199254740993"
+    let bad: Option<Map<str, str>> = try object_fields(r#"{"runtime":1,"runtim\u0065":2}"#)
+    assert bad.is_none()
+}

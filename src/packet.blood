@@ -1,0 +1,357 @@
+namespace bvisor
+
+const FIN: u8 = 1
+const SYN: u8 = 2
+const RST: u8 = 4
+const PSH: u8 = 8
+const ACK: u8 = 16
+
+// The private TUN link has MTU 65535. The external TCP connection
+// negotiates its own MSS with the remote peer, independent of this one.
+const LINK_MSS: u64 = 32768
+
+@derive(Copy)
+struct Tuple {
+    protocol: u8
+    v6: bool = false
+    high: u64 = 0
+    low: u64 = 0
+    ip: u32 = 0
+    local: u16
+    remote: u16
+}
+
+struct Segment {
+    key: Tuple
+    seq: u64 = 0
+    ack: u64 = 0
+    flags: u8 = 0
+    window: u64 = 0
+    mss: u64 = 536
+    shift: Option<u8> = .None
+    sack: Option<SackOption> = .None
+    timestamp: Option<TcpTimestamp> = .None
+    offset: u64
+}
+
+// RFC 1071 parallel summation. Each little-endian 32-bit half contributes
+// the same as its two little-endian 16-bit words modulo 65535. Multiplying
+// the subtotal by 256 swaps their byte order in that modulus. At most
+// 16,380 halves fit in the aligned packet prefix, so even after shifting
+// the result is below 2^54. Allow vectorization without overflow traps.
+@overflow(wrap)
+priv fn checksum_words(bytes: [u8]) -> u64 {
+    let partial = 0u64
+    let i = 0u64
+    while i + 16 <= bytes.len() {
+        let a = std.bytes.load_u64_le(bytes, i)
+        let b = std.bytes.load_u64_le(bytes, i + 8)
+        partial = partial + ((a & 0xffffffff) + (a >> 32)) + ((b & 0xffffffff) + (b >> 32))
+        i = i + 16
+    }
+    partial << 8
+}
+
+// One's complement sum of big-endian 16-bit words, with an implicit zero
+// byte after an odd final octet. The initial sum may include a pseudo-header.
+fn internet_checksum(bytes: [u8], initial: u32) -> u16 {
+    let i = std.num.min(bytes.len(), 65535u64) & 0xfff0
+    let sum = initial.to_u64() + checksum_words(bytes[0..i])
+    while i + 1 < bytes.len() {
+        sum = sum + std.bytes.load_u16_be(bytes, i).to_u64()
+        i = i + 2
+    }
+    if i < bytes.len() { sum = sum + bytes[i].to_u64() * 256 }
+    while sum > 65535 { sum = (sum >> 16) + (sum & 65535) }
+    (65535 - sum).to_u16()
+}
+
+fn pseudo(k: Tuple, length: u64) -> u32 {
+    let sum = k.protocol.to_u32() + length.to_u32()
+    if k.v6 {
+        for word in [LINK_PREFIX, 2u64, k.high, k.low] {
+            for i in 0..4 { sum = sum + ((word >> (i * 16)) & 65535).to_u32() }
+        }
+        return sum
+    }
+    (GUEST_IP >> 16) + (GUEST_IP & 65535) + (k.ip >> 16) + (k.ip & 65535) + sum
+}
+
+fn maximum_segment(options: [u8], ipv6: bool) -> u64 {
+    let pos = 0u64
+    while pos < options.len() {
+        let kind = options[pos]
+        if kind == 0 { break }
+        if kind == 1 { pos = pos + 1; continue }
+        if pos + 2 > options.len() { break }
+        let length = options[pos + 1].to_u64()
+        if length < 2 || pos + length > options.len() { break }
+        if kind == 2 && length == 4 {
+            let mss = std.bytes.load_u16_be(options, pos + 2).to_u64()
+            if mss > 0 { return mss }
+        }
+        pos = pos + length
+    }
+    if ipv6 { 1220 } else { 536 }
+}
+
+// Decode Window Scale only on a SYN. RFC 7323 limits the offered
+// exponent to 14. Malformed and duplicate parameters disable scaling.
+fn window_scale(options: [u8]) -> Option<u8> {
+    let scale: Option<u8> = .None
+    let i = 0u64
+    while i < options.len() {
+        let kind = options[i]
+        if kind == 0 { break }
+        if kind == 1 { i = i + 1; continue }
+        if i + 2 > options.len() { return .None }
+        let length = options[i + 1].to_u64()
+        if length < 2 || i + length > options.len() { return .None }
+        if kind == 3 {
+            if length != 3 || scale.is_some() { return .None }
+            let n = options[i + 2]
+            scale = .Some(if n > 14 { 14u8 } else { n })
+        }
+        i = i + length
+    }
+    scale
+}
+
+fn parse_network(pkt: [u8]) -> Option<(Tuple, u64)> {
+    if pkt.len() < 28 || pkt.len() > 65575 { return .None }
+    if pkt[0] >> 4 == 6 {
+        if pkt.len() < 48 || std.bytes.load_u16_be(pkt, 4).to_u64() + 40 != pkt.len() || pkt[7] == 0 { return .None }
+        if std.bytes.load_u64_be(pkt, 8) != LINK_PREFIX || std.bytes.load_u64_be(pkt, 16) != 2 { return .None }
+        let prefix = ipv6_prefix(pkt) ?? { return .None }
+        let payload = ipv6_transport(pkt, prefix.0, prefix.1) ?? { return .None }
+        let pos = payload.1
+        let key = Tuple { v6: true, protocol: payload.0, high: std.bytes.load_u64_be(pkt, 24), low: std.bytes.load_u64_be(pkt, 32),
+            local: std.bytes.load_u16_be(pkt, pos), remote: std.bytes.load_u16_be(pkt, pos + 2) }
+        return .Some((key, pos))
+    }
+    let pos = ipv4_header(pkt) ?? { return .None }
+    if pos + 8 > pkt.len() || std.bytes.load_u16_be(pkt, 2).to_u64() != pkt.len() { return .None }
+    if (std.bytes.load_u16_be(pkt, 6) & 0x3fff) != 0 || pkt[8] == 0 { return .None }
+    if std.bytes.load_u32_be(pkt, 12) != GUEST_IP { return .None }
+    let key = Tuple { protocol: pkt[9], ip: std.bytes.load_u32_be(pkt, 16),
+        local: std.bytes.load_u16_be(pkt, pos), remote: std.bytes.load_u16_be(pkt, pos + 2) }
+    .Some((key, pos))
+}
+
+fn parse_packet(pkt: [u8]) -> Option<Segment> {
+    parse_checked(pkt, 0)
+}
+
+fn parse_checked(pkt: [u8], partial: u32) -> Option<Segment> {
+    let network = parse_network(pkt) ?? { return .None }
+    checked_transport(pkt, network.0, network.1, partial)
+}
+
+fn checked_transport(pkt: [u8], k: Tuple, start: u64, partial: u32) -> Option<Segment> {
+    let length = pkt.len() - start
+    if partial != 0 && (k.protocol != 6 || !valid_partial(pkt, k, start, partial)) { return .None }
+    if k.v6 && k.protocol == 58 && k.high == LINK_PREFIX && k.low == 1 && k.local == 0x8000 {
+        if internet_checksum(pkt[start..pkt.len()], pseudo(k, length)) != 0 { return .None }
+        return .Some(Segment { key: k, offset: start })
+    }
+    if !k.v6 && k.protocol == 1 && k.ip == GATEWAY && k.local == 0x0800 {
+        if internet_checksum(pkt[start..pkt.len()], 0) != 0 { return .None }
+        return .Some(Segment { key: k, offset: start })
+    }
+    if k.local == 0 || k.remote == 0 { return .None }
+    if k.protocol == 17 {
+        if std.bytes.load_u16_be(pkt, start + 4).to_u64() != length { return .None }
+        let sum = std.bytes.load_u16_be(pkt, start + 6)
+        if sum == 0 && k.v6 { return .None }
+        if sum != 0 && internet_checksum(pkt[start..pkt.len()], pseudo(k, length)) != 0 { return .None }
+        return .Some(Segment { key: k, offset: start + 8 })
+    }
+    if k.protocol != 6 || length < 20 { return .None }
+    let hdr = (pkt[start + 12] >> 4).to_u64() * 4
+    if hdr < 20 || hdr > length || (partial == 0 && internet_checksum(pkt[start..pkt.len()], pseudo(k, length)) != 0) { return .None }
+    let flags = pkt[start + 13]
+    let syn = (flags & SYN) != 0
+    let options = pkt[start + 20..start + hdr]
+    let simple = hdr == 32 && std.bytes.load_u32_be(options, 0) == 0x0101080a
+    let timestamp: Option<TcpTimestamp> = if simple { .Some(TcpTimestamp {
+        value: std.bytes.load_u32_be(options, 4), echo: std.bytes.load_u32_be(options, 8) }) }
+        else if hdr == 20 { .None } else { timestamp_option(options) }
+    .Some(Segment { key: k, seq: std.bytes.load_u32_be(pkt, start + 4).to_u64(), ack: std.bytes.load_u32_be(pkt, start + 8).to_u64(),
+        flags, mss: if syn { maximum_segment(options, k.v6) } else { 0 },
+        shift: if syn { window_scale(options) } else { .None },
+        timestamp, sack: if hdr == 20 || simple { .None } else { sack_option(options, syn, start + 20) },
+        window: std.bytes.load_u16_be(pkt, start + 14).to_u64(), offset: start + hdr })
+}
+
+fn network_reply(k: Tuple, length: u64) -> std.bytes.Bytes {
+    network_frame(k, length, 0)
+}
+
+priv fn network_frame(k: Tuple, length: u64, prefix: u64) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.zeroed(length + prefix)
+    if k.v6 {
+        p.set(prefix, 0x60)
+        p.put_u16_be(prefix + 4, (length - 40).to_u16())
+        p.set(prefix + 6, k.protocol)
+        p.set(prefix + 7, 64)
+        p.put_u64_be(prefix + 8, k.high)
+        p.put_u64_be(prefix + 16, k.low)
+        p.put_u64_be(prefix + 24, LINK_PREFIX)
+        p.put_u64_be(prefix + 32, 2)
+    } else {
+        p.set(prefix, 0x45)
+        p.put_u16_be(prefix + 2, length.to_u16())
+        p.put_u16_be(prefix + 6, 0x4000)
+        p.set(prefix + 8, 64)
+        p.set(prefix + 9, k.protocol)
+        p.put_u32_be(prefix + 12, k.ip)
+        p.put_u32_be(prefix + 16, GUEST_IP)
+        p.put_u16_be(prefix + 10, internet_checksum(p.view_range(prefix, prefix + 20), 0))
+    }
+    p
+}
+
+fn echo_reply(s: Segment, pkt: [u8]) -> std.bytes.Bytes {
+    let pos = if s.key.v6 { 40u64 } else { 20u64 }
+    let n = pkt.len() - s.offset
+    let b = network_reply(s.key, pos + n)
+    b.copy_from_slice(pos + 4, pkt, s.offset + 4, n - 4)
+    if s.key.v6 { b.set(pos, 129) }
+    let initial = if s.key.v6 { pseudo(s.key, n) } else { 0u32 }
+    b.put_u16_be(pos + 2, internet_checksum(b.view_range(pos, pos + n), initial))
+    b
+}
+
+fn reply_packet(k: Tuple, seq: u64, ack: u64, flags: u8, payload: [u8]) -> std.bytes.Bytes {
+    link_packet(k, seq, ack, flags, payload, 65535, false)
+}
+
+fn link_packet(k: Tuple, seq: u64, ack: u64, flags: u8, payload: [u8], window: u16, scale: bool) -> std.bytes.Bytes {
+    link_options(k, seq, ack, flags, payload, window, scale, b"")
+}
+
+fn link_options(k: Tuple, seq: u64, ack: u64, flags: u8, payload: [u8], window: u16, scale: bool,
+    extra: [u8]) -> std.bytes.Bytes {
+    timed_packet(k, seq, ack, flags, payload, window, scale, extra, .None)
+}
+
+fn timed_packet(k: Tuple, seq: u64, ack: u64, flags: u8, payload: [u8], window: u16, scale: bool,
+    extra: [u8], timestamp: Option<TcpTimestamp>) -> std.bytes.Bytes {
+    timed_frame(k, seq, ack, flags, payload, window, scale, extra, timestamp, LinkChecksums {})
+}
+
+// Render the optional virtio header in the same allocation as the
+// packet. Only locally constructed TCP and UDP frames use this path.
+fn timed_frame(k: Tuple, seq: u64, ack: u64, flags: u8, payload: [u8], window: u16, scale: bool,
+    extra: [u8], timestamp: Option<TcpTimestamp>, mode: LinkChecksums) -> std.bytes.Bytes {
+    let prefix = mode.size()
+    let udp = k.protocol == 17
+    let syn = (flags & SYN) != 0
+    let ip = if k.v6 { 40u64 } else { 20u64 }
+    let start = ip + prefix
+    let base = start + (if udp { 8u64 } else if syn && scale { 28u64 } else if syn { 24u64 } else { 20u64 })
+    let header = base + extra.len() + (if timestamp.is_some() { 12u64 } else { 0u64 })
+    let length = header + payload.len()
+    let p = network_frame(k, length - prefix, prefix)
+    p.put_u16_be(start, k.remote)
+    p.put_u16_be(start + 2, k.local)
+    p.copy_from_slice(header, payload, 0, payload.len())
+    if udp {
+        p.put_u16_be(start + 4, (length - start).to_u16())
+    } else {
+        p.put_u32_be(start + 4, (seq & 0xffffffff).to_u32())
+        p.put_u32_be(start + 8, (ack & 0xffffffff).to_u32())
+        p.set(start + 12, ((header - start) * 4).to_u8())
+        p.set(start + 13, flags)
+        p.put_u16_be(start + 14, window)
+        if syn { p.put_u32_be(start + 20, 0x02040000 | LINK_MSS.to_u32()) }
+        // Offer a shift of zero for our own bounded receive buffer.
+        if syn && scale { p.put_u32_be(start + 24, 0x01030300) }
+        if timestamp is .Some(ts) {
+            p.put_u32_be(base, 0x0101080a)
+            p.put_u32_be(base + 4, ts.value)
+            p.put_u32_be(base + 8, ts.echo)
+        }
+        if !extra.is_empty() { p.copy_from_slice(header - extra.len(), extra, 0, extra.len()) }
+    }
+    let sum = if mode.rx && !mode.capture {
+        let seed = checksum_seed(k, length - start)
+        // A zero UDP checksum tells a receiver the checksum is absent.
+        if udp && seed == 0 { internet_checksum(p.view_range(start, length), pseudo(k, length - start)) }
+        else {
+            p.set(0, 1)
+            p.put_u16_le(6, ip.to_u16())
+            p.put_u16_le(8, if udp { 6 } else { 16 })
+            seed
+        }
+    } else { internet_checksum(p.view_range(start, length), pseudo(k, length - start)) }
+    if udp { p.put_u16_be(start + 6, if sum == 0 { 65535 } else { sum }) }
+    else { p.put_u16_be(start + 16, sum) }
+    p
+}
+
+test "IPv4 and transport checksums, truncation and corruption" {
+    assert internet_checksum([0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7], 0) == 0x220d
+    for protocol in [6u8, 17u8] {
+        let k = Tuple { protocol, ip: GUEST_IP, local: 321, remote: 123 }
+        let p = reply_packet(k, 0x100000001, 4, ACK, "ABCDE")
+        let seg = parse_packet(p) ?? { fail Error { message: "packet did not round trip" } }
+        assert seg.key.local == 123
+        assert seg.key.remote == 321
+        if protocol == 6 { assert seg.seq == 1 && seg.ack == 4 }
+        for n in 0..p.len() { assert parse_packet(p.view_range(0, n)).is_none() }
+        p.set(p.len() - 1, 0)
+        assert parse_packet(p).is_none()
+    }
+}
+
+test "IPv6 UDP requires checksum, SYN carries advertised MSS" {
+    let k = Tuple { protocol: 17, v6: true, high: LINK_PREFIX, low: 2, local: 321, remote: 123 }
+    let packet = reply_packet(k, 0, 0, 0, "odd")
+    assert parse_packet(packet).is_some()
+    packet.put_u16_be(46, 0)
+    assert parse_packet(packet).is_none()
+    k.protocol = 6
+    let syn = reply_packet(k, 10, 0, SYN, "")
+    let s = parse_packet(syn) ?? { fail Error { message: "invalid IPv6 SYN" } }
+    assert s.mss == LINK_MSS && s.offset == 64
+    for n in 0..syn.len() { assert parse_packet(syn.view_range(0, n)).is_none() }
+}
+
+test "TCP options preserve the guest MSS before subtracting option space" {
+    assert maximum_segment([], false) == 536
+    assert maximum_segment([], true) == 1220
+    assert maximum_segment([1, 2, 4, 5, 180], false) == 1460
+    assert maximum_segment([2, 4, 0xff, 0xff], true) == 65535
+    assert maximum_segment([2, 4, 0, 0], false) == 536
+    assert maximum_segment([0, 2, 4, 1, 2], true) == 1220
+    assert maximum_segment([2, 4, 0], true) == 1220
+}
+
+test "wide checksum matches a byte sum including all tails and maximum size" {
+    let data = std.bytes.Bytes.zeroed(65535)
+    for i in 0..data.len() { data.set(i, ((i * 73 + 211) & 255).to_u8()) }
+    for n in 0..98 {
+        let sample = if n == 97 { data.view_of() } else { data.view_range(3, 3 + n) }
+        let sum = 0xffffffffu64
+        for i in 0..sample.len() {
+            sum = sum + sample[i].to_u64() * (if i % 2 == 0 { 256u64 } else { 1u64 })
+        }
+        while sum > 65535 { sum = (sum >> 16) + (sum & 65535) }
+        assert internet_checksum(sample, 0xffffffff) == (65535 - sum).to_u16()
+    }
+}
+
+test "checksum handles unaligned input and the maximum carry" {
+    let data = std.bytes.Bytes.zeroed(65575)
+    assert internet_checksum(data, 0) == 65535
+    for i in 0..data.len() { data.set(i, 255) }
+    for offset in 0..16 {
+        assert internet_checksum(data.view_range(offset, offset + 65534), 0xffffffff) == 0
+        assert internet_checksum(data.view_range(offset, offset + 65535), 0xffffffff) == 255
+        data.set(offset + 31, 0)
+        assert internet_checksum(data.view_range(offset, offset + 4096), 0) == 255
+        data.set(offset + 31, 255)
+    }
+    assert internet_checksum(data, 0xffffffff) == 255
+}

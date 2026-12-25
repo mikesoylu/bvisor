@@ -1,0 +1,103 @@
+namespace bvisor
+
+// Ethernet header and datagram must fit in one passt frame.
+const PASST_MTU: u64 = 65520
+
+// 4-byte network-order length followed by an Ethernet II frame. Keep
+// at most one partially written frame and pause TUN reads until it drains.
+fn PasstFrames.encode(mut p: PasstFrames, pkt: [u8]) {
+    p.output.clear()
+    p.output.resize(18, 0)
+    p.output.put_u32_be(0, (pkt.len() + 14).to_u32())
+    p.output.put_u32_be(4, 0x02020202)
+    p.output.put_u16_be(8, 0x0203)
+    p.output.put_u32_be(10, 0x02020202)
+    p.output.put_u16_be(14, 0x0202)
+    p.output.put_u16_be(16, 0x0800)
+    p.output.push_bytes(pkt)
+    p.sent = 0
+}
+
+fn PasstFrames.flush(mut p: PasstFrames) -> bool needs { Linux } fails { std.os.Errno } {
+    let n = try { Linux.send(3, p.output.view_range(p.sent, p.output.len()), 0x4040)? } catch {
+        std.os.Errno { code: 11 } | std.os.Errno { code: 4 } => {
+            // If nothing has entered the stream this packet can be lost.
+            if p.sent == 0 { p.output.clear() }
+            return false
+        },
+        _ => ?,
+    }
+    if n == 0 { fail std.os.Errno { code: 5 } }
+    p.sent = p.sent + n.to_u64()
+    p.sent == p.output.len()
+}
+
+fn passt_enabled(peer: PasstFrames, k: Tuple, size: u64) -> bool {
+    !k.v6 && size <= PASST_MTU && upstream(k.ip, false) != 0 && !peer.local.contains(k.ip)
+}
+
+priv fn passt_size(msg: [u8]) -> u64 {
+    if msg.len() < 46 || std.bytes.load_u32_be(msg, 4) != 0x02020202 ||
+        std.bytes.load_u16_be(msg, 8) != 0x0202 || std.bytes.load_u16_be(msg, 16) != 0x0800 ||
+        msg[18] != 0x45 { return 0 }
+    let size = std.bytes.load_u16_be(msg, 20).to_u64()
+    if size < 28 || size > PASST_MTU || size + 18 > msg.len() || (size + 18 != msg.len() && msg.len() > 64) { return 0 }
+    size
+}
+
+// Both supported passt versions omit the optional IPv4 UDP checksum.
+// Complete it on this private link only. Leave every nonzero checksum
+// untouched for verification by the common IP reply parser.
+priv fn passt_udp(mut frame: std.bytes.Bytes, size: u64) {
+    if frame.byte(27) != 17 || std.bytes.load_u16_be(frame, 44) != 0 { return }
+    let key = Tuple { protocol: 17, ip: std.bytes.load_u32_be(frame, 30), local: 0, remote: 0 }
+    let sum = internet_checksum(frame.view_range(38, 18 + size), pseudo(key, size - 20))
+    frame.put_u16_be(44, if sum == 0 { 65535u16 } else { sum })
+}
+
+fn passt_in(mut tun: Tunnel, mut grants: ProxyGrants, mut peer: PasstFrames, paused: bool, count: u64)
+    -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    for _ in 0..count {
+        let end = peer.receive(3)?
+        if end == 0 { return peer.used == 0 }
+        if paused { continue }
+        let n = passt_size(peer.input.view_range(0, end))
+        if n == 0 { continue }
+        passt_udp(mut peer.input, n)
+        let pkt = peer.input.view_range(18, n + 18)
+        let s = proxy_reply(pkt) ?? { continue }
+        if !grants.permit(s, std.sys.Clock.now()) { continue }
+        emit(mut tun, pkt)
+    }
+    false
+}
+
+test "passt frames reject unsupported lengths, addresses and Ethernet protocols" {
+    let peer = PasstFrames {}
+    let key = Tuple { protocol: 17, ip: 0x08080808, local: 2000, remote: 53 }
+    let packet = reply_packet(key, 0, 0, 0, "data")
+    assert passt_enabled(peer, key, 65520) && !passt_enabled(peer, key, 65521)
+    peer.local.insert(key.ip)
+    assert !passt_enabled(peer, key, 32)
+    key.ip = GATEWAY
+    assert !passt_enabled(peer, key, 32)
+    peer.encode(packet)
+    assert std.bytes.load_u32_be(peer.output, 0).to_u64() == packet.len() + 14
+    assert passt_size(peer.output) == 0
+    peer.output.put_u16_be(8, 0x0202)
+    assert passt_size(peer.output) == packet.len()
+    peer.output.put_u16_be(44, 0)
+    assert proxy_reply(peer.output.view_range(18, peer.output.len())).is_none()
+    passt_udp(mut peer.output, packet.len())
+    assert peer.output.view_range(18, peer.output.len()) == packet
+    peer.output.put_u16_be(44, 1)
+    passt_udp(mut peer.output, packet.len())
+    assert std.bytes.load_u16_be(peer.output, 44) == 1
+    peer.output.resize(64, 0)
+    assert passt_size(peer.output) == packet.len()
+    peer.output.put_u16_be(16, 0x0806)
+    assert passt_size(peer.output) == 0
+    peer.output.put_u16_be(16, 0x0800)
+    peer.output.put_u16_be(20, 65535)
+    assert passt_size(peer.output) == 0
+}

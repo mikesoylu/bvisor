@@ -1,0 +1,150 @@
+namespace bvisor
+
+struct RouteWait {
+    request: Request
+    io: RouteIO
+    batch: RouteBatch
+    cookie: u64
+    reader: i32
+    deadline: u64
+}
+
+priv fn route_deadline(fd: i32) -> u64 needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let words: [u32; 4] = [0, 0, 0, 0]
+    let length: [u32; 1] = [16]
+    let _ = Linux.peer(fd, 1, 20, mut words, mut length)?
+    if length[0] != 16 { fail std.os.Errno { code: 5 } }
+    let sec = words[0].to_u64() | (words[1].to_u64() << 32)
+    let usec = words[2].to_u64()
+    if sec == 0 && usec == 0 { return 0 }
+    std.sys.Clock.now() + std.num.min(sec, 9223372035) * 1000000000 + usec * 1000
+}
+
+priv fn drain_route(mut w: RouteWait, options: RouteOptions) -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let pins = SubmissionPins {}
+    defer { release_pins(pins) }
+    while true {
+        let r = if w.request.nr == 299 { mmsg_entry(w.request, w.batch.done)? } else { w.request }
+        let n = try { route_receive(mut pins, r, w.io, w.reader, options)? } catch {
+            std.os.Errno { code: 11 } => {
+                if (w.io.flags & 64) != 0 || (Linux.fcntl(w.reader, 3, 0)? & 0x800) != 0 {
+                    fail std.os.Errno { code: 11 }
+                }
+                if w.deadline == 0 { w.deadline = route_deadline(w.reader)? }
+                return false
+            },
+            _ => ?,
+        }
+        if r.nr == w.request.nr { r.respond(n, 0); return true }
+        route_length(mut pins, r, n)?
+        if !w.batch.advance() { w.batch.finish(w.request); return true }
+        w.deadline = 0
+        w.io = route_io(mmsg_entry(w.request, w.batch.done)?, 0)?
+    }
+    false
+}
+
+priv fn route_read_error(w: RouteWait, mut s: RouteSocket, code: u32) needs { Linux } {
+    if w.batch.done == 0 { w.request.respond(0, code); return }
+    // recvmmsg returns the count after partial progress. Errors other
+    // than EAGAIN are consumed by SO_ERROR or the next receive.
+    if code != 11 && code != 2 { s.pending_error = code }
+    w.batch.finish(w.request)
+}
+
+priv fn try_route_read(mut w: RouteWait, mut s: RouteSocket) -> bool needs { Linux, std.sys.Clock } {
+    if s.pending_error != 0 {
+        w.request.respond(0, s.pending_error)
+        s.pending_error = 0
+        return true
+    }
+    try { drain_route(mut w, s.options)? } catch {
+        std.os.Errno { code } => { route_read_error(w, mut s, code.to_u32()); true },
+    }
+}
+
+fn receive_route(mut d: RouteDomain, r: Request, sixth: u64, fd: i32, index: u64)
+    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let batch = RouteBatch {}
+    let entry = r
+    if r.nr == 299 {
+        batch.limit = mmsg_limit(r)?
+        batch.end = relative_deadline(r, r.e)?
+        if batch.limit == 0 { r.respond(0, 0); return }
+        entry = mmsg_entry(r, 0)?
+    }
+    let w = RouteWait { request: r, io: route_io(entry, sixth)?, reader: fd, deadline: 0,
+        cookie: d.sockets[index].cookie, batch }
+    if try_route_read(mut w, mut d.sockets[index]) { return }
+    if d.waiting.len() >= 128 {
+        route_read_error(w, mut d.sockets[index], 11)
+        return
+    }
+    w.reader = try { Linux.fcntl(fd, 1030, 3)? } catch {
+        std.os.Errno { code } => { route_read_error(w, mut d.sockets[index], code.to_u32()); return },
+    }
+    d.waiting.push(w)
+}
+
+fn watch_routes(d: RouteDomain, mut fds: Vec<u64>, timeout: i32) -> i32 needs { std.sys.Clock } {
+    // The writer observes HUP on the last close, even if an unrelated
+    // descriptor is installed in that slot before the next notification.
+    for s in d.sockets { fds.push(s.writer.to_u64()) }
+    if d.waiting.is_empty() { return timeout }
+    let now = std.sys.Clock.now()
+    let limit = if timeout < 0 { 100i32 } else { std.num.min(100i32, timeout) }
+    for w in d.waiting {
+        fds.push(watch(w.reader))
+        if w.deadline != 0 { limit = deadline_ms(w.deadline, now, limit) }
+    }
+    limit
+}
+
+priv fn route_wake(mut w: RouteWait, mut sockets: Vec<RouteSocket>, available: bool, now: u64)
+    -> bool needs { Linux, std.sys.Clock } {
+    if !w.request.valid() { return true }
+    if !available && (w.deadline == 0 || now < w.deadline) { return false }
+    // Receive options belong to the open socket. Another thread can
+    // change them through a duplicate while this request is blocked.
+    for s in mut sockets {
+        if s.cookie != w.cookie { continue }
+        if available && try_route_read(mut w, mut s) { return true }
+        if w.deadline == 0 || now < w.deadline { return false }
+        route_read_error(w, mut s, 11)
+        return true
+    }
+    w.request.respond(0, 9)
+    true
+}
+
+fn service_routes(mut d: RouteDomain, fds: Vec<u64>, start: u64) needs { Linux, std.sys.Clock } {
+    let split = start + d.sockets.len()
+    let i = d.sockets.len()
+    while i > 0 {
+        i = i - 1
+        if ((fds[start + i] >> 48) & 16) != 0 {
+            let expired = d.sockets.swap_remove(i) ?? { continue }
+            close(expired.writer)
+        }
+    }
+    if d.waiting.is_empty() { return }
+    let now = std.sys.Clock.now()
+    let removed = 0u64
+    for n in 0..d.waiting.len() {
+        let index = n - removed
+        if !route_wake(mut d.waiting[index], mut d.sockets, ready(fds[split + n]), now) { continue }
+        let old = d.waiting.remove(index) ?? { continue }
+        close(old.reader)
+        removed = removed + 1
+    }
+}
+
+fn forget_routes(mut d: RouteDomain, fd: i32) needs { Linux } {
+    let i = d.waiting.len()
+    while i > 0 {
+        i = i - 1
+        if d.waiting[i].request.fd != fd { continue }
+        let old = d.waiting.remove(i) ?? { continue }
+        close(old.reader)
+    }
+}

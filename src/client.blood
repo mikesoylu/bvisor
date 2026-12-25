@@ -1,0 +1,472 @@
+namespace bvisor
+
+fn make_spec(o: Options) needs { Linux } fails { Error, std.os.Errno } {
+    let cwd = if o.cwd.is_empty() { "/" } else { o.cwd.clone() }
+    ensure(absolute(cwd), "expected absolute cwd")?
+    let path = std.path.join(o.bundle, "config.json")
+    let fd = try { open(path, 0xc1 | NOFOLLOW, 420)? } catch {
+        std.os.Errno { code: 17 } => fail Error { message: "$path already exists" },
+        _ => ?,
+    }
+    defer close(fd)
+    write_all(fd, spec(o.args, cwd))?
+}
+
+fn configuration(mut o: Options, dir: str, mut limits: Limits) -> Config needs { std.sys.Fs }
+    fails { Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let c = if o.command == "bwrap" || o.command == "sandboxexec" { wrap_config(o)? } else if o.command == "do" {
+        ensure(!o.args.is_empty(), "do requires a command")?
+        let cwd = if o.cwd.is_empty() { "/" } else { o.cwd.clone() }
+        let cfg = parse_config(spec(o.args, cwd))?
+        cfg.root.path = o.image.clone()
+        merge_env(mut cfg.process, o.env)?
+        for v in o.volumes {
+            let fields = v.split(":")
+            ensure(fields.len() <= 3 && !fields[0].is_empty(), "volume requires SRC[:DST[:ro|rw]]")?
+            let dest = if fields.len() > 1 { fields[1].clone() } else { fields[0].clone() }
+            let mode = if fields.len() == 3 { fields[2].clone() } else { "ro" }
+            ensure(mode == "ro" || mode == "rw", "invalid volume mode")?
+            let m = Mount { r#type: "bind", destination: dest, source: fields[0].clone(), options: [mode] }
+            validate_mount(m)?
+            cfg.mounts.push(m)
+        }
+        cfg
+    } else {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow("${o.bundle}/config.json", 4194304)?
+        let doc = raw.to_str()?
+        limits = resources(doc)?
+        parse_bundle(doc, o)?
+    }
+    if o.emulated_devices { device_aliases(mut c)? }
+    apply_root_hint(mut o, mut c)?
+    // An image annotation or an EROFS volume can select the worker
+    // even when the original launch flags selected direct access.
+    ensure(o.directfs || o.inode_numbers != "passthrough", "passthrough inode numbers require directfs")?
+    if !o.erofs.is_empty() { return c }
+    if !o.snapshot_root.is_empty() || !o.layers.store.is_empty() {
+        ensure(c.root.path == "rootfs" || c.root.path == "${o.bundle}/rootfs", "expected snapshot mountpoint rootfs")?
+        if o.snapshot_ro { c.root.readonly = true }
+        if !o.layers.store.is_empty() {
+            c.root.path = "$dir/snapshot"
+            return c
+        }
+        c.root.path = o.snapshot_root.clone()
+    }
+    if !c.root.path.starts_with("/") { c.root.path = std.path.join(o.bundle, c.root.path) }
+    c.root.path = std.sys.Fs.resolve(c.root.path)?
+    ensure(o.snapshot_root.is_empty() || c.root.path != "/", "cannot project the host root as a snapshot")?
+    c
+}
+
+fn daemon_main(dir: str, id: str, o: Options, c: Config, limits: Limits, listener: i32, startup: i32, lock: i32)
+    needs { Linux, std.sys.Clock, std.sys.Fs } {
+    let status = try { run_supervisor(dir, id, o, c, limits, listener, startup, lock)? } catch {
+        Error { message } => { fail_request(startup, message); 1u8 },
+        std.os.Errno { code } => { fail_request(startup, "launch failed: Linux errno $code"); 1u8 },
+        std.sys.IoError { path, kind } => { fail_request(startup, "$path: ${kind.message()}"); 1u8 },
+        std.Malformed { .. } => { fail_request(startup, "invalid launch packet"); 1u8 },
+    }
+    Linux.exit(status.to_i32())
+}
+
+fn launch(mut o: Options, id: str) -> u8 needs { Linux, std.sys.Clock, std.sys.Fs }
+    fails { Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    ensure(valid_id(id), "invalid container id")?
+    check_host_settings(o)?
+    let limits = Limits {}
+    let dir = "${o.root}/$id"
+    let c = configuration(mut o, dir, mut limits)?
+    flag_hints(mut o, c.annotations)?
+    ensure(o.oci_seccomp || c.linux.seccomp.is_none(), "--oci-seccomp=false conflicts with a bundle seccomp profile")?
+    // Both the CLI and the shim's private launch helper fork the
+    // supervisor here. The long-lived shim manager never changes CPUs.
+    if c.process.cpuAffinity is .Some(cpu) && !cpu.createRuntime.is_empty() {
+        o.inherited_cpus = read_mask(0)?
+        stage_affinity(cpu.createRuntime)?
+    }
+    if o.shim_cni && !c.linux.cni_handle.is_empty() {
+        for ipv6 in [false, true] {
+            let key = if ipv6 { CNI_INGRESS6 } else { CNI_INGRESS }
+            let requested = pod_ingress(o.cni_ingress, c.annotations.lookup(key) ?? "", ipv6)?
+            for p in requested { o.cni_ports.push(p) }
+        }
+        o.cni_services = pod_services(o.cni_service_allow, c.annotations.lookup(CNI_SERVICES) ?? "")?
+    }
+    o.shim_shm = pod_memory_index(o, c)?
+    shim_writable_layer(mut o, c)
+    ensure(!c.process.args.is_empty() || o.command == "create", "missing OCI process")?
+    apply_annotations(mut o, c)?
+    load_images(mut o, c)?
+    if o.command == "restore" { validate_restore(o, c)? }
+    if o.shim_docker && c.hooks.any() { docker_prestart(mut c.hooks, id)? }
+    else { ensure(o.hooks || !c.hooks.any(), "trusted OCI hooks require --allow-hooks")? }
+    let state = State { id: id.clone(), status: "creating", pid: 0, bundle: o.bundle.clone(), annotations: c.annotations.clone() }
+    ensure(!o.ignore_cgroups || !nonempty(limits), "--ignore-cgroups conflicts with linux.resources")?
+    let pid_output = reserve_pid(o.pid_file)?
+    defer close(pid_output)
+    errdefer discard_pid(o.pid_file)
+    if !o.final_metrics.is_empty() { o.metrics_fd = open(o.final_metrics, 0xc1 | NOFOLLOW, 384)? }
+    defer close(o.metrics_fd)
+    errdefer discard_pid(o.final_metrics)
+    let profiles = Vec.new<str>()
+    errdefer discard_archives(profiles)
+    prepare_profiles(mut o.lifetime, mut profiles)?
+    defer o.lifetime.files.release()
+    if !o.boot_log.is_empty() { o.boot_trace.fd = open(o.boot_log, 0xc1 | NOFOLLOW, 384)? }
+    defer close(o.boot_trace.fd)
+    errdefer discard_pid(o.boot_log)
+    if o.sampling.path == "-" { o.sampling.fd = Linux.fcntl(1, 1030, 3)? }
+    else if !o.sampling.path.is_empty() { o.sampling.fd = open(o.sampling.path, 0xc1 | NOFOLLOW, 384)? }
+    defer close(o.sampling.fd)
+    errdefer { if o.sampling.path != "-" { discard_pid(o.sampling.path) } }
+    if !o.user_log.is_empty() { o.user_log_fd = open_user_log(o.user_log)? }
+    defer close(o.user_log_fd)
+    if !o.coverage_path.is_empty() { o.coverage_fd = open(o.coverage_path, 0xc1 | NOFOLLOW, 384)? }
+    defer close(o.coverage_fd)
+    errdefer discard_pid(o.coverage_path)
+    try { std.sys.Fs.create_dir_mode(dir, 448)? } catch {
+        std.sys.IoError { kind: .Exists, .. } => fail Error { message: "container '$id' already exists" },
+        _ => ?,
+    }
+    let previous_mask = Vec.new<u64>()
+    errdefer post_hooks(c.hooks.poststop, state, "stopped", previous_mask)
+    errdefer cleanup(dir)
+    o.diagnostics.prepare(o.command, dir)?
+    defer close(o.diagnostics.fd)
+    let lock = directory_lock(dir, 6)?
+    defer close(lock)
+    std.sys.Fs.create_dir_mode("$dir/fs", 448)?
+    if !o.layers.store.is_empty() { std.sys.Fs.create_dir_mode("$dir/snapshot", 448)? }
+    std.sys.Fs.create_dir_mode("$dir/proc", 448)?
+    if o.shim_shm.is_some() { std.sys.Fs.create_dir_mode("$dir/pod-shm", 448)? }
+    if !o.directfs {
+        std.sys.Fs.create_dir_mode("$dir/sources", 448)?
+        std.sys.Fs.create_dir_mode("$dir/published", 448)?
+    }
+    if o.overlay { std.sys.Fs.create_dir_mode("$dir/layer", 448)? }
+    let listener = endpoint(dir, true)?
+    ensure(c.process.terminal == (!o.console.is_empty() || o.shim_terminal), "process.terminal requires matching terminal IO")?
+    if o.shim_terminal {
+        if c.process.consoleSize is .Some(win) { resize_console(0, win)? }
+    }
+    let slave = if !o.console.is_empty() { console(o.console, c.process.consoleSize)? } else { -1 }
+    let sandboxexec = o.command == "sandboxexec"
+    if sandboxexec && o.execution.debug {
+        o.execution.debug_fd = if o.execution.debug_file.is_empty() { Linux.fcntl(2, 1030, 3)? }
+            else { sandbox_output(o.execution.debug_file)? }
+    }
+    defer close(o.execution.debug_fd)
+    if o.log_packets {
+        o.log_packets = debug_selected(o.logs.commands, o.command)
+        if o.log_packets && (o.logs.debug.fd < 0 || o.logs.debug.stderr) {
+            // Pin the caller's diagnostic stream before PTY remapping.
+            o.packet_stderr = Linux.fcntl(2, 1030, 3)?
+        }
+    }
+    defer close(o.packet_stderr)
+    let out = if sandboxexec { sandbox_output(o.execution.stdout)? } else { -1 }
+    defer close(out)
+    let err = if sandboxexec { sandbox_output(o.execution.stderr)? } else { -1 }
+    defer close(err)
+    let pair = socket_pair()?
+    let remote = prepare_pod_trace(mut o)?
+    defer close_all(remote)
+    // A guest can print its first output before the parent processes the
+    // startup acknowledgement. Queue signals from before fork so they
+    // reach the foreground event loop even during poststart hooks.
+    if o.command != "create" && !o.detach {
+        previous_mask = forwarding_mask()
+        let _ = Linux.save_sigmask(0, forwarding_mask(), mut previous_mask)?
+    }
+    if o.boot_trace.fd >= 0 { o.boot_trace.start = .Some(std.sys.Clock.wall()) }
+    let pid = Linux.fork()?
+    if pid == 0 {
+        close_all(remote)
+        o.boot_trace.mark("Blood code running")
+        close(o.shim_status)
+        close(o.logs.errors.fd)
+        if !o.trace && !o.log_packets { close(o.logs.debug.fd) }
+        if !previous_mask.is_empty() && (Linux.sigmask(2, previous_mask, 0) ?? -1) < 0 { Linux.exit(1) }
+        close(pid_output)
+        close(pair.0)
+        if slave >= 0 {
+            for i in 0..3 {
+                if (Linux.dup(slave, i.to_i32()) ?? -1) < 0 { Linux.exit(1) }
+            }
+            close(slave)
+        }
+        if sandboxexec {
+            if (Linux.dup(out, 1) ?? -1) < 0 || (Linux.dup(err, 2) ?? -1) < 0 { Linux.exit(1) }
+            close(out)
+            close(err)
+        }
+        daemon_main(dir, id, o, c, limits, listener, pair.1, lock)
+    }
+    close(slave)
+    close(pair.1)
+    close(listener)
+    for fd in o.sources { if fd > 2 { close(fd) } }
+    defer close(pair.0)
+    errdefer recover_group(lock)
+    errdefer terminate(pid)
+    let deadline = if c.hooks.any() { -1i32 } else { o.execution.timeout }
+    ensure(readable(pair.0, deadline), "timed out waiting for supervisor")?
+    if c.hooks.runtime() { runtime_hooks(pair.0, c, state, previous_mask)? }
+    if !remote.is_empty() {
+        ensure(response(pair.0)?.output == "trace", "expected startup trace request")?
+        send_fds(pair.0, "trace", remote)?
+        close_all(remote)
+        remote.clear()
+        ensure(readable(pair.0, deadline), "timed out waiting for supervisor")?
+    }
+    let started = response(pair.0)?
+    if !started.output.is_empty() { cli_warning(o, started.output) }
+    set_self_cpus(mut o.inherited_cpus)?
+    state.pid = started.pid
+    if o.command != "create" && !o.deferred_restore { post_hooks(c.hooks.poststart, state, "running", previous_mask) }
+    publish_pid(pid_output, started.pid)?
+    if o.command == "create" || o.detach { return 0 }
+    if sandboxexec { print(1, "PID: $pid\nControl Socket: $dir/control\n") }
+    let code = foreground(pid, dir)?
+    recover_group(lock)
+    cleanup(dir)
+    post_hooks(c.hooks.poststop, state, "stopped", previous_mask)
+    if sandboxexec { 0u8 } else { code }
+}
+
+fn request(dir: str, r: Control) -> Response needs { Linux }
+    fails { Error, std.os.Errno, std.Malformed, std.json.Bad } {
+    let fd = endpoint(dir, false)?
+    defer close(fd)
+    send(fd, std.json.encode(r))?
+    response(fd)?
+}
+
+fn exec_client(dir: str, o: Options) -> u8 needs { Linux, std.sys.Fs }
+    fails { Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let proc = if o.process.is_empty() { "" } else { std.sys.Fs.read_regular_bounded(o.process, 120000)?.to_str()? }
+    let r = Control { op: "exec", new_pidns: o.new_pidns, args: o.args.slice(1, o.args.len()), env: o.env.clone(),
+        targets: o.targets.clone(), exec_path: o.exec_path.clone(),
+        cwd: o.cwd.clone(), user: o.user.clone(), process: proc, detach: o.detach, terminal: !o.console.is_empty() }
+    let fd = endpoint(dir, false)?
+    defer close(fd)
+    let raw = std.json.encode(r)
+    ensure(raw.len() <= MAX_REQUEST, "exec request too large")?
+    let pid_output = reserve_pid(o.pid_file)?
+    defer close(pid_output)
+    errdefer discard_pid(o.pid_file)
+    let internal_output = reserve_pid(o.internal_pid_file)?
+    defer close(internal_output)
+    errdefer discard_pid(o.internal_pid_file)
+    // A fast command can print its readiness message before this client
+    // has even received the launch acknowledgment. Queue terminal signals
+    // before sending the request, then drain them once the PID is known.
+    if !o.detach { let _ = Linux.sigmask(0, forwarding_mask(), 0)? }
+    if r.terminal {
+        let window = if r.process.is_empty() { Option<Window>.None } else { std.json.decode<Process>(r.process)?.consoleSize }
+        let tty = console(o.console, window)?
+        defer close(tty)
+        send_fds(fd, raw, inherited(o, [tty, tty, tty]))?
+    } else {
+        send_fds(fd, raw, inherited(o, [0, 1, 2]))?
+    }
+    let ack = response(fd)?
+    for source in o.sources { if source > 2 { close(source) } }
+    publish_pid(pid_output, ack.pid)?
+    publish_pid(internal_output, ack.internal)?
+    if o.detach { return 0 }
+    wait_foreground(fd, dir, ack.internal)?
+    let res = response(fd)?
+    res.code.to_u8()
+}
+
+fn read_client(dir: str, o: Options) needs { Linux }
+    fails { Error, std.os.Errno, std.Malformed, std.json.Bad } {
+    let r = Control { op: "read", path: o.args[1].clone() }
+    let fd = endpoint(dir, false)?
+    defer close(fd)
+    send(fd, std.json.encode(r))?
+    let msg = receive_fds(fd, 4096)?
+    defer close_all(msg.fds)
+    let res = std.json.decode<Response>(msg.body)?
+    ensure(res.error.is_empty() && msg.fds.len() == 1, res.error)?
+    stream_file(msg.fds[0], o.offset, o.size)?
+}
+
+fn same_container(a: Record, b: Record) -> bool {
+    a.state.id == b.state.id && a.supervisor == b.supervisor && a.created == b.created && a.state.pid == b.state.pid
+}
+
+fn remove_container(o: Options, prefix: str) needs { Linux, std.sys.Fs }
+    fails { Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let id = resolve_id(o.root, prefix)?
+    if o.force && id.is_empty() { return }
+    ensure(!id.is_empty(), "unknown container '$prefix'")?
+    let dir = "${o.root}/$id"
+    let rec = current(dir)?
+    if rec.state.status != "stopped" {
+        // A checkpoint or natural exit may commit stopped state, close
+        // the listener and drop a queued delete between current() and
+        // response(). Only accept a lost reply for that exact instance.
+        let lost = try {
+            let _ = request(dir, Control { op: "delete", all: o.force })?
+            false
+        } catch {
+            std.os.Errno { code } if code == 32 || code == 104 || code == 111 => true,
+            Error { message } if message == "supervisor disconnected" => true,
+            _ => ?,
+        }
+        if lost {
+            let stopped = read_record(dir)?
+            ensure(same_container(rec, stopped) && stopped.state.status == "stopped",
+                "lost delete reply before confirmed container exit")?
+        }
+    }
+    let lock = directory_lock(dir, 2)?
+    defer close(lock)
+    ensure(same_container(rec, read_record(dir)?), "container replaced during delete")?
+    recover_group(lock)
+    cleanup(dir)
+    ensure(!std.sys.Fs.exists(dir)?, "failed to remove '$dir'")?
+    post_hooks(rec.poststop, rec.state, "stopped", [])
+}
+
+fn client(mut o: Options) -> u8 needs { Linux, std.sys.Clock, std.sys.Fs }
+    fails { Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let cmd = o.command
+    if cmd.starts_with("trace-") { trace_client(o)?; return 0 }
+    if cmd == "list" {
+        ensure(o.args.is_empty(), "unexpected argument to list")?
+        list_containers(o)?
+        return 0
+    }
+    if cmd == "do" || cmd == "bwrap" || cmd == "sandboxexec" { return launch(mut o, "$cmd-${Linux.pid()}-${std.sys.Clock.now()}")? }
+    if cmd == "debug" && o.pid != 0 {
+        ensure(o.args.is_empty(), "debug takes either a container ID or --pid")?
+        o.args.push(supervisor_id(o.root, o.pid)?)
+    }
+    ensure(!o.args.is_empty(), "$cmd requires a container ID")?
+    let prefix = o.args[0]
+    if cmd == "delete" {
+        for name in o.args { remove_container(o, name)? }
+        return 0
+    }
+    if cmd == "port-forward" { ensure(o.args.len() == 2, "expected ID [LOCAL:]REMOTE")? }
+    else if cmd == "read-control" {
+        ensure(o.args.len() == 2 || (o.args.len() == 4 && o.args[2] == "/"), "expected ID [controller /] filename")?
+    }
+    else if cmd == "write-control" { ensure(o.args.len() == 5 && o.args[2] == "/", "expected ID controller / filename value")? }
+    else if cmd == "read" { ensure(o.args.len() == 2, "read requires ID and path")? }
+    else if cmd == "kill" { ensure(o.args.len() <= 2, "expected kill ID [signal]")? }
+    else if cmd != "exec" { ensure(o.args.len() == 1, "expected exactly one container ID")? }
+    if cmd == "create" || cmd == "run" || cmd == "restore" { return launch(mut o, prefix)? }
+    let id = resolve_id(o.root, prefix)?
+    ensure(!id.is_empty(), "unknown container '$prefix'")?
+    let dir = "${o.root}/$id"
+    if cmd == "wait" {
+        let rec = current(dir)?
+        if !o.wait_for.is_empty() {
+            match o.wait_for {
+                "restore" => ensure(rec.restored, "container was not restored")?,
+                "fsrestore" => ensure(rec.fs_restored, "filesystem restore was not enabled")?,
+                "resume" => ensure(rec.state.status == "running", "container is not running")?,
+                _ => {
+                    ensure(rec.state.status != "stopped", "container stopped before checkpoint")?
+                    let _ = request(dir, Control { op: "wait-image", path: o.wait_for.clone() })?
+                },
+            }
+            return 0
+        }
+        let target = if o.pid == 0 || o.pid == 1 { rec.internal } else { o.pid }
+        let code = if rec.state.status == "stopped" {
+            ensure(target == rec.internal, "exec exit status unavailable after init exits")?
+            rec.exitStatus
+        } else {
+            // Subscribe before the foreground client removes its state.
+            // An init exit between current() and connect() may already
+            // have committed a durable exit status for a detached guest.
+            try { request(dir, Control { op: "wait", pid: target })?.code } catch {
+                std.os.Errno { .. } | Error { .. } if target == rec.internal => read_record(dir)?.exitStatus,
+                _ => ?,
+            }
+        }
+        ensure(code >= 0, "exit status unavailable")?
+        print(1, "{\"id\":\"$id\",\"exitStatus\":$code}\n")
+        return 0
+    }
+    let rec = current(dir)?
+    if cmd == "state" {
+        print(1, "${std.json.encode(rec.state)}\n")
+        return 0
+    }
+    let profiling = o.profiles.continuous() || o.profiles.heap.is_some()
+    let record_only = cmd == "debug" && !o.guest_ps && o.trace_change.is_empty() && !profiling && o.link_change.is_none()
+    if cmd == "debug" && o.pid != 0 {
+        ensure(rec.supervisor == o.pid && rec.state.status != "stopped", "supervisor exited or was replaced")?
+    }
+    ensure(rec.state.status != "stopped" || record_only, "container '$id' is stopped")?
+    if cmd == "debug" && profiling {
+        collect_profile(o, dir)?
+        if !o.guest_ps && o.trace_change.is_empty() { return 0 }
+    }
+    match cmd {
+        "start" => {
+            let _ = request(dir, Control { op: "start" })?
+            post_hooks(rec.poststart, rec.state, "running", [])
+        },
+        "exec" => return exec_client(dir, o)?,
+        "read" => read_client(dir, o)?,
+        "update" => {
+            let doc = update_doc(o)?
+            let _ = request(dir, Control { op: "update", process: doc })?
+        },
+        "upper" => export_upper(dir, o.file)?,
+        "profile-cpu" | "profile-heap" | "profile-trace" | "profile-block" | "profile-mutex" => collect_profile(o, dir)?,
+        "checkpoint" => checkpoint_client(o, dir)?,
+        "fscheckpoint" => {
+            ensure(rec.state.status == "paused" || rec.state.status == "running", "expected running or paused")?
+            checkpoint_fs(o, dir)?
+        },
+        "port-forward" => forward(dir, o.args[1], o.stream, o.ipv6)?,
+        "write-control" => {
+            let _ = request(dir, Control { op: "write-control", path: o.args[3].clone(), args: [o.args[4].clone()] })?
+        },
+        "read-control" => {
+            let res = request(dir, Control { op: "read-control", path: o.args[o.args.len() - 1].clone() })?
+            print(1, res.output)
+        },
+        "kill" => {
+            let sig = if o.args.len() > 1 { signal_number(o.args[1])? } else { 15 }
+            let _ = request(dir, Control { op: "kill", signal: sig, pid: o.pid, pgid: o.pgid, all: o.all })?
+        },
+        "ps" => {
+            ensure(rec.state.status != "created", "container is not started")?
+            let pid = rec.state.pid
+            let name = if rec.sandbox.is_empty() { id.clone() } else { rec.sandbox.clone() }
+            if o.format == "json" { print(1, "[$pid]\n") } else { print(1, "PID\tSANDBOX\n$pid\t$name\n") }
+        },
+        "debug" if o.link_change.is_some() => {
+            let op = if o.link_change == .Some(true) { "network-pause" } else { "network-resume" }
+            let _ = request(dir, Control { op })?
+        },
+        "debug" if !o.trace_change.is_empty() => {
+            let _ = request(dir, Control { op: "strace", path: o.trace_change.clone() })?
+        },
+        "debug" if o.guest_ps && o.format == "json" => {
+            let res = request(dir, Control { op: "trace-procfs" })?
+            print(1, "${res.output}\n")
+        },
+        "debug" if !o.guest_ps => {
+            rec.poststart.clear()
+            rec.poststop.clear()
+            print(1, "${std.json.encode(rec)}\n")
+        },
+        "usage" => usage_client(dir, o)?,
+        "events" if !o.stats => stream_events(o, dir)?,
+        _ => {
+            let res = request(dir, Control { op: cmd.clone(), path: o.prefix.clone() })?
+            print(1, res.output)
+        },
+    }
+    0
+}

@@ -1,0 +1,258 @@
+namespace bvisor
+
+// Persist the observable link geometry for queued RTM_GETLINK and
+// RTM_GETADDR results. The destination constructs its links from its own
+// configuration and compares them before exposing an endpoint.
+@derive(std.Json, Copy)
+struct SavedRouteLink {
+    loop_index: u32
+    tun_index: u32
+    queues: u32
+    vnet: bool
+    local_host: bool
+    local_v6: bool
+    ipv6: bool
+}
+
+fn SavedRouteLink.valid(link: SavedRouteLink) -> bool {
+    link.loop_index != 0 && link.tun_index != 0 && link.loop_index != link.tun_index &&
+        link.queues >= 1 && link.queues <= 8
+}
+
+fn SavedRouteLink.matches(link: SavedRouteLink, links: Vec<RouteLink>) -> bool {
+    links.len() == 2 && links[0].local && !links[1].local &&
+        link.loop_index == links[0].index && link.local_host == links[0].local_host &&
+        link.local_v6 == links[0].ipv6 && link.tun_index == links[1].index &&
+        link.queues == links[1].queues && link.vnet == links[1].vnet && link.ipv6 == links[1].ipv6
+}
+
+fn sandbox_route_image(task: TaskImage) -> bool {
+    for f in task.entries {
+        if f.route is .Some(s) && s.link.is_some() { return true }
+    }
+    false
+}
+
+fn SavedRoute.same_links(s: SavedRoute, links: Vec<RouteLink>) -> bool {
+    if s.protocol != 0 { return s.link.is_none() }
+    if s.link is .Some(link) { return link.valid() && link.matches(links) }
+    links.len() == 1 && links[0].local
+}
+
+// A route endpoint has a private supervisor writer. The image records
+// only the guest identity, options and unread replies. No writer handle,
+// kernel cookie, network request or netlink address crosses restore.
+@derive(std.Json)
+struct SavedRoute {
+    link: Option<SavedRouteLink> = .None
+    protocol: u32 = 0
+    options: RouteOptions = RouteOptions {}
+    port: u32
+    kind: u32
+    sndbuf: u32
+    rcvbuf: u32
+    timeout_us: u64
+    packets: Vec<u32> = []
+}
+
+priv fn route_queue(s: SavedRoute) -> SocketEnd {
+    SocketEnd { peer: 0, closed: 0, kind: 5, packets: s.packets.clone() }
+}
+
+fn netlink_count(task: TaskImage, protocol: u32) -> (u64, u64) {
+    let count = 0u64
+    let packets = 0u64
+    for f in task.entries {
+        let .Some(s) = f.route else { continue }
+        if s.protocol == protocol {
+            count = count + 1
+            packets = packets + s.packets.len()
+        }
+    }
+    (count, packets)
+}
+
+fn large_route_queue(task: TaskImage) -> bool {
+    for f in task.entries {
+        if f.route is .Some(s) && (s.packets.len() > MAX_PACKETS || f.bytes > PAIR_BUFFER) { return true }
+    }
+    false
+}
+
+fn saved_monitors(task: TaskImage) -> bool {
+    for f in task.entries {
+        if f.route is .Some(s) && (s.protocol == 15 || s.options.passcred) { return true }
+    }
+    false
+}
+
+fn saved_routes(task: TaskImage) -> (u64, u64) fails { Error } {
+    let ports = Set.new<u64>()
+    let seen = Set.new<u64>()
+    let count = 0u64
+    for f in task.entries {
+        let .Some(s) = f.route else { continue }
+        if s.link is .Some(link) { ensure(s.protocol == 0 && link.valid(), "invalid saved route topology")? }
+        ensure(s.options.valid(s.protocol) && (s.protocol == 0 || s.protocol == 15 || (s.protocol == 4 && !s.options.memberships)),
+            "invalid saved netlink protocol or options")?
+        ensure(f.inode != 0 && seen.insert(f.inode) && (s.kind == 2 || s.kind == 3),
+            "invalid saved route socket")?
+        if s.port != 0 {
+            ensure(ports.insert((s.protocol.to_u64() << 32) | s.port.to_u64()), "duplicate netlink port")?
+        }
+        else { ensure(s.packets.is_empty() && !s.options.connected, "unbound netlink socket has peers or replies")? }
+        ensure(s.sndbuf > 0 && s.sndbuf <= 16777216 && s.rcvbuf > 0 && s.rcvbuf <= 16777216 &&
+            s.timeout_us <= MAX_SOCKET_US, "invalid saved route socket options")?
+        ensure(s.packets.len() <= SOCKET_QUEUE_MESSAGES && f.bytes <= SOCKET_QUEUE_LIMIT, "route reply queue exceeds limit")?
+        validate_packets(route_queue(s), f.bytes)?
+        for n in s.packets {
+            ensure(n >= 16 && n.to_u64() <= ROUTE_REPLY && n % 4 == 0, "invalid route reply size")?
+            if s.protocol == 15 { ensure(n % 36 == 0 && n <= 16 * 36, "invalid device acknowledgement size")? }
+        }
+        count = count + s.packets.len()
+    }
+    (seen.len(), count)
+}
+
+fn capture_route(mut f: FileImage, info: str, fd: i32, d: RouteDomain, mut out: std.bytes.Bytes)
+    -> bool needs { Linux } fails { Error, std.os.Errno } {
+    if d.sockets.is_empty() { return false }
+    let cookie = route_cookie(fd)?
+    for endpoint in d.sockets {
+        if endpoint.cookie != cookie { continue }
+        ensure(endpoint.pending_error == 0, "cannot checkpoint a pending netlink error")?
+        f.kind = "route"
+        if f.alias >= 0 { return true }
+        let diag = query_unix(fd, f.inode)?
+        ensure(endpoint.inode == f.inode && diag.0.kind == 5 && diag.0.closed == 2 && diag.0.server.is_empty() &&
+            diag.0.peer == stat_words(endpoint.writer)?[1] &&
+            descriptor_info(info, "scm_fds:")? == "0", "invalid route socket transport")?
+        for key in [2i32, 9, 13, 15, 16, 18, 19, 21, 42] {
+            ensure(socket_setting(fd, key)? == socket_setting(endpoint.writer, key)?,
+                "modified route socket option $key")?
+        }
+        let s = SavedRoute { protocol: endpoint.protocol, port: endpoint.port, kind: endpoint.kind,
+            options: endpoint.options, timeout_us: socket_time_us(fd, 20)?,
+            sndbuf: socket_setting(fd, 7)?[0], rcvbuf: socket_setting(fd, 8)?[0] }
+        if s.protocol == 0 && d.links.len() == 2 {
+            s.link = .Some(SavedRouteLink { loop_index: d.links[0].index, tun_index: d.links[1].index,
+                queues: d.links[1].queues, vnet: d.links[1].vnet, local_host: d.links[0].local_host,
+                local_v6: d.links[0].ipv6, ipv6: d.links[1].ipv6 })
+        }
+        ensure(s.same_links(d.links), "invalid source network topology")?
+        let start = out.len()
+        for packet in read_packets(fd, .None, [], mut out)? { s.packets.push(packet.size) }
+        f.bytes = out.len() - start
+        ensure(f.bytes == diag.1, "route receive queue changed")?
+        check_packets(endpoint.writer, out.view_range(start, out.len()), route_queue(s))?
+        f.route = .Some(s)
+        return true
+    }
+    false
+}
+
+// A guest can drop its last reference after the previous poll. Only
+// disregard a missing reader if its writer already reports hangup.
+fn check_route_owners(task: TaskImage, d: RouteDomain) needs { Linux } fails { Error, std.os.Errno } {
+    if d.sockets.is_empty() { return }
+    let live = 0u64
+    for s in d.sockets {
+        let fds = [s.writer.to_u64()]
+        let _ = Linux.poll(mut fds, 1, 0)?
+        if ((fds[0] >> 48) & 16) == 0 { live = live + 1 }
+    }
+    ensure(saved_routes(task)?.0 == live, "missing live route socket")?
+}
+
+priv fn make_route(mut d: RouteDomain, s: SavedRoute, data: [u8], floor: i32) -> i32
+    needs { Linux } fails { Error, std.os.Errno } {
+    let pair = route_pair(0)?
+    defer close(pair.0)
+    errdefer close(pair.1)
+    socket_buf(pair.0, 7, s.sndbuf)?
+    socket_buf(pair.0, 8, s.rcvbuf)?
+    set_socket_time(pair.0, 20, s.timeout_us)?
+    replay_socket(pair.1, data, route_queue(s))?
+    let cookie = route_cookie(pair.0)?
+    let inode = stat_words(pair.0)?[1]
+    let reader = Linux.fcntl(pair.0, 1030, floor)?
+    d.sockets.push(RouteSocket { cookie, inode, writer: pair.1, kind: s.kind,
+        sndbuf: s.sndbuf, rcvbuf: s.rcvbuf,
+        protocol: s.protocol, port: s.port, options: s.options })
+    reader
+}
+
+test "route restore verifies sandbox link properties and isolated images" {
+    let links: Vec<RouteLink> = [
+        RouteLink { index: 1, flags: 9, local: true, mtu: 65536, hardware: 772, ipv6: true },
+        RouteLink { index: 2, flags: 1, local: false, mtu: 65535, hardware: 65534, ipv6: true, queues: 2 },
+    ]
+    let s = SavedRoute { kind: 2, port: 9, sndbuf: 8192, rcvbuf: 8192, timeout_us: 0 }
+    assert !s.same_links(links)
+    let layout = SavedRouteLink { loop_index: 1, tun_index: 2, queues: 2, vnet: false,
+        local_host: false, local_v6: true, ipv6: true }
+    s.link = .Some(layout)
+    assert s.same_links(links)
+    links[1].queues = 1
+    assert !s.same_links(links)
+    links[1].queues = 2
+    links[0].local_host = true
+    assert !s.same_links(links)
+    links[0].local_host = false
+    links[1].vnet = true
+    assert !s.same_links(links)
+    layout.queues = 9
+    assert !layout.valid()
+    layout.queues = 1
+    layout.tun_index = 1
+    assert !layout.valid()
+    let _ = links.pop()?
+    assert !s.same_links(links)
+    s.link = .None
+    assert s.same_links(links)
+}
+
+priv fn discard_routes(mut d: RouteDomain) needs { Linux } {
+    for endpoint in d.sockets { close(endpoint.writer) }
+    d.sockets.clear()
+}
+
+fn prepare_routes(mut d: RouteDomain, files: Files) -> Vec<i32> needs { Linux } fails { Error, std.os.Errno } {
+    let readers = Vec.new<i32>()
+    let .Some(task) = files.saved_task else { return readers }
+    if saved_routes(task)?.0 == 0 { return readers }
+    ensure(d.sockets.is_empty() && descriptor_bytes(task)? == files.buffers.len(),
+        "invalid route restore context")?
+    errdefer {
+        close_all(readers)
+        discard_routes(mut d)
+    }
+    let floor = descriptor_floor(files)?
+    let pos = 0u64
+    for f in task.entries {
+        if f.route is .Some(s) {
+            ensure(match s.protocol {
+                0 => !d.links.is_empty(),
+                4 => d.diagnostics,
+                15 => d.uevent,
+                _ => false,
+            }, "netlink protocol disabled")?
+            ensure(s.same_links(d.links), "saved route topology differs from destination network")?
+            readers.push(make_route(mut d, s, files.buffers.view_range(pos, pos + f.bytes), floor)?)
+        }
+        pos = pos + f.bytes
+    }
+    readers
+}
+
+fn install_routes(task: TaskImage, readers: Vec<i32>) needs { Linux } fails { Error, std.os.Errno } {
+    let index = 0u64
+    for f in task.entries {
+        if f.route.is_none() { continue }
+        ensure(index < readers.len(), "missing route socket reader")?
+        let _ = Linux.dup(readers[index], f.fd)?
+        close(readers[index])
+        index = index + 1
+    }
+    ensure(index == readers.len(), "extra route socket reader")?
+}

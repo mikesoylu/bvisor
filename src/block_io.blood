@@ -1,0 +1,266 @@
+namespace bvisor
+
+// A write to io.max or io.weight changes one device or the default.
+// Keep one value per field so rollback also touches only that field.
+struct IoSetting {
+    device: str
+    field: str
+    value: str
+}
+
+fn io_device(major: u64, minor: u64) -> str fails { Error } {
+    ensure(major < 4096 && minor < 1048576, "invalid block device number")?
+    "$major:$minor"
+}
+
+fn io_device_text(s: str) -> str fails { Error } {
+    let pair = s.split(":")
+    ensure(pair.len() == 2, "expected block device MAJOR:MINOR")?
+    io_device(number(pair[0])?, number(pair[1])?)?
+}
+
+fn io_weight(value: u64) -> str fails { Error } {
+    ensure(value >= 10 && value <= 1000, "block IO weight must be 10 to 1000")?
+    let weight = 1 + (value - 10) * 9999 / 990
+    "$weight"
+}
+
+fn add_io(mut settings: Vec<IoSetting>, device: str, field: str, value: str) fails { Error } {
+    ensure(settings.len() < 256, "too many block IO fields")?
+    for entry in settings {
+        ensure(entry.device != device || entry.field != field, "duplicate block IO field $device $field")?
+    }
+    let text = value.clone()
+    if field == "weight" {
+        if value != "default" || device == "default" {
+            let n = number(value)?
+            ensure(n >= 1 && n <= 10000, "invalid io.weight")?
+            text = "$n"
+        }
+    } else {
+        let ops = field == "riops" || field == "wiops"
+        ensure(ops || field == "rbps" || field == "wbps", "unknown io.max field")?
+        if value != "max" {
+            let n = number(value)?
+            ensure(n > 0 && n < 0xffffffffffffffff && (!ops || n < 0xffffffff), "invalid IO rate")?
+            text = "$n"
+        }
+    }
+    settings.push(IoSetting { device: device.clone(), field: field.clone(), value: text })
+}
+
+fn io_unified(mut settings: Vec<IoSetting>, key: str, value: str) fails { Error } {
+    let parts = value.split(" ")
+    if key == "io.weight" {
+        if parts.len() == 1 { add_io(mut settings, "default", "weight", value)?; return }
+        ensure(parts.len() == 2, "expected an io.weight pair")?
+        let dev = if parts[0] == "default" { "default" } else { io_device_text(parts[0])? }
+        add_io(mut settings, dev, "weight", parts[1])?
+        return
+    }
+    ensure(key == "io.max" && parts.len() >= 2 && parts.len() <= 5, "invalid io.max")?
+    let dev = io_device_text(parts[0])?
+    for i in 1..parts.len() {
+        let item = parts[i].split("=")
+        ensure(item.len() == 2, "expected io.max name=value")?
+        add_io(mut settings, dev, item[0], item[1])?
+    }
+}
+
+fn block_limits(mut settings: Vec<IoSetting>, doc: std.json.Cursor) fails { Error, std.json.Bad } {
+    let keys: Vec<str> = ["weightDevice", "throttleReadBpsDevice", "throttleWriteBpsDevice",
+        "throttleReadIOPSDevice", "throttleWriteIOPSDevice", "weight"]
+    let fields: Vec<str> = ["weight", "rbps", "wbps", "riops", "wiops"]
+    check_keys(doc, keys)?
+    if doc.opt_u64("weight")? is .Some(w) { add_io(mut settings, "default", "weight", io_weight(w)?)? }
+    for i in 0..fields.len() {
+        let it = doc.opt_field(keys[i])? ?? { continue }
+        let key = if i == 0 { "weight" } else { "rate" }
+        while it.next_elem()? is .Some(item) {
+            check_keys(item, ["major", "minor", key.clone()])?
+            let major = item.opt_u64("major")? ?? { fail Error { message: "missing block device major" } }
+            let minor = item.opt_u64("minor")? ?? { fail Error { message: "missing block device minor" } }
+            let n = item.opt_u64(key)? ?? { fail Error { message: "missing block IO $key" } }
+            let value = if i == 0 { io_weight(n)? } else { "$n" }
+            add_io(mut settings, io_device(major, minor)?, fields[i], value)?
+        }
+    }
+}
+
+// Device tables can be empty on a new leaf. Distinguish that from a missing or
+// unreadable control, and never use a prefix of an old device table.
+fn controller_table(dir: str, key: str) -> str needs { Linux } fails { Error } {
+    ensure(key == "io.max" || key == "io.weight" || key == "io.stat" || key == "rdma.current" || key == "rdma.max",
+        "unsupported device controller table")?
+    let fd = open("$dir/$key", NOFOLLOW, 0) ?? { fail Error { message: "controller unavailable: $key" } }
+    defer close(fd)
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let pos = 0u64
+    while pos < 65536 {
+        if pos == buf.len() { buf.resize(pos * 2, 0) }
+        let end = buf.len()
+        let n = Linux.read(fd, mut buf.slice_mut(pos, end)) ?? { fail Error { message: "cannot read $key" } }
+        if n == 0 {
+            buf.resize(pos, 0)
+            return buf.to_str() ?? { fail Error { message: "invalid $key" } }
+        }
+        pos = pos + n.to_u64()
+    }
+    fail Error { message: "$key exceeds controller read limit" }
+}
+
+fn io_value(setting: IoSetting, value: str) -> str {
+    if setting.field == "weight" { "${setting.device} $value" } else { "${setting.device} ${setting.field}=$value" }
+}
+
+fn io_previous(setting: IoSetting, text: str) -> str fails { Error } {
+    let weight = setting.field == "weight"
+    for line in text.lines() {
+        if !line.starts_with("${setting.device} ") { continue }
+        let parts = line.split(" ")
+        if weight {
+            ensure(parts.len() == 2, "malformed io.weight")?
+            let n = number(parts[1])?
+            ensure(n >= 1 && n <= 10000, "unexpected io.weight")?
+            return io_value(setting, "$n")
+        }
+        for pair in parts {
+            if !pair.starts_with("${setting.field}=") { continue }
+            let fields = pair.split("=")
+            ensure(fields.len() == 2, "malformed io.max")?
+            if fields[1] == "max" { return io_value(setting, "max") }
+            let n = number(fields[1])?
+            return io_value(setting, "$n")
+        }
+        fail Error { message: "incomplete io.max" }
+    }
+    ensure(setting.device != "default", "missing default io.weight")?
+    io_value(setting, if weight { "default" } else { "max" })
+}
+
+fn stage_io(dir: str, settings: Vec<IoSetting>, mut keys: Vec<str>, mut values: Vec<str>, mut previous: Vec<str>)
+    needs { Linux } fails { Error } {
+    if settings.is_empty() { return }
+    let wants_weight = for s in settings { if s.field == "weight" { break true } } else { false }
+    let wants_max = for s in settings { if s.field != "weight" { break true } } else { false }
+    let weights = if wants_weight { controller_table(dir, "io.weight")? } else { "" }
+    let rates = if wants_max { controller_table(dir, "io.max")? } else { "" }
+    for setting in settings {
+        let weight = setting.field == "weight"
+        previous.push(if weight { io_previous(setting, weights)? } else { io_previous(setting, rates)? })
+        keys.push(if weight { "io.weight" } else { "io.max" })
+        values.push(io_value(setting, setting.value))
+    }
+}
+
+@derive(Copy)
+struct DeviceIO {
+    major: u64
+    minor: u64
+    rbytes: u64 = 0
+    wbytes: u64 = 0
+    rios: u64 = 0
+    wios: u64 = 0
+}
+
+struct IOUsage {
+    reads: u64 = 0
+    writes: u64 = 0
+    devices: Vec<DeviceIO> = []
+}
+
+// Keep all the totals even when the table exceeds the shim's device
+// budget. Return no per-device data in that case, never a partial list.
+fn io_usage(text: str, details: bool) -> IOUsage fails { Error } {
+    let io = IOUsage {}
+    let overflow = false
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let parts = line.split(" ")
+        let id = parts[0].split(":")
+        ensure(id.len() == 2, "invalid io.stat device")?
+        let item = DeviceIO { major: number(id[0])?, minor: number(id[1])? }
+        let _ = io_device(item.major, item.minor)?
+        for i in 1..parts.len() {
+            let pair = parts[i].split("=")
+            if pair.len() != 2 { continue }
+            match pair[0] {
+                "rbytes" => item.rbytes = number(pair[1])?,
+                "wbytes" => item.wbytes = number(pair[1])?,
+                "rios" => item.rios = number(pair[1])?,
+                "wios" => item.wios = number(pair[1])?,
+                _ => {},
+            }
+        }
+        io.reads = io.reads + std.num.min(0xffffffffffffffff - io.reads, item.rbytes)
+        io.writes = io.writes + std.num.min(0xffffffffffffffff - io.writes, item.wbytes)
+        if details && !overflow {
+            if io.devices.len() == 256 { io.devices.clear(); overflow = true }
+            else { io.devices.push(item) }
+        }
+    }
+    io
+}
+
+test "block IO weight and per-device throttle settings" {
+    let l = resources(r#"{"linux":{"resources":{"blockIO":{
+        "weight":1000,
+        "weightDevice":[{"major":259,"minor":1,"weight":10}],
+        "throttleReadBpsDevice":[{"major":259,"minor":1,"rate":1048576}],
+        "throttleWriteBpsDevice":[{"major":8,"minor":0,"rate":2048}],
+        "throttleReadIOPSDevice":[{"major":259,"minor":1,"rate":100}],
+        "throttleWriteIOPSDevice":[{"major":8,"minor":0,"rate":55}]}}}}"#)?
+    assert nonempty(l) && l.io.len() == 6
+    assert io_weight(500)? == "4950"
+    let expected: Vec<str> = ["default 10000", "259:1 1", "259:1 rbps=1048576", "8:0 wbps=2048", "259:1 riops=100", "8:0 wiops=55"]
+    for i in 0..l.io.len() { assert io_value(l.io[i], l.io[i].value) == expected[i] }
+    assert io_previous(l.io[0], "default 100\n")? == "default 100"
+    assert io_previous(l.io[1], "default 100\n259:10 200\n")? == "259:1 default"
+    assert io_previous(l.io[1], "default 100\n259:1 200\n")? == "259:1 200"
+    assert io_previous(l.io[2], "")? == "259:1 rbps=max"
+    assert io_previous(l.io[4], "259:1 rbps=777 wbps=max riops=133 wiops=max\n")? == "259:1 riops=133"
+    let o = options(["update", "--blkio-weight=100", "container"], "/r")?
+    let cli = parse_limits(std.json.Cursor.new(std.json.encode(o.updates)))?
+    assert cli.io.len() == 1 && cli.io[0].value == "910"
+}
+
+test "v2 IO fields accept resets and reject ambiguous or unrepresentable settings" {
+    let l = parse_limits(std.json.Cursor.new(r#"{"unified":{"io.max":"8:10 rbps=max wiops=30","io.weight":"8:20 default"}}"#))?
+    assert l.io.len() == 3
+    assert l.io[0].device == "8:10" && l.io[1].field == "wiops" && l.io[2].value == "default"
+    for doc in [r#"{"blockIO":{"weight":9}}"#, r#"{"blockIO":{"leafWeight":100}}"#,
+        r#"{"blockIO":{"weightDevice":[{"major":4,"minor":3}]}}"#,
+        r#"{"blockIO":{"weightDevice":[{"major":4096,"minor":0,"weight":50}]}}"#,
+        r#"{"blockIO":{"weight":20},"unified":{"io.weight":"100"}}"#,
+        r#"{"unified":{"io.max":"1:2 wiops=5 wiops=6"}}"#,
+        r#"{"unified":{"io.max":"1:2 wiops=5","io.max":"1:3 wiops=6"}}"#,
+        r#"{"unified":{"io.max":"1:2 riops=4294967295"}}"#,
+        r#"{"unified":{"io.max":"../pids.max rbps=4"}}"#,
+        r#"{"unified":{"io.max":"1:2 rbps=5\n8:0 wbps=5"}}"#,
+        r#"{"unified":{"io.max":"8:0 rbps=0"}}"#, r#"{"unified":{"io.weight":"1:2 10001"}}"#] {
+        let bad: Option<Limits> = try parse_limits(std.json.Cursor.new(doc))
+        assert bad.is_none()
+    }
+    let totals = io_usage("259:0 rbytes=19 wbytes=7 rios=4\n8:0 wbytes=10 rbytes=334 dbytes=14\n", true)?
+    assert totals.reads == 353 && totals.writes == 17
+    assert totals.devices.len() == 2 && totals.devices[0].rios == 4 && totals.devices[1].major == 8
+    let table = ""
+    for i in 0..257 { table.push("8:$i rbytes=4\n") }
+    let many = io_usage(table, true)?
+    assert many.reads == 1028 && many.devices.is_empty()
+}
+
+test "controller rollback restores earlier entries in reverse order" {
+    provide { Linux } {
+        let fd = Linux.memfd(c"control", 11)?
+        defer close(fd)
+        let denied = sealed("blocked")?
+        defer close(denied)
+        // Two staged writes share one file, like two io.max changes.
+        // A sealed last file forces a write failure without using cgroups.
+        let keys: Vec<str> = ["$fd", "$fd", "$denied"]
+        let result = try commit_controls("/proc/self/fd", keys, ["B", "C", "D"], ["A", "B", "C"])
+        assert result.is_err()
+        assert proc_text("/proc/self/fd/$fd") == "A"
+    }
+}

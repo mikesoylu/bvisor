@@ -1,0 +1,427 @@
+namespace bvisor
+
+@derive(Copy)
+enum Worker { Filesystem, Transport, ShapedTransport, PacketLink, ShapedPacketLink, Factory, Proxy, Completion, RingCompletion, LogWriter, PacketWriter, LogWatchdog, PanicWatchdog }
+
+// Use the same exit_group operation as libc _exit. Instrumented libc
+// wrappers can query the alternate signal stack first, which workers
+// cannot access after confinement. Fall back only if exit_group returns.
+fn worker_exit(code: i32) needs { Linux } {
+    let _ = Linux.exit_group(231, code.to_i64())
+    Linux.exit(code)
+}
+
+// After initialization workers retain a single private control channel
+// as fd 0. Only the supervisor can supply another descriptor over it.
+fn worker_policy(role: Worker) -> std.bytes.Bytes {
+    let b = filter_header()
+    // close, munmap, brk, rt_sigreturn, mremap, madvise, exit, futex,
+    // clock_gettime, exit_group and allocator entropy.
+    for nr in [3u32, 11u32, 12u32, 15u32, 25u32, 28u32, 60u32, 202u32, 228u32, 231u32, 318u32] {
+        rule(mut b, nr, ALLOW)
+    }
+    // Workers do not generate code or load additional libraries.
+    scalar_flags(mut b, 9, 32, 3)
+    scalar_flags(mut b, 10, 32, 3)
+    match role {
+        .LogWriter | .PacketWriter | .LogWatchdog | .PanicWatchdog => {
+            // recv and send use the connected socket without addresses.
+            // No descriptor passing, ancillary data or new destinations.
+            for nr in [44u32, 45u32] {
+                let transfer = std.bytes.Bytes.new()
+                require_scalar(mut transfer, 16, 0)
+                require_scalar(mut transfer, 40, if nr == 44 { 0x4000 } else { 0x20 })
+                for word in [48u32, 52, 56, 60] { require_scalar(mut transfer, word, 0) }
+                ret(mut transfer, ALLOW)
+                guarded(mut b, nr, transfer)
+            }
+            if role is .LogWatchdog || role is .PanicWatchdog {
+                scalar_choices(mut b, 7, 24, [1], EPERM)
+                scalar_choices(mut b, 1, 16, [1], EPERM)
+                if role is .PanicWatchdog {
+                    let stop = std.bytes.Bytes.new()
+                    require_scalar(mut stop, 16, 2)
+                    require_scalar(mut stop, 24, 9)
+                    for word in [32u32, 36, 40, 44] { require_scalar(mut stop, word, 0) }
+                    ret(mut stop, ALLOW)
+                    guarded(mut b, 424, stop)
+                }
+            } else if role is .PacketWriter {
+                // 1 is a PCAP file, 2 is the original stderr and 3 a
+                // debug file. Unselected streams stay closed.
+                scalar_choices(mut b, 1, 16, [1, 2, 3], EPERM)
+            } else {
+                scalar_choices(mut b, 1, 16, [1], EPERM)
+                scalar_choices(mut b, 74, 16, [1], EPERM)
+            }
+        },
+        .Completion | .RingCompletion => {
+            scalar_choices(mut b, 47, 16, [0], EPERM)
+            let output = std.bytes.Bytes.new()
+            insn(mut output, 0x20, 0, 0, 16)
+            rule(mut output, 0, ALLOW) // acknowledgements on the private channel
+            if role is .RingCompletion {
+                let shut = std.bytes.Bytes.new()
+                require_scalar(mut shut, 16, 1)
+                insn(mut shut, 0x20, 0, 0, 24)
+                for how in [0u32, 1u32, 2u32] { rule(mut shut, how, ALLOW) }
+                ret(mut shut, EPERM)
+                guarded(mut b, 48, shut)
+                // The only output besides the private channel is a
+                // nonblocking send to a connected TCP or UDP peer, or
+                // an explicit numeric UDP destination.
+                require_scalar(mut output, 16, 1)
+                require_scalar(mut output, 36, 0)
+                insn(mut output, 0x20, 0, 0, 32)
+                insn(mut output, 0x25, 0, 1, AIO_TRANSFER.to_u32())
+                ret(mut output, EPERM)
+                require_scalar(mut output, 40, 0x4040)
+                insn(mut output, 0x20, 0, 0, 56)
+                rule(mut output, 16, ALLOW)
+                rule(mut output, 28, ALLOW)
+                for word in [56u32, 48, 52] { require_scalar(mut output, word, 0) }
+                ret(mut output, ALLOW)
+            } else { ret(mut output, EPERM) }
+            guarded(mut b, 44, output)
+            let write = std.bytes.Bytes.new()
+            require_scalar(mut write, 16, 1)
+            require_scalar(mut write, 32, 8)
+            require_scalar(mut write, 36, 0)
+            ret(mut write, ALLOW)
+            guarded(mut b, 1, write)
+        },
+        .Proxy => {
+            // fd 0 is the private FUSE connection. The ready channel
+            // on fd 1 closes before accepting any filesystem operation.
+            scalar_choices(mut b, 0, 16, [0], EPERM)
+            scalar_choices(mut b, 1, 16, [0], EPERM)
+            scalar_choices(mut b, 44, 16, [1], EPERM)
+            scalar_choices(mut b, 437, 16, [0xffffff9c], EPERM)
+            for nr in [5u32, 8u32, 17u32, 217u32, 267u32] { rule(mut b, nr, ALLOW) }
+        },
+        .Filesystem => {
+            for nr in [44u32, 45u32, 47u32] { scalar_choices(mut b, nr, 16, [0], EPERM) }
+            scalar_choices(mut b, 437, 16, [0xffffff9c], EPERM)
+            // Only NOTIF_SEND and NOTIF_ADDFD on supervisor listeners.
+            scalar_choices(mut b, 16, 24, [0xc0182101, 0x40182103], EPERM)
+        },
+        .Factory => {
+            socket_filter(mut b, .Worker)
+            for nr in [44u32, 45u32, 46u32] { scalar_choices(mut b, nr, 16, [0], EPERM) }
+        },
+        .PacketLink | .ShapedPacketLink => {
+            // fd 1 comes from the supervisor, fd 2 is an optional record
+            // writer and fd 3 is a preconnected, pinned Unix packet peer.
+            if role is .ShapedPacketLink { allow_packet_wait(mut b) }
+            rule(mut b, 7, ALLOW)
+            scalar_choices(mut b, 0, 16, [1], EPERM)
+            scalar_choices(mut b, 1, 16, [1], EPERM)
+            let pass = std.bytes.Bytes.new()
+            require_scalar(mut pass, 16, 0)
+            require_scalar(mut pass, 32, 0x40000000)
+            ret(mut pass, ALLOW)
+            guarded(mut b, 47, pass)
+            let status = std.bytes.Bytes.new()
+            require_scalar(mut status, 16, 1)
+            require_scalar(mut status, 24, 4)
+            require_scalar(mut status, 32, 0x800)
+            ret(mut status, ALLOW)
+            guarded(mut b, 72, status)
+            for nr in [44u32, 45u32] {
+                let msg = std.bytes.Bytes.new()
+                for word in [48u32, 52, 56, 60] { require_scalar(mut msg, word, 0) }
+                if nr == 44 {
+                    insn(mut msg, 0x20, 0, 0, 16)
+                    insn(mut msg, 0x15, 0, 3, 0)
+                    insn(mut msg, 0x20, 0, 0, 40)
+                    rule(mut msg, 0x4000, ALLOW)
+                    require_scalar(mut msg, 40, 0x4040)
+                    insn(mut msg, 0x20, 0, 0, 16)
+                    rule(mut msg, 2, ALLOW)
+                } else {
+                    insn(mut msg, 0x20, 0, 0, 16)
+                    insn(mut msg, 0x15, 0, 3, 3)
+                    insn(mut msg, 0x20, 0, 0, 40)
+                    rule(mut msg, 0x40, ALLOW) // Nonblocking reads on the passt stream
+                    require_scalar(mut msg, 40, 0x60)
+                    insn(mut msg, 0x20, 0, 0, 16)
+                    rule(mut msg, 0, ALLOW)
+                }
+                rule(mut msg, 3, ALLOW)
+                ret(mut msg, EPERM)
+                guarded(mut b, nr, msg)
+            }
+        },
+        .Transport | .ShapedTransport => {
+            if role is .ShapedTransport { allow_packet_wait(mut b) }
+            socket_filter(mut b, .Worker)
+            // Receive exactly one TUN file after closing every fd above 0.
+            scalar_choices(mut b, 47, 16, [0], EPERM)
+            scalar_choices(mut b, 0, 16, [1], EPERM)
+            scalar_choices(mut b, 1, 16, [1], EPERM)
+            scalar_choices(mut b, 72, 24, [4], EPERM)
+            for nr in [7u32, 42u32, 44u32, 45u32, 48u32] { rule(mut b, nr, ALLOW) }
+            let options = std.bytes.Bytes.new()
+            insn(mut options, 0x20, 0, 0, 24)
+            socket_level(mut options, 1, [4]) // SOL_SOCKET, SO_ERROR
+            ret(mut options, EPERM)
+            guarded(mut b, 55, options)
+        },
+    }
+    ret(mut b, EPERM)
+    b
+}
+
+// Only shaped links need sub-millisecond sleeps. Never allow
+// changing the signal mask while waiting for packet credit.
+priv fn allow_packet_wait(mut b: std.bytes.Bytes) {
+    let wait = std.bytes.Bytes.new()
+    for offset in [40u32, 44u32, 52u32] { require_scalar(mut wait, offset, 0) }
+    require_scalar(mut wait, 48, 8)
+    ret(mut wait, ALLOW)
+    guarded(mut b, 271, wait)
+}
+
+fn confine_worker(role: Worker) needs { Linux } fails { std.os.Errno } {
+    let program = worker_policy(role)
+    let p = copy_in(program)?
+    defer Linux.free(p)
+    let _ = Linux.policy(22, 2, [program.len() / 8, p], 0, 0)?
+}
+
+test "packet worker only exchanges data on preconnected descriptors" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    let packet_roles: Vec<Worker> = [.PacketLink, .ShapedPacketLink]
+    for role in packet_roles {
+        let program = worker_policy(role)
+        for nr in [2u32, 16, 41, 42, 43, 46, 49, 50, 53, 54, 56, 59, 257, 437] {
+            data.put_u32_le(0, nr)
+            assert evaluate(program, data)? == EPERM
+        }
+        for fd in 0..5 {
+            data.put_u32_le(16, fd.to_u32())
+            data.put_u32_le(0, 47)
+            data.put_u32_le(32, 0x40000000)
+            assert (evaluate(program, data)? == ALLOW) == (fd == 0)
+            data.put_u32_le(32, 0)
+            for nr in [0u32, 1] {
+                data.put_u32_le(0, nr)
+                assert (evaluate(program, data)? == ALLOW) == (fd == 1)
+            }
+            for nr in [44u32, 45] {
+                data.put_u32_le(0, nr)
+                if nr == 45 {
+                    data.put_u32_le(40, 0x40)
+                    assert (evaluate(program, data)? == ALLOW) == (fd == 3)
+                }
+                let flags = if nr == 45 { 0x60u32 } else if fd == 0 { 0x4000u32 } else { 0x4040u32 }
+                data.put_u32_le(40, flags)
+                assert (evaluate(program, data)? == ALLOW) == (fd == 0 || fd == 3 || (fd == 2 && nr == 44))
+                for word in [48u64, 52, 56, 60] {
+                    data.put_u32_le(word, 1)
+                    assert evaluate(program, data)? == EPERM
+                    data.put_u32_le(word, 0)
+                }
+                data.put_u32_le(40, 0)
+                assert evaluate(program, data)? == EPERM
+            }
+        }
+    }
+}
+
+test "every worker can exit without permission to change the signal stack" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    let roles: Vec<Worker> = [.Filesystem, .Transport, .ShapedTransport, .PacketLink, .ShapedPacketLink, .Factory, .Proxy,
+        .Completion, .RingCompletion, .LogWriter, .PacketWriter, .LogWatchdog, .PanicWatchdog]
+    for role in roles {
+        let policy = worker_policy(role)
+        data.put_u32_le(0, 231)
+        assert evaluate(policy, data)? == ALLOW
+        data.put_u32_le(0, 131)
+        assert evaluate(policy, data)? == EPERM
+    }
+}
+
+test "watchdog authority is limited to a fixed pidfd and a single signal in panic mode" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    let log = worker_policy(.LogWatchdog)
+    let panic = worker_policy(.PanicWatchdog)
+    for nr in [62u32, 200, 234, 257, 434, 438, 47] {
+        data.put_u32_le(0, nr)
+        assert evaluate(panic, data)? == EPERM
+        assert evaluate(log, data)? == EPERM
+    }
+    data.put_u32_le(0, 424)
+    data.put_u32_le(16, 2)
+    data.put_u32_le(24, 9)
+    assert evaluate(panic, data)? == ALLOW
+    assert evaluate(log, data)? == EPERM
+    for at in [16u64, 24, 32, 36, 40, 44] {
+        let bad = data.clone()
+        bad.put_u32_le(at, 1)
+        assert evaluate(panic, bad)? == EPERM
+    }
+}
+
+test "workers cannot exec, change namespaces or exchange roles" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    let fs = worker_policy(.Filesystem)
+    let net = worker_policy(.Transport)
+    let shaping = worker_policy(.ShapedTransport)
+    data.put_u32_le(0, 271)
+    data.put_u32_le(48, 8)
+    assert evaluate(net, data)? == EPERM && evaluate(shaping, data)? == ALLOW
+    for i in [40u64, 44u64, 52u64] {
+        data.put_u32_le(i, 1)
+        assert evaluate(shaping, data)? == EPERM
+        data.put_u32_le(i, 0)
+    }
+    data.put_u32_le(48, 0)
+    assert evaluate(shaping, data)? == EPERM
+    let factory = worker_policy(.Factory)
+    let proxy = worker_policy(.Proxy)
+    let completion = worker_policy(.Completion)
+    let sampling = worker_policy(.LogWriter)
+    for nr in [2u32, 56u32, 59u32, 101u32, 157u32, 165u32, 257u32, 272u32, 308u32, 317u32, 322u32] {
+        data.put_u32_le(0, nr)
+        assert evaluate(fs, data)? == EPERM
+        assert evaluate(net, data)? == EPERM
+        assert evaluate(shaping, data)? == EPERM
+        assert evaluate(factory, data)? == EPERM
+        assert evaluate(proxy, data)? == EPERM
+        assert evaluate(completion, data)? == EPERM
+        assert evaluate(sampling, data)? == EPERM
+    }
+    data.put_u32_le(0, 437)
+    data.put_u32_le(16, 0xffffff9c)
+    assert evaluate(fs, data)? == ALLOW
+    assert evaluate(proxy, data)? == ALLOW
+    assert evaluate(net, data)? == EPERM
+    assert evaluate(factory, data)? == EPERM
+    data.put_u32_le(0, 5)
+    assert evaluate(fs, data)? == EPERM
+    data.put_u32_le(0, 72)
+    data.put_u32_le(24, 4)
+    assert evaluate(fs, data)? == EPERM
+    data.put_u32_le(0, 41)
+    data.put_u32_le(16, 2)
+    data.put_u32_le(24, 0x80801)
+    assert evaluate(fs, data)? == EPERM
+    assert evaluate(proxy, data)? == EPERM
+    assert evaluate(net, data)? == ALLOW
+    assert evaluate(factory, data)? == ALLOW
+    data.put_u32_le(0, 42)
+    assert evaluate(net, data)? == ALLOW
+    assert evaluate(factory, data)? == EPERM
+    data.put_u32_le(0, 10)
+    data.put_u32_le(32, 7)
+    assert evaluate(net, data)? == EPERM
+    data.put_u32_le(0, 16)
+    data.put_u32_le(24, 0x40182103)
+    assert evaluate(fs, data)? == ALLOW
+    assert evaluate(net, data)? == EPERM
+    assert evaluate(proxy, data)? == EPERM
+    for nr in [0u32, 1u32] {
+        data.put_u32_le(0, nr)
+        data.put_u32_le(16, 0)
+        assert evaluate(proxy, data)? == ALLOW
+        data.put_u32_le(16, 1)
+        assert evaluate(proxy, data)? == EPERM
+    }
+}
+
+test "the packet writer has no other file access or descriptor transfer" {
+    let program = worker_policy(.PacketWriter)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [0u32, 1, 2, 41, 42, 44, 45, 46, 47, 74, 257, 437] {
+        data.put_u32_le(0, nr)
+        data.put_u32_le(40, if nr == 44 { 0x4000 } else { 0x20 })
+        for fd in 0..6 {
+            data.put_u32_le(16, fd.to_u32())
+            let allow = (nr == 1 && fd >= 1 && fd <= 3) || ((nr == 44 || nr == 45) && fd == 0)
+            assert (evaluate(program, data)? == ALLOW) == allow
+        }
+    }
+}
+
+test "sampling worker reads and replies only on its connected socket and writes only to the log" {
+    let program = worker_policy(.LogWriter)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [1u32, 74, 44, 45, 46, 47, 41, 42, 0] {
+        data.put_u32_le(0, nr)
+        data.put_u32_le(40, if nr == 44 { 0x4000 } else { 0x20 })
+        for fd in 0..3 {
+            data.put_u32_le(16, fd.to_u32())
+            for addr in [0u64, 4096, 0x100000000] {
+                data.put_u64_le(48, addr)
+                let allow = (fd == 1 && (nr == 1 || nr == 74)) ||
+                    (fd == 0 && (nr == 44 || nr == 45) && addr == 0)
+                assert (evaluate(program, data)? == ALLOW) == allow
+            }
+        }
+    }
+}
+
+test "completion worker writes only an eight-byte counter to fd one" {
+    let program = worker_policy(.Completion)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 1)
+    for fd in 0..3 {
+        data.put_u32_le(16, fd.to_u32())
+        for size in [0u64, 1u64, 8u64, 9u64, 0x100000008u64] {
+            data.put_u64_le(32, size)
+            assert (evaluate(program, data)? == ALLOW) == (fd == 1 && size == 8)
+        }
+    }
+}
+
+test "only a ring worker can transmit a bounded packet on fd one" {
+    let ring = worker_policy(.RingCompletion)
+    let normal = worker_policy(.Completion)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 44)
+    data.put_u32_le(16, 1)
+    data.put_u32_le(32, AIO_TRANSFER.to_u32())
+    data.put_u32_le(40, 0x4040)
+    assert evaluate(normal, data)? == EPERM && evaluate(ring, data)? == ALLOW
+    for word in [16u64, 32, 36, 40, 48, 52, 56] {
+        let saved = std.bytes.load_u32_le(data, word)
+        data.put_u32_le(word, saved + 1)
+        assert evaluate(ring, data)? == EPERM
+        data.put_u32_le(word, saved)
+    }
+    data.put_u64_le(48, 4096)
+    for n in 0..129 {
+        data.put_u32_le(56, n.to_u32())
+        assert evaluate(ring, data)? == (if n == 16 || n == 28 { ALLOW } else { EPERM })
+        assert evaluate(normal, data)? == EPERM
+    }
+    for nr in [41u32, 42, 46, 49, 54] {
+        data.put_u32_le(0, nr)
+        assert evaluate(ring, data)? == EPERM
+    }
+}
+
+test "ring worker can shut down only its received socket in one of the three directions" {
+    let ring = worker_policy(.RingCompletion)
+    let normal = worker_policy(.Completion)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 48)
+    for fd in [0u32, 1u32, 2u32, 0xffffffffu32] {
+        data.put_u32_le(16, fd)
+        for how in [0u32, 1u32, 2u32, 3u32, 0xffffffffu32] {
+            data.put_u32_le(24, how)
+            assert (evaluate(ring, data)? == ALLOW) == (fd == 1 && how <= 2)
+            assert evaluate(normal, data)? == EPERM
+        }
+    }
+}

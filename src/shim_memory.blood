@@ -1,0 +1,71 @@
+namespace bvisor
+
+// Proxied pods and pods with private volumes use their own tmpfs.
+// Recognize only containerd's generated
+// pod memory mounts. The state path identifies the requested pod, but it
+// is never used as a mount source or opened for writing.
+fn pod_memory_index(o: Options, c: Config) -> Option<u64> fails { Error } {
+    if (o.directfs && !o.overlay_all) || !o.shim_sandboxes || o.shim_group.is_empty() { return .None }
+    let owner = c.annotations.lookup(CRI_ID) ?? ""
+    let kind = c.annotations.lookup(CRI_TYPE) ?? ""
+    if !valid_id(owner) || (kind != "sandbox" && kind != "container") { return .None }
+    let found: Option<u64> = .None
+    for i in 0..c.mounts.len() {
+        let m = c.mounts[i]
+        if m.r#type != "bind" || m.destination != "/dev/shm" || !m.options.contains("rbind") { continue }
+        let base = shim_state_root(o)?
+        ensure(found.is_none() && m.source == "$base/io.containerd.grpc.v1.cri/sandboxes/$owner/shm",
+            "expected containerd pod shared memory")?
+        let expected: Vec<str> = if kind == "sandbox" { ["rbind", "ro", "nosuid", "nodev", "noexec"] }
+            else { ["rbind", "rprivate", "rw"] }
+        ensure(m.options == expected, "unsupported pod memory mount flags")?
+        found = .Some(i)
+    }
+    found
+}
+
+fn clone_pod_memory(fd: i32) -> i32 needs { Linux } fails { std.os.Errno } {
+    if fd < 0 { return -1 }
+    // OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_EMPTY_PATH. Each new
+    // member gets its own detached mount of the original superblock.
+    Linux.clone_tree(428, fd.to_i64(), c"", 0x81001)?.to_i32()
+}
+
+fn stage_pod_memory(dir: str, member: bool, shared: i32) -> i32 needs { Linux } fails { Error, std.os.Errno } {
+    let path = "$dir/pod-shm"
+    if !member {
+        mount("tmpfs", path, "tmpfs", NOSUID | NODEV | NOEXEC, "mode=1777,size=64m")?
+        return open(path, O_PATH | DIRECTORY | NOFOLLOW | CLOEXEC, 0)?
+    }
+    defer close(shared)
+    let info = mount_info(shared)?
+    ensure(info[0] == 0x01021994 && (info[10] & 15) == 14 && is_dir(shared)?, "invalid pod memory mount")?
+    let dest = open(path, O_PATH | DIRECTORY | NOFOLLOW | CLOEXEC, 0)?
+    defer close(dest)
+    // MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH. Both ends are
+    // pinned and the destination is outside the guest root.
+    let _ = Linux.attach_tree(429, shared.to_i64(), c"", dest.to_i64(), c"", 0x44)?
+    -1
+}
+
+test "pod tmpfs projection only replaces the generated private memory bind" {
+    let c = parse_config(spec(["/bin/true"], "/"))?
+    c.annotations.insert(CRI_TYPE.clone(), "container")
+    c.annotations.insert(CRI_ID.clone(), "pod")
+    let o = Options { root: "", directfs: false, shim_sandboxes: true, shim_group: "/team/app",
+        bundle: "/state/io.containerd.runtime.v2.task/team/app" }
+    let slot = c.mounts.len()
+    c.mounts.push(Mount { r#type: "bind", destination: "/dev/shm",
+        source: "/state/io.containerd.grpc.v1.cri/sandboxes/pod/shm", options: ["rbind", "rprivate", "rw"] })
+    assert (pod_memory_index(o, c)? ?? 0) == slot
+    o.directfs = true
+    assert pod_memory_index(o, c)?.is_none()
+    o.overlay_all = true
+    assert (pod_memory_index(o, c)? ?? 0) == slot
+    o.overlay_all = false
+    o.directfs = false
+    c.mounts[slot].source = "/state/io.containerd.grpc.v1.cri/sandboxes/other/shm"
+    assert (try pod_memory_index(o, c)).is_err()
+    c.mounts[slot].source = "/dev/shm"
+    assert (try pod_memory_index(o, c)).is_err()
+}

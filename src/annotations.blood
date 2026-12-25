@@ -1,0 +1,159 @@
+namespace bvisor
+
+const PRODUCT_NAME: str = "dev.gvisor.dmi.product-name"
+const UPPER_TAR: str = "dev.gvisor.tar.rootfs.upper"
+const CRI_NAME: str = "io.kubernetes.cri.container-name"
+const REMAP_NAME: str = "dev.gvisor.container-name-remap."
+const ROOT_HINT: str = "dev.gvisor.spec.rootfs."
+
+fn pin_root_input(path: str) -> i32 needs { Linux } fails { std.os.Errno, Error } {
+    let pin = provide { std.mem.Arena } {
+        Linux.open_in(437, -100, cstr(path)?, [0x280000, 0, 6], 24)?.to_i32()
+    }
+    errdefer close(pin)
+    ensure((stat_words(pin)?[3] & 0xf000) == 0x8000 && !kernel_filesystem(fs_type(pin)?),
+        "rootfs input must be a regular file")?
+    pin
+}
+
+fn erofs_source(path: str) -> bool {
+    path.len() < 4096 && absolute(path) && path != "/" && std.path.normalize(path) == path
+}
+
+fn add_erofs_device(mut o: Options, path: str) fails { Error } {
+    ensure(erofs_source(path) && o.erofs_devices.len() < 128, "expected up to 128 absolute EROFS device paths")?
+    o.erofs_devices.push(path.clone())
+}
+
+fn apply_root_hint(mut o: Options, mut c: Config) fails { Error } {
+    // Publish each image as a directory inside the worker's FUSE tree.
+    // Reuse the ordinary private bind and checkpoint paths from there.
+    for i in 0..c.mounts.len() {
+        if c.mounts[i].r#type != "erofs" { continue }
+        ensure(o.erofs_mounts.len() < 128, "too many EROFS mounts")?
+        if !o.overlay_all && !c.mounts[i].read_only() {
+            ensure(!c.mounts[i].options.contains("rw"), "writable EROFS mount requires --overlay2=all:memory")?
+            c.mounts[i].options.push("ro")
+        }
+        c.mounts[i].r#type = "bind"
+        o.directfs = false
+        let _ = o.erofs_mounts.insert(i)
+    }
+    let hinted = false
+    for key in c.annotations.keys_view() {
+        if !key.starts_with(ROOT_HINT) { continue }
+        hinted = true
+        match key[ROOT_HINT.len()..key.len()] {
+            "type" | "source" | "options" | "overlay" | "directfs" => {},
+            _ => fail Error { message: "unknown rootfs annotation: $key" },
+        }
+    }
+    if !hinted && o.erofs.is_empty() {
+        ensure(o.erofs_devices.is_empty(), "--erofs-device requires --erofs")?
+        return
+    }
+    ensure(o.snapshot_root.is_empty() && o.layers.store.is_empty() && (!hinted || o.shim_status < 0),
+        "rootfs image conflicts with task root")?
+    if hinted {
+        let kind = c.annotations.lookup("${ROOT_HINT}type") ?? ""
+        let source = c.annotations.lookup("${ROOT_HINT}source") ?? ""
+        let overlay = c.annotations.lookup("${ROOT_HINT}overlay") ?? ""
+        let settings = c.annotations.lookup("${ROOT_HINT}options") ?? ""
+        let access = c.annotations.lookup("${ROOT_HINT}directfs") ?? "default"
+        ensure(kind == "erofs" && o.erofs.is_empty(), "expected a single erofs root image")?
+        ensure(access == "off" || access == "default", "invalid rootfs directfs setting")?
+        ensure(overlay.is_empty() || overlay == "memory" || overlay == "none", "unsupported rootfs overlay")?
+        if overlay == "memory" && !c.root.readonly {
+            ensure(!o.overlay_disabled, "image requires an overlay")?
+            o.overlay = true
+        }
+        if overlay == "none" { ensure(!o.overlay, "conflicting overlay modes")? }
+        if !settings.is_empty() {
+            ensure(overlay == "memory" && settings.starts_with("size="), "invalid rootfs overlay options")?
+            let parsed = Options { root: o.root.clone() }
+            overlay_mode(mut parsed, "root:memory,$settings")?
+            ensure(o.overlay_bytes == 0 || o.overlay_bytes == parsed.overlay_bytes, "conflicting overlay sizes")?
+            o.overlay_bytes = parsed.overlay_bytes
+        }
+        if !o.overlay { c.root.readonly = true }
+        o.erofs = source.clone()
+    } else if o.shim_status >= 0 {
+        // Only a Create request can select a shim root image. A bundle
+        // annotation cannot override the manager's snapshot or its mode.
+        ensure(o.snapshot_ro && (c.root.path == "rootfs" || c.root.path == "${o.bundle}/rootfs"),
+            "expected a read-only EROFS snapshot on rootfs")?
+        c.root.readonly = true
+    } else {
+        ensure(o.command == "do" && o.image == "/", "--erofs conflicts with --root")?
+        c.root.readonly = o.overlay_disabled
+        o.overlay = !o.overlay_disabled
+    }
+    ensure(erofs_source(o.erofs), "expected an absolute EROFS image path")?
+    o.directfs = false
+    c.root.path = o.erofs.clone()
+}
+
+// A shared annotation map can describe several containers. Never load
+// the unqualified file for an unnamed sandbox or one of its members.
+fn root_tar(c: Config, shared: bool) -> str fails { Error } {
+    let name = c.annotations.lookup(CRI_NAME) ?? ""
+    if name.is_empty() {
+        if shared || c.annotations.contains(CRI_TYPE) { return "" }
+        return c.annotations.lookup(UPPER_TAR) ?? ""
+    }
+    let selected = name.clone()
+    let found = false
+    for key in c.annotations.keys_view() {
+        if !key.starts_with(REMAP_NAME) { continue }
+        let value = c.annotations.lookup(key) ?? { continue }
+        let pair = value.split("=")
+        if pair[0] != name { continue }
+        ensure(pair.len() == 2 && valid_id(pair[1]) && !found, "ambiguous container name remap")?
+        selected = pair[1].clone()
+        found = true
+    }
+    c.annotations.lookup("$UPPER_TAR.$selected") ?? ""
+}
+
+fn apply_annotations(mut o: Options, c: Config) fails { Error } {
+    if !c.annotations.is_empty() { o.qdisc.restrict(c.annotations)? }
+    if c.annotations.get_view("dev.gvisor.flag.pause-external-networking") is .Some(value) {
+        ensure(value == "true" || value == "false", "invalid external networking annotation")?
+        ensure(!o.pause_network || value == "true", "annotation cannot enable external networking")?
+        o.pause_network = value == "true"
+    }
+    if c.annotations.get_view(PRODUCT_NAME) is .Some(name) {
+        ensure(!name.trim().is_empty() && name.len() <= 255 && !has_nul(name), "invalid DMI product name")?
+    }
+    let path = root_tar(c, o.infrastructure || !o.sandbox.is_empty())?
+    if path.is_empty() { return }
+    ensure(o.allow_upper_tar, "rootfs tar annotation requires --allow-rootfs-tar-annotation")?
+    ensure(absolute(path) && std.path.normalize(path) == path && path != "/" && path.len() < 4096,
+        "expected an absolute rootfs tar path")?
+    ensure(!c.root.readonly && c.root.path != "/" && !o.overlay_disabled,
+        "rootfs tar requires a writable private overlay on a bundle root")?
+    o.import_upper_tar = true
+    o.restore = path
+    o.overlay = true
+}
+
+test "root tar annotations select named containers and require opt-in" {
+    let c = parse_config(spec(["/bin/true"], "/"))?
+    c.root.readonly = false
+    c.annotations.insert(UPPER_TAR.clone(), "/base.tar")
+    let o = Options { root: "/state" }
+    assert (try apply_annotations(mut o, c)).is_err()
+    assert root_tar(c, true)?.is_empty()
+    assert root_tar(c, false)? == "/base.tar"
+    c.annotations.insert(CRI_NAME.clone(), "app")
+    assert root_tar(c, false)?.is_empty()
+    c.annotations.insert("$UPPER_TAR.app", "/app.tar")
+    assert root_tar(c, true)? == "/app.tar"
+    c.annotations.insert("${REMAP_NAME}1", "app=worker")
+    c.annotations.insert("$UPPER_TAR.worker", "/worker.tar")
+    o.allow_upper_tar = true
+    apply_annotations(mut o, c)?
+    assert o.restore == "/worker.tar" && o.import_upper_tar && o.overlay
+    c.annotations.insert("${REMAP_NAME}2", "app=other")
+    assert (try root_tar(c, true)).is_err()
+}

@@ -1,0 +1,206 @@
+namespace bvisor
+
+struct Diagnostics {
+    traceback: str = "system"
+    references: str = "disabled"
+    watchdog: str = ""
+    timeout_ms: i32 = 180000
+    path: str = ""
+    fd: i32 = -1
+    panic: i32 = -1
+    dump: i32 = -1
+    signals: i32 = -1
+}
+
+fn traceback_level(raw: str) -> str fails { Error } {
+    match raw {
+        "0" | "none" => "none",
+        "1" | "all" => "all",
+        "2" | "system" => "system",
+        "single" => "single",
+        _ => fail Error { message: "expected --traceback=none, single, all or system" },
+    }
+}
+
+// Only expose the canonical syscall name. Kernel syscall records also
+// contain six arguments and register values that must stay private.
+priv fn diagnostic_call(text: str, table: Vec<str>) -> str {
+    let end = std.bytes.find_byte(std.bytes.of_str(text), 0, text.len(), 32)
+    let nr = number(text[0..end]) ?? { return "" }
+    if nr >= table.len() { return "" }
+    table[nr].clone()
+}
+
+@derive(std.Json)
+struct DiagnosticThread {
+    pid: i32
+    tid: i32
+    state: str
+    syscall: str
+}
+
+@derive(Copy, std.Json)
+struct DiagnosticSystem {
+    queued_controls: u64
+    trace_sessions: u64
+    peer_waits: u64
+    route_waits: u64
+    network_workers: u64
+    filesystem_worker: bool
+    watchdog: bool
+    tracer: bool
+}
+
+priv fn diagnostic_threads(mut report: SupervisorReport, base: str, pid: i32, table: Vec<str>) needs { Linux } {
+    if report.threads.len() >= 256 { report.partial = true; return }
+    let ids: Vec<i32> = if report.traceback == "single" { [pid] } else {
+        proc_ids("$base/task", 256 - report.threads.len(), "thread report limit") ?? {
+            report.partial = true
+            [pid]
+        }
+    }
+    ids.sort()
+    for tid in ids {
+        let path = "$base/task/$tid"
+        let view = task_stat(proc_numeric("$path/stat"), tid.to_u64()) ?? { report.partial = true; continue }
+        let syscall = diagnostic_call(proc_numeric("$path/syscall"), table)
+        report.threads.push(DiagnosticThread { pid, tid, state: view.state, syscall })
+    }
+}
+
+priv fn report_tasks(mut report: SupervisorReport, dir: str, init: i32) needs { Linux } {
+    if report.traceback == "none" { return }
+    let table = syscall_table()
+    let ids: Vec<i32> = if report.traceback == "single" { [init] } else {
+        proc_leaders(dir, 256) ?? { report.partial = true; [init] }
+    }
+    for id in ids {
+        let base = "$dir/proc/$id"
+        let view = task_stat(proc_numeric("$base/stat"), id.to_u64()) ?? {
+            report.partial = true
+            continue
+        }
+        report.processes.push(view)
+        diagnostic_threads(mut report, base, id, table)
+    }
+}
+
+test "traceback levels limit diagnostic detail and omit register values" {
+    assert traceback_level("0")? == "none" && traceback_level("2")? == "system"
+    assert traceback_level("1")? == "all" && traceback_level("single")? == "single"
+    assert (try traceback_level("crash")).is_err()
+    let table = syscall_table()
+    assert diagnostic_call("1 0x77 0x1234", table) == "write"
+    for value in ["-1 0x1234", "running\n", "", "4294967295 0x44", "no data"] {
+        assert diagnostic_call(value, table).is_empty()
+    }
+}
+
+fn diagnostic_signal(value: str) -> i32 fails { Error } {
+    if value == "-1" { return -1 }
+    let sig = signal_number(value)?
+    ensure(sig == 10 || sig == 12 || (sig >= 34 && sig <= 64),
+        "diagnostics require SIGUSR1, SIGUSR2, a realtime signal or -1")?
+    sig
+}
+
+fn Diagnostics.validate(plan: Diagnostics, o: Options) fails { Error } {
+    ensure(plan.panic < 0 || plan.panic != plan.dump, "choose distinct panic and dump signals")?
+    ensure(plan.fd < 0 || (plan.path.is_empty() && plan.fd != o.logs.inherited &&
+        plan.fd != o.logs.debug_inherited && plan.fd != o.coverage_fd && !o.sources.contains(plan.fd)),
+        "use a dedicated --panic-log-fd or --panic-log")?
+}
+
+fn Diagnostics.prepare(mut plan: Diagnostics, command: str, dir: str) needs { Linux, std.sys.Clock }
+    fails { Error, std.os.Errno } {
+    if plan.fd >= 0 { return }
+    if !plan.path.is_empty() {
+        plan.fd = open_log_file(log_path(plan.path, command, std.sys.Clock.wall()), "--panic-log")?
+    } else if plan.panic >= 0 || plan.dump >= 0 || !plan.watchdog.is_empty() || plan.references != "disabled" {
+        // Detached launches must not retain the caller's stderr pipe.
+        plan.fd = open("$dir/panic.log", 0xc1 | 0x400 | NOFOLLOW, 384)?
+    }
+}
+
+// The init process has already forked. Preserve the original CLI mask
+// for every later exec, including when ptrace already blocked SIGCHLD.
+fn start_diagnostics(plan: Diagnostics, mut tracer: CloneTracer) -> Diagnostics needs { Linux } fails { std.os.Errno } {
+    let active = plan.clone()
+    if plan.panic < 0 && plan.dump < 0 { return active }
+    let bits = 0u64
+    for sig in [plan.panic, plan.dump] {
+        if sig > 0 { bits = bits | action_bit(sig.to_u32()) }
+    }
+    let mask: Vec<u64> = [bits, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let previous = mask.clone()
+    let _ = Linux.save_sigmask(0, mask, mut previous)?
+    if tracer.mask.is_empty() { tracer.mask = previous }
+    active.signals = Linux.signalfd(-1, mask, CLOEXEC | 0x800)?
+    active
+}
+
+@derive(std.Json)
+struct SupervisorReport {
+    traceback: str
+    threads: Vec<DiagnosticThread> = []
+    system: Option<DiagnosticSystem> = .None
+    time: str
+    container: str
+    event: str
+    status: str
+    signal: i32
+    platform: str
+    calls: u64
+    listeners: u64
+    waiting: u64
+    rings: u64
+    aio: u64
+    processes: Vec<TaskView> = []
+    partial: bool = false
+}
+
+// Use the supervisor's private guest proc mount. Omit names, arguments,
+// mapped addresses and host PIDs, even when the guest controls its comm.
+fn supervisor_report(s: Supervisor, sig: i32, fatal: bool) needs { Linux, std.sys.Clock } {
+    let report = SupervisorReport { time: std.time.format_rfc3339(std.sys.Clock.wall()),
+        container: s.record.state.id.clone(), status: s.record.state.status.clone(),
+        event: if fatal { "panic" } else { "dump" }, signal: sig,
+        platform: s.tracer.backend.label(), traceback: s.diagnostics.traceback.clone(),
+        calls: s.kernel.calls, listeners: s.listeners.len(), waiting: s.waiters.len(),
+        rings: s.kernel.io_rings.len(), aio: s.kernel.aio.len() }
+    report_tasks(mut report, s.dir, s.record.internal)
+    if report.traceback == "system" {
+        report.system = .Some(DiagnosticSystem {
+            queued_controls: s.pending.len(), trace_sessions: s.kernel.sessions.len(),
+            peer_waits: s.kernel.peer_waiting.len(), route_waits: s.kernel.routes.waiting.len(),
+            network_workers: s.relays.len(), filesystem_worker: s.worker >= 0,
+            watchdog: s.watchdog >= 0, tracer: s.tracer.backend.traced() })
+    }
+    print(s.diagnostics.fd, "${std.json.encode(report)}\n")
+}
+
+fn service_diagnostics(s: Supervisor) needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let info = std.bytes.Bytes.zeroed(128)
+    let n = try { Linux.read(s.diagnostics.signals, mut info.slice_mut(0, 128))? } catch {
+        std.os.Errno { code: 4 } | std.os.Errno { code: 11 } => return,
+        _ => ?,
+    }
+    if n != 128 { fail std.os.Errno { code: 5 } }
+    let sig = std.bytes.load_u32_le(info, 0).to_i32()
+    let fatal = sig == s.diagnostics.panic
+    if !fatal && sig != s.diagnostics.dump { return }
+    supervisor_report(s, sig, fatal)
+    // Let normal wait, metrics and cleanup handle a deliberate panic.
+    // Never use a numeric host PID from a message to target a process.
+    if fatal { let _ = Linux.signal_fd(424, s.tasks[0].pidfd.to_i64(), 9, 0, 0) ?? -1 }
+}
+
+test "diagnostic signals keep control signals available to the supervisor" {
+    assert diagnostic_signal("SIGUSR1")? == 10
+    assert diagnostic_signal("12")? == 12
+    assert diagnostic_signal("64")? == 64
+    assert diagnostic_signal("-1")? == -1
+    for bad in ["0", "TERM", "SIGKILL", "SIGCHLD", "32", "33", "65"] {
+        assert (diagnostic_signal(bad) ?? -2) == -2
+    }
+}

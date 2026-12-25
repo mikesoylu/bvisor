@@ -1,0 +1,186 @@
+namespace bvisor
+
+const SHIM_STATS_LIMIT: u64 = 32768
+
+fn shim_stats_request(dir: str) -> std.bytes.Bytes needs { Linux } fails { Error, std.os.Errno } {
+    let fd = endpoint(dir, false)?
+    defer close(fd)
+    send(fd, std.json.encode(Control { op: "shim-stats" }))?
+    let buf = std.bytes.Bytes.zeroed(SHIM_STATS_LIMIT)
+    let size = Linux.recv(fd, mut buf.slice_mut(0, SHIM_STATS_LIMIT), 0x20)?
+    ensure(size > 0 && size <= SHIM_STATS_LIMIT.to_i64(), "missing task statistics")?
+    buf.resize(size.to_u64(), 0)
+    let _ = rpc_message(buf)?
+    buf
+}
+
+fn shim_process_method(method: str) -> bool {
+    match method {
+        "Exec" | "Start" | "Kill" | "Delete" | "Wait" | "CloseIO" | "State" | "ResizePty" => true,
+        _ => false,
+    }
+}
+
+// The v2 and v3 task protocols use identical wire layouts and different
+// service names. A queued Wait sends its own response on exit or expiry.
+fn shim_call(mut s: Shim, fd: i32, stream: u32, data: [u8]) -> std.bytes.Bytes
+    needs { Linux, std.sys.Fs, std.sys.Clock } fails { Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let rpc = rpc_message(data)?
+    rpc.only(5)?
+    let service = rpc.string(1)?
+    if service != "containerd.task.v2.Task" && service != "containerd.task.v3.Task" {
+        return rpc_reply(stream, 12, "unknown shim service", [])
+    }
+    let method = rpc.string(2)?
+    let m = rpc_message(rpc.bytes(3)?)?
+    let timeout = rpc.uint(4)?
+    if timeout > 0x7fffffffffffffff { return rpc_reply(stream, 4, "expired deadline", []) }
+    let id = m.string(1)?
+    if id != s.config.id && !(id.is_empty() && (method == "Connect" || method == "Shutdown")) {
+        return rpc_reply(stream, 5, "unknown task", [])
+    }
+    let result = std.bytes.Bytes.new()
+    if method == "Connect" {
+        scalar(mut result, 1, Linux.pid().to_u64())
+        if !s.processes.is_empty() { scalar(mut result, 2, s.processes[0].pid.to_u64()) }
+        embedded(mut result, 3, "0.1.0")
+        return rpc_reply(stream, 0, "", result)
+    }
+    if method == "Shutdown" {
+        m.only(2)?
+        if !s.processes.is_empty() { return rpc_reply(stream, 9, "delete task before shutdown", []) }
+        s.closing = true
+        return rpc_reply(stream, 0, "", result)
+    }
+    if method == "Create" {
+        if !s.processes.is_empty() { return rpc_reply(stream, 6, "task already exists", []) }
+        let pid = shim_create(mut s, m)?
+        scalar(mut result, 1, pid.to_u64())
+        return rpc_reply(stream, 0, "", result)
+    }
+    if s.processes.is_empty() { return rpc_reply(stream, 5, "task does not exist", []) }
+    let name = if shim_process_method(method) { m.string(2)? } else { "" }
+    let dir = s.config.task_dir()
+    let event = shim_event(s.config.id)
+    let found = s.find(name)
+    if method == "Exec" {
+        if found.is_some() { return rpc_reply(stream, 6, "exec ID already exists", []) }
+        if s.processes[0].status != 2 { return rpc_reply(stream, 9, "init must be running", []) }
+        shim_exec(mut s, m)?
+        embedded(mut event, 2, name)
+        s.publisher.emit("ExecAdded", "exec-added", event)
+        return rpc_reply(stream, 0, "", result)
+    }
+    let i = found ?? { return rpc_reply(stream, 5, "unknown process", []) }
+    let status = s.processes[i].status
+    match method {
+        "State" => result = shim_state(s.config, s.processes[i]),
+        "Start" => {
+            if status != 1 || (i != 0 && s.processes[0].status != 2) {
+                return rpc_reply(stream, 9, "task cannot be started", [])
+            }
+            shim_start_process(mut s.processes[i], dir)?
+            let pid = s.processes[i].pid.to_u64()
+            scalar(mut result, 1, pid)
+            if name.is_empty() {
+                scalar(mut event, 2, pid)
+                s.publisher.emit("Start", "start", event)
+            } else {
+                embedded(mut event, 2, name)
+                scalar(mut event, 3, pid)
+                s.publisher.emit("ExecStarted", "exec-started", event)
+            }
+        },
+        "Wait" => {
+            if status != 3 {
+                if s.processes[i].waits.len() >= 64 { return rpc_reply(stream, 8, "too many waiters", []) }
+                let deadline = if timeout > 0 { std.sys.Clock.now() + timeout } else { 0u64 }
+                s.processes[i].waits.push(ShimWait { fd, stream, deadline })
+                return result
+            }
+            let p = s.processes[i]
+            result = shim_exit(p.pid, p.code, p.exited, false)
+        },
+        "Delete" => {
+            m.only(2)?
+            if status == 2 || status == 4 { return rpc_reply(stream, 9, "running task", []) }
+            result = shim_delete(mut s, i)?
+        },
+        "Kill" => {
+            m.only(4)?
+            let signal = m.uint(3)?
+            let all = m.flag(4)?
+            ensure(signal <= 64 && (!all || i == 0), "invalid task signal or target")?
+            if status == 3 || s.processes[i].pid == 0 { return rpc_reply(stream, 5, "no live process", []) }
+            let _ = request(dir, Control { op: "kill", pid: s.processes[i].guest, signal: signal.to_i32(), all })?
+        },
+        "Pause" | "Resume" => {
+            m.only(1)?
+            let pause = method == "Pause"
+            let previous = if pause { 2u64 } else { 4u64 }
+            if status != previous { return rpc_reply(stream, 9, "invalid task transition", []) }
+            let _ = request(dir, Control { op: if pause { "pause" } else { "resume" } })?
+            for p in mut s.processes { if p.status == previous { p.status = if pause { 4 } else { 2 } } }
+            if pause { s.publisher.emit("Paused", "paused", event) }
+            else { s.publisher.emit("Resumed", "resumed", event) }
+        },
+        "Pids" => {
+            m.only(1)?
+            if status != 3 {
+                let list = request(dir, Control { op: "shim-pids" })?
+                for pid in std.json.decode<Vec<i32>>(list.output)? {
+                    let info = std.bytes.Bytes.new()
+                    scalar(mut info, 1, pid.to_u64())
+                    embedded(mut result, 1, info)
+                }
+            }
+        },
+        "ResizePty" => {
+            m.only(4)?
+            let width = m.uint(3)?
+            let height = m.uint(4)?
+            ensure(width <= 65535 && height <= 65535, "terminal dimensions out of range")?
+            let master = s.processes[i].pty.master
+            if !s.processes[i].io.terminal || status == 3 || (master < 0 && (status != 1 || i == 0)) {
+                return rpc_reply(stream, 9, "process has no terminal", [])
+            }
+            let win = Window { width: width.to_u16(), height: height.to_u16() }
+            if master >= 0 { resize_console(master, win)? }
+            s.processes[i].window = .Some(win)
+        },
+        "CloseIO" => {
+            m.only(3)?
+            if m.flag(3)? {
+                close(s.processes[i].keeper)
+                s.processes[i].keeper = -1
+                s.processes[i].closed = true
+            }
+        },
+        "Stats" => result = shim_stats_request(dir)?,
+        "Update" => {
+            m.only(2)?
+            let process = m.oci(2, "LinuxResources")?
+            let _ = request(dir, Control { op: "update", process })?
+        },
+        "Checkpoint" => {
+            m.only(3)?
+            let path = m.string(2)?
+            ensure(absolute(path) && m.bytes(3)?.is_empty(), "expected local checkpoint directory without options")?
+            checkpoint_client(Options { root: s.config.root.clone(), checkpoint: path.clone() }, dir)?
+            embedded(mut event, 2, path)
+            s.publisher.emit("Checkpointed", "checkpointed", event)
+        },
+        _ => return rpc_reply(stream, 12, "unknown or unavailable task method", []),
+    }
+    rpc_reply(stream, 0, "", result)
+}
+
+fn shim_dispatch(mut s: Shim, fd: i32, stream: u32, data: [u8]) -> bool needs { Linux, std.sys.Fs, std.sys.Clock } {
+    let reply = try { shim_call(mut s, fd, stream, data)? } catch {
+        Error { message } => rpc_reply(stream, 3, message, []),
+        std.os.Errno { code } => rpc_reply(stream, 13, "shim errno $code", []),
+        std.sys.IoError { path, kind } => rpc_reply(stream, 13, "$path: ${kind.message()}", []),
+        std.json.Bad { .. } | std.Malformed { .. } => rpc_reply(stream, 3, "malformed task configuration", []),
+    }
+    reply.is_empty() || rpc_send(fd, reply)
+}

@@ -1,0 +1,139 @@
+namespace bvisor
+
+// The loader chooses every syscall and instruction. Signal operations
+// also use a 32-byte record at the end of the temporary sealed mapping.
+@derive(Copy)
+struct Registration {
+    call: u32
+    arg: u64 = 0
+    length: u64 = 0
+    fourth: u32 = 0
+    first: u64 = 0
+    second: u64 = 0
+    third: u64 = 0
+    last: u64 = 0
+}
+
+const REGISTRATION_ENTRY: u64 = 35
+
+fn handler_registration(a: SavedAction) -> Registration {
+    Registration { call: 13, arg: a.number.to_u64(), fourth: 8, first: a.handler,
+        second: a.flags, third: a.restorer, last: a.mask }
+}
+
+fn registrations(task: TaskImage) -> Vec<Registration> {
+    let ops = Vec.new<Registration>()
+    control_ops(mut ops, task.controls)
+    lock_ops(mut ops, task, 0)
+    if task.signal_stack is .Some(ss) {
+        ops.push(Registration { call: 131, first: ss.base, second: ss.flags.to_u64(), third: ss.size })
+    }
+    for a in task.handlers { ops.push(handler_registration(a)) }
+    if task.thread.clear_tid != 0 { ops.push(Registration { call: 218, arg: task.thread.clear_tid }) }
+    for op in thread_ops(task.thread) { ops.push(op) }
+    lock_ops(mut ops, task, 1)
+    if task.interval is .Some(timer) { ops.push(timer_registration(timer)) }
+    ops
+}
+
+fn thread_op(info: ThreadState, call: u32) -> Option<Registration> {
+    match call {
+        273 if info.robust != 0 => .Some(Registration { call, arg: info.robust, length: 24 }),
+        334 if info.rseq != 0 => .Some(Registration { call, arg: info.rseq, length: info.size.to_u64(), fourth: info.signature }),
+        _ => .None,
+    }
+}
+
+fn thread_ops(info: ThreadState) -> Vec<Registration> {
+    let ops = Vec.new<Registration>()
+    for call in [273u32, 334] {
+        if thread_op(info, call) is .Some(op) { ops.push(op) }
+    }
+    ops
+}
+
+fn registration_data(plan: MappingPlan, base: u64, i: u64) -> u64 {
+    base + entry_size(plan) - plan.scratch - (plan.registrations.len() - i) * 32
+}
+
+// Closing any descriptor for an inode drops its POSIX locks. Delay these
+// registrations until after all staging descriptors have been closed.
+fn Registration.late(op: Registration) -> bool {
+    op.call == 38 || (op.call == 72 && op.length == 6)
+}
+
+fn emit_registration(mut code: std.bytes.Bytes, op: Registration, data: u64) {
+    code.push_u16_le(0xbf48); code.push_u64_le(if op.call == 131 { data } else { op.arg })
+    if op.call == 72 {
+        // fcntl uses a constant command and a pointer in the third
+        // argument. Keep the common 35-byte registration slot size.
+        code.push_byte(0xbe); code.push_u32_le(op.length.to_u32())
+        code.push_u16_le(0xba48); code.push_u64_le(data)
+        code.push_u16_le(0x3145); code.push_byte(0xd2)
+    } else {
+        code.push_u16_le(0xbe48); code.push_u64_le(if op.call == 13 || op.call == 38 { data } else { op.length })
+        code.push_u16_le(0xd231)
+        code.push_u16_le(0xba41); code.push_u32_le(op.fourth)
+    }
+    code.push_byte(0xb8); code.push_u32_le(op.call)
+    code.push_u16_le(0x050f)
+}
+
+fn verify_registration(regs: [u8], ip: u64, op: Registration, first: u64, second: u64, third: u64) fails { Error } {
+    let nr = op.call
+    ensure(std.bytes.load_u64_le(regs, 128) == ip && std.bytes.load_u64_le(regs, 120) == nr.to_u64() &&
+        std.bytes.load_u64_le(regs, 112) == first && std.bytes.load_u64_le(regs, 104) == second &&
+        std.bytes.load_u64_le(regs, 96) == third && std.bytes.load_u64_le(regs, 56) == op.fourth.to_u64(),
+        "invalid thread setup operation")?
+}
+
+fn complete_registration(t: Task, ip: u64, op: Registration, data: u64) needs { Linux } fails { Error, std.os.Errno } {
+    let regs = entry_stop(t)?
+    let nr = op.call
+    let first = if nr == 131 { data } else { op.arg }
+    let second = if nr == 13 || nr == 38 { data } else { op.length }
+    let third = if nr == 72 { data } else { 0u64 }
+    verify_registration(regs, ip, op, first, second, third)?
+    if nr == 109 {
+        let done = entry_stop(t)?
+        ensure(std.bytes.load_u64_le(done, 128) == ip && std.bytes.load_u64_le(done, 80) == 0,
+            "cannot restore process group")?
+        return
+    }
+    if nr == 72 || nr == 73 {
+        let done = entry_stop(t)?
+        ensure(std.bytes.load_u64_le(done, 128) == ip && std.bytes.load_u64_le(done, 80) == 0,
+            "cannot restore advisory lock")?
+        return
+    }
+    if nr == 273 || nr == 334 {
+        if nr == 334 { idle_sequence(t, first)? }
+        ensure(std.bytes.load_u64_le(entry_stop(t)?, 80) == 0, "cannot restore thread registration")?
+        return
+    }
+    continue_setup(t, ip, nr, first, second, 0, op.fourth.to_u64())?
+    ensure(((stop_status(t)? >> 8) & 255) == 133, "unexpected thread setup stop")?
+    let _ = Linux.trace_buf(101, 12, t.pid.to_i64(), 0, mut regs.slice_mut(0, REG_SIZE))?
+    // set_tid_address returns the caller's tid in the guest PID namespace.
+    let expected = if nr == 218 { 1u64 } else { 0u64 }
+    ensure(std.bytes.load_u64_le(regs, 128) == ip && std.bytes.load_u64_le(regs, 80) == expected,
+        "cannot restore thread registration")?
+}
+
+// Both filters remain in effect. A stricter OCI rule can suppress
+// the notification, so bound the wait and abort that restore.
+fn continue_setup(t: Task, ip: u64, nr: u32, first: u64, second: u64, third: u64, fourth: u64)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let _ = Linux.trace(101, 24, t.pid.to_i64(), 0, 0)?
+    ensure(readable(t.notify, 1000), "thread registration denied or timed out")?
+    let msg = std.bytes.Bytes.zeroed(80)
+    let _ = Linux.ioctl(t.notify, 0xc0502100, mut msg.slice_mut(0, 80))?
+    ensure(std.bytes.load_u32_le(msg, 8) == t.pid.to_u32() && std.bytes.load_u32_le(msg, 16) == nr &&
+        std.bytes.load_u64_le(msg, 24) == ip && std.bytes.load_u64_le(msg, 32) == first &&
+        std.bytes.load_u64_le(msg, 40) == second && std.bytes.load_u64_le(msg, 48) == third &&
+        std.bytes.load_u64_le(msg, 56) == fourth, "unexpected thread registration")?
+    let reply = std.bytes.Bytes.zeroed(24)
+    reply.put_u64_le(0, std.bytes.load_u64_le(msg, 0))
+    reply.put_u32_le(20, 1)
+    let _ = Linux.ioctl(t.notify, 0xc0182101, mut reply.slice_mut(0, 24))?
+}

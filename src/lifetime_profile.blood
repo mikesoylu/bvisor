@@ -1,0 +1,149 @@
+namespace bvisor
+
+// Reserve each pathname exactly once in the client. After fork the
+// supervisor needs only the resulting descriptors. Files are published
+// on orderly exit, without issuing writes while guest calls are pending.
+@derive(Copy)
+struct ProfileFiles {
+    cpu: i32 = -1
+    heap: i32 = -1
+    block: i32 = -1
+    mutex: i32 = -1
+    trace: i32 = -1
+}
+
+fn ProfileFiles.release(f: ProfileFiles) needs { Linux } {
+    close(f.cpu)
+    close(f.heap)
+    close(f.block)
+    close(f.mutex)
+    close(f.trace)
+}
+
+struct LaunchProfiles {
+    enabled: bool = false
+    heap_rate: u64 = 0
+    output: ProfileOutputs = ProfileOutputs {}
+    files: ProfileFiles = ProfileFiles {}
+}
+
+fn LaunchProfiles.validate(p: LaunchProfiles, command: str) fails { Error } {
+    let names = p.output
+    let active = names.cpu.is_some() || names.heap.is_some() || names.block.is_some() || names.mutex.is_some()
+    ensure(p.enabled || (!active && p.heap_rate == 0), "profile output requires --profile")?
+    if !active && names.trace.is_none() { return }
+    let commands: Vec<str> = ["run", "create", "restore", "do", "bwrap", "sandboxexec"]
+    ensure(commands.contains(command), "lifetime profiling requires a launch command")?
+}
+
+fn prepare_profiles(mut plan: LaunchProfiles, mut paths: Vec<str>) needs { Linux } fails { std.os.Errno } {
+    errdefer plan.files.release()
+    plan.files.cpu = profile_output(plan.output.cpu, mut paths)?
+    plan.files.heap = profile_output(plan.output.heap, mut paths)?
+    plan.files.block = profile_output(plan.output.block, mut paths)?
+    plan.files.mutex = profile_output(plan.output.mutex, mut paths)?
+    plan.files.trace = profile_output(plan.output.trace, mut paths)?
+}
+
+struct Lifetime {
+    plan: LaunchProfiles = LaunchProfiles {}
+    timer: i32 = -1
+    error: i32 = 0
+    started: u64 = 0
+    wall: u64 = 0
+    ticks: u64 = 0
+    missed: u64 = 0
+    dropped: u64 = 0
+    samples: Collection = Collection {}
+    waits: WaitCollection = WaitCollection {}
+    trace: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn lifetime_profile(plan: LaunchProfiles) -> Lifetime needs { Linux } fails { std.os.Errno } {
+    if !plan.output.continuous() && plan.files.heap < 0 { return Lifetime {} }
+    let p = Lifetime { plan: plan.clone(), timer: Linux.timer_new(1, CLOEXEC | 0x800)? }
+    if plan.files.block >= 0 || plan.files.mutex >= 0 { p.waits.syscalls = syscall_table() }
+    if plan.files.trace >= 0 { p.trace.push_str("{\"traceEvents\":[\n") }
+    p
+}
+
+priv fn Lifetime.sample(mut p: Lifetime, dir: str, worker: i32)
+    needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
+    if p.started == 0 {
+        p.wall = ring_clock_now(0)?
+        p.started = ring_clock_now(1)?
+        let _ = Linux.timer_set(p.timer, 0, [0, 20000000, 0, 20000000], 0)?
+    } else {
+        let data: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+        if Linux.read(p.timer, mut data)? != 8 { fail std.os.Errno { code: 5 } }
+        let ticks = std.bytes.load_u64_le(data, 0)
+        if ticks > 1 { p.missed = p.missed.saturating_add(ticks - 1) }
+    }
+    let elapsed = ring_clock_now(1)? - p.started
+    let f = p.plan.files
+    if !p.waits.syscalls.is_empty() { p.waits.record(waiting_threads(dir)?, elapsed, p.plan.output)? }
+    if f.cpu >= 0 || f.heap >= 0 || f.trace >= 0 {
+        for task in profile_tasks(dir, worker, f.heap >= 0)? {
+            if f.cpu >= 0 || f.heap >= 0 { record_account(mut p.samples, task, p.plan.heap_rate)? }
+            if f.trace >= 0 {
+                let row = counter_row(p.samples.events, task, elapsed)
+                if p.trace.len() + row.len() <= 8388608 {
+                    p.trace.push_str(row)
+                    p.samples.events = p.samples.events + 1
+                } else { p.dropped = p.dropped.saturating_add(1) }
+            }
+        }
+    }
+    p.ticks = p.ticks.saturating_add(1)
+}
+
+// A disappearing task or an oversized snapshot can end profiling.
+// Never change the exit code of a workload for a diagnostic failure.
+fn Lifetime.collect(mut p: Lifetime, dir: str, worker: i32) needs { Linux } {
+    try { p.sample(dir, worker)? } catch {
+        std.os.Errno { code } => p.error = code,
+        Error { .. } => p.error = 75,
+        std.Malformed { .. } => p.error = 84,
+    }
+}
+
+priv fn save_profile(mut p: Lifetime, fd: i32, data: [u8]) needs { Linux } {
+    try { write_all(fd, data)? } catch { std.os.Errno { code } => { if p.error == 0 { p.error = code } } }
+}
+
+fn Lifetime.finish(mut p: Lifetime, mut rec: Record) needs { Linux } {
+    let now = ring_clock_now(1) ?? p.started
+    let elapsed = now - std.num.min(p.started, now)
+    let f = p.plan.files
+    if f.cpu >= 0 { save_profile(mut p, f.cpu, profile_bytes(p.samples.samples, "cpu", p.wall, elapsed)) }
+    if f.heap >= 0 { save_profile(mut p, f.heap, profile_bytes(p.samples.samples, "heap", p.wall, elapsed)) }
+    if f.block >= 0 { save_profile(mut p, f.block, profile_bytes(p.waits.all.samples, "block", p.wall, elapsed)) }
+    if f.mutex >= 0 { save_profile(mut p, f.mutex, profile_bytes(p.waits.futex.samples, "mutex", p.wall, elapsed)) }
+    if f.trace >= 0 {
+        p.trace.push_str("\n],\"dropped\":${p.dropped}}\n")
+        try { write_all(f.trace, p.trace)? } catch { std.os.Errno { code } => { if p.error == 0 { p.error = code } } }
+    }
+    rec.profileError = p.error
+    rec.profileSamples = p.ticks
+    rec.profileMissed = p.missed
+    rec.traceDropped = p.dropped
+    f.release()
+}
+
+test "lifetime profile preserves CPU deltas across sub-threshold heap changes" {
+    let c = Collection {}
+    let task = TaskView { pid: 1, ppid: 0, start: 1, threads: 1, state: "S", name: "job",
+        user_ns: 0, system_ns: 0, rss_bytes: 4000, heap: 2000 }
+    record_account(mut c, task, 4096)?
+    task.user_ns = 10
+    task.heap = 3000
+    record_account(mut c, task, 4096)?
+    assert c.samples.len() == 1 && c.samples[0].heap == 2000 && c.samples[0].user == 10
+    task.rss_bytes = 9000
+    record_account(mut c, task, 4096)?
+    assert c.samples[0].heap == 3000 && c.samples[0].rss == 9000
+    task.heap = 0
+    task.rss_bytes = 0
+    record_account(mut c, task, 4096)?
+    assert c.samples[0].heap == 0 && c.samples[0].rss == 0
+}

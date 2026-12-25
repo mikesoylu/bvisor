@@ -1,0 +1,157 @@
+namespace bvisor
+
+// GNU PAX sparse 1.0 stores a line-oriented map at the beginning of
+// the payload. Only the map and the data runs occupy bytes on the wire.
+// Bound map memory independently of both the logical and physical sizes.
+const SPARSE_TAR_SIZE: u64 = 1099511627776
+const SPARSE_TAR_MAP: u64 = 524288
+const SPARSE_TAR_RUNS: u64 = 131071
+
+@derive(Copy)
+struct TarRun { offset: u64, length: u64 }
+
+struct TarRuns {
+    items: Vec<TarRun> = []
+    data: u64 = 0
+}
+
+fn sparse_tar_number(bytes: [u8]) -> u64 fails { Error } {
+    ensure(!bytes.is_empty() && bytes.len() <= 13, "invalid sparse archive number")?
+    let number = 0u64
+    for digit in bytes {
+        ensure(std.text.is_ascii_digit(digit), "invalid sparse archive digit")?
+        number = number * 10 + digit.to_u64() - 48
+    }
+    ensure(number <= SPARSE_TAR_SIZE, "sparse file too large")?
+    number
+}
+
+// The last number can cross a block boundary. Read only as far as the
+// block containing the final newline, even on a short or invalid entry.
+priv fn read_tar_runs(input: i32, physical: u64, logical: u64) -> TarRuns needs { Linux }
+    fails { Error, std.os.Errno } {
+    let runs = TarRuns {}
+    let map = std.bytes.Bytes.new()
+    let lines = 0u64
+    let need = 1u64
+    let start = 0u64
+    let offset = 0u64
+    let end = 0u64
+    while lines < need {
+        let block = map.len()
+        ensure(block + 512 <= physical && block < SPARSE_TAR_MAP, "missing or oversized sparse map")?
+        map.resize(block + 512, 0)
+        ensure(Linux.read(input, mut map.slice_mut(block, block + 512))? == 512, "short sparse map")?
+        let cursor = block
+        while cursor < map.len() && lines < need {
+            let stop = std.bytes.find_byte(map, cursor, map.len(), 10)
+            ensure(stop - start <= 13, "oversized sparse map number")?
+            if stop == map.len() { break }
+            let number = sparse_tar_number(map.view_range(start, stop))?
+            if lines == 0 {
+                ensure(number <= SPARSE_TAR_RUNS && 4 * number + 2 <= physical, "invalid sparse run count")?
+                need = number * 2 + 1
+            } else if lines % 2 == 1 {
+                ensure(number >= end && number <= logical, "invalid sparse offset")?
+                offset = number
+            } else {
+                ensure(number <= logical - offset, "invalid sparse length")?
+                if number == 0 {
+                    ensure(lines + 1 == need && offset == logical, "invalid sparse EOF marker")?
+                } else {
+                    runs.items.push(TarRun { offset, length: number })
+                    runs.data = runs.data + number
+                }
+                end = offset + number
+            }
+            lines = lines + 1
+            start = stop + 1
+            cursor = start
+        }
+    }
+    for b in map.view_range(start, map.len()) { ensure(b == 0, "invalid sparse map padding")? }
+    ensure(map.len() + runs.data == physical, "sparse payload length mismatch")?
+    runs
+}
+
+fn restore_tar_runs(input: i32, out: i32, physical: u64, logical: u64) needs { Linux }
+    fails { Error, std.os.Errno } {
+    let runs = read_tar_runs(input, physical, logical)?
+    // This is a freshly created regular file in a private layer. Never
+    // expand holes into buffers, even when the final run is at EOF.
+    let data = std.bytes.Bytes.zeroed(std.num.min(runs.data, 65536))
+    let zero = std.bytes.Bytes.zeroed(4096)
+    for item in runs.items {
+        let _ = Linux.seek(out, item.offset.to_i64(), 0)?
+        restore_tar_data(input, out, item.length, mut data, zero)?
+    }
+    let _ = Linux.truncate(out, logical.to_i64())?
+}
+
+// The input is an independent description of a pinned regular file.
+// SEEK_DATA can overestimate allocated data. Fall back to dense output
+// if either seek operation is unavailable or the map would be too big.
+priv fn allocated_tar_runs(fd: i32, size: u64) -> Option<TarRuns> needs { Linux } fails { Error, std.os.Errno } {
+    let runs = TarRuns {}
+    let pos = 0u64
+    while pos < size {
+        let offset = try { Linux.seek(fd, pos.to_i64(), 3)?.to_u64() } catch {
+            std.os.Errno { code: 6 } => break,
+            std.os.Errno { code: 22 } => return .None,
+            std.os.Errno { code: 95 } => return .None,
+            _ => ?,
+        }
+        let next = Linux.seek(fd, offset.to_i64(), 4) ?? { return .None }
+        ensure(offset >= pos && offset < size && next.to_u64() > offset && next.to_u64() <= size,
+            "invalid sparse file extent")?
+        pos = next.to_u64()
+        let length = pos - offset
+        runs.items.push(TarRun { offset, length })
+        runs.data = runs.data + length
+        if runs.items.len() >= SPARSE_TAR_RUNS { return .None }
+    }
+    if size - runs.data < 4096 { return .None }
+    // GNU tar uses an empty run at EOF to recreate trailing holes.
+    if pos < size { runs.items.push(TarRun { offset: size, length: 0 }) }
+    .Some(runs)
+}
+
+fn TarRuns.encode(runs: TarRuns) -> Option<std.bytes.Bytes> {
+    let map = std.bytes.Bytes.new()
+    map.push_str("${runs.items.len()}\n")
+    for r in runs.items {
+        map.push_str("${r.offset}\n${r.length}\n")
+        if map.len() > SPARSE_TAR_MAP { return .None }
+    }
+    map.resize((map.len() + 511) & 0xfffffffffffffe00, 0)
+    .Some(map)
+}
+
+fn export_tar_runs(fd: i32, out: i32, path: str, st: [u64], time: TarTime, attrs: [u8], stream: bool)
+    -> bool needs { Linux } fails { Error, std.os.Errno } {
+    let size = st[6]
+    ensure(size <= SPARSE_TAR_SIZE, "sparse file too large")?
+    let runs = allocated_tar_runs(fd, size)? ?? { return false }
+    let map = runs.encode() ?? { return false }
+    let physical = runs.data + map.len()
+    let fields = std.bytes.Bytes.new()
+    pax_record(mut fields, "GNU.sparse.major", "1")
+    pax_record(mut fields, "GNU.sparse.minor", "0")
+    pax_record(mut fields, "GNU.sparse.name", path)
+    pax_record(mut fields, "GNU.sparse.realsize", "$size")
+    fields.push_bytes(attrs)
+    let head = tar_entry_header("GNUSparseFile.0", 48, physical, st[3], time, "", false, fields)?
+    head.push_bytes(map)
+    write_all(out, head)?
+    for item in runs.items {
+        if item.length == 0 { break }
+        let _ = Linux.seek(fd, item.offset.to_i64(), 0)?
+        if stream { transfer(fd, out, item.length)? }
+        else { copy_pages(fd, out, item.length)? }
+    }
+    let padding = (512 - physical % 512) % 512
+    if padding != 0 { write_all(out, std.bytes.Bytes.zeroed(padding))? }
+    let after = stat_words(fd)?
+    ensure(after[6] == size && after[13] == st[13] && after[14] == st[14], "sparse file changed during export")?
+    true
+}

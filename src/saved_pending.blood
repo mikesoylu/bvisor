@@ -1,0 +1,163 @@
+namespace bvisor
+
+// Each entry is a self-signal. Private entries precede shared entries,
+// preserving each queue's insertion order. A value selects SI_QUEUE.
+@derive(std.Json, Copy)
+struct PendingSignal {
+    number: u32
+    local: bool
+    uid: u32
+    value: Option<u64> = .None
+    // Only present while inspecting a kernel queue. Timer events are
+    // saved on the matching timer and never replayed through sigqueue.
+    timer: Option<u32> = .None
+}
+
+const PENDING_LIMIT: u64 = 64
+
+fn pending_bit(number: u32) -> u64 fails { Error } {
+    // Stop and continue signals can flush each other's queues when
+    // generated, even while blocked. Leave glibc's 32 and 33 reserved.
+    ensure(user_signal(number) && (number < 18 || number > 22) && number != 32 && number != 33,
+        "unsupported pending signal")?
+    action_bit(number)
+}
+
+priv fn additional_signals(events: Vec<PendingSignal>) -> bool {
+    for event in events {
+        if event.number < 34 && event.number != 10 && event.number != 12 { return true }
+    }
+    false
+}
+
+fn extended_pending(task: TaskImage) -> bool {
+    if additional_signals(task.pending) { return true }
+    for worker in task.workers { if additional_signals(worker.pending) { return true } }
+    for child in task.forks { if additional_signals(child.process.pending) { return true } }
+    false
+}
+
+// PTRACE_PEEKSIGINFO never dequeues an entry. The mask alone cannot
+// represent queued values, multiplicity or whether a sender was local.
+priv fn peek_queue(pid: i32, group: i32, local: bool, expected: u64, mut events: Vec<PendingSignal>)
+    needs { Linux } fails { Error, std.os.Errno } {
+    if expected == 0 { return }
+    let info = std.bytes.Bytes.zeroed(128)
+    let seen = 0u64
+    let index = 0u64
+    let flags = if local { 0u64 } else { 1u64 }
+    while true {
+        let count = Linux.peek_signals(101, 0x4209, pid.to_i64(), [index, (1u64 << 32) | flags],
+            mut info.slice_mut(0, 128))?
+        if count == 0 { break }
+        ensure(count == 1 && events.len() < PENDING_LIMIT, "pending signal queue too long")?
+        let number = std.bytes.load_u32_le(info, 0)
+        seen = seen | pending_bit(number)?
+        let code = std.bytes.load_u32_le(info, 8)
+        if code == 0xfffffffe { // SI_TIMER
+            let id = std.bytes.load_u32_le(info, 16)
+            ensure(std.bytes.load_u32_le(info, 4) == 0 && std.bytes.load_u32_le(info, 20) == 0 &&
+                id.to_u64() < POSIX_TIMER_LIMIT, "unsupported pending timer signal")?
+            events.push(PendingSignal { number, local, uid: 0, timer: .Some(id),
+                value: .Some(std.bytes.load_u64_le(info, 24)) })
+            index = index + 1
+            continue
+        }
+        ensure(std.bytes.load_u32_le(info, 4) == 0 && std.bytes.load_u32_le(info, 16) == group.to_u32() &&
+            (code == 0xffffffff || code == (if local { 0xfffffffau32 } else { 0u32 })),
+            "pending signal needs a reproducible sender")?
+        let event = PendingSignal { number, local, uid: std.bytes.load_u32_le(info, 20) }
+        if code == 0xffffffff { event.value = .Some(std.bytes.load_u64_le(info, 24)) }
+        events.push(event)
+        index = index + 1
+    }
+    ensure(seen == expected, "incomplete pending signal queue")?
+}
+
+fn capture_pending(pid: i32, group: i32, leader: bool, status: str) -> Vec<PendingSignal>
+    needs { Linux } fails { Error, std.os.Errno } {
+    let events = Vec.new<PendingSignal>()
+    peek_queue(pid, group, true, image_number(descriptor_info(status, "SigPnd:")?)?, mut events)?
+    if leader { peek_queue(pid, group, false, image_number(descriptor_info(status, "ShdPnd:")?)?, mut events)? }
+    events
+}
+
+priv fn validate_queue(events: Vec<PendingSignal>, uid: u32, blocked: u64, common: u64) fails { Error } {
+    let shared = false
+    let seen = 0u64
+    for e in events {
+        let bit = pending_bit(e.number)?
+        ensure(e.timer.is_none() && e.uid == uid && (!shared || !e.local), "invalid queued signal identity or order")?
+        if !e.local && !shared { shared = true; seen = 0 }
+        let mask = if shared { common } else { blocked }
+        ensure((bit & mask) != 0, "pending signal must remain blocked")?
+        ensure(e.number >= 34 || (seen & bit) == 0, "duplicate standard signal in queue")?
+        seen = seen | bit
+    }
+}
+
+fn blocked_signals(task: TaskImage) -> u64 {
+    let mask = task.blocked & (task.ignored ^ 0xffffffffffffffff)
+    for w in task.workers { if w.group == 1 { mask = mask & w.blocked } }
+    mask
+}
+
+fn blocked_fork(child: SavedFork, ignored: u64, workers: Vec<SavedWorker>) -> u64 {
+    let mask = child.process.blocked & (fork_ignored(child, ignored) ^ 0xffffffffffffffff)
+    for w in workers { if w.group == child.process.tid { mask = mask & w.blocked } }
+    mask
+}
+
+fn validate_pending(task: TaskImage, uid: u32) -> u64 fails { Error } {
+    let total = task.pending.len()
+    let unignored = task.ignored ^ 0xffffffffffffffff
+    for w in task.workers {
+        total = total + w.pending.len()
+        let allowed = unignored
+        if w.group != 1 {
+            allowed = for f in task.forks {
+                if f.process.tid == w.group { break fork_ignored(f, task.ignored) ^ 0xffffffffffffffff }
+            } else { fail Error { message: "unknown process for pending signals" } }
+        }
+        validate_queue(w.pending, uid, w.blocked & allowed, 0)?
+    }
+    for f in task.forks {
+        let mask = blocked_fork(f, task.ignored, task.workers)
+        total = total + f.process.pending.len()
+        let local = f.process.blocked & (fork_ignored(f, task.ignored) ^ 0xffffffffffffffff)
+        validate_queue(f.process.pending, uid, local, mask)?
+    }
+    validate_queue(task.pending, uid, task.blocked & unignored, blocked_signals(task))?
+    total = total + timer_events(task)?
+    validate_signal_edges(task)?
+    ensure(total <= PENDING_LIMIT, "pending signal limit exceeded")?
+    total
+}
+
+test "signal queues preserve owner, mask, multiplicity and delivery kind" {
+    let trial = TaskImage { cwd: "/", umask: 0, blocked: action_bit(10) | action_bit(64) }
+    let event = PendingSignal { number: 10, local: true, uid: 100 }
+    trial.pending.push(event)
+    assert validate_pending(trial, 100)? == 1
+    assert (try validate_pending(trial, 101)).is_err()
+    event.local = false
+    trial.pending.push(event)
+    assert validate_pending(trial, 100)? == 2
+    trial.pending.push(event)
+    assert (try validate_pending(trial, 100)).is_err()
+    trial.pending[2].number = 64
+    trial.pending[2].value = .Some(0xffffffffffffffff)
+    trial.pending.push(trial.pending[2])
+    assert validate_pending(trial, 100)? == 4
+    trial.ignored = action_bit(10)
+    assert (try validate_pending(trial, 100)).is_err()
+    trial.ignored = 0
+    trial.blocked = action_bit(10)
+    assert (try validate_pending(trial, 100)).is_err()
+    assert !extended_pending(trial)
+    trial.pending[0].number = 15
+    assert extended_pending(trial)
+    for n in [0u32, 9u32, 18u32, 19u32, 20u32, 21u32, 22u32, 32u32, 33u32, 65u32] {
+        assert (try pending_bit(n)).is_err()
+    }
+}

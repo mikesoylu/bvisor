@@ -1,0 +1,97 @@
+namespace bvisor
+
+// Ordinary READ, READV and READ_FIXED on private sockets and pipes.
+// The regular-file cache never holds these targets. Retain the original
+// enter notification for the entire lifetime of a waiting transfer.
+@derive(Copy)
+struct ReadEndpoint { fd: i32, socket: bool }
+
+fn read_available(mut pins: SubmissionPins, w: ReceiveWait, fd: i32, mut q: IoRing)
+    -> FileResult needs { Linux } fails { std.os.Errno } {
+    let r = w.request
+    let t = w.message.transfer.clone()
+    let selected: Option<SelectedBuffer> = .None
+    if w.group is .Some(id) {
+        let b = q.choose_buffer(r, id, t.size)?
+        if b.slot == 0 { fail std.os.Errno { code: 105 } }
+        if b.address == 0 { fail std.os.Errno { code: 105 } }
+        t.size = 0
+        add_aio_slice(mut t, b.address, b.size)?
+        selected = .Some(b)
+    }
+    // Socket reads use a stream position. Linux reports the buffer ID
+    // even when no data is copied, including ESPIPE and end of stream.
+    if w.read_socket && t.offset != 0 {
+        let flags = if selected is .Some(b) { q.commit_buffer(mut pins, r, b, 0)? } else { w.read_flags }
+        return FileResult { value: 0x100000000 - 29, flags }
+    }
+    if t.size == 0 { return FileResult { value: 0, flags: w.read_flags } }
+    let maps = pins.output_maps(r)?
+    for part in t.buffers {
+        if !writable_region(maps, part.address, part.size) { fail std.os.Errno { code: 14 } }
+    }
+    let scratch = ReadScratch { data: std.bytes.Bytes.zeroed(t.size) }
+    defer { close(scratch.ends[0]); close(scratch.ends[1]) }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let n = if w.read_socket {
+        try { Linux.recv(fd, mut scratch.data.slice_mut(0, t.size), 64)?.to_u64() } catch {
+            std.os.Errno { code: 11 } => {
+                if !udp_read_closed(fd)? { fail std.os.Errno { code: 11 } }
+                0u64
+            },
+            _ => ?,
+        }
+    } else { read_shot_pipe(fd, mut scratch, t.size)? }
+    let done = copy_read(mut pins, r, scratch.data.view_range(0, n), t.buffers)?
+    let flags = if selected is .Some(b) { q.commit_buffer(mut pins, r, b, done)? } else { w.read_flags }
+    FileResult { value: done, short: done < t.size, flags }
+}
+
+fn submit_endpoint_read(mut pins: SubmissionPins, r: Request, mut q: IoRing, endpoint: ReadEndpoint, room: u64, data: [u8],
+    vectors: Vec<AioTransfer>, i: u64, wait: bool, link: Option<LinkDeadline>, channel: i32)
+    -> Option<FileResult> needs { Linux } fails { std.os.Errno } {
+    let fd = endpoint.fd
+    let closer = -1i32
+    errdefer { if closer >= 0 { release_tcp(closer, fd) } else { close(fd) } }
+    if endpoint.socket {
+        closer = poll_closer(fd, 0x534f434b, channel)?
+        let socket = checked_inet(fd, mut q)?
+        if socket.tcp { check_stream_operation(fd, data, wait)? }
+    }
+    let group = datagram_group(data)
+    let t = if data[0] == 1 { vectors[i].clone() }
+        else if group.is_some() {
+            AioTransfer { size: std.bytes.load_u32_le(data, 24).to_u64(), offset: 0, write: false }
+        } else {
+            let request = ring_request(data)?
+            request.offset = 0
+            aio_transfer(r, request)?
+        }
+    let offset = std.bytes.load_u64_le(data, 8)
+    t.offset = if offset == 0xffffffffffffffff { 0 } else { offset }
+    // A legacy selection belongs to the request through cancellation.
+    // User rings instead choose again on each readiness notification.
+    let read_flags = 0u32
+    if group is .Some(id) && q.user_buffers.find(id) == q.user_buffers.rings.len() {
+        let b = q.choose_buffer(r, id, t.size)?
+        t.size = 0
+        add_aio_slice(mut t, b.address, b.size)?
+        read_flags = q.commit_buffer(mut pins, r, b, 0)?
+        group = .None
+    }
+    let header = DatagramHeader { address: 0, peer: 0, capacity: 0,
+        control: ControlBuffer { ptr: 0, capacity: 0 }, transfer: t }
+    let input = ReceiveWait { request: r, flags: 0, message: header, group, read_flags,
+        read_op: data[0], read_socket: endpoint.socket }
+    let done = try { read_available(mut pins, input, fd, mut q)? } catch {
+        std.os.Errno { code: 11 } if wait && q.pending() + (if link.is_some() { 2 } else { 1 }) <= room => {
+            let event = AioEvent { tag: std.bytes.load_u64_le(data, 32), object: 0, result: 0 }
+            q.polls.push(AioPoll { fd, mask: 1, counter: -1, event, receive: .Some(input), link: arm_link(link)?,
+                socket: endpoint.socket, tcp_closer: closer })
+            return .None
+        },
+        std.os.Errno { code } => FileResult { value: 0x100000000 - code.to_u64(), flags: read_flags },
+    }
+    if closer >= 0 { release_tcp(closer, fd) } else { close(fd) }
+    .Some(done)
+}

@@ -1,0 +1,163 @@
+namespace bvisor
+
+// List the filesystem types available to the bundle builder. The guest
+// cannot register a new driver or mount a block device.
+const PROC_FILESYSTEMS: str = "nodev\tcgroup2\nnodev\tdevpts\nnodev\terofs\nnodev\tfuse\nnodev\tmqueue\nnodev\toverlay\nnodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\n"
+const PROC_DEVICES: str = "Character devices:\n  1 mem\n  5 tty\n136 pts\n\nBlock devices:\n"
+
+// These numeric limits and the private IPC cleanup flag constrain
+// guest kernel objects. Use fixed paths only.
+// Never disclose a host inventory, file count or identity.
+fn proc_limit_file(path: str) -> Option<str> {
+    match path {
+        "/proc/sys/kernel/overflowuid" => .Some("/proc/sys/kernel/overflowuid"),
+        "/proc/sys/kernel/overflowgid" => .Some("/proc/sys/kernel/overflowgid"),
+        "/proc/sys/kernel/pid_max" => .Some("/proc/sys/kernel/pid_max"),
+        "/proc/sys/kernel/shm_rmid_forced" => .Some("/proc/sys/kernel/shm_rmid_forced"),
+        "/proc/sys/kernel/msgmax" => .Some("/proc/sys/kernel/msgmax"),
+        "/proc/sys/kernel/msgmnb" => .Some("/proc/sys/kernel/msgmnb"),
+        "/proc/sys/kernel/msgmni" => .Some("/proc/sys/kernel/msgmni"),
+        "/proc/sys/fs/nr_open" => .Some("/proc/sys/fs/nr_open"),
+        "/proc/sys/fs/mount-max" => .Some("/proc/sys/fs/mount-max"),
+        "/proc/sys/fs/pipe-max-size" => .Some("/proc/sys/fs/pipe-max-size"),
+        "/proc/sys/fs/mqueue/queues_max" => .Some("/proc/sys/fs/mqueue/queues_max"),
+        "/proc/sys/fs/mqueue/msg_default" => .Some("/proc/sys/fs/mqueue/msg_default"),
+        "/proc/sys/fs/mqueue/msg_max" => .Some("/proc/sys/fs/mqueue/msg_max"),
+        "/proc/sys/fs/mqueue/msgsize_default" => .Some("/proc/sys/fs/mqueue/msgsize_default"),
+        "/proc/sys/fs/mqueue/msgsize_max" => .Some("/proc/sys/fs/mqueue/msgsize_max"),
+        "/proc/sys/vm/max_map_count" => .Some("/proc/sys/vm/max_map_count"),
+        _ => .None,
+    }
+}
+
+fn proc_limit(path: str) -> Option<str> needs { Linux } {
+    let source = proc_limit_file(path) ?? { return .None }
+    let n = number(proc_text(source).trim()) ?? { return .None }
+    if n > 0xffffffff { return .None }
+    .Some("$n\n")
+}
+
+// Report the same fixed virtual memory and queue defaults as runsc.
+// Do not read host-wide security settings or enumerate kernel modules.
+// Congestion choices are restricted to the algorithms the TCP option
+// handler can select in this network mode.
+fn guest_sysctl(path: str, private_tcp: bool) -> Option<str> needs { Linux } {
+    match path {
+        "/proc/sys/kernel/randomize_va_space" => .Some("2\n"),
+        "/proc/sys/vm/mmap_min_addr" => .Some("65536\n"),
+        "/proc/sys/vm/overcommit_memory" => .Some("0\n"),
+        "/proc/sys/net/core/default_qdisc" => .Some("pfifo_fast"),
+        "/proc/sys/net/core/message_burst" => .Some("10"),
+        "/proc/sys/net/core/message_cost" => .Some("5"),
+        // runsc publishes an empty compatibility file. The host path
+        // is deliberately absent from network_visible and never read.
+        "/proc/sys/net/ipv4/tcp_fastopen_key" => .Some(""),
+        "/proc/sys/net/ipv4/tcp_allowed_congestion_control" |
+        "/proc/sys/net/ipv4/tcp_available_congestion_control" => {
+            if !private_tcp { return .Some("") }
+            let current = proc_text("/proc/sys/net/ipv4/tcp_congestion_control").trim()
+            .Some(if current == "cubic" { "reno cubic\n" } else { "reno\n" })
+        },
+        _ => .None,
+    }
+}
+
+test "virtual sysctl names never enlarge the OCI network write list" {
+    provide { Linux } {
+        for key in ["kernel.randomize_va_space", "vm.mmap_min_addr", "vm.overcommit_memory",
+            "net.core.default_qdisc", "net.core.message_cost", "net.core.message_burst",
+            "net.ipv4.tcp_available_congestion_control", "net.ipv4.tcp_allowed_congestion_control"] {
+            let name = key.replace(".", "/")
+            assert guest_sysctl("/proc/sys/$name", false).is_some()
+            assert !network_visible(key) && !network_control(key)
+        }
+        assert guest_sysctl("/proc/sys/net/ipv4/tcp_fastopen_key", true) == .Some("")
+        assert !network_visible("net.ipv4.tcp_fastopen_key")
+        assert guest_sysctl("/proc/sys/net/ipv4/tcp_allowed_congestion_control", false) == .Some("")
+    }
+}
+
+const PROC_FILE_MAX: str = "9223372036854775807"
+
+// Sum occupied descriptor slots of guest process leaders. Linux reports
+// this in st_size of /proc/PID/fd. Do not follow any individual fd link.
+// A dup or a shared file table can count the same description twice.
+fn proc_file_nr(dir: str) -> Option<str> needs { Linux } {
+    if dir.is_empty() { return .None }
+    let items = proc_leaders(dir, 4096) ?? { return .None }
+    let count = 0u64
+    for pid in items {
+        let fd = open("$dir/proc/$pid/fd", O_PATH | DIRECTORY | NOFOLLOW, 0) ?? { continue }
+        defer close(fd)
+        let st = stat_words(fd) ?? { continue }
+        count = count + st[6]
+    }
+    .Some("$count\t0\t$PROC_FILE_MAX\n")
+}
+
+// Count the slots reserved by live contexts in this supervisor. Exec
+// invalidates the old address space before the next io_setup reaps it.
+fn proc_aio_reserved(contexts: Vec<AioContext>) -> u64 needs { Linux } {
+    let total = 0u64
+    for q in contexts {
+        if !readable(q.owner, 0) && live_space(q.maps) { total = total + q.capacity }
+    }
+    total
+}
+
+// Show the delegated leaf only. Cgroup v2 uses hierarchy ID zero.
+// Never return the supervisor's path, global counts or controller list.
+fn proc_controllers(available: str) -> str {
+    let output = "#subsys_name\thierarchy\tnum_cgroups\tenabled\n"
+    let names = available.trim().split(" ")
+    for name in ["cpu", "cpuset", "hugetlb", "io", "memory", "pids", "rdma"] {
+        if names.contains(name) { output.push("$name\t0\t1\t1\n") }
+    }
+    output
+}
+
+fn proc_alias_masked(masks: Vec<str>, network: bool) -> bool {
+    for mask in masks {
+        if mask == "/proc" || mask == "/proc/self" || mask == "/proc/1" || mask == "/proc/thread-self" { return true }
+        if network {
+            if mask == "/proc/net" || mask == "/proc/self/net" || mask == "/proc/1/net" || mask == "/proc/thread-self/net" { return true }
+        } else if mask == "/proc/mounts" || mask == "/proc/self/mounts" || mask == "/proc/1/mounts" ||
+            mask == "/proc/thread-self/mounts" { return true }
+    }
+    false
+}
+
+// Read PID 1's view after the pivot. Only its supervisor reaps this
+// child. The namespace check verifies the PID still belongs to guest
+// init. Never follow a path, mount name or symlink supplied by a guest.
+fn proc_mount_table(leader: i32) -> str needs { Linux } fails { Error, std.os.Errno } {
+    let ns = guest_namespace(leader)?
+    defer close(ns)
+    let data = bounded_proc_lines("/proc/$leader/mounts", 1048576)?
+    ensure(Linux.ioctl_arg(ns, 0x8004b706, 1)? == leader, "lost guest mount table")?
+    data
+}
+
+test "the cgroup inventory filters controllers and uses virtual counts" {
+    let header = "#subsys_name\thierarchy\tnum_cgroups\tenabled\n"
+    assert proc_controllers("") == header
+    let view = proc_controllers("cpuset cpu io memory hugetlb pids rdma misc\n")
+    assert view == "${header}cpu\t0\t1\t1\ncpuset\t0\t1\t1\nhugetlb\t0\t1\t1\nio\t0\t1\t1\nmemory\t0\t1\t1\npids\t0\t1\t1\nrdma\t0\t1\t1\n"
+}
+
+test "masked process mount tables cannot be read via the alias" {
+    assert proc_alias_masked(["/proc/self/mounts"], false)
+    assert proc_alias_masked(["/proc/1"], false)
+    assert !proc_alias_masked(["/proc/1/status", "/proc/10", "/proc/net"], false)
+    assert proc_alias_masked(["/proc/thread-self/net"], true)
+    assert !proc_alias_masked(["/proc/net/tcp", "/proc/mounts"], true)
+}
+
+test "proc limits only expose named scalars, with file counts handled separately" {
+    for hidden in ["/proc/sys/fs/file-nr", "/proc/sys/kernel/random/boot_id", "/proc/sys/kernel/modprobe",
+        "/proc/sys/kernel/../fs/nr_open", "/proc/sys/vm/stat_interval", "/proc/sys/fs/nr_open/"] {
+        assert proc_limit_file(hidden).is_none()
+    }
+    assert proc_limit_file("/proc/sys/kernel/overflowgid").is_some()
+    assert proc_limit_file("/proc/sys/fs/nr_open").is_some()
+}

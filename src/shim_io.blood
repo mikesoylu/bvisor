@@ -1,0 +1,194 @@
+namespace bvisor
+
+struct ShimIO { input: str, output: str, error: str, terminal: bool }
+
+fn shim_io(m: RpcMessage, start: u64) -> ShimIO fails { Error } {
+    let io = ShimIO { terminal: m.flag(start)?, input: m.string(start+1)?, output: m.string(start+2)?, error: m.string(start+3)? }
+    ensure(!io.terminal || io.error.is_empty(), "terminal IO has a single output")?
+    for path in [io.input.clone(), io.output.clone(), io.error.clone()] {
+        ensure(path.is_empty() || (absolute(path) && path.len() < 4096), "expected a local FIFO path")?
+    }
+    io
+}
+
+// Only containerd FIFOs and /dev/null are supported. Pin before opening
+// for data so a wrong type never triggers a device's open callback.
+fn shim_fifo(path: str, input: bool, deadline: u64) -> i32 needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    let mode = if input { 0i32 } else { 1i32 }
+    if path.is_empty() || path == "/dev/null" { return open("/dev/null", NOFOLLOW | mode, 0)? }
+    let pin = open(path, O_PATH | NOFOLLOW, 0)?
+    defer close(pin)
+    let st = stat_words(pin)?
+    ensure((st[3] & 0xf000) == 0x1000 && (st[3] >> 32) == Linux.uid().to_u64(),
+        "expected a FIFO owned by the shim user")?
+    // containerd starts its readers asynchronously. Retry ENXIO on the
+    // same inode without holding a dummy reader or blocking open forever.
+    let target = "/proc/self/fd/$pin"
+    let delay = 1i32
+    let idle = [0u64]
+    let fd = -1i32
+    while fd < 0 {
+        try { fd = open(target, 0x900 | mode, 0)? } catch {
+            std.os.Errno { code: 6 } if !input => {
+                let ms = deadline_timeout(deadline, delay)
+                if ms == 0 { fail std.os.Errno { code: 6 } }
+                let _ = Linux.poll(mut idle, 0, ms)?
+                delay = std.num.min(16, delay * 2)
+            },
+            _ => ?,
+        }
+    }
+    errdefer close(fd)
+    let _ = Linux.fcntl(fd, 4, 0)?
+    fd
+}
+
+fn shim_streams(mut task: ShimProcess) -> Vec<i32> needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    let io = task.io
+    let fds = Vec.new<i32>()
+    errdefer close_all(fds)
+    let deadline = std.sys.Clock.now() + 250000000
+    fds.push(shim_fifo(io.input, true, deadline)?)
+    fds.push(shim_fifo(io.output, false, deadline)?)
+    if !io.terminal { fds.push(shim_fifo(io.error, false, deadline)?) }
+    if !task.closed && !io.input.is_empty() && io.input != "/dev/null" {
+        // Prevent EOF before the input client connects. CloseIO releases
+        // only this writer. The application owns the reading end.
+        task.keeper = open("/proc/self/fd/${fds[0]}", 0x901, 0)?
+    }
+    if io.terminal { return shim_pty(mut task.pty, fds, task.window)? }
+    fds
+}
+
+// containerd can send a read-only EROFS view as a regular file with
+// "ro,loop" and optional device= paths. FUSE reads these files directly.
+// Never silently drop dm-verity requirements or accept block devices.
+fn shim_erofs(mut o: Options, m: RpcMessage, path: str) fails { Error } {
+    ensure(erofs_source(path), "invalid EROFS snapshot path")?
+    let ro = false
+    let loopback = false
+    for field in m.fields {
+        if field.id != 4 { continue }
+        ensure(field.wire == 2, "invalid EROFS snapshot option")?
+        let flag = rpc_text(field.data)?
+        if flag == "ro" && !ro { ro = true }
+        else if flag == "loop" && !loopback { loopback = true }
+        else if flag.starts_with("device=") { add_erofs_device(mut o, flag[7..flag.len()].clone())? }
+        else if flag != "nosuid" && flag != "nodev" { fail Error { message: "unsupported EROFS snapshot option" } }
+    }
+    ensure(ro, "EROFS snapshot requires read-only access")?
+    o.erofs = path.clone()
+    o.snapshot_ro = true
+}
+
+// The manager only validates the request. All mounts are private to
+// the supervisor, including assembly of a layered snapshot.
+fn shim_snapshot(mut o: Options, raw: [u8]) fails { Error } {
+    if raw.is_empty() { return }
+    let m = rpc_message(raw)?
+    m.only(4)?
+    let path = m.string(2)?
+    let target = m.string(3)?
+    ensure(target.is_empty() || target == "/", "expected a rootfs snapshot")?
+    let kind = m.string(1)?
+    if kind == "erofs" { return shim_erofs(mut o, m, path)? }
+    if kind == "overlay" && path == "overlay" { return shim_overlay(mut o, m)? }
+    ensure(kind == "bind" && absolute(path) && path != "/", "expected one bind, EROFS or rootless overlay snapshot")?
+    let mode = ""
+    for f in m.fields {
+        if f.id != 4 { continue }
+        ensure(f.wire == 2, "invalid snapshot option")?
+        let option = rpc_text(f.data)?
+        match option {
+            "bind" | "rbind" | "nodev" | "nosuid" => {},
+            "ro" | "rw" => {
+                ensure(mode.is_empty(), "duplicate snapshot mode")?
+                mode = option.clone()
+            },
+            _ => fail Error { message: "unsupported snapshot option" },
+        }
+    }
+    o.snapshot_root = path
+    o.snapshot_ro = mode == "ro"
+}
+
+fn shim_launch_child(mut o: Options, id: str, fds: Vec<i32>) needs { Linux, std.sys.Fs, std.sys.Clock }
+    fails { Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    for i in 0..3 {
+        ensure(fds[i] > 2, "invalid shim stream")?
+        let _ = Linux.dup(fds[i], i.to_i32())?
+    }
+    let _ = Linux.close_range(4, 0xffffffff, 0)?
+    o.shim_status = 3
+    let _ = launch(mut o, id)?
+}
+
+// The helper alone redirects standard descriptors. The manager retains
+// its listener and any other streams across task and exec operations.
+fn shim_launch(mut o: Options, id: str, fds: Vec<i32>) needs { Linux, std.sys.Fs, std.sys.Clock }
+    fails { Error, std.os.Errno, std.Malformed } {
+    let pair = socket_pair()?
+    defer close(pair.0)
+    defer close(pair.1)
+    let child = Linux.fork()?
+    if child == 0 {
+        // Descriptor 3 replaces the inherited manager lock. Only this
+        // helper reports to the manager. The supervisor closes it.
+        for fd in fds { if fd <= 3 { Linux.exit(1) } }
+        if (Linux.dup(pair.1, 3) ?? -1) < 0 { Linux.exit(1) }
+        let message = try {
+            shim_launch_child(mut o, id, fds)?
+            "ready"
+        } catch {
+            Error { message } => message,
+            std.os.Errno { code } => "shim launch errno $code",
+            std.sys.IoError { path, kind } => "$path: ${kind.message()}",
+            std.json.Bad { .. } | std.Malformed { .. } => "malformed OCI configuration",
+        }
+        reply(3, message)
+        Linux.exit(if message == "ready" { 0 } else { 1 })
+    }
+    let status = [0i32]
+    while true {
+        let result = try { Linux.wait(child, mut status, 0)? } catch {
+            std.os.Errno { code: 4 } => continue,
+            _ => ?,
+        }
+        if result == child { break }
+    }
+    ensure(readable(pair.0, 100), "shim launch helper terminated")?
+    let report = recv(pair.0)?
+    ensure(status[0] == 0 && report == "ready", if report.is_empty() { "shim launch failed" } else { report.clone() })?
+}
+
+test "shim EROFS snapshots require explicit read-only mode and regular file paths" {
+    let m = std.bytes.Bytes.new()
+    embedded(mut m, 1, "erofs")
+    embedded(mut m, 2, "/layers/image")
+    embedded(mut m, 4, "loop")
+    let o = Options { root: "/state" }
+    assert (try shim_snapshot(mut o, m)).is_err()
+    embedded(mut m, 4, "ro")
+    for option in ["ro", "rw", "suid", "loop", "device=", "device=relative", "device=/foo/../bar", "X-containerd.dmverity=/meta"] {
+        let invalid = m.clone()
+        embedded(mut invalid, 4, option)
+        assert (try shim_snapshot(mut o, invalid)).is_err()
+    }
+    embedded(mut m, 4, "device=/layers/first")
+    embedded(mut m, 4, "device=/layers/next")
+    shim_snapshot(mut o, m)?
+    assert o.snapshot_ro && o.erofs == "/layers/image" && o.erofs_devices == ["/layers/first", "/layers/next"]
+}
+
+test "shim rootfs accepts bind snapshots without forwarding arbitrary mount options" {
+    let m = std.bytes.Bytes.new()
+    embedded(mut m, 1, "bind")
+    embedded(mut m, 2, "/input")
+    embedded(mut m, 4, "rbind")
+    embedded(mut m, 4, "ro")
+    let o = Options { root: "/state" }
+    shim_snapshot(mut o, m)?
+    assert o.snapshot_ro && o.snapshot_root == "/input"
+    embedded(mut m, 4, "suid")
+    assert (try shim_snapshot(mut o, m)).is_err()
+}

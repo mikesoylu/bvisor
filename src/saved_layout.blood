@@ -1,0 +1,195 @@
+namespace bvisor
+
+// Restoring only PT_LOAD segments leaves Linux's program break above
+// the highest segment (normally the old stack). An allocator retaining
+// its old sbrk cursor can then believe an unsuccessful growth succeeded.
+// Restore the task's own address bounds before returning to user code.
+@derive(std.Json)
+struct MemoryLayout {
+    code: u64
+    code_end: u64
+    data: u64
+    data_end: u64
+    heap: u64
+    heap_end: u64
+    stack: u64
+    args: u64
+    args_end: u64
+    env: u64
+    env_end: u64
+    auxv: Vec<u64>
+    name: Vec<u8> = []
+}
+
+fn layout_words(m: MemoryLayout) -> Vec<u64> {
+    [m.code, m.code_end, m.data, m.data_end, m.heap, m.heap_end, m.stack, m.args, m.args_end, m.env, m.env_end]
+}
+
+fn validate_layout(m: MemoryLayout, regions: Vec<Region>) fails { Error } {
+    for word in layout_words(m) {
+        ensure(word >= 65536 && word < 0x800000000000, "invalid saved process address")?
+    }
+    ensure(m.code < m.code_end && m.data <= m.data_end && m.args <= m.args_end && m.env <= m.env_end &&
+        m.heap <= m.heap_end && m.heap % 4096 == 0 && m.heap_end % 4096 == 0, "invalid saved process bounds")?
+    ensure(m.auxv.len() >= 2 && m.auxv.len() <= 64 && m.auxv.len() % 2 == 0 &&
+        m.auxv[m.auxv.len() - 2] == 0 && m.auxv[m.auxv.len() - 1] == 0, "invalid saved auxiliary vector")?
+    ensure(m.name.len() <= 15 && !m.name.contains(0), "invalid saved process name")?
+    let end = m.heap
+    for r in regions {
+        if r.base == end && r.end <= m.heap_end { end = r.end }
+    }
+    ensure(end == m.heap_end, "inconsistent saved heap mapping")?
+}
+
+fn capture_layout(t: Task, text: str, regions: Vec<Region>) -> MemoryLayout needs { Linux }
+    fails { std.os.Errno, Error } {
+    let stat = proc_numeric("/proc/${t.pid}/stat")
+    let parts = stat.split(") ")
+    ensure(parts.len() >= 2, "missing process memory layout")?
+    let fields = parts[parts.len() - 1].split(" ")
+    ensure(fields.len() >= 50, "truncated process memory layout")?
+    let heap = number(fields[44])?
+    let end = heap
+    let i = 0u64
+    for line in text.lines() {
+        if line.is_empty() || line.ends_with(" [vsyscall]") { continue }
+        let r = regions[i]
+        i = i + 1
+        if line.ends_with(" [heap]") {
+            ensure(r.base == end, "checkpoint needs a contiguous heap")?
+            end = r.end
+        } else if r.base == end && line.ends_with("/memfd:bvisor-resume (deleted)") && r.flags == 6 {
+            // A second checkpoint can cover the file-backed original
+            // heap followed by freshly allocated anonymous pages.
+            end = r.end
+        }
+    }
+    let aux = open("/proc/${t.pid}/auxv", 0, 0)?
+    defer close(aux)
+    let raw = std.bytes.Bytes.zeroed(520)
+    let n = Linux.read(aux, mut raw.slice_mut(0, 520))?.to_u64()
+    ensure(n <= 512 && n % 16 == 0, "unsupported process auxiliary vector")?
+    let auxv = Vec.new<u64>()
+    for j in 0..(n / 8) { auxv.push(std.bytes.load_u64_le(raw, j * 8)) }
+    let name = stat_task_name(stat, parts[parts.len() - 1]) ?? task_name(t.pid)?
+    let layout = MemoryLayout { name, code: number(fields[23])?, code_end: number(fields[24])?,
+        data: number(fields[42])?, data_end: number(fields[43])?, heap, heap_end: end,
+        stack: number(fields[25])?, args: number(fields[45])?, args_end: number(fields[46])?,
+        env: number(fields[47])?, env_end: number(fields[48])?, auxv }
+    validate_layout(layout, regions)?
+    layout
+}
+
+const LAYOUT_OFFSET: u64 = 3072
+const LAYOUT_SIZE: u32 = 104
+const LAYOUT_ENTRY: u64 = 36
+const NAME_OFFSET: u64 = 3840
+const NAME_ENTRY: u64 = 30
+const TRACE_LAYOUT: u32 = 0x7ff00000
+
+fn emit_layout_call(mut code: std.bytes.Bytes, base: u64) {
+    // x86-64 prctl(PR_SET_MM, PR_SET_MM_MAP, &map, sizeof(map), 0)
+    code.push_byte(0xbf); code.push_u32_le(35)
+    code.push_byte(0xbe); code.push_u32_le(14)
+    code.push_u16_le(0xba48); code.push_u64_le(base + LAYOUT_OFFSET)
+    code.push_u16_le(0xba41); code.push_u32_le(LAYOUT_SIZE)
+    code.push_u16_le(0x3145); code.push_byte(0xc0)
+    code.push_byte(0xb8); code.push_u32_le(157)
+    code.push_u16_le(0x050f)
+}
+
+fn emit_layout_data(mut code: std.bytes.Bytes, base: u64, m: MemoryLayout) fails { Error } {
+    ensure(code.len() <= LAYOUT_OFFSET, "oversized restore program")?
+    code.resize(LAYOUT_OFFSET, 0)
+    for word in layout_words(m) { code.push_u64_le(word) }
+    code.push_u64_le(base + LAYOUT_OFFSET + LAYOUT_SIZE.to_u64())
+    code.push_u32_le((m.auxv.len() * 8).to_u32())
+    code.push_u32_le(0xffffffff) // never change /proc/self/exe
+    for word in m.auxv { code.push_u64_le(word) }
+    code.resize(NAME_OFFSET, 0)
+    code.push_bytes(m.name)
+    code.push_byte(0)
+}
+
+// Exec resets the thread name to that of the temporary executable.
+fn emit_name_call(mut code: std.bytes.Bytes, base: u64) {
+    code.push_byte(0xbf); code.push_u32_le(15) // PR_SET_NAME
+    code.push_u16_le(0xbe48); code.push_u64_le(base + NAME_OFFSET)
+    code.push_u16_le(0xd231)
+    code.push_u16_le(0x3145); code.push_byte(0xd2)
+    code.push_u16_le(0x3145); code.push_byte(0xc0)
+    code.push_byte(0xb8); code.push_u32_le(157)
+    code.push_u16_le(0x050f)
+}
+
+fn verify_name_call(regs: [u8], ip: u64, address: u64) fails { Error } {
+    ensure(std.bytes.load_u64_le(regs, 128) == ip && std.bytes.load_u64_le(regs, 120) == 157 &&
+        std.bytes.load_u64_le(regs, 112) == 15 && std.bytes.load_u64_le(regs, 104) == address,
+        "invalid process name setup")?
+}
+
+fn complete_name(t: Task, base: u64, ip: u64) -> u64 needs { Linux } fails { Error, std.os.Errno } {
+    verify_name_call(entry_stop(t)?, ip + NAME_ENTRY, base + NAME_OFFSET)?
+    ensure(std.bytes.load_u64_le(entry_stop(t)?, 80) == 0, "cannot restore process name")?
+    ip + NAME_ENTRY
+}
+
+// A TRACE verdict requires the supervisor's temporary TRACESECCOMP
+// attachment, in addition to matching the exact entry and arguments.
+// After detach even a matching syscall cannot execute via this verdict.
+fn layout_filter(mut process: std.bytes.Bytes, base: u64) {
+    let ip = base + LAYOUT_ENTRY
+    let ptr = base + LAYOUT_OFFSET
+    require_scalar(mut process, 16, 35)
+    require_scalar(mut process, 20, 0)
+    require_scalar(mut process, 24, 14)
+    require_scalar(mut process, 28, 0)
+    require_scalar(mut process, 8, (ip & 0xffffffff).to_u32())
+    require_scalar(mut process, 12, (ip >> 32).to_u32())
+    require_scalar(mut process, 32, (ptr & 0xffffffff).to_u32())
+    require_scalar(mut process, 36, (ptr >> 32).to_u32())
+    require_scalar(mut process, 40, LAYOUT_SIZE)
+    require_scalar(mut process, 44, 0)
+    require_scalar(mut process, 48, 0)
+    require_scalar(mut process, 52, 0)
+    ret(mut process, TRACE_LAYOUT)
+}
+
+fn complete_layout(t: Task, base: u64) needs { Linux } fails { Error, std.os.Errno } {
+    let regs = entry_stop(t)?
+    ensure(std.bytes.load_u64_le(regs, 128) == base + LAYOUT_ENTRY && std.bytes.load_u64_le(regs, 120) == 157 &&
+        std.bytes.load_u64_le(regs, 112) == 35 && std.bytes.load_u64_le(regs, 104) == 14 &&
+        std.bytes.load_u64_le(regs, 96) == base + LAYOUT_OFFSET &&
+        std.bytes.load_u64_le(regs, 56) == LAYOUT_SIZE.to_u64() && std.bytes.load_u64_le(regs, 72) == 0,
+        "invalid memory layout setup")?
+    let _ = Linux.trace(101, 24, t.pid.to_i64(), 0, 0)?
+    ensure((stop_status(t)? >> 16) == 7, "memory layout restore denied")?
+    let done = entry_stop(t)?
+    let result = std.bytes.load_u64_le(done, 80)
+    ensure(result == 0, "memory layout restore failed ($result)")?
+}
+
+test "memory layout request has an exact trace gate only during restore" {
+    let base = 0x10abc0000u64
+    let code = std.bytes.Bytes.new()
+    emit_layout_call(mut code, base)
+    assert code.len() == LAYOUT_ENTRY
+    let program = workload_filter(FilterConfig { setup: base })
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(0, 157)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u64_le(8, base + LAYOUT_ENTRY)
+    data.put_u64_le(16, 35)
+    data.put_u64_le(24, 14)
+    data.put_u64_le(32, base + LAYOUT_OFFSET)
+    data.put_u64_le(40, LAYOUT_SIZE.to_u64())
+    assert evaluate(workload_filter(FilterConfig {}), data)? == EPERM
+    assert evaluate(program, data)? == TRACE_LAYOUT
+    for i in 2..14 {
+        let offset = i * 4
+        let value = std.bytes.load_u32_le(data, offset)
+        data.put_u32_le(offset, value ^ 1)
+        assert evaluate(program, data)? == EPERM
+        data.put_u32_le(offset, value)
+    }
+}

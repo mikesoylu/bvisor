@@ -1,0 +1,345 @@
+namespace bvisor
+
+@derive(std.Json)
+struct Limit { r#type: str, hard: u64, soft: u64 }
+@derive(std.Json)
+struct User { uid: u32 = 0, gid: u32 = 0, additionalGids: Vec<u32> = [], umask: Option<u32> = .None }
+@derive(std.Json)
+struct Process {
+    args: Vec<str>
+    capabilities: Option<OciCapabilities> = .None
+    env: Vec<str> = []
+    cwd: str = "/"
+    user: User = User {}
+    terminal: bool = false
+    consoleSize: Option<Window> = .None
+    rlimits: Vec<Limit> = []
+    oomScoreAdj: Option<i32> = .None
+    scheduler: Option<Scheduler> = .None
+    ioPriority: Option<IoPriority> = .None
+    cpuAffinity: Option<CpuAffinity> = .None
+    execCPUAffinity: Option<ExecAffinity> = .None
+}
+@derive(std.Json)
+struct Root { path: str, readonly: bool = false }
+@derive(std.Json)
+struct Mount { destination: str, r#type: str = "", source: str = "", options: Vec<str> = [] }
+@derive(std.Json)
+struct Config {
+    ociVersion: str
+    // An absent OCI process can be created but has no startable image.
+    // A supplied process must always have a nonempty argument vector.
+    process: Process = Process { args: [] }
+    root: Root
+    linux: Platform = Platform {}
+    hooks: Hooks = Hooks {}
+    hostname: str = "bvisor"
+    domainname: str = "(none)"
+    mounts: Vec<Mount> = []
+    annotations: Map<str, str> = Map.new<str, str>()
+}
+
+test "OCI optional defaults" {
+    let c = std.json.decode<Config>(r#"{"ociVersion":"1.1.0","root":{"path":"rootfs"},"process":{"args":["/bin/true"],"noNewPrivileges":true},"linux":{}}"#)?
+    assert c.process.user.uid == 0
+    assert c.process.cwd == "/"
+    assert !c.root.readonly
+}
+
+const DEFAULT_PATH: str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 255 || id == "." || id == ".." { return false }
+    for b in std.bytes.of_str(id) {
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != 45 && b != 46 && b != 95 && b != 43 { return false }
+    }
+    true
+}
+
+fn has_nul(s: str) -> bool {
+    let bytes: [u8] = s
+    std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len()
+}
+
+fn absolute(path: str) -> bool {
+    if !path.starts_with("/") || has_nul(path) { return false }
+    for part in path.split("/") {
+        if part == ".." { return false }
+    }
+    true
+}
+
+fn resource(name: str) -> i32 fails { Error } {
+    let names: Vec<str> = ["CPU", "FSIZE", "DATA", "STACK", "CORE", "RSS", "NPROC", "NOFILE", "MEMLOCK", "AS", "LOCKS", "SIGPENDING", "MSGQUEUE", "NICE", "RTPRIO", "RTTIME"]
+    for i in 0..names.len() {
+        if name == "RLIMIT_${names[i]}" { return i.to_i32() }
+    }
+    fail Error { message: "unknown rlimit $name" }
+}
+
+fn validate_process(p: Process) fails { Error } {
+    ensure(!p.args.is_empty() && !p.args[0].is_empty(), "process.args must include an executable")?
+    ensure(absolute(p.cwd), "process.cwd must be absolute")?
+    if p.user.umask is .Some(mask) { ensure(mask <= 511, "invalid umask")? }
+    ensure(p.user.uid != 0xffffffff && p.user.gid != 0xffffffff, "invalid UID or GID")?
+    // Some image managers include the primary GID in additionalGids.
+    // It already participates in every access check. No new group can
+    // be mapped or installed in this one-GID namespace.
+    for gid in p.user.additionalGids {
+        ensure(gid == p.user.gid, "supplementary groups need additional ID mappings")?
+    }
+    for arg in p.args { ensure(!has_nul(arg), "NUL in argument")? }
+    for entry in p.env {
+        ensure(!has_nul(entry) && !entry.starts_with("=") && entry.contains("="), "invalid process environment")?
+    }
+    validate_schedule(p)?
+    let seen = Set.new<i32>()
+    for limit in p.rlimits {
+        ensure(seen.insert(resource(limit.r#type)?), "duplicate resource limit: ${limit.r#type}")?
+        ensure(limit.soft <= limit.hard, "rlimit soft > hard")?
+    }
+}
+
+// The generated bundle describes the real tmpfs backing. Continue
+// accepting conventional sysfs entries from other OCI generators.
+fn Mount.system_view(m: Mount) -> bool {
+    m.destination == "/sys" && (m.r#type == "sysfs" ||
+        (m.r#type == "tmpfs" && m.source == "bvisor-sysfs" && m.read_only()))
+}
+
+fn validate_mount(m: Mount) fails { Error } {
+    let dst = m.destination
+    ensure(absolute(dst) && std.path.normalize(dst) != "/", "invalid mount destination: $dst")?
+    ensure(!has_nul(m.source), "invalid mount source")?
+    match m.r#type {
+        "bind" => ensure(!m.source.is_empty(), "bind requires a source")?,
+        "erofs" => ensure(absolute(m.source) && m.source.len() < 4096 && m.source != "/" &&
+            std.path.normalize(m.source) == m.source, "expected an absolute EROFS mount source")?,
+        "proc" => ensure(dst == "/proc", "proc must be mounted on /proc")?,
+        "cgroup" | "cgroup2" => {
+            ensure(dst == "/sys/fs/cgroup", "expected a /sys/fs/cgroup mountpoint")?
+            ensure(!m.options.contains("rw"), "guest cgroup mounts are read-only")?
+        },
+        "sysfs" => ensure(dst == "/sys" && !m.options.contains("rw"), "expected a read-only /sys mount")?,
+        "tmpfs" | "devpts" | "mqueue" => {},
+        _ => fail Error { message: "unsupported mount type: ${m.r#type}" },
+    }
+    let common = common_mount_options()
+    let binds = bind_mount_options()
+    let tmpfs = tmpfs_mount_options()
+    for opt in m.options {
+        if m.r#type == "erofs" { ensure(common.contains(opt), "unsupported EROFS option: $opt")? }
+        if opt.starts_with("mode=") || opt.starts_with("size=") || opt.starts_with("nr_inodes=") || opt.starts_with("gid=") || opt.starts_with("ptmxmode=") {
+            ensure(!has_nul(opt) && !opt.contains(","), "invalid mount option")?
+            continue
+        }
+        if binds.contains(opt) {
+            ensure(m.r#type == "bind", "option $opt requires a bind mount")?
+        } else if tmpfs.contains(opt) {
+            ensure(m.r#type == "tmpfs", "option $opt requires tmpfs")?
+            if opt == "tmpcopyup" {
+                ensure(std.path.normalize(dst) != "/dev" && !m.system_view(), "cannot copy into a generated tree")?
+            }
+        } else if opt == "newinstance" {
+            ensure(m.r#type == "devpts", "newinstance requires devpts")?
+        } else { ensure(common.contains(opt), "unsupported mount option: $opt")? }
+    }
+}
+
+fn process_fields(proc: std.json.Cursor) fails { Error, std.json.Bad } {
+    if proc.opt_field("scheduler")? is .Some(s) {
+        check_keys(s, ["policy", "nice", "priority", "flags", "runtime", "deadline", "period"])?
+    }
+    if proc.opt_field("ioPriority")? is .Some(io) { check_keys(io, ["class", "priority"])? }
+    if proc.opt_field("cpuAffinity")? is .Some(cpu) {
+        check_keys(cpu, ["createRuntime", "createContainer", "startContainer", "execRuntime", "execContainer"])?
+    }
+    for k in ["apparmorProfile", "selinuxLabel"] {
+        ensure(proc.opt_field(k)?.is_none(), "unsupported process.$k")?
+    }
+}
+
+// Decoding a JSON object as a map coalesces equal keys, including
+// strings with different JSON escapes. Count the original fields before
+// interpreting annotations, namespace controls or time offsets.
+priv fn unique_map(parent: std.json.Cursor, name: str, size: u64) fails { Error, std.json.Bad } {
+    if size == 0 { return }
+    let it = parent.field(name)?
+    let count = 0u64
+    while it.next_field()? is .Some(_) { count = count + 1 }
+    ensure(count == size, "duplicate key in $name")?
+}
+
+test "duplicate configuration keys cannot override earlier namespace settings" {
+    for fields in [r#""linux":{"sysctl":{"net.ipv4.ip_default_ttl":"61","net.ipv4.ip_default_ttl":"62"}}"#,
+        r#""linux":{"sysctl":{"net.ipv4.ip_default_ttl":"61","net.ipv4.ip_default_tt\u006c":"62"}}"#,
+        r#""linux":{"namespaces":[{"type":"time"}],"timeOffsets":{"monotonic":{},"monotonic":{"secs":5}}}"#,
+        r#""annotations":{"a":"first","\u0061":"second"}"#] {
+        let doc = "{\"ociVersion\":\"1.2.1\",\"root\":{\"path\":\"/\"},$fields}"
+        let bad: Option<Config> = try parse_config(doc)
+        assert bad.is_none()
+    }
+    let good = parse_config(r#"{"ociVersion":"1.2.1","root":{"path":"/"},"linux":{"sysctl":{"net.ipv4.ip_default_tt\u006c":"42"}}}"#)?
+    assert good.linux.sysctl.lookup("net.ipv4.ip_default_ttl") == .Some("42")
+}
+
+// Reject unsupported isolation requests on both OCI and exec paths.
+fn parse_config(raw: str) -> Config fails { Error, std.json.Bad } {
+    parse_bundle(raw, Options { root: "" })?
+}
+
+fn parse_bundle(raw: str, o: Options) -> Config fails { Error, std.json.Bad } {
+    let c = std.json.decode<Config>(raw)?
+    c.linux.sandbox_pid = 0
+    c.linux.cni_handle = ""
+    let doc = std.json.Cursor.new(raw)
+    unique_map(doc, "annotations", c.annotations.len())?
+    if !c.linux.sysctl.is_empty() || !c.linux.timeOffsets.is_empty() {
+        let linux = doc.field("linux")?
+        unique_map(linux, "sysctl", c.linux.sysctl.len())?
+        unique_map(linux, "timeOffsets", c.linux.timeOffsets.len())?
+    }
+    ensure(c.ociVersion.starts_with("1."), "expected an OCI 1.x bundle")?
+    ensure(!c.root.path.is_empty() && !has_nul(c.root.path), "invalid root.path")?
+    ensure(c.hostname.len() <= 64 && !has_nul(c.hostname) && !c.hostname.contains("\n") && !c.hostname.contains("\r"), "invalid hostname")?
+    ensure(c.domainname.len() <= 64 && !has_nul(c.domainname), "invalid UTS domain name")?
+    if doc.opt_field("process")? is .Some(p) {
+        if c.process.cpuAffinity.is_some() { c.process.execCPUAffinity = .None }
+        validate_process(c.process)?
+        process_fields(p)?
+    }
+    if !c.linux.sysctl.is_empty() { c.linux.sysctl = normalize_sysctls(c.linux.sysctl)? }
+    validate_platform(c.linux)?
+    let _ = ping_group(c.linux.sysctl, c.process.user.gid)?
+    if !c.mounts.is_empty() {
+        let unified = o.unified_guest || (o.allow_flag_override &&
+            c.annotations.get_view("dev.gvisor.flag.in-sandbox-cgroup") == .Some("v2"))
+        bundle_mounts(mut c.mounts, doc.field("mounts")?, unified)?
+    }
+    c.linux.device_access = resources(raw)?.devices
+    if doc.opt_field("hooks")? is .Some(h) {
+        check_keys(h, ["prestart", "createRuntime", "createContainer", "startContainer", "poststart", "poststop"])?
+        validate_hooks(c.hooks)?
+    }
+    for k in ["windows", "solaris", "vm"] {
+        ensure(doc.opt_field(k)?.is_none(), "unsupported OCI section: $k")?
+    }
+    if doc.opt_field("linux")? is .Some(lin) {
+        if lin.get_field("personality")? is .Some(domain) { validate_domain(c.linux, domain)? }
+        if lin.get_field("memoryPolicy")? is .Some(policy) {
+            ensure(c.linux.memoryPolicy.is_some(), "linux.memoryPolicy must be an object")?
+            check_keys(policy, ["mode", "nodes", "flags"])?
+        }
+        if lin.opt_field("cgroupsPath")? is .Some(path) {
+            let name = path.as_str()?
+            ensure(!name.is_empty() && c.linux.cgroupsPath == name, "invalid linux.cgroupsPath")?
+            if !o.shim_group.is_empty() {
+                c.linux.cgroupsPath = shim_cgroup_path(o, c, name)?
+                shim_defaults(mut c)
+            } else {
+                ensure(o.systemd || (!o.cgroup_root.is_empty() && !o.ignore_cgroups), "linux.cgroupsPath requires --cgroup-root or --systemd-cgroup")?
+                if o.systemd { let _ = scope_name(name, 0, 0)? }
+            }
+        }
+        if lin.opt_field("devices")? is .Some(nodes) { validate_devices(c, nodes)? }
+        for k in ["mountLabel", "intelRdt"] {
+            ensure(lin.opt_field(k)?.is_none(), "unsupported linux.$k")?
+        }
+        let seen = Set.new<str>()
+        let joins = 0u32
+        if lin.opt_field("namespaces")? is .Some(ns) {
+            let it = ns
+            while it.next_elem()? is .Some(item) {
+                check_keys(item, ["type", "path"])?
+                let name = item.field("type")?.as_str()?
+                ensure(!seen.contains(name), "duplicate namespace: $name")?
+                seen.insert(name.clone())
+                let path = if item.get_field("path")? is .Some(value) { value.as_str()? } else { "" }
+                if !path.is_empty() && name == "uts" && o.ignore_uts_path && o.sandbox.is_empty() {
+                    // Only a root container may discard a UTS reference.
+                    // Never open it, even to check whether the path exists.
+                    // Members still have to prove the same sandbox owner.
+                    let kind = c.annotations.lookup(CRI_TYPE) ?? ""
+                    if kind == "sandbox" || (kind.is_empty() && (c.annotations.lookup(CRI_ID) ?? "").is_empty()) {
+                        ensure(path.len() < 4096 && absolute(path), "invalid UTS namespace path")?
+                        continue
+                    }
+                }
+                if !path.is_empty() && o.shim_cni && name == "network" &&
+                    (c.annotations.lookup(CRI_TYPE) ?? "") == "sandbox" {
+                    c.linux.cni_handle = cni_name(o, c.annotations.lookup(CRI_ID) ?? "", path)?
+                } else if !path.is_empty() {
+                    ensure(!o.shim_group.is_empty() && o.shim_sandboxes && (c.annotations.lookup(CRI_TYPE) ?? "") == "container" &&
+                        valid_id(c.annotations.lookup(CRI_ID) ?? ""), "joining host namespaces is disabled")?
+                    let pid = shim_namespace_pid(name, path)?
+                    ensure(joins == 0 || c.linux.sandbox_pid == pid, "mismatched CRI namespace owners")?
+                    c.linux.sandbox_pid = pid
+                    joins = joins + 1
+                }
+                match name {
+                    "time" => c.linux.private_time = true,
+                    "mount" | "pid" | "user" | "uts" | "network" | "ipc" | "cgroup" => {},
+                    _ => fail Error { message: "unsupported namespace: $name" },
+                }
+            }
+        }
+        ensure(joins == 0 || joins == 3, "expected all three CRI namespace references")?
+    }
+    ensure(!o.shim_cni || !c.linux.cni_handle.is_empty() || c.linux.sandbox_pid > 0,
+        "CNI requires a pod network handle or a reference to a running sandbox")?
+    validate_device_mount(c)?
+    validate_offsets(c.linux)?
+    c
+}
+
+fn spec(args: Vec<str>, cwd: str) -> str {
+    let cmd = if args.is_empty() { r#"["/bin/sh"]"# } else { std.json.encode(args) }
+    let dir = std.json.encode(cwd)
+    let out = r#"{
+    "ociVersion": "1.2.1",
+    "process": {
+        "terminal": false,
+        "user": { "uid": 0, "gid": 0 },
+        "args": "#
+    out.push(cmd)
+    out.push(r#",
+        "env": ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "TERM=xterm"],
+        "cwd": "#)
+    out.push(dir)
+    out.push(r#",
+        "noNewPrivileges": true,
+        "rlimits": [{"type":"RLIMIT_NOFILE","hard":1024,"soft":1024}]
+    },
+    "root": {"path":"rootfs","readonly":true},
+    "hostname": "bvisor",
+    "mounts": [
+        {"destination":"/dev","type":"tmpfs","source":"tmpfs","options":["nosuid","mode=755"]},
+        {"destination":"/dev/pts","type":"devpts","source":"devpts","options":["newinstance","ptmxmode=0666","mode=0620"]},
+        {"destination":"/dev/shm","type":"tmpfs","source":"shm","options":["nosuid","nodev","noexec","mode=1777"]},
+        {"destination":"/sys","type":"tmpfs","source":"bvisor-sysfs","options":["ro","noexec","nosuid","nodev","mode=755","size=1m"]},
+        {"destination":"/proc","type":"proc","source":"proc","options":["ro","nosuid","nodev","noexec"]}
+    ],
+    "linux": {"namespaces":[
+        {"type":"pid"},{"type":"network"},{"type":"ipc"},{"type":"uts"},
+        {"type":"mount"},{"type":"user"},{"type":"cgroup"}
+    ]}
+}
+"#)
+    out
+}
+
+test "generated spec round trips arbitrary arguments" {
+    let c = parse_config(spec(["/bin/echo", "a \"b\" \n", "--"], "/"))?
+    assert c.process.args[1] == "a \"b\" \n"
+    assert c.process.rlimits[0].r#type == "RLIMIT_NOFILE"
+    assert c.mounts[0].destination == "/dev"
+    assert c.mounts[3].system_view() && c.mounts[3].read_only()
+    assert c.mounts[4].r#type == "proc"
+}
+test "invalid ids and guest paths" {
+    for s in ["", ".", "..", "a/b", "*", "a b", "é"] { assert !valid_id(s) }
+    assert valid_id("a.B+0_-")
+    assert !absolute("/aa/../../x")
+    assert !absolute("var/log")
+    assert absolute("/bin/sh")
+}

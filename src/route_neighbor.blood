@@ -1,0 +1,115 @@
+namespace bvisor
+
+// Neither loopback nor the point-to-point TUN resolves hardware
+// addresses. Read-only GETNEIGH can validate lookups and return an
+// empty multipart dump without consulting any host neighbour cache.
+priv fn neighbor_device(links: Vec<RouteLink>, index: u32) -> bool {
+    for link in links { if link.index == index { return true } }
+    false
+}
+
+priv fn neighbor_check(ok: bool) fails { std.os.Errno } {
+    if !ok { fail std.os.Errno { code: 22 } }
+}
+
+priv fn legacy_fdb(links: Vec<RouteLink>, msg: [u8]) fails { std.os.Errno } {
+    // Older bridge tools send ndmsg, optionally with a u32 attribute,
+    // or ifinfomsg with IFLA_MASTER. The first two forms ignore filters.
+    if msg.len() == 28 || msg.len() == 36 { return }
+    neighbor_check(msg.len() >= 32)?
+    let pos = 32u64
+    let master = 0u32
+    while msg.len() - pos >= 4 {
+        let size = std.bytes.load_u16_le(msg, pos).to_u64()
+        if size < 4 || size > msg.len() - pos { break }
+        if (std.bytes.load_u16_le(msg, pos + 2) & 0x3fff) == 10 {
+            neighbor_check(size >= 8)?
+            master = std.bytes.load_u32_le(msg, pos + 4)
+        }
+        pos = std.num.min(msg.len(), pos + ((size + 3) / 4) * 4)
+    }
+    if master != 0 && !neighbor_device(links, master) { fail std.os.Errno { code: 19 } }
+}
+
+fn route_neighbor(links: Vec<RouteLink>, msg: [u8], strict: bool) fails { std.os.Errno } {
+    neighbor_check(msg.len() >= 17)?
+    let dump = (std.bytes.load_u16_le(msg, 6) & 0x300) != 0
+    let bridge = msg[16] == 7
+    if dump && !strict {
+        if bridge { legacy_fdb(links, msg)? }
+        return
+    }
+    neighbor_check(msg.len() >= 28 && std.bytes.load_u32_le(msg, 16) <= 255 &&
+        std.bytes.load_u16_le(msg, 24) == 0 && msg[27] == 0)?
+    let index = std.bytes.load_u32_le(msg, 20)
+    let flags = msg[26]
+    if bridge { neighbor_check(if dump { flags == 0 } else { (flags & 6) == flags })? }
+    else { neighbor_check((!dump || index == 0) && (flags & 8) == flags)? }
+    let pos = 28u64
+    let master = 0u32
+    let address = 0u64
+    while pos < msg.len() {
+        neighbor_check(msg.len() - pos >= 4)?
+        let size = std.bytes.load_u16_le(msg, pos).to_u64()
+        let tag = std.bytes.load_u16_le(msg, pos + 2) & 0x3fff
+        neighbor_check(size >= 4 && size <= msg.len() - pos)?
+        if (tag == 8 || tag == 9) && size < 8 && (!bridge || !dump) { fail std.os.Errno { code: 34 } }
+        if dump {
+            // NDA_IFINDEX and NDA_MASTER filter an empty table. Only
+            // the bridge master must name an existing device.
+            neighbor_check((tag == 8 || tag == 9) && size >= 8 && (!bridge || size == 8))?
+            if tag == 9 { master = std.bytes.load_u32_le(msg, pos + 4) }
+        } else if bridge {
+            match tag {
+                2 => address = size - 4, // NDA_LLADDR
+                5 => neighbor_check(size == 6 && std.bytes.load_u16_le(msg, pos + 4) < 4095)?,
+                7 => neighbor_check(size == 8)?,
+                9 => master = std.bytes.load_u32_le(msg, pos + 4),
+                _ => fail std.os.Errno { code: 22 },
+            }
+        } else {
+            neighbor_check(tag == 1)? // NDA_DST
+            if size > 36 { fail std.os.Errno { code: 34 } }
+            address = size - 4
+        }
+        pos = pos + ((size + 3) / 4) * 4
+    }
+    if dump {
+        if bridge && master != 0 && !neighbor_device(links, master) { fail std.os.Errno { code: 19 } }
+        return
+    }
+    if bridge {
+        neighbor_check(address == 6)?
+        if index != 0 && !neighbor_device(links, index) { fail std.os.Errno { code: 19 } }
+        if master != 0 { neighbor_check(index == 0 && neighbor_device(links, master))? }
+        else {
+            if index == 0 { fail std.os.Errno { code: 19 } }
+            neighbor_check(flags == 2)? // no link is a bridge port
+        }
+        fail std.os.Errno { code: 95 }
+    }
+    if msg[16] != 2 && msg[16] != 10 { fail std.os.Errno { code: 97 } }
+    if address != 0 { neighbor_check(address == (if msg[16] == 2 { 4u64 } else { 16u64 }))? }
+    if index != 0 && !neighbor_device(links, index) { fail std.os.Errno { code: 19 } }
+    neighbor_check(address != 0 && (index != 0 || flags == 8))?
+    fail std.os.Errno { code: 2 }
+}
+
+test "strict neighbor dumps require a complete header and no device in the IP header" {
+    let msg = std.bytes.Bytes.zeroed(36)
+    msg.put_u16_le(6, 0x301)
+    msg.set(16, 2)
+    msg.put_u16_le(28, 8)
+    msg.put_u16_le(30, 8)
+    msg.put_u32_le(32, 999)
+    for end in 0..36 {
+        if end != 28 { assert (try route_neighbor([], msg.view_range(0, end), true)).is_err() }
+    }
+    route_neighbor([], msg, true)?
+    msg.set(20, 1)
+    assert (try route_neighbor([], msg, true)).is_err()
+    msg.set(16, 7)
+    route_neighbor([], msg, true)?
+    msg.set(30, 9)
+    assert (try route_neighbor([], msg, true)).is_err()
+}

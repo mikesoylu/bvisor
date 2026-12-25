@@ -1,0 +1,103 @@
+namespace bvisor
+
+// Read only the supervisor's own private network namespace. The host
+// network worker has no part in procfs queries. Limit each open and fail
+// closed on a partial table or an unexpected kernel row format.
+priv fn socket_rows(raw: str, unix: bool, hidden: Set<u64>) -> Option<str> {
+    let output = std.bytes.Bytes.with_capacity(raw.len())
+    let header = true
+    for row in raw.lines() {
+        if header {
+            if unix {
+                if !row.starts_with("Num ") { return .None }
+            } else if !row.trim().starts_with("sl ") { return .None }
+            output.push_str(row)
+            output.push_byte(10)
+            header = false
+            continue
+        }
+        // Linux puts %pK first on Unix rows, and after the reference
+        // count on Internet rows. Preserve alignment for fixed readers.
+        let start = 0u64
+        let end = 0u64
+        if unix {
+            if row.len() < 18 || row.byte(16) != 58 || row.byte(17) != 32 { return .None }
+            end = 16
+            let pos = 18u64
+            for field in 0..6 {
+                while pos < row.len() && row.byte(pos) == 32 { pos = pos + 1 }
+                let left = pos
+                while pos < row.len() && row.byte(pos) != 32 { pos = pos + 1 }
+                if left == pos { return .None }
+                if field == 5 {
+                    let inode = number(row[left..pos]) ?? { return .None }
+                    if hidden.contains(inode) { end = 0 }
+                }
+            }
+            if end == 0 { continue }
+        } else {
+            for _ in 0..12 {
+                while end < row.len() && row.byte(end) == 32 { end = end + 1 }
+                start = end
+                while end < row.len() && row.byte(end) != 32 { end = end + 1 }
+                if start == end { return .None }
+            }
+            if end - start != 16 { return .None }
+        }
+        output.push_str(row[0..start])
+        output.push_str("0000000000000000")
+        output.push_str(row[end..row.len()])
+        output.push_byte(10)
+    }
+    if header { return .None }
+    .Some(output.to_str() ?? { return .None })
+}
+
+fn private_channels(routes: RouteDomain) -> Set<u64> needs { Linux } fails { std.os.Errno } {
+    let hidden = routes.hidden.clone()
+    for s in routes.sockets {
+        let _ = hidden.insert(s.inode)
+        let _ = hidden.insert(stat_words(s.writer)?[1])
+    }
+    hidden
+}
+
+fn socket_table(name: str, unix: bool, routes: RouteDomain) -> Option<str> needs { Linux } {
+    let hidden = if unix { private_channels(routes) ?? { return .None } } else { Set.new<u64>() }
+    let data = bounded_proc_lines("/proc/self/net/$name", 1048576) ?? { return .None }
+    socket_rows(data, unix, hidden)
+}
+
+// Report only bound virtual route endpoints, using the inode of the
+// reader visible to guest fstat. Never copy the kernel netlink table.
+fn netlink_table(routes: RouteDomain) -> Option<str> needs { Linux } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode\n")
+    for s in routes.sockets {
+        if s.port == 0 { continue }
+        let charge = packet_charge(s.writer) ?? { return .None }
+        out.push_str("0000000000000000 ${s.protocol}   ${s.port} ")
+        for i in 0..8 {
+            let value = (s.options.groups >> (28 - 4 * i).to_u32()) & 15
+            out.push_byte("0123456789abcdef".byte(value.to_u64()))
+        }
+        out.push_str(" $charge 0 0 1 0 ${s.inode}\n")
+    }
+    .Some(out.to_str() ?? { return .None })
+}
+
+test "proc network tables remove kernel pointers and hide internal route pairs" {
+    let hidden = Set.new<u64>()
+    let _ = hidden.insert(17)
+    let unix = "Num  RefCount Protocol Flags Type St Inode Path\n"
+    let one = "abcdef123456789a: 00000003 00000000 00000000 0005 03   17\n"
+    let two = "0123456789abcdef: 00000003 00000000 00000000 0001 01    9 /tmp/name with spaces\n"
+    let clean = socket_rows("$unix$one$two", true, hidden) ?? ""
+    assert clean == "${unix}0000000000000000${two[16..two.len()]}"
+    assert socket_rows("$unix$one broken\n", true, hidden).is_none()
+    let tcp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+    let row = "  0: 0100007F:9201 00000000:0000 0A 0:0 00:0 0 0 0  456 1 "
+    assert (socket_rows("${tcp}${row}0123456789abcdef 21\n", false, hidden) ?? "") ==
+        "${tcp}${row}0000000000000000 21\n"
+    assert socket_rows("${tcp}${row}invalid\n", false, hidden).is_none()
+}

@@ -1,0 +1,130 @@
+namespace bvisor
+
+fn shim_state_root(o: Options) -> str fails { Error } {
+    let tail = "/io.containerd.runtime.v2.task${o.shim_group}"
+    ensure(o.shim_sandboxes && !o.shim_group.is_empty() && absolute(o.bundle) &&
+        o.bundle.ends_with(tail) && o.bundle.len() > tail.len(), "expected a containerd sandbox bundle")?
+    o.bundle[0..o.bundle.len() - tail.len()].clone()
+}
+
+// The default /namespace/task requests a fresh auto-named group. CRI
+// also sets cgroupsPath to <cgroupParent>/<task>. In that case permit
+// only the task's own ID in the exact daemon-selected delegation. Keep
+// the absolute name for cgroup_leaf to recheck after resolving the root.
+fn shim_cgroup_path(o: Options, c: Config, name: str) -> str fails { Error } {
+    if name == o.shim_group { return "" }
+    if o.shim_docker && o.shim_group.starts_with("/moby/") {
+        let id = o.shim_group[6..o.shim_group.len()]
+        ensure(docker_hex(id, 64) && (name == "/docker/$id" || name == "system.slice:docker:$id"),
+            "expected Docker's default cgroup path")?
+        return ""
+    }
+    let parent = o.cgroup_root
+    let kind = c.annotations.lookup(CRI_TYPE) ?? ""
+    let parts = o.shim_group.split("/")
+    ensure(o.shim_sandboxes && !o.ignore_cgroups && parts.len() == 3 && valid_id(parts[2]) &&
+        (kind == "sandbox" || kind == "container") && valid_id(c.annotations.lookup(CRI_ID) ?? "") &&
+        name.starts_with("/") && parent.starts_with("$CGROUP_MOUNT/"), "unsupported shim cgroup path")?
+    ensure(group_name(parent, name)? == parts[2], "expected the CRI task cgroup")?
+    name.clone()
+}
+
+// containerd's WithPodNamespaces includes the same sandbox task PID in
+// three OCI paths. Treat these only as assertions, never open them. The
+// owner's control socket supplies both the PID and the namespace handles.
+fn shim_namespace_pid(name: str, path: str) -> i32 fails { Error } {
+    let kind = match name {
+        "network" => "net",
+        "ipc" | "uts" => name.clone(),
+        _ => fail Error { message: "unsupported CRI namespace reference" },
+    }
+    let parts = path.split("/")
+    ensure(parts.len() == 5 && parts[2].len() <= 10, "invalid CRI namespace reference")?
+    let pid = id_number(parts[2])?
+    ensure(pid > 0 && path == "/proc/$pid/ns/$kind", "invalid CRI namespace reference")?
+    pid
+}
+
+// containerd creates a separate state bundle for each task at
+// <state>/<namespace>/<id>. Only the daemon's resolved bundle and
+// launch flags determine the parent. An OCI annotation supplies one ID.
+fn shim_owner_group(o: Options, id: str, owner: str) -> str fails { Error } {
+    ensure(o.shim_sandboxes, "shim joins require BVISOR_SHIM_SANDBOXES=true on the daemon")?
+    let parts = o.shim_group.split("/")
+    ensure(parts.len() == 3 && parts[0].is_empty() && valid_id(parts[1]) && parts[2] == id &&
+        valid_id(id) && valid_id(owner) && owner != id && absolute(o.bundle) && o.bundle.ends_with(o.shim_group),
+        "sandbox member must use a containerd namespace bundle")?
+    "/${parts[1]}/$owner"
+}
+
+fn shim_owner_socket(bundle: str, owner: str) -> i32 needs { Linux } fails { Error, std.os.Errno } {
+    let ns = std.path.parent(bundle) ?? { fail Error { message: "missing containerd namespace" } }
+    // No joining through symlinks, mount crossings, writable namespace
+    // directories or another UID's task. Pin the socket itself so even a
+    // concurrent replacement cannot switch the endpoint between checks.
+    let dir = provide { std.mem.Arena } {
+        Linux.open_in(437, -100, cstr(ns)?, [0x290000, 0, 6], 24)?.to_i32()
+    }
+    defer close(dir)
+    let uid = Linux.uid().to_u64()
+    let mode = stat_words(dir)?[3]
+    ensure(mode >> 32 == uid && (mode & 18) == 0, "unsafe containerd namespace directory")?
+    let peer = provide { std.mem.Arena } {
+        Linux.open_in(437, dir.to_i64(), cstr(owner)?, [0x290000, 0, 15], 24)?.to_i32()
+    }
+    defer close(peer)
+    let info = stat_words(peer)?[3]
+    ensure(info >> 32 == uid && (info & 18) == 0, "unsafe sandbox bundle permissions")?
+    let socket = provide { std.mem.Arena } {
+        Linux.open_in(437, peer.to_i64(), cstr(".bvisor/tasks/$owner/control")?, [0x280000, 0, 15], 24)?.to_i32()
+    }
+    defer close(socket)
+    let attrs = stat_words(socket)?[3]
+    ensure(attrs >> 32 == uid && (attrs & 0xf000) == 0xc000, "invalid sandbox control socket")?
+    control_endpoint(socket, .PinnedClient)?
+}
+
+test "shim peer lookup stays in the launching namespace and requires explicit consent" {
+    let o = Options { root: "/x", bundle: "/state/tenant/job", shim_group: "/tenant/job" }
+    assert (try shim_owner_group(o, "job", "pod")).is_err()
+    o.shim_sandboxes = true
+    assert shim_owner_group(o, "job", "pod")? == "/tenant/pod"
+    for id in ["job", "..", "another/pod", "", "../other", "."] {
+        assert (try shim_owner_group(o, "job", id)).is_err()
+    }
+    o.bundle = "/state/other/job"
+    assert (try shim_owner_group(o, "job", "pod")).is_err()
+    o.bundle = "/state/tenant/job"
+    o.shim_group = "/tenant/wrong"
+    assert (try shim_owner_group(o, "job", "pod")).is_err()
+}
+
+test "CRI namespace references only name the same sandbox task in a shim member" {
+    let raw = r#"{"ociVersion":"1.2.1","process":{"args":["/bin/true"]},"root":{"path":"rootfs"},"annotations":{"io.kubernetes.cri.container-type":"container","io.kubernetes.cri.sandbox-id":"pod"},"linux":{"namespaces":[{"type":"ipc","path":"/proc/21/ns/ipc"},{"type":"uts","path":"/proc/21/ns/uts"},{"type":"network","path":"/proc/21/ns/net"},{"type":"pid"}]}}"#
+    let o = Options { root: "", shim_group: "/ns/task", shim_sandboxes: true }
+    let c = parse_bundle(raw, o)?
+    assert c.linux.sandbox_pid == 21
+    let ordinary: Option<Config> = try parse_config(raw)
+    assert ordinary.is_none()
+    o.ignore_uts_path = true
+    assert parse_bundle(raw, o)?.linux.sandbox_pid == 21
+    for path in ["", "/proc/20/ns/uts", "/proc/21/ns/pid", "/proc/021/ns/uts", "/proc/self/ns/uts",
+        "/proc/0/ns/uts", "/proc/21/ns/uts/", "/proc//21/ns/uts", "/proc/2147483648/ns/uts"] {
+        let rejected: Option<Config> = try parse_bundle(raw.replace("/proc/21/ns/uts", path), o)
+        assert rejected.is_none()
+    }
+    let owner: Option<Config> = try parse_bundle(raw.replace("container\"", "sandbox\""), o)
+    assert owner.is_none()
+    assert (try shim_namespace_pid("pid", "/proc/21/ns/pid")).is_err()
+    assert (try shim_namespace_pid("mount", "/proc/21/ns/mnt")).is_err()
+    o.cgroup_root = "/sys/fs/cgroup/tenant/pod-a"
+    assert shim_cgroup_path(o, c, "/tenant/pod-a/task")? == "/tenant/pod-a/task"
+    for name in ["task", "/tenant/pod-a/other", "/tenant/pod-a//task", "/tenant/pod-b/task",
+        "/tenant/pod-a/../pod-b/task", "/tenant/pod-a/nested/task", "/tenant/pod-a:cri-containerd:task"] {
+        assert (try shim_cgroup_path(o, c, name)).is_err()
+    }
+    o.shim_sandboxes = false
+    let disabled: Option<Config> = try parse_bundle(raw, o)
+    assert disabled.is_none()
+    assert (try shim_cgroup_path(o, c, "/tenant/pod-a/task")).is_err()
+}

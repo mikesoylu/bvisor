@@ -1,0 +1,408 @@
+namespace bvisor
+
+const SEM_MAX: i32 = 32767
+const SEM_PER_SET: u64 = 32000
+const SEM_BATCH: u64 = 500
+const SEM_UNDO: u16 = 4096
+
+@derive(Copy)
+struct SemOp { number: u64, delta: i32, flags: u16 }
+
+struct SemBatch {
+    request: Request
+    ops: Vec<SemOp> = []
+    host: i32
+    guest: u32
+    deadline: u64 = 0
+    blocked: u64 = 0
+    zero: bool = false
+}
+
+// One pidfd per thread group with outstanding SEM_UNDO adjustments.
+// PID reuse cannot accidentally apply an old adjustment to a new task.
+struct Adjustment {
+    host: i32
+    guest: u32
+    fd: i32
+    changes: Map<u64, i32> = Map.new<u64, i32>()
+}
+
+struct SemSet {
+    id: u64
+    key: u32
+    mode: u32
+    changed: u64
+    operated: u64 = 0
+    values: Vec<i32> = []
+    pids: Vec<u32> = []
+    undo: Vec<Adjustment> = []
+    pending: Map<u64, SemBatch> = Map.new<u64, SemBatch>()
+    next: u64 = 0
+}
+
+struct SemDomain {
+    limits: SemLimits = SemLimits {}
+    sets: Vec<SemSet> = []
+    generation: u64 = 0
+}
+
+// Evaluate every requested change against a private journal, including
+// repeated changes to the same index. No state changes on block or error.
+struct Journal {
+    values: Map<u64, i32> = Map.new<u64, i32>()
+    undo: Map<u64, i32> = Map.new<u64, i32>()
+    errno: u32 = 0
+    blocked: bool = false
+}
+
+fn stage_sem(s: SemSet, mut batch: SemBatch, prior: u64) -> Journal {
+    let journal = Journal {}
+    for op in batch.ops {
+        let i = op.number
+        if i >= s.values.len() { return Journal { errno: 27 } }
+        let before = journal.values.lookup(i) ?? s.values[i]
+        let value = before + op.delta
+        if value < 0 || (op.delta == 0 && before != 0) {
+            if (op.flags & 2048) != 0 { return Journal { errno: 11 } }
+            batch.blocked = i
+            batch.zero = op.delta == 0
+            return Journal { blocked: true }
+        }
+        if value > SEM_MAX { return Journal { errno: 34 } }
+        journal.values.insert(i, value)
+        if op.delta != 0 && (op.flags & SEM_UNDO) != 0 {
+            let was = if prior < s.undo.len() { s.undo[prior].changes.lookup(i) ?? 0 } else { 0i32 }
+            let adjust = (journal.undo.lookup(i) ?? was) - op.delta
+            if adjust > SEM_MAX || adjust < -32768 { return Journal { errno: 34 } }
+            journal.undo.insert(i, adjust)
+        }
+    }
+    journal
+}
+
+fn attempt_sem(mut s: SemSet, mut batch: SemBatch, now: u64) -> bool needs { Linux } {
+    let r = batch.request
+    if !r.valid() { return true }
+    let owner = 0u64
+    while owner < s.undo.len() && s.undo[owner].host != batch.host { owner = owner + 1 }
+    let journal = stage_sem(s, mut batch, owner)
+    if journal.blocked {
+        if batch.deadline != 0 && now >= batch.deadline { r.respond(0, 11); return true }
+        return false
+    }
+    if journal.errno != 0 { r.respond(0, journal.errno); return true }
+    let fd = -1i32
+    if journal.undo.len() > 0 && owner == s.undo.len() {
+        let handle = Linux.pidfd(434, batch.host.to_i64(), 0) ?? -1
+        if handle < 0 { r.respond(0, 12); return true }
+        fd = handle.to_i32()
+    }
+    if !r.complete(0, 0) { close(fd); return true }
+    if fd >= 0 { s.undo.push(Adjustment { host: batch.host, guest: batch.guest, fd }) }
+    for i in journal.values.keys_view() {
+        s.values[i] = journal.values.lookup(i) ?? 0
+        s.pids[i] = batch.guest
+    }
+    for i in journal.undo.keys_view() {
+        let adjustment = journal.undo.lookup(i) ?? 0
+        if adjustment == 0 { let _ = s.undo[owner].changes.remove(i) }
+        else { s.undo[owner].changes.insert(i, adjustment) }
+    }
+    if owner < s.undo.len() && s.undo[owner].changes.len() == 0 {
+        close(s.undo[owner].fd)
+        let _ = s.undo.swap_remove(owner) ?? { return true }
+    }
+    s.operated = Linux.seconds(0).to_u64()
+    true
+}
+
+fn wake_sem(mut s: SemSet, now: u64) needs { Linux } {
+    while s.pending.len() > 0 {
+        let progress = false
+        let keys = Vec.new<u64>()
+        for key in s.pending.keys_view() { keys.push(key) }
+        for key in keys {
+            let batch = s.pending.shift_remove(key) ?? { continue }
+            if attempt_sem(mut s, mut batch, now) { progress = true }
+            else { s.pending.insert(key, batch) }
+        }
+        if !progress { break }
+    }
+}
+
+fn wait_sem(domain: SemDomain, mut poll: Vec<u64>, timeout: i32) -> i32 needs { std.sys.Clock } {
+    let deadline = 0u64
+    for s in domain.sets {
+        for action in s.undo { poll.push(watch(action.fd)) }
+        for key in s.pending.keys_view() {
+            let .Some(b) = s.pending.get_view(key) else { continue }
+            if b.deadline != 0 && (deadline == 0 || b.deadline < deadline) { deadline = b.deadline }
+        }
+    }
+    deadline_timeout(deadline, timeout)
+}
+
+fn deadline_timeout(deadline: u64, timeout: i32) -> i32 needs { std.sys.Clock } {
+    if deadline == 0 { return timeout }
+    deadline_ms(deadline, std.sys.Clock.now(), timeout)
+}
+
+fn deadline_ms(end: u64, now: u64, limit: i32) -> i32 {
+    if end <= now { return 0 }
+    let ms = std.num.min(2147483647, 1 + (end - now - 1) / 1000000).to_i32()
+    if limit < 0 { ms } else { std.num.min(ms, limit) }
+}
+
+fn apply_exit(mut s: SemSet, i: u64) needs { Linux } {
+    let action = s.undo.swap_remove(i) ?? { return }
+    close(action.fd)
+    for num in action.changes.keys_view() {
+        let value = s.values[num] + (action.changes.lookup(num) ?? 0)
+        s.values[num] = std.num.max(0, std.num.min(SEM_MAX, value))
+        s.pids[num] = action.guest
+    }
+    s.operated = Linux.seconds(0).to_u64()
+}
+
+fn service_sem(mut domain: SemDomain, poll: Vec<u64>, base: u64) needs { Linux, std.sys.Clock } {
+    if domain.sets.is_empty() { return }
+    let now = std.sys.Clock.now()
+    let offset = base
+    for set in mut domain.sets {
+        let i = set.undo.len()
+        let end = offset + i
+        while i > 0 {
+            i = i - 1
+            if ready(poll[offset + i]) { apply_exit(mut set, i) }
+        }
+        offset = end
+        wake_sem(mut set, now)
+    }
+}
+
+fn sem_get(mut domain: SemDomain, r: Request) needs { Linux } {
+    let key = (r.a & 0xffffffff).to_u32()
+    let n = r.b & 0xffffffff
+    let mode = (r.c & 511).to_u32()
+    if n > domain.limits.per_set { r.respond(0, 22); return }
+    if key != 0 {
+        for s in domain.sets {
+            if s.key != key { continue }
+            if (r.c & (IPC_CREATE | IPC_EXCLUSIVE)) == (IPC_CREATE | IPC_EXCLUSIVE) { r.respond(0, 17); return }
+            let want = (mode | (mode >> 3) | (mode >> 6)) & 7
+            if ((s.mode >> 6) & want) != want { r.respond(0, 13); return }
+            if n > s.values.len() { r.respond(0, 22); return }
+            r.respond(s.id, 0)
+            return
+        }
+        if (r.c & IPC_CREATE) == 0 { r.respond(0, 2); return }
+    }
+    if n == 0 { r.respond(0, 22); return }
+    if domain.sets.len() >= domain.limits.sets { r.respond(0, 28); return }
+    let used = std.bytes.Bytes.zeroed(QUEUE_COUNT)
+    let total = n
+    for s in domain.sets {
+        total = total + s.values.len()
+        used.set(s.id % QUEUE_COUNT, 1)
+    }
+    if total > domain.limits.total { r.respond(0, 28); return }
+    let id = std.bytes.find_byte(used, 0, QUEUE_COUNT, 0) + (domain.generation << 15)
+    domain.generation = (domain.generation + 1) & 65535
+    let s = SemSet { id, key, mode, changed: Linux.seconds(0).to_u64() }
+    for _ in 0..n { s.values.push(0); s.pids.push(0) }
+    domain.sets.push(s)
+    r.respond(id, 0)
+}
+
+fn sem_op(mut s: SemSet, r: Request, now: u64) needs { Linux } {
+    if r.c == 0 { r.respond(0, 22); return }
+    let data = r.input(r.b, r.c * 6) ?? { r.respond(0, 14); return }
+    let host = request_group(r)
+    if host == 0 { r.respond(0, 3); return }
+    let batch = SemBatch { request: r, host, guest: queue_pid(r) }
+    if r.nr == 220 && r.d != 0 {
+        let spec = r.input(r.d, 16) ?? { r.respond(0, 14); return }
+        let sec = std.bytes.load_u64_le(spec, 0)
+        let ns = std.bytes.load_u64_le(spec, 8)
+        if sec > 0x7fffffffffffffff || ns >= 1000000000 { r.respond(0, 22); return }
+        batch.deadline = now + std.num.min(sec, 9223372035) * 1000000000 + ns
+    }
+    let alter = false
+    for i in 0..r.c {
+        let num = std.bytes.load_u16_le(data, i * 6).to_u64()
+        let raw = std.bytes.load_u16_le(data, i * 6 + 2).to_i32()
+        let delta = if raw > 32767 { raw - 65536 } else { raw }
+        let flags = std.bytes.load_u16_le(data, i * 6 + 4)
+        if num >= s.values.len() { r.respond(0, 27); return }
+        if delta != 0 { alter = true }
+        batch.ops.push(SemOp { number: num, delta, flags })
+    }
+    if (s.mode & (if alter { 128u32 } else { 256u32 })) == 0 { r.respond(0, 13); return }
+    if attempt_sem(mut s, mut batch, now) { wake_sem(mut s, now); return }
+    if s.pending.len() >= 1024 { r.respond(0, 11); return }
+    s.pending.insert(s.next, batch)
+    s.next = s.next + 1
+}
+
+fn sem_stat(s: SemSet, uid: u32, gid: u32) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.zeroed(104)
+    buf.put_u32_le(0, s.key)
+    buf.put_u32_le(4, uid)
+    buf.put_u32_le(8, gid)
+    buf.put_u32_le(12, uid)
+    buf.put_u32_le(16, gid)
+    buf.put_u32_le(20, s.mode)
+    buf.put_u16_le(24, (s.id >> 15).to_u16())
+    buf.put_u64_le(48, s.operated)
+    buf.put_u64_le(64, s.changed)
+    buf.put_u64_le(80, s.values.len())
+    buf
+}
+
+fn sem_table(domain: SemDomain, uid: u32, gid: u32) -> str {
+    let table = "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n"
+    for s in domain.sets {
+        let mode = "${s.mode >> 6}${(s.mode >> 3) & 7}${s.mode & 7}"
+        let key = if s.key <= 0x7fffffff { s.key.to_i64() } else { s.key.to_i64() - 4294967296 }
+        table.push("$key ${s.id} $mode ${s.values.len()} $uid $gid $uid $gid ${s.operated} ${s.changed}\n")
+    }
+    table
+}
+
+fn sem_info(d: SemDomain, r: Request, live: bool) needs { Linux } {
+    let buf = std.bytes.Bytes.zeroed(40)
+    let high = 0u64
+    let count = 0u64
+    for s in d.sets {
+        high = std.num.max(high, s.id % QUEUE_COUNT)
+        count = count + s.values.len()
+    }
+    let capacity = QUEUE_COUNT * SEM_PER_SET
+    let values: Vec<u64> = [capacity, d.limits.sets, d.limits.total, capacity, d.limits.per_set, d.limits.batch,
+        SEM_BATCH, if live { d.sets.len() } else { 20 }, 32767, if live { count } else { 32767 }]
+    for i in 0..values.len() { buf.put_u32_le(i * 4, values[i].to_u32()) }
+    r.respond(high, r.copy_out(r.d, buf))
+}
+
+fn sem_control(mut s: SemSet, r: Request, cmd: u64, uid: u32, gid: u32, now: u64) needs { Linux } {
+    let num = r.b & 0xffffffff
+    if (cmd == 11 || cmd == 12 || cmd == 14 || cmd == 15 || cmd == 16) && num >= s.values.len() {
+        r.respond(0, 22)
+        return
+    }
+    if cmd == 16 || cmd == 17 {
+        if (s.mode & 128) == 0 { r.respond(0, 13); return }
+    } else if cmd != 1 && cmd != 20 && (s.mode & 256) == 0 { r.respond(0, 13); return }
+    match cmd {
+        1 => {
+            let data = r.input(r.d, 104) ?? { r.respond(0, 14); return }
+            if std.bytes.load_u32_le(data, 4) != uid || std.bytes.load_u32_le(data, 8) != gid {
+                r.respond(0, 1)
+                return
+            }
+            s.mode = std.bytes.load_u32_le(data, 20) & 511
+            s.changed = Linux.seconds(0).to_u64()
+            r.respond(0, 0)
+        },
+        2 | 18 | 20 => {
+            let buf = sem_stat(s, uid, gid)
+            r.respond(if cmd == 2 { 0 } else { s.id }, r.copy_out(r.d, buf))
+        },
+        11 => r.respond(s.pids[num].to_u64(), 0),
+        12 => r.respond(s.values[num].to_u64(), 0),
+        13 => {
+            let buf = std.bytes.Bytes.new()
+            for v in s.values { buf.push_u16_le(v.to_u16()) }
+            r.respond(0, r.copy_out(r.d, buf))
+        },
+        14 | 15 => {
+            let count = 0u64
+            for k in s.pending.keys_view() {
+                if s.pending.get_view(k) is .Some(b) {
+                    if b.blocked == num && b.zero == (cmd == 15) && b.request.valid() { count = count + 1 }
+                }
+            }
+            r.respond(count, 0)
+        },
+        16 => {
+            let value = r.d & 0xffffffff
+            if value > 32767 { r.respond(0, 34); return }
+            s.values[num] = value.to_i32()
+            s.pids[num] = queue_pid(r)
+            // SETVAL clears this index for every owner. Drop a now
+            // empty journal so we stop polling its pidfd as well.
+            let i = s.undo.len()
+            while i > 0 {
+                i = i - 1
+                let _ = s.undo[i].changes.remove(num)
+                if s.undo[i].changes.len() == 0 {
+                    close(s.undo[i].fd)
+                    let _ = s.undo.swap_remove(i) ?? { continue }
+                }
+            }
+            s.changed = Linux.seconds(0).to_u64()
+            r.respond(0, 0)
+            wake_sem(mut s, now)
+        },
+        17 => {
+            let data = r.input(r.d, s.values.len() * 2) ?? { r.respond(0, 14); return }
+            let pid = queue_pid(r)
+            for i in 0..s.values.len() {
+                if std.bytes.load_u16_le(data, i * 2) > 32767 { r.respond(0, 34); return }
+            }
+            for i in 0..s.values.len() {
+                s.values[i] = std.bytes.load_u16_le(data, i * 2).to_i32()
+                s.pids[i] = pid
+            }
+            for undo in s.undo { close(undo.fd) }
+            s.undo.clear()
+            s.changed = Linux.seconds(0).to_u64()
+            r.respond(0, 0)
+            wake_sem(mut s, now)
+        },
+        _ => r.respond(0, 22),
+    }
+}
+
+fn sem_call(mut domain: SemDomain, r: Request, uid: u32, gid: u32) needs { Linux, std.sys.Clock } {
+    if r.nr == 64 { sem_get(mut domain, r); return }
+    if r.nr != 66 && r.c > domain.limits.batch { r.respond(0, 7); return }
+    let cmd = if r.nr == 66 { r.c & 0xfffffeff } else { 0xffffffffu64 }
+    if cmd == 3 || cmd == 19 { sem_info(domain, r, cmd == 19); return }
+    let id = r.a & 0xffffffff
+    let now = std.sys.Clock.now()
+    for i in 0..domain.sets.len() {
+        let qid = domain.sets[i].id
+        if (if cmd == 18 || cmd == 20 { qid % QUEUE_COUNT } else { qid }) != id { continue }
+        if r.nr != 66 { sem_op(mut domain.sets[i], r, now); return }
+        if cmd == 0 {
+            let old = domain.sets.swap_remove(i) ?? { r.respond(0, 22); return }
+            for adjustment in old.undo { close(adjustment.fd) }
+            for k in old.pending.keys_view() {
+                if old.pending.get_view(k) is .Some(op) { op.request.respond(0, 43) }
+            }
+            r.respond(0, 0)
+        } else { sem_control(mut domain.sets[i], r, cmd, uid, gid, now) }
+        return
+    }
+    r.respond(0, 22)
+}
+
+test "atomic semop journal does not commit blocked prefixes" {
+    let set = SemSet { id: 1, key: 1, changed: 0, mode: 384, values: [1, 0], pids: [0, 0] }
+    let r = Request { fd: -1, id: 0, tid: 0, nr: 65, a: 0, b: 0, c: 0 }
+    let b = SemBatch { request: r, host: 0, guest: 0, ops: [
+        SemOp { number: 0, delta: -1, flags: SEM_UNDO },
+        SemOp { number: 1, delta: -1, flags: 0 },
+    ] }
+    let blocked = stage_sem(set, mut b, 0)
+    assert blocked.blocked && b.blocked == 1 && blocked.values.len() == 0
+    assert set.values[0] == 1
+    b.ops[1].flags = 2048
+    assert stage_sem(set, mut b, 0).errno == 11
+    b.ops[1].number = 0
+    b.ops[1].delta = 2
+    let ok = stage_sem(set, mut b, 0)
+    assert ok.values.lookup(0) == .Some(2)
+    assert ok.undo.lookup(0) == .Some(1)
+}

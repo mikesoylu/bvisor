@@ -1,0 +1,126 @@
+namespace bvisor
+
+// Filesystem sockets are omitted only from a combined tmpfs snapshot.
+// The same record appears on the owning descriptor and in the filesystem
+// manifest. Its old device number is used only to check the source.
+@derive(std.Json)
+struct UnixNode {
+    path: str
+    layer: str
+    mode: u32
+    device: u64
+    inode: u64
+}
+
+fn UnixNode.validate(n: UnixNode) fails { Error } {
+    ensure(n.path.len() <= 107 && absolute(n.path) && std.path.normalize(n.path) == n.path &&
+        absolute(n.layer) && n.layer != "/" && std.path.normalize(n.layer) == n.layer &&
+        n.path.starts_with("${n.layer}/") && !in_layer(n.path, "/proc") && !in_layer(n.path, "/sys") &&
+        !in_layer(n.path, "/dev") && n.mode <= 511 && n.inode > 0 && n.inode <= 0xffffffff && n.device != 0,
+        "invalid Unix socket node")?
+}
+
+fn UnixNode.matches(n: UnixNode, st: [u64]) -> bool {
+    st[0] == n.device && st[1] == n.inode && st[2] == 1 && (st[3] & 0xffff) == (0xc000 | n.mode.to_u64())
+}
+
+fn bound_unix_node(f: FileImage) -> Option<UnixNode> {
+    if f.unix is .Some(s) { return s.node.clone() }
+    if f.socket is .Some(e) { return e.client_node.clone() }
+    .None
+}
+
+fn unix_nodes(task: TaskImage) -> Vec<UnixNode> fails { Error } {
+    let records = Vec.new<UnixNode>()
+    let paths = Set.new<str>()
+    for f in task.entries {
+        let .Some(n) = bound_unix_node(f) else { continue }
+        n.validate()?
+        ensure(paths.insert(n.path.clone()), "duplicate Unix socket path")?
+        records.push(n.clone())
+    }
+    records
+}
+
+fn capture_unix_node(status: UnixRecord, root: i32, layers: Map<str, Layer>) -> UnixNode
+    needs { Linux } fails { Error, std.os.Errno } {
+    let length = status.name.len()
+    ensure(length >= 3 && length <= 108 && status.name[0] == 47 && status.name[length - 1] == 0,
+        "expected an absolute Unix socket path")?
+    let text = std.bytes.Bytes.new()
+    for i in 0..length - 1 { text.push_byte(status.name[i]) }
+    let path = text.to_str() ?? { fail Error { message: "invalid Unix socket path encoding" } }
+    ensure(absolute(path) && std.path.normalize(path) == path, "noncanonical Unix socket path")?
+    let fd = saved_node(root, path)?
+    defer close(fd)
+    let st = stat_words(fd)?
+    // UNIX_DIAG_VFS returns a kernel dev_t, not the stat(2) encoding.
+    let device = (((st[0] >> 8) & 4095) << 20) | device_minor(st[0])
+    ensure(fs_type(fd)? == 0x01021994 && device == status.vfs_device && st[1] == status.vfs_inode &&
+        (st[3] >> 32) == Linux.uid().to_u64() && (st[4] & 0xffffffff) == Linux.gid().to_u64(),
+        "Unix socket path no longer names the original tmpfs node")?
+    let id = saved_mount(fd)?
+    for layer in layers.keys_view() {
+        if !in_layer(path, layer) { continue }
+        let .Some(source) = layers.get_view(layer) else { continue }
+        if source.kind != "tmpfs" { continue }
+        let base = saved_node(root, layer)?
+        defer close(base)
+        if saved_mount(base)? != id { continue }
+        let node = UnixNode { path, layer: layer.clone(), mode: (st[3] & 511).to_u32(), device: st[0], inode: st[1] }
+        node.validate()?
+        ensure(node.matches(st), "unsupported Unix socket mode or link count")?
+        return node
+    }
+    fail Error { message: "filesystem Unix socket needs its private tmpfs checkpoint" }
+}
+
+// Verify the parent twice. The supervisor has the live pin on the new
+// tmpfs. The child repeats the rooted lookup after pivot and masking.
+fn verify_socket_parent(root: i32, n: UnixNode, device: u64) needs { Linux } fails { Error, std.os.Errno } {
+    n.validate()?
+    let parent = std.path.parent(n.path) ?? { fail Error { message: "missing socket parent" } }
+    let layer = saved_node(root, n.layer)?
+    defer close(layer)
+    let dir = saved_node(root, parent)?
+    defer close(dir)
+    ensure(device != 0 && stat_words(layer)?[0] == device && fs_type(layer)? == 0x01021994 &&
+        is_dir(dir)? && saved_mount(dir)? == saved_mount(layer)?, "Unix socket parent is outside restored tmpfs")?
+}
+
+fn node_address(n: UnixNode) -> std.bytes.Bytes {
+    let address = std.bytes.Bytes.new()
+    address.push_u16_le(1)
+    address.push_str(n.path)
+    address.push_byte(0)
+    address
+}
+
+fn bind_unix_node(fd: i32, n: UnixNode, device: u64) needs { Linux } fails { Error, std.os.Errno } {
+    let root = open("/", O_PATH | DIRECTORY | NOFOLLOW, 0)?
+    defer close(root)
+    verify_socket_parent(root, n, device)?
+    let address = node_address(n)
+    let previous = Linux.mask(511 ^ n.mode)
+    defer { let _ = Linux.mask(previous) }
+    // bind creates a new socket node exclusively. Never unlink an
+    // existing entry, including one supplied by a conflicting archive.
+    let _ = Linux.bind(fd, address, address.len().to_u32())?
+    let target = saved_node(root, n.path)?
+    defer close(target)
+    let st = stat_words(target)?
+    ensure(st[0] == device && st[2] == 1 && (st[3] & 0xffff) == (0xc000 | n.mode.to_u64()),
+        "wrong restored Unix socket mode")?
+}
+
+test "socket archive omissions cannot select unrelated paths or entries" {
+    let node = UnixNode { path: "/tmp/a", layer: "/tmp", inode: 1, mode: 432, device: 2 }
+    node.validate()?
+    assert node.matches([2, 1, 1, 0xc1b0])
+    assert !node.matches([2, 2, 1, 0xc1b0])
+    assert !node.matches([2, 1, 2, 0xc1b0])
+    for path in ["/tmp", "/tmp/../a", "/tmp2/a", "/tmp/a/", "/tmp/a\0b", "tmp/a"] {
+        node.path = path.clone()
+        assert (try node.validate()).is_err()
+    }
+}

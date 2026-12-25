@@ -1,0 +1,260 @@
+namespace bvisor
+
+// Compare TCP sequence numbers modulo 2^32, then work only with
+// offsets in the advertised receive window. FIN occupies one byte.
+@derive(Copy)
+struct ReceivePart {
+    skip: u64 = 0
+    offset: u64 = 0
+    count: u64 = 0
+    finish: bool = false
+}
+
+fn receive_part(rx: u64, space: u64, seq: u64, size: u64, fin: bool) -> Option<ReceivePart> {
+    let offset = distance(rx, seq)
+    if size == 0 && !fin {
+        if offset == 0 || offset < space { return .Some(ReceivePart { offset }) }
+        return .None
+    }
+    if space == 0 { return .None }
+    let skip = 0u64
+    if offset >= 0x80000000 {
+        skip = distance(seq, rx)
+        if skip > size || (skip == size && !fin) { return .None }
+        offset = 0
+    }
+    if offset >= space { return .None }
+    let count = std.num.min(space - offset, size - skip)
+    .Some(ReceivePart { skip, offset, count, finish: fin && size - skip < space - offset })
+}
+
+// A segment arriving beyond a gap occupies a subset of the existing
+// receive window. Do not subtract it a second time when advertising
+// space. Index the lazy circular buffer by the low 16 sequence bits.
+const RX_SPANS: u64 = 32
+const RX_STORAGE: u64 = 65536
+
+@derive(Copy)
+struct TcpSpan { start: u64, end: u64, stamp: u64 = 0 }
+
+struct Reorder {
+    serial: u64 = 0
+    report: bool = true
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    spans: Vec<TcpSpan> = []
+    fin: Option<u64> = .None
+}
+
+priv fn Reorder.store(mut q: Reorder, seq: u64, payload: [u8], source: u64, len: u64) {
+    if len == 0 { return }
+    if q.data.is_empty() { q.data = std.bytes.Bytes.zeroed(RX_STORAGE) }
+    let start = seq & 65535
+    let first = std.num.min(len, RX_STORAGE - start)
+    q.data.copy_from_slice(start, payload, source, first)
+    if first != len { q.data.copy_from_slice(0, payload, source + first, len - first) }
+}
+
+// Preserve bytes accepted earlier when a retransmission overlaps the
+// queued intervals. Adjacent intervals merge. The missing prefix must
+// remain admissible even when the out-of-order slot limit is reached.
+fn Reorder.insert(mut q: Reorder, rx: u64, offset: u64, payload: [u8], finish: bool) {
+    let end = offset + payload.len()
+    if q.fin is .Some(limit) { end = std.num.min(end, limit) }
+    else if finish && (q.spans.is_empty() || q.spans[q.spans.len() - 1].end <= end) {
+        q.fin = .Some(end)
+    }
+    if end <= offset { return }
+    let i = 0u64
+    while i < q.spans.len() && q.spans[i].end < offset { i = i + 1 }
+    let j = i
+    while j < q.spans.len() && q.spans[j].start <= end { j = j + 1 }
+    if offset != 0 && i == j && q.spans.len() == RX_SPANS { q.report = false; return }
+    q.report = true
+    q.serial = q.serial + 1
+    let cursor = offset
+    let merged = TcpSpan { start: offset, end, stamp: q.serial }
+    for index in i..j {
+        let old = q.spans[index]
+        if old.start > cursor {
+            q.store(rx + cursor, payload, cursor - offset, old.start - cursor)
+        }
+        cursor = std.num.max(cursor, old.end)
+        merged.start = std.num.min(merged.start, old.start)
+        merged.end = std.num.max(merged.end, old.end)
+    }
+    if cursor < end { q.store(rx + cursor, payload, cursor - offset, end - cursor) }
+    let result = Vec.with_capacity<TcpSpan>(q.spans.len() + 1 - (j - i))
+    for index in 0..i { result.push(q.spans[index]) }
+    result.push(merged)
+    for index in j..q.spans.len() { result.push(q.spans[index]) }
+    q.spans = result
+}
+
+fn Reorder.advance(mut q: Reorder, n: u64) {
+    if n == 0 { return }
+    let _ = q.spans.remove(0) ?? { return }
+    for span in mut q.spans {
+        span.start = span.start - n
+        span.end = span.end - n
+    }
+    if q.fin is .Some(pos) { q.fin = .Some(pos - n) }
+    if q.spans.is_empty() { q.data = std.bytes.Bytes.new() }
+}
+
+priv fn accept_prefix(mut f: Flow, payload: [u8]) needs { Linux } fails { std.os.Errno } {
+    let accepted = receive_stream(mut f, payload)?
+    // The window check has already reserved space for the full prefix.
+    if accepted != payload.len() { fail std.os.Errno { code: 5 } }
+    f.rx = (f.rx + accepted) & 0xffffffff
+}
+
+fn ordered_stream(mut f: Flow, part: ReceivePart, input: [u8]) needs { Linux } fails { std.os.Errno } {
+    if f.input_closed || (part.count == 0 && !part.finish) { return }
+    let payload = input[part.skip..part.skip + part.count]
+    let finish = part.finish
+    if part.offset == 0 && f.future.spans.is_empty() && f.future.fin.is_none() {
+        if part.count != 0 { accept_prefix(mut f, payload)? }
+    } else {
+        let q = std.mem.replace(mut f.future, Reorder {})
+        q.insert(f.rx, part.offset, payload, part.finish)
+        if !q.spans.is_empty() && q.spans[0].start == 0 {
+            let n = q.spans[0].end
+            let start = f.rx & 65535
+            let first = std.num.min(n, RX_STORAGE - start)
+            accept_prefix(mut f, q.data.view_range(start, start + first))?
+            if n > first { accept_prefix(mut f, q.data.view_range(0, n - first))? }
+            q.advance(n)
+        }
+        finish = q.fin == .Some(0)
+        if !finish { f.future = q }
+    }
+    if finish {
+        f.input_closed = true
+        f.rx = (f.rx + 1) & 0xffffffff
+        if f.upload.is_empty() { let _ = Linux.shutdown(f.fd, 1) }
+    }
+}
+
+test "TCP trims retransmitted prefixes and accounts for FIN in the window" {
+    let p = receive_part(2, 8, 0xfffffffe, 9, true) ?? { fail Error { message: "missing prefix" } }
+    assert p.skip == 4 && p.offset == 0 && p.count == 5 && p.finish
+    let last = receive_part(4, 6, 1, 9, true) ?? { fail Error { message: "missing prefix" } }
+    assert last.skip == 3 && last.count == 6 && !last.finish
+    let only = receive_part(4, 1, 1, 3, true) ?? { fail Error { message: "missing FIN" } }
+    assert only.skip == 3 && only.count == 0 && only.finish
+    assert receive_part(4, 1, 1, 3, false).is_none()
+    assert receive_part(4, 1, 5, 9, false).is_none()
+    assert receive_part(4, 0, 4, 0, false).is_some()
+    assert receive_part(4, 0, 4, 0, true).is_none()
+    assert receive_part(4, 0, 4, 8, false).is_none()
+}
+
+test "TCP queued bytes survive overlaps and span exhaustion leaves room for the gap" {
+    let q = Reorder {}
+    for i in 0..RX_SPANS { q.insert(0, i * 2 + 1, b"x", false) }
+    q.insert(0, 91, b"z", false)
+    assert q.spans.len() == RX_SPANS && q.spans[RX_SPANS - 1].end == 64
+    q.insert(0, 0, b"abcdefgh", false)
+    assert q.spans[0].start == 0 && q.spans[0].end == 8
+    assert q.data.to_str_range(0, 8)? == "axcxexgx"
+    q.advance(8)
+    assert q.spans[0].start == 1 && q.spans.len() == RX_SPANS - 4
+    q.insert(8, 0, b"!", false)
+    assert q.spans[0].end == 2 && q.data.to_str_range(8, 10)? == "!x"
+}
+
+test "TCP closes a reordered stream only after the hole and outstanding data" {
+    provide { Linux } {
+        let sockets = [0i32, 0i32]
+        let _ = Linux.pair(1, 1 | CLOEXEC, 0, mut sockets)?
+        defer close(sockets[0])
+        defer close(sockets[1])
+        let k = Tuple { protocol: 6, ip: GUEST_IP, local: 40, remote: 50 }
+        let f = Flow { key: k, fd: sockets[0], seen: 0, rx: 0xfffffffe }
+        ordered_stream(mut f, ReceivePart { offset: 4, count: 3, finish: true }, b"efg")?
+        ordered_stream(mut f, ReceivePart { offset: 2, count: 4 }, b"cdXX")?
+        assert f.future.spans.len() == 1 && !f.input_closed && !readable(sockets[1], 0)
+        ordered_stream(mut f, ReceivePart { offset: 1, count: 7 }, b"bxxxxxx")?
+        ordered_stream(mut f, ReceivePart { skip: 2, count: 1 }, b"XXa")?
+        assert f.rx == 6 && f.input_closed && f.future.spans.is_empty() && f.future.data.is_empty()
+        let buf = std.bytes.Bytes.zeroed(10)
+        assert Linux.recv(sockets[1], mut buf.slice_mut(0, 10), 64)? == 7
+        assert buf.to_str_range(0, 7)? == "abcdefg"
+        assert Linux.recv(sockets[1], mut buf.slice_mut(0, 10), 64)? == 0
+    }
+}
+
+test "immediate TCP acknowledgments do not wait for another segment" {
+    provide { Linux } {
+        let tun = socket_pair()?
+        let link = Tunnel { fd: tun.0 }
+        defer close(tun.0)
+        defer close(tun.1)
+        let upstream = socket_pair()?
+        defer close(upstream.0)
+        defer close(upstream.1)
+        let key = Tuple { protocol: 6, ip: GUEST_IP, local: 80, remote: 32 }
+        let f = Flow { key, fd: upstream.0, seen: 0, rx: 50, tx: 200, una: 200, delayed_ack: false }
+        let budget = IcmpBudget {}
+        let ack = std.bytes.Bytes.zeroed(40)
+        for i in 0..3 {
+            let s = Segment { key, seq: 50 + i, ack: 200, window: 4096, flags: ACK, offset: 0 }
+            ingest(mut f, mut link, s, b"x", 1 + i, mut budget)
+            assert !f.ack_pending && readable(tun.1, 0)
+            assert Linux.read(tun.1, mut ack.slice_mut(0, 40))? == 40
+            let packet = parse_packet(ack) ?? { fail Error { message: "missing ACK" } }
+            assert packet.ack == 51 + i && packet.flags == ACK
+        }
+    }
+}
+
+test "TCP batches adjacent data but replies at gaps and guards sequence updates" {
+    provide { Linux } {
+        let tun = socket_pair()?
+        let link = Tunnel { fd: tun.0 }
+        defer close(tun.0)
+        defer close(tun.1)
+        let upstream = socket_pair()?
+        defer close(upstream.0)
+        defer close(upstream.1)
+        let key = Tuple { protocol: 6, ip: GUEST_IP, local: 80, remote: 32 }
+        let f = Flow { key, fd: upstream.0, seen: 0, rx: 50, tx: 200, una: 200 }
+        let s = Segment { key, seq: 50, ack: 200, window: 4096, flags: ACK, offset: 0 }
+        let budget = IcmpBudget {}
+        ingest(mut f, mut link, s, b"first", 1, mut budget)
+        assert f.rx == 55 && f.ack_pending && !readable(tun.1, 0)
+        s.seq = 55
+        ingest(mut f, mut link, s, b"second", 2, mut budget)
+        assert f.rx == 61 && !f.ack_pending && readable(tun.1, 0)
+        let ack = std.bytes.Bytes.zeroed(40)
+        assert Linux.read(tun.1, mut ack.slice_mut(0, 40))? == 40
+        let cumulative = parse_packet(ack) ?? { fail Error { message: "missing ACK" } }
+        assert cumulative.ack == 61 && cumulative.flags == ACK
+        s.seq = 64
+        s.window = 8192
+        ingest(mut f, mut link, s, b"later", 3, mut budget)
+        assert f.rx == 61 && readable(tun.1, 0) && !f.ack_pending
+        let _ = Linux.read(tun.1, mut ack.slice_mut(0, 40))?
+        s.seq = 61
+        s.window = 0
+        ingest(mut f, mut link, s, b"gap", 4, mut budget)
+        assert f.rx == 69 && !f.ack_pending && readable(tun.1, 0)
+        assert f.window == 8192
+        let _ = Linux.read(tun.1, mut ack.slice_mut(0, 40))?
+        s.seq = 69
+        s.ack = 201
+        ingest(mut f, mut link, s, b"future", 5, mut budget)
+        assert f.rx == 69 && f.window == 8192 && readable(tun.1, 0)
+        let _ = Linux.read(tun.1, mut ack.slice_mut(0, 40))?
+        s.flags = RST
+        s.seq = 73
+        ingest(mut f, mut link, s, b"", 6, mut budget)
+        assert !f.done && readable(tun.1, 0)
+        let _ = Linux.read(tun.1, mut ack.slice_mut(0, 40))?
+        ingest(mut f, mut link, s, b"", 7, mut budget)
+        assert !f.done && !readable(tun.1, 0)
+        s.seq = 69
+        ingest(mut f, mut link, s, b"", 8, mut budget)
+        assert f.done
+    }
+}

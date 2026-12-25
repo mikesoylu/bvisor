@@ -1,0 +1,116 @@
+namespace bvisor
+
+// Mutating terminal controls never use a guest fd number twice. A
+// duplicate must name a terminal on a newinstance filesystem created
+// here, or the open description of an explicit console for this job.
+fn note_devpts(mut devices: Set<u64>, root: str, m: Mount) needs { Linux } fails { std.os.Errno } {
+    if m.r#type != "devpts" || m.read_only() || m.options.contains("nodev") { return }
+    let base = open(root, O_PATH | DIRECTORY | NOFOLLOW, 0)?
+    defer close(base)
+    let fd = saved_node(base, std.path.normalize(m.destination))?
+    defer close(fd)
+    let info = mount_info(fd)?
+    if info[0] != 0x1cd1 || (info[10] & 5) != 0 { return }
+    let _ = devices.insert(stat_words(fd)?[0])
+}
+
+fn ioctl_filter(mut b: std.bytes.Bytes) {
+    let block = std.bytes.Bytes.new()
+    insn(mut block, 0x20, 0, 0, 24)
+    // Queries and stream descriptor operations. Linux must check
+    // TIOCSPGRP against the caller's controlling tty and session.
+    for code in [0x5401u32, 0x5405u32, 0x540fu32, 0x5410u32, 0x5411u32, 0x5413u32, 0x541bu32, 0x5421u32, 0x5429u32,
+        0x5450u32, 0x5451u32, 0x8910u32, 0x8933u32, 0x80045430u32, 0x80045438u32, 0x80045439u32, 0x802c542au32] {
+        rule(mut block, code, ALLOW)
+    }
+    rule(mut block, NS_GET_NSTYPE, NOTIFY)
+    // TCSETS*, TCFLSH, TIOCSWINSZ, TIOCPKT, TIOCSPTLCK, TIOCGPTPEER.
+    for code in [0x5402u32, 0x5403u32, 0x5404u32, 0x402c542bu32, 0x402c542cu32, 0x402c542du32,
+        0x540bu32, 0x5414u32, 0x5420u32, 0x40045431u32, 0x5441u32] { rule(mut block, code, NOTIFY) }
+    ret(mut block, EPERM)
+    guarded(mut b, 16, block)
+}
+
+priv fn terminal_fd(devices: Set<u64>, tasks: Vec<Task>, r: Request, fd: i32) -> bool needs { Linux }
+    fails { std.os.Errno } {
+    let st = stat_words(fd)?
+    if (st[3] & 0xf000) != 0x2000 { fail std.os.Errno { code: 25 } }
+    if fs_type(fd)? != 0x1cd1 { fail std.os.Errno { code: 1 } }
+    let major = (st[5] >> 8) & 4095
+    let master = major == 5 && device_minor(st[5]) == 2
+    if !master && (major < 136 || major > 143) { fail std.os.Errno { code: 1 } }
+    if devices.contains(st[0]) { return master }
+    if !master {
+        for task in tasks {
+            if task.notify == r.fd && task.console >= 0 && Linux.fcntl(task.console, 1027, fd)? == 1 { return false }
+        }
+    }
+    fail std.os.Errno { code: 1 }
+}
+
+priv fn peer_open(devices: Set<u64>, r: Request, fd: i32) needs { Linux } fails { std.os.Errno } {
+    // O_NOCTTY is mandatory when opening the peer in the supervisor.
+    // Accept only the supported modes and NONBLOCK/CLOEXEC.
+    let flags = r.c & 0xffffffff
+    if (flags & 0x80903) != flags || (flags & 3) == 3 { fail std.os.Errno { code: 22 } }
+    if !r.valid() { return }
+    // TIOCGPTPEER can retain O_CLOEXEC in the open file description.
+    // That masks each alias's actual FD_CLOEXEC bit in proc fdinfo.
+    // Set the broker's descriptor flag here in the single-threaded
+    // event loop and the guest's independently in the atomic addfd.
+    let peer = Linux.ioctl_arg(fd, 0x5441, (flags.to_i32() & 0x803) | 0x100)?
+    defer close(peer)
+    let _ = Linux.fcntl(peer, 2, 1)?
+    if !console_slave(peer)? || !devices.contains(stat_words(peer)?[0]) { fail std.os.Errno { code: 1 } }
+    r.inject(peer, flags.to_u32())
+}
+
+fn descriptor_control(devices: Set<u64>, tasks: Vec<Task>, r: Request) needs { Linux } fails { std.os.Errno } {
+    let fd = r.held_file()?
+    defer close(fd)
+    let op = r.b & 0xffffffff
+    if op == NS_GET_NSTYPE.to_u64() { r.respond(namespace_type(fd)?.to_u64(), 0); return }
+    let master = terminal_fd(devices, tasks, r, fd)?
+    if op == 0x40045431 || op == 0x5420 || op == 0x5441 {
+        if !master { fail std.os.Errno { code: 25 } }
+        if op == 0x5441 { peer_open(devices, r, fd)?; return }
+    }
+    if op == 0x540b {
+        if r.c > 2 { fail std.os.Errno { code: 22 } }
+        if !r.valid() { return }
+        let _ = Linux.ioctl_arg(fd, 0x540b, r.c.to_i32())?
+        r.respond(0, 0)
+        return
+    }
+    let size = match op {
+        0x40045431 | 0x5420 => 4u64,
+        0x5414 => 8u64,
+        0x5402 | 0x5403 | 0x5404 => 36u64,
+        0x402c542b | 0x402c542c | 0x402c542d => 44u64,
+        _ => fail std.os.Errno { code: 1 },
+    }
+    let data = r.input(r.c, size)?
+    if size >= 36 && data.view_range(16, 17)[0] != 0 { fail std.os.Errno { code: 1 } }
+    if !r.valid() { return }
+    // Unix98 PTYs have no driver transmit queue. Avoid taking Linux's
+    // blocking drain lock in the event loop. FLUSH discards input first.
+    if op == 0x5404 || op == 0x402c542d { let _ = Linux.ioctl_arg(fd, 0x540b, 0)? }
+    let command = if size == 36 { 0x5402u64 } else if size == 44 { 0x402c542bu64 } else { op }
+    let _ = Linux.ioctl(fd, command, mut data.slice_mut(0, size))?
+    r.respond(0, 0)
+}
+
+test "pty mutators use the broker, unknown controls and input injection stay denied" {
+    let b = workload_filter(FilterConfig {})
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(0, 16)
+    data.put_u32_le(4, 0xc000003e)
+    for op in [0x5402u32, 0x540bu32, 0x5414u32, 0x402c542du32, 0x5441u32, 0x40045431u32] {
+        data.put_u32_le(24, op)
+        assert evaluate(b, data)? == NOTIFY
+    }
+    for op in [0x540eu32, 0x5412u32, 0x5423u32, 0x5437u32, 0xdeadbeefu32] {
+        data.put_u32_le(24, op)
+        assert evaluate(b, data)? == EPERM
+    }
+}

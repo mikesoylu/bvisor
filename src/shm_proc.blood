@@ -1,0 +1,115 @@
+namespace bvisor
+
+// Read limits from the private IPC namespace using the native
+// shminfo64 layout. Do not resolve a guest-provided sysctl path.
+fn shm_limit(offset: u64) -> Option<str> needs { Linux } {
+    let data = std.bytes.Bytes.zeroed(112)
+    let _ = Linux.shm_info(31, 0, 3, mut data.slice_mut(0, 112)) ?? { return .None }
+    .Some("${std.bytes.load_u64_le(data, offset)}\n")
+}
+
+@derive(Copy)
+enum IpcTable { Memory, Messages, Semaphores }
+
+struct IpcLayout {
+    path: str
+    header: str
+    uid: u64
+    pid: u64 = 0 // first of two PIDs, zero for the semaphore table
+}
+
+fn ipc_layout(kind: IpcTable) -> IpcLayout {
+    match kind {
+        .Memory => IpcLayout { path: "/proc/sysvipc/shm", uid: 7, pid: 4,
+            header: "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n" },
+        .Messages => IpcLayout { path: "/proc/sysvipc/msg", uid: 7, pid: 5,
+            header: "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n" },
+        .Semaphores => IpcLayout { path: "/proc/sysvipc/sem", uid: 4,
+            header: "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n" },
+    }
+}
+
+priv fn ipc_fields(row: str) -> Vec<str> {
+    let fields = Vec.new<str>()
+    for word in row.split(" ") { if !word.is_empty() { fields.push(word.clone()) } }
+    fields
+}
+
+priv fn ipc_credentials(fields: Vec<str>, start: u64, uid: u32, gid: u32) fails { Error } {
+    ensure(fields.len() >= start + 4 && number(fields[start])? == uid.to_u64() &&
+        number(fields[start + 1])? == gid.to_u64() && fields[start] == fields[start + 2] &&
+        fields[start + 1] == fields[start + 3], "unexpected IPC credentials")?
+}
+
+// The supervisor opens the proc table in the correct IPC namespace,
+// but uses a different PID namespace. Pin the requester's namespace,
+// including a nested exec. Controller reads use the container's init.
+priv fn ipc_reader(leader: i32, request: Option<Request>) -> i32 needs { Linux } fails { Error, std.os.Errno } {
+    if request is .Some(r) {
+        ensure(r.valid(), "stale IPC request")?
+        let ns = open("/proc/${r.tid}/ns/pid", CLOEXEC, 0)?
+        errdefer close(ns)
+        ensure(r.valid() && Linux.ioctl_arg(ns, 0x8004b708, r.tid.to_i32())? > 0, "missing IPC reader")?
+        return ns
+    }
+    guest_namespace(leader)?
+}
+
+priv fn ipc_guest_pid(ns: i32, text: str) -> i32 needs { Linux } fails { Error } {
+    let pid = id_number(text)?
+    if pid == 0 { return 0 }
+    // Dead tasks and processes in other containers are not visible.
+    std.num.max(Linux.ioctl_arg(ns, 0x8004b708, pid) ?? 0, 0)
+}
+
+fn ipc_table(kind: IpcTable, leader: i32, request: Option<Request>) -> str needs { Linux } fails { Error, std.os.Errno } {
+    let layout = ipc_layout(kind)
+    let ns = if layout.pid != 0 { ipc_reader(leader, request)? } else { -1 }
+    defer close(ns)
+    let data = bounded_proc_lines(layout.path, 1048576)?
+    let header = ipc_fields(layout.header.trim())
+    let uid = Linux.uid()
+    let gid = Linux.gid()
+    let out = layout.header.clone()
+    let first = true
+    for row in data.lines() {
+        if row.is_empty() { continue }
+        let fields = ipc_fields(row)
+        ensure(fields.len() == header.len(), "unexpected IPC columns")?
+        if first {
+            ensure(fields == header, "unexpected IPC header")?
+            first = false
+            continue
+        }
+        ipc_credentials(fields, layout.uid, uid, gid)?
+        for i in 0..fields.len() {
+            let value = fields[i]
+            if layout.pid != 0 && (i == layout.pid || i == layout.pid + 1) {
+                out.push("${ipc_guest_pid(ns, value)?}")
+            } else {
+                let _ = if i == 0 && value.starts_with("-") { number(value[1..value.len()])? } else { number(value)? }
+                out.push(value)
+            }
+            out.push(if i + 1 == fields.len() { "\n" } else { " " })
+        }
+    }
+    ensure(!first, "missing IPC header")?
+    out
+}
+
+test "private IPC tables recognize only the expected owner and PID columns" {
+    for kind in [IpcTable.Memory, IpcTable.Messages, IpcTable.Semaphores] {
+        let layout = ipc_layout(kind)
+        let names = ipc_fields(layout.header.trim())
+        let i = layout.uid
+        assert names[i] == "uid" && names[i + 1] == "gid" && names[i + 2] == "cuid" && names[i + 3] == "cgid"
+        let n = layout.pid
+        if n != 0 {
+            assert (names[n] == "cpid" && names[n + 1] == "lpid") || (names[n] == "lspid" && names[n + 1] == "lrpid")
+        } else { assert names[1] == "semid" }
+    }
+    ipc_credentials(ipc_fields("  15  25  15  25 "), 0, 15, 25)?
+    for data in ["15 25 15", "15 25 15 1", "1 25 1 25", "15 25 1 25", "15 1 15 1"] {
+        assert (try ipc_credentials(ipc_fields(data), 0, 15, 25)).is_err()
+    }
+}

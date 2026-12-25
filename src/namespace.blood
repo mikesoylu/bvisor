@@ -1,0 +1,537 @@
+namespace bvisor
+
+const BIND: u64 = 4096
+const NOSUID: u64 = 2
+const NODEV: u64 = 4
+const NOEXEC: u64 = 8
+const O_PATH: i32 = 0x200000
+const NOFOLLOW: i32 = 0x20000
+const DIRECTORY: i32 = 0x10000
+const CLOEXEC: i32 = 0x80000
+
+fn cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { std.os.Errno } {
+    std.ffi.CStr.from_str(s) ?? { fail std.os.Errno { code: 22 } }
+}
+
+fn mount(src: str, dest: str, kind: str, flags: u64, data: str) needs { Linux } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let _ = Linux.mount(cstr(src)?, cstr(dest)?, cstr(kind)?, flags, cstr(data)?)?
+    }
+}
+
+fn restrict_mount(path: str, flags: u64) needs { Linux } fails { std.os.Errno } {
+    // mount_setattr avoids losing lockdown flags inherited from the source.
+    provide { std.mem.Arena } {
+        let _ = Linux.attr(442, -100, cstr(path)?, 0, [flags, 0, 0, 0], 32)?
+    }
+}
+
+// Reopen the new top mount relative to its guest root. The original
+// target descriptor refers to the layer covered by mount(2). Resolving
+// "$root$path" in the supervisor would follow absolute links on the host.
+fn restrict_target(root: str, path: str, flags: u64, recursive: bool) needs { Linux } fails { std.os.Errno } {
+    target_attributes(root, path, flags, 0, recursive)?
+}
+
+fn target_attributes(root: str, path: str, flags: u64, clear: u64, recursive: bool) needs { Linux } fails { std.os.Errno } {
+    let base = open(root, O_PATH | DIRECTORY | NOFOLLOW, 0)?
+    defer close(base)
+    provide { std.mem.Arena } {
+        let fd = Linux.open_in(437, base.to_i64(), cstr(path)?, [0x280000, 0, 0x12], 24)?
+        defer close(fd.to_i32())
+        let at = if recursive { 0x9000i64 } else { 0x1000i64 }
+        let _ = Linux.attr(442, fd, c"", at, [flags, clear, 0, 0], 32)?
+    }
+}
+
+fn loopback() needs { Linux } fails { std.os.Errno } {
+    let fd = Linux.socket(2, CLOEXEC | 2, 0)?
+    defer close(fd)
+    let req = std.bytes.Bytes.zeroed(40)
+    req.put_u16_le(0, 0x6f6c)
+    let _ = Linux.ioctl(fd, 0x8913, mut req.slice_mut(0, 40))?
+    let flags = std.bytes.load_u16_le(req, 16)
+    req.put_u16_le(16, flags | 1)
+    let _ = Linux.ioctl(fd, 0x8914, mut req.slice_mut(0, 40))?
+}
+
+// The supervisor remains in its original PID namespace. Its children see
+// only the new PID namespace, and cannot signal or inspect the supervisor.
+fn isolate(c: Config) needs { Linux } fails { std.os.Errno } {
+    let uid = Linux.uid()
+    let gid = Linux.gid()
+    let _ = Linux.unshare(0x10000000)?
+    write_file("/proc/self/setgroups", "deny")?
+    write_file("/proc/self/uid_map", "${c.process.user.uid} $uid 1\n")?
+    write_file("/proc/self/gid_map", "${c.process.user.gid} $gid 1\n")?
+    // CLONE_NEWNS | NEWUTS | NEWIPC | NEWNET. Defer NEWPID until the
+    // filesystem worker has forked so only the workload is guest-visible.
+    let _ = Linux.unshare(0x4c020000)?
+    mount("none", "/", "", 0x44000, "")?
+    let _ = Linux.hostname(c.hostname)?
+    let _ = Linux.domain(c.domainname)?
+    let group = ping_group(c.linux.sysctl, c.process.user.gid) ?? { fail std.os.Errno { code: 22 } }
+    write_file("/proc/sys/net/ipv4/ping_group_range", group)?
+    configure_sysctls(c.linux.sysctl)?
+    loopback()?
+}
+
+// Native amd64 struct stat occupies 144 bytes. Use a fixed array for
+// each inspection, including descriptors borrowed for a single SQE.
+fn stat_words(fd: i32) -> [u64; 18] needs { Linux } fails { std.os.Errno } {
+    let data: [u64; 18] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let _ = Linux.fstat(fd, mut data)?
+    data
+}
+
+fn is_dir(fd: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    let data = stat_words(fd)?
+    (data[3] & 0xf000) == 0x4000
+}
+
+fn component(dir: i32, part: str, file: bool, create: u32) -> i32 needs { Linux } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let name = cstr(part)?
+        let flags = O_PATH | NOFOLLOW | CLOEXEC | (if file { 0 } else { DIRECTORY })
+        let fd = try { Linux.openat(dir, name, flags, 0)? } catch {
+            std.os.Errno { code: 2 } if create != 0 => {
+                if file {
+                    close(Linux.openat(dir, name, 0x800c1, 420)?)
+                } else {
+                    let _ = Linux.mkdirat(dir, name, create)?
+                }
+                Linux.openat(dir, name, flags, 0)?
+            },
+            _ => ?,
+        }
+        errdefer close(fd)
+        if file {
+            let stat = stat_words(fd)?
+            if (stat[3] & 0xf000) != 0x8000 { fail std.os.Errno { code: 22 } }
+        }
+        fd
+    }
+}
+
+// Resolve each component against a pinned directory. Never traverse a
+// bundle symlink while preparing mounts with host namespace descriptors.
+fn target(root: str, dest: str, file: bool) -> i32 needs { Linux } fails { std.os.Errno } {
+    if !absolute(dest) { fail std.os.Errno { code: 22 } }
+    let parts = std.path.normalize(dest).split("/")
+    let dir = open(root, O_PATH | DIRECTORY | NOFOLLOW, 0)?
+    errdefer close(dir)
+    for i in 0..parts.len() {
+        if parts[i].is_empty() || parts[i] == "." { continue }
+        let next = component(dir, parts[i], file && i + 1 == parts.len(), 493)?
+        close(dir)
+        dir = next
+    }
+    dir
+}
+
+fn device_tree(root: str, p: Platform) needs { Linux } fails { std.os.Errno } {
+    device_nodes(root, p)?
+    provide { std.mem.Arena } {
+        for i in 0..5 {
+            let names: Vec<str> = ["fd", "stdin", "stdout", "stderr", "ptmx"]
+            let paths: Vec<str> = ["/proc/self/fd", "/proc/self/fd/0", "/proc/self/fd/1", "/proc/self/fd/2", "pts/ptmx"]
+            let _ = Linux.symlink(cstr(paths[i])?, cstr("$root/dev/${names[i]}")?)?
+        }
+    }
+}
+
+fn projected_text(dir: i32, name: str, text: str) needs { Linux } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let fd = Linux.openat(dir, cstr(name)?, CLOEXEC | NOFOLLOW | 0xc1, 420)?
+        defer close(fd)
+        write_all(fd, text)?
+    }
+}
+
+fn projected_binary(path: str) -> bool {
+    let parent = std.path.parent(path) ?? { return false }
+    if parent != "/bin" && parent != "/usr/bin" { return false }
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1]
+    valid_id(name) && path == "$parent/$name"
+}
+
+// Some distributions route ordinary programs through /etc/alternatives.
+// Recreate selected links only when the command uses that exact indirection
+// and the target is a binary in an already projected directory.
+fn projected_commands(etc: i32) needs { Linux, std.sys.Fs } fails { std.os.Errno } {
+    let dir = component(etc, "alternatives", false, 493)?
+    defer close(dir)
+    for name in ["awk", "nawk", "which", "pager", "editor", "vi", "ex", "view", "cc", "c++", "c89", "c99", "yacc"] {
+        let target = "/etc/alternatives/$name"
+        if (std.sys.Fs.read_link("/usr/bin/$name") ?? "") != target { continue }
+        let path = std.sys.Fs.read_link(target) ?? { continue }
+        if !projected_binary(path) { continue }
+        provide { std.mem.Arena } {
+            let _ = Linux.symlinkat(cstr(path)?, dir, cstr(name)?)?
+        }
+    }
+}
+
+// A projected system root never bind-mounts the host's /etc. Give libc
+// local identity and name service configuration on private tmpfs.
+fn projected_etc(root: str, c: Config) needs { Linux, std.sys.Fs } fails { std.os.Errno } {
+    let dir = target(root, "/etc", false)?
+    defer close(dir)
+    let uid = c.process.user.uid
+    let gid = c.process.user.gid
+    let user = if uid == 0 { "root" } else { "guest" }
+    let group = if gid == 0 { "root" } else { "guest" }
+    projected_text(dir, "hostname", "${c.hostname}\n")?
+    projected_text(dir, "hosts", "127.0.0.1 localhost\n::1 localhost ip6-localhost\n127.0.1.1 ${c.hostname}\n")?
+    projected_text(dir, "passwd", "$user:x:$uid:$gid:$user:/:/bin/sh\n")?
+    projected_text(dir, "group", "$group:x:$gid:\n")?
+    projected_text(dir, "nsswitch.conf", "passwd: files\ngroup: files\nhosts: files dns\n")?
+    projected_text(dir, "resolv.conf", "")?
+    projected_commands(dir)?
+}
+
+test "projected alternatives must target one visible binary directory" {
+    assert projected_binary("/usr/bin/mawk")
+    assert projected_binary("/bin/nano")
+    assert projected_binary("/usr/bin/g++")
+    for path in ["", "relative", "/usr/bin/", "/usr/bin/..", "/usr/bin/../etc/tool", "/etc/other", "/proc/self/fd/5", "/usr/bin/sub/tool"] {
+        assert !projected_binary(path)
+    }
+}
+
+// Only an explicit directory or regular file may back a volume. Check
+// the pinned source, including mounts supplied through a symlink.
+fn check_volume(fd: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    let st = stat_words(fd)?
+    let kind = st[3] & 0xf000
+    if (kind != 0x8000 && kind != 0x4000) || kernel_filesystem(fs_type(fd)?) {
+        fail std.os.Errno { code: 1 }
+    }
+    if kind == 0x4000 {
+        let host = open("/", O_PATH | DIRECTORY, 0)?
+        defer close(host)
+        let base = stat_words(host)?
+        if st[0] == base[0] && st[1] == base[1] { fail std.os.Errno { code: 1 } }
+    }
+    kind == 0x8000
+}
+
+// All upper layers share one private tmpfs budget. Use the mount index
+// for storage names so guest paths are never interpolated into mount data.
+fn private_bind(root: str, o: Options, layer: str, index: u64, m: Mount, mut mounts: Map<str, PinnedMount>)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let path = std.path.normalize(m.destination)
+    ensure(!mounts.contains(path), "duplicate private mount at $path")?
+    let src = if m.source.starts_with("/") { m.source.clone() } else { std.path.join(o.bundle, m.source) }
+    let source = open(src, O_PATH, 0)?
+    defer close(source)
+    let file = check_volume(source)?
+    ensure(file || !m.options.contains("rbind"), "recursive directory binds cannot use a private overlay")?
+    let st = stat_words(source)?
+    let kind = if file { "file" } else { "volume" }
+    let image = volume_image(o, path, kind)?
+    let fd = target(root, path, file)?
+    defer close(fd)
+    let dest = "/proc/self/fd/$fd"
+    let storage = "$layer/volume-$index"
+    close(target(layer, "/volume-$index", false)?)
+    if !file {
+        let _ = overlay(dest, storage, source, image, false)?
+    } else {
+        // OverlayFS needs a directory. A single regular file uses a private
+        // copy on the same tmpfs, pinned through the bind operation.
+        close(target(storage, "/upper", false)?)
+        let data = "$storage/upper/value"
+        if image.is_empty() {
+            let input = open("/proc/self/fd/$source", 0x800, 0)?
+            defer close(input)
+            let mask = Linux.mask(0)
+            defer restore_umask(mask)
+            let out = open(data, 0xc1 | NOFOLLOW, (st[3] & 511).to_u32())?
+            defer close(out)
+            transfer(input, out, st[6])?
+        } else { restore_archive(image, "$storage/upper", false)? }
+        let value = open(data, O_PATH | NOFOLLOW, 0)?
+        defer close(value)
+        ensure((stat_words(value)?[3] & 0xf000) == 0x8000, "invalid private file image")?
+        mount("/proc/self/fd/$value", dest, "", BIND, "")?
+    }
+    let flags = m.flags()
+    target_attributes(root, path, NOSUID | NODEV | flags.set, flags.clear, false)?
+    let upper = open("$storage/upper", O_PATH | DIRECTORY | NOFOLLOW, 0)?
+    mounts.insert(path, PinnedMount { fd: upper, kind })
+}
+
+fn mount_one(root: str, bundle: str, m: Mount) needs { Linux } fails { std.os.Errno, Error } {
+    mount_for_platform(root, bundle, m, Platform {}, false, false)?
+}
+
+priv fn mount_for_platform(root: str, bundle: str, m: Mount, p: Platform, terminal: bool, restoring: bool)
+    needs { Linux } fails { std.os.Errno, Error } {
+    let kind = m.r#type
+    let dest = m.destination
+    let policy = m.flags()
+    let flags = NOSUID | NODEV | policy.mount
+    let data = Vec.new<str>()
+    for opt in m.options {
+        if opt.contains("=") || opt == "newinstance" { data.push(opt.clone()) }
+    }
+    if kind == "bind" {
+        let src = if m.source.starts_with("/") { m.source.clone() } else { std.path.join(bundle, m.source) }
+        let src_fd = open(src, O_PATH, 0)?
+        defer close(src_fd)
+        let fd = target(root, dest, check_volume(src_fd)?)?
+        defer close(fd)
+        let recursive = m.options.contains("rbind")
+        mount("/proc/self/fd/$src_fd", "/proc/self/fd/$fd", "", if recursive { BIND | 0x4000 } else { BIND }, "")?
+        target_attributes(root, dest, NOSUID | NODEV | policy.set, policy.clear, recursive)?
+        return
+    }
+    if kind == "dir" {
+        let mode = m.options[0].split("=")[1]
+        let permissions = read_oct(mode, 0, mode.len()) ?? { fail std.os.Errno { code: 22 } }
+        let path = std.path.normalize(dest)
+        let parent = std.path.parent(path) ?? { fail std.os.Errno { code: 22 } }
+        let d = target(root, parent, false)?
+        defer close(d)
+        let parts = path.split("/")
+        let last = parts[parts.len() - 1]
+        let old = Linux.mask(0)
+        defer restore_umask(old)
+        provide { std.mem.Arena } {
+            try { let _ = Linux.mkdirat(d, cstr(last)?, permissions.to_u32())? } catch {
+                std.os.Errno { code: 17 } => close(component(d, last, false, 0)?),
+                _ => ?,
+            }
+        }
+        return
+    }
+    let fd = target(root, dest, false)?
+    defer close(fd)
+    let dst = "/proc/self/fd/$fd"
+    if kind == "proc" || kind == "cgroup" || kind == "cgroup2" { return }
+    // Device and virtual system trees are populated before becoming read-only.
+    let staging = if m.read_only() { flags - 1 } else { flags }
+    let source = if m.source.is_empty() { kind.clone() } else { m.source.clone() }
+    if m.system_view() {
+        // Expose a small synthetic tree. Never mount the host device
+        // inventory, firmware attributes or global kernel tunables.
+        let options = if kind == "sysfs" { "mode=755,size=1m" } else { std.text.join(data, ",") }
+        mount(source, dst, "tmpfs", staging | NOEXEC, options)?
+    } else if kind == "devpts" {
+        if !data.contains("newinstance") { data.push("newinstance") }
+        let nodev = if m.options.contains("nodev") { NODEV } else { 0 }
+        mount(source, dst, kind, NOSUID | NOEXEC | nodev | policy.mount, std.text.join(data, ","))?
+    } else {
+        let devices = dest == "/dev" && kind == "tmpfs"
+        // Restore replaces the whole tmpfs. Re-copying the lower tree
+        // would bring back files deleted before the checkpoint.
+        let copy = kind == "tmpfs" && !restoring && m.options.contains("tmpcopyup")
+        mount(source, dst, kind, if devices || copy { staging } else { flags }, std.text.join(data, ","))?
+        if copy {
+            copy_tmpfs(root, dest, fd)?
+            if m.read_only() { restrict_target(root, dest, 1, false)? }
+        }
+        if devices {
+            device_tree(root, p)?
+            if terminal { bind_console(root, p.device_access)? }
+            if m.read_only() {
+                // Later mounts need existing targets once /dev is read-only.
+                for leaf in ["pts", "shm", "mqueue"] {
+                    close(target(root, "/dev/$leaf", false)?)
+                }
+                restrict_target(root, dest, 1, false)?
+            }
+        }
+    }
+}
+
+fn filesystem(root: str, o: Options, c: Config, mut mounts: Map<str, PinnedMount>, mut attrs: GuestAttrs)
+    needs { Linux, std.sys.Fs } fails { std.os.Errno, Error } {
+    let bundle = o.bundle
+    let dir = std.path.parent(root) ?? { fail Error { message: "missing state directory" } }
+    let empty = o.command == "sandboxexec" || (o.command == "bwrap" && o.wrap.root.is_empty())
+    let input = if o.directfs || empty || c.root.path == "/" { c.root.path.clone() } else { "$dir/published/r" }
+    let src = open(input, O_PATH | DIRECTORY, 0)?
+    defer close(src)
+    ensure(!kernel_filesystem(fs_type(src)?), "kernel filesystem cannot be used as a root")?
+    let host = open("/", O_PATH | DIRECTORY, 0)?
+    defer close(host)
+    let a = stat_words(src)?
+    let b = stat_words(host)?
+    let projected = a[0] == b[0] && a[1] == b[1]
+    ensure(empty || c.root.readonly || !projected, "refusing writable host root")?
+    let layer = "$dir/layer"
+    if o.overlay {
+        let volumes = o.overlay_all || o.command == "sandboxexec"
+        ensure((!empty && !projected) || (volumes && o.restore.is_empty()), "root overlay requires a bundle rootfs")?
+        let data = if o.overlay_bytes > 0 { "mode=700,size=${o.overlay_bytes}" } else { "mode=700" }
+        mount("tmpfs", layer, "tmpfs", NODEV | NOSUID, data)?
+    }
+    if empty {
+        mount("tmpfs", root, "tmpfs", NOSUID | NODEV, "mode=755")?
+    } else if o.overlay && !projected {
+        let imported = overlay(root, layer, src, o.restore, o.import_upper_tar)?
+        install_tar_attrs(mut attrs, root, imported)?
+    } else if projected {
+        // A recursive bind of / would import the host's proc, devices and
+        // runtime sockets. Build a separate tree of read-only system paths.
+        mount("tmpfs", root, "tmpfs", NOSUID | NODEV, "mode=755")?
+        projected_etc(root, c)?
+        for path in projected_dirs() {
+            let probe = open(path, O_PATH | DIRECTORY, 0) ?? -1
+            if probe < 0 { continue }
+            close(probe)
+            let source = if o.directfs { path.clone() } else { "$dir/published$path" }
+            mount_one(root, bundle, Mount { destination: path.clone(), r#type: "bind", source, options: ["ro"] })?
+        }
+        let private_tmp = true
+        for m in c.mounts { if std.path.normalize(m.destination) == "/tmp" { private_tmp = false } }
+        if private_tmp {
+            mount_one(root, bundle, Mount { destination: "/tmp", r#type: "tmpfs", options: ["mode=1777"] })?
+            pin_tmpfs(mut mounts, root, "/tmp", o)?
+        }
+    } else {
+        mount("/proc/self/fd/$src", root, "", BIND, "")?
+        // Missing mountpoints must never cause writes into a read-only
+        // bundle. Writable child mounts can still create their own nodes.
+        if c.root.readonly { restrict_mount(root, NOSUID | NODEV | 1)? }
+    }
+}
+
+// Stage up to the next procfs. Only the namespace init can mount it.
+// Keeping other mounts in the supervisor preserves ownership of pins,
+// archives and proxy verification, including on the restore path.
+fn mount_segment(root: str, o: Options, c: Config, cpu: CpuView, mut mounts: Map<str, PinnedMount>, mut devpts: Set<u64>, first: u64)
+    -> u64 needs { Linux } fails { std.os.Errno, Error } {
+    let dir = std.path.parent(root) ?? { fail Error { message: "missing state directory" } }
+    let layer = "$dir/layer"
+    for i in first..c.mounts.len() {
+        let m = c.mounts[i].clone()
+        terminal_options(mut m, c.linux.device_access, c.process.user.gid)?
+        let shared = o.shim_shm is .Some(slot) && slot == i
+        if shared {
+            m.source = "$dir/pod-shm"
+            m.options = if m.read_only() { ["bind", "ro", "noexec"] } else { ["bind", "rw", "noexec"] }
+        } else if !o.directfs && m.r#type == "bind" { m.source = "$dir/published/v$i" }
+        try {
+            if !shared && private_volume(o, m) { private_bind(root, o, layer, i, m, mut mounts)? }
+            else {
+                let restoring = tmpfs_mount(m) && o.restored.contains(std.path.normalize(m.destination))
+                mount_for_platform(root, o.bundle, m, c.linux, c.process.terminal, restoring)?
+                note_devpts(mut devpts, root, m)?
+            }
+            if m.system_view() { system_tree(root, cpu, c.annotations.lookup(PRODUCT_NAME) ?? "")? }
+        } catch {
+            std.os.Errno { code } => fail Error { message: "mount ${m.destination}: errno $code" },
+            _ => ?,
+        }
+        if tmpfs_mount(m) { pin_tmpfs(mut mounts, root, std.path.normalize(m.destination), o)? }
+        if m.r#type == "proc" && i + 1 < c.mounts.len() { return i + 1 }
+    }
+    restrict_mount(root, NOSUID | NODEV | (if c.root.readonly { 1 } else { 0 }))?
+    c.mounts.len()
+}
+
+// Only the first workload can mount the procfs for its new PID
+// namespace. Publish these mounts in the shared staging tree before
+// the worker and individual guest processes pivot into separate copies.
+fn setup_proc(root: str, c: Config, gate: i32, entries: u64, mut bindings: std.bytes.Bytes) needs { Linux } fails { std.os.Errno, Error } {
+    let parent = std.path.parent(root) ?? { fail std.os.Errno { code: 22 } }
+    mount("proc", "$parent/proc", "proc", 15, "")?
+    for i in 0..c.mounts.len() {
+        let m = c.mounts[i]
+        if m.r#type == "proc" {
+            let dst = target(root, "/proc", false)?
+            defer close(dst)
+            mount("proc", "/proc/self/fd/$dst", "proc", 15 | m.flags().mount, "subset=pid")?
+            if i + 1 < c.mounts.len() {
+                send(gate, "proc")?
+                bindings = recv_bindings(gate, entries)?
+            }
+        }
+    }
+    for path in c.linux.readonlyPaths { protect(root, path, false, c.linux.device_access)? }
+    for path in c.linux.maskedPaths { protect(root, path, true, c.linux.device_access)? }
+}
+
+fn enter_root(root: str, c: Config, worker: bool) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.unshare(0x20000)?
+    if !worker {
+        for m in c.mounts {
+            if m.r#type != "cgroup" && m.r#type != "cgroup2" { continue }
+            // The guest has already joined the leaf and unshared its
+            // cgroup namespace. No parent controllers are mounted here.
+            let dst = target(root, m.destination, false)?
+            defer close(dst)
+            mount("none", "/proc/self/fd/$dst", "cgroup2", 15 | m.flags().mount, "")?
+            for path in c.linux.maskedPaths {
+                if path == "/sys/fs/cgroup" || path.starts_with("/sys/fs/cgroup/") { protect(root, path, true, c.linux.device_access)? }
+            }
+        }
+    }
+    provide { std.mem.Arena } {
+        let _ = Linux.chdir(cstr(root)?)?
+        let _ = Linux.pivot(155, c".", c".")?
+        let _ = Linux.umount(c".", 2)?
+        let _ = Linux.chdir(c"/")?
+    }
+    // The staging tree is recursively private. Change only the guest's
+    // copy, after pivot and detach, to avoid joining a host peer group.
+    if !worker {
+        match c.linux.rootfsPropagation {
+            "shared" => mount("none", "/", "", 0x100000, "")?,
+            "unbindable" => mount("none", "/", "", 0x20000, "")?,
+            _ => {},
+        }
+        guest_mount_propagation(c.mounts)?
+    }
+}
+
+// Apply path restrictions after procfs is mounted and before any workload
+// starts. Missing paths need no mask. Reject unresolved magic links.
+fn protect(root: str, path: str, hide: bool, access: u32) needs { Linux } fails { std.os.Errno } {
+    let base = open(root, O_PATH | DIRECTORY, 0)?
+    defer close(base)
+    provide { std.mem.Arena } {
+        let fd = try {
+            Linux.open_in(437, base.to_i64(), cstr(path)?, [0x280000, 0, 0x12], 24)?.to_i32()
+        } catch {
+            std.os.Errno { code: 2 } | std.os.Errno { code: 20 } => return,
+            _ => ?,
+        }
+        defer close(fd)
+        let dst = "/proc/self/fd/$fd"
+        if hide {
+            if is_dir(fd)? {
+                mount("tmpfs", dst, "tmpfs", 15, "mode=000")?
+            } else {
+                mount("/dev/null", dst, "", BIND, "")?
+                if (access & 1) == 0 { restrict_target(root, path, NODEV, false)? }
+            }
+        } else {
+            mount(dst, dst, "", BIND | 0x4000, "")?
+            restrict_target(root, path, 1, true)?
+        }
+    }
+}
+
+// A new PID namespace needs its own proc mount. Leave the supervisor's
+// process view and the existing container's mount tree untouched.
+fn private_proc(root: str, c: Config) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.unshare(0x20000)?
+    for m in c.mounts {
+        if m.r#type != "proc" { continue }
+        let dst = target(root, "/proc", false)?
+        defer close(dst)
+        mount("proc", "/proc/self/fd/$dst", "proc", 15 | m.flags().mount, "subset=pid")?
+        for path in c.linux.readonlyPaths {
+            if path == "/proc" || path.starts_with("/proc/") { protect(root, path, false, c.linux.device_access)? }
+        }
+        for path in c.linux.maskedPaths {
+            if path == "/proc" || path.starts_with("/proc/") { protect(root, path, true, c.linux.device_access)? }
+        }
+        break
+    }
+}

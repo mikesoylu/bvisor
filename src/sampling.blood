@@ -1,0 +1,256 @@
+namespace bvisor
+
+struct MetricPlan {
+    names: str = ""
+    path: str = ""
+    rate: u64 = 1000
+    selected: Vec<u64> = []
+    live: bool = false
+    fd: i32 = -1
+}
+
+fn MetricPlan.validate(mut plan: MetricPlan, command: str) fails { Error } {
+    if plan.names.is_empty() && plan.path.is_empty() && plan.rate == 1000 { return }
+    let commands: Vec<str> = ["run", "create", "restore", "do", "bwrap", "sandboxexec"]
+    ensure(commands.contains(command), "profiling metrics require a launch command")?
+    ensure(!plan.names.is_empty() && !plan.path.is_empty(), "provide --profiling-metrics and --profiling-metrics-log")?
+    ensure(plan.rate > 0 && plan.rate <= 9223372036854775, "profiling rate must fit a positive nanosecond interval")?
+    let catalog = metrics()
+    for part in plan.names.split(",") {
+        let name = part.trim()
+        let index = for i in 0..catalog.len() {
+            if name == "/${catalog[i].name}" { break i }
+        } else { fail Error { message: "unknown profiling metric '$name', see metric-metadata" } }
+        ensure(!plan.selected.contains(index), "duplicate profiling metric '$name'")?
+        if catalog[index].live { plan.live = true }
+        plan.selected.push(index)
+    }
+    ensure(!plan.selected.is_empty(), "missing profiling metrics")?
+}
+
+@derive(std.Json, Copy)
+struct SamplingStats {
+    collection_rate_nanos: u64
+    cheap_start_nanos: u64 = 0
+    cheap_last_collection_nanos: u64 = 0
+    total_snapshots: u64 = 0
+    total_sleep_timing_error_nanos: u64 = 0
+    total_collection_timing_error_nanos: u64 = 0
+    num_backoff_sleeps: u64 = 0
+    total_backoff_sleep_nanos: u64 = 0
+}
+
+// Standard output may also carry guest text. Prefix and checksum each
+// line and the whole stream using the runsc lossy log convention.
+priv fn profile_adler(start: u64, text: str) -> u64 {
+    let a = start & 65535
+    let b = start >> 16
+    for ch in std.bytes.of_str(text) {
+        a = (a + ch.to_u64()) % 65521
+        b = (a + b) % 65521
+    }
+    (b << 16) | a
+}
+
+priv fn checksum_text(value: u64) -> str {
+    let digits = "0123456789abcdef"
+    let s = "0x"
+    let shift = 28u64
+    loop {
+        let digit = (value >> shift) & 15
+        if digit != 0 || shift == 0 || s.len() > 2 { s.push(digits[digit..digit + 1]) }
+        if shift == 0 { return s }
+        shift = shift - 4
+    }
+}
+
+@derive(Copy)
+struct SampleSink { lossy: bool, checksum: u64 = 1 }
+
+priv fn SampleSink.line(mut sink: SampleSink, line: str) needs { Linux } fails { std.os.Errno } {
+    if !sink.lossy {
+        write_all(1, "$line\n")?
+        return
+    }
+    let record = "$line\t${checksum_text(profile_adler(1, line))}\n"
+    sink.checksum = profile_adler(sink.checksum, record)
+    write_all(1, "\nGVISOR_METRICS\t$record")?
+}
+
+@derive(std.Json)
+struct ProfileColumn { name: str, prometheusName: str, description: str, cumulative: bool }
+
+priv fn SampleSink.header(mut sink: SampleSink, selected: Vec<u64>, start: u64)
+    needs { Linux } fails { std.os.Errno } {
+    let names = "Time (ns)"
+    let catalog = metrics()
+    for i in selected {
+        let m = catalog[i]
+        let column = ProfileColumn { name: "/${m.name}", prometheusName: "bvisor_${m.name}",
+            description: m.help.clone(), cumulative: m.counter }
+        sink.line("META\t${column.name}\t${std.json.encode(column)}")?
+        names.push("\t${column.name}")
+    }
+    sink.line("START_TIME\t$start")?
+    if sink.lossy { names.push("\tChecksum") }
+    sink.line(names)?
+}
+
+// The writer accepts one fixed-size packet per sample, containing
+// timestamps followed by exactly the selected unsigned counters.
+priv fn consume_samples(plan: MetricPlan) needs { Linux } fails { std.os.Errno } {
+    let sink = SampleSink { lossy: plan.path == "-" }
+    let stats = SamplingStats { collection_rate_nanos: plan.rate * 1000 }
+    let length = 32 + plan.selected.len() * 8
+    let row = std.bytes.Bytes.zeroed(length)
+    loop {
+        let n = Linux.recv(0, mut row.slice_mut(0, length), 0x20)?
+        if n == 0 { break }
+        if n.to_u64() != length { fail std.os.Errno { code: 71 } }
+        let before = std.bytes.load_u64_le(row, 8)
+        let after = std.bytes.load_u64_le(row, 16)
+        let planned = std.bytes.load_u64_le(row, 24)
+        if stats.total_snapshots == 0 {
+            sink.header(plan.selected, std.bytes.load_u64_le(row, 0))?
+            stats.cheap_start_nanos = before
+        }
+        if after < before || before < stats.cheap_start_nanos { fail std.os.Errno { code: 71 } }
+        stats.cheap_last_collection_nanos = planned
+        stats.total_snapshots = stats.total_snapshots + 1
+        let late = if before >= planned { before - planned } else { planned - before }
+        stats.total_sleep_timing_error_nanos = stats.total_sleep_timing_error_nanos.saturating_add(late)
+        stats.total_collection_timing_error_nanos = stats.total_collection_timing_error_nanos.saturating_add(after - before)
+        let line = "${before - stats.cheap_start_nanos + (after - before) / 2}"
+        for i in 0..plan.selected.len() { line.push("\t${std.bytes.load_u64_le(row, 32 + i * 8)}") }
+        sink.line(line)?
+    }
+    if stats.total_snapshots == 0 { return }
+    sink.line("STATS\t${std.json.encode(stats)}")?
+    if sink.lossy { write_all(1, "\nGVISOR_METRICS\tADLER32\t${checksum_text(sink.checksum)}\n")? }
+    else { let _ = Linux.sync_file(1)? }
+}
+
+// This process is forked before NEWPID. Only the supervisor's private
+// socket and the dedicated log or caller's stdout survive setup.
+priv fn sample_writer(plan: MetricPlan, channel: i32) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(15, c"rb-metrics".as_ptr(), 0, 0, 0)?
+    let _ = Linux.dup(channel, 0)?
+    let _ = Linux.dup(plan.fd, 1)?
+    let _ = Linux.close_range(2, 0xffffffff, 0)?
+    drop_privileges()?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let rules = Linux.landlock_new(444, [FILE_RIGHTS], 8, 0)?
+    let _ = Linux.landlock_enter(446, rules, 0)?
+    close(rules.to_i32())
+    confine_worker(.LogWriter)?
+    let _ = Linux.send(0, [1], 0x4000)?
+    let result = try { consume_samples(plan)?; 0u32 } catch {
+        std.os.Errno { code } => code.to_u32(),
+    }
+    let ack = std.bytes.Bytes.new()
+    ack.push_u32_le(result)
+    let _ = Linux.send(0, ack, 0x4000)?
+}
+
+struct Sampler {
+    timer: i32 = -1
+    writer: Broker = Broker { pid: -1, channel: -1 }
+    selected: Vec<u64> = []
+    live: bool = false
+    interval: u64 = 0
+    planned: u64 = 0
+    error: i32 = 0
+}
+
+fn start_sampler(plan: MetricPlan, mut routes: RouteDomain) -> Sampler needs { Linux } fails { std.os.Errno } {
+    if plan.fd < 0 { return Sampler {} }
+    let timer = Linux.timer_new(1, CLOEXEC | 0x800)?
+    errdefer close(timer)
+    let pair = socket_pair()?
+    // Hide both endpoints in the virtual socket tables. While both
+    // ends are pinned, fstat is enough and needs no diagnostic socket.
+    let pid = try {
+        let _ = routes.hidden.insert(stat_words(pair.0)?[1])
+        let _ = routes.hidden.insert(stat_words(pair.1)?[1])
+        Linux.fork()?
+    } catch {
+        std.os.Errno { code } => { close(pair.0); close(pair.1); fail std.os.Errno { code } },
+    }
+    if pid == 0 {
+        try { sample_writer(plan, pair.1)? } catch { std.os.Errno { code } => worker_exit(code) }
+        worker_exit(0)
+    }
+    close(pair.1)
+    let writer = Broker { pid, channel: pair.0 }
+    errdefer stop_broker(writer)
+    let reply: [u8; 1] = [0]
+    if !readable(pair.0, 5000) || Linux.recv(pair.0, mut reply, 0)? != 1 || reply[0] != 1 {
+        fail std.os.Errno { code: 5 }
+    }
+    Sampler { timer, writer, selected: plan.selected.clone(), live: plan.live, interval: plan.rate * 1000 }
+}
+
+priv fn Sampler.take(mut sampler: Sampler, k: Kernel, last: bool) needs { Linux } fails { std.os.Errno } {
+    let row = std.bytes.Bytes.with_capacity(32 + sampler.selected.len() * 8)
+    let initial = sampler.planned == 0
+    let epoch = if initial { ring_clock_now(0)? } else { 0u64 }
+    if initial && !last {
+        let sec = sampler.interval / 1000000000
+        let ns = sampler.interval % 1000000000
+        let _ = Linux.timer_set(sampler.timer, 0, [sec, ns, sec, ns], 0)?
+    }
+    if !initial && !last {
+        let ticks: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+        if Linux.read(sampler.timer, mut ticks)? != 8 { fail std.os.Errno { code: 5 } }
+        sampler.planned = sampler.planned + std.bytes.load_u64_le(ticks, 0) * sampler.interval
+    }
+    let before = ring_clock_now(1)?
+    if initial || last { sampler.planned = before }
+    let u = if sampler.live { sample_usage(k, .Metrics) } else { Usage {} }
+    if last { u.count = 0 }
+    let values = metric_values(k, u)
+    row.push_u64_le(epoch)
+    row.push_u64_le(before)
+    row.push_u64_le(ring_clock_now(1)?)
+    row.push_u64_le(sampler.planned)
+    for i in sampler.selected { row.push_u64_le(values[i]) }
+    if Linux.send(sampler.writer.channel, row, 0x4040)? != row.len().to_i64() {
+        fail std.os.Errno { code: 5 }
+    }
+}
+
+// Keep write failures local to profiling. Do not change the guest's
+// exit status and do not spin on an unreadable or overrun timer.
+fn Sampler.collect(mut sampler: Sampler, k: Kernel, last: bool) needs { Linux } {
+    if sampler.error != 0 { return }
+    try { sampler.take(k, last)? } catch {
+        std.os.Errno { code } => sampler.error = code,
+    }
+}
+
+fn Sampler.finish(mut sampler: Sampler, k: Kernel) -> i32 needs { Linux } {
+    if sampler.planned != 0 { sampler.collect(k, true) }
+    let channel = sampler.writer.channel
+    let _ = Linux.shutdown(channel, 1)
+    if !readable(channel, 1000) { return 110 }
+    let buf: [u8; 4] = [0, 0, 0, 0]
+    if (Linux.recv(channel, mut buf, 0x40) ?? -1) != 4 { return 5 }
+    let error = std.bytes.load_u32_le(buf, 0).to_i32()
+    if error != 0 { error } else { sampler.error }
+}
+
+test "profile logs use runsc checksums and preserve requested column order" {
+    assert checksum_text(profile_adler(1, "Wikipedia")) == "0x11e60398"
+    assert profile_adler(profile_adler(1, "Wiki"), "pedia") == profile_adler(1, "Wikipedia")
+    let o = options(["--profiling-metrics=/socket_requests_total, /tasks", "--profiling-metrics-log", "-",
+        "--profiling-metrics-rate-us", "1750", "run", "test"], "/runtime")?
+    assert o.sampling.live && o.sampling.selected == [4u64, 0] && o.sampling.rate == 1750
+    for name in ["", "tasks", "/tasks,", "/absent", "/tasks,/tasks", "/tasks,,/memory_bytes"] {
+        let invalid = try options(["--profiling-metrics=$name", "--profiling-metrics-log", "-", "run", "test"], "/runtime")
+        assert invalid.is_err()
+    }
+    assert (try options(["--profiling-metrics=/tasks", "run", "test"], "/runtime")).is_err()
+    assert (try options(["--profiling-metrics-rate-us=0", "--profiling-metrics=/tasks",
+        "--profiling-metrics-log=out", "run", "test"], "/runtime")).is_err()
+}

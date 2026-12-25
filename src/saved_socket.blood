@@ -1,0 +1,438 @@
+namespace bvisor
+
+// The descriptor image also has a 64 MiB aggregate budget. PAIR_BUFFER
+// and MAX_PACKETS are the original limits used to select older formats.
+// The packet reader also uses PAIR_BUFFER for one IP datagram.
+const SOCKET_QUEUE_LIMIT: u64 = 262144
+const SOCKET_QUEUE_MESSAGES: u64 = 256
+
+@derive(Copy)
+struct UnixQueueSizes {
+    bytes: u64 = 0
+    largest: u64 = 0
+    most: u64 = 0
+}
+
+fn unix_queue_sizes(entries: Vec<FileImage>) -> UnixQueueSizes fails { Error } {
+    let sizes = UnixQueueSizes {}
+    let named = 0u64
+    for f in entries {
+        let count = if f.socket is .Some(end) { end.packets.len() }
+            else if f.unix.is_some() && !f.datagrams.is_empty() {
+                named = named + 1
+                f.datagrams.len()
+            } else { continue }
+        sizes.bytes = sizes.bytes + f.bytes
+        sizes.largest = std.num.max(sizes.largest, f.bytes)
+        sizes.most = std.num.max(sizes.most, count)
+    }
+    // A named sender can have more data outstanding than any single
+    // receiver. Account for that when selecting the minimum image version.
+    if named > 1 {
+        for output in unix_outputs(entries)? {
+            sizes.largest = std.num.max(sizes.largest, output.bytes)
+            sizes.most = std.num.max(sizes.most, output.sizes.len())
+        }
+    }
+    sizes
+}
+
+// Unix queues are charged to the sender. The guest may have reduced
+// SO_SNDBUF after writing. A staging socket can request bounded room
+// with ordinary SO_SNDBUF, subject to the local kernel ceiling. A short
+// nonblocking send or a different packet charge still fails replay.
+fn stage_unix_output(fd: i32, large: bool) -> u32 needs { Linux } fails { std.os.Errno } {
+    if !large { return 0 }
+    let before = socket_setting(fd, 7)?[0]
+    if before.to_u64() >= SOCKET_QUEUE_LIMIT * 2 { return 0 }
+    let _ = Linux.set_sock_int(54, fd.to_i64(), 1, 7, [SOCKET_QUEUE_LIMIT.to_i32()], 4)?
+    before
+}
+
+// Both ends of an AF_UNIX connection must be in the stopped task tree.
+// The kernel identifies each socket by inode and SO_COOKIE. A peer
+// reference in the image is a socket inode, never a host file descriptor.
+const PAIR_BUFFER: u64 = 65536
+
+@derive(std.Json)
+struct SocketEnd {
+    passcred: bool = false
+    tuning: UnixTuning = UnixTuning {}
+    server: Vec<u8> = []
+    client: Vec<u8> = []
+    client_node: Option<UnixNode> = .None
+    peer: u64
+    closed: u8
+    kind: u8 = 1
+    packets: Vec<u32> = []
+}
+
+fn pair_type(kind: u8) -> bool { kind == 1 || kind == 2 || kind == 5 }
+
+struct UnixRecord {
+    pending: Vec<u64> = []
+    waiting: bool = false
+    kind: u8
+    state: u8
+    vfs_device: u64 = 0
+    vfs_inode: u64 = 0
+    name: Vec<u8> = []
+    peer: u64 = 0
+    queued: u64 = 0
+    send: u32 = 0
+    closed: u8 = 255
+}
+
+fn unix_record(data: [u8], inode: u64, cookie: u64) -> UnixRecord fails { Error } {
+    ensure(data.len() >= 32 && data.len() <= 512 && std.bytes.load_u32_le(data, 0).to_u64() == data.len() &&
+        std.bytes.load_u16_le(data, 4) == 20 && std.bytes.load_u32_le(data, 8) == 1 &&
+        data[16] == 1 && pair_type(data[17]) && std.bytes.load_u32_le(data, 20).to_u64() == inode &&
+        std.bytes.load_u64_le(data, 24) == cookie, "invalid Unix socket status")?
+    let status = UnixRecord { kind: data[17], state: data[18] }
+    let pos = 32u64
+    let queue = false
+    let icons = false
+    while pos < data.len() {
+        ensure(data.len() - pos >= 4, "truncated Unix socket attribute")?
+        let len = std.bytes.load_u16_le(data, pos).to_u64()
+        let field = std.bytes.load_u16_le(data, pos + 2)
+        let step = (len + 3) & 0xfffffffc
+        ensure(len >= 4 && step <= data.len() - pos, "invalid Unix socket attribute length")?
+        match field {
+            0 if len >= 5 && len <= 112 && status.name.is_empty() => {
+                for b in data[pos + 4..pos + len] { status.name.push(b) }
+            },
+            1 if len == 12 && status.vfs_inode == 0 => {
+                status.vfs_inode = std.bytes.load_u32_le(data, pos + 4).to_u64()
+                status.vfs_device = std.bytes.load_u32_le(data, pos + 8).to_u64()
+                ensure(status.vfs_inode != 0, "invalid Unix socket node identity")?
+            },
+            2 if len == 8 && status.peer == 0 && !status.waiting => {
+                status.peer = std.bytes.load_u32_le(data, pos + 4).to_u64()
+                status.waiting = status.peer == 0 && status.state == 1 && status.kind != 2
+                ensure(status.waiting || (status.peer > 0 && (status.peer != inode || status.kind == 2)),
+                    "invalid Unix socket peer")?
+            },
+            3 if status.state == 10 && !icons && len % 4 == 0 && len <= 4 + UNIX_PENDING * 4 => {
+                icons = true
+                for i in 1..(len / 4) {
+                    let client = std.bytes.load_u32_le(data, pos + 4 * i).to_u64()
+                    ensure(client != 0 && client != inode, "closed Unix client in accept queue")?
+                    status.pending.push(client)
+                }
+            },
+            4 if len == 12 && !queue => {
+                queue = true
+                status.queued = std.bytes.load_u32_le(data, pos + 4).to_u64()
+                status.send = std.bytes.load_u32_le(data, pos + 8)
+            },
+            6 if len == 5 && status.closed == 255 => status.closed = data[pos + 4],
+            _ => fail Error { message: "unexpected Unix socket attribute" },
+        }
+        pos = pos + step
+    }
+    ensure(queue && status.closed <= 3, "missing Unix socket diagnostics")?
+    if status.state == 10 {
+        ensure(icons && status.queued == status.pending.len(), "inconsistent Unix accept queue")?
+    }
+    ensure((status.vfs_inode != 0) == (!status.name.is_empty() && status.name[0] != 0),
+        "inconsistent Unix socket path")?
+    status
+}
+
+fn paired_status(status: UnixRecord) -> (SocketEnd, u64) fails { Error } {
+    ensure(status.state == 1 && (status.name.is_empty() || status.kind != 2) && status.peer > 0 &&
+        status.queued <= SOCKET_QUEUE_LIMIT, "invalid Unix peer or queue exceeds 256 KiB")?
+    (SocketEnd { peer: status.peer, closed: status.closed, kind: status.kind, server: status.name.clone() }, status.queued)
+}
+
+priv fn unix_status(data: [u8], inode: u64, cookie: u64) -> (SocketEnd, u64) fails { Error } {
+    paired_status(unix_record(data, inode, cookie)?)?
+}
+
+fn query_unix(fd: i32, inode: u64) -> (SocketEnd, u64) needs { Linux } fails { Error, std.os.Errno } {
+    paired_status(inspect_unix(fd, inode)?)?
+}
+
+// One exact SOCK_DIAG_BY_FAMILY request in the sandbox network namespace.
+// No table dump, guest-specified netlink attributes or socket operations.
+fn inspect_unix(fd: i32, inode: u64) -> UnixRecord needs { Linux } fails { Error, std.os.Errno } {
+    ensure(inode > 0 && inode <= 0xffffffff, "invalid Unix socket inode")?
+    let words: Vec<u32> = [0, 0]
+    let len: Vec<u32> = [8]
+    let _ = Linux.peer(fd, 1, 57, mut words, mut len)?
+    ensure(len[0] == 8, "missing Unix socket cookie")?
+    let cookie = words[0].to_u64() | (words[1].to_u64() << 32)
+    let channel = Linux.socket(16, 3 | CLOEXEC | 0x800, 4)?
+    defer close(channel)
+    let addr = std.bytes.Bytes.zeroed(12)
+    addr.put_u16_le(0, 16)
+    let _ = Linux.connect(channel, addr, 12)?
+    let msg = std.bytes.Bytes.zeroed(40)
+    msg.put_u32_le(0, 40)
+    msg.put_u16_le(4, 20)
+    msg.put_u16_le(6, 1)
+    msg.put_u32_le(8, 1)
+    msg.set(16, 1)
+    msg.put_u32_le(20, 0xffffffff)
+    msg.put_u32_le(24, inode.to_u32())
+    msg.put_u32_le(28, 31) // NAME, VFS, PEER, ICONS and RQLEN
+    msg.put_u64_le(32, cookie)
+    ensure(Linux.send(channel, msg, 0)? == 40 && readable(channel, 250), "Unix socket query failed")?
+    let response = std.bytes.Bytes.zeroed(512)
+    let n = Linux.recv(channel, mut response.slice_mut(0, 512), 0x20)?
+    ensure(n <= 512, "oversized Unix socket query response")?
+    unix_record(response.view_range(0, n.to_u64()), inode, cookie)?
+}
+
+fn socket_setting(fd: i32, name: i32) -> Vec<u32> needs { Linux } fails { std.os.Errno } {
+    socket_option(fd, 1, name)?
+}
+
+fn socket_option(fd: i32, level: i32, name: i32) -> Vec<u32> needs { Linux } fails { std.os.Errno } {
+    let data: Vec<u32> = [0, 0, 0, 0]
+    let size: Vec<u32> = [16]
+    let _ = Linux.peer(fd, level, name, mut data, mut size)?
+    data.push(size[0])
+    data
+}
+
+fn check_socket(fd: i32, t: Task, reference: i32) -> u8 needs { Linux } fails { Error, std.os.Errno } {
+    let kind = socket_setting(fd, 3)?[0]
+    ensure(socket_setting(fd, 39)?[0] == 1 && kind <= 255 && pair_type(kind.to_u8()),
+        "only Unix socket pairs can be checkpointed")?
+    let credentials = socket_setting(fd, 17)?
+    ensure(credentials[4] == 12 && credentials[0] == t.pid.to_u32() &&
+        credentials[1] == Linux.uid() && credentials[2] == Linux.gid(), "external Unix socket peer")?
+    // Credentials and stream peek offsets have their own checks.
+    ensure(net_cookie(fd)? == net_cookie(reference)?, "external Unix socket namespace")?
+    for key in [10i32, 15, 19, 34, 76] {
+        ensure(socket_setting(fd, key)? == socket_setting(reference, key)?, "modified Unix socket option $key")?
+    }
+    let poll: Vec<u64> = [fd.to_u64() | (2u64 << 32)]
+    let _ = Linux.poll(mut poll, 1, 0)?
+    ensure(((poll[0] >> 48) & 0x2a) == 0, "unsupported urgent data or socket error")?
+    kind.to_u8()
+}
+
+fn capture_socket(mut f: FileImage, info: str, t: Task, leader: Task, routes: RouteDomain, root: i32,
+    layers: Map<str, Layer>, mut detached: DetachedStreams, mut buffers: std.bytes.Bytes)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let fd = Linux.get_task_fd(438, t.pidfd.to_i64(), f.fd.to_i64(), 0)?.to_i32()
+    defer close(fd)
+    let family = socket_setting(fd, 39)?[0]
+    if family == 2 || family == 10 {
+        f.kind = "inet"
+        if f.alias < 0 { f.inet = .Some(capture_inet(fd, family, f.inode, mut detached)?) }
+        return
+    }
+    if capture_route(mut f, info, fd, routes, mut buffers)? { return }
+    ensure(family == 1, "unsupported socket family")?
+    let status = inspect_unix(fd, f.inode)?
+    f.kind = if status.state == 1 && !status.waiting && (status.name.is_empty() || status.kind != 2) {
+        "socketpair"
+    } else { "unix" }
+    if f.alias >= 0 { return }
+    ensure(descriptor_info(info, "scm_fds:")? == "0", "Unix socket contains descriptor transfers")?
+    if f.kind == "unix" { f.unix = .Some(capture_unix_endpoint(fd, status, leader, root, layers)?); return }
+    // An endpoint can have moved to a descendant. Both peers must still
+    // report the namespace init as their creator, just as after restore.
+    ensure(pair_type(status.kind), "unsupported Unix socket type")?
+    let reference = Linux.socket(1, status.kind.to_i32() | CLOEXEC, 0)?
+    defer close(reference)
+    let kind = check_socket(fd, leader, reference)?
+    let result = paired_status(status)?
+    result.0.passcred = socket_setting(fd, 16)?[0] != 0
+    if result.0.passcred {
+        // Even a zero-length datagram can carry credentials. Never
+        // peek such a record or try to recreate the original sender.
+        let poll = [fd.to_u64() | (1u64 << 32)]
+        ensure(status.closed == 0 && status.queued == 0 && status.send == 0 && Linux.poll(mut poll, 1, 0)? == 0,
+            "Unix credential delivery needs an idle socket pair")?
+    }
+    result.0.tuning = unix_tuning(fd, reference, true)?
+    // Resolve both endpoints against the live mount. Once every file
+    // has been inspected we can distinguish the listener from a bound
+    // client and discard the redundant listener node.
+    if status.vfs_inode != 0 { result.0.client_node = .Some(capture_unix_node(status, root, layers)?) }
+    ensure(result.0.kind == kind, "inconsistent Unix socket type")?
+    let offset = result.0.tuning.peek_offset
+    f.socket = .Some(result.0)
+    // Packet reads use SO_PEEK_OFF. Wait until both endpoints and their
+    // identities have been checked before touching the peek position.
+    if kind != 1 { return }
+    f.bytes = result.1
+    if f.bytes == 0 { return }
+    ensure(f.bytes <= MAX_FD_BYTES - buffers.len(), "descriptor payloads exceed 64 MiB")?
+    let data = checked_alloc(f.bytes)?
+    defer Linux.free(data)
+    let io = iov(data, f.bytes)?
+    defer Linux.free(io)
+    // MSG_PEEK | MSG_DONTWAIT with no control buffer. Reject short reads,
+    // truncation and ancillary data. Never consume the source queue.
+    let hdr: Vec<u64> = [0, 0, io, 1, 0, 0, 0]
+    if offset != -1 { set_peek_offset(fd, -1)? }
+    errdefer { if offset != -1 { let _ = Linux.set_sock_int(54, fd.to_i64(), 1, 42, [offset], 4) ?? -1 } }
+    let n = Linux.recvmsg(fd, mut hdr, 0x42)?
+    restore_peek_offset(fd, offset)?
+    ensure(n.to_u64() == f.bytes && hdr[6] == 0, "cannot capture Unix stream queue")?
+    let start = buffers.len()
+    buffers.resize(start + f.bytes, 0)
+    let _ = Linux.get(mut buffers.slice_mut(start, start + f.bytes), data, f.bytes)
+}
+
+// Only streams and sequenced packets propagate a local read shutdown
+// to the peer's write side and vice versa. Datagram ends are independent.
+priv fn matching_shutdown(end: SocketEnd, mate: SocketEnd) -> bool {
+    end.closed <= 3 && mate.closed <= 3 &&
+        (end.kind == 2 || mate.closed == ((end.closed >> 1) | ((end.closed & 1) << 1)))
+}
+
+// Require a unique reciprocal pair. This also rules out reusing
+// a single endpoint for several restored pairs.
+fn unix_peer(f: FileImage, entries: Vec<FileImage>) -> u64 fails { Error } {
+    let .Some(end) = f.socket else { fail Error { message: "missing socket endpoint" } }
+    validate_packets(end, f.bytes)?
+    end.tuning.validate(true)?
+    ensure(end.kind == 1 || end.tuning.peek_offset == -1, "unexpected packet peek position")?
+    if !end.server.is_empty() { let _ = unix_listener(end, entries)? }
+    validate_unix_client(end, entries, f.fd)?
+    ensure(end.closed <= 3 && end.peer != f.inode && end.peer != 0 && end.peer <= 0xffffffff &&
+        f.inode > 0 && f.inode <= 0xffffffff, "invalid socket endpoint")?
+    let index = entries.len()
+    for i in 0..entries.len() {
+        let p = entries[i]
+        if p.alias >= 0 || p.kind != "socketpair" || p.fd == f.fd { continue }
+        ensure(p.inode != f.inode, "duplicate Unix endpoint")?
+        if p.inode != end.peer { continue }
+        let .Some(mate) = p.socket else { fail Error { message: "missing socket peer" } }
+        if end.passcred || mate.passcred {
+            ensure(end.closed == 0 && mate.closed == 0 && f.bytes == 0 && p.bytes == 0 &&
+                end.packets.is_empty() && mate.packets.is_empty(), "Unix credential delivery needs empty open peers")?
+        }
+        ensure(index == entries.len() && p.device == f.device && mate.peer == f.inode && end.kind == mate.kind &&
+            (end.server.is_empty() || mate.server.is_empty()) &&
+            (end.client.is_empty() || !mate.server.is_empty()) &&
+            matching_shutdown(end, mate), "inconsistent socket pair")?
+        index = i
+    }
+    ensure(index < entries.len(), "missing Unix socket peer")?
+    index
+}
+
+fn replay_socket(fd: i32, data: [u8], receiver: SocketEnd) needs { Linux } fails { Error, std.os.Errno } {
+    let before = stage_unix_output(fd, data.len() > PAIR_BUFFER || receiver.packets.len() > MAX_PACKETS)?
+    if receiver.kind != 1 {
+        replay_packets(fd, data, receiver)?
+    } else if !data.is_empty() {
+        ensure(Linux.send(fd, data, 0x4040)?.to_u64() == data.len(), "cannot restore Unix stream queue")?
+    }
+    if before != 0 { socket_buf(fd, 7, before)? }
+}
+
+priv fn restore_pair_shutdown(fd: i32, end: SocketEnd) needs { Linux } fails { Error } {
+    if end.kind == 2 && end.closed != 0 {
+        ensure(Linux.shutdown(fd, end.closed.to_i32() - 1) == 0, "cannot restore Unix datagram shutdown")?
+    } else if (end.closed & 2) != 0 {
+        ensure(Linux.shutdown(fd, 1) == 0, "cannot restore Unix write shutdown")?
+    }
+}
+
+fn restore_socket_pair(a: FileImage, b: FileImage, a_data: [u8], b_data: [u8], entries: Vec<FileImage>, floor: i32)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let .Some(first) = a.socket else { fail Error { message: "missing Unix socket" } }
+    let .Some(second) = b.socket else { fail Error { message: "missing Unix socket" } }
+    let tmp = if !first.server.is_empty() { connect_unix_pair(first, second, b.unix_device, entries, true)? }
+        else if !second.server.is_empty() { connect_unix_pair(second, first, a.unix_device, entries, false)? }
+        else {
+            let fds: Vec<i32> = [0, 0]
+            let _ = Linux.pair(1, first.kind.to_i32() | CLOEXEC, 0, mut fds)?
+            fds
+        }
+    errdefer close_all(tmp)
+    // A's saved queue contains bytes sent by B, and vice versa.
+    replay_socket(tmp[0], b_data, second)?
+    replay_socket(tmp[1], a_data, first)?
+    // A pair can shrink its send buffers after queuing the data.
+    restore_unix_tuning(tmp[0], first.tuning)?
+    restore_unix_tuning(tmp[1], second.tuning)?
+    if first.passcred { enable_credentials(tmp[0])? }
+    if second.passcred { enable_credentials(tmp[1])? }
+    restore_pair_shutdown(tmp[0], first)?
+    restore_pair_shutdown(tmp[1], second)?
+    let left = Linux.fcntl(tmp[0], 1030, floor)?
+    defer close(left)
+    let right = Linux.fcntl(tmp[1], 1030, floor)?
+    defer close(right)
+    close_all(tmp)
+    tmp.clear()
+    let _ = Linux.dup(left, a.fd)?
+    let _ = Linux.dup(right, b.fd)?
+}
+
+fn restore_socket_pairs(task: TaskImage, data: [u8]) needs { Linux } fails { Error, std.os.Errno } {
+    if task.entries.is_empty() { return }
+    let floor = task.entries[task.entries.len() - 1].fd + 1
+    let start = 0u64
+    for i in 0..task.entries.len() {
+        let f = task.entries[i]
+        if f.kind == "socketpair" && f.alias < 0 {
+            let j = unix_peer(f, task.entries)?
+            if j > i {
+                let other = start
+                for k in i..j { other = other + task.entries[k].bytes }
+                let p = task.entries[j]
+                restore_socket_pair(f, p, data[start..start + f.bytes], data[other..other + p.bytes], task.entries, floor)?
+            }
+        }
+        start = start + f.bytes
+    }
+}
+
+priv fn enable_credentials(fd: i32) needs { Linux } fails { Error, std.os.Errno } {
+    let _ = Linux.set_sock_int(54, fd.to_i64(), 1, 16, [1], 4)?
+    ensure(socket_setting(fd, 16)?[0] == 1, "cannot restore Unix credential delivery")?
+}
+
+fn credential_receivers(entries: Vec<FileImage>) -> u64 {
+    let count = 0u64
+    for f in entries { if f.socket is .Some(end) && end.passcred { count = count + 1 } }
+    count
+}
+
+test "Unix packet shutdown propagates only on sequenced pairs" {
+    let a = SocketEnd { peer: 1, kind: 5, closed: 1 }
+    let b = SocketEnd { peer: 2, kind: 5, closed: 2 }
+    assert matching_shutdown(a, b) && matching_shutdown(b, a)
+    b.closed = 1
+    assert !matching_shutdown(a, b)
+    a.kind = 2
+    b.kind = 2
+    assert matching_shutdown(a, b)
+    b.closed = 4
+    assert !matching_shutdown(a, b)
+}
+
+test "Unix stream diagnostics require the pinned cookie and complete attributes" {
+    let data = std.bytes.Bytes.zeroed(60)
+    data.put_u32_le(0, 60)
+    data.put_u16_le(4, 20)
+    data.put_u32_le(8, 1)
+    data.put_u32_le(16, 0x10101)
+    data.put_u32_le(20, 128)
+    data.put_u64_le(24, 0x123456789abcdef0)
+    data.put_u32_le(32, 0x20008)
+    data.put_u32_le(36, 254)
+    data.put_u32_le(40, 0x4000c)
+    data.put_u32_le(44, 1234)
+    data.put_u32_le(52, 0x60005)
+    data.set(56, 1)
+    let result = unix_status(data, 128, 0x123456789abcdef0)?
+    assert result.0.peer == 254 && result.0.closed == 1 && result.1 == 1234
+    assert (try unix_status(data, 128, 0)).is_err()
+    assert (try unix_status(data, 127, 0x123456789abcdef0)).is_err()
+    for size in [0u16, 3, 6, 12, 65535] {
+        data.put_u16_le(52, size)
+        assert (try unix_status(data, 128, 0x123456789abcdef0)).is_err()
+    }
+}

@@ -1,0 +1,112 @@
+namespace bvisor
+
+// Probe the supervisor over one private SOCK_SEQPACKET channel. Keep
+// at most one request in flight. A busy guest, an idle container and
+// a paused guest all leave the supervisor able to answer the poll.
+fn watchdog_timeout(value: str) -> i32 fails { Error } {
+    let nanos = control_duration(value)?
+    ensure(nanos >= 1000000000 && nanos <= 3600000000000, "watchdog timeout must be between 1s and 1h")?
+    ((nanos + 999999) / 1000000).to_i32()
+}
+
+priv fn watchdog_wait(ms: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    let fds: [u64; 1] = [watch(0)]
+    Linux.poll(mut fds, 1, ms)? > 0
+}
+
+@derive(std.Json)
+struct WatchdogEvent {
+    time: str
+    container: str
+    event: str = "watchdog"
+    action: str
+    phase: str
+    timeout_ms: i32
+}
+
+priv fn watchdog_message(id: str, action: str, ms: i32, phase: str) needs { Linux, std.sys.Clock } {
+    let time = std.time.format_rfc3339(std.sys.Clock.wall())
+    let event = WatchdogEvent { time, container: id.clone(), action: action.clone(), phase: phase.clone(), timeout_ms: ms }
+    print(1, "${std.json.encode(event)}\n")
+}
+
+priv fn watchdog_loop(id: str, plan: Diagnostics) needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let one: [u8; 1] = [0]
+    if Linux.send(0, [1], 0x4000)? != 1 { return }
+    // Do not apply a runtime panic deadline to restore, hooks or mount
+    // setup. Slow startup gets a warning, repeated once per minute.
+    let startup = 30000i32
+    while !watchdog_wait(startup)? {
+        watchdog_message(id, "log", 30000, "startup")
+        startup = 60000
+    }
+    if Linux.recv(0, mut one, 0x20)? != 1 || one[0] != 1 { return }
+    let interval = std.num.min(plan.timeout_ms / 4, 5000)
+    while true {
+        if watchdog_wait(interval)? { return }
+        if Linux.send(0, [2], 0x4000)? != 1 { return }
+        let timeout = plan.timeout_ms
+        while !watchdog_wait(timeout)? {
+            watchdog_message(id, plan.watchdog, plan.timeout_ms, "running")
+            if plan.watchdog == "panic" {
+                // Only fd 2 is accepted by the panic worker's filter.
+                // It was pinned before fork and cannot be retargeted.
+                let _ = Linux.signal_fd(424, 2, 9, 0, 0)?
+                return
+            }
+            timeout = 60000
+        }
+        if Linux.recv(0, mut one, 0x20)? != 1 || one[0] != 2 { return }
+    }
+}
+
+priv fn watchdog_worker(id: str, plan: Diagnostics, channel: i32, parent: i32)
+    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(15, c"rb-watchdog".as_ptr(), 0, 0, 0)?
+    let _ = Linux.dup(channel, 0)?
+    let _ = Linux.dup(plan.fd, 1)?
+    if parent >= 0 { let _ = Linux.dup(parent, 2)? } else { close(2) }
+    let _ = Linux.close_range(3, 0xffffffff, 0)?
+    drop_privileges()?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let rules = Linux.landlock_new(444, [FILE_RIGHTS], 8, 0)?
+    let _ = Linux.landlock_enter(446, rules, 0)?
+    close(rules.to_i32())
+    confine_worker(if parent >= 0 { .PanicWatchdog } else { .LogWatchdog })?
+    watchdog_loop(id, plan)?
+}
+
+fn start_watchdog(id: str, plan: Diagnostics) -> Broker needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    if plan.watchdog.is_empty() { return Broker { pid: -1, channel: -1 } }
+    let pin = if plan.watchdog == "panic" { Linux.pidfd(434, Linux.pid().to_i64(), 0)?.to_i32() } else { -1 }
+    defer close(pin)
+    let pair = socket_pair()?
+    errdefer close(pair.0)
+    defer close(pair.1)
+    let pid = Linux.fork()?
+    if pid == 0 {
+        try { watchdog_worker(id, plan, pair.1, pin)? } catch { std.os.Errno { code } => worker_exit(code) }
+        worker_exit(0)
+    }
+    errdefer terminate(pid)
+    let ready: [u8; 1] = [0]
+    ensure(readable(pair.0, 5000) && Linux.recv(pair.0, mut ready, 0x20)? == 1 && ready[0] == 1,
+        "watchdog failed to start")?
+    Broker { pid, channel: pair.0 }
+}
+
+fn answer_watchdog(channel: i32) -> bool needs { Linux } {
+    let msg: [u8; 1] = [0]
+    (Linux.recv(channel, mut msg, 0x60) ?? -1) == 1 && msg[0] == 2 &&
+        (Linux.send(channel, [2], 0x4040) ?? -1) == 1
+}
+
+test "watchdog durations round up to the nearest poll millisecond" {
+    assert watchdog_timeout("1.000001s")? == 1001
+    assert watchdog_timeout("3m")? == 180000
+    assert watchdog_timeout("1h")? == 3600000
+    for bad in ["0", "999ms", "1h1ns", "1", "-1s"] {
+        assert (watchdog_timeout(bad) ?? -1) == -1
+    }
+}

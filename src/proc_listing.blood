@@ -1,0 +1,163 @@
+namespace bvisor
+
+// Only these directories can be reached through the read-only index.
+// A proc directory descriptor can also anchor a later relative request.
+fn proc_directory_name(path: str) -> bool {
+    if !path.starts_with("/proc/") { return false }
+    match path {
+        "/proc/bus" | "/proc/fs" | "/proc/gvisor" | "/proc/irq" |
+        "/proc/pressure" | "/proc/sysvipc" | "/proc/sys" | "/proc/sys/fs" | "/proc/sys/fs/mqueue" |
+        "/proc/sys/kernel" | "/proc/sys/kernel/keys" | "/proc/sys/kernel/random" |
+        "/proc/sys/kernel/yama" | "/proc/sys/user" | "/proc/sys/vm" |
+        "/proc/sys/net" | "/proc/sys/net/core" | "/proc/sys/net/ipv4" | "/proc/sys/net/ipv6" |
+        "/proc/sys/net/ipv4/conf" | "/proc/sys/net/ipv6/conf" => true,
+        _ => {
+            if !path.starts_with("/proc/sys/net/ipv") { return false }
+            for name in ["lo", "eth0", "all", "default"] {
+                if path == "/proc/sys/net/ipv4/conf/$name" || path == "/proc/sys/net/ipv6/conf/$name" { return true }
+            }
+            false
+        },
+    }
+}
+
+fn listed_path(k: Kernel, path: str) -> bool {
+    for mask in k.masks { if in_layer(path, mask) { return false } }
+    if path == "/proc/pressure" && k.group.is_empty() { return false }
+    true
+}
+
+fn proc_directory(k: Kernel, path: str) -> bool {
+    k.proc && proc_directory_name(path) && listed_path(k, path)
+}
+
+// Names are independent of values. Neither host procfs directory
+// entries nor arbitrary network interface names enter this index.
+priv fn listing_entries(k: Kernel) -> Vec<str> needs { Linux } {
+    let paths: Vec<str> = [
+        "sys/fs/aio-max-nr", "sys/fs/aio-nr", "sys/fs/file-max", "sys/fs/file-nr",
+        "sys/kernel/keys/maxkeys", "sys/kernel/yama/ptrace_scope", "sys/user/max_user_namespaces",
+        "sys/kernel/shmmax", "sys/kernel/shmmni", "sys/kernel/shmall", "sys/kernel/random/boot_id",
+        "sys/kernel/random/uuid", "sys/kernel/cap_last_cap", "sys/kernel/ostype", "sys/kernel/osrelease",
+        "sys/kernel/version", "sys/kernel/domainname", "sys/kernel/hostname",
+        "sys/kernel/randomize_va_space", "sys/vm/mmap_min_addr", "sys/vm/overcommit_memory",
+        "sys/net/core/default_qdisc", "sys/net/core/message_burst", "sys/net/core/message_cost",
+        "sys/net/ipv4/tcp_allowed_congestion_control", "sys/net/ipv4/tcp_available_congestion_control",
+        "sys/net/ipv4/tcp_fastopen_key",
+    ]
+    paths.push("gvisor/checkpoint")
+    paths.push("gvisor/spec_environ")
+    if k.gvisor_marker { paths.push("gvisor/kernel_is_gvisor") }
+    for name in ["msgmax", "msgmnb", "msgmni", "sem"] { paths.push("sys/kernel/$name") }
+    for name in ["shm", "msg", "sem"] { paths.push("sysvipc/$name") }
+    for name in ["cpu", "memory", "io"] {
+        if (try group_control(k.group, "$name.pressure")) is .Ok(_) { paths.push("pressure/$name") }
+    }
+    for name in ["kernel/overflowuid", "kernel/overflowgid", "kernel/pid_max", "kernel/shm_rmid_forced",
+        "fs/mqueue/queues_max", "fs/mqueue/msg_default", "fs/mqueue/msg_max",
+        "fs/mqueue/msgsize_default", "fs/mqueue/msgsize_max",
+        "fs/nr_open", "fs/mount-max", "fs/pipe-max-size", "vm/max_map_count"] {
+        if proc_limit("/proc/sys/$name").is_some() { paths.push("sys/$name") }
+    }
+    let net: Vec<str> = [
+        "core/somaxconn", "core/rmem_default", "core/rmem_max", "core/wmem_default", "core/wmem_max", "core/optmem_max",
+        "ipv4/conf/all/route_localnet", "ipv4/conf/default/route_localnet",
+        "ipv6/bindv6only", "ipv6/ip6frag_time", "ipv6/ip_nonlocal_bind",
+        "ipv6/auto_flowlabels", "ipv6/conf/all/keep_addr_on_down", "ipv6/conf/all/disable_ipv6", "ipv6/conf/default/disable_ipv6",
+    ]
+    for name in ["ip_unprivileged_port_start", "ping_group_range", "ip_forward", "ip_local_port_range",
+        "ip_local_reserved_ports", "ip_default_ttl", "ip_nonlocal_bind", "ip_no_pmtu_disc", "ipfrag_time",
+        "tcp_keepalive_time", "tcp_keepalive_intvl", "tcp_keepalive_probes", "tcp_fin_timeout", "tcp_syncookies",
+        "tcp_rmem", "tcp_wmem", "tcp_notsent_lowat", "tcp_slow_start_after_idle", "tcp_congestion_control",
+        "tcp_syn_retries", "tcp_synack_retries", "tcp_tw_reuse", "tcp_max_syn_backlog", "tcp_fastopen",
+        "tcp_sack", "tcp_window_scaling", "tcp_timestamps", "tcp_recovery", "tcp_dsack", "tcp_mtu_probing",
+        "tcp_base_mss", "tcp_early_retrans", "tcp_fack", "tcp_invalid_ratelimit", "tcp_no_metrics_save",
+        "tcp_probe_interval", "tcp_probe_threshold", "tcp_retries1", "tcp_retries2", "tcp_rfc1337"] {
+        net.push("ipv4/$name")
+    }
+    for version in ["ipv4", "ipv6"] {
+        for name in ["all", "default", "lo", "eth0"] {
+            for field in netconf_fields(version == "ipv4") { net.push("$version/conf/$name/${field.1}") }
+        }
+    }
+    for item in net {
+        if network_view("/proc/sys/net/$item", k.routes).is_some() { paths.push("sys/net/$item") }
+    }
+    paths
+}
+
+// Build only once and only on a directory operation. The detached
+// tmpfs contains empty, mode-zero files for getdents. File contents
+// continue to come exclusively from virtual_file, including relative
+// opens and changing values such as UUIDs. No guest string is used to
+// create an entry. Apply read-only before publishing any descriptor.
+priv fn build_proc_tree(k: Kernel) -> i32 needs { Linux } fails { std.os.Errno } {
+    let fs = Linux.fs_context(430, c"tmpfs", 1)?
+    defer close(fs.to_i32())
+    let _ = Linux.fs_string(431, fs, 1, c"size", c"64k", 0)?
+    let _ = Linux.fs_string(431, fs, 1, c"nr_inodes", c"256", 0)?
+    let _ = Linux.fs_create(431, fs, 8, 0, 0, 0)? // FSCONFIG_CMD_CREATE_EXCL
+    let root = Linux.fs_mount(432, fs, 1, 14)?.to_i32()
+    errdefer close(root)
+    let old = Linux.mask(0)
+    defer { let _ = Linux.mask(old) }
+    // Keep paths instead of one descriptor per subdirectory. The
+    // supervisor can have a small file limit and a busy listener set.
+    let dirs = Vec.new<str>()
+    for name in listing_entries(k) {
+        let parts = "proc/$name".split("/")
+        let path = ""
+        for i in 0..parts.len() - 1 {
+            path.push("/${parts[i]}")
+            if dirs.contains(path) { continue }
+            if !listed_path(k, path) { break }
+            if path != "/proc" && !proc_directory_name(path) { fail std.os.Errno { code: 22 } }
+            provide { std.mem.Arena } {
+                let _ = Linux.mkdirat(root, cstr(path[1..path.len()])?, 493)?
+            }
+            dirs.push(path.clone())
+        }
+        if listed_path(k, "/proc/$name") {
+            close(Linux.anchored(437, root.to_i64(), "/proc/$name\0", [0xa00c1, 0, 0x15], 24)?.to_i32())
+        }
+    }
+    // The empty compatibility directories have no leaf to create them.
+    for name in ["bus", "fs", "irq", "gvisor"] {
+        let path = "/proc/$name"
+        if dirs.contains(path) || !listed_path(k, path) { continue }
+        provide { std.mem.Arena } {
+            let _ = Linux.mkdirat(root, cstr(path[1..path.len()])?, 493)?
+        }
+        dirs.push(path)
+    }
+    for key in dirs {
+        let fd = Linux.anchored(437, root.to_i64(), "$key\0", [0xb0000, 0, 0x15], 24)?.to_i32()
+        defer close(fd)
+        let _ = Linux.chmod(fd, 365)? // 0555
+    }
+    let _ = Linux.attr(442, root.to_i64(), c"", 0x1000, [15, 0, 0, 0], 32)?
+    let info = mount_info(root)?
+    if info[0] != 0x01021994 || (info[10] & 15) != 15 { fail std.os.Errno { code: 5 } }
+    root
+}
+
+fn proc_listing(mut k: Kernel, path: str, flags: u64) -> i32 needs { Linux } fails { std.os.Errno } {
+    if !proc_directory(k, path) { fail std.os.Errno { code: 2 } }
+    if k.proc_tree < 0 { k.proc_tree = build_proc_tree(k)? }
+    // IN_ROOT | NO_SYMLINKS | NO_XDEV. Never inject the mount fd.
+    let mode = (DIRECTORY | CLOEXEC | NOFOLLOW).to_u64() | (flags & 0x800)
+    Linux.anchored(437, k.proc_tree.to_i64(), "$path\0", [mode, 0, 0x15], 24)?.to_i32()
+}
+
+test "proc listings have fixed directory names and keep scoped lookups inside them" {
+    for path in ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/gvisor", "/proc/sys", "/proc/sys/kernel", "/proc/sys/net/ipv4/conf/all", "/proc/sysvipc"] {
+        assert proc_directory_name(path)
+        assert scoped_proc("value", path, 15) == "$path/value"
+        assert scoped_proc("/value", path, 17) == "$path/value"
+        assert scoped_proc("../other", path, 8).is_empty()
+    }
+    for path in ["/proc", "/proc/sys/.", "/proc/sys/net/ipv4/conf/eno0", "/proc/sys/net/ipv6/conf/all/secret",
+        "/proc/1", "/sys", "/proc/sys/kernel/hostname", "/proc/sys/../net", "/proc/sys/kernel/"] {
+        assert !proc_directory_name(path)
+    }
+}

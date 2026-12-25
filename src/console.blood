@@ -1,0 +1,91 @@
+namespace bvisor
+
+@derive(std.Json, Copy)
+struct Window { height: u16, width: u16 }
+
+fn resize_console(fd: i32, win: Window) needs { Linux } fails { std.os.Errno } {
+    let size = std.bytes.Bytes.zeroed(8)
+    size.put_u16_le(0, win.height)
+    size.put_u16_le(2, win.width)
+    let _ = Linux.ioctl(fd, 0x5414, mut size.slice_mut(0, 8))?
+}
+
+fn console_pair(window: Option<Window>) -> (i32, i32) needs { Linux } fails { std.os.Errno } {
+    let master = open("/dev/ptmx", 0x102, 0)?
+    errdefer close(master)
+    let _ = Linux.grant(master)?
+    let _ = Linux.unlock(master)?
+    if window is .Some(win) { resize_console(master, win)? }
+    // TIOCGPTPEER opens the matching slave without resolving a pathname.
+    let slave = Linux.ioctl_arg(master, 0x5441, 0x80102)?
+    (master, slave)
+}
+
+fn console_slave(fd: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    let words = stat_words(fd)?
+    let major = (words[5] >> 8) & 4095
+    (words[3] & 0xf000) == 0x2000 && major >= 136 && major <= 143 && fs_type(fd)? == 0x1cd1
+}
+
+// The slave on stdin predates CLONE_NEWNS. Linux needs a bind source on
+// a mount in the new namespace. Reopen only a numeric devpts entry and
+// compare the pinned identities before exposing the slave.
+fn bind_console(root: str, access: u32) needs { Linux } fails { std.os.Errno } {
+    if !console_slave(0)? { fail std.os.Errno { code: 19 } }
+    let input = stat_words(0)?
+    let index = device_minor(input[5])
+    let src = open("/dev/pts/$index", O_PATH | NOFOLLOW | CLOEXEC, 0)?
+    defer close(src)
+    let node = stat_words(src)?
+    if node[0] != input[0] || node[1] != input[1] || node[5] != input[5] || !console_slave(src)? {
+        fail std.os.Errno { code: 19 }
+    }
+    let dst = target(root, "/dev/console", true)?
+    defer close(dst)
+    mount("/proc/self/fd/$src", "/proc/self/fd/$dst", "", BIND, "")?
+    if (access & 128) == 0 { restrict_target(root, "/dev/console", NODEV, false)? }
+}
+
+fn console(path: str, window: Option<Window>) -> i32 needs { Linux } fails { Error, std.os.Errno } {
+    let sock = dial_control(path)?
+    defer close(sock)
+    let pair = console_pair(window)?
+    let master = pair.0
+    let slave = pair.1
+    defer close(master)
+    errdefer close(slave)
+    send_fds(sock, "/dev/ptmx", [master])?
+    slave
+}
+
+fn forwarding_mask() -> Vec<u64> { [0x08004a07, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+
+fn wait_foreground(fd: i32, dir: str, target: i32) needs { Linux } fails { std.os.Errno } {
+    // The caller is the only process attached to the original terminal's
+    // process group. Keep signal handling in the regular event loop.
+    let mask = forwarding_mask()
+    // launch and exec block this set before the workload can run.
+    let signals = Linux.signalfd(-1, mask, CLOEXEC)?
+    defer close(signals)
+    while true {
+        let fds: Vec<u64> = [watch(fd), watch(signals)]
+        let _ = Linux.poll(mut fds, 2, -1)?
+        if ready(fds[0]) { break }
+        let info = std.bytes.Bytes.zeroed(128)
+        if Linux.read(signals, mut info.slice_mut(0, 128))? == 128 {
+            let sig = std.bytes.load_u32_le(info, 0).to_i32()
+            try { let _ = request(dir, Control { op: "kill", signal: sig, pid: target })? } catch {
+                std.os.Errno { .. } | Error { .. } | std.Malformed { .. } | std.json.Bad { .. } => { print(2, "runb: signal forwarding failed\n"); continue },
+            }
+        }
+    }
+}
+
+fn foreground(pid: i32, dir: str) -> u8 needs { Linux } fails { std.os.Errno } {
+    let child = Linux.pidfd(434, pid.to_i64(), 0)?.to_i32()
+    defer close(child)
+    wait_foreground(child, dir, 0)?
+    let result: Vec<i32> = [0]
+    let _ = Linux.wait(pid, mut result, 0)?
+    exit_code(result[0])
+}

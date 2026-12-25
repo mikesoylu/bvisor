@@ -1,0 +1,141 @@
+namespace bvisor
+
+// These are the two HugeTLB page sizes for Linux/amd64. Never use a
+// bundle-supplied page size in a filename before this exact match.
+struct HugeLimit {
+    size: str
+    usage: bool
+    reservation: bool
+    value: str
+}
+
+struct HugeStat { size: str, current: u64, maximum: u64 }
+
+priv fn huge_size(size: str) -> bool { size == "2MB" || size == "1GB" }
+
+priv fn add_huge(mut settings: Vec<HugeLimit>, size: str, usage: bool, reservation: bool, value: str) fails { Error } {
+    ensure(huge_size(size), "unsupported HugeTLB page size")?
+    for entry in settings {
+        if entry.size != size { continue }
+        ensure(!(entry.usage && usage) && !(entry.reservation && reservation), "duplicate HugeTLB limit for $size")?
+    }
+    settings.push(HugeLimit { size: size.clone(), usage, reservation, value: value.clone() })
+}
+
+fn huge_limits(mut settings: Vec<HugeLimit>, doc: std.json.Cursor) fails { Error, std.json.Bad } {
+    let it = doc
+    while it.next_elem()? is .Some(entry) {
+        check_keys(entry, ["pageSize", "limit"])?
+        let size = entry.field("pageSize")?.as_str()?
+        let limit = entry.field("limit")?.as_u64()?
+        add_huge(mut settings, size, true, true, "$limit")?
+    }
+}
+
+fn huge_unified(mut settings: Vec<HugeLimit>, key: str, value: str) fails { Error } {
+    for size in ["2MB", "1GB"] {
+        let reserve = key == "hugetlb.$size.rsvd.max"
+        if reserve || key == "hugetlb.$size.max" {
+            add_huge(mut settings, size, !reserve, reserve, unified_number("", value, true)?)?
+            return
+        }
+    }
+    fail Error { message: "unsupported HugeTLB control file" }
+}
+
+fn huge_readable(name: str) -> bool {
+    for size in ["2MB", "1GB"] {
+        for suffix in ["current", "rsvd.current", "max", "rsvd.max", "events", "events.local", "numa_stat"] {
+            if name == "hugetlb.$size.$suffix" { return true }
+        }
+    }
+    false
+}
+
+// The typed OCI request covers both allocation and reservation. Fall
+// back to fault accounting only on kernels lacking the reservation
+// file. An explicit unified reservation request must always succeed.
+fn stage_huge(dir: str, settings: Vec<HugeLimit>, mut changes: Vec<(str, str)>) needs { Linux } fails { Error } {
+    for entry in settings {
+        ensure(huge_size(entry.size), "invalid HugeTLB page size")?
+        let base = "hugetlb.${entry.size}"
+        if entry.usage { changes.push(("$base.max", entry.value.clone())) }
+        if !entry.reservation { continue }
+        if entry.usage {
+            let fd = try { open("$dir/$base.rsvd.max", O_PATH | NOFOLLOW, 0)? } catch {
+                std.os.Errno { code: 2 } => continue,
+                std.os.Errno { code } => fail Error { message: "cannot check $base.rsvd.max (errno $code)" },
+            }
+            close(fd)
+        }
+        changes.push(("$base.rsvd.max", entry.value.clone()))
+    }
+}
+
+fn huge_stats(dir: str) -> Vec<HugeStat> needs { Linux } {
+    let stats = Vec.new<HugeStat>()
+    for size in ["2MB", "1GB"] {
+        let base = "$dir/hugetlb.$size"
+        let current = number(proc_text("$base.current").trim()) ?? { continue }
+        let maximum = counter_limit(proc_text("$base.max").trim()) ?? { continue }
+        stats.push(HugeStat { size: size.clone(), current, maximum })
+    }
+    stats
+}
+
+fn shim_huge_stats(mut metrics: std.bytes.Bytes, stats: Vec<HugeStat>) {
+    for entry in stats {
+        let row = std.bytes.Bytes.new()
+        scalar(mut row, 1, entry.current)
+        scalar(mut row, 2, entry.maximum)
+        embedded(mut row, 3, entry.size)
+        embedded(mut metrics, 7, row)
+    }
+}
+
+test "HugeTLB sizes, modes and duplicate limits" {
+    let l = parse_limits(std.json.Cursor.new(r#"{"hugepageLimits":[{"pageSize":"2MB","limit":4096}],"unified":{"hugetlb.1GB.max":"max","hugetlb.1GB.rsvd.max":"0"}}"#))?
+    assert nonempty(l) && l.huge.len() == 3 && l.huge[0].usage && l.huge[0].reservation
+    assert huge_readable("hugetlb.2MB.events.local") && !huge_readable("hugetlb.2MB/../memory.max")
+    for doc in [
+        r#"{"hugepageLimits":[{"pageSize":"../../memory","limit":1}]}"#,
+        r#"{"hugepageLimits":[{"pageSize":"2MB","limit":-1}]}"#,
+        r#"{"hugepageLimits":[{"pageSize":"1GB","limit":1},{"pageSize":"1GB","limit":2}]}"#,
+        r#"{"hugepageLimits":[{"pageSize":"2MB","limit":1}],"unified":{"hugetlb.2MB.rsvd.max":"max"}}"#,
+        r#"{"hugepageLimits":[{"pageSize":"2MB"}]}"#,
+        r#"{"unified":{"hugetlb.2MB.events":"1"}}"#, r#"{"unified":{"hugetlb.2MB.max":"-1"}}"#,
+    ] {
+        let bad: Option<Limits> = try parse_limits(std.json.Cursor.new(doc))
+        assert bad.is_none()
+    }
+}
+
+test "HugeTLB updates include reservation controls only where available and report usage" {
+    provide { Linux, std.sys.Host } {
+        let dir = "/tmp/bvisor-huge-${Linux.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer discard_pid(dir)
+        let prefix = "$dir/hugetlb.2MB"
+        defer discard_pid("$prefix.max")
+        defer discard_pid("$prefix.current")
+        defer discard_pid("$prefix.rsvd.max")
+        std.sys.Fs.write_atomic("$prefix.max", "max")?
+        std.sys.Fs.write_atomic("$prefix.current", "256")?
+        let typed = parse_limits(std.json.Cursor.new(r#"{"hugepageLimits":[{"pageSize":"2MB","limit":4096}]}"#))?
+        let explicit = parse_limits(std.json.Cursor.new(r#"{"unified":{"hugetlb.2MB.rsvd.max":"8192"}}"#))?
+        assert huge_stats(dir)[0].maximum == 0xffffffffffffffff
+        assert (try apply_limits(dir, explicit)).is_err()
+        apply_limits(dir, typed)?
+        assert group_control(dir, "hugetlb.2MB.max")? == "4096"
+        std.sys.Fs.write_atomic("$prefix.max", "1024")?
+        std.sys.Fs.write_atomic("$prefix.rsvd.max", "2048")?
+        apply_limits(dir, typed)?
+        assert proc_text("$prefix.max") == "4096" && proc_text("$prefix.rsvd.max") == "4096"
+        apply_limits(dir, explicit)?
+        assert proc_text("$prefix.max") == "4096" && proc_text("$prefix.rsvd.max") == "8192"
+        let data = std.bytes.Bytes.new()
+        shim_huge_stats(mut data, huge_stats(dir))
+        let metric = rpc_message(rpc_message(data)?.bytes(7)?)?
+        assert metric.uint(1)? == 256 && metric.uint(2)? == 4096 && metric.string(3)? == "2MB"
+    }
+}

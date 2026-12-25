@@ -1,0 +1,293 @@
+namespace bvisor
+
+// Exec of the sealed restore ELF must keep *all* saved descriptors open.
+// Its temporary RX segment restores the memory layout and sets
+// FD_CLOEXEC in the guest's own file table. Both filters are in force.
+const SAVED_CLOEXEC: u64 = 0x80000
+
+fn entry_page(regions: Vec<Region>, size: u64) -> u64 fails { Error } {
+    let base = 65536u64
+    for r in regions {
+        if base + size <= r.base { return base }
+        base = r.end
+    }
+    ensure(base + size <= 0x800000000000, "no space for descriptor setup")?
+    base
+}
+
+@derive(Copy)
+struct DescriptorOp { call: u32, first: u32, second: u32, flags: u32 }
+
+// With just the base filter, a consecutive run can share one
+// close_range(CLOSE_RANGE_CLOEXEC) and one pair of ptrace stops. Keep
+// individual fcntl operations under an additional OCI seccomp profile.
+fn descriptor_ops(task: TaskImage, batch: bool) -> Vec<DescriptorOp> {
+    let ops = Vec.new<DescriptorOp>()
+    let i = 0u64
+    while i < task.entries.len() {
+        let f = task.entries[i]
+        i = i + 1
+        if (f.flags & SAVED_CLOEXEC) == 0 { continue }
+        let first = f.fd.to_u32()
+        let last = first
+        while batch && i < task.entries.len() && task.entries[i].fd.to_u32() == last + 1 &&
+            (task.entries[i].flags & SAVED_CLOEXEC) != 0 {
+            last = last + 1
+            i = i + 1
+        }
+        if last == first { ops.push(DescriptorOp { call: 72, first, second: 2, flags: 1 }) }
+        else { ops.push(DescriptorOp { call: 436, first, second: last, flags: 4 }) }
+    }
+    ops
+}
+
+const DESCRIPTOR_ENTRY: u64 = 22
+
+fn emit_descriptor_ops(mut code: std.bytes.Bytes, ops: Vec<DescriptorOp>) {
+    for op in ops {
+        code.push_byte(0xbf); code.push_u32_le(op.first)
+        code.push_byte(0xbe); code.push_u32_le(op.second)
+        code.push_byte(0xba); code.push_u32_le(op.flags)
+        code.push_byte(0xb8); code.push_u32_le(op.call)
+        code.push_u16_le(0x050f)
+    }
+}
+
+fn complete_descriptor_ops(t: Task, ip: u64, ops: Vec<DescriptorOp>) -> u64 needs { Linux } fails { Error, std.os.Errno } {
+    let next = ip
+    for op in ops {
+        let regs = entry_stop(t)?
+        next = next + DESCRIPTOR_ENTRY
+        ensure(std.bytes.load_u64_le(regs, 128) == next && std.bytes.load_u64_le(regs, 120) == op.call.to_u64() &&
+            std.bytes.load_u64_le(regs, 112) == op.first.to_u64() && std.bytes.load_u64_le(regs, 104) == op.second.to_u64() &&
+            std.bytes.load_u64_le(regs, 96) == op.flags.to_u64(), "invalid descriptor setup operation")?
+        let done = entry_stop(t)?
+        let expected = if op.call == 292 { op.second.to_u64() } else { 0u64 }
+        ensure(std.bytes.load_u64_le(done, 128) == next && std.bytes.load_u64_le(done, 80) == expected,
+            "failed to restore descriptor state")?
+    }
+    next
+}
+
+fn restore_entry(ops: Vec<DescriptorOp>, base: u64, saved: Option<Region>, plan: MappingPlan,
+    memory: Option<MemoryLayout>) -> std.bytes.Bytes fails { Error } {
+    let code = std.bytes.Bytes.new()
+    if saved is .Some(stack) {
+        emit_layout_call(mut code, base)
+        let source = base + entry_size(plan)
+        emit_exec_cleanup(mut code, base + plan.span())
+        emit_stack(mut code, stack, source, !plan.workers.is_empty())
+        emit_name_call(mut code, base)
+    }
+    if plan.descriptor_bytes == 0 {
+        ensure(ops.len() <= 128, "descriptor setup exceeds inline space")?
+        emit_descriptor_ops(mut code, ops)
+        if code.is_empty() { return code }
+    } else {
+        ensure(plan.descriptor_bytes == ops.len() * DESCRIPTOR_ENTRY, "incorrect descriptor program size")?
+    }
+    if plan.extended() {
+        // Jump past the first page's layout data to the mapping calls.
+        code.push_byte(0xe9)
+        let jump = 4096 - code.len() - 4
+        code.push_u32_le(jump.to_u32())
+        let .Some(m) = memory else { fail Error { message: "missing shared mapping layout" } }
+        emit_layout_data(mut code, base, m)?
+        code.resize(4096, 0)
+        if plan.descriptor_bytes != 0 { emit_descriptor_ops(mut code, ops) }
+        for r in plan.maps { emit_mapping(mut code, r, plan.temporary) }
+        emit_shm(mut code, plan.shm)
+        emit_closes(mut code, plan.cleanup)
+        for i in 0..plan.registrations.len() {
+            let op = plan.registrations[i]
+            if !op.late() { emit_registration(mut code, op, registration_data(plan, base, i)) }
+        }
+        for w in plan.workers { emit_worker(mut code, base, w, entry_size(plan))? }
+        emit_advice(mut code, plan.advice)
+        emit_closes(mut code, plan.after_fork)
+        emit_pending(mut code, plan.pending, 1, 1, registration_data(plan, base, 0) - signal_bytes(plan.pending))
+        // Start the process clock only after creating all descendants.
+        for i in 0..plan.registrations.len() {
+            let op = plan.registrations[i]
+            if op.late() { emit_registration(mut code, op, registration_data(plan, base, i)) }
+        }
+        let events = registration_data(plan, base, 0) - signal_bytes(plan.pending) - plan.posix.len() * POSIX_DATA
+        emit_posix(mut code, plan.posix, events, base + entry_size(plan) - plan.scratch)
+    }
+    // The loader releases its own pages. The supervisor observes the
+    // syscall exit and restores the saved CPU state before user return.
+    emit_release(mut code, base, plan.release_size())
+    if !plan.registrations.is_empty() || !plan.pending.is_empty() || !plan.posix.is_empty() {
+        let offset = registration_data(plan, 0, 0) - signal_bytes(plan.pending) - plan.posix.len() * POSIX_DATA
+        ensure(code.len() <= offset, "oversized registration setup")?
+        code.resize(offset, 0)
+        emit_posix_data(mut code, plan.posix)
+        emit_signal_info(mut code, plan.pending, 1)
+        for op in plan.registrations { emit_registration_data(mut code, op) }
+    } else if !plan.extended() {
+        if memory is .Some(m) { emit_layout_data(mut code, base, m)? }
+    }
+    code
+}
+
+fn write_resume_entry(fd: i32, regions: Vec<Region>, ops: Vec<DescriptorOp>, memory: Option<MemoryLayout>, entry: u64,
+    plan: MappingPlan) -> u64
+    needs { Linux } fails { Error, std.os.Errno } {
+    let size = entry_size(plan)
+    let base = fork_entry_page(regions, plan.span(), memory, plan.workers)?
+    let code = restore_entry(ops, base, stack_region(memory, regions)?, plan, memory)?
+    if code.is_empty() {
+        write_all(fd, image_header(regions, entry))?
+        return 0
+    }
+    ensure(code.len() <= size - plan.scratch, "descriptor setup segment too large")?
+    // Reserve the ELF header until the complete memory file is available.
+    let _ = Linux.seek(fd, 4096, 0)?
+    code.resize(size, 0)
+    write_all(fd, code)?
+    base
+}
+
+fn finish_resume_header(fd: i32, base: u64, plan: MappingPlan, memory: Option<MemoryLayout>, mut replay: LoadReplay)
+    needs { Linux } fails { Error, std.os.Errno } {
+    if base == 0 { return }
+    let size = entry_size(plan)
+    let layout = Vec.new<Region>()
+    let i = 0u64
+    while i < plan.loads.len() && plan.loads[i].base < base {
+        layout.push(plan.loads[i])
+        i = i + 1
+    }
+    let end = base + size - plan.scratch
+    layout.push(Region { base, end, flags: 5, mapped_offset: 4096 })
+    if plan.scratch != 0 {
+        layout.push(Region { base: end, end: base + size, flags: 6, mapped_offset: 4096 + size - plan.scratch })
+    }
+    if plan.stack_load is .Some(r) {
+        layout.push(Region { base: base + size, end: base + plan.span(), flags: 4, mapped_offset: r.mapped_offset })
+    }
+    for j in i..plan.loads.len() { layout.push(plan.loads[j]) }
+    let header = resume_load_header(fd, layout, base, memory, mut replay)?
+    ensure(header.len() == 4096 && Linux.pwrite(fd, header, 0)? == 4096, "invalid executable header")?
+}
+
+fn entry_stop(t: Task) -> std.bytes.Bytes needs { Linux } fails { Error, std.os.Errno } {
+    let _ = Linux.trace(101, 24, t.pid.to_i64(), 0, 0)?
+    setup_stop(t)?
+}
+
+fn setup_stop(t: Task) -> std.bytes.Bytes needs { Linux } fails { Error, std.os.Errno } {
+    ensure(((stop_status(t)? >> 8) & 255) == 133, "unexpected descriptor restore stop")?
+    let regs = std.bytes.Bytes.zeroed(REG_SIZE)
+    let _ = Linux.trace_buf(101, 12, t.pid.to_i64(), 0, mut regs.slice_mut(0, REG_SIZE))?
+    regs
+}
+
+fn emit_registration_data(mut code: std.bytes.Bytes, op: Registration) {
+    code.push_u64_le(op.first)
+    code.push_u64_le(op.second)
+    code.push_u64_le(op.third)
+    code.push_u64_le(op.last)
+}
+
+fn complete_restore_entry(t: Task, source: i32, base: u64, ops: Vec<DescriptorOp>, start: u64, plan: MappingPlan,
+    late: LoadReplay, pages: [u8], mut children: Vec<i32>, mut process_log: ProcessLog)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let next = start
+    if plan.descriptor_bytes == 0 { next = complete_descriptor_ops(t, next, ops)? }
+    if plan.extended() {
+        next = base + 4096
+        if plan.descriptor_bytes != 0 { next = complete_descriptor_ops(t, next, ops)? }
+        for r in plan.maps {
+            next = next + MAPPING_ENTRY
+            complete_mapping(t, next, r, plan.temporary)?
+        }
+        replay_anonymous(t, source, plan.anonymous)?
+        replay_loads(t, late)?
+        next = complete_shm(t, next, plan.shm)?
+        next = complete_closes(t, next, plan.cleanup)?
+        for i in 0..plan.registrations.len() {
+            if plan.registrations[i].late() { continue }
+            next = next + REGISTRATION_ENTRY
+            restore_registration(mut process_log, t, next, plan.registrations[i], registration_data(plan, base, i))?
+        }
+        next = complete_workers(t, next, plan.workers, base, entry_size(plan), pages, mut children, mut process_log)?
+        next = complete_advice(t, next, plan.advice)?
+        next = complete_closes(t, next, plan.after_fork)?
+        next = complete_pending(t, next, plan.pending, 1, registration_data(plan, base, 0) - signal_bytes(plan.pending))?
+        for i in 0..plan.registrations.len() {
+            let op = plan.registrations[i]
+            if !op.late() { continue }
+            next = next + REGISTRATION_ENTRY
+            let data = registration_data(plan, base, i)
+            if op.call == 38 { resume_interval(mut process_log, t, next, op, data)? }
+            else { complete_registration(t, next, op, data)? }
+        }
+        let events = registration_data(plan, base, 0) - signal_bytes(plan.pending) - plan.posix.len() * POSIX_DATA
+        next = complete_posix(mut process_log.posix, t, next, plan.posix, events, base + entry_size(plan) - plan.scratch)?
+    }
+    complete_release(t, next, base, plan.release_size())?
+}
+
+fn emit_closes(mut code: std.bytes.Bytes, handles: Vec<i32>) {
+    for handle in handles {
+        code.push_byte(0xbf); code.push_u32_le(handle.to_u32())
+        code.push_byte(0xb8); code.push_u32_le(3)
+        code.push_u16_le(0x050f)
+    }
+}
+
+fn complete_closes(t: Task, ip: u64, handles: Vec<i32>) -> u64 needs { Linux } fails { Error, std.os.Errno } {
+    let next = ip
+    for handle in handles {
+        next = next + 12
+        let call = entry_stop(t)?
+        ensure(std.bytes.load_u64_le(call, 128) == next && std.bytes.load_u64_le(call, 120) == 3 &&
+            std.bytes.load_u64_le(call, 112) == handle.to_u64(), "invalid restore descriptor cleanup")?
+        ensure(std.bytes.load_u64_le(entry_stop(t)?, 80) == 0, "cannot close restored descriptor")?
+    }
+    next
+}
+
+fn emit_release(mut code: std.bytes.Bytes, base: u64, size: u64) {
+    code.push_u16_le(0xbf48); code.push_u64_le(base)
+    code.push_byte(0xbe); code.push_u32_le(size.to_u32())
+    code.push_byte(0xb8); code.push_u32_le(11)
+    code.push_u16_le(0x050f)
+}
+
+fn complete_release(t: Task, next: u64, base: u64, size: u64) needs { Linux } fails { Error, std.os.Errno } {
+    check_release(t, next + 22, base, size)?
+}
+
+fn check_release(t: Task, ip: u64, base: u64, size: u64) needs { Linux } fails { Error, std.os.Errno } {
+    let regs = entry_stop(t)?
+    ensure(std.bytes.load_u64_le(regs, 128) == ip && std.bytes.load_u64_le(regs, 120) == 11 &&
+        std.bytes.load_u64_le(regs, 112) == base && std.bytes.load_u64_le(regs, 104) == size, "invalid setup mapping")?
+    continue_setup(t, ip, 11, base, size, std.bytes.load_u64_le(regs, 96), std.bytes.load_u64_le(regs, 56))?
+    let done = setup_stop(t)?
+    ensure(std.bytes.load_u64_le(done, 128) == ip && std.bytes.load_u64_le(done, 80) == 0,
+        "failed to release temporary restore mapping")?
+}
+
+test "descriptor entry fits in one page and avoids low guest segments" {
+    let task = TaskImage { cwd: "/", umask: 0 }
+    assert restore_entry(descriptor_ops(task, true), 65536, .None, MappingPlan {}, .None)?.is_empty()
+    for n in 3..131 {
+        task.entries.push(FileImage { fd: n.to_i32(), path: "/input", offset: 0, flags: SAVED_CLOEXEC,
+            device: 1, inode: 1, size: 8, seconds: 1, nanos: 0 })
+    }
+    let page = entry_page([Region { base: 65536, end: 81920, flags: 5 }, Region { base: 86016, end: 94208, flags: 6 }], 4096)?
+    assert page == 81920
+    let batched = descriptor_ops(task, true)
+    assert batched.len() == 1 && batched[0].first == 3 && batched[0].second == 130 && batched[0].call == 436
+    assert restore_entry(batched, page, .None, MappingPlan {}, .None)?.len() == 44
+    let code = restore_entry(descriptor_ops(task, false), page, .None, MappingPlan {}, .None)?
+    assert code.len() == 129 * 22 && code.len() < 4096
+    let many = plan_mappings([], .None, task, IMAGE_FILES)?
+    assert entry_size(many) == 16384
+    assert (try plan_mappings([], .None, task, IMAGE_FILES + 1)).is_err()
+    let short = plan_mappings([], .None, task, 128)?
+    assert !short.extended() && entry_size(short) == 4096
+    assert (try restore_entry(batched, page, .None, many, .None)).is_err()
+}

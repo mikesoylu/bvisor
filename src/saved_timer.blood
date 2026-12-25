@@ -1,0 +1,139 @@
+namespace bvisor
+
+@derive(std.Json, Copy)
+struct SavedTimer {
+    clock: i32
+    ticks: u64
+    remaining: u64
+    interval: u64
+    // Guest absolute clock. Some(0) preserves a disarmed absolute timer.
+    deadline: Option<u64> = .None
+}
+
+fn absolute_timers(entries: Vec<FileImage>) -> u64 {
+    let count = 0u64
+    for f in entries {
+        if f.timer is .Some(t) && t.deadline.is_some() { count = count + 1 }
+    }
+    count
+}
+
+// timerfd_gettime reports a duration, even when TFD_TIMER_ABSTIME
+// was used. The supervisor runs on the host side of the namespace.
+priv fn guest_timer_clock(id: i32, host: u64, offsets: RingOffsets) -> u64 fails { Error } {
+    if id == 0 { return host }
+    let shift = if id == 7 { offsets.boot } else { offsets.mono }
+    ensure(shift.secs >= -9223372036 && shift.secs <= 9223372036, "timer offset out of range")?
+    let base = host + shift.nanosecs.to_u64()
+    if shift.secs < 0 {
+        let sub = (-shift.secs).to_u64() * 1000000000
+        ensure(base >= sub, "timer precedes guest clock")?
+        return base - sub
+    }
+    let add = shift.secs.to_u64() * 1000000000
+    ensure(base <= RING_MAX_NS - add, "timer clock overflow")?
+    base + add
+}
+
+fn timer_ns(seconds: u64, nanos: u64) -> u64 fails { Error } {
+    ensure(nanos < 1000000000 && seconds <= (0x7fffffffffffffff - nanos) / 1000000000, "invalid timer duration")?
+    seconds * 1000000000 + nanos
+}
+
+fn capture_timer(f: FileImage, t: Task, info: str, offsets: RingOffsets) -> SavedTimer needs { Linux } fails { Error, std.os.Errno } {
+    let clock = id_number(descriptor_info(info, "clockid:")?)?
+    ensure(clock == 0 || clock == 1 || clock == 7, "unsupported timerfd clock")?
+    let flags = descriptor_info(info, "settime flags:")?
+    ensure(flags == "00" || flags == "01", "unsupported timerfd cancellation mode")?
+    let absolute = flags == "01"
+    let fd = Linux.get_task_fd(438, t.pidfd.to_i64(), f.fd.to_i64(), 0)?.to_i32()
+    defer close(fd)
+    // gettime advances expired periodic timers and accounts for overruns
+    // without consuming pending ticks. Retry if another expiry intervenes.
+    let times: Vec<u64> = [0, 0, 0, 0]
+    for _ in 0..4 {
+        let start = if absolute { ring_clock_now(clock.to_u32())? } else { 0 }
+        let _ = Linux.timer_get(fd, mut times)?
+        let end = if absolute { ring_clock_now(clock.to_u32())? } else { 0 }
+        if end < start || end - start > 1000000 { continue }
+        let state = descriptor_text("/proc/self/fdinfo/$fd")?
+        let ticks = number(descriptor_info(state, "ticks:")?)?
+        let remaining = timer_ns(times[2], times[3])?
+        let interval = timer_ns(times[0], times[1])?
+        if (remaining == 0) != (descriptor_info(state, "it_value:")? == "(0, 0)") { continue }
+        if !absolute { return SavedTimer { clock, ticks, remaining, interval } }
+        let now = guest_timer_clock(clock, start + (end - start) / 2, offsets)?
+        let expiration = if remaining == 0 { 0u64 } else { std.num.min(RING_MAX_NS, now + remaining) }
+        return SavedTimer { clock, ticks, remaining: 0, interval, deadline: .Some(expiration) }
+    }
+    fail Error { message: "timerfd changed during checkpoint" }
+}
+
+fn validate_timer(f: FileImage) fails { Error } {
+    if f.timer is .Some(t) {
+        ensure(f.kind == "timerfd" && f.alias < 0 && (t.clock == 0 || t.clock == 1 || t.clock == 7) &&
+            t.remaining <= 0x7fffffffffffffff && t.interval <= 0x7fffffffffffffff, "invalid checkpoint timer")?
+        if t.deadline is .Some(ns) {
+            ensure(t.remaining == 0 && ns <= RING_MAX_NS, "invalid absolute timerfd deadline")?
+        }
+    } else { ensure(f.kind != "timerfd" || f.alias >= 0, "missing timerfd state")? }
+}
+
+// Compute the next expiration and the complete unread tick count for
+// this instant. Never count elapsed time twice on a staging retry.
+priv fn timer_at(t: SavedTimer, now: u64) -> (u64, u64) fails { Error } {
+    let end = t.deadline ?? { return (t.remaining, t.ticks) }
+    if end == 0 || now < end { return (end, t.ticks) }
+    let elapsed = now - end
+    let total = if t.interval == 0 { 1u64 } else { 1 + elapsed / t.interval }
+    ensure(t.ticks <= 0xffffffffffffffff - total, "timerfd tick overflow")?
+    let next = if t.interval == 0 { 0u64 } else { now + (t.interval - elapsed % t.interval) }
+    ensure(next <= RING_MAX_NS, "timerfd deadline overflow")?
+    (next, t.ticks + total)
+}
+
+fn blank_timer(f: FileImage, flags: i32) -> i32 needs { Linux } fails { Error, std.os.Errno } {
+    let t = f.timer ?? { fail Error { message: "missing timerfd" } }
+    Linux.timer_new(t.clock, flags)?
+}
+
+fn seed_ticks(fd: i32, ticks: u64) needs { Linux } fails { std.os.Errno } {
+    let count = std.bytes.Bytes.new()
+    count.push_u64_le(ticks)
+    let _ = Linux.ioctl(fd, 0x40085400, mut count.slice_mut(0, 8))? // TFD_IOC_SET_TICKS
+}
+
+fn program_timer(fd: i32, t: SavedTimer) needs { Linux } fails { Error, std.os.Errno } {
+    let absolute = t.deadline.is_some()
+    for _ in 0..4 {
+        let now = if absolute { ring_clock_now(t.clock.to_u32())? } else { 0 }
+        let phase = timer_at(t, now)?
+        let times = [t.interval / 1000000000, t.interval % 1000000000, phase.0 / 1000000000, phase.0 % 1000000000]
+        let _ = Linux.timer_set(fd, if absolute { 1 } else { 0 }, times, 0)?
+        if phase.1 == 0 { return }
+        seed_ticks(fd, phase.1)?
+        // The ioctl replaces the count. If a periodic expiry may have
+        // raced it, re-arm from the original image before installing fd.
+        if !absolute || phase.0 == 0 || ring_clock_now(t.clock.to_u32())? < phase.0 { return }
+    }
+    fail Error { message: "timerfd expires too quickly to restore unread ticks" }
+}
+
+test "absolute timer replay accounts for unread ticks and elapsed periods once" {
+    let t = SavedTimer { clock: 1, ticks: 7, remaining: 0, interval: 9, deadline: .Some(100) }
+    assert timer_at(t, 99)? == (100, 7)
+    assert timer_at(t, 100)? == (109, 8)
+    assert timer_at(t, 127)? == (136, 11)
+    assert timer_at(t, 135)? == (136, 11)
+    t.interval = 0
+    assert timer_at(t, 127)? == (0, 8)
+    t.ticks = 0xffffffffffffffff
+    assert (try timer_at(t, 127)).is_err()
+    t.deadline = .Some(0)
+    assert timer_at(t, 127)? == (0, t.ticks)
+    let offsets = RingOffsets { mono: TimeOffset { secs: 2, nanosecs: 31 }, boot: TimeOffset { secs: -2, nanosecs: 19 } }
+    for id in [0i32, 1, 7] {
+        let guest = guest_timer_clock(id, 5000000000, offsets)?
+        assert offsets.host(id.to_u32(), guest) == 5000000000
+    }
+}

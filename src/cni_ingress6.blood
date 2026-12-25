@@ -1,0 +1,98 @@
+namespace bvisor
+
+const CNI_INGRESS6: str = "io.bvisor.cni.ingress6"
+
+@derive(Copy)
+struct PodIPv6 { high: u64 = 0, low: u64 = 0 }
+
+fn pod_unicast6(high: u64) -> bool { high >> 56 == 0xfd || global_v6(high) }
+
+// if_inet6 gives the address without colons, the interface index,
+// prefix length, scope, low flag byte and a space-padded device name.
+// Require an unambiguous address on eth0. A tentative address can
+// complete duplicate address detection while the worker is starting.
+priv fn pod_ipv6(lines: str) -> Option<PodIPv6> fails { Error } {
+    let address = PodIPv6 {}
+    let pending = false
+    for line in lines.lines() {
+        if !line.ends_with(" eth0") { continue }
+        let fields = line.split(" ")
+        ensure(fields.len() >= 6 && fields[0].len() == 32 && fields[4].len() == 2, "invalid CNI IPv6 record")?
+        if fields[3] != "00" { continue }
+        let high = image_number(fields[0][0..16])?
+        if !pod_unicast6(high) { continue }
+        let flags = image_number(fields[4])?
+        // Exclude secondary, failed, deprecated and home addresses.
+        if (flags & 0x39) != 0 { continue }
+        ensure(address.high == 0, "ambiguous IPv6 address on eth0")?
+        pending = (flags & 0x44) != 0
+        address = PodIPv6 { high, low: image_number(fields[0][16..32])? }
+    }
+    ensure(address.high != 0, "missing CNI IPv6 address on eth0")?
+    if pending { .None } else { .Some(address) }
+}
+
+fn cni_address6(ports: Vec<PortMapping>) -> PodIPv6 needs { Linux } fails { Error, std.os.Errno } {
+    for item in ports {
+        if !item.ipv6 { continue }
+        for i in 0..61 {
+            let rows = bounded_proc_lines("/proc/self/net/if_inet6", 32768)?
+            if pod_ipv6(rows)? is .Some(ip) { return ip }
+            if i < 60 {
+                let idle = [0xffffffffu64]
+                let _ = Linux.poll(mut idle, 1, 50)?
+            }
+        }
+        fail Error { message: "CNI IPv6 address stayed tentative" }
+    }
+    PodIPv6 {}
+}
+
+fn pod_peer6(addr: [u8], len: u32) -> bool {
+    len == 28 && addr.len() == 28 && std.bytes.load_u16_le(addr, 0) == 10 &&
+        std.bytes.load_u16_be(addr, 2) != 0 && std.bytes.load_u32_le(addr, 24) == 0 &&
+        pod_unicast6(std.bytes.load_u64_be(addr, 8))
+}
+
+fn pod_target6(p: PortMapping, addr: [u8], mut ip: PodIPv6) -> std.bytes.Bytes fails { Error } {
+    ensure(p.ipv6 && p.ingress && !p.udp && p.host == p.guest && pod_peer6(addr, 28) &&
+        std.bytes.load_u16_be(addr, 2).to_u64() == p.host, "wrong CNI IPv6 listener")?
+    let high = std.bytes.load_u64_be(addr, 8)
+    let low = std.bytes.load_u64_be(addr, 16)
+    ensure(ip.high == 0 || (ip.high == high && ip.low == low), "wrong CNI IPv6 ingress address")?
+    ip = PodIPv6 { high, low }
+    let target = forward_addr(p.guest, true)?
+    target.put_u64_be(8, LINK_PREFIX)
+    target.put_u64_be(16, 2)
+    target
+}
+
+test "CNI IPv6 selects only a single stable unicast address on eth0" {
+    let other = "fd120000000000000000000000000001 03 40 00 80     eth1\n"
+    let v6 = "fd770001000000000000000000000002 02 40 00 80     eth0\n"
+    let prefix = "${other}fe800000000000000000000000000001 02 40 20 80     eth0\n"
+    let ip = pod_ipv6("${prefix}${v6}")? ?? { fail Error { message: "missing pod address" } }
+    assert ip.high == 0xfd77000100000000 && ip.low == 2
+    assert (try pod_ipv6(prefix)).is_err()
+    let conflict = other.replace("eth1", "eth0")
+    assert (try pod_ipv6("${v6}${conflict}")).is_err()
+    assert pod_ipv6(v6.replace(" 80 ", " c0 "))?.is_none()
+    for old in ["81", "a0", "88"] { assert (try pod_ipv6(v6.replace(" 80 ", " $old "))).is_err() }
+    for bad in [0u64, 0xfe80000000000000, 0xff02000000000000, LINK_PREFIX, 0x2002000000000000] {
+        assert !pod_unicast6(bad)
+    }
+    assert pod_unicast6(0x2606470000000000)
+    let item = PortMapping { host: 8888, guest: 8888, ingress: true, ipv6: true }
+    let addr = forward_addr(item.host, true)?
+    let verified = PodIPv6 {}
+    assert (try pod_target6(item, addr, mut verified)).is_err()
+    addr.put_u64_be(8, ip.high)
+    addr.put_u64_be(16, ip.low)
+    let target = pod_target6(item, addr, mut verified)?
+    assert verified.high == ip.high && verified.low == ip.low
+    assert std.bytes.load_u64_be(target, 8) == LINK_PREFIX && std.bytes.load_u64_be(target, 16) == 2
+    addr.put_u64_be(16, 3)
+    assert (try pod_target6(item, addr, mut verified)).is_err()
+    addr.put_u32_le(24, 2)
+    assert !pod_peer6(addr, 28)
+}

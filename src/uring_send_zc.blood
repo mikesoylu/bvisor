@@ -1,0 +1,71 @@
+namespace bvisor
+
+// The private datagram worker sends a copy. These two opcodes therefore
+// use Linux's copy fallback and never retain a guest page after the send.
+fn send_zc(op: u8) -> bool { op == 47 || op == 48 }
+
+// Early validation precedes notification allocation in io_send_zc_prep.
+// Later errors, e.g. missing destinations, still release the buffer.
+fn zc_header(data: [u8]) -> bool {
+    (data[1] & (1 | SQ_LINKS)) == data[1] &&
+        std.bytes.load_u16_le(data, 42) == 0 && std.bytes.load_u64_le(data, 48) == 0 &&
+        std.bytes.load_u64_le(data, 56) == 0
+}
+
+fn prepare_zc(data: [u8]) -> u32 {
+    if !zc_header(data) { return 22 }
+    let flags = std.bytes.load_u16_le(data, 2)
+    // POLL_FIRST, FIXED_BUF (SEND_ZC only), REPORT_USAGE.
+    if (flags & 13) != flags || (data[0] == 48 && (flags & 4) != 0) { return 22 }
+    prepare_datagram(data)
+}
+
+// Reserve both CQEs before sending. A counted timer may complete
+// between the two, along with its optional linked timeout.
+fn InlineCompletions.pair_room(out: InlineCompletions, q: IoRing, head: u64) -> bool {
+    let used = ring_distance(q.tail, head) + out.records.len() / cqe_size(q.setup)
+    for t in q.timers {
+        if !t.periodic && t.count == 1 {
+            if !t.skip_success { used = used + 1 }
+            if t.link is .Some(link) && !link.skip { used = used + 1 }
+        }
+    }
+    used + 2 <= q.capacity
+}
+
+fn InlineCompletions.release_buffer(mut out: InlineCompletions, mut q: IoRing, head: u64,
+    tag: u64, data: [u8]) needs { Linux } fails { std.os.Errno } {
+    let mode = std.bytes.load_u16_le(data, 2)
+    let report = (mode & 13) == mode && (mode & 8) != 0
+    // IORING_CQE_F_NOTIF and IORING_NOTIF_USAGE_ZC_COPIED. The usage
+    // bit is not a negative errno and cannot cancel the following link.
+    out.publish(mut q, head, tag, if report { 0x80000000u64 } else { 0u64 }, 8)?
+}
+
+test "copied sends validate the SQE layout and reserve both completions" {
+    let data = std.bytes.Bytes.zeroed(64)
+    for op in [47u8, 48] {
+        data.set(0, op)
+        for flags in [0u8, 1, 8, 9] {
+            data.set(2, flags)
+            assert ring_prepare(.None, data, false) == 0
+        }
+        data.set(2, 12)
+        assert ring_prepare(.None, data, false) == if op == 47 { 0 } else { 22 }
+        data.set(2, 0)
+        for pos in [3u64, 42, 46, 48, 55, 56, 63] {
+            data.set(pos, 1)
+            assert ring_prepare(.None, data, false) == 22
+            data.set(pos, 0)
+        }
+        data.set(1, SQ_SKIP_SUCCESS)
+        assert !zc_header(data) && ring_prepare(.None, data, false) == 22
+        data.set(1, 0)
+    }
+    let q = IoRing { file: -1, device: 0, inode: 0, entries: 2, capacity: 4 }
+    let out = InlineCompletions {}
+    q.tail = 1
+    assert out.pair_room(q, 0xffffffff)
+    out.records.resize(16, 0)
+    assert !out.pair_room(q, 0xffffffff)
+}

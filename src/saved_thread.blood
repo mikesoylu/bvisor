@@ -1,0 +1,73 @@
+namespace bvisor
+
+// Kernel registrations pointing into a thread's own user memory.
+// The thread keeps its original ID in the new private PID namespace.
+@derive(std.Json, Copy)
+struct ThreadState {
+    clear_tid: u64 = 0
+    robust: u64 = 0
+    rseq: u64 = 0
+    size: u32 = 0
+    signature: u32 = 0
+}
+
+fn registered_area(regions: Vec<Region>, address: u64, size: u64, align: u64) -> bool {
+    if address < 65536 || address > 0x800000000000 - size || address % align != 0 { return false }
+    let r = saved_region(regions, address) ?? { return false }
+    address + size <= r.end && r.flags == 6 && r.mapped_fd == 0
+}
+
+fn validate_thread(info: ThreadState, regions: Vec<Region>) fails { Error } {
+    ensure(info.clear_tid == 0 || registered_area(regions, info.clear_tid, 4, 4), "invalid clear-child-tid address")?
+    ensure(info.robust == 0 || registered_area(regions, info.robust, 24, 8), "invalid robust futex list head")?
+    if info.rseq == 0 {
+        ensure(info.signature == 0 && info.size == 0, "missing restartable sequence registration")?
+        return
+    }
+    ensure(info.size >= 32 && info.size <= 4096 && registered_area(regions, info.rseq, info.size.to_u64(), 32),
+        "invalid restartable sequence area")?
+    let end = info.rseq + info.size.to_u64()
+    ensure((info.robust + 24 <= info.rseq || info.robust >= end) &&
+        (info.clear_tid + 4 <= info.rseq || info.clear_tid >= end), "overlapping restartable sequence area")?
+}
+
+// Only read the fixed ABI word from our own stopped child. The kernel
+// would redirect the instruction pointer if a critical section were
+// active. Check both at capture and before installing a restored area.
+fn idle_sequence(t: Task, area: u64) needs { Linux } fails { Error, std.os.Errno } {
+    let word = [0u64]
+    let _ = Linux.trace_vec(101, 2, t.pid.to_i64(), area + 8, mut word)?
+    ensure(word[0] == 0, "checkpoint requires an idle restartable sequence area")?
+}
+
+fn capture_thread(mut info: ThreadState, t: Task, regions: Vec<Region>) needs { Linux } fails { Error, std.os.Errno } {
+    let head = [0u64]
+    let size = [0u64]
+    let _ = Linux.robust_list(274, t.pid.to_i64(), mut head, mut size)?
+    ensure(size[0] == 24, "unexpected robust list size")?
+    info.robust = head[0]
+    let b = std.bytes.Bytes.zeroed(24)
+    let n = Linux.trace_buf(101, 0x420f, t.pid.to_i64(), 24, mut b.slice_mut(0, 24))?
+    ensure(n == 24 && std.bytes.load_u32_le(b, 16) == 0, "unsupported restartable sequence configuration")?
+    info.rseq = std.bytes.load_u64_le(b, 0)
+    info.size = std.bytes.load_u32_le(b, 8)
+    info.signature = std.bytes.load_u32_le(b, 12)
+    validate_thread(info, regions)?
+    if info.rseq != 0 { idle_sequence(t, info.rseq)? }
+}
+
+test "restartable sequences require private aligned writable storage" {
+    let regions: Vec<Region> = [Region { base: 65536, end: 69632, flags: 6 }]
+    let info = ThreadState { robust: 65536, clear_tid: 65560, rseq: 65600, size: 32, signature: 0x53053053 }
+    validate_thread(info, regions)?
+    for address in [0u64, 65536u64, 65599u64, 69632u64, 0xffffffffffffffe0u64] {
+        info.rseq = address
+        assert (try validate_thread(info, regions)).is_err()
+    }
+    info.rseq = 65600
+    regions[0].mapped_fd = 3
+    assert (try validate_thread(info, regions)).is_err()
+    regions[0].mapped_fd = 0
+    regions[0].flags = 7
+    assert (try validate_thread(info, regions)).is_err()
+}

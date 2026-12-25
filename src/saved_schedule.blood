@@ -1,0 +1,84 @@
+namespace bvisor
+
+// This is the actual per-thread Linux state. The emulated sched_setattr
+// state is distinct and is never a source of host scheduler arguments.
+@derive(std.Json, Copy)
+struct NativeSchedule { policy: u32, nice: i32, io: u32 }
+
+const RESET_ON_FORK: u32 = 0x40000000
+
+fn validate_native_schedule(value: Option<NativeSchedule>, present: bool) fails { Error } {
+    let .Some(s) = value else { return } // Older images use the launch settings.
+    ensure(present && ordinary_policy(s.policy & 0xbfffffff) && s.nice >= -20 && s.nice <= 19,
+        "invalid saved native scheduler")?
+    let class = s.io >> 13
+    ensure(s.io == 0 || (class >= 1 && class <= 3 && (s.io & 8191) < 8), "invalid saved I/O priority")?
+}
+
+fn read_schedule(pid: i32) -> NativeSchedule needs { Linux } fails { Error, std.os.Errno } {
+    ensure(pid > 0, "missing scheduler owner")?
+    let tid = pid.to_i64()
+    let policy = Linux.get_scheduler(145, tid)?
+    // Raw getpriority returns 20 - nice, not the signed libc result.
+    let nice = 20 - Linux.task_priority(140, 0, tid, 0)?
+    let io = Linux.task_priority(252, 1, tid, 0)?
+    let s = NativeSchedule { policy: policy.to_u32(), nice: nice.to_i32(), io: io.to_u32() }
+    validate_native_schedule(.Some(s), true)?
+    s
+}
+
+priv fn io_rank(s: NativeSchedule) -> u32 {
+    if s.io != 0 { return s.io }
+    if (s.policy & 0xbfffffff) == 5 { return 0x6000 }
+    0x4000 + ((s.nice + 20) / 5).to_u32()
+}
+
+priv fn check_schedule_change(active: NativeSchedule, saved: NativeSchedule) fails { Error } {
+    validate_native_schedule(.Some(saved), true)?
+    if saved.nice != active.nice {
+        ensure(saved.nice >= 0 && saved.nice > active.nice, "saved nice would raise priority")?
+    }
+    // Keep RESET_ON_FORK and permit only lower-priority classes. An
+    // executable with a stricter launch policy cannot shed it by restore.
+    ensure(((saved.policy ^ active.policy) & RESET_ON_FORK) == 0 && saved.policy >= active.policy,
+        "saved policy exceeds launch priority")?
+    if saved.io != active.io {
+        ensure((saved.io == 0 || (saved.io >= 0x4004 && saved.io <= 0x4007) || saved.io == 0x6000)
+            && io_rank(saved) >= io_rank(active), "saved I/O priority exceeds launch priority")?
+    }
+}
+
+// Called only on a verified stopped task while its thread pidfd is held.
+fn restore_schedule(pid: i32, saved: NativeSchedule) needs { Linux } fails { Error, std.os.Errno } {
+    let active = read_schedule(pid)?
+    if active.policy == saved.policy && active.nice == saved.nice && active.io == saved.io { return }
+    check_schedule_change(active, saved)?
+    let tid = pid.to_i64()
+    if saved.nice != active.nice { let _ = Linux.task_priority(141, 0, tid, saved.nice.to_i64())? }
+    if saved.policy != active.policy { let _ = Linux.set_scheduler(144, tid, saved.policy.to_i64(), [0])? }
+    if saved.io != active.io { let _ = Linux.task_priority(251, 1, tid, saved.io.to_i64())? }
+    let actual = read_schedule(pid)?
+    ensure(actual.nice == saved.nice && actual.policy == saved.policy && actual.io == saved.io,
+        "cannot restore native scheduling settings")?
+}
+
+test "native scheduler restore cannot grant higher CPU or I/O priority" {
+    let start = NativeSchedule { policy: 0, nice: 0, io: 0 }
+    let batch = NativeSchedule { policy: 3, nice: 8, io: 0x4006 }
+    let idle = NativeSchedule { policy: 5, nice: 19, io: 0x6000 }
+    check_schedule_change(start, batch)?
+    check_schedule_change(batch, idle)?
+    for value in [
+        NativeSchedule { policy: 0, nice: 8, io: 0x4006 },
+        NativeSchedule { policy: 3, nice: 8, io: 0x4005 },
+        NativeSchedule { policy: 3, nice: 8, io: 0 },
+        NativeSchedule { policy: 3, nice: 7, io: 0x4006 },
+        NativeSchedule { policy: 3, nice: -1, io: 0x4006 },
+        NativeSchedule { policy: 3, nice: 9, io: 0x2007 },
+        NativeSchedule { policy: 6, nice: 9, io: 0x4007 },
+    ] {
+        assert (try check_schedule_change(batch, value)).is_err()
+    }
+    assert (try check_schedule_change(idle, start)).is_err()
+    assert (try validate_native_schedule(.Some(batch), false)).is_err()
+}

@@ -1,0 +1,362 @@
+namespace bvisor
+
+// The guest sees the Linux single-mmap ring layout. A sparse shmem file
+// supplies both the shared index pages and the separate SQE array. All
+// queue geometry and producer-owned counters are private supervisor state.
+const SQE_BASE: u64 = 0x10000000
+const CQE_BASE: u64 = 128
+const MAX_SQ: u64 = 1024
+const MAX_IO_RINGS: u64 = 32
+
+struct IoRing {
+    file: i32
+    device: u64
+    inode: u64
+    entries: u64
+    capacity: u64
+    paired: bool = true
+    setup: u32 = 0
+    issuer: u64 = 0
+    creator: i32 = 0
+    creator_maps: i32 = -1
+    // The supervisor stays in one network namespace. Never restore this
+    // value from an image or use it in place of checking a guest socket.
+    supervisor_net: u64 = 0
+    rules: Option<RingRestrictions> = .None
+    offsets: RingOffsets = RingOffsets {}
+    wait_clock: u32 = 1
+    head: u64 = 0
+    tail: u64 = 0
+    dropped: u64 = 0
+    overflow: u64 = 0
+    wait: Vec<RingWait> = []
+    polls: Vec<AioPoll> = []
+    timers: Vec<RingTimer> = []
+    fixed: Vec<i32> = []
+    buffers: BufferTable = BufferTable {}
+    provided: Vec<ProvidedGroup> = []
+    user_buffers: UserBufferTable = UserBufferTable {}
+    allocation: FileAllocation = FileAllocation {}
+    tags: Vec<u64> = []
+    counter: i32 = -1
+    async_only: bool = false
+}
+
+fn IoRing.indices(q: IoRing) -> u64 {
+    if (q.setup & RING_NO_ARRAY) != 0 { return 0 }
+    (CQE_BASE + q.capacity * cqe_size(q.setup) + 63) & 0xffffffffffffffc0
+}
+
+// Small queues put the entire SQ index array in the first page.
+// Read it with the producer tail. Never use the intervening CQEs or
+// any geometry from the shared page to select a file range.
+fn IoRing.submission_header(q: IoRing, submit: u64) -> u64 {
+    if submit == 0 || (q.setup & RING_NO_ARRAY) != 0 { return CQE_BASE }
+    let end = q.indices() + q.entries * 4
+    if end <= 2048 { end } else { CQE_BASE }
+}
+
+// SQEs live in writable shared pages. Round the file length up so that
+// writes to the last page never fall outside the saved file contents.
+fn ring_size(entries: u64, setup: u32) -> u64 {
+    SQE_BASE + ((entries * sqe_size(setup) + 4095) & 0xfffffffffffff000)
+}
+
+// Put both supervisor-owned cursors in the first aligned word and both
+// guest-owned cursors on the next cache line. Consumers use the offsets
+// advertised at setup. A restored guest may still use the older layout.
+fn IoRing.sq_tail(q: IoRing) -> u64 { if q.paired { 68 } else { 4 } }
+fn IoRing.cq_tail(q: IoRing) -> u64 { if q.paired { 4 } else { 68 } }
+
+fn ring_params(q: IoRing, indexed: bool) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.zeroed(120)
+    data.put_u32_le(0, q.entries.to_u32())
+    data.put_u32_le(4, q.capacity.to_u32())
+    data.put_u32_le(8, q.setup)
+    // SINGLE_MMAP, EXT_ARG, RSRC_TAGS, CQE_SKIP, RECVSEND_BUNDLE, MIN_TIMEOUT
+    let features = 1u32 | 256 | 1024 | 2048 | 16384 | 32768
+    data.put_u32_le(20, if indexed { features | 8192 } else { features }) // REG_REG_RING
+    let submit: Vec<u32> = [0, q.sq_tail().to_u32(), 8, 12, 16, 20, q.indices().to_u32()]
+    let complete: Vec<u32> = [64, q.cq_tail().to_u32(), 72, 76, 80, CQE_BASE.to_u32(), 84]
+    for i in 0..7 {
+        data.put_u32_le(40 + i * 4, submit[i])
+        data.put_u32_le(80 + i * 4, complete[i])
+    }
+    data
+}
+
+fn ring_header(q: IoRing) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.zeroed(CQE_BASE)
+    data.put_u32_le(8, (q.entries - 1).to_u32())
+    data.put_u32_le(12, q.entries.to_u32())
+    data.put_u32_le(72, (q.capacity - 1).to_u32())
+    data.put_u32_le(76, q.capacity.to_u32())
+    data
+}
+
+fn ring_store(file: i32, offset: u64, data: [u8]) needs { Linux } fails { std.os.Errno } {
+    let n = Linux.pwrite(file, data, offset.to_i64())?
+    if n != data.len().to_i64() { fail std.os.Errno { code: 5 } }
+}
+
+fn ring_counter(file: i32, offset: u64, value: u64) needs { Linux } fails { std.os.Errno } {
+    // The guest ABI and the supervisor are both little-endian amd64.
+    if Linux.pwrite_word(file, [value.to_u32()], 4, offset.to_i64())? != 4 { fail std.os.Errno { code: 5 } }
+}
+
+fn ring_load(file: i32, offset: u64, size: u64) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    let data = std.bytes.Bytes.zeroed(size)
+    let n = Linux.pread(file, mut data.slice_mut(0, size), offset.to_i64())?
+    if n != size.to_i64() { fail std.os.Errno { code: 5 } }
+    data
+}
+
+// The shared lock belongs to the guest's open file description and
+// survives dup/fork. The private handle is a separate open description.
+// A successful exclusive probe retires the ring. Voluntarily unlocking
+// can discard one's own ring but cannot select a different backing fd.
+fn reap_io_rings(mut rings: Vec<IoRing>) needs { Linux } {
+    let i = rings.len()
+    while i > 0 {
+        i = i - 1
+        if (Linux.flock(rings[i].file, 6) ?? -1) != 0 { continue }
+        let q = rings.swap_remove(i) ?? { continue }
+        for w in q.wait { w.request.respond(0, 9) }
+        close_polls(q.polls)
+        close_all(q.fixed)
+        close(q.creator_maps)
+        close(q.buffers.maps)
+        close(q.user_buffers.maps)
+        close(q.counter)
+        close(q.file)
+    }
+}
+
+fn setup_io_ring(mut rings: Vec<IoRing>, mut indices: RingIndex, group: str, offsets: RingOffsets, r: Request)
+    needs { Linux } fails { std.os.Errno } {
+    let params = r.input(r.b, 120)?
+    let setup = std.bytes.load_u32_le(params, 8)
+    let single = (setup & RING_SINGLE_ISSUER) != 0
+    if single && !indices.enabled { fail std.os.Errno { code: 22 } }
+    let shape = ring_geometry(r.a & 0xffffffff, std.bytes.load_u32_le(params, 4).to_u64(), setup)?
+    let entries = shape.0
+    for i in 28..40 { if params.view_range(0, 120)[i] != 0 { fail std.os.Errno { code: 22 } } }
+    reap_io_rings(mut rings)
+    if rings.len() >= MAX_IO_RINGS { fail std.os.Errno { code: 11 } }
+    if !shared_charge_domain(group) { fail std.os.Errno { code: 95 } }
+    let size = ring_size(entries, setup)
+    let limit: Vec<u64> = [0, 0]
+    let _ = Linux.get_limit(1, mut limit)?
+    if size > limit[0] { fail std.os.Errno { code: 27 } }
+    let file = Linux.memfd(c"bvisor-io-ring", 11)?
+    errdefer close(file)
+    let _ = Linux.truncate(file, size.to_i64())?
+    let _ = Linux.fcntl(file, 1033, 7)? // F_SEAL_SEAL | SHRINK | GROW
+    let st = stat_words(file)?
+    let q = IoRing { file, entries, setup, offsets, capacity: shape.1, device: st[0], inode: st[1] }
+    // Buffer cloning compares the address spaces that created the two
+    // rings, even if a caller subsequently inherits both descriptors.
+    q.creator = request_group(r)
+    if q.creator <= 0 { fail std.os.Errno { code: 3 } }
+    q.creator_maps = open("/proc/${r.tid}/maps", CLOEXEC, 0)?
+    errdefer close(q.creator_maps)
+    if single && (setup & RING_DISABLED) == 0 { q.issuer = indices.issuer(r.tid.to_i32())? }
+    ring_store(file, 0, ring_header(q))?
+    let guest = open("/proc/self/fd/$file", 2 | CLOEXEC, 0)?
+    defer close(guest)
+    let _ = Linux.flock(guest, 5)?
+    let code = r.copy_out(r.b, ring_params(q, indices.enabled))
+    if code != 0 { fail std.os.Errno { code: code.to_i32() } }
+    rings.push(q)
+    indices.remember(r.tid.to_i32())
+    r.inject(guest, CLOEXEC.to_u32())
+}
+
+fn ring_distance(tail: u64, head: u64) -> u64 { (tail + 0x100000000 - head) & 0xffffffff }
+
+fn ring_request(data: [u8]) -> FileOperation fails { std.os.Errno } {
+    let op = match data[0] {
+        1 => 7u16, 2 => 8u16, 3 => 2u16, // READV, WRITEV, FSYNC
+        4 | 22 => 0u16, 5 | 23 => 1u16, // READ_FIXED, READ, WRITE_FIXED, WRITE
+        _ => fail std.os.Errno { code: 22 },
+    }
+    let offset = std.bytes.load_u64_le(data, 8)
+    let current = offset == 0xffffffffffffffff && (op == 0 || op == 7)
+    FileOperation { target: std.bytes.load_u32_le(data, 4), op,
+        offset: if current { 0 } else { offset }, current,
+        address: std.bytes.load_u64_le(data, 16), count: std.bytes.load_u32_le(data, 24).to_u64() }
+}
+
+fn ring_op(mut pins: SubmissionPins, r: Request, files: SyncDomain, group: str, mut q: IoRing, data: [u8],
+    vectors: Vec<AioTransfer>, i: u64) -> FileResult needs { Linux } fails { std.os.Errno } {
+    if data[0] == 0 { return FileResult { value: 0 } }
+    if data[0] == 21 { return ring_statx(mut pins, r, files, data) }
+    if data[0] == 31 || data[0] == 32 {
+        // Legacy ranges have no registration handle of their own. A
+        // shared ring must not let another address space supply ranges
+        // for a pending read in the creator's memory.
+        if data[0] == 31 && !buffer_owner(q.creator, q.creator_maps, r) { fail std.os.Errno { code: 14 } }
+        if q.user_buffers.find(std.bytes.load_u16_le(data, 40)) != q.user_buffers.rings.len() {
+            fail std.os.Errno { code: 22 }
+        }
+        return FileResult { value: provide_buffers(mut q.provided, data, q.user_buffers.rings.len())? }
+    }
+    let number = std.bytes.load_u32_le(data, 4)
+    let fd = if (data[1] & 1) != 0 {
+        let index = number.to_u64()
+        if index >= q.fixed.len() || q.fixed[index] < 0 { fail std.os.Errno { code: 9 } }
+        q.fixed[index]
+    } else { pins.hold(r, files, number)? }
+    if data[0] == 8 || data[0] == 17 { return ring_file_range(r, fd, group, data) }
+    if data[0] == 24 {
+        // FADVISE errors break soft links, unlike SYNC_FILE_RANGE.
+        memory_advice(data)?
+        return FileResult { value: 0 }
+    }
+    if data[0] == 54 { return receive_file_slot(r, fd, data)? }
+    if data[0] == 55 { return ring_truncate(r, fd, group, std.bytes.load_u64_le(data, 8)) }
+    ring_data(mut pins, r, fd, group, mut q, data, vectors, i)?
+}
+
+fn ring_data(mut pins: SubmissionPins, r: Request, fd: i32, group: str, mut q: IoRing, data: [u8],
+    vectors: Vec<AioTransfer>, i: u64) -> FileResult needs { Linux } fails { std.os.Errno } {
+    if (data[1] & SQ_BUFFER_SELECT) != 0 {
+        let length = if data[0] == 1 { vectors[i].size } else { std.bytes.load_u32_le(data, 24).to_u64() }
+        return selected_read(mut pins, r, fd, group, mut q, data, length)?
+    }
+    if data[0] == 1 || data[0] == 2 { pinned_transfer(mut pins, r, fd, group, vectors[i])? }
+    else { pinned_operation(mut pins, r, fd, group, ring_request(data)?)? }
+}
+
+// Copy each SQE in full. The guest controls only the submission tail,
+// completion head and array entries. Recheck the index against the
+// private capacity before deriving an offset or touching a descriptor.
+fn enter_io_ring(mut q: IoRing, mut peers: Vec<IoRing>, mut attrs: GuestAttrs, files: SyncDomain, group: str,
+    channel: i32, r: Request, room: u64, size: u64, access: InlineAccess, mut shutdowns: ShutdownLog)
+    needs { Linux } fails { std.os.Errno } {
+    if (q.setup & RING_DISABLED) != 0 { fail std.os.Errno { code: 77 } }
+    let header = ring_load(q.file, 0, q.submission_header(r.b & 0xffffffff))?
+    let tail = std.bytes.load_u32_le(header, q.sq_tail()).to_u64()
+    let head = std.bytes.load_u32_le(header, 64).to_u64()
+    let pending = ring_distance(tail, q.head)
+    let completions = ring_distance(q.tail, head)
+    let previous = q.tail
+    if pending > q.entries || completions > q.capacity { fail std.os.Errno { code: 22 } }
+    let wait = (r.d & 1) != 0
+    let min = std.num.min(q.capacity, r.c & 0xffffffff)
+    let limit = std.num.min(AIO_BATCH, std.num.min(pending, r.b & 0xffffffff))
+    let before = q.head
+    let worker = false
+    if limit != 0 {
+        let batch = ring_batch(q, limit, header)?
+        worker = submit_batch(mut q, mut peers, mut attrs, files, group, head, r, room, channel, batch, access, mut shutdowns)?
+    }
+    let submitted = ring_distance(q.head, before)
+    if !q.polls.is_empty() { enter_read_shots(mut q, head, r)? }
+    // Publish all CQEs before a coalesced wakeup. Inline completions
+    // do not trigger an ASYNC-only registration.
+    notify_submissions(mut q, header, previous, channel, worker)?
+    completions = ring_distance(q.tail, head)
+    if wait && (r.b & 0xffffffff) == submitted {
+        // Successful submissions take precedence over a later wait error.
+        let waiter = try { ring_waiter(r, size, submitted, min, completions, q.wait_clock, q.offsets)? } catch {
+            std.os.Errno { code } => { r.respond(submitted, if submitted == 0 { code.to_u32() } else { 0 }); return },
+        }
+        if completions < min {
+            if q.wait.len() >= 64 {
+                r.respond(submitted, if submitted == 0 { 11 } else { 0 })
+                return
+            }
+            q.wait.push(waiter)
+            return
+        }
+    }
+    r.respond(submitted, 0)
+}
+
+fn io_ring_call(mut rings: Vec<IoRing>, mut indices: RingIndex, mut attrs: GuestAttrs, files: SyncDomain,
+    group: str, channel: i32, offsets: RingOffsets,
+    r: Request, size: u64, access: InlineAccess, mut shutdowns: ShutdownLog)
+    needs { Linux } fails { std.os.Errno } {
+    if r.nr == 425 { setup_io_ring(mut rings, mut indices, group, offsets, r)?; return }
+    if r.nr == 427 { register_ring(mut rings, mut indices, files, r, channel)?; return }
+    let indexed = (r.d & ENTER_INDEX) != 0
+    let flags = r.d & (0xffffffff ^ ENTER_INDEX)
+    if flags != 0 && flags != 1 && flags != 9 && flags != 41 { fail std.os.Errno { code: 22 } }
+    if (flags & 8) == 0 && r.e != 0 { fail std.os.Errno { code: 14 } }
+    let fd = if indexed { -1i32 } else { access.hold(r)? }
+    defer close(fd)
+    let st = if indexed { indices.identity(r)? } else {
+        let stat = stat_words(fd)?
+        (stat[0], stat[1])
+    }
+    let room = RING_PENDING
+    let index = rings.len()
+    for i in 0..rings.len() {
+        if rings[i].device == st.0 && rings[i].inode == st.1 { index = i }
+        else { room = room - rings[i].pending() }
+    }
+    // Lend the issuer and its peers separately to the submission
+    // engine. Restore the original poll order even on an enter error.
+    let q = rings.swap_remove(index) ?? { fail std.os.Errno { code: 9 } }
+    defer {
+        if index == rings.len() { rings.push(q) }
+        else {
+            let last = std.mem.replace(mut rings[index], q)
+            rings.push(last)
+        }
+    }
+    // A pure GETEVENTS call is not a submission, even on single-issuer rings.
+    if q.issuer != 0 && (r.b & 0xffffffff) != 0 { indices.check_issuer(q.issuer, r.tid.to_i32())? }
+    enter_io_ring(mut q, mut rings, mut attrs, files, group, channel, r, room, size, access, mut shutdowns)?
+}
+
+fn forget_io_rings(mut rings: Vec<IoRing>, fd: i32, channel: i32) needs { Linux } fails { std.os.Errno } {
+    for q in mut rings {
+        let i = q.wait.len()
+        while i > 0 {
+            i = i - 1
+            if q.wait[i].request.fd == fd { let _ = q.wait.swap_remove(i) ?? { continue } }
+        }
+        // The listener number can be reused as soon as it is closed.
+        // Release the socket and retire every callback that refers to it.
+        i = q.polls.len()
+        let previous = q.tail
+        let header = std.bytes.Bytes.new()
+        while i > 0 {
+            i = i - 1
+            if q.polls[i].receive is .Some(w) && w.request.fd == fd {
+                if header.len() == 0 { header = ring_load(q.file, 0, CQE_BASE)? }
+                let p = q.polls.swap_remove(i) ?? { continue }
+                finish_ring_poll(mut q, std.bytes.load_u32_le(header, 64).to_u64(), p, RING_CANCELED, false)?
+            }
+        }
+        if header.len() > 0 { ring_notify(mut q, header, previous, channel)? }
+    }
+    reap_io_rings(mut rings)
+}
+
+test "io_uring geometry and cursor wrap" {
+    assert ring_count(33, MAX_SQ, false)? == 64 && ring_count(1, MAX_SQ, false)? == 1
+    assert ring_count(1024, MAX_SQ, false)? == 1024
+    assert (try ring_count(1025, MAX_SQ, false)).is_err() && (try ring_count(0, MAX_SQ, false)).is_err()
+    assert ring_distance(1, 0xffffffff) == 2 && ring_distance(0, 1) == 0xffffffff
+    let q = IoRing { file: -1, device: 0, inode: 0, entries: 8, capacity: 16 }
+    let header = ring_header(q)
+    let params = ring_params(q, false)
+    assert std.bytes.load_u32_le(params, 44) == 68 && std.bytes.load_u32_le(params, 84) == 4
+    q.paired = false
+    let old = ring_params(q, false)
+    assert std.bytes.load_u32_le(old, 44) == 4 && std.bytes.load_u32_le(old, 84) == 68
+    assert (std.bytes.load_u32_le(ring_params(q, true), 20) & 8192) != 0
+    assert q.submission_header(0) == CQE_BASE && q.submission_header(8) == 416
+    q.setup = RING_NO_ARRAY
+    assert q.submission_header(8) == CQE_BASE
+    q.setup = RING_CQE32
+    assert q.submission_header(1) == 672
+    q.capacity = 1024
+    assert q.submission_header(8) == CQE_BASE
+    assert std.bytes.load_u32_le(params, 64) == 384
+    assert std.bytes.load_u32_le(params, 100) == 128
+    assert std.bytes.load_u32_le(header, 8) == 7 && std.bytes.load_u32_le(header, 72) == 15
+}

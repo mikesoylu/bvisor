@@ -1,0 +1,131 @@
+namespace bvisor
+
+// The cookie and object address are opaque guest values. Neither is
+// dereferenced during restore. File references use the guest's fd table.
+@derive(std.Json)
+struct SavedAioPoll {
+    fd: i32
+    counter: i32
+    mask: u64
+    event: AioEvent
+    skip_success: bool = false
+    link: Option<LinkDeadline> = .None
+    edge_consumed: Option<bool> = .None
+    read_group: Option<u16> = .None
+}
+
+@derive(std.Json)
+struct SavedAio {
+    id: u64
+    capacity: u64
+    events: Vec<AioEvent> = []
+    polls: Vec<SavedAioPoll> = []
+}
+
+fn capture_aio(contexts: Vec<AioContext>, pid: i32, files: Vec<FileImage>) -> Vec<SavedAio> needs { Linux }
+    fails { Error, std.os.Errno } {
+    let saved = Vec.new<SavedAio>()
+    for q in contexts {
+        ensure(q.group == pid, "unexpected AIO context owner")?
+        for waiter in q.waiting { ensure(!waiter.request.valid(), "cannot checkpoint active AIO waiter")? }
+        let image = SavedAio { id: q.id, capacity: q.capacity }
+        for i in 0..q.count { image.events.push(q.events[(q.head + i) % q.capacity]) }
+        for p in q.polls {
+            image.polls.push(SavedAioPoll { fd: registered_number(p.fd, files, pid)?,
+                counter: registered_number(p.counter, files, pid)?, mask: p.mask, event: p.event })
+        }
+        saved.push(image)
+    }
+    saved
+}
+
+// A descriptor can have independent native AIO and ring watches,
+// including multiple watches per queue. Count each one, not sockets.
+fn tcp_polls(image: ProcessImage) -> u64 {
+    if image.kernel.aio.is_empty() && image.task.rings.is_empty() { return 0 }
+    let tcp = Set.new<i32>()
+    for f in image.task.entries {
+        if f.inet is .Some(net) && net.tcp { tcp.insert(f.fd) }
+    }
+    let n = 0u64
+    for q in image.kernel.aio {
+        for p in q.polls { if tcp.contains(p.fd) { n = n + 1 } }
+    }
+    for q in image.task.rings {
+        for p in q.polls { if tcp.contains(p.fd) { n = n + 1 } }
+    }
+    n
+}
+
+fn restorable_poll(f: FileImage) -> bool {
+    if f.kind == "inet" { return f.inet.is_some() }
+    f.kind == "eventfd" || f.kind == "pipe" || f.kind == "fifo" || f.kind == "timerfd" || f.kind == "socketpair"
+}
+
+fn validate_aio_image(saved: Vec<SavedAio>, layout: Option<MemoryLayout>, files: Vec<FileImage>) fails { Error } {
+    if saved.is_empty() { return }
+    ensure(saved.len() <= AIO_CONTEXTS, "too many saved AIO contexts")?
+    let ids = Set.new<u64>()
+    let total = 0u64
+    let polls = 0u64
+    let base = 0u64
+    if layout is .Some(m) {
+        for i in 0..(m.auxv.len() / 2) {
+            if m.auxv[i * 2] == 33 { base = m.auxv[i * 2 + 1]; break }
+        }
+    }
+    ensure(base != 0 && base < 0x800000000000 && (base & 4095) == 0, "invalid AIO handle page")?
+    for q in saved {
+        ensure(q.id >= base && q.id < base + 4096 && (q.id & 31) == 0 && !ids.contains(q.id), "invalid AIO handle")?
+        let _ = ids.insert(q.id)
+        ensure(q.capacity > 0 && q.capacity <= AIO_DEPTH && q.events.len() + q.polls.len() <= q.capacity,
+            "invalid AIO queue depth")?
+        polls = polls + q.polls.len()
+        ensure(polls <= AIO_POLL_MAX, "too many pending AIO polls")?
+        for p in q.polls {
+            let target = false
+            ensure(!p.skip_success && p.read_group.is_none() && p.link.is_none() && p.edge_consumed.is_none(), "invalid native AIO poll flags")?
+            let notify = p.counter == -1
+            for f in files {
+                if f.alias >= 0 || f.transient { continue }
+                if f.fd == p.fd { target = restorable_poll(f) && !(f.kind == "fifo" && (f.flags & 3) == 2) }
+                if f.fd == p.counter { notify = f.kind == "eventfd" }
+            }
+            ensure(p.mask <= 65535 && target && notify && p.event.result == 0, "invalid AIO poll")?
+        }
+        total = total + q.capacity
+    }
+    ensure(total <= AIO_TOTAL, "saved AIO capacity exceeds limit")?
+}
+
+fn resume_poll(p: SavedAioPoll, t: Task, files: SyncDomain, channel: i32) -> AioPoll needs { Linux } fails { Error, std.os.Errno } {
+    let fd = Linux.get_task_fd(438, t.pidfd.to_i64(), p.fd.to_i64(), 0)?.to_i32()
+    errdefer close(fd)
+    let kind = fs_type(fd)?
+    ensure(pollable_special(fd, kind, files)?, "invalid resumed AIO poll")?
+    let closer = poll_closer(fd, kind, channel)?
+    let counter = -1i32
+    if p.counter >= 0 {
+        counter = Linux.get_task_fd(438, t.pidfd.to_i64(), p.counter.to_i64(), 0)?.to_i32()
+        errdefer close(counter)
+        ensure(event_counter(counter)?, "invalid resumed AIO eventfd")?
+    }
+    AioPoll { fd, counter, event: p.event, mask: p.mask, socket: kind == 0x534f434b, skip_success: p.skip_success,
+        tcp_closer: closer }
+}
+
+fn resume_aio(mut contexts: Vec<AioContext>, saved: Vec<SavedAio>, t: Task, files: SyncDomain, channel: i32)
+    needs { Linux } fails { Error, std.os.Errno } {
+    for q in saved {
+        let maps = open("/proc/${t.pid}/maps", 0, 0)?
+        errdefer close(maps)
+        ensure(mapped_region(maps, q.id, 32, 1), "unmapped AIO handle")?
+        let owner = Linux.fcntl(t.pidfd, 1030, 3)?
+        errdefer close(owner)
+        let ctx = AioContext { id: q.id, group: t.pid, maps, owner, capacity: q.capacity,
+            events: q.events.clone(), count: q.events.len() }
+        errdefer close_polls(ctx.polls)
+        for p in q.polls { ctx.polls.push(resume_poll(p, t, files, channel)?) }
+        contexts.push(ctx)
+    }
+}

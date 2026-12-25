@@ -1,0 +1,91 @@
+namespace bvisor
+
+// Each mmsghdr contains an amd64 msghdr, a four-byte length and
+// four bytes of padding. Limit work per dispatch, including MSG_PEEK.
+const ROUTE_MESSAGES: u64 = 64
+
+fn mmsg_limit(r: Request) -> u64 fails { std.os.Errno } {
+    if (r.d & 0x80000000) != 0 { fail std.os.Errno { code: 22 } }
+    std.num.min(r.c & 0xffffffff, ROUTE_MESSAGES)
+}
+
+fn mmsg_entry(r: Request, index: u64) -> Request fails { std.os.Errno } {
+    if r.b == 0 || r.b >= 0x8000000000000000 || index >= ROUTE_MESSAGES { fail std.os.Errno { code: 14 } }
+    let entry = r
+    entry.nr = if r.nr == 299 { 47u32 } else { 46u32 }
+    entry.b = r.b + index * 64
+    entry.c = r.d & 0xffffffff
+    if r.nr == 299 {
+        if index > 0 && (entry.c & 0x10000) != 0 { entry.c = entry.c | 64 } // MSG_WAITFORONE
+        entry.c = entry.c & 0xfffeffff
+    }
+    entry
+}
+
+fn route_length(mut pins: SubmissionPins, entry: Request, n: u64) needs { Linux } fails { std.os.Errno } {
+    let len = std.bytes.Bytes.new()
+    len.push_u32_le(n.to_u32())
+    socket_output(mut pins, entry, entry.b + 56, len)?
+}
+
+fn route_send_many(r: Request, domain: RouteDomain, endpoint: RouteSocket) -> u64 needs { Linux } fails { std.os.Errno } {
+    let limit = mmsg_limit(r)?
+    let pins = SubmissionPins {}
+    defer { release_pins(pins) }
+    for i in 0..limit {
+        try {
+            let entry = mmsg_entry(r, i)?
+            let n = route_send(entry, 0, domain, endpoint)?
+            route_length(mut pins, entry, n)?
+        } catch {
+            std.os.Errno { code } => {
+                if i == 0 { fail std.os.Errno { code } }
+                return i
+            },
+        }
+    }
+    limit
+}
+
+@derive(Copy)
+struct RouteBatch {
+    limit: u64 = 1
+    done: u64 = 0
+    end: u64 = 0
+    remaining: u64 = 0
+}
+
+// Linux updates the relative timeout after each successful receive.
+// SO_RCVTIMEO separately limits the wait for each individual packet.
+fn RouteBatch.advance(mut b: RouteBatch) -> bool needs { std.sys.Clock } {
+    b.done = b.done + 1
+    if b.end != 0 {
+        b.remaining = b.end - std.num.min(b.end, std.sys.Clock.now())
+        if b.remaining == 0 { return false }
+    }
+    b.done < b.limit
+}
+
+fn RouteBatch.finish(b: RouteBatch, r: Request) needs { Linux } {
+    if b.end != 0 && b.done != 0 {
+        let data = std.bytes.Bytes.new()
+        data.push_u64_le(b.remaining / 1000000000)
+        data.push_u64_le(b.remaining % 1000000000)
+        let code = r.copy_out(r.e, data)
+        if code != 0 { r.respond(0, code); return }
+    }
+    r.respond(b.done, 0)
+}
+
+test "netlink mmsg uses per-entry lengths and nonblocking reads only after the first WAITFORONE packet" {
+    let r = Request { fd: 1, tid: 2, id: 3, nr: 299, a: 4, b: 1024, c: 0x100000040, d: 0x40010002 }
+    let first = mmsg_entry(r, 0)?
+    let next = mmsg_entry(r, 1)?
+    assert first.nr == 47 && first.c == 0x40000002 && next.c == 0x40000042
+    assert first.b == 1024 && next.b == 1088 && r.b == 1024
+    assert mmsg_limit(r)? == 64 && (try mmsg_entry(r, 64)).is_err()
+    r.nr = 307
+    assert mmsg_entry(r, 2)?.c == 0x40010002
+    r.d = 0x80000000
+    assert (try mmsg_limit(r)).is_err()
+}

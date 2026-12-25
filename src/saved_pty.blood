@@ -1,0 +1,279 @@
+namespace bvisor
+
+// All masters share the ptmx inode. TIOCGPTN, not the inode or the
+// descriptor order, identifies which slave belongs to each one.
+@derive(std.Json)
+struct SavedPty {
+    index: u64
+    termios: Vec<u8>
+    window: Vec<u8>
+    packet: bool
+    locked: bool
+}
+
+priv fn raw_terminal(data: [u8]) -> bool {
+    // N_TTY, no input conversions or software flow control, no output
+    // processing, signals, canonical queue, echo or extended processing.
+    data.len() == 44 && data[16] == 0 && std.bytes.load_u32_le(data, 0) == 0 &&
+        (data[4] & 1) == 0 && (std.bytes.load_u32_le(data, 12) & 0x1800b) == 0
+}
+
+// The standard cbreak configuration disables canonical input and echo
+// but keeps signal keys, CR/LF conversion and software flow control.
+// Exclude output options whose visible effects depend on a hidden column.
+priv fn cbreak_terminal(data: [u8]) -> bool {
+    if data.len() != 44 || data[16] != 0 { return false }
+    let input = std.bytes.load_u32_le(data, 0)
+    let output = std.bytes.load_u32_le(data, 4)
+    let local = std.bytes.load_u32_le(data, 12)
+    (input & 0x45c0) == input && (output & 5) == output && (local & 0x8bb1) == local
+}
+
+fn cbreak_pairs(task: TaskImage) -> u64 {
+    let n = 0u64
+    for f in task.entries {
+        if f.pty is .Some(saved) && !raw_terminal(saved.termios) { n = n + 1 }
+    }
+    n
+}
+
+fn validate_pty(f: FileImage) fails { Error } {
+    let master = f.inode == 2
+    ensure(f.device > 0 && f.offset == 0 && f.size == 0 && f.mode <= 511 && f.bytes == 0 &&
+        f.backing.is_none() && f.capacity == 0 && f.counter == 0 && !f.semaphore &&
+        (f.flags & 0x88800) + 2 == f.flags, "unsupported PTY descriptor")?
+    ensure(if master { f.path == "/dev/pts/ptmx" && (f.flags & 0x8000) != 0 }
+        else { f.inode >= 3 && f.inode < 131 && f.path == "/dev/pts/${f.inode - 3}" },
+        "invalid private PTY path")?
+    if f.pty is .Some(saved) {
+        ensure(saved.index < 128 && (raw_terminal(saved.termios) || cbreak_terminal(saved.termios)) && saved.window.len() == 8,
+            "checkpoint needs a raw or cbreak PTY with standard line discipline")?
+    }
+}
+
+fn pty_pairs(task: TaskImage) -> u64 fails { Error } {
+    let masters = Set.new<u64>()
+    let slaves = Map.new<u64, u64>()
+    let device = 0u64
+    for f in task.entries {
+        if f.kind != "pty" || f.alias >= 0 { continue }
+        if device == 0 { device = f.device }
+        ensure(device == f.device, "PTY endpoints on different mounts")?
+        if f.pty is .Some(p) {
+            ensure(masters.insert(p.index), "duplicate PTY master")?
+        } else {
+            let index = f.inode - 3
+            if slaves.lookup(index) is .Some(mode) { ensure(f.mode == mode, "inconsistent slave mode")? }
+            slaves.insert(index, f.mode)
+        }
+    }
+    ensure(masters.len() == slaves.len(), "missing PTY endpoint")?
+    if masters.len() > 0 {
+        for i in 0..128 { ensure(masters.contains(i) == slaves.lookup(i).is_some(), "missing PTY slave")? }
+    }
+    masters.len()
+}
+
+priv fn pty_query(fd: i32, op: u64, len: u64) -> Vec<u8> needs { Linux } fails { std.os.Errno } {
+    let data = Vec.with_capacity<u8>(len)
+    for _ in 0..len { data.push(0) }
+    let _ = Linux.ioctl(fd, op, mut data)?
+    data
+}
+
+priv fn pty_number(fd: i32, op: u64) -> u32 needs { Linux } fails { std.os.Errno } {
+    let data = pty_query(fd, op, 4)?
+    std.bytes.load_u32_le(data, 0)
+}
+
+priv fn idle_pty(fd: i32) needs { Linux } fails { Error, std.os.Errno } {
+    // N_TTY poll flushes pending flip-buffer work before reporting an
+    // idle reader. FIONREAD also finds a short read below VMIN. Neither
+    // detects incomplete canonical lines. A stopped PTY has no
+    // write room and must fail the POLLOUT check.
+    let poll = [fd.to_u64() | (7u64 << 32)]
+    let _ = Linux.poll(mut poll, 1, 0)?
+    ensure((poll[0] >> 48) == 4 && pty_number(fd, 0x541b)? == 0 && pty_number(fd, 0x5411)? == 0,
+        "checkpoint needs idle PTY endpoints")?
+}
+
+priv fn check_pty_node(st: [u64], f: FileImage) needs { Linux } fails { Error } {
+    ensure(st[0] == f.device && st[1] == f.inode && st[2] == 1 && (st[3] & 65535) == 0x2000 + f.mode &&
+        (st[3] >> 32) == Linux.uid().to_u64() && (st[4] & 0xffffffff) == Linux.gid().to_u64(),
+        "private PTY identity changed")?
+    if f.inode == 2 { ensure(st[5] == 0x502, "invalid PTY master")? }
+    else { ensure(st[5] == 0x8800 + f.inode - 3, "invalid PTY slave")? }
+}
+
+priv fn has_session(master: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    try {
+        let _ = pty_number(master, 0x5429)?
+        return true
+    } catch {
+        std.os.Errno { code: 25 } => return false,
+        _ => ?,
+    }
+}
+
+fn capture_pty(mut f: FileImage, t: Task, devices: Set<u64>, st: [u64]) needs { Linux }
+    fails { Error, std.os.Errno } {
+    ensure(devices.contains(f.device), "checkpoint requires a private devpts mount")?
+    f.kind = "pty"
+    f.mode = st[3] & 511
+    check_pty_node(st, f)?
+    if f.alias >= 0 { return }
+    let fd = Linux.get_task_fd(438, t.pidfd.to_i64(), f.fd.to_i64(), 0)?.to_i32()
+    defer close(fd)
+    ensure(fs_type(fd)? == 0x1cd1, "expected private PTY")?
+    check_pty_node(stat_words(fd)?, f)?
+    ensure(Linux.fcntl(fd, 3, 0)? == pty_status(f), "unsupported PTY status flags")?
+    if f.inode == 2 {
+        // Only the master can distinguish no session from a session
+        // other than the checkpointing process's own.
+        ensure(!has_session(fd)?, "cannot checkpoint a controlling PTY")?
+        f.pty = .Some(SavedPty { index: pty_number(fd, 0x80045430)?.to_u64(),
+            termios: pty_query(fd, 0x802c542a, 44)?, window: pty_query(fd, 0x5413, 8)?,
+            packet: pty_number(fd, 0x80045438)? == 1, locked: pty_number(fd, 0x80045439)? == 1 })
+    }
+    validate_pty(f)?
+    idle_pty(fd)?
+}
+
+// Polling a slave flushes its pending input work, including STOP and
+// START characters that can leave a control byte on the master. Check
+// packet masters again after all slave descriptors have been sampled.
+fn check_pty_packets(image: TaskImage, t: Task, owners: Map<i32, Task>) needs { Linux } fails { Error, std.os.Errno } {
+    for f in image.entries {
+        let .Some(saved) = f.pty else { continue }
+        if !saved.packet { continue }
+        let owner = owners.lookup(f.fd) ?? t
+        let number = original_number(image.replacements, f.fd)
+        let fd = Linux.get_task_fd(438, owner.pidfd.to_i64(), number.to_i64(), 0)?.to_i32()
+        defer close(fd)
+        check_pty_node(stat_words(fd)?, f)?
+        ensure(pty_number(fd, 0x80045430)?.to_u64() == saved.index, "PTY master changed")?
+        idle_pty(fd)?
+    }
+}
+
+// The supervisor binds the image to the new mount after mount setup.
+// Only this value, never the saved device number, reaches restore.
+fn new_pty_device(root: i32, devices: Set<u64>) -> u64 needs { Linux } fails { Error, std.os.Errno } {
+    let dir = saved_node(root, "/dev/pts")?
+    defer close(dir)
+    let device = stat_words(dir)?[0]
+    ensure(fs_type(dir)? == 0x1cd1 && devices.contains(device), "missing private devpts mount")?
+    device
+}
+
+priv fn reopen_master(dir: i32, index: u64, floor: i32) -> i32 needs { Linux } fails { Error, std.os.Errno } {
+    // Do not cross submounts or follow symlinks. Keep scratch descriptors
+    // out of the way of both endpoints, even when the order is reversed.
+    let fd = Linux.open_in(437, dir.to_i64(), c"ptmx", [0x80102, 0, 7], 24)?.to_i32()
+    defer close(fd)
+    ensure(pty_number(fd, 0x80045430)?.to_u64() == index, "unexpected PTY number")?
+    Linux.fcntl(fd, 1030, floor)?
+}
+
+// Pathname opens add O_LARGEFILE. Brokered TIOCGPTPEER opens do
+// not. Both restore FD_CLOEXEC separately in the guest file table.
+priv fn pty_status(f: FileImage) -> i32 {
+    2 | (f.flags & 0x8800).to_i32()
+}
+
+priv fn restore_pty_pair(master: i32, f: FileImage, p: SavedPty, entries: Vec<FileImage>)
+    needs { Linux } fails { Error, std.os.Errno } {
+    check_pty_node(stat_words(master)?, f)?
+    let _ = Linux.unlock(master)?
+    for slave in entries {
+        if slave.kind != "pty" || slave.alias >= 0 || slave.inode != p.index + 3 { continue }
+        // TIOCGPTPEER with O_NOCTTY. Each independent open gets its
+        // own status flags, while the ordinary dup pass handles aliases.
+        let flags = pty_status(slave)
+        let fd = Linux.ioctl_arg(master, 0x5441, 0x100 | flags)?
+        defer { if fd != slave.fd { close(fd) } }
+        check_pty_node(stat_words(fd)?, slave)?
+        ensure(Linux.fcntl(fd, 3, 0)? == flags, "PTY slave flags changed")?
+        install_descriptor(fd, slave.fd)?
+    }
+    let termios = p.termios.clone()
+    let window = p.window.clone()
+    let _ = Linux.ioctl(master, 0x402c542b, mut termios)?
+    let _ = Linux.ioctl(master, 0x5414, mut window)?
+    let on = [1u8, 0, 0, 0]
+    if p.locked { let _ = Linux.ioctl(master, 0x40045431, mut on)? }
+    if p.packet { let _ = Linux.ioctl(master, 0x5420, mut on)? }
+    ensure(pty_query(master, 0x802c542a, 44)? == p.termios && pty_query(master, 0x5413, 8)? == p.window &&
+        (pty_number(master, 0x80045439)? == 1) == p.locked && (pty_number(master, 0x80045438)? == 1) == p.packet,
+        "PTY settings could not be restored")?
+    idle_pty(master)?
+    install_descriptor(master, f.fd)?
+}
+
+priv fn pty_root(device: u64, floor: i32) -> i32 needs { Linux } fails { Error, std.os.Errno } {
+    let root = Linux.open_in(437, -100, c"/dev/pts", [0x290000, 0, 6], 24)?.to_i32()
+    defer close(root)
+    ensure(stat_words(root)?[0] == device && fs_type(root)? == 0x1cd1, "private devpts mount changed")?
+    Linux.fcntl(root, 1030, floor)?
+}
+
+fn restore_ptys(task: TaskImage) needs { Linux } fails { Error, std.os.Errno } {
+    let masters = Map.new<u64, u64>()
+    let device = 0u64
+    let limit = 0u64
+    for i in 0..task.entries.len() {
+        let f = task.entries[i]
+        let .Some(p) = f.pty else { continue }
+        masters.insert(p.index, i)
+        limit = std.num.max(limit, p.index + 1)
+        device = f.device
+    }
+    if limit == 0 { return }
+    let floor = task.entries[task.entries.len() - 1].fd + 1
+    let dir = pty_root(device, floor)?
+    defer close(dir)
+    // Hold skipped indices until all higher numbered pairs are in place.
+    let held = Vec.new<i32>()
+    defer close_all(held)
+    for i in 0..limit {
+        let fd = reopen_master(dir, i, floor)?
+        let .Some(pos) = masters.lookup(i) else { held.push(fd); continue }
+        defer close(fd)
+        let f = task.entries[pos]
+        let .Some(p) = f.pty else { fail Error { message: "missing PTY settings" } }
+        restore_pty_pair(fd, f, p, task.entries)?
+    }
+}
+
+test "cbreak terminals allow CRLF and signal processing without echo or hidden canonical input" {
+    let term = std.bytes.Bytes.zeroed(44)
+    term.put_u32_le(0, 0x500)
+    term.put_u32_le(4, 5)
+    term.put_u32_le(12, 0x8a31)
+    assert cbreak_terminal(term) && !raw_terminal(term)
+    for bad in [2u32, 8, 0x40, 0x10000] {
+        term.put_u32_le(12, 0x8a31 | bad)
+        assert !cbreak_terminal(term)
+    }
+    term.put_u32_le(12, 0x8a31)
+    for bad in [16u32, 0x1800] {
+        term.put_u32_le(4, 5 | bad)
+        assert !cbreak_terminal(term)
+    }
+    term.put_u32_le(4, 5)
+    term.set(16, 1)
+    assert !cbreak_terminal(term) && !cbreak_terminal(term.view_range(0, 16))
+}
+
+test "raw terminal image rejects hidden canonical and flow state" {
+    let raw = std.bytes.Bytes.zeroed(44)
+    assert raw_terminal(raw)
+    for offset in [0u64, 4, 12, 16] {
+        raw.set(offset, 1)
+        assert !raw_terminal(raw)
+        raw.set(offset, 0)
+    }
+    raw.set(12, 2)
+    assert !raw_terminal(raw)
+    assert !raw_terminal(raw.view_range(0, 36))
+}

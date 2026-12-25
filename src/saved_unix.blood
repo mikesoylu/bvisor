@@ -1,0 +1,197 @@
+namespace bvisor
+
+// A nonempty name always includes its leading NUL and the exact abstract
+// byte string. Never interpret image data as a filesystem socket path.
+@derive(std.Json)
+struct UnixEndpoint {
+    tuning: UnixTuning = UnixTuning {}
+    node: Option<UnixNode> = .None
+    closed: u8 = 0
+    kind: u8
+    name: Vec<u8> = []
+    listener: bool = false
+    pending: Vec<u64> = []
+    waiting: bool = false
+    backlog: u32 = 0
+    peer: u64 = 0
+    send_charge: u32 = 0
+    readable: bool = false
+    passcred: bool = false
+    sndbuf: u32
+    rcvbuf: u32
+}
+
+// Linux reports the trailing NUL for a filesystem name. Abstract names
+// include every byte the caller supplied, including embedded NULs.
+fn UnixEndpoint.wire_name(s: UnixEndpoint) -> Vec<u8> {
+    if s.node is .Some(n) {
+        let name = Vec.with_capacity<u8>(n.path.len() + 1)
+        for i in 0..n.path.len() { name.push(n.path.byte(i)) }
+        name.push(0)
+        return name
+    }
+    s.name.clone()
+}
+
+fn unix_address_matches(addr: [u8], name: Vec<u8>) -> bool {
+    if addr.len() != name.len() + 2 || std.bytes.load_u16_le(addr, 0) != 1 { return false }
+    for i in 0..name.len() { if addr[2 + i] != name[i] { return false } }
+    true
+}
+
+fn UnixEndpoint.datagram(s: UnixEndpoint) -> bool {
+    s.kind == 2 && (!s.name.is_empty() || s.node.is_some())
+}
+
+fn UnixEndpoint.validate(s: UnixEndpoint) fails { Error } {
+    s.tuning.validate(false)?
+    ensure(s.kind == 1 || s.tuning.peek_offset == -1, "unexpected packet peek position")?
+    ensure(s.closed <= 3, "invalid Unix shutdown state")?
+    ensure(pair_type(s.kind) && (s.name.is_empty() || (s.name.len() <= 108 && s.name[0] == 0)),
+        "expected an unnamed or abstract Unix socket")?
+    if s.node is .Some(n) {
+        ensure(s.name.is_empty(), "ambiguous Unix socket address")?
+        n.validate()?
+    }
+    ensure(if s.listener { (!s.name.is_empty() || s.node.is_some()) && s.kind != 2 && s.backlog <= 0x7fffffff }
+        else { s.backlog == 0 }, "invalid Unix listen state")?
+    ensure(!s.waiting || (!s.listener && !s.passcred && s.kind != 2), "invalid pending Unix client")?
+    ensure(s.pending.is_empty() || (s.listener && !s.passcred), "invalid Unix accept queue")?
+    ensure(s.sndbuf > 0 && s.sndbuf <= 16777216 && s.rcvbuf > 0 && s.rcvbuf <= 16777216,
+        "invalid Unix socket buffer size")?
+    ensure((s.peer == 0 && s.send_charge == 0 && !s.readable) || (s.datagram() &&
+        (!s.passcred || (s.send_charge == 0 && !s.readable))), "invalid Unix datagram state")?
+}
+
+fn unix_count(task: TaskImage) -> (u64, u64) fails { Error } {
+    let count = 0u64
+    let listeners = 0u64
+    for i in 0..task.entries.len() {
+        let f = task.entries[i]
+        let .Some(s) = f.unix else { continue }
+        s.validate()?
+        ensure(f.inode != 0 && f.inode <= 0xffffffff && (f.bytes == 0 || s.readable), "invalid Unix endpoint")?
+        for j in 0..i {
+            if task.entries[j].alias >= 0 { continue }
+            if task.entries[j].unix is .Some(p) {
+                ensure(f.inode != task.entries[j].inode && (s.name.is_empty() || s.kind != p.kind || s.name != p.name),
+                    "duplicate Unix endpoint")?
+            }
+        }
+        count = count + 1
+        if s.listener { listeners = listeners + 1 }
+    }
+    if count != 0 { let _ = unix_nodes(task)? }
+    (count, listeners)
+}
+
+fn capture_unix_endpoint(fd: i32, record: UnixRecord, leader: Task, root: i32, layers: Map<str, Layer>) -> UnixEndpoint
+    needs { Linux } fails { Error, std.os.Errno } {
+    // UNIX_DIAG_RQLEN is (pending accepts, max backlog) for a
+    // listener. Bound datagrams can have queues and a connected peer.
+    let listening = record.state == 10
+    let messages = record.kind == 2 && !record.name.is_empty()
+    // A one-way datagram connect can mark both sockets established,
+    // even though only the caller has a UNIX_DIAG_PEER.
+    ensure((if messages { record.state == 1 ||
+        (record.state == 7 && record.peer == 0) } else { (listening || record.waiting || record.state == 7) &&
+        record.peer == 0 && (listening || (record.queued == 0 && record.send == 0)) }),
+        "unsupported Unix socket state or queued data before accept")?
+    let reference = Linux.socket(1, record.kind.to_i32() | CLOEXEC, 0)?
+    defer close(reference)
+    ensure(net_cookie(fd)? == net_cookie(reference)? && socket_setting(fd, 3)?[0] == record.kind.to_u32() &&
+        (socket_setting(fd, 30)?[0] == 1) == listening, "inconsistent Unix socket context")?
+    let creds = socket_setting(fd, 17)?
+    if record.waiting {
+        // A zero-length sequenced packet also consumes send memory.
+        ensure(check_socket(fd, leader, reference)? == record.kind && packet_charge(fd)? == 0,
+            "pending Unix client has data or modified settings")?
+    } else if listening {
+        ensure(creds[4] == 12 && creds[0] == leader.pid.to_u32() && creds[1] == Linux.uid() &&
+            creds[2] == Linux.gid(), "Unix listener belongs to another process")?
+    } else {
+        ensure(creds == socket_setting(reference, 17)?, "stale Unix peer credentials")?
+    }
+    default_sockopts(fd, reference, 1, [10, 15, 19, 34, 76])?
+    // An empty datagram is readable even with a reported byte count
+    // of zero. Never drop it or consume SO_ERROR while checking.
+    let poll = [fd.to_u64() | (0x2003u64 << 32)]
+    let _ = Linux.poll(mut poll, 1, 0)?
+    let readable = ((poll[0] >> 48) & 1) != 0
+    let eof = (record.closed & 1) != 0
+    ensure(((poll[0] >> 48) & 0x2e) == 0 && (((poll[0] >> 48) & 0x2000) != 0) == eof &&
+        (!readable || eof || messages || !record.pending.is_empty()) && ((record.queued == 0 && !eof) || readable),
+        "unexpected Unix input or error")?
+    // Read shutdown alone reports POLLIN. In that case inspect even a
+    // zero byte datagram queue in the second pass before marking it saved.
+    let saved = UnixEndpoint { kind: record.kind, name: record.name.clone(), listener: listening, closed: record.closed,
+        tuning: unix_tuning(fd, reference, false)?,
+        pending: record.pending.clone(), waiting: record.waiting,
+        backlog: if listening { record.send } else { 0 }, peer: record.peer, readable: messages && readable && !eof,
+        send_charge: if messages { record.send } else { 0 }, passcred: socket_setting(fd, 16)?[0] != 0,
+        sndbuf: socket_setting(fd, 7)?[0], rcvbuf: socket_setting(fd, 8)?[0] }
+    if record.vfs_inode != 0 {
+        saved.node = .Some(capture_unix_node(record, root, layers)?)
+        saved.name.clear()
+    }
+    saved.validate()?
+    saved
+}
+
+fn restore_unix_endpoint(f: FileImage, s: UnixEndpoint) needs { Linux } fails { Error, std.os.Errno } {
+    s.validate()?
+    let fd = Linux.socket(1, s.kind.to_i32() | CLOEXEC | 0x800, 0)?
+    defer { if fd != f.fd { close(fd) } }
+    socket_buf(fd, 7, s.sndbuf)?
+    socket_buf(fd, 8, s.rcvbuf)?
+    if s.passcred { let _ = Linux.set_sock_int(54, fd.to_i64(), 1, 16, [1], 4)? }
+    if s.node is .Some(n) { bind_unix_node(fd, n, f.unix_device)? }
+    if !s.name.is_empty() {
+        let address = abstract_address(s.name)?
+        let _ = Linux.bind(fd, address, address.len().to_u32())?
+    }
+    if s.listener { let _ = Linux.listen(fd, s.backlog.to_i32())? }
+    restore_unix_tuning(fd, s.tuning)?
+    install_descriptor(fd, f.fd)?
+}
+
+fn unix_shutdown_count(entries: Vec<FileImage>) -> u64 {
+    let count = 0u64
+    for f in entries { if f.unix is .Some(s) && s.closed != 0 { count = count + 1 } }
+    count
+}
+
+// Apply shutdown after recreating pending connections and queued
+// datagrams, before registering epoll interests. Closing the read side
+// of a listener earlier could refuse a previously established client.
+fn restore_unix_shutdown(entries: Vec<FileImage>) needs { Linux } fails { Error } {
+    for f in entries {
+        let .Some(s) = f.unix else { continue }
+        if s.closed == 0 { continue }
+        ensure(Linux.shutdown(f.fd, s.closed.to_i32() - 1) == 0, "cannot restore Unix shutdown")?
+    }
+}
+
+test "Unix endpoint records accept binary abstract names and reject filesystem paths" {
+    let s = UnixEndpoint { kind: 5, listener: true, name: [0, 255, 0, 65, 0], backlog: 128, sndbuf: 4096, rcvbuf: 8192 }
+    s.closed = 4
+    assert (try s.validate()).is_err()
+    s.closed = 3
+    s.validate()?
+    s.name[0] = 47
+    assert (try s.validate()).is_err()
+    s.name.clear()
+    assert (try s.validate()).is_err()
+    s.listener = false
+    assert (try s.validate()).is_err()
+    s.backlog = 0
+    s.validate()?
+    s.name.push(0)
+    s.kind = 2
+    s.listener = true
+    assert (try s.validate()).is_err()
+    s.listener = false
+    s.validate()?
+    while s.name.len() <= 108 { s.name.push(0) }
+    assert (try s.validate()).is_err()
+}

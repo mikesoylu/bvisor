@@ -1,0 +1,200 @@
+namespace bvisor
+
+@derive(std.Json, Copy)
+struct LinkStats {
+    queuesUsed: u64 = 0
+    txPartial: u64 = 0
+    rxPartial: u64 = 0
+    groMerged: u64 = 0
+    txGSO: u64 = 0
+}
+
+// The transport gets a private message socket, never the capture file.
+// Do not delay a guest or another flow if a log writer falls behind.
+struct Tunnel {
+    checksums: LinkChecksums = LinkChecksums {}
+    staging: std.bytes.Bytes = std.bytes.Bytes.new()
+    fd: i32
+    capture: i32 = -1
+    binary: bool = false
+    dropped: u64 = 0
+    stats: LinkStats = LinkStats {}
+    row: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn Tunnel.record(mut tun: Tunnel, packet: [u8], inbound: bool) needs { Linux } {
+    if tun.capture < 0 { return }
+    let now: [u64; 2] = [0, 0]
+    let _ = Linux.clock_time(0, mut now) ?? { tun.dropped = tun.dropped + 1; return }
+    let size = if tun.binary { packet.len() } else { packet_head(packet) }
+    // One bounded allocation per link. send copies the current record
+    // synchronously, including for a nonblocking socket.
+    tun.row.clear()
+    tun.row.push_u32_le(now[0].to_u32())
+    tun.row.push_u32_le((now[1] / 1000).to_u32())
+    tun.row.push_u32_le(size.to_u32())
+    tun.row.push_u32_le(packet.len().to_u32())
+    tun.row.push_bytes(packet[0..size])
+    // This byte belongs only to the writer protocol.
+    tun.row.push_byte(if inbound { 1 } else { 0 })
+    if (Linux.send(tun.capture, tun.row, 0x4040) ?? -1) != tun.row.len().to_i64() {
+        tun.dropped = tun.dropped + 1
+    }
+}
+
+// Classic little-endian PCAP 2.4 with microsecond timestamps. The
+// private TUN carries raw IPv4 and IPv6, without Ethernet or TUN headers.
+priv fn pcap_header() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0xa1b2c3d4)
+    b.push_u16_le(2)
+    b.push_u16_le(4)
+    b.push_u64_le(0)
+    b.push_u32_le(LINK_MTU.to_u32())
+    b.push_u32_le(101) // LINKTYPE_RAW
+    b
+}
+
+priv fn valid_record(row: [u8], binary: bool) -> bool {
+    if row.len() < 18 || row.len() > 17 + LINK_MTU || row[row.len() - 1] > 1 { return false }
+    let size = (row.len() - 17).to_u32()
+    let wire = std.bytes.load_u32_le(row, 12)
+    if wire < size || wire.to_u64() > LINK_MTU || (binary && wire != size) { return false }
+    if !binary && size.to_u64() > MAX_PACKET_HEAD { return false }
+    std.bytes.load_u32_le(row, 4) < 1000000 && std.bytes.load_u32_le(row, 8) == size &&
+        ((row[16] >> 4) == 4 || (row[16] >> 4) == 6)
+}
+
+priv fn write_capture(binary: bool, summary: LogOutput, mut records: u64) needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let capacity = 17 + (if binary { LINK_MTU } else { MAX_PACKET_HEAD })
+    let buf = std.bytes.Bytes.zeroed(capacity)
+    while true {
+        let n = Linux.recv(0, mut buf.slice_mut(0, capacity), 0x20)?
+        if n == 0 { return }
+        if n > capacity.to_i64() { continue }
+        let row = buf.view_range(0, n.to_u64())
+        if !valid_record(row, binary) { continue }
+        let end = row.len() - 1
+        if binary { write_all(1, row[0..end])? }
+        if summary.enabled() {
+            let wire = std.bytes.load_u32_le(row, 12).to_u64()
+            summary.write_record("info", packet_summary(row[16..end], row[end] == 1, wire))?
+        }
+        records = records + 1
+    }
+}
+
+// Before unshare the runtime has no namespace capabilities to drop.
+// As for the network relay, clear the host capability sets directly.
+priv fn capture_writer(channel: i32, fd: i32, o: Options) needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(15, c"rb-packets".as_ptr(), 0, 0, 0)?
+    let _ = Linux.prctl(38, 1, 0, 0, 0)?
+    let _ = Linux.caps([0x20080522, 0], [0, 0, 0, 0, 0, 0])?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let _ = Linux.dup(channel, 0)?
+    let summary = LogOutput { format: o.logs.debug.format.clone(), stderr: o.packet_stderr >= 0 }
+    if fd >= 0 { let _ = Linux.dup(fd, 1)? } else { close(1) }
+    if summary.stderr { let _ = Linux.dup(o.packet_stderr, 2)? } else { close(2) }
+    if o.log_packets && o.logs.debug.fd >= 0 {
+        let _ = Linux.dup(o.logs.debug.fd, 3)?
+        summary.fd = 3
+    } else { close(3) }
+    let _ = Linux.close_range(4, 0xffffffff, 0)?
+    let rules = Linux.landlock_new(444, [FILE_RIGHTS], 8, 0)?
+    let _ = Linux.landlock_enter(446, rules, 0)?
+    close(rules.to_i32())
+    confine_worker(if summary.enabled() { .PacketWriter } else { .LogWriter })?
+    if fd >= 0 { write_all(1, pcap_header())? }
+    let _ = Linux.send(0, [1], 0x4000)?
+    let records = 0u64
+    let code = try { write_capture(fd >= 0, summary, mut records)?; 0u32 } catch {
+        std.os.Errno { code } => code.to_u32(),
+    }
+    let ack = std.bytes.Bytes.new()
+    ack.push_u32_le(code)
+    ack.push_u64_le(records)
+    let _ = Linux.send(0, ack, 0x4000)?
+}
+
+fn start_capture(o: Options) -> Broker needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    if o.pcap_log.is_empty() && !o.log_packets { return Broker { pid: -1, channel: -1 } }
+    let fd = if o.pcap_log.is_empty() { -1 } else { open(o.pcap_log, 0xc1 | NOFOLLOW, 384)? }
+    defer close(fd)
+    let pair = socket_pair()?
+    errdefer close(pair.0)
+    let pid = Linux.fork()?
+    if pid == 0 {
+        try { capture_writer(pair.1, fd, o)? } catch { std.os.Errno { code } => worker_exit(code) }
+        worker_exit(0)
+    }
+    close(pair.1)
+    errdefer terminate(pid)
+    let ready: [u8; 1] = [0]
+    ensure(readable(pair.0, 5000) && Linux.recv(pair.0, mut ready, 0x20)? == 1 && ready[0] == 1,
+        "packet log writer startup failed")?
+    Broker { pid, channel: pair.0 }
+}
+
+// A single final handshake gives the relay a chance to report drops
+// before closing its sending endpoint. Avoid a syscall per dropped frame.
+fn finish_relay(workers: Vec<Broker>, mut record: Record) -> i32 needs { Linux } {
+    for worker in workers {
+        if (Linux.send(worker.channel, "F", 0x4040) ?? -1) != 1 { return 5 }
+    }
+    let total = LinkStats {}
+    let drops = 0u64
+    let result = std.bytes.Bytes.zeroed(48)
+    for worker in workers {
+        if !readable(worker.channel, 250) { return 110 }
+        if (Linux.recv(worker.channel, mut result.slice_mut(0, 48), 0x60) ?? -1) != 48 { return 5 }
+        drops = drops.saturating_add(std.bytes.load_u64_le(result, 0))
+        total.txPartial = total.txPartial.saturating_add(std.bytes.load_u64_le(result, 8))
+        total.rxPartial = total.rxPartial.saturating_add(std.bytes.load_u64_le(result, 16))
+        total.groMerged = total.groMerged.saturating_add(std.bytes.load_u64_le(result, 24))
+        total.txGSO = total.txGSO.saturating_add(std.bytes.load_u64_le(result, 32))
+        total.queuesUsed = total.queuesUsed.saturating_add(std.bytes.load_u64_le(result, 40))
+    }
+    record.linkStats = .Some(total)
+    record.packetsDropped = drops
+    0
+}
+
+// Shut down the sending side, including its copy in the relay, then
+// wait for the records already in the queue before publishing exit.
+fn finish_capture(channel: i32, relay: Vec<Broker>, mut record: Record) needs { Linux } {
+    let error = finish_relay(relay, mut record)
+    record.linkStatsError = error
+    let _ = Linux.shutdown(channel, 1)
+    if !readable(channel, 1000) { record.packetLogError = 110; return }
+    let result = std.bytes.Bytes.zeroed(12)
+    if (Linux.recv(channel, mut result.slice_mut(0, 12), 0x60) ?? -1) != 12 {
+        record.packetLogError = 5
+        return
+    }
+    record.packetLogError = std.bytes.load_u32_le(result, 0).to_i32()
+    record.packetsLogged = std.bytes.load_u64_le(result, 4)
+    if record.packetLogError == 0 { record.packetLogError = error }
+}
+
+test "packet capture validates frame length, version, direction and timestamp" {
+    let header = pcap_header()
+    assert header.len() == 24 && std.bytes.load_u32_le(header, 20) == 101
+    let b = std.bytes.Bytes.zeroed(37)
+    b.put_u32_le(8, 20)
+    b.put_u32_le(12, 20)
+    b.set(16, 0x45)
+    assert valid_record(b, true) && valid_record(b, false)
+    b.put_u32_le(12, 65535)
+    assert valid_record(b, false) && !valid_record(b, true)
+    b.put_u32_le(12, 19)
+    assert !valid_record(b, false)
+    b.put_u32_le(12, 20)
+    for i in [4u64, 8, 12, 16] {
+        let bad = b.clone()
+        bad.put_u32_le(i, 0xffffffff)
+        assert !valid_record(bad, true) && !valid_record(bad, false)
+    }
+    b.set(36, 2)
+    assert !valid_record(b, true) && !valid_record(b"", false)
+}

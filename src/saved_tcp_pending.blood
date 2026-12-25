@@ -1,0 +1,192 @@
+namespace bvisor
+
+// One client still waiting in each accept queue can be restored without
+// guessing connection order. Do not accept or read the source's child.
+// Confirm the listener, the client's open file and the unaccepted peer
+// independently from a fixed diagnostic dump of this network namespace.
+fn tcp_waiting(entries: Vec<FileImage>) -> u64 {
+    let count = 0u64
+    for f in entries {
+        if f.inet is .Some(net) && net.pending { count = count + 1 }
+    }
+    count
+}
+
+fn pending_shutdowns(entries: Vec<FileImage>, pairs: Vec<TcpPair>) -> u64 {
+    let count = 0u64
+    for pair in pairs {
+        if pair.waiting && entries[pair.client].inet is .Some(net) && net.fin != 0 { count = count + 1 }
+    }
+    count
+}
+
+fn diagnostic_local(row: [u8], at: u64, net: SavedInet, wildcard: bool) -> bool {
+    if !net.ipv6 { return std.bytes.load_u32_be(row, at) == (if wildcard { 0 } else { 0x7f000001 }) }
+    std.bytes.load_u64_le(row, at) == 0 && std.bytes.load_u64_be(row, at + 8) == (if wildcard { 0 } else { 1 })
+}
+
+fn delayed_loopback(task: TaskImage) -> u64 {
+    let n = 0u64
+    for entry in task.entries {
+        if entry.inet is .Some(net) && net.late_loopback { n = n + 1 }
+    }
+    n
+}
+
+// idiag_if describes the binding of each socket independently. There
+// is no userspace fd for a connection still in the accept queue.
+fn pending_tcp_evidence(rows: [u8], listener: SavedInet, inode: u64, client: SavedInet, source: u64, siblings: Set<u64>)
+    -> bool fails { Error } {
+    ensure(inode > 0 && inode <= 0xffffffff && source > 0 && source <= 0xffffffff && inode != source,
+        "invalid pending TCP endpoint identities")?
+    let found = 0u32
+    let late = false
+    let off = 0u64
+    while off < rows.len() {
+        ensure(rows.len() - off >= 88, "truncated TCP diagnostic record")?
+        let size = std.bytes.load_u32_le(rows, off).to_u64()
+        ensure(size >= 88 && size <= rows.len() - off, "invalid TCP diagnostic size")?
+        let row = rows[off..off + size]
+        off = off + size
+        let local = std.bytes.load_u16_be(row, 20)
+        let peer = std.bytes.load_u16_be(row, 22)
+        let role = if local == listener.port && peer == 0 { 1u32 }
+            else if local == client.port && peer == listener.port { 2u32 }
+            else if local == listener.port && peer == client.port { 4u32 }
+            else { continue }
+        let id = std.bytes.load_u32_le(row, 84).to_u64()
+        // Only a verified idle member of this same reuse group may
+        // duplicate the listener's address in the diagnostic table.
+        if role == 1 && id != inode && siblings.contains(id) {
+            ensure(row[17] == 10 && diagnostic_local(row, 24, listener, listener.wildcard) &&
+                std.bytes.load_u32_le(row, 72) == 0, "shared listener became ready")?
+            continue
+        }
+        ensure((found & role) == 0 && row[16] == (if listener.ipv6 { 10 } else { 2 }),
+            "ambiguous pending TCP connection")?
+        let dev = std.bytes.load_u32_le(row, 56)
+        let bound = if role == 2 { client.tuning.loopback_device } else { listener.tuning.loopback_device }
+        if role == 4 && bound && dev == 0 { late = true }
+        else { ensure(dev == (if bound { 1 } else { 0 }), "unexpected interface on pending TCP socket")? }
+        if role == 1 {
+            ensure(row[17] == 10 && id == inode && diagnostic_local(row, 24, listener, listener.wildcard) &&
+                diagnostic_local(row, 40, listener, true) && std.bytes.load_u32_le(row, 72) == 1 &&
+                std.bytes.load_u32_le(row, 76) == listener.backlog, "TCP accept queue changed")?
+        } else {
+            // A child without an attached struct socket has no inode.
+            // After a FIN the receiving sequence advances once, even
+            // though no application bytes are queued. The client must
+            // have a fully acknowledged FIN and an empty write queue.
+            let sent = (client.fin & 1) != 0
+            let state = if !sent { 1u8 } else if role == 2 { 5u8 } else { 8u8 }
+            let expected = if sent && role == 4 { 1u64 } else { 0u64 }
+            ensure(row[17] == state && id == (if role == 2 { source } else { 0 }) &&
+                diagnostic_local(row, 24, listener, false) && diagnostic_local(row, 40, listener, false) &&
+                std.bytes.load_u64_le(row, 72) == expected, "pending TCP connection has data or changed state")?
+        }
+        found = found | role
+    }
+    ensure(found == 7, "missing pending TCP connection")?
+    late
+}
+
+fn validate_tcp_queues(mut entries: Vec<FileImage>, pairs: Vec<TcpPair>) needs { Linux } fails { Error, std.os.Errno } {
+    for ipv6 in [false, true] {
+        let rows = std.bytes.Bytes.new()
+        for pair in pairs {
+            if !pair.waiting { continue }
+            let .Some(listener) = entries[pair.server].inet else { fail Error { message: "missing TCP listener" } }
+            if listener.ipv6 != ipv6 { continue }
+            let .Some(client) = entries[pair.client].inet else { fail Error { message: "missing TCP client" } }
+            if rows.len() == 0 { rows = local_inet_diagnostics(ipv6, 6)? }
+            let siblings = Set.new<u64>()
+            if listener.reuse_port {
+                for f in entries {
+                    let n = f.inet ?? { continue }
+                    if n.tcp && n.reuse_port && n.ipv6 == ipv6 && n.port == listener.port &&
+                        n.peer_port == 0 && !n.idle && !n.pending { siblings.insert(f.inode) }
+                }
+            }
+            let late = pending_tcp_evidence(rows, listener, entries[pair.server].inode, client, entries[pair.client].inode, siblings)?
+            if late {
+                let saved = listener.clone()
+                saved.late_loopback = true
+                entries[pair.server].inet = .Some(saved)
+            }
+        }
+    }
+}
+
+// Recreate the waiting clients only after ordinary connections have
+// been accepted. Pending sockets inherit the restored listener options.
+fn restore_tcp_queues(entries: Vec<FileImage>, pairs: Vec<TcpPair>, floor: i32) needs { Linux } fails { Error, std.os.Errno } {
+    for pair in pairs {
+        if !pair.waiting { continue }
+        let .Some(listener) = entries[pair.server].inet else { fail Error { message: "missing TCP listener" } }
+        let .Some(client) = entries[pair.client].inet else { fail Error { message: "missing TCP client" } }
+        let fd = bound_tcp(client, floor, pair.shared)?
+        defer close(fd)
+        connect_loopback(fd, listener, pair.listener)?
+        restore_tcp_options(fd, client, pair.shared)?
+        restore_inet_tuning(fd, client)?
+        // Leave the server side in the listener. A future accept must
+        // see both its original peer address and any already queued EOF.
+        if client.fin != 0 {
+            let how = if client.fin == 4 { 0i32 } else if client.fin == 1 { 1 } else { 2 }
+            ensure(Linux.shutdown(fd, how) == 0, "cannot replay pending TCP shutdown")?
+        }
+        let status = listener_queue(pair.listener)?
+        ensure(status.0 == listener.backlog && status.1 && tcp_shutdown_state(fd)? == client.fin,
+            "TCP accept queue replay failed")?
+        let _ = Linux.dup(fd, entries[pair.client].fd)?
+    }
+}
+
+test "a pending TCP connection requires two empty queues and one unaccepted endpoint" {
+    let listener = SavedInet { ipv6: false, wildcard: true, port: 123, tcp: true, pending: true, backlog: 4 }
+    let client = SavedInet { ipv6: false, wildcard: false, port: 456, peer_port: 123, tcp: true }
+    let rows = std.bytes.Bytes.zeroed(264)
+    for off in [0u64, 88, 176] {
+        rows.put_u32_le(off, 88)
+        rows.set(off + 16, 2)
+        rows.set(off + 17, if off == 0 { 10 } else { 1 })
+        rows.put_u16_be(off + 20, if off == 88 { 456 } else { 123 })
+        if off == 0 { continue }
+        rows.put_u16_be(off + 22, if off == 88 { 123 } else { 456 })
+        rows.put_u32_be(off + 24, 0x7f000001)
+        rows.put_u32_be(off + 40, 0x7f000001)
+    }
+    rows.put_u32_le(72, 1)
+    rows.put_u32_le(76, 4)
+    rows.put_u32_le(84, 71)
+    rows.put_u32_le(172, 72)
+    assert !pending_tcp_evidence(rows, listener, 71, client, 72, Set.new<u64>())?
+    listener.tuning.loopback_device = true
+    assert (try pending_tcp_evidence(rows, listener, 71, client, 72, Set.new<u64>())).is_err()
+    rows.put_u32_le(56, 1)
+    assert pending_tcp_evidence(rows, listener, 71, client, 72, Set.new<u64>())?
+    rows.put_u32_le(232, 1)
+    assert !pending_tcp_evidence(rows, listener, 71, client, 72, Set.new<u64>())?
+    client.tuning.loopback_device = true
+    assert (try pending_tcp_evidence(rows, listener, 71, client, 72, Set.new<u64>())).is_err()
+    rows.put_u32_le(144, 1)
+    assert !pending_tcp_evidence(rows, listener, 71, client, 72, Set.new<u64>())?
+    for off in [17u64, 20, 40, 56, 72, 76, 84, 105, 112, 128, 144, 160, 172, 193, 200, 216, 232, 248, 252, 260] {
+        let before = rows.byte(off)
+        rows.set(off, before ^ 4)
+        assert (try pending_tcp_evidence(rows, listener, 71, client, 72, Set.new<u64>())).is_err()
+        rows.set(off, before)
+    }
+    client.fin = 1
+    rows.set(105, 5)
+    rows.set(193, 8)
+    assert (try pending_tcp_evidence(rows, listener, 71, client, 72, Set.new<u64>())).is_err()
+    rows.put_u32_le(248, 1)
+    assert !pending_tcp_evidence(rows, listener, 71, client, 72, Set.new<u64>())?
+    for off in [105u64, 160, 164, 193, 248, 252] {
+        let before = rows.byte(off)
+        rows.set(off, before ^ 1)
+        assert (try pending_tcp_evidence(rows, listener, 71, client, 72, Set.new<u64>())).is_err()
+        rows.set(off, before)
+    }
+}

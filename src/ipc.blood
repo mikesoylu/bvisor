@@ -1,0 +1,144 @@
+namespace bvisor
+
+// AF_UNIX SOCK_SEQPACKET keeps one JSON request and its descriptors together.
+const PACKET: i32 = 0x80005
+const MAX_REQUEST: u64 = 131072
+
+fn socket_pair() -> (i32, i32) needs { Linux } fails { std.os.Errno } {
+    let fds: Vec<i32> = [0, 0]
+    let _ = Linux.pair(1, PACKET, 0, mut fds)?
+    (fds[0], fds[1])
+}
+
+@derive(Copy)
+enum ControlMode { Server, Client, NonblockingClient, PinnedClient, PinnedPacket }
+
+fn endpoint(dir: str, server: bool) -> i32 needs { Linux } fails { std.os.Errno } {
+    let d = open(dir, 0x30000, 0)?
+    defer close(d)
+    control_endpoint(d, if server { .Server } else { .Client })?
+}
+
+fn control_endpoint(d: i32, mode: ControlMode) -> i32 needs { Linux } fails { std.os.Errno } {
+    let addr = std.bytes.Bytes.new()
+    addr.push_u16_le(1)
+    if mode is .PinnedClient || mode is .PinnedPacket { addr.push_str("/proc/self/fd/$d") }
+    else { addr.push_str("/proc/self/fd/$d/control") }
+    addr.push_byte(0)
+    let fd = Linux.socket(1, if mode is .NonblockingClient || mode is .PinnedPacket { PACKET | 0x800 } else { PACKET }, 0)?
+    errdefer close(fd)
+    if mode is .Server {
+        let _ = Linux.bind(fd, addr, addr.len().to_u32())?
+        let _ = Linux.listen(fd, 64)?
+    } else {
+        let _ = Linux.connect(fd, addr, addr.len().to_u32())?
+    }
+    fd
+}
+
+fn send(fd: i32, data: str) needs { Linux } fails { std.os.Errno } {
+    let n = Linux.send(fd, data, 0x4000)?
+    if n.to_u64() != data.len() { fail std.os.Errno { code: 5 } }
+}
+
+fn reply(fd: i32, data: str) needs { Linux } {
+    let _ = Linux.send(fd, data, 0x4000) ?? -1
+}
+
+fn recv(fd: i32) -> str needs { Linux } fails { std.os.Errno, std.Malformed } {
+    let buf = std.bytes.Bytes.zeroed(MAX_REQUEST)
+    let n = Linux.recv(fd, mut buf.slice_mut(0, MAX_REQUEST), 0x20)?
+    if n.to_u64() > MAX_REQUEST { fail std.os.Errno { code: 90 } }
+    buf.resize(n.to_u64(), 0)
+    buf.to_str()?
+}
+
+// Linux msghdr contains pointers to an iovec and a cmsghdr. Keep nested
+// buffers alive until sendmsg/recvmsg has returned, including on failure.
+fn iov(base: u64, size: u64) -> u64 needs { Linux } fails { std.os.Errno } {
+    let v = std.bytes.Bytes.new()
+    v.push_u64_le(base)
+    v.push_u64_le(size)
+    copy_in(v)?
+}
+
+fn send_fds(fd: i32, data: str, fds: Vec<i32>) needs { Linux } fails { std.os.Errno } {
+    if fds.is_empty() { send(fd, data)?; return }
+    send_binary_rights(fd, data, fds)?
+}
+
+fn send_binary_rights(fd: i32, data: [u8], fds: Vec<i32>) needs { Linux } fails { std.os.Errno } {
+    if fds.is_empty() || fds.len() > 128 { fail std.os.Errno { code: 22 } }
+    let body = copy_in(data)?
+    defer Linux.free(body)
+    let io = iov(body, data.len())?
+    defer Linux.free(io)
+    let rights = std.bytes.Bytes.new()
+    rights.push_u64_le(16 + 4 * fds.len())
+    rights.push_u32_le(1)
+    rights.push_u32_le(1)
+    for f in fds { rights.push_u32_le(f.to_u32()) }
+    let ctrl = copy_in(rights)?
+    defer Linux.free(ctrl)
+    let hdr: [u64; 7] = [0, 0, io, 1, ctrl, rights.len(), 0]
+    if Linux.sendmsg(fd, hdr, 0x4000)?.to_u64() != data.len() { fail std.os.Errno { code: 5 } }
+}
+
+struct Message { body: str, fds: Vec<i32> }
+struct BinaryMessage { body: std.bytes.Bytes, fds: Vec<i32> }
+
+fn close_all(fds: Vec<i32>) needs { Linux } {
+    for fd in fds { close(fd) }
+}
+
+fn receive_fds(fd: i32, size: u64) -> Message needs { Linux } fails { std.os.Errno, std.Malformed } {
+    let msg = receive_binary_fds(fd, size)?
+    errdefer close_all(msg.fds)
+    Message { body: msg.body.to_str()?, fds: msg.fds }
+}
+
+fn receive_binary_fds(fd: i32, size: u64) -> BinaryMessage needs { Linux } fails { std.os.Errno } {
+    let body = checked_alloc(size)?
+    defer Linux.free(body)
+    let io = iov(body, size)?
+    defer Linux.free(io)
+    let ctrl = checked_alloc(528)?
+    defer Linux.free(ctrl)
+    let hdr: Vec<u64> = [0, 0, io, 1, ctrl, 528, 0]
+    let n = Linux.recvmsg(fd, mut hdr, 0x40000000)?
+    let fds = Vec.new<i32>()
+    if hdr[5] >= 20 && hdr[5] <= 528 {
+        let c = std.bytes.Bytes.zeroed(528)
+        let _ = Linux.get(mut c.slice_mut(0, 528), ctrl, hdr[5])
+        let len = std.bytes.load_u64_le(c, 0)
+        if len <= hdr[5] && len >= 20 && std.bytes.load_u32_le(c, 8) == 1 && std.bytes.load_u32_le(c, 12) == 1 {
+            for j in 0..((len - 16) / 4) {
+                fds.push(std.bytes.load_u32_le(c, 16 + j * 4).to_i32())
+            }
+        }
+    }
+    errdefer close_all(fds)
+    if (hdr[6] & 0x28) != 0 || fds.len() > 128 { fail std.os.Errno { code: 90 } }
+    let b = std.bytes.Bytes.zeroed(n.to_u64())
+    if n > 0 { let _ = Linux.get(mut b.slice_mut(0, n.to_u64()), body, n.to_u64()) }
+    BinaryMessage { body: b, fds }
+}
+
+test "seqpacket descriptors survive transfer and preserve boundaries" {
+    provide { Linux } {
+        let pair = socket_pair()?
+        defer close(pair.0)
+        defer close(pair.1)
+        let src = open("/dev/null", 0, 0)?
+        send_fds(pair.0, "one", [src, src, src])?
+        close(src)
+        send(pair.0, "two")?
+        assert readable(pair.1, 10)
+        let msg = receive_fds(pair.1, 32)?
+        defer close_all(msg.fds)
+        assert msg.body == "one"
+        assert msg.fds.len() == 3
+        assert Linux.fcntl(msg.fds[0], 1, 0)? == 1
+        assert recv(pair.1)? == "two"
+    }
+}

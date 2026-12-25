@@ -1,0 +1,112 @@
+namespace bvisor
+
+// netconfmsg has one byte of payload, padded to four bytes before
+// NETCONFA attributes. The two negative indices refer to all/default.
+const NETCONF_ALL: u32 = 0xffffffff
+const NETCONF_DEFAULT: u32 = 0xfffffffe
+
+struct NetconfRecord {
+    family: u8
+    index: u32
+    payload: std.bytes.Bytes
+}
+
+struct RouteSnapshot {
+    sender: Option<Request> = .None
+    counters: str = ""
+    config: Vec<NetconfRecord> = []
+}
+
+fn netconf_fields(ipv4: bool) -> Vec<(u16, str)> {
+    if ipv4 {
+        return [(2, "forwarding"), (3, "rp_filter"), (4, "mc_forwarding"),
+            (8, "bc_forwarding"), (5, "proxy_arp"), (6, "ignore_routes_with_linkdown")]
+    }
+    [(2, "forwarding"), (4, "mc_forwarding"), (5, "proxy_ndp"), (6, "ignore_routes_with_linkdown")]
+}
+
+fn netconf_visible(key: str) -> bool {
+    if !key.starts_with("net.ipv4.conf.") && !key.starts_with("net.ipv6.conf.") { return false }
+    let parts = key.split(".")
+    if parts.len() != 5 { return false }
+    if parts[3] != "all" && parts[3] != "default" && parts[3] != "lo" && parts[3] != "eth0" { return false }
+    for field in netconf_fields(parts[1] == "ipv4") {
+        if field.1 == parts[4] { return true }
+    }
+    false
+}
+
+priv fn record_config(mut records: Vec<NetconfRecord>, family: u8, index: u32, name: str) needs { Linux } {
+    let ip = if family == 2 { "ipv4" } else { "ipv6" }
+    let payload = std.bytes.Bytes.new()
+    payload.push_u32_le(family.to_u32())
+    route_number(mut payload, 1, index)
+    for field in netconf_fields(family == 2) {
+        let value = number(proc_text("/proc/sys/net/$ip/conf/$name/${field.1}").trim()) ?? {
+            // Some kernels omit multicast or broadcast controls.
+            if field.0 == 2 { return }
+            continue
+        }
+        if value <= 0x7fffffff { route_number(mut payload, field.0, value.to_u32()) }
+    }
+    records.push(NetconfRecord { family, index, payload })
+}
+
+// Snapshot once per batch, only for RTM_GETNETCONF. Neither the
+// interface names nor the setting names are taken from the request.
+fn netconf_records(links: Vec<RouteLink>) -> Vec<NetconfRecord> needs { Linux } {
+    let rows = Vec.new<NetconfRecord>()
+    for family in [2u8, 10u8] {
+        for link in links {
+            record_config(mut rows, family, link.index, if link.local { "lo" } else { "eth0" })
+        }
+        record_config(mut rows, family, NETCONF_ALL, "all")
+        record_config(mut rows, family, NETCONF_DEFAULT, "default")
+    }
+    rows
+}
+
+priv fn netconf_index(msg: [u8], strict: bool) -> u32 fails { std.os.Errno } {
+    let pos = 20u64
+    let index: Option<u32> = .None
+    while pos < msg.len() {
+        if msg.len() - pos < 4 { fail std.os.Errno { code: 22 } }
+        let n = std.bytes.load_u16_le(msg, pos).to_u64()
+        let key = std.bytes.load_u16_le(msg, pos + 2)
+        if n < 4 || n > msg.len() - pos { fail std.os.Errno { code: 22 } }
+        if key == 1 {
+            if n != 8 || index.is_some() { fail std.os.Errno { code: 22 } }
+            index = .Some(std.bytes.load_u32_le(msg, pos + 4))
+        } else if strict { fail std.os.Errno { code: 22 } }
+        pos = pos + (n + 3) / 4 * 4
+    }
+    index ?? { fail std.os.Errno { code: 22 } }
+}
+
+fn netconf_reply(mut out: std.bytes.Bytes, records: Vec<NetconfRecord>, msg: [u8],
+    seq: u32, port: u32, strict: bool) fails { std.os.Errno } {
+    let dump = (std.bytes.load_u16_le(msg, 6) & 0x300) != 0
+    let family = msg[16]
+    if !dump && family != 2 && family != 10 { fail std.os.Errno { code: 95 } }
+    if strict && dump && msg.len() != 20 { fail std.os.Errno { code: 22 } }
+    let index = if dump { 0u32 } else { netconf_index(msg, strict)? }
+    for row in records {
+        if (family == 2 || family == 10) && family != row.family { continue }
+        if !dump && row.index != index { continue }
+        let at = route_start(mut out, 80, if dump { 2 } else { 0 }, seq, port)
+        out.push_bytes(row.payload)
+        route_end(mut out, at)
+        if !dump { return }
+    }
+    if !dump { fail std.os.Errno { code: if family == 2 { 19 } else { 22 } } }
+}
+
+test "private netconf uses separate fields for IPv4 and IPv6" {
+    assert netconf_visible("net.ipv4.conf.lo.rp_filter")
+    assert netconf_visible("net.ipv6.conf.eth0.proxy_ndp")
+    assert !netconf_visible("net.ipv4.conf.all.proxy_ndp")
+    assert !netconf_visible("net.ipv6.conf.default.bc_forwarding")
+    assert !netconf_visible("net.ipv6.conf.lo.stable_secret")
+    assert !netconf_visible("net.ipv4.conf.lo.forwarding.more")
+    assert !netconf_visible("net.ipv4.conf.wlan0.forwarding")
+}

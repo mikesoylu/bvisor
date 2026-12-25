@@ -1,0 +1,329 @@
+namespace bvisor
+
+// Queue TCP, UDP and gateway echo traffic from the guest addresses.
+// Preserve options from the first fragment and check each header.
+// Reassembled packets still pass the normal address,
+// length, port, checksum and egress checks before reaching any socket.
+const FRAGMENT_QUEUES: u64 = 16
+const FRAGMENT_PARTS: u64 = 128
+const FRAGMENT_LIFETIME: u64 = 60000000000
+
+@derive(Copy)
+struct DatagramId {
+    v6: bool
+    high: u64
+    low: u64
+    id: u32
+    protocol: u8 = 0
+}
+
+@derive(Copy)
+struct Fragment {
+    key: DatagramId
+    offset: u64
+    header: u64
+    more: bool
+}
+
+struct Assembly {
+    key: DatagramId
+    created: u64
+    spans: Vec<(u64, u64)> = []
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    prefix: std.bytes.Bytes = std.bytes.Bytes.new()
+    used: u64 = 0
+    total: u64 = 0
+    limit: u64 = 65535
+}
+
+fn fragmented(pkt: [u8]) -> bool {
+    if pkt.len() < 20 { return false }
+    if pkt[0] >> 4 == 6 {
+        pkt[6] == 44 || (pkt[6] == 0 && pkt.len() >= 48 && pkt[40] == 44)
+    } else { pkt[0] >> 4 == 4 && (std.bytes.load_u16_be(pkt, 6) & 0x3fff) != 0 }
+}
+
+fn fragment_meta(pkt: [u8]) -> Option<Fragment> {
+    if pkt.len() < 21 || pkt.len() > 65535 { return .None }
+    if pkt[0] >> 4 == 6 {
+        let prefix = ipv6_prefix(pkt) ?? { return .None }
+        let header = prefix.1
+        if pkt.len() <= header + 8 || prefix.0 != 44 || pkt[7] == 0 ||
+            std.bytes.load_u16_be(pkt, 4).to_u64() + 40 != pkt.len() ||
+            std.bytes.load_u64_be(pkt, 8) != LINK_PREFIX || std.bytes.load_u64_be(pkt, 16) != 2 { return .None }
+        let bits = std.bytes.load_u16_be(pkt, header + 2)
+        let key = DatagramId { v6: true, high: std.bytes.load_u64_be(pkt, 24), low: std.bytes.load_u64_be(pkt, 32),
+            id: std.bytes.load_u32_be(pkt, header + 4) }
+        return .Some(Fragment { key, header, offset: (bits & 0xfff8).to_u64(), more: (bits & 1) == 1 })
+    }
+    let header = ipv4_header(pkt) ?? { return .None }
+    let bits = std.bytes.load_u16_be(pkt, 6)
+    if pkt.len() <= header || pkt[8] == 0 || (bits & 0xc000) != 0 ||
+        std.bytes.load_u16_be(pkt, 2).to_u64() != pkt.len() || std.bytes.load_u32_be(pkt, 12) != GUEST_IP { return .None }
+    let dst = std.bytes.load_u32_be(pkt, 16)
+    if pkt[9] != 17 && pkt[9] != 6 && !(pkt[9] == 1 && dst == GATEWAY) { return .None }
+    let key = DatagramId { v6: false, high: 0, low: dst.to_u64(), protocol: pkt[9],
+        id: std.bytes.load_u16_be(pkt, 4).to_u32() }
+    .Some(Fragment { key, header, offset: (bits & 0x1fff).to_u64() * 8, more: (bits & 0x2000) != 0 })
+}
+
+fn same_datagram(a: DatagramId, b: DatagramId) -> bool {
+    // The guest source IP is fixed. IPv4 includes the protocol in
+    // its identity. Only the offset-zero IPv6 Next Header is used.
+    a.id == b.id && a.v6 == b.v6 && a.high == b.high && a.low == b.low && a.protocol == b.protocol
+}
+
+fn append_fragment(mut q: Assembly, frag: Fragment, pkt: [u8]) -> bool {
+    let base = if frag.key.v6 { 40u64 } else { 20u64 }
+    let src = frag.header + (if frag.key.v6 { 8u64 } else { 0u64 })
+    // Fragment offsets exclude the per-fragment headers. The first
+    // fragment sets the final budget even if it arrives out of order.
+    if frag.offset == 0 {
+        q.limit = if frag.key.v6 { 65535 - (frag.header - base) } else { 65535 - frag.header }
+        if q.total > q.limit || q.data.len() > base + q.limit { return false }
+    }
+    let limit = if frag.key.v6 { q.limit } else { std.num.min(65515, q.limit) }
+    let n = pkt.len() - src
+    let end = frag.offset + n
+    if end > limit || (frag.more && ((n & 7) != 0 || end == limit)) ||
+        (frag.offset == 0 && n < 8) || q.spans.len() >= FRAGMENT_PARTS { return false }
+    if frag.key.v6 && frag.offset == 0 {
+        // RFC 8200 section 4.5 requires the complete upper-layer
+        // header in the first IPv6 fragment, including TCP options.
+        let payload = ipv6_transport(pkt, pkt[frag.header], src) ?? { return false }
+        let proto = payload.0
+        let start = payload.1
+        if proto == 6 {
+            if pkt.len() - start < 20 { return false }
+            let header = (pkt[start + 12] >> 4).to_u64() * 4
+            if header < 20 || header > pkt.len() - start { return false }
+        } else if proto != 17 && !(proto == 58 && frag.key.high == LINK_PREFIX && frag.key.low == 1) {
+            return false
+        }
+    }
+    if q.total != 0 && (!frag.more || end >= q.total) { return false }
+    for span in q.spans {
+        if (frag.offset < span.1 && end > span.0) || (!frag.more && span.1 >= end) { return false }
+    }
+    if !frag.more { q.total = end }
+    q.spans.push((frag.offset, end))
+    if q.data.len() < base + end { q.data.resize(base + end, 0) }
+    if frag.offset == 0 {
+        q.data.copy_from_slice(0, pkt, 0, base)
+        if frag.header > base { q.prefix.push_bytes(pkt[base..frag.header]) }
+        if frag.key.v6 {
+            if q.prefix.is_empty() { q.data.set(6, pkt[frag.header]) }
+            else { q.prefix.set(0, pkt[frag.header]) }
+        }
+    }
+    q.data.copy_from_slice(base + frag.offset, pkt, src, n)
+    q.used = q.used + n
+    true
+}
+
+fn finish_datagram(mut q: Assembly) -> std.bytes.Bytes {
+    let base = if q.key.v6 { 40u64 } else { 20u64 }
+    if !q.prefix.is_empty() {
+        let bytes = std.bytes.Bytes.with_capacity(q.data.len() + q.prefix.len())
+        bytes.push_bytes(q.data.view_range(0, base))
+        bytes.push_bytes(q.prefix)
+        bytes.push_bytes(q.data.view_range(base, q.data.len()))
+        q.data = bytes
+    }
+    if q.key.v6 {
+        q.data.put_u16_be(4, (q.total + q.prefix.len()).to_u16())
+    } else {
+        let header = base + q.prefix.len()
+        q.data.put_u16_be(2, (q.total + header).to_u16())
+        q.data.put_u16_be(6, 0)
+        q.data.put_u16_be(10, 0)
+        let sum = internet_checksum(q.data.view_range(0, header), 0)
+        q.data.put_u16_be(10, sum)
+    }
+    std.mem.replace(mut q.data, std.bytes.Bytes.new())
+}
+
+fn expire_fragments(mut queues: Vec<Assembly>, now: u64) {
+    let n = queues.len()
+    while n > 0 {
+        n = n - 1
+        if now - queues[n].created >= FRAGMENT_LIFETIME {
+            let _ = queues.swap_remove(n) ?? { continue }
+        }
+    }
+}
+
+fn reassemble(mut queues: Vec<Assembly>, pkt: [u8], now: u64) -> Option<std.bytes.Bytes> {
+    let frag = fragment_meta(pkt) ?? { return .None }
+    // An IPv6 atomic fragment is independent even if the ID collides.
+    if frag.offset == 0 && !frag.more {
+        let one = Assembly { key: frag.key, created: now }
+        if !append_fragment(mut one, frag, pkt) { return .None }
+        return .Some(finish_datagram(mut one))
+    }
+    expire_fragments(mut queues, now)
+    let index = for i in 0..queues.len() {
+        if same_datagram(queues[i].key, frag.key) { break i }
+    } else { queues.len() }
+    if index == queues.len() {
+        if index >= FRAGMENT_QUEUES { return .None }
+        queues.push(Assembly { key: frag.key, created: now })
+    }
+    if !append_fragment(mut queues[index], frag, pkt) {
+        let _ = queues.swap_remove(index) ?? { return .None }
+        return .None
+    }
+    // Disjoint positive ranges all lie inside [0, total). Equality
+    // proves complete coverage, even when the last packet arrived first.
+    if queues[index].used != queues[index].total { return .None }
+    let q = queues.swap_remove(index) ?? { return .None }
+    .Some(finish_datagram(mut q))
+}
+
+fn ipv6_fragment(packet: [u8], id: u32, offset: u64, count: u64, more: bool) -> std.bytes.Bytes {
+    let part = std.bytes.Bytes.zeroed(48 + count)
+    part.copy_from_slice(0, packet, 0, 40)
+    part.put_u16_be(4, (8 + count).to_u16())
+    part.set(6, 44)
+    part.set(40, packet[6])
+    part.put_u16_be(42, offset.to_u16() | (if more { 1u16 } else { 0u16 }))
+    part.put_u32_be(44, id)
+    part.copy_from_slice(48, packet, 40 + offset, count)
+    part
+}
+
+// Maximum-length IPv6 UDP and echo replies exceed the link MTU.
+// Compute the transport checksum once before fragmenting.
+fn link_emit(mut tun: Tunnel, packet: [u8]) needs { Linux } {
+    if packet.len() <= 65535 { emit(mut tun, packet); return }
+    let bytes = std.bytes.Bytes.zeroed(4)
+    if (Linux.random(mut bytes.slice_mut(0, 4), 0) ?? -1) != 4 { return }
+    let id = std.bytes.load_u32_be(bytes, 0)
+    let first = 65480u64
+    emit(mut tun, ipv6_fragment(packet, id, 0, first, true))
+    emit(mut tun, ipv6_fragment(packet, id, first, packet.len() - 40 - first, false))
+}
+
+test "fragmented UDP, IPv6 atomic fragments, overlap and expiry" {
+    let queues = Vec.new<Assembly>()
+    let k = Tuple { v6: true, high: LINK_PREFIX, low: 2, local: 111, remote: 222, protocol: 17 }
+    let payload = std.bytes.Bytes.zeroed(65527)
+    payload.set(65483, 42)
+    let full = reply_packet(k, 0, 0, 0, payload)
+    let first = ipv6_fragment(full, 77, 0, 65480, true)
+    let last = ipv6_fragment(full, 77, 65480, 55, false)
+    assert fragmented(first) && fragmented(last)
+    assert reassemble(mut queues, last, 4).is_none()
+    let small = reply_packet(k, 0, 0, 0, "small")
+    let atomic = ipv6_fragment(small, 77, 0, 13, false)
+    let packet = reassemble(mut queues, atomic, 5) ?? { fail Error { message: "missing atomic datagram" } }
+    assert parse_packet(packet).is_some() && queues.len() == 1
+    let joined = reassemble(mut queues, first, 6) ?? { fail Error { message: "missing reassembled datagram" } }
+    assert queues.is_empty() && joined.len() == 65575 && parse_packet(joined).is_some()
+    provide { Linux } { assert Linux.compare(joined, full, full.len()) == 0 }
+    let overlap = ipv6_fragment(full, 77, 65472, 63, false)
+    assert reassemble(mut queues, first, 7).is_none()
+    assert reassemble(mut queues, overlap, 8).is_none() && queues.is_empty()
+    assert reassemble(mut queues, first, 9).is_none()
+    assert reassemble(mut queues, last, FRAGMENT_LIFETIME + 10).is_none()
+    assert queues.len() == 1 && queues[0].used == 55
+    queues.clear()
+    let odd = ipv6_fragment(full, 13, 0, 9, true)
+    assert reassemble(mut queues, odd, 1).is_none() && queues.is_empty()
+    let large = ipv6_fragment(full, 13, 0, 8, true)
+    large.put_u16_be(42, 0xfff8)
+    assert reassemble(mut queues, large, 1).is_none() && queues.is_empty()
+    for i in 0..64 {
+        let part = ipv6_fragment(full, i.to_u32(), 0, 8, true)
+        assert reassemble(mut queues, part, i).is_none()
+    }
+    assert queues.len() == FRAGMENT_QUEUES
+    assert reassemble(mut queues, last, FRAGMENT_LIFETIME + 64).is_none()
+    assert queues.len() == 1
+}
+
+test "IPv4 UDP fragments must have valid individual and combined checksums" {
+    let k = Tuple { ip: GUEST_IP, local: 123, remote: 999, protocol: 17 }
+    let full = reply_packet(k, 0, 0, 0, "123456789")
+    let first = std.bytes.Bytes.zeroed(36)
+    let last = std.bytes.Bytes.zeroed(21)
+    first.copy_from_slice(0, full, 0, 36)
+    last.copy_from_slice(0, full, 0, 20)
+    last.copy_from_slice(20, full, 36, 1)
+    first.put_u16_be(2, 36)
+    first.put_u16_be(6, 0x2000)
+    first.put_u16_be(10, 0)
+    last.put_u16_be(2, 21)
+    last.put_u16_be(6, 2)
+    last.put_u16_be(10, 0)
+    let qs = Vec.new<Assembly>()
+    assert fragment_meta(first).is_none() && fragment_meta(last).is_none()
+    first.put_u16_be(10, internet_checksum(first.view_range(0, 20), 0))
+    last.put_u16_be(10, internet_checksum(last.view_range(0, 20), 0))
+    assert reassemble(mut qs, first, 1).is_none()
+    let joined = reassemble(mut qs, last, 2) ?? { fail Error { message: "bad IPv4 assembly" } }
+    assert qs.is_empty() && joined.len() == 37 && parse_packet(joined).is_some()
+    last.set(20, 0)
+    assert reassemble(mut qs, first, 3).is_none()
+    let invalid = reassemble(mut qs, last, 4) ?? { fail Error { message: "incomplete IPv4 assembly" } }
+    assert parse_packet(invalid).is_none()
+}
+
+test "IPv6 TCP reassembly requires the first header and uses its protocol" {
+    let q = Vec.new<Assembly>()
+    let k = Tuple { protocol: 6, v6: true, high: LINK_PREFIX, low: 2, local: 300, remote: 900 }
+    let full = reply_packet(k, 7, 13, ACK | PSH, "123456789")
+    let first = ipv6_fragment(full, 101, 0, 24, true)
+    let tail = ipv6_fragment(full, 101, 24, 5, false)
+    tail.set(40, 17)
+    assert reassemble(mut q, tail, 0).is_none()
+    let joined = reassemble(mut q, first, 1) ?? { fail Error { message: "missing IPv6 stream data" } }
+    let s = parse_packet(joined) ?? { fail Error { message: "bad IPv6 stream" } }
+    assert q.is_empty() && s.key.protocol == 6 && s.seq == 7 && s.ack == 13 && s.offset == 60
+    provide { Linux } { assert Linux.compare(joined, full, full.len()) == 0 }
+    let short = ipv6_fragment(full, 101, 0, 16, true)
+    assert reassemble(mut q, short, 2).is_none() && q.is_empty()
+    first.set(48 + 12, 0x70)
+    assert reassemble(mut q, tail, 3).is_none()
+    assert reassemble(mut q, first, 4).is_none() && q.is_empty()
+    first.set(48 + 12, 0x50)
+    let overlap = ipv6_fragment(full, 101, 16, 13, false)
+    assert reassemble(mut q, first, 5).is_none()
+    assert reassemble(mut q, overlap, 6).is_none() && q.is_empty()
+    first.set(40, 43)
+    assert reassemble(mut q, first, 7).is_none() && q.is_empty()
+}
+
+test "IPv4 protocol is part of the reassembly key even with a split TCP header" {
+    let q = Vec.new<Assembly>()
+    let k = Tuple { ip: GUEST_IP, local: 42, remote: 43, protocol: 6 }
+    let tcp = reply_packet(k, 42, 0, SYN, "")
+    k.protocol = 17
+    let udp = reply_packet(k, 0, 0, 0, "abcdefghijklmnop")
+    let packets = [tcp, udp]
+    let completed = 0u64
+    for off in [16u64, 0u64, 8u64] {
+        for packet in packets {
+            let part = std.bytes.Bytes.zeroed(28)
+            part.copy_from_slice(0, packet, 0, 20)
+            part.copy_from_slice(20, packet, 20 + off, 8)
+            part.put_u16_be(2, 28)
+            part.put_u16_be(6, (off / 8).to_u16() | (if off == 16 { 0u16 } else { 0x2000u16 }))
+            part.put_u16_be(10, 0)
+            part.put_u16_be(10, internet_checksum(part.view_range(0, 20), 0))
+            if reassemble(mut q, part, 34 + completed) is .Some(full) {
+                assert off == 8
+                let seg = parse_packet(full) ?? { fail Error { message: "bad IPv4 reassembly" } }
+                assert seg.key.protocol == packet.byte(9)
+                if seg.key.protocol == 6 {
+                    assert seg.mss == LINK_MSS && seg.seq == 42
+                    full.set(43, 1)
+                    assert parse_packet(full).is_none()
+                }
+                completed = completed + 1
+            }
+        }
+        if off != 8 { assert q.len() == 2 }
+    }
+    assert completed == 2 && q.is_empty()
+}

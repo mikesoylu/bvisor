@@ -1,0 +1,143 @@
+namespace bvisor
+
+// INET_DIAG_REQ_BYTECODE is a sequence of forward conditionals. Translate
+// byte displacements into checked rule indices before examining any row.
+// The fixed table request sent to Linux contains none of these rules.
+struct DiagnosticRule {
+    op: u8
+    miss: u64
+    value: u32 = 0
+    family: u8 = 0
+    bits: u8 = 0
+    prefix: Vec<u8> = []
+}
+
+fn diagnostic_filter(attrs: [u8]) -> Vec<DiagnosticRule> fails { std.os.Errno } {
+    if attrs.is_empty() { return [] }
+    if attrs.len() < 4 || std.bytes.load_u16_le(attrs, 0).to_u64() != attrs.len() ||
+        std.bytes.load_u16_le(attrs, 2) != 1 || attrs.len() < 8 || attrs.len() > 2052 {
+        fail std.os.Errno { code: 95 }
+    }
+    let code = attrs[4..attrs.len()]
+    let rules = Vec.new<DiagnosticRule>()
+    let starts = Map.new<u64, u64>()
+    let pos = 0u64
+    while pos < code.len() {
+        let left = code.len() - pos
+        if left < 4 || rules.len() == 64 { fail std.os.Errno { code: 22 } }
+        let yes = code[pos + 1].to_u64()
+        let no = std.bytes.load_u16_le(code, pos + 2).to_u64()
+        let op = code[pos]
+        let rule = DiagnosticRule { op, miss: pos + (if op == 0 { yes } else { no }) }
+        let size = match op {
+            0 | 1 => 4u64,
+            2 | 3 | 4 | 5 | 9 | 11 | 12 => 8u64,
+            7 | 8 => {
+                if left < 12 { fail std.os.Errno { code: 22 } }
+                rule.family = code[pos + 4]
+                rule.bits = code[pos + 5]
+                let length = match rule.family {
+                    0 => 0u64,
+                    2 => 4u64,
+                    10 => 16u64,
+                    _ => fail std.os.Errno { code: 22 },
+                }
+                if left < 12 + length || rule.bits.to_u64() > 8 * length { fail std.os.Errno { code: 22 } }
+                rule.value = std.bytes.load_u32_le(code, pos + 8)
+                for b in code[pos + 12..pos + 12 + length] { rule.prefix.push(b) }
+                12 + length
+            },
+            _ => fail std.os.Errno { code: 95 },
+        }
+        if yes < size || yes % 4 != 0 || yes > left ||
+            (op != 0 && (no < size || no % 4 != 0 || no > left + 4)) { fail std.os.Errno { code: 22 } }
+        if op == 9 { rule.value = std.bytes.load_u32_le(code, pos + 4) }
+        else if size == 8 { rule.value = std.bytes.load_u16_le(code, pos + 6).to_u32() }
+        starts.insert(pos, rules.len())
+        rules.push(rule)
+        pos = pos + yes
+    }
+    // Reaching the end accepts the record. One word beyond rejects it.
+    starts.insert(pos, rules.len())
+    starts.insert(pos + 4, rules.len() + 1)
+    for rule in mut rules {
+        rule.miss = starts.lookup(rule.miss) ?? { fail std.os.Errno { code: 22 } }
+    }
+    rules
+}
+
+priv fn DiagnosticRule.host(rule: DiagnosticRule, row: [u8], offset: u64, port: u32) -> bool {
+    if rule.value != 0xffffffff && rule.value != port { return false }
+    if rule.family == 0 { return true }
+    let start = offset
+    if row[16] != rule.family {
+        if rule.family != 2 || row[16] != 10 || std.bytes.load_u64_le(row, start) != 0 ||
+            std.bytes.load_u32_be(row, start + 8) != 0xffff { return false }
+        start = start + 12
+    }
+    let bytes = rule.bits.to_u64() / 8
+    for i in 0..bytes { if rule.prefix[i] != row[start + i] { return false } }
+    let bits = rule.bits % 8
+    bits == 0 || ((rule.prefix[bytes] ^ row[start + bytes]) >> (8 - bits)) == 0
+}
+
+fn diagnostic_match(rules: Vec<DiagnosticRule>, row: [u8]) -> bool {
+    if row.len() < 88 || (row[16] != 2 && row[16] != 10) { return false }
+    if rules.is_empty() { return true }
+    let local = std.bytes.load_u16_be(row, 20).to_u32()
+    let peer = std.bytes.load_u16_be(row, 22).to_u32()
+    let i = 0u64
+    while i < rules.len() {
+        let rule = rules[i]
+        let pass = match rule.op {
+            0 => true,
+            1 => false,
+            2 => local >= rule.value,
+            3 => local <= rule.value,
+            4 => peer >= rule.value,
+            5 => peer <= rule.value,
+            7 => rule.host(row, 24, local),
+            8 => rule.host(row, 40, peer),
+            9 => std.bytes.load_u32_le(row, 56) == rule.value,
+            11 => local == rule.value,
+            12 => peer == rule.value,
+            _ => false,
+        }
+        if pass { i = i + 1 } else { i = rule.miss }
+    }
+    i == rules.len()
+}
+
+test "inet diagnostic filters validate jumps and match mapped IPv4 prefixes" {
+    let request = std.bytes.Bytes.zeroed(28)
+    request.put_u32_le(0, 0x1001c)
+    request.put_u32_le(4, 0x1c080b) // local port equals 443
+    request.put_u16_le(10, 443)
+    request.put_u32_le(12, 0x141008) // peer 192.0.2.0/25
+    request.set(16, 2)
+    request.set(17, 25)
+    request.put_u32_le(20, 0xffffffff)
+    request.put_u32_be(24, 0xc0000200)
+    let rules = diagnostic_filter(request)?
+    let row = std.bytes.Bytes.zeroed(88)
+    row.set(16, 2)
+    row.put_u16_be(20, 443)
+    row.put_u32_be(40, 0xc000027f)
+    assert diagnostic_match(rules, row)
+    row.set(43, 128)
+    assert !diagnostic_match(rules, row)
+    row.set(16, 10)
+    row.put_u32_be(40, 0)
+    row.put_u32_be(48, 0xffff)
+    row.put_u32_be(52, 0xc0000210)
+    assert diagnostic_match(rules, row)
+    row.put_u16_be(20, 123)
+    assert !diagnostic_match(rules, row)
+    for skip in [0u16, 4, 7, 12, 16, 20, 32, 65535] {
+        request.put_u16_le(6, skip)
+        assert (try diagnostic_filter(request)).is_err()
+    }
+    request.put_u16_le(6, 28)
+    request.set(17, 33)
+    assert (try diagnostic_filter(request)).is_err()
+}

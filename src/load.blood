@@ -1,0 +1,141 @@
+namespace bvisor
+
+// sysinfo uses 16 fractional bits. Sample only threads in the guest
+// PID namespace and never include the worker or supervisor in the load.
+const LOAD_INTERVAL: u64 = 5000000000
+
+@derive(Copy)
+struct Loads {
+    next: u64 = 0
+    one: u64 = 0
+    five: u64 = 0
+    fifteen: u64 = 0
+}
+
+@derive(Copy)
+struct Runnable {
+    running: u64 = 0
+    blocked: u64 = 0
+    total: u64 = 0
+    highest: u64 = 0
+    switches: u64 = 0
+    user_ticks: u64 = 0
+    system_ticks: u64 = 0
+}
+
+@derive(Copy)
+enum TaskSample { Load, Stat, StatWithCpu }
+
+fn runnable_tasks(dir: str) -> Runnable needs { Linux } {
+    task_sample(dir, .Load)
+}
+
+priv fn Runnable.add_state(mut v: Runnable, tid: u64, state: str) {
+    if state.is_empty() { return }
+    if state.starts_with("R ") { v.running = v.running + 1 }
+    if state.starts_with("D ") { v.blocked = v.blocked + 1 }
+    v.total = v.total + 1
+    v.highest = std.num.max(v.highest, tid)
+}
+
+priv fn Runnable.add_status(mut v: Runnable, tid: u64, text: str) {
+    for line in text.lines() {
+        if line.starts_with("State:") {
+            v.add_state(tid, line[6..line.len()].trim())
+        } else if line.starts_with("voluntary_ctxt_switches:") || line.starts_with("nonvoluntary_ctxt_switches:") {
+            let parts = line.split(":")
+            if parts.len() == 2 { v.switches = v.switches + (number(parts[1].trim()) ?? 0) }
+        }
+    }
+}
+
+// The process stat file already totals CPU time for its whole group.
+priv fn Runnable.add_ticks(mut v: Runnable, text: str) {
+    let parts = text.split(") ")
+    if parts.len() < 2 { return }
+    let fields = parts[parts.len() - 1].split(" ")
+    if fields.len() < 13 { return }
+    v.user_ticks = v.user_ticks + (number(fields[11]) ?? 0)
+    v.system_ticks = v.system_ticks + (number(fields[12]) ?? 0)
+}
+
+fn task_sample(dir: str, mode: TaskSample) -> Runnable needs { Linux } {
+    let value = Runnable {}
+    if dir.is_empty() { return value }
+    let processes = live_leaders(dir) ?? { return value }
+    for pid in processes {
+        if mode is .StatWithCpu { value.add_ticks(proc_numeric("$dir/proc/$pid/stat")) }
+        let base = "$dir/proc/$pid/task"
+        let tasks = proc_ids(base, 4194304, "too many threads") ?? { continue }
+        for id in tasks {
+            let tid = id.to_u64()
+            if mode is .Load {
+                let text = proc_numeric("$base/$tid/stat")
+                let start = stat_start(std.bytes.of_str(text))
+                if start < text.len() { value.add_state(tid, text[start..text.len()]) }
+            } else {
+                value.add_status(tid, proc_numeric("$base/$tid/status"))
+            }
+        }
+    }
+    value
+}
+
+fn decay_load(old: u64, active: u64, factor: u64) -> u64 {
+    (old * factor + active * (65536 - factor) * 65536 + 32768) / 65536
+}
+
+fn add_sample(mut load: Loads, active: u64) {
+    // round(65536 * exp(-5 / window)), windows of 60, 300 and 900 s.
+    load.one = decay_load(load.one, active, 60296)
+    load.five = decay_load(load.five, active, 64453)
+    load.fifteen = decay_load(load.fifteen, active, 65173)
+}
+
+fn load_timeout(mut k: Kernel) -> i32 needs { Linux, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if k.loads.next == 0 { k.loads.next = now + LOAD_INTERVAL }
+    if now >= k.loads.next {
+        let ticks = (now - k.loads.next) / LOAD_INTERVAL + 1
+        let state = runnable_tasks(k.dir)
+        // Keep the cadence through delays. Bound catch-up after a long
+        // supervisor pause to at most one hour of estimated samples.
+        for _ in 0..std.num.min(ticks, 720) { add_sample(mut k.loads, state.running + state.blocked) }
+        k.loads.next = k.loads.next + ticks * LOAD_INTERVAL
+    }
+    ((k.loads.next - now + 999999) / 1000000).to_i32()
+}
+
+fn load_text(raw: u64) -> str {
+    let value = (raw * 100 + 32768) / 65536
+    "${value / 100}.${value / 10 % 10}${value % 10}"
+}
+
+fn proc_load(k: Kernel) -> str needs { Linux } {
+    let v = runnable_tasks(k.dir)
+    let a = k.loads
+    "${load_text(a.one)} ${load_text(a.five)} ${load_text(a.fifteen)} ${v.running}/${v.total} ${v.highest}\n"
+}
+
+test "load uses three independent decay windows and fixed-point rounding" {
+    let a = Loads {}
+    assert load_text(a.one) == "0.00"
+    add_sample(mut a, 2)
+    assert load_text(a.one) == "0.16" && load_text(a.five) == "0.03" && load_text(a.fifteen) == "0.01"
+    for _ in 0..11 { add_sample(mut a, 2) }
+    assert load_text(a.one) == "1.26"
+    let old = a.one
+    add_sample(mut a, 0)
+    assert a.one < old && a.one > a.five && a.five > a.fifteen
+    assert load_text(65535) == "1.00"
+}
+
+test "guest stat samples include per-thread state and group CPU ticks" {
+    let v = Runnable {}
+    v.add_status(2, "State:\tR (running)\nvoluntary_ctxt_switches:\t18\nnonvoluntary_ctxt_switches:\t5\n")
+    v.add_status(7, "Name:\tState:\nState:\tD (disk sleep)\nvoluntary_ctxt_switches:\t2\n")
+    v.add_status(8, "")
+    v.add_ticks("2 (name ) suffix) R 1 1 2 0 0 0 1 2 3 4 17 21 43 51")
+    assert v.running == 1 && v.blocked == 1 && v.total == 2 && v.highest == 7
+    assert v.switches == 25 && v.user_ticks == 17 && v.system_ticks == 21
+}

@@ -1,0 +1,195 @@
+namespace bvisor
+
+// A stream read or socket receive can wait only while the submit-and-wait
+// notification is live. Only the checked description stays pinned.
+struct ReceiveWait {
+    bundle: bool = false
+    read_op: u8 = 0
+    read_socket: bool = false
+    read_flags: u32 = 0
+    copied: u64 = 0
+    request: Request
+    flags: u32
+    message: DatagramHeader
+    group: Option<u16>
+}
+
+fn ReceiveWait.opcode(w: ReceiveWait) -> u32 {
+    if w.read_op != 0 { return w.read_op.to_u32() }
+    if w.message.address == 0 { 27 } else { 10 }
+}
+
+fn AioPoll.live_receive(p: AioPoll) -> bool needs { Linux } {
+    if p.receive is .Some(w) { return w.request.valid() }
+    false
+}
+
+fn can_wait_receive(q: IoRing, r: Request, head: u64, limit: u64, data: [u8], timer: Option<LinkDeadline>) -> bool {
+    (data[0] == 10 || data[0] == 27) && (std.bytes.load_u32_le(data, 28) & 64) == 0 &&
+        can_wait_io(q, r, head, limit, data, timer)
+}
+
+fn can_wait_io(q: IoRing, r: Request, head: u64, limit: u64, data: [u8], timer: Option<LinkDeadline>) -> bool {
+    if (data[1] & (1 | SQ_SKIP_SUCCESS)) != 0 || q.tail != head ||
+        (r.b & 0xffffffff) != limit || (r.d & 0xffffffef) != 1 || q.wait.len() >= 64 { return false }
+    // One receive, optionally followed by LINK_TIMEOUT. No enter deadline
+    // or preceding result may release the thread before the copy.
+    let n = r.c & 0xffffffff
+    if timer is .Some(d) {
+        return limit == 2 && (data[1] & SQ_LINKS) != 0 && (n == 1 || (n == 2 && !d.skip))
+    }
+    limit == 1 && (data[1] & SQ_LINKS) == 0 && n == 1
+}
+
+fn receive_header(data: [u8], msg: Option<DatagramHeader>) -> DatagramHeader fails { std.os.Errno } {
+    let group = datagram_group(data)
+    if msg is .Some(imported) { imported.clone() } else {
+        if data[0] != 27 { fail std.os.Errno { code: 5 } }
+        let t = AioTransfer { offset: 0, write: false }
+        let length = std.bytes.load_u32_le(data, 24).to_u64()
+        if group.is_some() { t.size = length }
+        else { add_aio_slice(mut t, std.bytes.load_u64_le(data, 16), std.num.min(length, AIO_TRANSFER))? }
+        DatagramHeader { address: 0, peer: 0, capacity: 0, control: ControlBuffer { ptr: 0, capacity: 0 }, transfer: t }
+    }
+}
+
+fn wait_receive(mut pins: SubmissionPins, r: Request, mut q: IoRing, room: u64, data: [u8],
+    msg: Option<DatagramHeader>, link: Option<LinkDeadline>, channel: i32) -> Option<FileResult> needs { Linux } fails { std.os.Errno } {
+    let socket = hold_inet(pins.access, r, mut q, data)?
+    let fd = socket.fd
+    let closer = if socket.tcp { channel } else { -1i32 }
+    errdefer { if socket.tcp { release_tcp(channel, fd) } else { close(fd) } }
+    let group = datagram_group(data)
+    let header = receive_header(data, msg)?
+    let flags = std.bytes.load_u32_le(data, 28)
+    if socket.tcp { check_stream_operation(fd, data, true)? }
+    let input = ReceiveWait { request: r, flags, message: header, group, bundle: bundled(data) }
+    let room_left = q.pending() + (if link.is_some() { 2 } else { 1 }) <= room
+    // Reserve space before the first partial transfer. We cannot
+    // discard a successfully copied prefix if we run out of poll slots.
+    if socket.tcp && (flags & 256) != 0 && !room_left { fail std.os.Errno { code: 11 } }
+    let result = try {
+        poll_transfer_first(fd, data, true)?
+        receive_available(mut pins, mut input, fd, mut q, socket.tcp)?
+    } catch {
+        std.os.Errno { code: 11 } => {
+            if !room_left { fail std.os.Errno { code: 11 } }
+            let event = AioEvent { tag: std.bytes.load_u64_le(data, 32), object: 0, result: 0 }
+            let mask = udp_read_mask(flags)
+            q.polls.push(AioPoll { fd, event, mask, socket: true, counter: -1, tcp_closer: closer,
+                receive: .Some(input), link: arm_link(link)? })
+            return .None
+        },
+        _ => ?,
+    }
+    if socket.tcp { release_tcp(channel, fd) } else { close(fd) }
+    .Some(result)
+}
+
+// The iovecs were copied at submission. Advance only this private
+// snapshot and never fetch a possibly modified vector from the caller.
+priv fn ReceiveWait.advance(mut w: ReceiveWait, count: u64) fails { std.os.Errno } {
+    if count == 0 || count >= w.message.transfer.size { fail std.os.Errno { code: 5 } }
+    let remaining = count
+    let index = 0u64
+    for part in w.message.transfer.buffers {
+        if remaining < part.size { break }
+        remaining = remaining - part.size
+        index = index + 1
+    }
+    let len = w.message.transfer.buffers.len()
+    if index >= len { fail std.os.Errno { code: 5 } }
+    if index > 0 { w.message.transfer.buffers = w.message.transfer.buffers.slice(index, len) }
+    let first = w.message.transfer.buffers[0]
+    if first.address > 0x8000000000000000 - remaining { fail std.os.Errno { code: 14 } }
+    w.message.transfer.buffers[0] = AioSlice { address: first.address + remaining, size: first.size - remaining }
+    w.message.transfer.size = w.message.transfer.size - count
+    w.copied = w.copied + count
+}
+
+priv fn receive_available(mut pins: SubmissionPins, mut w: ReceiveWait, fd: i32, mut q: IoRing, tcp: bool)
+    -> FileResult needs { Linux } fails { std.os.Errno } {
+    let r = w.request
+    if w.read_op != 0 { return read_available(mut pins, w, fd, mut q)? }
+    if tcp && !w.bundle {
+        let done = receive_tcp(mut pins, r, fd, mut q, w.message, w.flags, w.group)?
+        if done.short && done.value > 0 && w.message.control.capacity == 0 && done.value < w.message.transfer.size {
+            w.advance(done.value)?
+            fail std.os.Errno { code: 11 }
+        }
+        done.value = done.value + w.copied
+        return done
+    }
+    if !w.bundle { return receive_one(mut pins, r, fd, mut q, w.message, w.flags, w.group, true)? }
+    let id = w.group ?? { fail std.os.Errno { code: 22 } }
+    let scratch = datagram_scratch(AIO_TRANSFER)?
+    defer Linux.free(scratch.base)
+    if tcp { return stream_bundle(mut pins, r, mut q, fd, id, w.message.transfer.size, w.flags, false, scratch)? }
+    receive_bundle(mut pins, r, mut q, fd, id, w.message.transfer.size, w.flags, .Wait, scratch)?
+}
+
+// Another thread may drain the socket between poll and the nonblocking
+// receive. The original notification and socket stay paired on retry.
+fn resume_receive(mut q: IoRing, mut w: ReceiveWait, fd: i32, mask: u64, tcp: bool) -> Option<FileResult> needs { Linux } {
+    if !w.request.valid() { return .Some(FileResult { flags: w.read_flags, value: if w.copied > 0 { w.copied } else { RING_CANCELED } }) }
+    let pins = SubmissionPins {}
+    defer release_pins(pins)
+    let before = w.copied
+    try {
+        .Some(receive_available(mut pins, mut w, fd, mut q, tcp)?)
+    } catch {
+        // Even with a hangup, try once more after advancing to observe
+        // the end of the stream and its completion flags.
+        std.os.Errno { code: 11 } if w.copied > before => .None,
+        // A persistent error queue can signal POLLERR without a packet.
+        // Do not spin or consume off-path records on the guest's behalf.
+        std.os.Errno { code: 11 } if (mask & 56) == 0 && (w.flags & 0x2000) == 0 => .None,
+        std.os.Errno { code } => .Some(FileResult { flags: w.read_flags,
+            value: if w.copied != 0 { w.copied } else { 0x100000000 - code.to_u64() } }),
+    }
+}
+
+test "a partial TCP receive advances across vectors without reading the guest again" {
+    let r = Request { fd: -1, tid: 1, nr: 426, id: 1, a: 0, b: 1, c: 1, d: 1 }
+    let t = AioTransfer { offset: 0, write: false }
+    add_aio_slice(mut t, 512, 2)?
+    add_aio_slice(mut t, 300, 3)?
+    add_aio_slice(mut t, 400, 7)?
+    let msg = DatagramHeader { address: 0, peer: 0, capacity: 0, control: ControlBuffer { ptr: 0, capacity: 0 }, transfer: t }
+    let w = ReceiveWait { request: r, flags: 256, message: msg, group: .None }
+    w.advance(2)?
+    assert w.message.transfer.buffers.len() == 2 && w.message.transfer.buffers[0].address == 300
+    w.advance(4)?
+    assert w.message.transfer.buffers.len() == 1 && w.message.transfer.buffers[0].address == 401
+    assert w.copied == 6 && w.message.transfer.buffers[0].size == 6 && w.message.transfer.size == 6
+    assert (try w.advance(7)).is_err()
+}
+
+test "a receive waiter needs one outstanding result on the same enter" {
+    let r = Request { fd: -1, tid: 1, nr: 426, id: 1, a: 0, b: 1, c: 1, d: 1 }
+    let q = IoRing { file: -1, device: 0, inode: 0, entries: 8, capacity: 16 }
+    let data = std.bytes.Bytes.zeroed(64)
+    data.set(0, 27)
+    assert can_wait_receive(q, r, 0, 1, data, .None)
+    assert !can_wait_receive(q, r, 0, 2, data, .None) && !can_wait_receive(q, r, 1, 1, data, .None)
+    data.set(0, 10)
+    r.d = 17
+    data.set(1, SQ_BUFFER_SELECT)
+    assert can_wait_receive(q, r, 0, 1, data, .None)
+    r.d = 9
+    assert !can_wait_receive(q, r, 0, 1, data, .None)
+    r.d = 1
+    data.put_u32_le(28, 64)
+    assert !can_wait_receive(q, r, 0, 1, data, .None)
+    data.put_u32_le(28, 0)
+    data.set(1, SQ_LINK | SQ_BUFFER_SELECT)
+    r.b = 2
+    r.c = 2
+    let d = LinkDeadline { tag: 1, at: 1, clock: 1, absolute: false, skip: false }
+    assert can_wait_receive(q, r, 0, 2, data, .Some(d))
+    assert !can_wait_receive(q, r, 0, 2, data, .None)
+    d.skip = true
+    assert !can_wait_receive(q, r, 0, 2, data, .Some(d))
+    r.c = 1
+    assert can_wait_receive(q, r, 0, 2, data, .Some(d))
+}

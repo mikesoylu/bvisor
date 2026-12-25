@@ -1,0 +1,182 @@
+namespace bvisor
+
+// Only the runtime caller may name a peer. Pin the socket before
+// connecting, check both its owner and the credentials of the listener,
+// and refuse a busy queue without stalling the supervisor.
+priv fn packet_peer(path: str) -> i32 needs { Linux } fails { std.os.Errno, Error } {
+    let pin = provide { std.mem.Arena } {
+        Linux.open_in(437, -100, cstr(path)?, [0x280000, 0, 6], 24)?.to_i32()
+    }
+    defer close(pin)
+    let st = stat_words(pin)?
+    ensure(node_kind(st) == 0xc000 && (st[3] >> 32) == Linux.uid().to_u64() && !kernel_filesystem(fs_type(pin)?),
+        "network proxy must be an owned socket")?
+    let peer = control_endpoint(pin, .PinnedPacket)?
+    errdefer close(peer)
+    require_controller(peer)?
+    peer
+}
+
+fn packet_worker(channel: i32, o: Options, capture: i32, passt: Passt) needs { Linux, std.sys.Clock }
+    fails { std.os.Errno, Error, std.Malformed } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(15, c"rb-packet-link".as_ptr(), 0, 0, 0)?
+    let _ = Linux.prctl(38, 1, 0, 0, 0)?
+    let _ = Linux.caps([0x20080522, 0], [0, 0, 0, 0, 0, 0])?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let peer = if passt.fd >= 0 { passt.fd } else { packet_peer(o.network_proxy)? }
+    let _ = Linux.dup(channel, 0)?
+    if capture >= 0 { let _ = Linux.dup(capture, 2)? } else { close(2) }
+    let _ = Linux.dup(peer, 3)?
+    close(1)
+    let _ = Linux.close_range(4, 0xffffffff, 0)?
+    let rules = Linux.landlock_new(444, [FILE_RIGHTS], 8, 0)?
+    let _ = Linux.landlock_enter(446, rules, 0)?
+    close(rules.to_i32())
+    confine_worker(if o.qdisc.rate != 0 { .ShapedPacketLink } else { .PacketLink })?
+    send(0, "ready")?
+    let link = receive_fds(0, 16)?
+    if link.fds.len() != 1 || link.fds[0] != 1 || link.body != "link" { return }
+    let _ = Linux.fcntl(1, 4, 0x800)?
+    let tun = Tunnel { fd: 1, checksums: o.checksums, capture: if capture >= 0 { 2 } else { -1 }, binary: !o.pcap_log.is_empty() }
+    if capture >= 0 { tun.row = std.bytes.Bytes.with_capacity(17 + (if tun.binary { LINK_MTU } else { MAX_PACKET_HEAD })) }
+    let stream = PasstFrames {}
+    if passt.fd >= 0 {
+        stream.input = std.bytes.Bytes.zeroed(65539)
+        stream.local = passt.local.clone()
+    }
+    proxy_packets(mut tun, o.pause_network, o.qdisc, mut stream)?
+}
+
+// The gateway aliases terminate at the local packet peer. Never open a
+// host socket for them. Apply the normal public-unicast check everywhere
+// else, before disclosing any packet contents to the peer.
+priv fn proxy_destination(k: Tuple) -> bool {
+    if k.v6 { return (k.high == LINK_PREFIX && k.low == 1) || global_v6(k.high) }
+    k.ip == GATEWAY || upstream(k.ip, false) != 0
+}
+
+priv fn proxy_out(mut tun: Tunnel, mut grants: ProxyGrants, mut stream: PasstFrames, pkt: [u8], now: u64) needs { Linux } fails { std.os.Errno } {
+    if pkt.len() < 28 || (pkt[0] != 0x45 && pkt[0] >> 4 != 6) { return }
+    if pkt[0] == 0x45 {
+        if (std.bytes.load_u16_be(pkt, 6) & 0xbfff) != 0 { return }
+    } else if pkt[6] != 6 && pkt[6] != 17 && pkt[6] != 58 { return }
+    let s = parse_packet(pkt) ?? { return }
+    if s.key.protocol == 1 || s.key.protocol == 58 { emit(mut tun, echo_reply(s, pkt)); return }
+    if !proxy_destination(s.key) || !grants.allows_request(s, now) { return }
+    if !stream.input.is_empty() {
+        if !passt_enabled(stream, s.key, pkt.len()) { return }
+        stream.encode(pkt)
+        if !stream.flush()? { return }
+        stream.output.clear()
+        if !grants.sent(s, now) { fail std.os.Errno { code: 5 } }
+        tun.stats.queuesUsed = 1
+        return
+    }
+    let n = try { Linux.send(3, pkt, 0x4040)? } catch {
+        std.os.Errno { code: 11 } | std.os.Errno { code: 4 } | std.os.Errno { code: 90 } => return,
+        _ => ?,
+    }
+    if n != pkt.len().to_i64() || !grants.sent(s, now) { fail std.os.Errno { code: 5 } }
+    tun.stats.queuesUsed = 1
+}
+
+// Use recv without ancillary buffers. Oversized messages are discarded
+// as a unit, even if a prefix could be parsed as a valid packet.
+priv fn proxy_in(mut tun: Tunnel, mut grants: ProxyGrants, mut buf: std.bytes.Bytes, paused: bool, count: u64)
+    -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    for _ in 0..count {
+        let prefix = tun.checksums.size()
+        let n = try { Linux.recv(3, mut buf.slice_mut(prefix, prefix + LINK_MTU), 0x60)? } catch {
+            std.os.Errno { code: 11 } => return true,
+            std.os.Errno { code: 4 } => continue,
+            _ => ?,
+        }
+        if n == 0 { fail std.os.Errno { code: 5 } }
+        if paused || n.to_u64() > LINK_MTU { continue }
+        let end = prefix + n.to_u64()
+        let pkt = buf.view_range(prefix, end)
+        let s = proxy_reply(pkt) ?? { continue }
+        if !grants.permit(s, std.sys.Clock.now()) { continue }
+        if prefix != 0 {
+            // Only mark a fully verified packet as DATA_VALID. Never
+            // consume network metadata supplied by the external peer.
+            buf.put_u64_le(0, if tun.checksums.rx { 2 } else { 0 })
+            buf.put_u16_le(8, 0)
+        }
+        emit_frame(mut tun, buf.view_range(0, end))
+    }
+    false
+}
+
+priv fn proxy_packets(mut tun: Tunnel, initial_pause: bool, qdisc: QueueDiscipline, mut stream: PasstFrames)
+    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let grants = ProxyGrants {}
+    let passt = !stream.input.is_empty()
+    let limit = LINK_MTU + tun.checksums.size()
+    let buf = std.bytes.Bytes.zeroed(limit)
+    let bucket = qdisc.bucket()
+    let paused = initial_pause
+    let batch = if qdisc.mode == "none" { 1u64 } else { 8u64 }
+    let poll: Vec<u64> = [0, 0, 0]
+    let flows = Vec.new<Flow>()
+    let fragments = Vec.new<Assembly>()
+    send(0, "up")?
+    while true {
+        let delayed = bucket.due != 0
+        poll[0] = watch(0)
+        let pending = !stream.output.is_empty()
+        poll[1] = if delayed || pending { 0xffffffffu64 } else { watch(1) }
+        poll[2] = if pending { watch(3) | (4u64 << 32) } else { watch(3) }
+        if delayed { wait_packet(mut poll, bucket.due, std.sys.Clock.now())? }
+        else { let _ = Linux.poll(mut poll, 3, -1)? }
+        if pending && (poll[2] >> 48 & 4) != 0 && stream.flush()? {
+            let pkt = stream.output.view_range(18, stream.output.len())
+            let sent = parse_packet(pkt) ?? { fail std.os.Errno { code: 71 } }
+            if !grants.sent(sent, std.sys.Clock.now()) { fail std.os.Errno { code: 5 } }
+            stream.output.clear()
+            tun.stats.queuesUsed = 1
+        }
+        if ready(poll[0]) {
+            // A partial send cannot be recalled or dropped on pause.
+            // Close the link without acknowledging a false pause.
+            if !stream.output.is_empty() { fail std.os.Errno { code: 5 } }
+            grants.live.clear()
+            let empty = !paused || (if passt { passt_in(mut tun, mut grants, mut stream, true, 1024)? }
+                else { proxy_in(mut tun, mut grants, mut buf, true, 1024)? })
+            paused = relay_change(0, tun, mut buf, mut flows, mut fragments, mut bucket, empty)? ?? { return }
+            continue
+        }
+        if ready(poll[2]) {
+            if passt { let _ = passt_in(mut tun, mut grants, mut stream, paused, batch)? }
+            else { let _ = proxy_in(mut tun, mut grants, mut buf, paused, batch)? }
+        }
+        if paused {
+            if ready(poll[1]) { let _ = discard_link(1, mut buf, 16)? }
+            continue
+        }
+        if delayed {
+            let now = std.sys.Clock.now()
+            if now >= bucket.due && bucket.admit(bucket.packet.len(), now) {
+                proxy_out(mut tun, mut grants, mut stream, bucket.packet, now)?
+                bucket.packet.clear()
+            }
+        } else if ready(poll[1]) {
+            for _ in 0..batch {
+                let n = try { Linux.read(1, mut buf.slice_mut(0, limit))? } catch {
+                    std.os.Errno { code: 11 } | std.os.Errno { code: 4 } => break,
+                    _ => ?,
+                }
+                if n == 0 { return }
+                let info = tun_input(mut buf, n.to_u64(), tun.checksums, true) ?? { continue }
+                if info.prefix != 0 && buf.byte(0) == 1 { tun.stats.txPartial = tun.stats.txPartial + 1 }
+                let pkt = buf.view_range(info.prefix, n.to_u64())
+                if tun.capture >= 0 { tun.record(pkt, false) }
+                let now = std.sys.Clock.now()
+                if !bucket.admit(pkt.len(), now) { bucket.packet.push_bytes(pkt); break }
+                proxy_out(mut tun, mut grants, mut stream, pkt, now)?
+                if !stream.output.is_empty() { break }
+            }
+        }
+    }
+}

@@ -1,0 +1,170 @@
+namespace bvisor
+
+// Linux fdinfo reports inclusive byte ranges. A zero length in struct
+// flock means the entire remainder of the file, including future growth.
+const LOCK_EOF: u64 = 0x7fffffffffffffff
+const LOCK_LIMIT: u64 = 256
+
+@derive(std.Json)
+struct SavedLock {
+    fd: i32
+    kind: str
+    write: bool
+    start: u64
+    end: u64
+    // POSIX locks belong to a file table. FLOCK and OFDLCK belong to
+    // the open description and are restored before creating descendants.
+    tid: i32 = 0
+}
+
+fn parse_lock(line: str, file: FileImage, task: Task) -> SavedLock fails { Error } {
+    let fields = Vec.new<str>()
+    for part in line[5..line.len()].trim().split(" ") {
+        if !part.is_empty() { fields.push(part.clone()) }
+    }
+    ensure(fields.len() == 8 && fields[0].ends_with(":") && fields[2] == "ADVISORY" &&
+        (fields[3] == "READ" || fields[3] == "WRITE"), "unsupported file lock")?
+    let dev = fields[5].split(":")
+    let major = ((file.device >> 8) & 4095) | ((file.device >> 32) & 0xfffff000)
+    ensure(dev.len() == 3 && image_number(dev[0])? == major && image_number(dev[1])? == device_minor(file.device) &&
+        number(dev[2])? == file.inode, "file lock identity changed")?
+    let tid = 0i32
+    match fields[1] {
+        "POSIX" => {
+            ensure(id_number(fields[4])? == task.pid, "unexpected POSIX lock owner")?
+            tid = task.internal
+        },
+        "OFDLCK" => ensure(fields[4] == "-1", "unexpected OFD lock owner")?,
+        "FLOCK" => {}, // The original creator can already have exited.
+        _ => fail Error { message: "unknown file lock type" },
+    }
+    let end = if fields[7] == "EOF" { LOCK_EOF } else { number(fields[7])? }
+    SavedLock { fd: file.fd, kind: fields[1].clone(), write: fields[3] == "WRITE", tid,
+        start: number(fields[6])?, end }
+}
+
+priv fn collect_locks(mut locks: Vec<SavedLock>, mut seen: Set<u64>, file: FileImage, task: Task,
+    info: str, rings: Vec<IoRing>, st: [u64]) fails { Error } {
+    if !info.contains("lock:") { return }
+    let source = if file.alias < 0 { file.fd } else { file.alias }
+    let key = fork_key(task.internal, source)
+    if seen.contains(key) { return }
+    let _ = seen.insert(key)
+    for line in info.lines() {
+        if !line.starts_with("lock:") || ring_lock(rings, st, line) { continue }
+        let lock = parse_lock(line, file, task)?
+        if lock.tid == 0 && file.alias >= 0 { continue }
+        ensure(locks.len() < LOCK_LIMIT, "too many checkpoint file locks")?
+        locks.push(lock)
+    }
+}
+
+fn capture_locks(mut locks: Vec<SavedLock>, mut seen: Set<u64>, file: FileImage, owner: Task, info: str,
+    rings: Vec<IoRing>, st: [u64], forks: Vec<StoppedWorker>, inherited: Map<u64, str>) fails { Error } {
+    collect_locks(mut locks, mut seen, file, owner, info, rings, st)?
+    if inherited.is_empty() { return }
+    for w in forks {
+        let t = w.task
+        let extra = inherited.get_view(fork_key(t.internal, file.fd)) ?? { continue }
+        collect_locks(mut locks, mut seen, file, t, extra, rings, st)?
+    }
+}
+
+fn private_lock_file(f: FileImage) -> bool {
+    !f.transient && !f.directory && (f.flags & 0x200000) == 0 &&
+        (f.kind == "memfd" || (f.kind == "file" && f.layer_kind == "tmpfs"))
+}
+
+// The loader reinstalls only held locks. A blocked request retries
+// under the guest filter after all processes finish registration.
+// Whole-file flock and the two record lock kinds are independent.
+fn saved_blocker(task: TaskImage, f: FileImage, whole: bool) -> bool {
+    if !private_lock_file(f) { return false }
+    for lock in task.locks {
+        if (lock.kind == "FLOCK") != whole { continue }
+        for owner in task.entries {
+            if owner.fd == lock.fd && f.device == owner.device && f.inode == owner.inode { return true }
+        }
+    }
+    false
+}
+
+fn validate_locks(task: TaskImage) fails { Error } {
+    if task.locks.is_empty() { return }
+    ensure(task.locks.len() <= LOCK_LIMIT, "too many checkpoint file locks")?
+    let files = Map.new<i32, u64>()
+    for i in 0..task.entries.len() { files.insert(task.entries[i].fd, i) }
+    let pids = Set.new<i32>()
+    let _ = pids.insert(1)
+    for f in task.forks { let _ = pids.insert(f.process.tid) }
+    for i in 0..task.locks.len() {
+        let lock = task.locks[i]
+        let n = files.lookup(lock.fd) ?? { fail Error { message: "missing saved lock descriptor" } }
+        let f = task.entries[n]
+        ensure(private_lock_file(f), "locks require a private tmpfs archive or memfd")?
+        let source = if f.alias < 0 { f.fd } else { f.alias }
+        for ring in task.rings { ensure(ring.fd != source, "unexpected ring file lock")? }
+        if lock.kind == "POSIX" {
+            ensure(lock.tid > 0 && pids.contains(lock.tid) && holds_description(task, lock.tid, f.fd),
+                "missing saved POSIX lock owner")?
+        } else {
+            ensure((lock.kind == "FLOCK" || lock.kind == "OFDLCK") && lock.tid == 0 && f.alias < 0,
+                "invalid open description lock")?
+        }
+        if lock.kind == "FLOCK" {
+            ensure(lock.start == 0 && lock.end == LOCK_EOF, "invalid whole file lock")?
+        } else {
+            ensure(lock.start <= lock.end && lock.end <= LOCK_EOF &&
+                (f.flags & 3) != (if lock.write { 0u64 } else { 1u64 }), "invalid saved record lock")?
+        }
+        for j in 0..i {
+            let prior = task.locks[j]
+            if (prior.kind == "FLOCK") != (lock.kind == "FLOCK") ||
+                prior.end < lock.start || lock.end < prior.start { continue }
+            let pos = files.lookup(prior.fd) ?? { fail Error { message: "missing earlier lock descriptor" } }
+            let other = task.entries[pos]
+            if other.device != f.device || other.inode != f.inode { continue }
+            let same = if lock.tid == 0 { prior.tid == 0 && lock.fd == prior.fd } else { lock.tid == prior.tid }
+            ensure(!same && !lock.write && !prior.write, "conflicting saved file locks")?
+        }
+    }
+}
+
+// Reapply only nonblocking locks in the guest under both syscall filters.
+// The AMD64 struct flock fits one sealed 32-byte registration record.
+fn lock_ops(mut ops: Vec<Registration>, task: TaskImage, tid: i32) {
+    for l in task.locks {
+        if l.tid != tid { continue }
+        let fd = if tid == 0 { l.fd } else { original_number(task.replacements, l.fd) }
+        if l.kind == "FLOCK" {
+            ops.push(Registration { call: 73, arg: fd.to_u64(), length: if l.write { 6 } else { 5 } })
+        } else {
+            ops.push(Registration { call: 72, arg: fd.to_u64(), length: if tid == 0 { 37 } else { 6 },
+                first: if l.write { 1 } else { 0 }, second: l.start,
+                third: if l.end == LOCK_EOF { 0 } else { l.end - l.start + 1 } })
+        }
+    }
+}
+
+test "parse guest record locks and reject conflicting ranges" {
+    let f = FileImage { fd: 3, offset: 0, flags: 2, kind: "memfd", path: "/memfd:t (deleted)",
+        device: 1, inode: 91, size: 4, seconds: 0, nanos: 0 }
+    let task = Task { pid: 72, internal: 1, runner: 72, gate: -1, notify: -1, pidfd: -1 }
+    let a = parse_lock("lock: 1: POSIX  ADVISORY  READ 72 00:01:91 1 2", f, task)?
+    let b = parse_lock("lock: 2: OFDLCK ADVISORY WRITE -1 00:01:91 3 EOF", f, task)?
+    assert a.tid == 1 && !a.write && b.tid == 0 && b.end == LOCK_EOF
+    let image = TaskImage { cwd: "/", umask: 0, entries: [f], locks: [a, b] }
+    validate_locks(image)?
+    assert blocking_lock(73, 1) && blocking_lock(73, 2) && !blocking_lock(73, 6)
+    assert blocking_lock(72, 7) && blocking_lock(72, 38) && !blocking_lock(72, 37)
+    assert saved_blocker(image, image.entries[0], false) && !saved_blocker(image, image.entries[0], true)
+    let other = image.entries[0].clone()
+    other.device = 2
+    assert !saved_blocker(image, other, false)
+    other.device = 1
+    other.kind = "file"
+    assert !saved_blocker(image, other, false)
+    image.locks[1].start = 2
+    let bad = try validate_locks(image)
+    assert bad.is_err()
+}

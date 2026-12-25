@@ -1,0 +1,669 @@
+namespace bvisor
+
+// The worker lives outside the guest PID namespace. It uses the same
+// user namespace and pivots into a private copy of the staged root only
+// once the init task has installed procfs and path restrictions.
+@derive(Copy)
+struct Broker { pid: i32, channel: i32, worker_net: i32 = -1, passt: i32 = -1 }
+
+@derive(Copy)
+enum WorkerNetwork { Inherit, New, Publish, Join(i32) }
+
+// Both filesystem workers enter the new namespace before giving up
+// privileges. Their preconnected control socket is unaffected.
+fn isolate_worker_network(plan: WorkerNetwork, channel: i32) needs { Linux } fails { std.os.Errno } {
+    if plan is .Inherit { return }
+    let shared = if plan is .Join(fd) { fd } else { -1 }
+    let old = open("/proc/self/ns/net", CLOEXEC, 0)?
+    defer close(old)
+    if shared >= 0 {
+        check_worker_network(shared, old)?
+        let _ = Linux.setns(shared, 0x40000000)?
+    } else { let _ = Linux.unshare(0x40000000)? }
+    let current = open("/proc/self/ns/net", CLOEXEC, 0)?
+    defer close(current)
+    if same_namespace(old, current)? || (shared >= 0 && !same_namespace(shared, current)?) {
+        fail std.os.Errno { code: 5 }
+    }
+    if plan is .Publish { send_fds(channel, "namespace", [current])? }
+}
+
+fn broker_loop(root: str, c: Config, channel: i32, plan: WorkerNetwork) needs { Linux } fails { std.os.Errno, std.Malformed } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    if recv(channel)? != "pivot" { return }
+    isolate_worker_network(plan, channel)?
+    enter_root(root, c, true)?
+    drop_privileges()?
+    confine_fs(c, -1, true, -1)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)? // PR_SET_DUMPABLE
+    let _ = Linux.dup(channel, 0)?
+    let _ = Linux.close_range(1, 0xffffffff, 0)?
+    confine_worker(.Filesystem)?
+    send(0, "ready")?
+    let buf = std.bytes.Bytes.zeroed(4112)
+    let listeners = Map.new<u32, i32>()
+    while true {
+        let n = Linux.recv(0, mut buf.slice_mut(0, 4112), 0)?
+        if n < 8 { return }
+        let key = std.bytes.load_u32_le(buf, 0)
+        let flags = std.bytes.load_u32_le(buf, 4)
+        if n == 8 {
+            if listeners.remove(key) is .Some(old) { close(old) }
+            if flags == 1 {
+                let msg = receive_fds(0, 8)?
+                if msg.fds.len() != 1 { return }
+                listeners.insert(key, msg.fds[0])
+            }
+            continue
+        }
+        if n < 17 { return }
+        let listener = listeners.lookup(key) ?? -1
+        if listener < 0 { return }
+        let r = Request { fd: listener, id: std.bytes.load_u64_le(buf, 8), tid: 0, nr: 0, a: 0, b: 0, c: 0 }
+        let path = std.text.from_utf8_slice(buf.view_range(16, n.to_u64()))?
+        if !path.starts_with("/") || !broker_flags(flags.to_u64()) {
+            r.respond(0, 22)
+            continue
+        }
+        try {
+            // A symlink to a procfs magic link must resolve in the caller.
+            // Opening it here would substitute the worker's descriptors.
+            let z = std.bytes.Bytes.with_capacity(path.len() + 1)
+            z.push_str(path)
+            z.push_byte(0)
+            // Opening a FIFO even with O_NONBLOCK can wake a waiting
+            // writer and consume its only rendezvous. Probe names with
+            // O_PATH and let the guest make the sole data open under
+            // its own restrictions. O_DIRECTORY is checked by Linux
+            // before opening the node, so explicit directory requests
+            // can still be completed here without opening a device.
+            let directory = (flags & DIRECTORY.to_u32()) != 0
+            let mode = if directory { flags.to_u64() | CLOEXEC.to_u64() }
+                else { (O_PATH | CLOEXEC).to_u64() | (flags & NOFOLLOW.to_u32()).to_u64() }
+            let fd = try { Linux.anchored(437, -100, z, [mode, 0, 6], 24)?.to_i32() } catch {
+                std.os.Errno { code: 40 } => { r.direct(); continue },
+                _ => ?,
+            }
+            defer close(fd)
+            if directory { r.inject(fd, flags) }
+            else { r.direct() }
+        } catch { std.os.Errno { code } => r.respond(0, code.to_u32()) }
+    }
+}
+
+// Install a task's notification FD once. The worker can then complete open
+// directly with SECCOMP_ADDFD_FLAG_SEND, avoiding an FD transfer per file.
+fn attach_listener(broker: i32, fd: i32) needs { Linux } fails { std.os.Errno } {
+    // Set the optional synchronous wakeup flag from the supervisor.
+    let _ = Linux.ioctl_arg(fd, 0x40082104, 1) ?? -1
+    if broker < 0 { return }
+    let control = std.bytes.Bytes.new()
+    control.push_u32_le(fd.to_u32())
+    control.push_u32_le(1)
+    let _ = Linux.send(broker, control, 0x4000)?
+    send_fds(broker, "fd", [fd])?
+}
+
+fn detach_listener(broker: i32, fd: i32) needs { Linux } {
+    if broker < 0 { return }
+    let control = std.bytes.Bytes.new()
+    control.push_u32_le(fd.to_u32())
+    control.push_u32_le(0)
+    let _ = Linux.send(broker, control, 0x4000) ?? -1
+}
+
+fn start_broker(root: str, c: Config, plan: WorkerNetwork) -> Broker needs { Linux } fails { std.os.Errno } {
+    let pair = socket_pair()?
+    errdefer close(pair.0)
+    let pid = Linux.fork()?
+    if pid == 0 {
+        close(pair.0)
+        try { broker_loop(root, c, pair.1, plan)? } catch {
+            std.os.Errno { code } => reply(pair.1, "filesystem setup: errno $code"),
+            std.Malformed { .. } => reply(pair.1, "invalid path encoding"),
+        }
+        worker_exit(1)
+    }
+    close(pair.1)
+    Broker { pid, channel: pair.0 }
+}
+
+fn pivot_broker(b: Broker, plan: WorkerNetwork) -> i32 needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
+    send(b.channel, "pivot")?
+    let network = if plan is .Publish { pin_worker_network(b.channel)? } else { -1 }
+    errdefer close(network)
+    ensure(readable(b.channel, 10000), "filesystem worker timed out")?
+    let status = recv(b.channel)?
+    ensure(status == "ready", if status.is_empty() { "filesystem worker exited" } else { status.clone() })?
+    network
+}
+
+fn stop_broker(b: Broker) needs { Linux } {
+    close(b.channel)
+    terminate(b.pid)
+}
+
+fn broker_flags(flags: u64) -> bool {
+    // Plain read, O_LARGEFILE, O_NOFOLLOW, O_DIRECTORY, O_NONBLOCK, O_CLOEXEC, O_NOCTTY.
+    (flags & 0xb8900) == flags
+}
+
+// The synthetic resolver and checkpoint path accept the same read-only
+// subset of open_how, including zero-filled future extension bytes.
+fn read_open_how(data: [u8]) -> Option<(u64, u64)> {
+    if data.len() < 24 || data.len() > 4096 { return .None }
+    let flags = std.bytes.load_u64_le(data, 0)
+    let resolve = std.bytes.load_u64_le(data, 16)
+    if !broker_flags(flags) || std.bytes.load_u64_le(data, 8) != 0 ||
+        resolve > 63 || (resolve & 24) == 24 { return .None }
+    for i in 24..data.len() { if data[i] != 0 { return .None } }
+    .Some((flags, resolve))
+}
+
+fn Request.string_bytes(r: Request, addr: u64, limit: u64) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    r.request_string(addr, limit, false)?
+}
+
+// For metadata only, an empty result means to continue in the guest.
+// Recognize an ordinary absolute path from its prefix before allocating
+// a Blood string. Keep all relative names and noncanonical proc aliases.
+priv fn guest_metadata(head: [u8]) -> bool {
+    head.len() >= 2 && head[0] == 47 && head[1] != 112 && head[1] != 47 && head[1] != 46
+}
+
+priv fn Request.request_string(r: Request, addr: u64, limit: u64, metadata: bool) -> std.bytes.Bytes
+    needs { Linux } fails { std.os.Errno } {
+    if limit < 128 || limit > 4096 { fail std.os.Errno { code: 22 } }
+    if addr == 0 || addr >= 0x8000000000000000 { fail std.os.Errno { code: 14 } }
+    // Read into one private buffer. If the thread exited during the copy,
+    // discard the result before interpreting or forwarding any bytes.
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let buf = checked_alloc(128)?
+    defer Linux.free(buf)
+    // Most names fit in two cache lines. A retry copies the complete
+    // path again, avoiding a combination of bytes from different reads.
+    let local: [u64; 2] = [buf, 128]
+    let remote: [u64; 2] = [addr, 128]
+    let n = Linux.peek(r.tid.to_i32(), local, 1, remote, 1, 0)?
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    if metadata && n >= 2 {
+        let head: [u8; 2] = [0, 0]
+        let _ = Linux.get(mut head, buf, 2)
+        if guest_metadata(head) { return std.bytes.Bytes.new() }
+    }
+    let len = Linux.prefix(buf, n.to_u64())
+    if n == 128 && len == 128 && limit > 128 {
+        let full = checked_alloc(limit)?
+        defer Linux.free(full)
+        let size = Linux.peek(r.tid.to_i32(), [full, limit], 1, [addr, limit], 1, 0)?.to_u64()
+        if !r.valid() { fail std.os.Errno { code: 2 } }
+        return string_result(full, Linux.prefix(full, size), size, limit)?
+    }
+    string_result(buf, len, n.to_u64(), limit)?
+}
+
+priv fn string_result(buf: u64, len: u64, n: u64, limit: u64) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    if len == n { fail std.os.Errno { code: if len == limit { 36 } else { 14 } } }
+    if len == 0 { return std.bytes.Bytes.new() }
+    let bytes = std.bytes.Bytes.zeroed(len)
+    let _ = Linux.get(mut bytes.slice_mut(0, len), buf, len)
+    bytes
+}
+
+fn Request.path(r: Request, addr: u64) -> str needs { Linux } fails { std.os.Errno, std.Malformed } {
+    r.string_bytes(addr, 4096)?.to_str()?
+}
+
+// Delegated operations are permitted by the base policy regardless of
+// pathname. No access control decision relies on re-reading a guest pointer.
+fn Request.continued(r: Request) -> bool needs { Linux } {
+    (Linux.ioctl_in(r.fd, 0xc0182101, [r.id, 0, 1u64 << 32]) ?? -1) == 0
+}
+
+fn Request.direct(r: Request) needs { Linux } { let _ = r.continued() }
+
+// A process alias can also exist on the real PID-only proc mount.
+// Once selected, a masked or unreadable table must return an error
+// without falling back to the raw kernel table on that path.
+fn lookup_virtual(k: Kernel, path: str, resolve: u64, request: Option<Request>)
+    -> Option<str> needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if k.proc && path.starts_with("/proc/") && path.contains("/net/") {
+        let alias = process_socket_table(path)
+        if alias.is_none() && path.len() > 6 && path.byte(6) >= 49 && path.byte(6) <= 57 &&
+            request is .Some(r) && r.valid() {
+            if caller_ids(proc_numeric("/proc/${r.tid}/status")) is .Some(ids) && r.valid() {
+                alias = caller_socket_table(path, ids)
+            }
+        }
+        if alias is .Some(canonical) {
+            if (resolve & 4) != 0 && (path.starts_with("/proc/self/") || path.starts_with("/proc/thread-self/")) {
+                fail std.os.Errno { code: 40 }
+            }
+            for mask in k.masks { if in_layer(path, mask) { fail std.os.Errno { code: 2 } } }
+            let table = virtual_file(k, canonical, request) ?? { fail std.os.Errno { code: 2 } }
+            return .Some(table)
+        }
+    }
+    virtual_file(k, path, request)
+}
+
+priv fn virtual_file(k: Kernel, path: str, request: Option<Request>) -> Option<str> needs { Linux, std.sys.Clock } {
+    if !k.proc && !k.sysfs { return .None }
+    for hidden in k.masks {
+        if path.starts_with(hidden) && (path.len() == hidden.len() || path.byte(hidden.len()) == 47) { return .None }
+    }
+    if k.sysfs {
+        if path.starts_with("/sys/class/net/") { return net_counter(path) }
+        match path {
+            "/sys/devices/system/cpu/online" | "/sys/devices/system/cpu/possible" |
+            "/sys/devices/system/node/node0/cpulist" | "/sys/devices/system/cpu/present" => return .Some("${cpu_ranges(k.cpu.ids)}\n"),
+            "/sys/devices/system/node/node0/cpumap" => return .Some("${cpu_map(k.cpu.ids)}\n"),
+            "/sys/devices/system/cpu/offline" => return .Some("\n"),
+            _ => {},
+        }
+    }
+    if !k.proc { return .None }
+    if !k.stubs.is_empty() && k.stubs.contains(path) { return .Some("") }
+    if path.starts_with("/proc/net/") {
+        if proc_alias_masked(k.masks, true) { return .None }
+        if !k.masks.is_empty() {
+            let tail = path[5..path.len()]
+            for mask in k.masks {
+                if mask == "/proc/self$tail" || mask == "/proc/1$tail" || mask == "/proc/thread-self$tail" { return .None }
+            }
+        }
+        return network_view(path, k.routes)
+    }
+    if path.starts_with("/proc/sys/") {
+        if guest_sysctl(path, k.private_tcp_options) is .Some(value) { return .Some(value) }
+        if path.starts_with("/proc/sys/net/") { return network_view(path, k.routes) }
+    }
+    match path {
+        "/proc/cmdline" => .Some("BOOT_IMAGE=/vmlinuz-${uts_field(k, 130)} quiet\n"),
+        "/proc/devices" => .Some(PROC_DEVICES),
+        "/proc/filesystems" => .Some(PROC_FILESYSTEMS),
+        "/proc/modules" => .Some(""),
+        "/proc/gvisor/kernel_is_gvisor" if k.gvisor_marker => .Some("gvisor\n"),
+        _ if path == SPEC_ENVIRON => read_environment(k, request),
+        "/proc/sentry-meminfo" => .Some(sentry_meminfo(proc_numeric("/proc/self/status"))),
+        "/proc/mounts" if !proc_alias_masked(k.masks, false) => .Some(proc_mount_table(k.init_pid) ?? { return .None }),
+        "/proc/cgroups" => .Some(proc_controllers(if k.group.is_empty() { "" }
+            else { proc_text("${k.group}/cgroup.controllers") })),
+        "/proc/sys/fs/aio-max-nr" => .Some("$AIO_TOTAL\n"),
+        "/proc/sys/fs/aio-nr" => .Some("${proc_aio_reserved(k.aio)}\n"),
+        "/proc/sys/fs/file-max" => .Some("$PROC_FILE_MAX\n"),
+        "/proc/sys/fs/file-nr" => proc_file_nr(k.dir),
+        "/proc/pressure/cpu" => .Some(group_control(k.group, "cpu.pressure") ?? { return .None }),
+        "/proc/pressure/memory" => .Some(group_control(k.group, "memory.pressure") ?? { return .None }),
+        "/proc/pressure/io" => .Some(group_control(k.group, "io.pressure") ?? { return .None }),
+        "/proc/sys/kernel/keys/maxkeys" => .Some("$MAX_RINGS\n"),
+        "/proc/sys/kernel/yama/ptrace_scope" => .Some("3\n"),
+        "/proc/sys/user/max_user_namespaces" => .Some("0\n"),
+        "/proc/sysvipc/sem" if !k.queues.shared => .Some(sem_table(k.sems, k.queues.uid, k.queues.gid)),
+        "/proc/sysvipc/sem" => .Some(ipc_table(.Semaphores, k.init_pid, request) ?? { return .None }),
+        "/proc/sysvipc/shm" => .Some(ipc_table(.Memory, k.init_pid, request) ?? { return .None }),
+        "/proc/sys/kernel/shmmax" => shm_limit(0),
+        "/proc/sys/kernel/shmmni" => shm_limit(16),
+        "/proc/sys/kernel/shmall" => shm_limit(32),
+        "/proc/sys/kernel/sem" if !k.queues.shared => .Some(k.sems.limits.text()),
+        "/proc/sys/kernel/sem" => .Some((read_sem_limits() ?? { return .None }).text()),
+        "/proc/sysvipc/msg" if !k.queues.shared => .Some(queue_table(k.queues)),
+        "/proc/sysvipc/msg" => .Some(ipc_table(.Messages, k.init_pid, request) ?? { return .None }),
+        "/proc/sys/kernel/msgmax" if !k.queues.shared => .Some("${k.queues.limits.message}\n"),
+        "/proc/sys/kernel/msgmnb" if !k.queues.shared => .Some("${k.queues.limits.bytes}\n"),
+        "/proc/sys/kernel/msgmni" if !k.queues.shared => .Some("${k.queues.limits.queues}\n"),
+        "/proc/stat" => .Some(proc_stats(k)),
+        "/proc/loadavg" => .Some(proc_load(k)),
+        "/proc/sys/kernel/random/boot_id" => .Some("${k.boot_id}\n"),
+        "/proc/sys/kernel/random/uuid" => .Some("${boot_id() ?? { return .None }}\n"),
+        "/proc/sys/kernel/cap_last_cap" => .Some("$LAST_CAPABILITY\n"),
+        "/proc/sys/kernel/ostype" => .Some("Linux\n"),
+        "/proc/cpuinfo" => .Some(cpuinfo(k.cpu.ids)),
+        "/proc/meminfo" => .Some(meminfo(k.memory, proc_memory(k, false))),
+        "/proc/vmstat" => .Some(vmstat(k.memory, proc_memory(k, true))),
+        "/proc/version" => .Some("Linux version 6.1.0-bvisor (Blood) #1 SMP\n"),
+        "/proc/sys/kernel/osrelease" => .Some("${uts_field(k, 130)}\n"),
+        "/proc/sys/kernel/version" => .Some("#1 SMP bvisor\n"),
+        "/proc/sys/kernel/domainname" => .Some("${uts_field(k, 325)}\n"),
+        "/proc/sys/kernel/hostname" => .Some("${uts_field(k, 65)}\n"),
+        _ if path.starts_with("/proc/sys/") => proc_limit(path),
+        "/proc/uptime" => {
+            let cs = (std.sys.Clock.now() - k.boot) / 10000000
+            .Some("${cs / 100}.${cs / 10 % 10}${cs % 10} 0.00\n")
+        },
+        _ => .None,
+    }
+}
+
+fn sealed(data: [u8]) -> i32 needs { Linux } fails { std.os.Errno } {
+    sealed_file(data, 292)? // 0444
+}
+
+priv fn sealed_file(data: [u8], mode: u32) -> i32 needs { Linux } fails { std.os.Errno } {
+    // MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL
+    let fd = Linux.memfd(c"bvisor", 11)?
+    errdefer close(fd)
+    write_all(fd, data)?
+    let _ = Linux.seek(fd, 0, 0)?
+    let _ = Linux.chmod(fd, mode)?
+    let _ = Linux.fcntl(fd, 1033, 15)?
+    let ro = open("/proc/self/fd/$fd", 0, 0)?
+    close(fd)
+    ro
+}
+
+// Only the read-only root mount is eligible. Resolve against the pinned
+// directory with RESOLVE_IN_ROOT | NO_XDEV | NO_MAGICLINKS | CACHED.
+// Any miss or mount crossing falls back to the pivoted worker, which
+// has the complete guest mount tree. Probe with O_PATH so this check
+// never opens a device, consumes FIFO data or acquires read access.
+fn cached_file(root: i32, path: str, flags: u64) -> bool needs { Linux } {
+    let z = std.bytes.Bytes.with_capacity(path.len() + 1)
+    z.push_str(path)
+    z.push_byte(0)
+    let probe = O_PATH.to_u64() | CLOEXEC.to_u64() | (flags & 0x30000)
+    let raw = Linux.anchored(437, root.to_i64(), z, [probe, 0, 0x33], 24) ?? -1
+    if raw < 0 { return false }
+    let fd = raw.to_i32()
+    defer close(fd)
+    let words = stat_words(fd) ?? { return false }
+    (words[3] & 0xf000) == 0x8000
+}
+
+// The name is an owned, NUL-terminated path to a descriptor held by
+// the supervisor. Only the number of our own sealed file goes in it.
+struct VirtualBacking { fd: i32, name: std.bytes.Bytes }
+
+@derive(Copy)
+struct VirtualHandle { fd: i32, borrowed: bool = false }
+
+// Pin the supervisor's own descriptor directory lazily. Only an internal
+// decimal fd and its NUL terminator ever reach openat. Each reader must
+// get its own open file description, including its offset and O_NONBLOCK.
+priv fn VirtualBacking.reader(b: VirtualBacking, mut dir: i32, flags: u64, metadata: bool)
+    -> VirtualHandle needs { Linux } fails { std.os.Errno } {
+    if metadata { return VirtualHandle { fd: b.fd, borrowed: true } }
+    if dir == -1 {
+        // Avoid occupying another slot under a tight inherited or
+        // --fdlimit budget. Fall back permanently under fd pressure.
+        let bounds: Vec<u64> = [0, 0]
+        dir = if (Linux.get_limit(7, mut bounds) ?? -1) == 0 && bounds[0] >= 256 {
+            open("/proc/self/fd", O_PATH | DIRECTORY | NOFOLLOW, 0) ?? -2
+        } else { -2 }
+    }
+    let mode = CLOEXEC | (flags & 0x800).to_i32()
+    if dir >= 0 {
+        try {
+            let fd = Linux.reopen(dir, b.name, mode, 0)?
+            return VirtualHandle { fd }
+        } catch {
+            std.os.Errno { code: 24 } => { close(dir); dir = -2 },
+            _ => ?,
+        }
+    }
+    VirtualHandle { fd: open("/proc/self/fd/${b.fd}", mode, 0)? }
+}
+
+priv fn static_descriptor(mut k: Kernel, key: str, data: str, flags: u64, metadata: bool) -> VirtualHandle
+    needs { Linux } fails { std.os.Errno } {
+    if k.static_files.get_view(key) is .Some(backing) {
+        return backing.reader(mut k.static_dir, flags, metadata)?
+    }
+    let fd = sealed_file(data, if key == SPEC_ENVIRON { 256 } else { 292 })?
+    let name = std.bytes.Bytes.with_capacity(12)
+    name.push_str("$fd")
+    name.push_byte(0)
+    k.static_files.insert(key.clone(), VirtualBacking { fd, name })
+    let backing = k.static_files.get_view(key) ?? { fail std.os.Errno { code: 5 } }
+    backing.reader(mut k.static_dir, flags, metadata)?
+}
+
+// Keep one sealed backing file per value and reopen it for each reader.
+// A UTS name change invalidates the matching backing file in update_uts.
+// Each open still passes the virtual mount and mask checks first.
+fn virtual_descriptor(mut k: Kernel, path: str, data: str, flags: u64, metadata: bool) -> VirtualHandle
+    needs { Linux } fails { std.os.Errno } {
+    if !k.stubs.is_empty() && k.stubs.contains(path) {
+        if k.compact_stubs { return static_descriptor(mut k, "/proc/modules", "", flags, metadata)? }
+        return static_descriptor(mut k, path, "", flags, metadata)?
+    }
+    if path == SPEC_ENVIRON || path == "/proc/version" || path == "link:net" || path == "link:mounts" ||
+        path == "/proc/cmdline" || path == "/proc/filesystems" || path == "/proc/gvisor/kernel_is_gvisor" ||
+        path == "/proc/devices" || path == "/proc/modules" || path == "/proc/sys/fs/aio-max-nr" ||
+        path == "/proc/sys/user/max_user_namespaces" ||
+        path == "/proc/sys/fs/file-max" ||
+        (path.starts_with("/proc/sys/kernel/") && path != "/proc/sys/kernel/random/uuid" && proc_limit_file(path).is_none()) {
+        return static_descriptor(mut k, path, data, flags, metadata)?
+    }
+    let fresh = sealed(data)?
+    errdefer close(fresh)
+    if (flags & 0x800) != 0 { let _ = Linux.fcntl(fresh, 4, 0x800)? }
+    VirtualHandle { fd: fresh }
+}
+
+// The key is a canonical absolute pathname populated only after a
+// normal lookup. Use the same backing descriptor for warm opens and
+// metadata. Keep per-request credentials, aliases, masks and custom
+// stubs on the normal path. UTS updates invalidate their old keys.
+priv fn cached_proc(k: Kernel, path: str) -> bool {
+    k.proc && !k.static_files.is_empty() && path.starts_with("/proc/") &&
+        k.masks.is_empty() && k.stubs.is_empty() && path != SPEC_ENVIRON
+}
+
+// The PID-only proc mount has no host counterparts for the synthesized
+// files. Answer path-based metadata calls with the same backing file as
+// open, including its read-only mode. An fd-based query stays in Linux.
+fn serve_metadata(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitMemory)
+    needs { Linux, std.sys.Fs, std.sys.Clock } fails { std.os.Errno, std.Malformed } {
+    if !k.proc { r.direct(); return }
+    let legacy = r.nr == 4 || r.nr == 6 || r.nr == 21
+    let addr = if legacy { r.a } else { r.b }
+    if addr == 0 { r.direct(); return }
+    // Preserve the kernel's argument validation on calls with unknown
+    // flags. statx and newfstatat have different argument orders.
+    if (r.nr == 262 && (r.d & 0xffffe6ff) != 0) ||
+        (r.nr == 332 && (r.c & 0xffff86ff) != 0) ||
+        (r.nr == 439 && (r.d & 0xffffecff) != 0) {
+        r.direct()
+        return
+    }
+    let path = r.request_string(addr, 4096, true)?.to_str()?
+    if path.is_empty() || (path.starts_with("/") && !path.starts_with("/proc/") && !path.starts_with("//") && !path.starts_with("/./")) {
+        r.direct()
+        return
+    }
+    if cached_proc(k, path) && k.static_files.get_view(path) is .Some(backing) {
+        if r.nr == 21 || r.nr == 269 || r.nr == 439 {
+            let mode = (if legacy { r.b } else { r.c }) & 0xffffffff
+            metadata_access(r, mode, false)
+        } else {
+            file_metadata(r, tasks[0], mut window, backing.fd, false, false, legacy)?
+        }
+        return
+    }
+    let candidate = proc_candidate(r, path, 0)
+    if !candidate.starts_with("/proc/") { r.direct(); return }
+    let nofollow = r.nr == 6 || (r.nr == 332 && (r.c & 256) != 0) ||
+        ((r.nr == 262 || r.nr == 439) && (r.d & 256) != 0)
+    let target = proc_link(candidate, k.masks)
+    if target == "self/mounts" && directory_suffix(path) { r.respond(0, 20); return }
+    let link = nofollow && !target.is_empty() && !directory_suffix(path)
+    let net = !link && target == "self/net"
+    let directory = proc_directory(k, candidate)
+    let notice = notice_path(k, candidate)
+    let text = if link || net || directory || notice { target.clone() } else { lookup_virtual(k, candidate, 0, .Some(r))? ?? { r.direct(); return } }
+    if r.nr == 21 || r.nr == 269 || r.nr == 439 {
+        let mode = (if legacy { r.b } else { r.c }) & 0xffffffff
+        if net {
+            let dir = reopen_guest_net(tasks, r.fd, 0)?
+            close(dir)
+        }
+        if directory { close(proc_listing(mut k, candidate, 0)?) }
+        metadata_access(r, mode, link || net || directory)
+        return
+    }
+    let handle = if net { VirtualHandle { fd: reopen_guest_net(tasks, r.fd, 0)? } }
+        else if directory { VirtualHandle { fd: proc_listing(mut k, candidate, 0)? } }
+        else if link { virtual_descriptor(mut k, if target == "self/net" { "link:net" } else { "link:mounts" }, text, 0, true)? }
+        else { virtual_descriptor(mut k, candidate, text, 0, true)? }
+    let file = handle.fd
+    defer { if !handle.borrowed { close(file) } }
+    file_metadata(r, tasks[0], mut window, file, link, notice, legacy)?
+}
+
+priv fn metadata_access(r: Request, mode: u64, executable: bool) needs { Linux } {
+    if mode > 7 { r.respond(0, 22) }
+    else if !executable && (mode & 1) != 0 { r.respond(0, 13) }
+    else if (mode & 2) != 0 { r.respond(0, 30) }
+    else { r.respond(0, 0) }
+}
+
+priv fn file_metadata(r: Request, init: Task, mut window: InitMemory, file: i32, link: bool, notice: bool, legacy: bool)
+    needs { Linux } fails { std.os.Errno } {
+    if r.nr == 332 {
+        let buf = std.bytes.Bytes.zeroed(256)
+        let flags = (r.c & 0xffff) | 0x1000
+        let _ = Linux.statx(332, file.to_i64(), c"", flags.to_i64(), (r.d & 0xffffffff).to_i64(), mut buf.slice_mut(0, 256))?
+        if link {
+            buf.put_u32_le(16, 1)
+            buf.put_u16_le(28, 0xa1ff)
+        } else if notice {
+            buf.put_u16_le(28, 0x1124) // FIFO, 0444
+        }
+        r.respond(0, window.output(init, r, r.e, buf))
+    } else {
+        let buf = std.bytes.Bytes.zeroed(144)
+        let _ = Linux.attributes(file, mut buf.slice_mut(0, 144))?
+        if link {
+            buf.put_u64_le(16, 1)
+            buf.put_u32_le(24, 0xa1ff)
+        } else if notice {
+            buf.put_u32_le(24, 0x1124)
+        }
+        r.respond(0, window.output(init, r, if legacy { r.b } else { r.c }, buf))
+    }
+}
+
+fn serve_open(mut k: Kernel, r: Request, tasks: Vec<Task>) needs { Linux, std.sys.Fs, std.sys.Clock } fails { std.os.Errno, std.Malformed } {
+    let resolve = 0u64
+    let flags = if r.nr == 437 {
+        // Only a read-only open_how with known resolution flags and
+        // zero-filled extensions can select a synthetic file.
+        if r.d < 24 || r.d > 4096 { r.direct(); return }
+        let how = read_open_how(r.input(r.c, r.d)?) ?? { r.direct(); return }
+        resolve = how.1
+        how.0
+    } else if r.nr == 2 { r.b } else { r.c }
+    if !broker_flags(flags) { r.direct(); return }
+    let path = r.path(if r.nr == 2 { r.a } else { r.b })?
+    if resolve == 0 && cached_proc(k, path) && k.static_files.get_view(path) is .Some(backing) {
+        if (flags & 0x10000) != 0 { r.respond(0, 20); return }
+        let file = backing.reader(mut k.static_dir, flags, false)?
+        defer close(file.fd)
+        r.inject(file.fd, flags.to_u32())
+        return
+    }
+    if (k.proc || k.sysfs) && ((resolve & 16) != 0 || !path.starts_with("/") || path.starts_with("/proc/") ||
+            path.starts_with("/sys/") || path.starts_with("//") || path.starts_with("/./")) {
+        let candidate = proc_candidate(r, path, resolve)
+        if k.proc && !k.numa.spaces.is_empty() && resolve == 0 && candidate.ends_with("/maps") {
+            if map_snapshot(k, r, candidate)? is .Some(text) {
+                if (flags & 0x10000) != 0 { r.respond(0, 20); return }
+                let file = virtual_descriptor(mut k, candidate, text, flags, false)?
+                defer close(file.fd)
+                r.inject(file.fd, flags.to_u32())
+                return
+            }
+        }
+        if proc_directory(k, candidate) {
+            if (resolve & 32) != 0 { r.respond(0, 11); return }
+            let dir = proc_listing(mut k, candidate, flags)?
+            defer close(dir)
+            r.inject(dir, flags.to_u32())
+            return
+        }
+        if k.proc && candidate == "/proc/net" && !proc_alias_masked(k.masks, true) {
+            if (resolve & 32) != 0 { r.respond(0, 11); return }
+            if (resolve & 4) != 0 || ((flags & 0x20000) != 0 && !directory_suffix(path)) { r.respond(0, 40); return }
+            let dir = reopen_guest_net(tasks, r.fd, flags)?
+            defer close(dir)
+            r.inject(dir, flags.to_u32())
+            return
+        }
+        if notice_path(k, candidate) {
+            if (resolve & 32) != 0 { r.respond(0, 11); return }
+            if (flags & 0x10000) != 0 { r.respond(0, 20); return }
+            open_notice(mut k.notices, r, flags)?
+            return
+        }
+        if lookup_virtual(k, candidate, resolve, .Some(r))? is .Some(text) {
+            if (resolve & 32) != 0 { r.respond(0, 11); return } // RESOLVE_CACHED
+            if candidate == "/proc/mounts" && directory_suffix(path) && (resolve & 4) == 0 { r.respond(0, 20); return }
+            if candidate == "/proc/mounts" && ((resolve & 4) != 0 || (flags & 0x20000) != 0) {
+                r.respond(0, 40)
+                return
+            }
+            if (resolve & 4) != 0 && candidate.starts_with("/proc/net/") { r.respond(0, 40); return }
+            if (flags & 0x10000) != 0 { r.respond(0, 20); return }
+            let file = virtual_descriptor(mut k, candidate, text, flags, false)?
+            defer close(file.fd)
+            r.inject(file.fd, flags.to_u32())
+            return
+        }
+    }
+    // A scoped open must never reach the plain absolute-path broker.
+    if resolve != 0 || !path.starts_with("/") { r.direct(); return }
+    // The broker has its own copy of the mount tree. Return real
+    // process, device and sysfs directories from the caller's mount,
+    // including the mount roots and noncanonical directory spellings.
+    if path == "/proc" || path == "/dev" || path == "/sys" ||
+        path.starts_with("/proc/") || path.starts_with("/dev/") || path.starts_with("/sys/") ||
+        ((flags & 0x10000) != 0 && (path.contains("/.") || path.contains("//"))) {
+        r.direct()
+        return
+    }
+    // On the proxy platform every host-backed path, including relative
+    // lookups and symlinks, must pass through the read-only FUSE mount.
+    // Let the calling task perform lookup under its own Landlock policy.
+    if k.proxied {
+        k.opens = k.opens + 1
+        r.direct()
+        return
+    }
+    if k.root_fd >= 0 {
+        // A hit skips only the metadata probe. The guest performs the
+        // complete lookup, including after a rename, chmod or unlink.
+        let repeat = (flags & 0x10000) == 0 && k.probes.reuse(path)
+        if repeat || cached_file(k.root_fd, path, flags) {
+            if !repeat { k.probes.remember(path) }
+            k.cached_opens = k.cached_opens + 1
+            r.direct()
+            return
+        }
+    }
+    let packet = std.bytes.Bytes.new()
+    packet.push_u32_le(r.fd.to_u32())
+    packet.push_u32_le(flags.to_u32())
+    packet.push_u64_le(r.id)
+    packet.push_str(path)
+    let _ = Linux.send(k.broker, packet, 0x4000)?
+    k.opens = k.opens + 1
+}
+
+test "broker excludes mutations and path handles" {
+    assert broker_flags(0)
+    assert broker_flags(0x90000)
+    assert !broker_flags(0x40)
+    assert !broker_flags(2)
+    assert !broker_flags(0x200000)
+    assert !broker_flags(0x200)
+}
+
+test "ordinary absolute metadata queries exclude every synthetic proc spelling" {
+    for name in ["/a", "/usr/lib", "/tmp/../tmp/file", "/sys", "/dev/zero"] {
+        assert guest_metadata(name)
+    }
+    for name in ["/", "/proc/version", "//proc", "/./proc", "./version", "version", ""] {
+        assert !guest_metadata(name)
+    }
+}

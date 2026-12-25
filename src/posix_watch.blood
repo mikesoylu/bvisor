@@ -1,0 +1,102 @@
+namespace bvisor
+
+// Kernel timer IDs are local to a process. Remember relative settings
+// in nanoseconds using both possible time bases until the clock IDs
+// are known from the stopped process. No pointer survives the request.
+const POSIX_TIMER_LIMIT: u64 = 128
+
+@derive(Copy)
+struct TimerArm {
+    known: bool = true
+    absolute: bool = false
+    value: u64 = 0
+    period: u64 = 0
+    mono: u64 = 0
+    boot: u64 = 0
+}
+
+struct PosixOwner {
+    pid: i32
+    pin: i32
+    arms: Vec<TimerArm> = []
+}
+
+struct PosixLog {
+    owners: Vec<PosixOwner> = []
+    incomplete: bool = false
+}
+
+fn PosixLog.owner(mut log: PosixLog, pid: i32, create: bool) -> Option<u64> needs { Linux } fails { std.os.Errno, Error } {
+    ensure(pid > 0, "unknown POSIX timer owner")?
+    let i = log.owners.len()
+    while i > 0 {
+        i = i - 1
+        let pin = log.owners[i].pin
+        if readable(pin, 0) {
+            let _ = log.owners.swap_remove(i) ?? { continue }
+            close(pin)
+        } else if log.owners[i].pid == pid && host_pidfd(pin)? == pid { return .Some(i) }
+    }
+    if !create { return .None }
+    ensure(log.owners.len() < 128, "too many POSIX timer owners")?
+    let pin = Linux.pidfd(434, pid.to_i64(), 0)?.to_i32()
+    errdefer close(pin)
+    ensure(host_pidfd(pin)? == pid, "lost POSIX timer owner")?
+    log.owners.push(PosixOwner { pid, pin })
+    .Some(log.owners.len() - 1)
+}
+
+fn PosixOwner.remember(mut owner: PosixOwner, id: u64, value: TimerArm) {
+    if id >= owner.arms.len() {
+        owner.arms.reserve(id + 1 - owner.arms.len())
+        for _ in owner.arms.len()..(id + 1) { owner.arms.push(TimerArm {}) }
+    }
+    owner.arms[id] = value
+}
+
+// A successful exec deletes timers, as can timer_delete. Before Linux
+// assigns an ID, discard previous observations for vacant slots. A new
+// timer starts disarmed even if the process reused a numeric ID.
+priv fn discard_old(mut owner: PosixOwner) needs { Linux } fails { Error, std.os.Errno } {
+    let live = Set.new<u64>()
+    for line in posix_timer_text(owner.pid)?.lines() {
+        if line.starts_with("ID: ") { let _ = live.insert(number(line[4..line.len()])?) }
+    }
+    for i in 0..owner.arms.len() {
+        if !live.contains(i) { owner.arms[i] = TimerArm {} }
+    }
+}
+
+priv fn read_arm(r: Request) -> TimerArm needs { Linux } fails { std.os.Errno, Error } {
+    let data = r.input(r.c, 32)?
+    let value = timer_ns(std.bytes.load_u64_le(data, 16), std.bytes.load_u64_le(data, 24))?
+    let period = timer_ns(std.bytes.load_u64_le(data, 0), std.bytes.load_u64_le(data, 8))?
+    if value == 0 { return TimerArm {} }
+    TimerArm { value, period, absolute: (r.b & 1) != 0, mono: ring_clock_now(1)?, boot: ring_clock_now(7)? }
+}
+
+// Like interval timers, observation is only for checkpointing. Both
+// operations execute under the original Linux credentials and filters.
+// An unreadable setting prevents capture of that timer until another
+// setting supersedes it or the timer disappears.
+fn observe_posix(mut log: PosixLog, r: Request, tasks: Vec<Task>) needs { Linux } {
+    if tasks.is_empty() || tasks[0].notify != r.fd || log.incomplete ||
+        (r.nr == 222 && log.owners.is_empty()) || (r.nr == 223 && (r.a & 0xffffffff) >= POSIX_TIMER_LIMIT) {
+        r.direct()
+        return
+    }
+    if !r.valid() { return }
+    let pid = if r.tid == tasks[0].pid.to_u32() { tasks[0].pid } else { request_group(r) }
+    try {
+        if log.owner(pid, r.nr == 223)? is .Some(i) {
+            if !r.valid() { return }
+            if r.nr == 222 { discard_old(mut log.owners[i])? }
+            else {
+                let value = read_arm(r) ?? TimerArm { known: false }
+                if r.continued() { log.owners[i].remember(r.a & 0xffffffff, value) }
+                return
+            }
+        }
+    } catch { Error { .. } | std.os.Errno { .. } => log.incomplete = true }
+    r.direct()
+}

@@ -1,0 +1,188 @@
+namespace bvisor
+
+// Heap changes are relative to init. Clone all descendants before
+// changing a parent's break. Each child starts from the init layout.
+fn fork_heap_regions(regions: Vec<Region>, layout: MemoryLayout, end: u64) -> Vec<Region> fails { Error } {
+    let old = layout.heap_end
+    ensure(end != old && end >= layout.heap && end < 0x800000000000 && end % 4096 == 0 &&
+        end - layout.heap <= MAX_PAGES_BYTES, "invalid fork program break")?
+    let out = Vec.with_capacity<Region>(regions.len() + 1)
+    let added = end < old
+    for r in regions {
+        if r.end <= layout.heap { out.push(r); continue }
+        if r.base < old {
+            ensure(r.base >= layout.heap && r.end <= old && r.flags == 6 && r.mapped_fd == 0 && !r.external,
+                "fork resize needs a contiguous private writable heap")?
+            if r.base < end { out.push(Region { base: r.base, end: std.num.min(end, r.end), flags: 6 }) }
+            continue
+        }
+        if !added {
+            ensure(r.base >= end + 4096, "fork heap growth overlaps another mapping")?
+            out.push(Region { base: old, end, flags: 6 })
+            added = true
+        }
+        out.push(r)
+    }
+    if !added { out.push(Region { base: old, end, flags: 6 }) }
+    out
+}
+
+// Compare the other VMA records verbatim, including permissions, offsets,
+// device and inode. After restore the original heap can be file-backed.
+priv fn fork_shape(text: str, regions: Vec<Region>, layout: MemoryLayout, exe: [u64],
+    peer: Vec<Region>, init: bool, writable: Map<u64, bool>) -> ForkShape fails { Error } {
+    let rest = ForkShape {}
+    let index = 0u64
+    let inherited = 0u64
+    for line in text.lines() {
+        if line.is_empty() || line.ends_with(" [vsyscall]") { continue }
+        ensure(index < regions.len(), "fork mappings changed")?
+        let r = regions[index]
+        index = index + 1
+        if r.base >= layout.heap && r.end <= layout.heap_end {
+            ensure(r.flags == 6 && r.mapped_fd == 0 && !r.external &&
+                (line.ends_with(" [heap]") || line.ends_with("/memfd:bvisor-resume (deleted)")),
+                "unexpected mapping in fork heap")?
+            if !init && !private_anonymous(line) { rest.anonymous = false }
+            continue
+        }
+        // Unchanged guard and read-only ranges remain in the verbatim
+        // comparison. Only changed private ranges enter the write plan.
+        while inherited < peer.len() && peer[inherited].end <= r.base { inherited = inherited + 1 }
+        let missing = inherited == peer.len() || peer[inherited].base >= r.end
+        if (init && !r.external && r.mapped_fd > 0) || (!init && r.mapped_fd == -1) {
+            let allowed = (r.flags & 2) != 0 || (writable.lookup(r.base) ?? {
+                fail Error { message: "missing shared fork mapping permissions" }
+            })
+            rest.views.push((r, line.clone(), allowed))
+            continue
+        }
+        let changed = (r.flags == 0 || r.flags == 4) && (missing ||
+            (peer[inherited].mapped_fd != 0 && !peer[inherited].external) ||
+            peer[inherited].base != r.base || peer[inherited].end != r.end || peer[inherited].flags != r.flags)
+        let source = r
+        if changed { source.flags = 6 }
+        if flexible_region(source, layout) && private_line(line, exe)? {
+            if !init && !private_anonymous(line) { rest.anonymous = false }
+            rest.private.push(MemoryExtent { start: r.base, end: r.end })
+            if changed && init && !missing {
+                rest.reopened.push(MemoryExtent { start: r.base, end: r.end })
+            }
+            if changed && !init {
+                rest.protected.push(ForkProtection { start: r.base, end: r.end, readable: r.flags == 4 })
+            }
+        } else {
+            rest.fixed.push(line)
+            rest.fixed.push("\n")
+        }
+    }
+    ensure(index == regions.len(), "missing fork mapping")?
+    rest
+}
+
+fn child_layout(t: Task, task: TaskImage, text: str, actual: str, regions: Vec<Region>, layout: MemoryLayout,
+    parent_rights: Map<u64, bool>, mut space: ForkSpace, mut sparse: bool) -> MemoryLayout
+    needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
+    let parsed = parse_regions(actual)?
+    ensure(parsed.len() <= 1024, "too many fork mappings")?
+    let child = capture_layout(t, actual, parsed)?
+    let file = open("/proc/${t.pid}/exe", O_PATH, 0)?
+    defer close(file)
+    let exe = stat_words(file)?
+    let base = fork_shape(text, regions, layout, exe, parsed, true, parent_rights)?
+    let found = fork_shape(actual, parsed, child, exe, regions, false, fork_view_rights(t, parsed)?)?
+    ensure(child.heap == layout.heap && base.fixed == found.fixed, "fork memory layouts differ")?
+    // Records excluded from the verbatim comparison can include pages
+    // of a previous loader. A missing PTE there need not mean zero.
+    if !found.anonymous { sparse = false }
+    let extra = changed_fork_views(base.views, found.views, mut space.unmapped)?
+    space.shared = capture_fork_views(t, task, extra)?
+    space.added = fork_subtract(found.private, base.private)?
+    space.removed = fork_subtract(base.private, found.private)?
+    space.reopened = base.reopened.clone()
+    space.protected = found.protected.clone()
+    child
+}
+
+// The temporary loader must remain outside every process's heap, even
+// when the parent has no pages allocated yet.
+fn fork_entry_page(regions: Vec<Region>, size: u64, memory: Option<MemoryLayout>, slots: Vec<ThreadSlot>)
+    -> u64 fails { Error } {
+    let .Some(layout) = memory else { return entry_page(regions, size)? }
+    let end = layout.heap_end
+    for slot in slots { end = std.num.max(end, slot.heap_end) }
+    if end == layout.heap_end { return avoid_fork_maps(regions, size, slots)? }
+    let occupied = fork_heap_regions(regions, layout, end)?
+    for r in mut occupied { if r.end == end { r.end = r.end + 4096 } }
+    avoid_fork_maps(occupied, size, slots)?
+}
+
+// New private mappings and brk pages start zeroed. Compare both against
+// zero and interleave the results with the inherited pages by address.
+struct ForkWalk {
+    fresh: Vec<MemoryExtent> = []
+    next: u64 = 0
+    removed: u64 = 0
+}
+
+fn fork_walk(child: SavedFork, old: u64) -> ForkWalk {
+    let walk = ForkWalk {}
+    let growing = child.heap_end > old
+    for span in child.space.added {
+        if growing && span.start >= old {
+            walk.fresh.push(MemoryExtent { start: old, end: child.heap_end })
+            growing = false
+        }
+        walk.fresh.push(span)
+    }
+    if growing { walk.fresh.push(MemoryExtent { start: old, end: child.heap_end }) }
+    walk
+}
+
+fn capture_growth(files: Vec<i32>, pagemaps: Vec<i32>, mut walks: Vec<ForkWalk>, limit: u64, mut deltas: Vec<ForkDelta>,
+    mut budget: ForkBudget, mut buf: std.bytes.Bytes, zero: [u8]) needs { Linux } fails { Error, std.os.Errno } {
+    for i in 0..walks.len() {
+        while walks[i].next < walks[i].fresh.len() {
+            let span = walks[i].fresh[walks[i].next]
+            if span.start >= limit { break }
+            ensure(span.end <= limit, "overlap in fork memory capture")?
+            let fd = if pagemaps.is_empty() { -1 } else { pagemaps[i + 1] }
+            let area = private_region(span)
+            let ranges = anonymous_ranges(fd, area) ?? [span]
+            for part in ranges {
+                let cursor = part.start
+                while cursor < part.end {
+                    let n = std.num.min(FORK_CHUNK, part.end - cursor)
+                    ensure(Linux.pread(files[i], mut buf.slice_mut(0, n), cursor.to_i64())? == n.to_i64(),
+                        "cannot read new child mapping")?
+                    if Linux.compare(zero, buf, n) != 0 {
+                        record_changes(mut deltas[i], mut budget, area, cursor, zero[0..n], buf.view_range(0, n))?
+                    }
+                    cursor = cursor + n
+                }
+            }
+            walks[i].next = walks[i].next + 1
+        }
+    }
+}
+
+test "a fork can shrink or extend only its own heap into vacant pages" {
+    let layout = MemoryLayout { heap: 65536, heap_end: 73728, code: 98304, code_end: 102400,
+        data: 102400, data_end: 102400, stack: 106496, args: 110592, args_end: 110592,
+        env: 110592, env_end: 110592, auxv: [0, 0] }
+    let maps: Vec<Region> = [Region { base: 65536, end: 73728, flags: 6 },
+        Region { base: 98304, end: 102400, flags: 5 }]
+    let grown = fork_heap_regions(maps, layout, 90112)?
+    assert grown.len() == 3 && registered_area(grown, 73728, 16384, 4096)
+    assert !registered_area(grown, 90112, 4096, 4096)
+    let trimmed = fork_heap_regions(maps, layout, 69632)?
+    assert trimmed.len() == 2 && !registered_area(trimmed, 69632, 4096, 4096)
+    assert fork_heap_regions(maps, layout, 65536)?.len() == 1
+    let slots: Vec<ThreadSlot> = [ThreadSlot { tid: 2, heap_end: 90112 }]
+    assert fork_entry_page(maps, 4096, .Some(layout.clone()), slots)? == 94208
+    for end in [0u64, 65535u64, 73728u64, 81921u64, 98304u64, 102400u64] {
+        assert (try fork_heap_regions(maps, layout, end)).is_err()
+    }
+    maps[0].mapped_fd = 4
+    assert (try fork_heap_regions(maps, layout, 69632)).is_err()
+}

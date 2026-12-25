@@ -1,0 +1,194 @@
+namespace bvisor
+
+// Landlock filesystem rules from Linux UAPI. Require ABI 5 or newer to
+// cover truncate, cross-directory reparenting and device ioctls. Handles
+// from outside the new root are never used to authorize a host subtree.
+const FILE_READ: u64 = 4
+const TREE_READ: u64 = 13 // EXECUTE | READ_FILE | READ_DIR
+const WRITE_DATA: u64 = 2 // WRITE_FILE without TRUNCATE
+const FILE_WRITE: u64 = 0x4002 // TRUNCATE | WRITE_FILE
+const TREE_WRITE: u64 = 0x77b2 // No MAKE_CHAR or MAKE_BLOCK
+const DEVICE_IOCTL: u64 = 0x8000
+const FILE_RIGHTS: u64 = 0xffff
+
+fn permit_tree(rules: i64, fd: i32, access: u64) needs { Linux } fails { std.os.Errno } {
+    // struct landlock_path_beneath_attr has a packed u64 and s32.
+    let _ = Linux.landlock_add(445, rules, 1, [access, fd.to_u64()], 0)?
+}
+
+fn permit_mount(rules: i64, root: i32, path: str, device: bool) needs { Linux } fails { std.os.Errno } {
+    let fd = provide { std.mem.Arena } {
+        Linux.open_in(437, root.to_i64(), cstr(path)?, [0x280000, 0, 0x16], 24)?.to_i32()
+    }
+    defer close(fd)
+    let write = if is_dir(fd)? { TREE_WRITE } else { FILE_WRITE }
+    permit_tree(rules, fd, write | (if device { DEVICE_IOCTL } else { 0 }))?
+}
+
+// A read-only /dev prevents changing directory entries. Granted character
+// devices and private FIFOs still carry data. Never grant directory write,
+// truncate or device ioctl rights here. Masks may have hidden a device.
+fn permit_device(rules: i64, root: i32, path: str, slot: Option<u64>, access: u32)
+    needs { Linux } fails { std.os.Errno } {
+    let fd = provide { std.mem.Arena } {
+        try { Linux.open_in(437, root.to_i64(), cstr(path)?, [0x280000, 0, 0x16], 24)?.to_i32() } catch {
+            std.os.Errno { code: 2 } | std.os.Errno { code: 13 } | std.os.Errno { code: 20 } => return,
+            _ => ?,
+        }
+    }
+    defer close(fd)
+    let words = stat_words(fd)?
+    if slot is .Some(i) {
+        if (access & (1u32 << i.to_u32())) == 0 || !standard_device(words, i) { return }
+    } else if (words[3] & 0xf000) != 0x1000 || fs_type(fd)? != 0x01021994 { return }
+    permit_tree(rules, fd, WRITE_DATA)?
+}
+
+fn permit_devices(rules: i64, root: i32, p: Platform) needs { Linux } fails { std.os.Errno } {
+    let names = default_device_names()
+    for i in 0..names.len() {
+        permit_device(rules, root, "/dev/${names[i]}", .Some(i), write_devices(p.device_access))?
+    }
+    for d in p.devices {
+        permit_device(rules, root, d.path, d.slot(), write_devices(p.device_access))?
+    }
+}
+
+const MQUEUE_FS: u64 = 0x19800202
+
+// mq_open resolves names on Linux's internal mount for this IPC
+// namespace. The guest root rule cannot reach that mount. Pin the
+// same directory inode after NEWIPC or a verified sandbox join.
+// No pathname lookup or persistent mount in the guest is involved.
+fn queue_tree() -> i32 needs { Linux } fails { std.os.Errno } {
+    let fs = try { Linux.fs_context(430, c"mqueue", 1)? } catch {
+        std.os.Errno { code: 19 } => return -1, // CONFIG_POSIX_MQUEUE disabled
+        _ => ?,
+    }
+    defer close(fs.to_i32())
+    let _ = Linux.fs_create(431, fs, 6, 0, 0, 0)? // FSCONFIG_CMD_CREATE
+    let fd = Linux.fs_mount(432, fs, 1, 14)?.to_i32() // nosuid, nodev, noexec
+    errdefer close(fd)
+    if fs_type(fd)? != MQUEUE_FS || !is_dir(fd)? { fail std.os.Errno { code: 19 } }
+    fd
+}
+
+fn confine_fs(c: Config, executable: i32, worker: bool, queues: i32) needs { Linux } fails { std.os.Errno } {
+    let rules = Linux.landlock_new(444, [FILE_RIGHTS], 8, 0)?
+    defer close(rules.to_i32())
+    let root = open("/", O_PATH | DIRECTORY | NOFOLLOW, 0)?
+    defer close(root)
+    // No write or exec rights for the read-only filesystem worker.
+    if worker {
+        permit_tree(rules, root, FILE_READ | 8)?
+    } else {
+        permit_tree(rules, root, TREE_READ | (if c.root.readonly { 0 } else { TREE_WRITE }))?
+        if queues >= 0 { permit_tree(rules, queues, FILE_READ | WRITE_DATA)? }
+        if c.process.terminal && (c.linux.device_access & 128) != 0 {
+            let tty = Linux.open_in(437, root.to_i64(), c"/dev/console", [0x280000, 0, 0x16], 24)?.to_i32()
+            defer close(tty)
+            if !console_slave(tty)? { fail std.os.Errno { code: 19 } }
+            permit_tree(rules, tty, WRITE_DATA | DEVICE_IOCTL)?
+        }
+        let private_tmp = c.root.readonly && c.root.path == "/"
+        for m in c.mounts {
+            let path = std.path.normalize(m.destination)
+            if path == "/tmp" { private_tmp = false }
+            if m.read_only() {
+                if c.root.readonly && m.r#type == "tmpfs" && m.destination == "/dev" {
+                    permit_devices(rules, root, c.linux)?
+                }
+                continue
+            }
+            let terminals = m.r#type == "devpts"
+            let writable = m.r#type == "bind" || m.r#type == "tmpfs" || m.r#type == "mqueue"
+            if terminals || (c.root.readonly && writable) {
+                permit_mount(rules, root, path, terminals)?
+            }
+        }
+        if private_tmp { permit_mount(rules, root, "/tmp", false)? }
+        // An explicitly donated executable is a single file, never the
+        // containing directory. Anonymous restore images have no path.
+        if executable >= 0 && !anonymous_file(executable)? { permit_tree(rules, executable, 1 | FILE_READ)? }
+    }
+    let _ = Linux.landlock_enter(446, rules, 0)?
+}
+
+fn mount_info(fd: i32) -> [u64; 16] needs { Linux } fails { std.os.Errno } {
+    let words: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let _ = Linux.statfs(138, fd.to_i64(), mut words)?
+    words
+}
+
+fn read_only_mount(fd: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    let words = mount_info(fd)?
+    (words[10] & 1) != 0 && !kernel_filesystem(words[0])
+}
+
+fn fs_type(fd: i32) -> u64 needs { Linux } fails { std.os.Errno } {
+    mount_info(fd)?[0]
+}
+
+fn anonymous_file(fd: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    // A sealed memfd belongs to tmpfs and has no links. The Landlock
+    // path API cannot add a rule for such an anonymous inode.
+    let st = stat_words(fd)?
+    st[2] == 0 && fs_type(fd)? == 0x01021994 && (Linux.fcntl(fd, 1034, 0) ?? -1) == 15
+}
+
+fn device_minor(rdev: u64) -> u64 {
+    (rdev & 255) | ((rdev >> 12) & 0xffffff00)
+}
+
+fn stream_device(rdev: u64) -> bool {
+    // Linux major/minor encoding for the small set of permitted streams.
+    let major = (rdev >> 8) & 4095
+    let minor = device_minor(rdev)
+    (major == 1 && (minor == 3 || minor == 5 || minor == 7 || minor == 8 || minor == 9)) ||
+        (major == 5 && minor == 0) || (major >= 136 && major <= 143)
+}
+
+fn kernel_filesystem(magic: u64) -> bool {
+    // proc, sysfs, cgroup, cgroup2, debugfs, tracefs, securityfs, bpf,
+    // configfs, efivarfs, nsfs, devpts and POSIX message queues.
+    match magic {
+        0x9fa0 | 0x62656572 | 0x27e0eb | 0x63677270 | 0x64626720 | 0x74726163 |
+        0x73636673 | 0xcafe4a11 | 0x62656570 | 0xde5e81e4 | 0x6e736673 | 0x1cd1 | MQUEUE_FS => true,
+        _ => false,
+    }
+}
+
+@derive(Copy)
+enum StreamKind { Standard, Data, Executable }
+
+fn stream_kind(target_fd: i32) -> StreamKind {
+    if target_fd < 0 { .Executable } else { .Data }
+}
+
+// An inherited descriptor predates Landlock. Admit data streams only,
+// rejecting control sockets, directory/path handles and kernel pseudo-files.
+fn check_stream(fd: i32, purpose: StreamKind) needs { Linux } fails { Error, std.os.Errno } {
+    let st = stat_words(fd)?
+    let kind = st[3] & 0xf000
+    let flags = Linux.fcntl(fd, 3, 0)?
+    ensure((flags & O_PATH) == 0, "path descriptors cannot be donated")?
+    if kind == 0x8000 {
+        ensure(!kernel_filesystem(fs_type(fd)?), "kernel pseudo-file donation denied")?
+        return
+    }
+    let allowed = match purpose {
+        .Standard => kind == 0x1000 || (kind == 0x2000 && stream_device(st[5])),
+        .Data => kind == 0x1000,
+        .Executable => false,
+    }
+    ensure(allowed, "only regular files, pipes and standard stream devices are supported")?
+}
+
+test "filesystem rights and standard device identities" {
+    assert (TREE_WRITE & 0x8840) == 0
+    assert (TREE_WRITE & TREE_READ) == 0
+    assert (TREE_WRITE & FILE_WRITE) == FILE_WRITE
+    assert stream_device(0x103) && stream_device(0x8801)
+    assert !stream_device(0x101) && !stream_device(0x50a)
+    assert kernel_filesystem(MQUEUE_FS)
+}

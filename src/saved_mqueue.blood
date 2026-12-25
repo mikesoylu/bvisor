@@ -1,0 +1,188 @@
+namespace bvisor
+
+// Save one record per queue. A FileImage refers to a one-based index,
+// so an unlinked queue and a new queue may have identical names.
+@derive(std.Json)
+struct QueueImage {
+    name: str
+    removed: bool
+    mode: u32
+    length: u64
+    size: u64
+}
+
+struct QueueIndex {
+    device: u64 = 0
+    ids: Map<u64, u64> = Map.new<u64, u64>()
+}
+
+priv fn queue_name(name: str) -> bool {
+    !name.is_empty() && name.len() <= 255 && name != "." && name != ".." &&
+        !name.contains("/") && !has_nul(name)
+}
+
+priv fn queue_path(item: QueueImage) -> str {
+    if item.removed { "/${item.name} (deleted)" } else { "/${item.name}" }
+}
+
+fn validate_mqueue_file(f: FileImage) fails { Error } {
+    ensure(f.device == 0 && f.inode > 0 && f.inode <= IMAGE_FILES && f.size == 0 && f.offset == 0 &&
+        f.seconds == 0 && f.nanos == 0 && f.mode == 0 && f.counter == 0 && f.capacity == 0 &&
+        !f.semaphore && f.bytes == 0 && f.backing.is_none() && (f.flags & (SAVED_CLOEXEC | 0x803)) == f.flags &&
+        (f.flags & 3) != 3, "invalid POSIX queue descriptor")?
+}
+
+fn validate_mqueues(task: TaskImage) fails { Error } {
+    ensure(task.mqueues.len() <= IMAGE_FILES, "too many POSIX queues")?
+    let live = Set.new<u64>()
+    for f in task.entries {
+        if f.kind != "mqueue" { continue }
+        ensure(f.inode > 0 && f.inode <= task.mqueues.len() &&
+            f.path == queue_path(task.mqueues[f.inode - 1]), "invalid POSIX queue reference")?
+        live.insert(f.inode)
+    }
+    let names = Set.new<str>()
+    let budget = MAX_FD_BYTES
+    for i in 0..task.mqueues.len() {
+        let q = task.mqueues[i]
+        ensure(queue_name(q.name) && q.mode <= 511 && q.length > 0 && q.length <= 65536 &&
+            q.size > 0 && q.size <= 16777216 && q.length * q.size <= budget, "invalid POSIX queue attributes")?
+        budget = budget - q.length * q.size
+        if q.removed { ensure(live.contains(i + 1), "unreferenced unlinked POSIX queue")? }
+        else {
+            ensure(!names.contains(q.name), "duplicate POSIX queue name")?
+            names.insert(q.name.clone())
+        }
+    }
+}
+
+fn check_mqueue_limits(values: Map<str, str>, queues: Vec<QueueImage>) fails { Error } {
+    if queues.is_empty() { return }
+    if values.get_view("fs.mqueue.queues_max") is .Some(n) {
+        ensure(queues.len() <= number(n.trim())?, "too many POSIX queues for namespace")?
+    }
+    let length = if values.get_view("fs.mqueue.msg_max") is .Some(n) { number(n.trim())? } else { 65536 }
+    let size = if values.get_view("fs.mqueue.msgsize_max") is .Some(n) { number(n.trim())? } else { 16777216 }
+    for q in queues {
+        ensure(q.length <= length && q.size <= size, "POSIX queue exceeds namespace limits")?
+    }
+}
+
+// mq_getsetattr with a null new-attributes pointer is read-only. Even
+// a zero-length message increments mq_curmsgs. Do not drain a queue.
+priv fn inspect_mqueue(fd: i32, st: [u64], name: str, removed: bool) -> QueueImage
+    needs { Linux } fails { Error, std.os.Errno } {
+    ensure(fs_type(fd)? == MQUEUE_FS && (st[3] & 0xfe00) == 0x8000 &&
+        (st[3] >> 32) == Linux.uid().to_u64() && (st[4] & 0xffffffff) == Linux.gid().to_u64() &&
+        st[2] == (if removed { 0 } else { 1 }), "unexpected POSIX queue identity")?
+    let data: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let _ = Linux.mq_info(245, fd.to_i64(), 0, mut data)?
+    ensure(data[3] == 0, "cannot checkpoint a POSIX queue with pending messages")?
+    QueueImage { name: name.clone(), removed, mode: (st[3] & 511).to_u32(), length: data[1], size: data[2] }
+}
+
+// Named queues persist without open descriptions. Read from a new
+// detached mount of this stopped standalone container's IPC namespace.
+fn capture_mqueues(mut queues: Vec<QueueImage>) -> QueueIndex needs { Linux } fails { Error, std.os.Errno } {
+    let root = queue_tree()?
+    if root < 0 { return QueueIndex {} }
+    defer close(root)
+    let index = QueueIndex { device: stat_words(root)?[0] }
+    ensure(index.device != 0, "missing queue filesystem identity")?
+    let dir = Linux.openat(root, c".", DIRECTORY | CLOEXEC, 0)?
+    defer close(dir)
+    let list = read_directory_index(dir, "", IMAGE_FILES + 2)?
+    for slot in list.slots {
+        if slot.name == "." || slot.name == ".." { continue }
+        ensure(!slot.directory && queue_name(slot.name), "invalid queue entry")?
+        let fd = Linux.anchored(437, root.to_i64(), "${slot.name}\0", [0xa0800, 0, 0xf], 24)?.to_i32()
+        defer close(fd)
+        let st = stat_words(fd)?
+        ensure(st[0] == index.device && !index.ids.contains(st[1]), "duplicate POSIX queue identity")?
+        queues.push(inspect_mqueue(fd, st, slot.name, false)?)
+        index.ids.insert(st[1], queues.len())
+    }
+    index
+}
+
+fn capture_mqueue_file(mut f: FileImage, mut queues: Vec<QueueImage>, mut index: QueueIndex, owner: Task, st: [u64])
+    needs { Linux } fails { Error, std.os.Errno } {
+    if !index.ids.contains(st[1]) {
+        let suffix = " (deleted)"
+        ensure(st[2] == 0 && f.path.starts_with("/") && f.path.ends_with(suffix) &&
+            f.path.len() > 1 + suffix.len() && queues.len() < IMAGE_FILES, "unknown POSIX queue descriptor")?
+        let name = f.path[1..f.path.len() - suffix.len()].clone()
+        ensure(queue_name(name), "invalid unlinked POSIX queue name")?
+        let fd = Linux.get_task_fd(438, owner.pidfd.to_i64(), f.fd.to_i64(), 0)?.to_i32()
+        defer close(fd)
+        let actual = stat_words(fd)?
+        ensure(actual[0] == st[0] && actual[1] == st[1], "POSIX queue changed during checkpoint")?
+        queues.push(inspect_mqueue(fd, actual, name, true)?)
+        index.ids.insert(st[1], queues.len())
+    }
+    f.kind = "mqueue"
+    f.device = 0
+    f.inode = index.ids.lookup(st[1]) ?? { fail Error { message: "missing POSIX queue" } }
+    f.size = 0
+    f.seconds = 0
+    f.nanos = 0
+    validate_mqueue_file(f)?
+}
+
+// Create and reopen only single-component queue names after pivot,
+// capability drop and Landlock. No host directory path is accepted.
+// Finish each deleted generation before recreating its replacement.
+fn restore_mqueues(task: TaskImage) needs { Linux } fails { Error, std.os.Errno } {
+    if task.mqueues.is_empty() { return }
+    validate_mqueues(task)?
+    let floor = if task.entries.is_empty() { 3 } else { task.entries[task.entries.len() - 1].fd + 1 }
+    let mask = Linux.mask(0)
+    defer { let _ = Linux.mask(mask) }
+    for removed in [true, false] {
+        for i in 0..task.mqueues.len() {
+            let q = task.mqueues[i]
+            if q.removed != removed { continue }
+            provide { std.mem.Arena } {
+                let name = cstr(q.name)?
+                let attr: [u64; 8] = [0, q.length, q.size, 0, 0, 0, 0, 0]
+                let opened = Linux.mq_open(240, name, 0x8c2, 384, attr)?.to_i32()
+                let pin = Linux.fcntl(opened, 1030, floor)?
+                close(opened)
+                defer close(pin)
+                for f in task.entries {
+                    if f.kind != "mqueue" || f.inode != i + 1 || f.alias >= 0 { continue }
+                    let fd = Linux.mq_open(240, name, (f.flags & 0x803).to_i64(), 0, attr)?.to_i32()
+                    defer { if fd != f.fd { close(fd) } }
+                    install_descriptor(fd, f.fd)?
+                }
+                if q.mode != 384 { let _ = Linux.chmod(pin, q.mode)? }
+                if removed { let _ = Linux.mq_unlink(241, name)? }
+            }
+        }
+    }
+}
+
+test "POSIX queue names, generations and limits are independent of file aliasing" {
+    let queue = QueueImage { name: "samples", removed: false, mode: 384, length: 3, size: 511 }
+    let file = FileImage { fd: 9, path: "/samples", kind: "mqueue", flags: 0x80802, offset: 0, device: 0,
+        inode: 1, size: 0, seconds: 0, nanos: 0 }
+    let task = TaskImage { cwd: "/", umask: 0, mqueues: [queue], entries: [file] }
+    validate_mqueue_file(task.entries[0])?
+    validate_mqueues(task)?
+    task.mqueues.push(task.mqueues[0].clone())
+    assert (try validate_mqueues(task)).is_err()
+    task.mqueues[0].removed = true
+    assert (try validate_mqueues(task)).is_err()
+    task.entries[0].path.push(" (deleted)")
+    validate_mqueues(task)?
+    let limits = Map.new<str, str>()
+    for pair in [("fs.mqueue.queues_max", "1"), ("fs.mqueue.msg_max", "2"), ("fs.mqueue.msgsize_max", "510")] {
+        limits.clear()
+        limits.insert(pair.0.clone(), pair.1.clone())
+        assert (try check_mqueue_limits(limits, task.mqueues)).is_err()
+    }
+    task.entries.clear()
+    assert (try validate_mqueues(task)).is_err()
+    for name in ["", ".", "..", "a/b", "a\0b", "/abc"] { assert !queue_name(name) }
+    assert queue_name("shared (deleted)") && queue_name("sample-1")
+}

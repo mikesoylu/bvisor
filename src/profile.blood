@@ -1,0 +1,203 @@
+namespace bvisor
+
+fn duration_ns(text: str) -> u64 fails { Error } {
+    let n = control_duration(text)?
+    ensure(n <= 600000000000, "maximum profiling time is 600 seconds")?
+    n
+}
+
+// Linux labels the brk heap in maps. Report virtual bytes for that VMA
+// independently of the RSS of the entire task, including mmap allocations.
+fn mapped_heap(path: str) -> u64 needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
+    let fd = open("$path/maps", 0, 0)?
+    defer close(fd)
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let size = 0u64
+    for _ in 0..128 {
+        let n = Linux.read(fd, mut buf.slice_mut(0, 65536))?
+        if n == 0 { return size }
+        let text = std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))?
+        for line in text.lines() {
+            if !line.ends_with(" [heap]") { continue }
+            let limits = line.split(" ")[0].split("-")
+            ensure(limits.len() == 2, "unexpected heap range")?
+            let lo = image_number(limits[0])?
+            let hi = image_number(limits[1])?
+            ensure(lo < hi && hi < 0x800000000000, "unexpected heap bounds")?
+            size = size + (hi - lo)
+        }
+    }
+    fail Error { message: "mapping table too large to profile" }
+}
+
+fn profile_tasks(dir: str, worker: i32, heap: bool) -> Vec<TaskView> needs { Linux }
+    fails { Error, std.os.Errno, std.Malformed } {
+    let tasks = Vec.new<TaskView>()
+    if task_view("/proc/self", 0) is .Some(supervisor) {
+        supervisor.name = "supervisor"
+        if heap { supervisor.heap = mapped_heap("/proc/self")? }
+        tasks.push(supervisor)
+    }
+    // Infrastructure uses reserved identifiers outside the guest PID
+    // range. The non-dumpable worker can deny access to its maps.
+    let base = "/proc/$worker"
+    if task_view(base, 0xffffffff) is .Some(broker) {
+        broker.name = "filesystem worker"
+        if heap { broker.heap = mapped_heap(base) ?? 0 }
+        tasks.push(broker)
+    }
+    for id in live_leaders(dir)? {
+        let pid = id.to_u64()
+        let path = "$dir/proc/$pid"
+        let t = task_view(path, pid) ?? { continue }
+        if heap {
+            t.heap = try { mapped_heap(path)? } catch {
+                std.os.Errno { code: 2 } | std.os.Errno { code: 3 } => continue,
+                _ => ?,
+            }
+        }
+        tasks.push(t)
+    }
+    tasks
+}
+
+@derive(Copy)
+struct Account {
+    first_user: u64
+    first_system: u64
+    index: u64
+}
+
+struct Collection {
+    seen: Map<str, Account> = Map.new<str, Account>()
+    samples: Vec<Sample> = []
+    events: u64 = 0
+}
+
+fn record_sample(mut c: Collection, t: TaskView) fails { Error } {
+    record_account(mut c, t, 0)?
+}
+
+fn record_account(mut c: Collection, t: TaskView, rate: u64) fails { Error } {
+    let key = "${t.pid}/${t.start}/${t.name}"
+    let first = !c.seen.contains(key)
+    if first {
+        ensure(c.samples.len() < 65536, "too many profiled tasks")?
+        c.seen.insert(key.clone(), Account { first_user: t.user_ns, first_system: t.system_ns, index: c.samples.len() })
+        c.samples.push(Sample { label: "${t.name} [${t.pid}]" })
+    }
+    if c.seen.get_view(key) is .Some(a) {
+        c.samples[a.index].user = t.user_ns - std.num.min(t.user_ns, a.first_user)
+        c.samples[a.index].system = t.system_ns - std.num.min(t.system_ns, a.first_system)
+        let rss = c.samples[a.index].rss
+        let heap = c.samples[a.index].heap
+        if first || rate <= std.num.max(rss, t.rss_bytes) - std.num.min(rss, t.rss_bytes) ||
+            rate <= std.num.max(heap, t.heap) - std.num.min(heap, t.heap) {
+            c.samples[a.index].rss = t.rss_bytes
+            c.samples[a.index].heap = t.heap
+        }
+    }
+}
+
+fn counter_row(events: u64, t: TaskView, elapsed: u64) -> str {
+    let prefix = if events == 0 { "" } else { ",\n" }
+    let label = std.json.encode(t.name)
+    let args = "{\"user_ns\":${t.user_ns},\"system_ns\":${t.system_ns},\"rss_bytes\":${t.rss_bytes},\"threads\":${t.threads}}"
+    "$prefix{\"name\":$label,\"ph\":\"C\",\"pid\":${t.pid},\"tid\":${t.pid},\"ts\":${elapsed / 1000},\"args\":$args}"
+}
+
+fn counters(mut c: Collection, t: TaskView, elapsed: u64, fd: i32) needs { Linux } fails { std.os.Errno } {
+    write_all(fd, counter_row(c.events, t, elapsed))?
+    c.events = c.events + 1
+}
+
+struct ProfileOutputs {
+    cpu: Option<str> = .None
+    heap: Option<str> = .None
+    trace: Option<str> = .None
+    block: Option<str> = .None
+    mutex: Option<str> = .None
+}
+
+fn ProfileOutputs.continuous(p: ProfileOutputs) -> bool {
+    p.cpu.is_some() || p.trace.is_some() || p.block.is_some() || p.mutex.is_some()
+}
+
+fn profile_output(name: Option<str>, mut created: Vec<str>) -> i32 needs { Linux } fails { std.os.Errno } {
+    let .Some(path) = name else { return -1 }
+    if path.is_empty() { return 1 }
+    let fd = open(path, NOFOLLOW | 0xc1, 384)?
+    created.push(path.clone())
+    fd
+}
+
+fn collect_profile(o: Options, dir: str) needs { Linux, std.sys.Fs, std.sys.Clock }
+    fails { Error, std.os.Errno, std.Malformed, std.json.Bad } {
+    let timed = o.profiles.continuous()
+    let window = if timed { duration_ns(o.duration)? } else { 0u64 }
+    ensure(!timed || window >= 1000000, "duration must be at least 1ms")?
+    let delay = duration_ns(o.delay)?
+    let created = Vec.new<str>()
+    errdefer discard_archives(created)
+    let cpu = profile_output(o.profiles.cpu, mut created)?
+    defer { if cpu > 1 { close(cpu) } }
+    let heap = profile_output(o.profiles.heap, mut created)?
+    defer { if heap > 1 { close(heap) } }
+    let trace = profile_output(o.profiles.trace, mut created)?
+    defer { if trace > 1 { close(trace) } }
+    let block = profile_output(o.profiles.block, mut created)?
+    defer { if block > 1 { close(block) } }
+    let mutex = profile_output(o.profiles.mutex, mut created)?
+    defer { if mutex > 1 { close(mutex) } }
+    let waits = WaitCollection {}
+    if block >= 0 || mutex >= 0 { waits.syscalls = syscall_table() }
+
+    let started = std.sys.Clock.now()
+    let wall = Linux.seconds(0).to_u64() * 1000000000
+    let c = Collection {}
+    let sampling = timed
+    let pending = heap >= 0
+    if trace >= 0 { write_all(trace, "{\"traceEvents\":[\n")? }
+    while sampling || pending {
+        let at = std.sys.Clock.now() - started
+        let snapshot = pending && at >= delay
+        if sampling && !waits.syscalls.is_empty() {
+            collect_waits(mut waits, dir, std.num.min(at, window), o.profiles)?
+        }
+        if snapshot || (sampling && (cpu >= 0 || trace >= 0)) {
+            // A common sample keeps counters and CPU deltas aligned.
+            // Read the expensive heap mapping data only once.
+            let response = request(dir, Control { op: "profile-sample", all: snapshot })?
+            let tasks = std.json.decode<Vec<TaskView>>(response.output)?
+            let memory = Collection {}
+            for t in tasks {
+                if snapshot { record_sample(mut memory, t)? }
+                if sampling && cpu >= 0 { record_sample(mut c, t)? }
+                if sampling && trace >= 0 { counters(mut c, t, at, trace)? }
+            }
+            if snapshot {
+                write_all(heap, profile_bytes(memory.samples, "heap", wall + at, std.sys.Clock.now() - started - at))?
+                pending = false
+            }
+        }
+        if sampling && at >= window {
+            if trace >= 0 { write_all(trace, "\n]}\n")? }
+            if cpu >= 0 { write_all(cpu, profile_bytes(c.samples, "cpu", wall, at))? }
+            if block >= 0 { write_all(block, profile_bytes(waits.all.samples, "block", wall, window))? }
+            if mutex >= 0 { write_all(mutex, profile_bytes(waits.futex.samples, "mutex", wall, window))? }
+            sampling = false
+        }
+        if !pending && !sampling { break }
+        let target = if sampling { std.num.min(at + 20000000, window) } else { delay }
+        if pending { target = std.num.min(target, delay) }
+        let elapsed = std.sys.Clock.now() - started
+        if elapsed < target { std.sys.Clock.sleep(std.time.Duration { ns: (target - elapsed).to_i64() }) }
+    }
+}
+
+test "profiling windows" {
+    assert duration_ns("3s")? == 3000000000
+    assert duration_ns("10ms")? == 10000000
+    let invalid = try duration_ns("9999999999999999s")
+    assert invalid.is_err()
+}

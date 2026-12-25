@@ -1,0 +1,111 @@
+namespace bvisor
+
+// Drop guest traffic while paused, including any backlog on resume.
+// Under continuous load, periodically return to the control channel.
+// Resume requires one observed empty queue before forwarding again.
+fn discard_link(fd: i32, mut buf: std.bytes.Bytes, budget: u64) -> bool needs { Linux } fails { std.os.Errno } {
+    for _ in 0..budget {
+        let n = try { Linux.read(fd, mut buf.slice_mut(0, buf.len()))? } catch {
+            std.os.Errno { code: 11 } => return true,
+            std.os.Errno { code: 4 } => continue,
+            _ => ?,
+        }
+        if n == 0 { fail std.os.Errno { code: 5 } }
+    }
+    false
+}
+
+// The control endpoint is a private seqpacket channel. No guest data
+// or descriptors are accepted here. Reset stale flow state before
+// acknowledging a pause. Keep the rate limiter's current credit.
+fn relay_change(control: i32, tun: Tunnel, mut buf: std.bytes.Bytes, mut flows: Vec<Flow>,
+    mut fragments: Vec<Assembly>, mut bucket: TokenBucket, peer_empty: bool) -> Option<bool> needs { Linux } fails { std.os.Errno } {
+    let command = std.bytes.Bytes.zeroed(1)
+    let n = Linux.recv(control, mut command.slice_mut(0, 1), 0x60)?
+    if n != 1 { fail std.os.Errno { code: 5 } }
+    // Finalize only after guest exit. No more frames can enter the
+    // writer queue after this acknowledgement.
+    if command.view_range(0, 1)[0] == 70 { // F
+        let count = std.bytes.Bytes.new()
+        count.push_u64_le(tun.dropped)
+        count.push_u64_le(tun.stats.txPartial)
+        count.push_u64_le(tun.stats.rxPartial)
+        count.push_u64_le(tun.stats.groMerged)
+        count.push_u64_le(tun.stats.txGSO)
+        count.push_u64_le(tun.stats.queuesUsed)
+        let _ = Linux.send(control, count, 0x4000)?
+        return .None
+    }
+    if command.view_range(0, 1)[0] == 80 { // P
+        for f in flows { close(f.fd) }
+        flows.clear()
+        fragments.clear()
+        bucket.packet.clear()
+        bucket.due = 0
+        send(control, "paused")?
+        return .Some(true)
+    }
+    let prepare = command.byte(0) == 68 // D
+    if !prepare && command.byte(0) != 82 { fail std.os.Errno { code: 22 } } // R
+    if !peer_empty || !discard_link(tun.fd, mut buf, 1024)? {
+        send(control, "busy")?
+        return .Some(true)
+    }
+    if prepare {
+        send(control, "ready")?
+        return .Some(true)
+    }
+    send(control, "running")?
+    .Some(false)
+}
+
+priv fn change_confirmed(mut s: Supervisor, paused: bool) -> bool
+    needs { Linux, std.sys.Fs } fails { Error, std.os.Errno, std.Malformed, std.sys.IoError } {
+    // A lost acknowledgement or a failed state write can leave the
+    // controller unsure which policy is active. End the relay and guest.
+    errdefer {
+        for worker in s.relays { let _ = Linux.shutdown(worker.channel, 2) }
+        let _ = Linux.signal_fd(424, s.tasks[0].pidfd.to_i64(), 9, 0, 0) ?? -1
+    }
+    // Drain all queues while still paused. A busy queue prevents the
+    // entire resume. Lost or inconsistent commit replies are fatal.
+    if !paused && s.relays.len() > 1 {
+        for worker in s.relays { send(worker.channel, "D")? }
+        let busy = false
+        for worker in s.relays {
+            ensure(readable(worker.channel, 2000), "sandbox queue drain timed out")?
+            let answer = recv(worker.channel)?
+            ensure(answer == "ready" || answer == "busy", "sandbox queue drain failed")?
+            if answer == "busy" { busy = true }
+        }
+        if busy { return false }
+    }
+    for worker in s.relays { send(worker.channel, if paused { "P" } else { "R" })? }
+    for worker in s.relays {
+        ensure(readable(worker.channel, 2000), "sandbox network control timed out")?
+        let answer = recv(worker.channel)?
+        if !paused && answer == "busy" && s.relays.len() == 1 { return false }
+        ensure(answer == (if paused { "paused" } else { "running" }), "sandbox network control failed")?
+    }
+    s.record.externalNetworkPaused = paused
+    save(s.dir, s.record)?
+    true
+}
+
+fn external_network(mut s: Supervisor, paused: bool)
+    needs { Linux, std.sys.Fs } fails { Error, std.os.Errno, std.Malformed, std.sys.IoError } {
+    ensure(s.record.network == "sandbox" && !s.relays.is_empty() && s.ports.bindings.is_empty(),
+        "network control needs the sandbox link owner without port mappings")?
+    if paused == s.record.externalNetworkPaused { return }
+    ensure(change_confirmed(mut s, paused)?, "sandbox network remains paused while the transmit queue is busy")?
+}
+
+test "only the sandbox network supports disabling the external link" {
+    let o = options(["--network=sandbox", "--pause-external-networking", "version"], "/tmp")?
+    assert o.pause_network && o.link_change.is_none()
+    assert (try options(["--network=host", "--pause-external-networking", "version"], "/tmp")).is_err()
+    assert (try options(["--pause-external-networking", "version"], "/tmp")).is_err()
+    let d = options(["debug", "--pause-external-networking=false", "id"], "/tmp")?
+    assert !d.pause_network && d.link_change == .Some(false)
+    assert (try options(["debug", "--pause-external-networking", "--ps", "id"], "/tmp")).is_err()
+}

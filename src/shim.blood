@@ -1,0 +1,283 @@
+namespace bvisor
+
+// containerd runtime v2 lifecycle, one shim per OCI bundle. Only the
+// host controller runs this entry point. No service socket is donated
+// to a container or its supervisor.
+const SHIM_NAME: str = "io.containerd.bvisor.v1"
+
+struct ShimConfig {
+    docker: bool = false
+    id: str = ""
+    ns: str = ""
+    action: str = ""
+    bundle: str = "."
+    root: str = ""
+    socket: str = ""
+    events: str = ""
+    version: u64 = 2
+    proxy: str = ""
+    overlay: str = ""
+    backend: TrapPlatform = .Notify
+    sandboxes: bool = false
+    network: ShimNetwork = ShimNetwork {}
+    cni_ports: Vec<PortMapping> = []
+    cni_ingress: Vec<PortMapping> = []
+    cni_dns: Vec<PrivateAddress> = []
+    cni_services: Vec<CniService> = []
+    cgroup: str = ""
+    systemd: bool = false
+    shared_root: str = ""
+}
+
+fn ShimConfig.task_dir(c: ShimConfig) -> str { "${c.root}/${c.id}" }
+
+@derive(Copy)
+struct ShimNetwork {
+    sandbox: bool = false
+    cni: bool = false
+    route: bool = false
+    diagnostics: bool = false
+    uevent: bool = false
+}
+
+// Only the daemon can enable the private relay and read-only netlink
+// protocols. No shim configuration grants host sockets or loopback.
+fn shim_network(mode: str, netlink: str) -> ShimNetwork fails { Error } {
+    ensure(mode == "none" || mode == "sandbox" || mode == "cni", "expected BVISOR_SHIM_NETWORK=none, sandbox or cni")?
+    ensure(netlink == "none" || netlink == "route" || netlink == "diag" || netlink == "uevent" || netlink == "all",
+        "expected BVISOR_SHIM_NETLINK=none, route, diag, uevent or all")?
+    ShimNetwork { sandbox: mode != "none", cni: mode == "cni", route: netlink == "route" || netlink == "all",
+        diagnostics: netlink == "diag" || netlink == "all", uevent: netlink == "uevent" || netlink == "all" }
+}
+
+test "the shim keeps relay and netlink access independent" {
+    let local = shim_network("none", "none")?
+    assert !local.sandbox && !local.route && !local.diagnostics
+    let cni = shim_network("cni", "route")?
+    assert cni.cni && cni.sandbox && cni.route
+    let route = shim_network("none", "route")?
+    assert !route.sandbox && route.route && !route.diagnostics
+    let diag = shim_network("sandbox", "diag")?
+    assert diag.sandbox && !diag.route && diag.diagnostics
+    let both = shim_network("sandbox", "all")?
+    assert both.sandbox && both.route && both.diagnostics && both.uevent
+    let events = shim_network("none", "uevent")?
+    assert events.uevent && !events.route && !events.diagnostics && !events.sandbox
+    assert (try shim_network("host", "none")).is_err()
+    assert (try shim_network("sandbox", "raw")).is_err()
+}
+
+fn shim_args(words: Vec<str>) -> ShimConfig fails { Error } {
+    let c = ShimConfig {}
+    let i = 0u64
+    while i < words.len() {
+        let arg = words[i]
+        i = i + 1
+        if arg == "-v" || arg == "--version" { c.action = "version"; return c }
+        if arg == "-info" || arg == "--info" { c.action = "info"; return c }
+        if arg == "-debug" || arg == "--debug" { continue }
+        if arg == "start" || arg == "delete" {
+            ensure(i == words.len(), "unexpected shim command argument")?
+            c.action = arg.clone()
+            break
+        }
+        let n = if arg.starts_with("--") { 2u64 } else { 1u64 }
+        ensure(arg.starts_with("-") && arg.len() > n, "expected shim start or delete")?
+        let parts = arg[n..arg.len()].clone().split("=")
+        let value = opt_value(words, mut i, parts)?
+        match parts[0] {
+            "namespace" => c.ns = value,
+            "id" => c.id = value,
+            "bundle" => c.bundle = value,
+            // containerd publishes the actual event endpoint in the
+            // environment. Never invoke a supplied publish binary.
+            "address" | "publish-binary" => {},
+            _ => fail Error { message: "unexpected shim flag $arg" },
+        }
+    }
+    ensure(valid_id(c.id) && valid_id(c.ns) && !c.action.is_empty(),
+        "expected shim -namespace NAME -id ID [-bundle DIR] start|delete")?
+    c
+}
+
+fn shim_info(name: str) -> std.bytes.Bytes {
+    let version = std.bytes.Bytes.new()
+    embedded(mut version, 1, "0.1.0")
+    let info = std.bytes.Bytes.new()
+    embedded(mut info, 1, name)
+    embedded(mut info, 2, version)
+    let url = "types.containerd.io/opencontainers/runtime-spec/1/features/Features"
+    embedded(mut info, 4, rpc_any(url, feature_info(.Notify)))
+    info
+}
+
+fn local_stream(path: str, server: bool) -> i32 needs { Linux } fails { Error, std.os.Errno } {
+    ensure(absolute(path) && path.len() < 108, "invalid local stream socket path")?
+    let address = std.bytes.Bytes.new()
+    address.push_u16_le(1)
+    address.push_str(path)
+    address.push_byte(0)
+    let fd = Linux.socket(1, 0x80801, 0)?
+    errdefer close(fd)
+    if server {
+        let _ = Linux.bind(fd, address, address.len().to_u32())?
+        let _ = Linux.listen(fd, 16)?
+    } else { let _ = Linux.connect(fd, address, address.len().to_u32())? }
+    fd
+}
+
+fn shim_peer(fd: i32) -> bool needs { Linux } {
+    require_controller(fd) ?? { return false }
+    true
+}
+
+@derive(std.Json)
+struct ShimOwner { id: str, ns: str, key: str }
+
+fn shim_clean(c: ShimConfig) needs { std.sys.Fs } {
+    discard_pid(c.socket)
+    discard_pid("${c.bundle}/shim.pid")
+    discard_pid("${c.bundle}/address")
+    discard_pid("${c.bundle}/.bvisor/owner")
+    discard_pid(c.root)
+    discard_pid("${c.bundle}/.bvisor")
+}
+
+fn shim_recover(mut c: ShimConfig, base: str) needs { Linux, std.sys.Fs }
+    fails { Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = "${c.bundle}/.bvisor"
+    let pid = 0i32
+    let code = 137i32
+    if std.sys.Fs.exists(path)? {
+        check_root(path)?
+        let lock = directory_lock(path, 6)?
+        defer close(lock)
+        let raw = std.sys.Fs.read_regular_bounded_nofollow("$path/owner", 4096)?
+        let owner = std.json.decode<ShimOwner>(raw.to_str()?)?
+        ensure(owner.id == c.id && owner.ns == c.ns && valid_id(owner.key) && owner.key.len() == 36,
+            "shim namespace or task mismatch")?
+        c.socket = "$base/s-${owner.key}"
+        check_root(c.root)?
+        if std.sys.Fs.exists("${c.task_dir()}/state.json")? {
+            let rec = current(c.task_dir())?
+            ensure(rec.state.id == c.id && rec.state.bundle == c.bundle, "wrong shim task")?
+            pid = rec.state.pid
+            if rec.exitStatus >= 0 { code = rec.exitStatus }
+            remove_container(Options { root: c.root.clone(), force: true }, c.id)?
+        }
+        shim_clean(c)
+    }
+    write_all(1, shim_exit(pid, code, shim_time(), true))?
+}
+
+fn shim_prepare(c: ShimConfig, startup: i32) needs { Linux, std.sys.Fs } fails { std.os.Errno } {
+    let _ = Linux.session()?
+    let _ = Linux.prctl(36, 1, 0, 0, 0)? // PR_SET_CHILD_SUBREAPER
+    let null = open("/dev/null", 2 | NOFOLLOW, 0)?
+    defer close(null)
+    for i in 0..3 { let _ = Linux.dup(null, i.to_i32())? }
+    let pid = reserve_pid("${c.bundle}/shim.pid")?
+    defer close(pid)
+    errdefer discard_pid("${c.bundle}/shim.pid")
+    let address = reserve_pid("${c.bundle}/address")?
+    defer close(address)
+    errdefer discard_pid("${c.bundle}/address")
+    publish_pid(pid, Linux.pid())?
+    write_all(address, "unix://${c.socket}")?
+    send(startup, "ready")?
+}
+
+fn shim_start(mut c: ShimConfig, base: str) needs { Linux, std.sys.Fs, std.sys.Clock }
+    fails { Error, std.os.Errno, std.sys.IoError, std.Malformed } {
+    let _ = Linux.close_range(3, 0xffffffff, 0)?
+    let key = boot_id()?
+    c.socket = "$base/s-$key"
+    let path = "${c.bundle}/.bvisor"
+    std.sys.Fs.create_dir_mode(path, 448)?
+    errdefer discard_pid(path)
+    let lock = directory_lock(path, 6)?
+    defer close(lock)
+    std.sys.Fs.create_dir_mode(c.root, 448)?
+    errdefer discard_pid(c.root)
+    let owner = ShimOwner { id: c.id.clone(), ns: c.ns.clone(), key }
+    std.sys.Fs.write_atomic("$path/owner", std.json.encode(owner))?
+    errdefer discard_pid("$path/owner")
+    let listener = local_stream(c.socket, true)?
+    defer close(listener)
+    errdefer discard_pid(c.socket)
+    let pair = socket_pair()?
+    defer close(pair.0)
+    let pid = Linux.fork()?
+    if pid == 0 {
+        close(pair.0)
+        try { shim_prepare(c, pair.1)? } catch {
+            std.os.Errno { code } => { reply(pair.1, "shim startup errno $code"); Linux.exit(1) },
+        }
+        close(pair.1)
+        let result = shim_serve(c, listener)
+        if result == 0 { shim_clean(c) }
+        Linux.exit(result)
+    }
+    close(pair.1)
+    errdefer terminate(pid)
+    ensure(readable(pair.0, 5000), "timed out starting shim")?
+    let status = recv(pair.0)?
+    ensure(status == "ready", if status.is_empty() { "shim failed to start" } else { status.clone() })?
+    let address = std.json.encode("unix://${c.socket}")
+    write_all(1, "{\"version\":${c.version},\"address\":$address,\"protocol\":\"ttrpc\"}\n")?
+}
+
+fn shim_main(words: Vec<str>, root: str) -> u8 needs { Linux, std.sys.Fs, std.sys.Env, std.sys.Clock }
+    fails { Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let c = shim_args(words)?
+    c.docker = docker_shim_name()
+    let name = if c.docker { DOCKER_SHIM } else { SHIM_NAME }
+    if c.action == "info" { write_all(1, shim_info(name))?; return 0 }
+    if c.action == "version" { write_all(1, "$name 0.1.0\n")?; return 0 }
+    if c.docker {
+        ensure(c.ns == "moby" && docker_hex(c.id, 64), "Docker shim requires a moby task and full Docker ID")?
+    }
+    check_root(root)?
+    let base = std.sys.Fs.resolve(root)?
+    c.bundle = std.sys.Fs.resolve(c.bundle)?
+    c.root = "${c.bundle}/.bvisor/tasks"
+    if c.action == "delete" { shim_recover(mut c, base)?; return 0 }
+    c.events = std.sys.Env.var("TTRPC_ADDRESS") ?? ""
+    if c.events.starts_with("unix://") { c.events = c.events[7..c.events.len()].clone() }
+    ensure(c.events.is_empty() || (absolute(c.events) && c.events.len() < 108), "invalid event socket")?
+    if (std.sys.Env.var("MAX_SHIM_VERSION") ?? "2") == "3" { c.version = 3 }
+    c.backend = parse_backend(std.sys.Env.var("BVISOR_SHIM_PLATFORM") ?? "notify")?
+    c.network = shim_network(std.sys.Env.var("BVISOR_SHIM_NETWORK") ?? "none",
+        std.sys.Env.var("BVISOR_SHIM_NETLINK") ?? "none")?
+    c.sandboxes = match std.sys.Env.var("BVISOR_SHIM_SANDBOXES") ?? "false" {
+        "true" => true,
+        "false" => false,
+        _ => fail Error { message: "expected BVISOR_SHIM_SANDBOXES=true or false" },
+    }
+    c.shared_root = std.sys.Env.var("BVISOR_SHIM_SHARED_ROOT") ?? ""
+    ensure(c.shared_root.is_empty() || absolute(c.shared_root), "expected an absolute BVISOR_SHIM_SHARED_ROOT")?
+    c.proxy = std.sys.Env.var("BVISOR_SHIM_PROXY") ?? ""
+    c.overlay = std.sys.Env.var("BVISOR_SHIM_OVERLAY") ?? ""
+    ensure(!c.network.cni || c.sandboxes, "CNI requires BVISOR_SHIM_SANDBOXES=true")?
+    c.cni_ports = cni_forwards(c.network.cni, std.sys.Env.var("BVISOR_SHIM_CNI_FORWARD") ?? "")?
+    c.cni_ingress = cni_forwards(c.network.cni, std.sys.Env.var("BVISOR_SHIM_CNI_INGRESS") ?? "")?
+    let v6 = cni_forwards(c.network.cni, std.sys.Env.var("BVISOR_SHIM_CNI_INGRESS6") ?? "")?
+    for p in mut v6 {
+        p.ipv6 = true
+        c.cni_ingress.push(p)
+    }
+    c.cni_dns = cni_resolvers(c.network.cni, std.sys.Env.var("BVISOR_SHIM_CNI_DNS") ?? "")?
+    c.cni_services = cni_services(c.network.cni, std.sys.Env.var("BVISOR_SHIM_CNI_SERVICES") ?? "")?
+    ensure(c.proxy.is_empty() || c.proxy == "shared" || c.proxy == "exclusive", "invalid shim proxy mode")?
+    c.cgroup = std.sys.Env.var("BVISOR_SHIM_CGROUP_ROOT") ?? ""
+    c.systemd = match std.sys.Env.var("BVISOR_SHIM_SYSTEMD_CGROUP") ?? "false" {
+        "true" => true,
+        "false" => false,
+        _ => fail Error { message: "expected BVISOR_SHIM_SYSTEMD_CGROUP=true or false" },
+    }
+    ensure(!c.systemd || c.cgroup.is_empty(), "select only one shim cgroup manager")?
+    ensure(!c.docker || (!c.network.sandbox && !c.network.cni && !c.sandboxes),
+        "Docker requires a standalone shim with private networking")?
+    shim_start(mut c, base)?
+    0
+}

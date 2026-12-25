@@ -1,0 +1,850 @@
+namespace bvisor
+
+// Stops are confined to the supervisor's own init and its verified
+// workers or descendants. No controller can choose a host task ID.
+const SEIZE: i64 = 0x4206
+const INTERRUPT: i64 = 0x4207
+const DETACH: i64 = 17
+const EXITKILL: u64 = 0x100000
+
+fn stop_status(t: Task) -> i32 needs { Linux } fails { Error, std.os.Errno } {
+    wait_stop(t, false)?
+}
+
+priv fn wait_stop(t: Task, interrupt_only: bool) -> i32 needs { Linux } fails { Error, std.os.Errno } {
+    // Leave an unexpected exit waitable for the normal pidfd event loop.
+    let info = std.bytes.Bytes.zeroed(128)
+    let _ = Linux.wait_info(247, 1, t.pid.to_i64(), mut info.slice_mut(0, 128), 0x1000006, 0)?
+    ensure(std.bytes.load_u32_le(info, 8) == 4, "process exited before checkpoint stop")?
+    // Leave a competing seccomp, creation or signal event waitable
+    // for the persistent tracer. Only its dispatcher may resume it.
+    if interrupt_only {
+        ensure(std.bytes.load_u32_le(info, 24) == 0x8005, "tracer event during checkpoint, retry")?
+    }
+    let status: Vec<i32> = [0]
+    let _ = Linux.wait(t.pid, mut status, 0)?
+    ensure((status[0] & 255) == 127, "unexpected checkpoint stop")?
+    status[0]
+}
+
+fn capture_stop(t: Task, tracer: CloneTracer, options: u64) needs { Linux } fails { Error, std.os.Errno } {
+    let pid = t.pid.to_i64()
+    if tracer.signals >= 0 {
+        ensure(tracer.active.contains(t.pid) && !tracer.calls.contains(t.pid) && !tracer.listening.contains(t.pid),
+            "task is not ready for checkpoint, retry")?
+        let _ = Linux.trace(101, INTERRUPT, pid, 0, 0)?
+        let _ = wait_stop(t, true)?
+        return
+    }
+    let _ = Linux.trace(101, SEIZE, pid, 0, options)?
+    let signal = 0u64
+    errdefer { let _ = Linux.trace(101, DETACH, pid, 0, signal) ?? -1 }
+    let _ = Linux.trace(101, INTERRUPT, pid, 0, 0)?
+    let status = stop_status(t)?
+    if (status >> 16) != 128 {
+        signal = ((status >> 8) & 255).to_u64()
+        fail Error { message: "signal during checkpoint, retry" }
+    }
+}
+
+fn get_extended(t: Task) -> std.bytes.Bytes needs { Linux } fails { Error, std.os.Errno } {
+    let buf = checked_alloc(MAX_XSTATE)?
+    defer Linux.free(buf)
+    let vec: Vec<u64> = [buf, MAX_XSTATE]
+    let _ = Linux.trace_vec(101, 0x4204, t.pid.to_i64(), 0x202, mut vec)?
+    ensure(vec[1] >= 512 && vec[1] <= MAX_XSTATE, "unsupported x86-64 context")?
+    let extended = std.bytes.Bytes.zeroed(vec[1])
+    let _ = Linux.get(mut extended.slice_mut(0, vec[1]), buf, vec[1])
+    extended
+}
+
+fn stopped_maps(t: Task, name: str, limit: u64) -> str needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
+    let fd = open("/proc/${t.pid}/$name", 0, 0)?
+    defer close(fd)
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let pos = 0u64
+    while pos < limit {
+        if pos == buf.len() { buf.resize(std.num.min(limit, pos * 2), 0) }
+        let end = buf.len()
+        let n = Linux.read(fd, mut buf.slice_mut(pos, end))?
+        if n == 0 {
+            buf.resize(pos, 0)
+            return buf.to_str()?
+        }
+        pos = pos + n.to_u64()
+    }
+    fail Error { message: "too many process mappings" }
+}
+
+// A pathname alone is insufficient for an unlinked or covered directory.
+fn checked_cwd(root: i32, base: str) -> str needs { Linux, std.sys.Fs }
+    fails { Error, std.os.Errno, std.sys.IoError } {
+    let path = std.sys.Fs.read_link("$base/cwd")?
+    let cwd = open("$base/cwd", O_PATH | DIRECTORY, 0)?
+    defer close(cwd)
+    let expected = provide { std.mem.Arena } {
+        Linux.open_in(437, root.to_i64(), cstr(path)?, [0x210000, 0, 18], 24)?.to_i32()
+    }
+    defer close(expected)
+    let a = stat_words(cwd)?
+    let b = stat_words(expected)?
+    ensure(a[0] == b[0] && a[1] == b[1], "working directory has no guest path")?
+    path
+}
+
+fn check_stopped(s: Supervisor, t: Task, request: Control, memory: i32, text: str, mut regions: Vec<Region>, forks: Vec<StoppedWorker>,
+    mut buffers: std.bytes.Bytes) -> TaskImage needs { Linux, std.sys.Fs }
+    fails { Error, std.os.Errno, std.sys.IoError, std.Malformed } {
+    let base = "/proc/${t.pid}"
+    let root = open("${s.dir}/fs", O_PATH | DIRECTORY, 0)?
+    defer close(root)
+    let task = TaskImage { cwd: checked_cwd(root, base)?, umask: 0 }
+    // PTRACE_GETSIGMASK returns the mask to restore on syscall exit,
+    // whereas /proc/PID/status may show ppoll's temporary signal mask.
+    let mask = [0u64]
+    let _ = Linux.trace_vec(101, 0x420a, t.pid.to_i64(), 8, mut mask)?
+    task.blocked = mask[0]
+    let status = proc_numeric("$base/status")
+    require_unlocked(status)?
+    let checked = 0u64
+    let caught = 0u64
+    for line in status.lines() {
+        let parts = line.split(":")
+        if parts.len() != 2 { continue }
+        match parts[0] {
+            "SigIgn" => { task.ignored = image_number(parts[1].trim())?; checked = checked + 1 },
+            "SigCgt" => { caught = image_number(parts[1].trim())?; checked = checked + 1 },
+            "Umask" => {
+                let value = parts[1].trim()
+                task.umask = read_oct(value, 0, value.len())?.to_u32()
+                checked = checked + 1
+            },
+            _ => {},
+        }
+    }
+    ensure(checked == 3, "missing checkpoint process status")?
+    task.pending = capture_pending(t.pid, 1, true, status)?
+    capture_observed(mut task, s.tracer.siglog.leader, caught)?
+    let layers = layer_paths(s, request.args)?
+    let prefix = std.sys.Fs.read_link("/proc/self/fd/$root")?
+    let policy = s.checkpoint_network
+    if request.disconnect_tcp { policy.disconnect = true }
+    if request.strict_network { policy.strict = true }
+    let detached = DetachedStreams { enabled: s.record.network == "sandbox" && policy.local &&
+        policy.disconnect && !policy.strict }
+    let owners = capture_files(mut task, s.kernel.io_rings, s.kernel.routes, t, root, prefix,
+        s.kernel.proxied, layers, forks, s.kernel.devpts, s.kernel.offsets, s.kernel.proc_tree, s.kernel.notices, mut detached, mut buffers)?
+    if pending_accepts(task)? > 0 {
+        ensure(s.tracer.only_init && s.tracer.signals >= 0 && forks.is_empty(),
+            "pending Unix connections require --platform=ptrace and no other tasks since launch")?
+    }
+    policy.validate(task, s.record.network)?
+    capture_udp_shutdown(mut task.entries, s.kernel.shutdowns)?
+    capture_memberships(mut task, t, owners, s.kernel.memberships)?
+    capture_tcp_segments(mut task, t, owners, s.kernel.tcp_segments, detached)?
+    capture_edge_state(mut task, t, owners)?
+    if policy.disconnect { disconnect_streams(mut task, mut buffers, detached)? }
+    capture_packets(mut task, t, owners, mut buffers)?
+    capture_anonymous(mut task, s.kernel.anonymous, memory, text, mut regions, mut buffers)?
+    capture_mappings(mut task, t, root, prefix, s.kernel.proxied, layers, text, mut regions, mut buffers)?
+    // With raw images it is cheaper to copy the pages already resident
+    // in the guest than to reopen and reread the files through FUSE.
+    if request.compressed || !s.kernel.proxied {
+        capture_inputs(mut task, memory, root, prefix, s.kernel.proxied, text, mut regions)
+    }
+    validate_task_image(task)?
+    ensure(descriptor_bytes(task)? == buffers.len(), "inconsistent descriptor payloads")?
+    capture_segments(mut task, t, forks.len() + 1, memory, text, regions, mut buffers)?
+    task
+}
+
+// A signal or cgroup freeze can turn a sleep, poll or timed futex into
+// restart_syscall. Retain each thread's own register identity across
+// pauses, failed saves and repeated leave-running checkpoints.
+fn remember_call(mut log: Map<i32, std.bytes.Bytes>, pid: i32) needs { Linux } {
+    let fields = proc_text("/proc/$pid/syscall").trim().split(" ")
+    if fields.len() != 9 || fields[0] == "219" { return }
+    let _ = log.remove(pid)
+    if fields[0] != "35" && fields[0] != "230" && fields[0] != "7" && fields[0] != "202" { return }
+    let regs = std.bytes.Bytes.zeroed(REG_SIZE)
+    regs.put_u64_le(120, number(fields[0]) ?? { return })
+    let offsets: Vec<u64> = [112, 104, 96, 56, 72, 64, 152, 128]
+    for i in 0..offsets.len() {
+        let word = fields[i + 1]
+        if !word.starts_with("0x") { return }
+        let value = image_number(word[2..word.len()]) ?? { return }
+        regs.put_u64_le(offsets[i], value)
+    }
+    log.insert(pid, regs)
+}
+
+fn note_restart(mut s: Supervisor) needs { Linux, std.sys.Fs } {
+    let leader = s.tasks[0].pid
+    let tasks = std.sys.Fs.list("/proc/$leader/task") ?? { return }
+    if tasks.len() > THREAD_LIMIT { s.interrupted.clear(); return }
+    let log = Map.new<i32, std.bytes.Bytes>()
+    for entry in tasks {
+        let pid = id_number(entry.name) ?? { continue }
+        if s.interrupted.remove(pid) is .Some(old) { log.insert(pid, old) }
+        remember_call(mut log, pid)
+    }
+    s.interrupted = log
+}
+
+fn save_futex_wait(regs: [u8], result: u64) -> bool {
+    let op = std.bytes.load_u32_le(regs, 104) & 0xfffffe7f
+    if std.bytes.load_u64_le(regs, 56) == 0 {
+        return (op == 0 || op == 9) && result == 0xfffffffffffffe00
+    }
+    // Linux uses ERESTART_RESTARTBLOCK for interrupted timed futex
+    // waits. Only WAIT_BITSET takes an absolute timespec. Reusing a
+    // relative FUTEX_WAIT timeout would grant extra time after restore.
+    op == 9 && result == 0xfffffffffffffdfc && std.bytes.load_u32_le(regs, 64) != 0
+}
+
+test "futex restarts distinguish absolute deadlines and relative durations" {
+    let regs = std.bytes.Bytes.zeroed(REG_SIZE)
+    let restart = 0xfffffffffffffdfcu64
+    let untimed = 0xfffffffffffffe00u64
+    regs.put_u64_le(104, 128)
+    assert save_futex_wait(regs, untimed) && !save_futex_wait(regs, restart)
+    regs.put_u64_le(56, 65536)
+    assert !save_futex_wait(regs, restart) && !save_futex_wait(regs, untimed)
+    regs.put_u64_le(104, 128 + 256 + 9)
+    assert !save_futex_wait(regs, restart)
+    regs.put_u64_le(64, 4)
+    assert save_futex_wait(regs, restart) && !save_futex_wait(regs, untimed)
+    regs.put_u64_le(104, 128 + 11)
+    assert !save_futex_wait(regs, restart)
+}
+
+// epoll and rt_sigtimedwait can return EINTR on a ptrace interrupt.
+// Only restart indefinite waits. Neither interface reports the
+// userspace remainder of an interrupted relative timeout.
+fn interrupted_wait(original: u64, result: u64, regs: [u8]) -> bool {
+    if result != 0xfffffffffffffffc { return false }
+    if original == 128 { return std.bytes.load_u64_le(regs, 96) == 0 && std.bytes.load_u64_le(regs, 56) == 8 }
+    if original == 441 { return std.bytes.load_u64_le(regs, 56) == 0 }
+    (original == 232 || original == 281) && std.bytes.load_u32_le(regs, 56) >= 0x80000000
+}
+
+// futex_waitv unqueues all words before returning ERESTARTSYS.
+// A timeout is absolute, so the original argument remains appropriate.
+fn interrupted_waitv(regs: [u8], result: u64) -> bool {
+    let count = std.bytes.load_u32_le(regs, 104)
+    result == 0xfffffffffffffe00 && count != 0 && count <= 128 && std.bytes.load_u64_le(regs, 112) != 0 &&
+        std.bytes.load_u32_le(regs, 96) == 0 &&
+        (std.bytes.load_u64_le(regs, 56) == 0 || std.bytes.load_u32_le(regs, 72) <= 1)
+}
+
+test "signal waits require no timeout and vector waits use absolute clocks" {
+    let regs = std.bytes.Bytes.zeroed(REG_SIZE)
+    let intr = 0xfffffffffffffffcu64
+    let restart = 0xfffffffffffffe00u64
+    regs.put_u64_le(56, 8)
+    assert interrupted_wait(128, intr, regs) && !interrupted_wait(128, restart, regs)
+    regs.put_u64_le(96, 4096)
+    assert !interrupted_wait(128, intr, regs)
+    regs.put_u64_le(96, 0)
+    regs.put_u64_le(112, 8192)
+    for n in [0u64, 1, 128, 129] {
+        regs.put_u64_le(104, n)
+        assert interrupted_waitv(regs, restart) == (n == 1 || n == 128)
+    }
+    regs.put_u64_le(104, 2)
+    regs.put_u64_le(72, 2)
+    assert !interrupted_waitv(regs, restart)
+    regs.put_u64_le(56, 0)
+    assert interrupted_waitv(regs, restart) && !interrupted_waitv(regs, intr)
+}
+
+// An interrupted open can have reserved a descriptor number but Linux
+// releases that reservation on the error path before the ptrace stop.
+// Replay plain read-only opens in guest context, through the same filter
+// and path checks. The pointer-based ABI has a separate check below.
+fn interrupted_open(original: u64, result: u64, regs: [u8]) -> bool {
+    if result != 0xfffffffffffffe00 || (original != 2 && original != 257) { return false }
+    broker_flags(std.bytes.load_u32_le(regs, if original == 2 { 104 } else { 96 }).to_u64())
+}
+
+// All threads and fork descendants are at ptrace stops. Require the
+// complete open_how to reside in one readable, private anonymous VMA.
+// An external writer could still change shared or file-backed memory.
+// Read only from this process's pinned image. Replay the original
+// instruction in the guest with its dirfd and resolution flags intact.
+fn interrupted_openat2(pid: i32, memory: i32, regs: [u8]) -> bool needs { Linux } {
+    let address = std.bytes.load_u64_le(regs, 96)
+    let length = std.bytes.load_u64_le(regs, 56)
+    if length < 24 || length > 4096 || address == 0 || address > 0x800000000000 - length { return false }
+    let maps = open("/proc/$pid/maps", 0, 0) ?? { return false }
+    defer close(maps)
+    let q: [u64; 13] = [104, 1, address, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if (Linux.ioctl_words(maps, 0xc0686611, mut q) ?? -1) != 0 ||
+        q[3] > address || q[4] < address + length || (q[5] & 13) != 1 || q[8] != 0 { return false }
+    let data = std.bytes.Bytes.zeroed(length)
+    let copied = Linux.pread(memory, mut data.slice_mut(0, length), address.to_i64()) ?? -1
+    copied == length.to_i64() && read_open_how(data).is_some()
+}
+
+test "read-only openat2 restart preserves scoped lookup rules and rejects new fields" {
+    let how = std.bytes.Bytes.zeroed(4096)
+    how.put_u64_le(0, 0x80000)
+    how.put_u64_le(16, 15)
+    let parsed = read_open_how(how) ?? { assert false; return }
+    assert parsed.0 == 0x80000 && parsed.1 == 15
+    assert read_open_how(how.view_range(0, 23)).is_none()
+    for pos in [0u64, 8u64, 24u64, 4095u64] {
+        how.set(pos, 1)
+        assert read_open_how(how).is_none()
+        how.set(pos, 0)
+    }
+    for resolve in [24u64, 64u64, 0x100000000u64] {
+        how.put_u64_le(16, resolve)
+        assert read_open_how(how).is_none()
+    }
+}
+
+test "restartable opens use the correct scalar flags and reject filesystem changes" {
+    let regs = std.bytes.Bytes.zeroed(REG_SIZE)
+    let restart = 0xfffffffffffffe00u64
+    regs.put_u64_le(104, 0x80000)
+    regs.put_u64_le(96, 0x80001)
+    assert interrupted_open(2, restart, regs) && !interrupted_open(257, restart, regs)
+    regs.put_u64_le(104, 0x200)
+    regs.put_u64_le(96, 0x88000)
+    assert !interrupted_open(2, restart, regs) && interrupted_open(257, restart, regs)
+    assert !interrupted_open(437, restart, regs) && !interrupted_open(257, restart - 1, regs)
+    for flags in [1u64, 2u64, 64u64, 512u64, 1024u64, 0x410000u64] {
+        regs.put_u64_le(96, flags)
+        assert !interrupted_open(257, restart, regs)
+    }
+}
+
+@derive(Copy)
+struct InterruptedFd {
+    fd: i32 = -1
+    destination: i32 = -1
+    syscall: u64 = 0
+}
+
+// splice and tee use different registers for fd_out. Pipe-to-pipe
+// splice accepts no offset pointers. Never turn an interrupted file
+// transfer into an ordinary write on a replacement stream.
+fn transfer_destination(call: u64, regs: [u8]) -> i32 fails { Error } {
+    let splice = call == 275
+    if splice {
+        ensure(std.bytes.load_u64_le(regs, 104) == 0 && std.bytes.load_u64_le(regs, 56) == 0,
+            "splice restart requires two pipes without offsets")?
+    }
+    let flags = std.bytes.load_u32_le(regs, if splice { 64 } else { 56 })
+    let fd = std.bytes.load_u32_le(regs, if splice { 96 } else { 104 })
+    ensure((flags & (if splice { 5u32 } else { 0u32 })) == flags && fd >= 3 && fd < 1048575,
+        "unsupported pipe transfer restart")?
+    fd.to_i32()
+}
+
+fn blocking_lock(call: u64, command: u32) -> bool {
+    (call == 73 && (command == 1 || command == 2)) ||
+        (call == 72 && (command == 7 || command == 38))
+}
+
+// PTRACE_INTERRUPT may catch a blocked call at Linux's internal
+// restart boundary. Resume at the original syscall instruction with
+// the same arguments in registers and the restored descriptor table.
+fn stopped_regs(t: Task, memory: i32, mut interrupted: Map<i32, std.bytes.Bytes>, mut pending: InterruptedFd) -> std.bytes.Bytes
+    needs { Linux } fails { Error, std.os.Errno } {
+    let regs = std.bytes.Bytes.zeroed(REG_SIZE)
+    let _ = Linux.trace_buf(101, 12, t.pid.to_i64(), 0, mut regs.slice_mut(0, REG_SIZE))?
+    let original = std.bytes.load_u64_le(regs, 120)
+    let result = std.bytes.load_u64_le(regs, 80)
+    let retry = interrupted_wait(original, result, regs)
+    if retry || (original != 0xffffffffffffffff && result >= 0xfffffffffffffdfc && result <= 0xfffffffffffffe00) {
+        // After detaching, a timed wait can resume in restart_syscall.
+        // Recognize it only at the previously observed stack and call
+        // site with the identical six argument registers.
+        if original == 219 {
+            let previous = interrupted.lookup(t.pid) ?? { fail Error { message: "unknown restarted syscall" } }
+            for offset in [56u64, 64u64, 72u64, 96u64, 104u64, 112u64, 128u64, 152u64] {
+                ensure(std.bytes.load_u64_le(regs, offset) == std.bytes.load_u64_le(previous, offset), "unrecognized restarted syscall")?
+            }
+            original = std.bytes.load_u64_le(previous, 120)
+        }
+        if original == 7 || original == 35 || original == 230 || original == 202 {
+            if std.bytes.load_u64_le(regs, 120) != 219 { interrupted.insert(t.pid, regs.clone()) }
+        }
+        if original == 35 || original == 230 {
+            // With relative nanosleep Linux places the unelapsed duration
+            // in the caller's remainder buffer at an interrupt stop.
+            let clock = original == 230
+            let flags = std.bytes.load_u64_le(regs, 104)
+            let remaining = std.bytes.load_u64_le(regs, if clock { 56 } else { 104 })
+            if !clock || flags == 0 {
+                ensure(remaining != 0, "sleep without a remainder buffer cannot be saved")?
+                regs.put_u64_le(if clock { 96 } else { 112 }, remaining)
+            } else { ensure(flags == 1, "unsupported clock sleep flags")? }
+        } else if original == 7 {
+            ensure(std.bytes.load_u32_le(regs, 96) >= 0x80000000 && result == 0xfffffffffffffdfc,
+                "timed poll has no userspace remainder")?
+        } else if original == 23 || original == 270 || original == 271 || original == 34 || original == 130 {
+            // select, pselect6 and ppoll write the remaining duration
+            // back to the caller. pause and rt_sigsuspend have no timeout.
+            ensure(result == 0xfffffffffffffdfe, "unsupported readiness or signal wait")?
+        } else if original == 202 {
+            ensure(save_futex_wait(regs, result), "unsupported futex restart")?
+        } else if original == 449 {
+            ensure(interrupted_waitv(regs, result), "unsupported futex vector restart")?
+        } else if original == 437 {
+            ensure(result == 0xfffffffffffffe00 && interrupted_openat2(t.pid, memory, regs),
+                "openat2 restart requires private read-only open_how arguments")?
+        } else if !retry && !interrupted_open(original, result, regs) {
+            // A partial pipe write returns a positive count, never
+            // -ERESTARTSYS. Keep that result and IP untouched above.
+            // Validate the stopped task's endpoint after file capture.
+            // A partially completed recvmmsg returns its message count.
+            // Only restart while the first message is still outstanding.
+            let batch = original == 299 && std.bytes.load_u64_le(regs, 72) == 0
+            let receive = original == 43 || original == 288 || original == 45 || original == 47 || batch
+            let output = original == 1 || original == 20
+            let transfer = original == 275 || original == 276
+            // An interrupted mq_timedreceive has consumed no message.
+            // Its optional CLOCK_REALTIME deadline is already absolute.
+            if original == 243 || receive || output || transfer || blocking_lock(original, std.bytes.load_u32_le(regs, 104)) {
+                let fd = std.bytes.load_u64_le(regs, 112) & 0xffffffff
+                ensure(fd >= 3 && fd < 1048575 && result == 0xfffffffffffffe00,
+                    "unsupported descriptor restart")?
+                pending = InterruptedFd { fd: fd.to_i32(), syscall: original }
+                if transfer { pending.destination = transfer_destination(original, regs)? }
+            } else {
+                ensure(original == 0 || original == 19 || ((original == 61 || original == 247) && result == 0xfffffffffffffe00),
+                    "checkpoint needs a userspace stop, sleep or restartable syscall (task ${t.internal}, syscall $original, restart ${0xffffffffffffffff - result + 1})")?
+            }
+        }
+        let ip = std.bytes.load_u64_le(regs, 128)
+        let saved = std.bytes.Bytes.zeroed(2)
+        ensure(ip >= 2 && ip < 0x800000000000, "unsupported syscall location")?
+        let n = Linux.pread(memory, mut saved.slice_mut(0, 2), (ip - 2).to_i64())?
+        ensure(n == 2 && std.bytes.load_u16_le(saved, 0) == 0x050f, "unsupported syscall instruction")?
+        regs.put_u64_le(128, ip - 2)
+        regs.put_u64_le(80, original)
+    }
+    regs.put_u64_le(120, 0xffffffffffffffff)
+    if retry {
+        // Keep the live source in its wait too, even on a subsequent
+        // capture failure. This uses only that stopped task's registers
+        // and the verified syscall instruction, never image data.
+        let _ = Linux.trace_buf(101, 13, t.pid.to_i64(), 0, mut regs.slice_mut(0, REG_SIZE))?
+    }
+    regs
+}
+
+fn stopped_description(task: TaskImage, tid: i32, fd: i32) -> u64 fails { Error } {
+    for i in 0..task.entries.len() {
+        let n = task.entries[i].fd
+        if original_number(task.replacements, n) == fd && holds_description(task, tid, n) { return i }
+    }
+    fail Error { message: "interrupted descriptor is no longer open" }
+}
+
+fn internal_pipe(task: TaskImage, f: FileImage, mode: u64) -> bool {
+    if f.kind != "fifo" && f.kind != "pipe" { return false }
+    if (f.flags & 0x800) != 0 || (f.flags & 3) == (mode ^ 1) { return false }
+    for peer in task.entries {
+        if peer.kind == f.kind && peer.device == f.device && peer.inode == f.inode &&
+            (peer.flags & 3) != mode { return true }
+    }
+    false
+}
+
+fn validate_interrupted_fd(task: TaskImage, tid: i32, pending: InterruptedFd) fails { Error } {
+    if pending.fd < 0 { return }
+    let f = task.entries[stopped_description(task, tid, pending.fd)?]
+    match pending.syscall {
+        72 | 73 => ensure(saved_blocker(task, f, pending.syscall == 73),
+            "lock restart needs a saved private lock holder")?,
+        1 | 20 => ensure((f.kind == "eventfd" && (f.flags & 0x800) == 0) || internal_pipe(task, f, 1),
+            "write restart needs a blocking internal pipe or eventfd")?,
+        275 | 276 => {
+            let out = task.entries[stopped_description(task, tid, pending.destination)?]
+            ensure((out.device != f.device || out.inode != f.inode) &&
+                internal_pipe(task, f, 0) && internal_pipe(task, out, 1),
+                "transfer restart requires two distinct internal pipes")?
+        },
+        243 => ensure(f.kind == "mqueue" && (f.flags & 0x800) == 0 && (f.flags & 3) != 1,
+            "POSIX queue restart needs a blocking readable queue")?,
+        43 | 288 | 45 | 47 | 299 => ensure(f.kind == "inet" || f.kind == "socketpair" || f.kind == "route" ||
+            f.kind == "unix", "interrupted socket is no longer open")?,
+        _ => fail Error { message: "unsupported descriptor restart" },
+    }
+}
+
+test "queue restart requires the stopped reader's blocking description" {
+    let f = FileImage { fd: 7, path: "/wait", kind: "mqueue", flags: SAVED_CLOEXEC,
+        offset: 0, device: 0, inode: 1, size: 0, seconds: 0, nanos: 0 }
+    let task = TaskImage { cwd: "/", umask: 0, entries: [f] }
+    let pending = InterruptedFd { fd: 7, syscall: 243 }
+    validate_interrupted_fd(task, 1, pending)?
+    task.entries[0].flags = 2
+    validate_interrupted_fd(task, 1, pending)?
+    for flags in [1u64, 0x800, 0x802] {
+        task.entries[0].flags = flags
+        assert (try validate_interrupted_fd(task, 1, pending)).is_err()
+    }
+    task.entries[0].flags = 0
+    task.entries[0].kind = "pipe"
+    assert (try validate_interrupted_fd(task, 1, pending)).is_err()
+}
+
+test "pipe transfer restart checks the ABI and both pipe identities" {
+    let regs = std.bytes.Bytes.zeroed(REG_SIZE)
+    regs.put_u64_le(96, 6)
+    regs.put_u64_le(64, 5)
+    assert transfer_destination(275, regs)? == 6
+    regs.put_u64_le(104, 7)
+    assert (try transfer_destination(275, regs)).is_err()
+    assert transfer_destination(276, regs)? == 7
+    regs.put_u64_le(56, 2)
+    assert (try transfer_destination(276, regs)).is_err()
+    regs.put_u64_le(56, 0)
+    regs.put_u64_le(104, 1)
+    assert (try transfer_destination(276, regs)).is_err()
+    let task = TaskImage { cwd: "/", umask: 0 }
+    for i in 0..4 {
+        task.entries.push(FileImage { fd: i.to_i32() + 3, path: "", offset: 0, flags: i & 1,
+            device: 1, inode: 9 + i / 2, size: 0, seconds: 0, nanos: 0, kind: "pipe" })
+    }
+    let pending = InterruptedFd { fd: 3, destination: 4, syscall: 275 }
+    assert (try validate_interrupted_fd(task, 1, pending)).is_err()
+    pending.destination = 5
+    assert (try validate_interrupted_fd(task, 1, pending)).is_err()
+    pending.destination = 6
+    validate_interrupted_fd(task, 1, pending)?
+    task.entries[0].flags = 0x800
+    assert (try validate_interrupted_fd(task, 1, pending)).is_err()
+}
+
+test "write restart follows the blocked process file table" {
+    let file = FileImage { fd: 3, offset: 0, flags: 2, path: "/file", device: 1, inode: 91,
+        size: 4, seconds: 0, nanos: 0 }
+    let counter = file.clone()
+    counter.fd = 4
+    counter.kind = "eventfd"
+    let task = TaskImage { cwd: "/", umask: 0, entries: [file, counter],
+        replacements: [ForkReplacement { tid: 2, fd: 3, source: 4 }] }
+    let pending = InterruptedFd { fd: 3, syscall: 1 }
+    validate_interrupted_fd(task, 2, pending)?
+    let regular = try validate_interrupted_fd(task, 1, pending)
+    assert regular.is_err()
+    task.entries[1].flags = 0x802
+    let nonblocking = try validate_interrupted_fd(task, 2, pending)
+    assert nonblocking.is_err()
+    task.replacements.clear()
+    task.entries[0].kind = "pipe"
+    task.entries[0].flags = 1
+    let external = try validate_interrupted_fd(task, 1, pending)
+    assert external.is_err()
+    task.entries[1].kind = "pipe"
+    task.entries[1].flags = 0
+    validate_interrupted_fd(task, 1, pending)?
+    task.closes.push(ForkDescriptor { tid: 1, fd: 3 })
+    let closed = try validate_interrupted_fd(task, 1, pending)
+    assert closed.is_err()
+}
+
+fn save_process(mut s: Supervisor, t: Task, output: i32, r: Control, workers: Vec<StoppedWorker>,
+    forks: Vec<StoppedWorker>, mut sockets: Vec<UnixNode>) -> std.bytes.Bytes needs { Linux, std.sys.Fs, std.sys.Clock }
+    fails { std.os.Errno, std.sys.IoError, Error, std.Malformed } {
+    let buffers = std.bytes.Bytes.new()
+    let memory = open("/proc/${t.pid}/mem", 0, 0)?
+    defer close(memory)
+    // Record any interrupted wait before descriptor or filesystem
+    // validation can fail. A retry may observe only restart_syscall.
+    let pending_fd = InterruptedFd {}
+    let regs = stopped_regs(t, memory, mut s.interrupted, mut pending_fd)?
+    let frozen_at = interval_now()?
+    let timer_clocks = RingTimes { mono: ring_clock_now(1)?, wall: ring_clock_now(0)?, boot: ring_clock_now(7)? }
+    let text = stopped_maps(t, "maps", MAX_META)?
+    let regions = parse_regions(text)?
+    let total_pages = image_size(regions, regs)?
+    let task = check_stopped(s, t, r, memory, text, mut regions, forks, mut buffers)?
+    task.limits = capture_limits(t)?
+    task.affinity = capture_affinity(t.pid)?
+    task.native_schedule = .Some(read_schedule(t.pid)?)
+    validate_handlers(task, regions, std.bytes.load_u64_le(regs, 152))?
+    capture_thread(mut task.thread, t, regions)?
+    validate_interrupted_fd(task, 1, pending_fd)?
+    let attrs = capture_attributes(s, r.args)?
+    let extended = get_extended(t)?
+    let layout = capture_layout(t, text, regions)?
+    // Register sets and per-task tables always use the same order.
+    // Save nonleader threads first, then the descendant processes.
+    let contexts = capture_workers(mut task, s.tracer.siglog, workers, forks, memory, regions, mut s.interrupted)?
+    reap_numa(mut s.kernel.numa)
+    if !forks.is_empty() {
+        capture_forks(mut task, t, s.dir, forks, s.tracer.siglog, memory, text, layout, regions, regs,
+            extended.len(), s.kernel.numa, mut s.interrupted, mut buffers, mut contexts)?
+    }
+    validate_workers(task, regions, contexts, extended.len())?
+    capture_ring_indices(mut task, s.tracer.indices, s.kernel.io_rings, t, workers, forks)?
+    reap_aio(mut s.kernel.aio)
+    reap_rings(mut s.kernel.rings)
+    reap_schedules(mut s.kernel.schedules)
+    let leader = capture_family_policies(mut task, s.kernel, t.pid, workers, forks)?
+    capture_process_settings(s.kernel.process_log, mut task, t, forks, frozen_at)?
+    capture_worker_controls(s.kernel.process_log, mut task, workers)?
+    task.posix = capture_posix(s.kernel.process_log.posix, t, workers, s.kernel.offsets, timer_clocks, blocked_signals(task))?
+    for i in 0..forks.len() {
+        let mask = blocked_fork(task.forks[i], task.ignored, task.workers)
+        task.forks[i].posix = capture_posix(s.kernel.process_log.posix, forks[i].task, workers, s.kernel.offsets, timer_clocks, mask)?
+    }
+    collect_timer_events(mut task)?
+    if s.kernel.has_advice { capture_advice(mut task, t, forks)? }
+    let image = ProcessImage { task, attributes: attribute_key(attrs), kernel: capture_kernel(s.kernel, t, forks, leader)?, container: s.record.state.id.clone(), cpu_features: cpu_features()?, created: Linux.seconds(0),
+        restore_spec: .Some(restore_spec(s.config)),
+        peer_signals: s.record.signalUnkillablePolicy == "none", seccomp: s.config.linux.seccomp.clone(),
+        process: s.config.process.clone(), sysctls: .Some(s.config.linux.sysctl.clone()), xsize: extended.len(), regions }
+    image.kernel.aio = capture_aio(s.kernel.aio, t.pid, image.task.entries)?
+    save_proc_order(mut image.kernel, s.kernel, image.task.entries)
+    if s.tracer.grants.enabled {
+        image.kernel.uts = .Some(capture_uts(s, image.task, workers, forks)?)
+        validate_uts_image(image)?
+    }
+    validate_numa_image(image.kernel, image.regions)?
+    validate_ring_buffers(image.task.rings, image.regions)?
+    image.layout = .Some(layout)
+    check_advice(image)?
+    let prefix = image_prefix(image)?
+    sockets = unix_nodes(image.task)?
+    validate_aio_image(image.kernel.aio, image.layout, image.task.entries)?
+    let _ = stack_region(image.layout, image.regions)?
+    let pages = total_pages - mapped_bytes(file_mappings(image)?)
+    ensure(r.state_engine.is_empty() || r.state_engine == "wire" || r.state_engine == "graph",
+        "invalid checkpoint state engine")?
+    let wire = if r.state_engine.is_empty() { s.wire } else { r.state_engine == "wire" }
+    let saved = if wire { encode_wire(mut image)? } else { std.bytes.Bytes.new() }
+    let metadata = if wire { "" } else { std.json.encode(image) }
+    let length = if wire { saved.len() } else { metadata.len() }
+    ensure(length <= MAX_META, "process metadata exceeds limit")?
+    let header = std.bytes.Bytes.new()
+    let signature = if forks.is_empty() { process_magic(!contexts.is_empty(), r.compressed) }
+        else { fork_magic(image.task, r.compressed) }
+    header.push_str(prefix)
+    header.push_str(signature[4..8])
+    header.push_u64_le(if wire { length | WIRE_LENGTH } else { length })
+    write_all(output, header)?
+    if wire { write_all(output, saved)? } else { write_all(output, metadata)? }
+    write_all(output, regs)?
+    write_all(output, extended)?
+    for worker in contexts {
+        write_all(output, worker.regs)?
+        write_all(output, worker.extended)?
+    }
+    let zip = ImageCompressor {}
+    let buffer = std.bytes.Bytes.zeroed(65536)
+    let zero = std.bytes.Bytes.zeroed(65536)
+    let pagemap = if r.sparse { open("/proc/${t.pid}/pagemap", 0, 0) ?? -1 } else { -1 }
+    defer { if pagemap >= 0 { close(pagemap) } }
+    let i = 0u64
+    for line in text.lines() {
+        if line.is_empty() || line.ends_with(" [vsyscall]") { continue }
+        // vvar belongs to the kernel. Clock mode zero causes the old
+        // vDSO to fall back to ordinary clock syscalls after restore.
+        let special = line.ends_with(" [vvar]") || line.ends_with(" [vvar_vclock]")
+        let area = image.regions[i]
+        i = i + 1
+        if area.mapped_fd != 0 { continue }
+        let ranges = populated_ranges(pagemap, area, line) ?? [MemoryExtent { start: area.base, end: area.end }]
+        let pos = area.base
+        for span in ranges {
+            if span.start > pos { write_page_gap(mut zip, output, span.start - pos, r.compressed)? }
+            pos = span.start
+            while pos < span.end {
+                let count = std.num.min(65536, span.end - pos)
+                let n = if special { count } else { Linux.pread(memory, mut buffer.slice_mut(0, count), pos.to_i64())?.to_u64() }
+                ensure(n > 0, "failed to read stopped task memory")?
+                let source = if special { zero.view_range(0, n) } else { buffer.view_range(0, n) }
+                if r.compressed { write_blocks(mut zip, output, source)? }
+                else if r.sparse { save_sparse(output, source, zero, n)? }
+                else { write_all(output, source)? }
+                pos = pos + n
+            }
+        }
+        if pos < area.end { write_page_gap(mut zip, output, area.end - pos, r.compressed)? }
+    }
+    if r.compressed {
+        flush_blocks(mut zip, output)?
+        write_blocks(mut zip, output, buffers)?
+        flush_blocks(mut zip, output)?
+    } else {
+        write_all(output, buffers)?
+        let cpu = (REG_SIZE + extended.len()) * (1 + contexts.len())
+        let _ = Linux.truncate(output, (16 + length + cpu + pages + buffers.len()).to_i64())?
+    }
+    let _ = Linux.sync_file(output)?
+    attrs
+}
+
+// Coalesce adjacent populated pages so a dense 64 KiB chunk still
+// takes one write. Seeking past zero pages keeps large idle heaps sparse.
+fn save_sparse(output: i32, data: [u8], zero: [u8], len: u64) needs { Linux } fails { std.os.Errno } {
+    let start = 0u64
+    let pos = 0u64
+    while pos + 4096 <= len {
+        if Linux.compare(data[pos..pos + 4096], zero, 4096) != 0 { pos = pos + 4096; continue }
+        if start < pos { write_all(output, data[start..pos])? }
+        start = pos
+        pos = pos + 4096
+        while pos + 4096 <= len && Linux.compare(data[pos..pos + 4096], zero, 4096) == 0 { pos = pos + 4096 }
+        let _ = Linux.seek(output, (pos - start).to_i64(), 1)?
+        start = pos
+    }
+    if start < len { write_all(output, data[start..len])? }
+}
+
+fn checkpoint_process(mut s: Supervisor, output: i32, client: i32, r: Control) needs { Linux, std.sys.Fs, std.sys.Clock }
+    fails { std.os.Errno, std.sys.IoError, Error, std.Malformed } {
+    ensure(s.record.state.status == "running" && !s.saved, "expected running process")?
+    ensure(s.kernel.restricted.len() == 0, "cannot checkpoint guest Landlock restrictions")?
+    ensure(s.kernel.routes.waiting.is_empty(), "cannot checkpoint a pending route receive")?
+    ensure(s.kernel.attrs.used == 0 || !r.args.is_empty(), "extended attributes require a filesystem checkpoint")?
+    ensure(s.record.sandbox.is_empty() && !s.config.hooks.any() && !s.config.process.terminal &&
+        s.tasks.len() == 1 && s.tasks[0].runner == s.tasks[0].pid, "checkpoint requires one standalone process")?
+    let st = stat_words(output)?
+    ensure((st[3] & 0xf03f) == 0x8000 && st[6] == 0, "expected private empty checkpoint file")?
+    let t = s.tasks[0]
+    let pid = t.pid.to_i64()
+    let release = if s.tracer.signals >= 0 { 7i64 } else { DETACH }
+    if s.tracer.signals >= 0 {
+        s.tracer.more = true
+        ensure(s.tracer.calls.is_empty() && s.tracer.early.is_empty() && s.tracer.newborn.is_empty(),
+            "process creation during checkpoint, retry")?
+    }
+    capture_stop(t, s.tracer, EXITKILL)?
+    defer { let _ = Linux.trace(101, release, pid, 0, 0) ?? -1 }
+    let workers = Vec.new<StoppedWorker>()
+    defer release_workers(workers, release)
+    errdefer note_restart(mut s)
+    stop_workers(t, s.tracer, mut workers)?
+    let forks = Vec.new<StoppedWorker>()
+    let pins = Vec.new<i32>()
+    defer close_all(pins)
+    defer release_workers(forks, release)
+    let leaders = proc_leaders(s.dir, FORK_LIMIT)?
+    ensure(!leaders.is_empty() && leaders[0] == 1, "missing guest init")?
+    if leaders.len() > 1 {
+        stop_forks(s, t, leaders, mut forks, mut pins, mut workers)?
+    }
+    // Prune records for exited workers before any new insertions.
+    let live = Map.new<i32, std.bytes.Bytes>()
+    if s.interrupted.remove(t.pid) is .Some(old) { live.insert(t.pid, old) }
+    for w in workers {
+        if s.interrupted.remove(w.task.pid) is .Some(old) { live.insert(w.task.pid, old) }
+    }
+    for p in forks {
+        if s.interrupted.remove(p.task.pid) is .Some(old) { live.insert(p.task.pid, old) }
+    }
+    s.interrupted = live
+    reap_io_rings(mut s.kernel.io_rings)
+    let sockets = Vec.new<UnixNode>()
+    let attrs = save_process(mut s, t, output, r, workers, forks, mut sockets)?
+    if !r.args.is_empty() {
+        // Keep all guest threads stopped until the controller has
+        // durably exported the selected mounts. Disconnect rolls back.
+        snapshot_mounts(s, client, r.args, attrs, sockets)?
+        ensure(readable(client, 60000) && recv(client)? == "commit", "filesystem checkpoint cancelled")?
+    }
+    if !r.leave_running {
+        let _ = Linux.signal_fd(424, t.pidfd.to_i64(), 9, 0, 0)?
+        let tids = Vec.new<i32>()
+        for worker in workers { tids.push(worker.task.pid) }
+        for p in forks { tids.push(p.task.pid) }
+        reap_traced_threads(tids)
+        workers.clear()
+        forks.clear()
+        s.saved = true
+    }
+}
+
+// Seize the fresh child while it is still waiting on the launch gate.
+// Restore only after the standard sandbox setup and successful exec, at
+// the syscall-exit stop before the first user instruction.
+fn resume_task(mut t: Task, mut image: Resume, mut kernel: Kernel, mut tracer: CloneTracer)
+    needs { Linux, std.sys.Clock } fails { Error, std.os.Errno, std.Malformed } {
+    let source = image.fd
+    defer close(source)
+    let pid = t.pid.to_i64()
+    let options = if image.stack.is_some() { 0x91u64 } else { 0x11u64 }
+    let children = Vec.new<i32>()
+    if !image.workers.is_empty() { options = options | 8 } // TRACECLONE
+    if image.task is .Some(task) {
+        if !task.forks.is_empty() { options = options | 2 } // TRACEFORK
+    }
+    let _ = Linux.trace(101, SEIZE, pid, 0, EXITKILL | options)?
+    errdefer abort_resume(t, children)
+    // The loader has already seized the guest for restoration.
+    start_task(mut t, if kernel.launch is .Observe { .Observe } else { .Gate })?
+    ensure((stop_status(t)? >> 16) == 4, "restore exec failed")?
+    let _ = Linux.trace(101, 24, pid, 0, 0)?
+    ensure(((stop_status(t)? >> 8) & 255) == 133, "missing exec completion stop")?
+    replay_loads(t, image.replay)?
+    image.replay = LoadReplay {}
+    if image.task is .Some(task) { identify_anonymous(mut kernel.anonymous, t, task)? }
+    if image.setup != 0 {
+        let next = image.setup
+        if image.stack is .Some(stack) {
+            let launcher = prepare_exec_pages(t, image.setup, image.plan)?
+            complete_layout(t, image.setup)?
+            next = complete_exec_cleanup(t, image.setup + LAYOUT_ENTRY, launcher)?
+            next = complete_stack(t, next, stack, image.setup + entry_size(image.plan), !image.plan.workers.is_empty())?
+            next = complete_name(t, image.setup, next)?
+        }
+        if image.task is .Some(task) {
+            ensure(image.private_pages.len() == fork_bytes(task.forks)?, "inconsistent fork payload")?
+        }
+        complete_restore_entry(t, source, image.setup, image.ops, next, image.plan, image.late_replay, image.private_pages, mut children, mut kernel.process_log)?
+        image.late_replay = LoadReplay {}
+    }
+    if image.task is .Some(task) {
+        if advice_count(task) != 0 { kernel.has_advice = true }
+        verify_timer_events(task, t.pid, children)?
+        resume_shm(t, task, image.plan.shm, image.shm_pages)?
+        let split = task.workers.len()
+        ensure(children.len() == split + task.forks.len(), "missing restored group members")?
+        resume_observed(mut tracer.siglog, t, task, children)?
+        if !task.forks.is_empty() {
+            let descendants = children.slice(split, children.len())
+            verify_forks(task, descendants)?
+            resume_fork_signals(mut tracer.siglog, task, descendants)?
+        }
+        resume_io_rings(mut kernel, task.rings, t)?
+        resume_ring_indices(mut tracer.indices, mut kernel.io_rings, t, task, children)?
+        if image.kernel is .Some(saved) {
+            resume_family_policies(mut kernel, task, saved, t.pid, children)?
+            restore_semaphores(mut kernel.sems, saved.sems, task, t, children)?
+        }
+        resume_limits(t, task, children)?
+    }
+    if image.kernel is .Some(saved) {
+        if saved.uts is .Some(uts) { restore_uts(mut kernel, mut tracer.grants, uts, t.pid, children)? }
+        resume_aio(mut kernel.aio, saved.aio, t, kernel.filesystems, kernel.completions)?
+    }
+    ensure(children.len() == image.workers.len(), "missing restored thread")?
+    restore_cpu(t.pid, mut image.regs, image.extended)?
+    for i in 0..children.len() {
+        let state = image.workers[i]
+        restore_cpu(children[i], mut state.regs, state.extended)?
+    }
+    // Keep every thread stopped until all shared resources, filters,
+    // mappings and CPU records are installed.
+    let release = if tracer.signals >= 0 { 7i64 } else { DETACH }
+    if tracer.signals >= 0 {
+        if !children.is_empty() { tracer.only_init = false }
+        let _ = Linux.trace(101, 0x4200, pid, 0, PLATFORM_OPTIONS)?
+        tracer.active.insert(t.pid, true)
+        for child in children {
+            let _ = Linux.trace(101, 0x4200, child.to_i64(), 0, PLATFORM_OPTIONS)?
+            tracer.active.insert(child, true)
+        }
+    }
+    for child in children { let _ = Linux.trace(101, release, child.to_i64(), 0, 0)? }
+    let _ = Linux.trace(101, release, pid, 0, 0)?
+}

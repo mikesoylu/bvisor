@@ -1,0 +1,207 @@
+namespace bvisor
+
+// Application-allocated io_uring_buf_ring pages. The producer tail is
+// guest memory. Only the supervisor advances the 16-bit consumer head.
+const PBUF_ENTRIES: u64 = 65536
+
+@derive(std.Json, Copy)
+struct UserBufferRing {
+    id: u16
+    base: u64
+    entries: u32
+    incremental: bool
+    minimum: u32
+    head: u16 = 0
+}
+
+struct UserBufferTable {
+    maps: i32 = -1
+    owner: i32 = 0
+    rings: Vec<UserBufferRing> = []
+}
+
+fn UserBufferRing.area(b: UserBufferRing) -> FixedBuffer {
+    FixedBuffer { address: b.base, size: b.entries.to_u64() * 16 }
+}
+
+fn UserBufferRing.check(b: UserBufferRing) fails { std.os.Errno } {
+    if b.base == 0 { fail std.os.Errno { code: 14 } }
+    if b.base % 4096 != 0 || b.entries == 0 || b.entries >= 65536 ||
+        (b.entries & (b.entries - 1)) != 0 || (!b.incremental && b.minimum != 0) {
+        fail std.os.Errno { code: 22 }
+    }
+    b.area().check()?
+}
+
+fn UserBufferTable.find(table: UserBufferTable, id: u16) -> u64 {
+    for i in 0..table.rings.len() { if table.rings[i].id == id { return i } }
+    table.rings.len()
+}
+
+fn validate_buffer_rings(rings: Vec<UserBufferRing>, groups: Vec<ProvidedGroup>) fails { Error } {
+    ensure(rings.len() + groups.len() <= MAX_PROVIDED_GROUPS, "too many buffer groups")?
+    let ids = Set.new<u16>()
+    for group in groups { let _ = ids.insert(group.id) }
+    let count = 0u64
+    for b in rings {
+        ensure(ids.insert(b.id) && !(try b.check()).is_err(), "invalid user buffer ring")?
+        count = count + b.entries.to_u64()
+    }
+    ensure(count <= PBUF_ENTRIES, "too many user buffer ring entries")?
+}
+
+priv fn register_user_ring(mut q: IoRing, r: Request, b: UserBufferRing) needs { Linux } fails { std.os.Errno } {
+    b.check()?
+    let count = b.entries.to_u64()
+    for slot in q.user_buffers.rings {
+        if slot.id == b.id { fail std.os.Errno { code: 17 } }
+        count = count + slot.entries.to_u64()
+    }
+    let old = q.provided.len()
+    for i in 0..q.provided.len() {
+        if q.provided[i].id != b.id { continue }
+        if !q.provided[i].ranges.is_empty() { fail std.os.Errno { code: 17 } }
+        old = i
+        break
+    }
+    if count > PBUF_ENTRIES || (old == q.provided.len() &&
+        q.user_buffers.rings.len() + q.provided.len() >= MAX_PROVIDED_GROUPS) { fail std.os.Errno { code: 12 } }
+    let fresh = q.user_buffers.rings.is_empty()
+    let owner = if fresh { request_group(r) } else { q.user_buffers.owner }
+    if owner <= 0 { fail std.os.Errno { code: 3 } }
+    let maps = if fresh { open("/proc/${r.tid}/maps", 0, 0)? } else { q.user_buffers.maps }
+    if !buffer_owner(owner, maps, r) || !b.area().accessible(maps) {
+        if fresh { close(maps) }
+        fail std.os.Errno { code: 14 }
+    }
+    if !r.complete(0, 0) { if fresh { close(maps) }; return }
+    if old < q.provided.len() { let _ = q.provided.swap_remove(old) ?? { return } }
+    q.user_buffers.owner = owner
+    q.user_buffers.maps = maps
+    q.user_buffers.rings.push(b)
+}
+
+fn user_buffer_command(mut q: IoRing, r: Request, op: u64, count: u64) needs { Linux } fails { std.os.Errno } {
+    if r.c == 0 || count != 1 { fail std.os.Errno { code: 22 } }
+    let data = r.input(r.c, 40)?
+    let reserved = if op == 26 { 8u64 } else { 20u64 }
+    for byte in data.view_range(reserved, 40) { if byte != 0 { fail std.os.Errno { code: 22 } } }
+    let id = std.bytes.load_u16_le(data, if op == 26 { 0 } else { 12 })
+    if op == 26 {
+        if std.bytes.load_u16_le(data, 2) != 0 { fail std.os.Errno { code: 2 } }
+    } else {
+        let flags = std.bytes.load_u16_le(data, 14)
+        if flags > 3 || (op == 23 && flags != 0) { fail std.os.Errno { code: 22 } }
+        if op == 22 {
+            if (flags & 1) != 0 { fail std.os.Errno { code: 95 } } // kernel-allocated mapping
+            register_user_ring(mut q, r, UserBufferRing { id, base: std.bytes.load_u64_le(data, 0),
+                entries: std.bytes.load_u32_le(data, 8), incremental: flags == 2, minimum: std.bytes.load_u32_le(data, 16) })?
+            return
+        }
+    }
+    let index = q.user_buffers.find(id)
+    if index == q.user_buffers.rings.len() {
+        for group in q.provided { if group.id == id { fail std.os.Errno { code: 22 } } }
+        fail std.os.Errno { code: 2 }
+    }
+    if op == 26 {
+        data.put_u32_le(4, q.user_buffers.rings[index].head.to_u32())
+        r.respond(0, r.copy_out(r.c, data))
+    } else if r.complete(0, 0) {
+        let _ = q.user_buffers.rings.swap_remove(index) ?? { return }
+        if q.user_buffers.rings.is_empty() {
+            close(q.user_buffers.maps)
+            q.user_buffers = UserBufferTable {}
+        }
+    }
+}
+
+@derive(Copy)
+struct SelectedBuffer {
+    address: u64
+    size: u64
+    bid: u16
+    index: u64
+    slot: u64 = 0 // A legacy group has no user ring slot.
+    available: u64 = 0
+}
+
+fn buffer_length(requested: u64, available: u64) -> u64 {
+    if requested == 0 { available } else { std.num.min(requested, available) }
+}
+
+fn UserBufferRing.ready(b: UserBufferRing, tail: u16) -> u64 fails { std.os.Errno } {
+    let ready = (tail.to_u64() + 65536 - b.head.to_u64()) & 65535
+    if ready == 0 { fail std.os.Errno { code: 105 } }
+    if ready > b.entries.to_u64() { fail std.os.Errno { code: 22 } }
+    ready
+}
+
+priv fn UserBufferRing.position(b: UserBufferRing, tail: u16) -> u64 fails { std.os.Errno } {
+    let _ = b.ready(tail)?
+    b.base + (b.head.to_u64() % b.entries.to_u64()) * 16
+}
+
+// Copy only the published entry. Never compute a slot from an unchecked
+// tail or dereference an address from that entry in the supervisor.
+fn UserBufferTable.select(table: UserBufferTable, r: Request, index: u64, length: u64)
+    -> SelectedBuffer needs { Linux } fails { std.os.Errno } {
+    let b = table.rings[index]
+    if !buffer_owner(table.owner, table.maps, r) { fail std.os.Errno { code: 14 } }
+    let ptr = b.position(std.bytes.load_u16_le(r.input(b.base + 14, 2)?, 0))?
+    let slot = r.input(ptr, 14)?
+    let size = std.bytes.load_u32_le(slot, 8).to_u64()
+    SelectedBuffer { address: std.bytes.load_u64_le(slot, 0), slot: ptr, index, available: size,
+        size: buffer_length(length, size), bid: std.bytes.load_u16_le(slot, 12) }
+}
+
+// Use the original entry even if the producer changes it during the
+// transfer. Never write over the bid or the producer's tail.
+fn UserBufferTable.commit(mut table: UserBufferTable, mut pins: SubmissionPins, r: Request,
+    chosen: SelectedBuffer, consumed: u64) -> bool needs { Linux } fails { std.os.Errno } {
+    let b = table.rings[chosen.index]
+    let more = false
+    if b.incremental {
+        let left = chosen.available - consumed
+        more = consumed == 0 || (left != 0 && left >= b.minimum.to_u64())
+        if consumed != 0 {
+            let slot = std.bytes.Bytes.zeroed(12)
+            if more {
+                if chosen.address > 0xffffffffffffffff - consumed { fail std.os.Errno { code: 14 } }
+                slot.put_u64_le(0, chosen.address + consumed)
+                slot.put_u32_le(8, left.to_u32())
+            }
+            let offset = if more { 0u64 } else { 8u64 }
+            let code = pins.output(r, chosen.slot + offset, slot.view_range(offset, 12))
+            if code != 0 { fail std.os.Errno { code: code.to_i32() } }
+        }
+    }
+    if !more { table.rings[chosen.index].head = ((b.head.to_u32() + 1) & 65535).to_u16() }
+    more
+}
+
+test "user buffer selection checks the 16-bit tail across wrap" {
+    let b = UserBufferRing { base: 4096, entries: 8, id: 3, head: 65535, incremental: false, minimum: 0 }
+    b.check()?
+    assert b.position(0)? == 4208 && b.position(7)? == 4208
+    assert (try b.position(8)).is_err() && (try b.position(65535)).is_err()
+    b.head = 0
+    assert b.position(1)? == 4096 && (try b.position(65535)).is_err()
+    b.minimum = 1
+    assert (try b.check()).is_err()
+}
+
+test "user buffer rings share the group namespace and a total descriptor limit" {
+    let b = UserBufferRing { id: 3, base: 4096, entries: 32768, incremental: true, minimum: 16 }
+    let c = b
+    c.id = 4
+    validate_buffer_rings([b, c], [])?
+    let other = ProvidedGroup { id: 4 }
+    assert (try validate_buffer_rings([b,c], [other])).is_err()
+    let d = b
+    d.id = 5
+    d.entries = 1
+    assert (try validate_buffer_rings([b,c,d], [])).is_err()
+    d.base = 0xfffffffffffff000
+    assert (try d.check()).is_err()
+}

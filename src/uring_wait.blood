@@ -1,0 +1,431 @@
+namespace bvisor
+
+// The completion waiter stores no guest buffer. A pending datagram
+// keeps its own output description only for the duration of the enter.
+const RING_PENDING: u64 = 128
+const RING_MAX_NS: u64 = 0x7fffffffffffffff
+
+struct RingWait {
+    request: Request
+    clock: u32 = 1
+    first: u64 = 0
+    deadline: u64 = 0
+}
+
+fn RingWait.next(w: RingWait) -> u64 {
+    if w.first != 0 { w.first } else { w.deadline }
+}
+
+fn ring_duration(r: Request, addr: u64) -> u64 needs { Linux } fails { std.os.Errno } {
+    let spec = r.input(addr, 16)?
+    let sec = std.bytes.load_u64_le(spec, 0)
+    let ns = std.bytes.load_u64_le(spec, 8)
+    if sec > RING_MAX_NS || ns >= 1000000000 { fail std.os.Errno { code: 22 } }
+    std.num.min(RING_MAX_NS, std.num.min(sec, 9223372037) * 1000000000 + ns)
+}
+
+// EXT_ARG supplies a pointer to io_uring_getevents_arg. Copy both
+// levels while the syscall is live. Keep no pointers in the waiter.
+fn ring_waiter(r: Request, size: u64, submitted: u64, min: u64, available: u64, clock: u32, shifts: RingOffsets)
+    -> RingWait needs { Linux } fails { std.os.Errno } {
+    let w = RingWait { request: Request { fd: r.fd, id: r.id, tid: r.tid, nr: r.nr, a: r.a, b: submitted, c: min } }
+    if (r.d & 8) == 0 { return w }
+    if size != 24 { fail std.os.Errno { code: 22 } }
+    let arg = r.input(r.e, 24)?
+    if std.bytes.load_u64_le(arg, 0) != 0 { fail std.os.Errno { code: 95 } }
+    if available >= min { return w }
+    w.clock = clock
+    let us = std.bytes.load_u32_le(arg, 12).to_u64()
+    let ptr = std.bytes.load_u64_le(arg, 16)
+    if us == 0 && ptr == 0 { return w }
+    let now = ring_clock_now(clock)?
+    if us != 0 { w.first = now + us * 1000 }
+    if ptr != 0 {
+        let ns = ring_duration(r, ptr)?
+        w.deadline = if (r.d & 32) == 0 { now + ns } else { std.num.max(1, shifts.host(clock, ns)) }
+    }
+    w
+}
+
+// A minimum timeout releases a partial batch. An empty queue can
+// continue waiting up to the general timeout, if one was supplied.
+fn RingWait.expired(mut w: RingWait, available: u64, now: u64) -> bool {
+    if w.first != 0 {
+        if now < w.first { return false }
+        w.first = 0
+        if available > 0 || w.deadline == 0 { return true }
+    }
+    w.deadline != 0 && now >= w.deadline
+}
+
+fn ring_wake(mut q: IoRing, available: u64) needs { Linux } fails { std.os.Errno } {
+    if q.wait.is_empty() { return }
+    let times = RingTimes {}
+    let i = q.wait.len()
+    while i > 0 {
+        i = i - 1
+        let r = q.wait[i].request
+        let now = if available < r.c && q.wait[i].next() != 0 { times.sample(q.wait[i].clock)? } else { 0 }
+        if available > q.capacity { r.respond(0, 22) }
+        else if available >= r.c || q.wait[i].expired(available, now) {
+            r.respond(r.b, if r.b == 0 && available == 0 { 62 } else { 0 })
+        } else if r.valid() { continue }
+        let _ = q.wait.swap_remove(i) ?? { continue }
+    }
+}
+
+struct RingTimer {
+    tag: u64
+    deadline: u64
+    clock: u32 = 1
+    absolute: bool = false
+    link: Option<LinkDeadline> = .None
+    count: u64
+    periodic: bool = false
+    interval: u64 = 0
+    skip_success: bool = false
+    etime_success: bool = false
+}
+
+fn deferred_op(op: u8) -> bool {
+    op == 6 || op == 7 || op == 11 || op == 12 || op == 14 || op == 49
+}
+
+// The only cursor sampled from userspace here is the consumer's head.
+// Even an invalid head on an asynchronous completion must not direct
+// writes outside the ring or leave a perpetually ready descriptor armed.
+fn ring_cqe(mut q: IoRing, head: u64, tag: u64, result: u64, flags: u32)
+    -> bool needs { Linux } fails { std.os.Errno } {
+    if ring_distance(q.tail, head) >= q.capacity {
+        q.overflow = (q.overflow + 1) & 0xffffffff
+        ring_counter(q.file, 80, q.overflow)?
+        return false
+    }
+    let cqe = std.bytes.Bytes.new()
+    cqe.push_u64_le(tag)
+    cqe.push_u32_le((result & 0xffffffff).to_u32())
+    cqe.push_u32_le(flags)
+    let size = cqe_size(q.setup)
+    if size == 32 { cqe.resize(size, 0) }
+    ring_store(q.file, CQE_BASE + (q.tail % q.capacity) * size, cqe)?
+    q.tail = (q.tail + 1) & 0xffffffff
+    ring_counter(q.file, q.cq_tail(), q.tail)?
+    true
+}
+
+fn ring_publish(mut q: IoRing, head: u64, tag: u64, result: u64, counted: bool)
+    needs { Linux } fails { std.os.Errno } {
+    if !ring_cqe(mut q, head, tag, result, 0)? || !counted { return }
+    count_completion(mut q, head)?
+}
+
+fn count_completion(mut q: IoRing, head: u64) needs { Linux } fails { std.os.Errno } {
+    let n = q.timers.len()
+    while n > 0 {
+        n = n - 1
+        if q.timers[n].periodic || q.timers[n].count == 0 { continue }
+        q.timers[n].count = q.timers[n].count - 1
+        if q.timers[n].count == 0 {
+            let timer = q.timers.swap_remove(n) ?? { continue }
+            if !timer.skip_success { ring_publish(mut q, head, timer.tag, 0, false)? }
+            disarm_link(mut q, head, timer.link)?
+        }
+    }
+}
+
+fn ring_notify(mut q: IoRing, header: [u8], previous: u64, channel: i32)
+    needs { Linux } fails { std.os.Errno } {
+    notify_submissions(mut q, header, previous, channel, false)?
+}
+
+fn notify_submissions(mut q: IoRing, header: [u8], previous: u64, channel: i32, worker: bool)
+    needs { Linux } fails { std.os.Errno } {
+    if previous != q.tail && q.counter >= 0 && (worker || !q.async_only) && (std.bytes.load_u32_le(header, 84) & 1) == 0 {
+        signal_counter(channel, q.counter)?
+    }
+    let count = ring_distance(q.tail, std.bytes.load_u32_le(header, 64).to_u64())
+    ring_wake(mut q, count)?
+}
+
+// POLL_UPDATE retains the original open description, even after the
+// submitting process closes its descriptor. Rearm with the new mask.
+fn update_ring_poll(mut q: IoRing, head: u64, tag: u64, next: u64, changes: u32, mask: u32)
+    needs { Linux } fails { std.os.Errno } {
+    let events = (changes & 2) != 0
+    let rename = (changes & 4) != 0
+    if (changes & 7) != changes || changes == 1 || (!events && mask != 0) || (!rename && next != 0) ||
+        mask > 65535 { fail std.os.Errno { code: 22 } }
+    for i in 0..q.polls.len() {
+        if q.polls[i].receive.is_some() || q.polls[i].read_group.is_some() || q.polls[i].event.tag != tag { continue }
+        let p = q.polls[i].clone()
+        if events { p.mask = mask.to_u64() }
+        if rename { p.event.tag = next }
+        if p.edge >= 0 {
+            watch_mask(p.edge, 3, p)?
+            q.polls[i] = p
+            return
+        }
+        let check = [poll_entry(p)]
+        let _ = Linux.poll(mut check, 1, 0)?
+        if (check[0] >> 48) != 0 {
+            let _ = q.polls.swap_remove(i) ?? { fail std.os.Errno { code: 2 } }
+            finish_ring_poll(mut q, head, p, check[0] >> 48, false)?
+        } else { q.polls[i] = p }
+        return
+    }
+    fail std.os.Errno { code: 2 }
+}
+
+fn ring_defer(mut q: IoRing, head: u64, r: Request, files: SyncDomain, data: [u8], room: u64, link: Option<LinkDeadline>, channel: i32)
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    let op = data[0]
+    if op == 49 {
+        arm_read_shot(mut q, r, files, data, room, channel)?
+        return .None
+    }
+    let fixed = (data[1] & 1) != 0
+    let skip = (data[1] & SQ_SKIP_SUCCESS) != 0
+    let allowed = if link.is_some() { 1 | SQ_SKIP_SUCCESS | SQ_LINKS } else { 1 | SQ_SKIP_SUCCESS }
+    if (data[1] & allowed) != data[1] || (fixed && op != 6 && op != 14) ||
+        std.bytes.load_u16_le(data, 2) != 0 || std.bytes.load_u64_le(data, 40) != 0 {
+        fail std.os.Errno { code: 22 }
+    }
+    let fd = std.bytes.load_u32_le(data, 4)
+    let offset = std.bytes.load_u64_le(data, 8)
+    let addr = std.bytes.load_u64_le(data, 16)
+    let len = std.bytes.load_u32_le(data, 24)
+    let flags = std.bytes.load_u32_le(data, 28)
+    let tag = std.bytes.load_u64_le(data, 32)
+    let full = (op == 6 || op == 11) && q.pending() + (if link.is_some() { 2 } else { 1 }) > room
+    if op == 6 {
+        if offset != 0 || addr != 0 || len > 1 || flags > 65535 || (len == 1 && skip) { fail std.os.Errno { code: 22 } }
+        if len == 1 && (fixed || link.is_some()) { fail std.os.Errno { code: 95 } }
+        if fixed {
+            let index = fd.to_u64()
+            if index >= q.fixed.len() || q.fixed[index] < 0 { fail std.os.Errno { code: 9 } }
+            // Only regular memory files can be registered.
+            let check = [q.fixed[index].to_u64() | (flags.to_u64() << 32)]
+            let _ = Linux.poll(mut check, 1, 0)?
+            if (check[0] >> 48) == 0 { fail std.os.Errno { code: 95 } }
+            return .Some(check[0] >> 48)
+        }
+        let request = FileOperation { target: fd, op: 5, address: flags.to_u64(), count: 0, offset: 0 }
+        let event = AioEvent { tag, object: 0, result: 0 }
+        let p = prepare_poll(r, files, request, event, -1, full, .Ring, channel)?
+        if len == 0 && p.event.result != 0 { release_poll(p); return .Some(p.event.result) }
+        errdefer release_poll(p)
+        p.link = arm_link(link)?
+        if len == 1 {
+            p.event.result = 0
+            p.edge = arm_multishot(p, files)?
+        }
+        p.skip_success = skip
+        q.polls.push(p)
+        return .None
+    }
+    if op == 14 {
+        if offset != 0 { fail std.os.Errno { code: 22 } }
+        return .Some(ring_cancel(mut q, r, head, op, addr, flags, len, fd, fixed)?)
+    }
+    if fd != 0xffffffff { fail std.os.Errno { code: 22 } }
+    if op == 7 && len != 0 {
+        update_ring_poll(mut q, head, addr, offset, len, flags)?
+        return .Some(0)
+    }
+    if op == 12 && (flags & 18) != 0 && (flags & 19) == flags && len == 0 {
+        // TIMEOUT_UPDATE reads addr2 before touching the timer. An
+        // updated count-based timeout becomes a pure timer.
+        let duration = ring_duration(r, offset)?
+        // Linux 6.12 copies the timespec if either update bit is set,
+        // then selects removal unless TIMEOUT_UPDATE is present.
+        if (flags & 2) == 0 { return .Some(ring_cancel(mut q, r, head, op, addr, 0, 0, fd, false)?) }
+        if (flags & 16) != 0 {
+            update_link(mut q, addr, duration, (flags & 1) != 0)?
+            return .Some(0)
+        }
+        for timer in mut q.timers {
+            if timer.tag != addr { continue }
+            timer.absolute = (flags & 1) != 0
+            timer.deadline = if timer.absolute { q.offsets.host(timer.clock, duration) }
+                else { ring_clock_now(ring_clock(timer.clock, false))? + duration }
+            timer.count = 0
+            return .Some(0)
+        }
+        fail std.os.Errno { code: 2 }
+    }
+    if op == 11 {
+        // ETIME_SUCCESS can suppress the final CQE with CQE_SKIP_SUCCESS.
+        // MULTISHOT uses off for the repeat count, zero for infinite.
+        if (flags & 109) != flags || (flags & 12) == 12 || (flags & 65) == 65 ||
+            len != 1 || offset > 0xffffffff { fail std.os.Errno { code: 22 } }
+        if full { fail std.os.Errno { code: 11 } }
+        let duration = ring_duration(r, addr)?
+        let periodic = (flags & 64) != 0
+        let clock = timeout_clock(flags)
+        let absolute = (flags & 1) != 0
+        let deadline = if absolute { q.offsets.host(clock, duration) }
+            else { ring_clock_now(ring_clock(clock, false))? + duration }
+        q.timers.push(RingTimer { tag, deadline, clock, absolute, count: offset, periodic, link: arm_link(link)?,
+            skip_success: skip, etime_success: (flags & 32) != 0,
+            interval: if periodic { duration } else { 0 } })
+        return .None
+    }
+    if offset != 0 || len != 0 { fail std.os.Errno { code: 22 } }
+    .Some(ring_cancel(mut q, r, head, op, addr, flags, len, fd, false)?)
+}
+
+fn IoRing.needs_service(q: IoRing) -> bool {
+    !q.polls.is_empty() || !q.timers.is_empty() || !q.wait.is_empty()
+}
+
+fn watch_io_rings(rings: Vec<IoRing>, mut fds: Vec<u64>, timeout: i32) -> i32 needs { Linux } fails { std.os.Errno } {
+    let times = RingTimes {}
+    let limit = if timeout < 0 { 100 } else { std.num.min(timeout, 100) }
+    let active = false
+    for q in rings {
+        if !q.needs_service() { continue }
+        active = true
+        for p in q.polls {
+            // A multishot read can use only a waiting notification from
+            // the creator. Keep its slot aligned without polling a ready
+            // file while there is no authorized destination.
+            if p.read_group.is_some() && read_waiter(q).is_none() { fds.push(0xffffffff) }
+            else { fds.push(poll_entry(p)) }
+            limit = link_limit(p.link, mut times, limit)?
+        }
+        for w in q.wait {
+            let end = w.next()
+            if end != 0 { limit = deadline_ms(end, times.sample(w.clock)?, limit) }
+        }
+        for timer in q.timers {
+            let now = times.sample(ring_clock(timer.clock, timer.absolute))?
+            limit = deadline_ms(timer.deadline, now, limit)
+            limit = link_limit(timer.link, mut times, limit)?
+        }
+    }
+    // A guest can close its last ring handle without another submission.
+    // Check the lifetime lock periodically to release orphaned pipe pins.
+    if !active { return timeout }
+    limit
+}
+
+fn expired_ring_wait(q: IoRing, mut times: RingTimes) -> bool needs { Linux } fails { std.os.Errno } {
+    for p in q.polls {
+        if p.receive is .Some(w) && !w.request.valid() { return true }
+        if p.read_group.is_some() && !live_space(q.creator_maps) { return true }
+        if link_limit(p.link, mut times, -1)? == 0 { return true }
+    }
+    for w in q.wait {
+        let end = w.next()
+        if end != 0 && end <= times.sample(w.clock)? { return true }
+    }
+    for timer in q.timers {
+        if timer.deadline <= times.sample(ring_clock(timer.clock, timer.absolute))? { return true }
+        if link_limit(timer.link, mut times, -1)? == 0 { return true }
+    }
+    false
+}
+
+fn service_io_rings(mut rings: Vec<IoRing>, fds: Vec<u64>, base: u64, channel: i32)
+    needs { Linux } fails { std.os.Errno } {
+    let start = base
+    let expired = false
+    let times = RingTimes {}
+    for q in mut rings {
+        if !q.needs_service() { continue }
+        let at = start
+        start = at + q.polls.len()
+        if (Linux.flock(q.file, 6) ?? -1) == 0 { expired = true; continue }
+        let pending = for i in at..start { if ready(fds[i]) { break true } } else { false }
+        if !pending && !expired_ring_wait(q, mut times)? { continue }
+        let header = ring_load(q.file, 0, CQE_BASE)?
+        let head = std.bytes.load_u32_le(header, 64).to_u64()
+        let previous = q.tail
+        let n = q.polls.len()
+        while n > 0 {
+            n = n - 1
+            let mask = fds[at + n] >> 48
+            if q.polls[n].read_group.is_some() {
+                if !live_space(q.creator_maps) {
+                    let p = q.polls.swap_remove(n) ?? { continue }
+                    finish_ring_poll(mut q, head, p, RING_CANCELED, false)?
+                } else if mask != 0 && read_waiter(q) is .Some(r) {
+                    let budget = 1u64
+                    read_shots(mut q, head, r, n, mut budget)?
+                }
+                continue
+            }
+            if q.polls[n].receive.is_some() {
+                let expired_link = link_limit(q.polls[n].link, mut times, -1)? == 0
+                if mask == 0 && !expired_link && q.polls[n].live_receive() { continue }
+                let p = q.polls.swap_remove(n) ?? { continue }
+                if mask == 0 {
+                    finish_ring_poll(mut q, head, p, RING_CANCELED, expired_link)?
+                    continue
+                }
+                let input = p.receive.clone() ?? { release_poll(p); continue }
+                let result = resume_receive(mut q, mut input, p.fd, mask, p.tcp_closer >= 0) ?? {
+                    p.receive = .Some(input)
+                    if expired_link { finish_ring_poll(mut q, head, p, RING_CANCELED, true)? }
+                    else { q.polls.push(p) }
+                    continue
+                }
+                release_poll(p)
+                if ring_cqe(mut q, head, p.event.tag, result.value, result.flags)? { count_completion(mut q, head)? }
+                disarm_link(mut q, head, p.link)?
+                continue
+            }
+            if q.polls[n].edge >= 0 {
+                if mask != 0 { publish_edge(mut q, head, n)? }
+                continue
+            }
+            if mask == 0 && link_limit(q.polls[n].link, mut times, -1)? != 0 { continue }
+            let p = q.polls.swap_remove(n) ?? { continue }
+            finish_ring_poll(mut q, head, p, if mask == 0 { RING_CANCELED } else { mask }, mask == 0)?
+        }
+        n = q.timers.len()
+        while n > 0 {
+            n = n - 1
+            let timer = q.timers[n]
+            let now = times.sample(ring_clock(timer.clock, timer.absolute))?
+            if timer.deadline > now {
+                if link_limit(timer.link, mut times, -1)? == 0 {
+                    let _ = q.timers.swap_remove(n) ?? { continue }
+                    expire_link(mut q, head, timer.link)?
+                    ring_publish(mut q, head, timer.tag, RING_CANCELED, false)?
+                }
+                continue
+            }
+            let more = timer.periodic && timer.count != 1
+            // IORING_CQE_F_MORE advertises another expiration. Produce
+            // at most one per pass. A full CQ ends the timer so even a
+            // zero-period request cannot keep the supervisor spinning.
+            let posted = (more || !timer.skip_success || !timer.etime_success) &&
+                ring_cqe(mut q, head, timer.tag, 0x100000000 - 62, if more { 2 } else { 0 })?
+            if more && posted {
+                if timer.count > 0 { q.timers[n].count = timer.count - 1 }
+                q.timers[n].absolute = false
+                q.timers[n].deadline = times.sample(ring_clock(timer.clock, false))? + timer.interval
+            } else {
+                let _ = q.timers.swap_remove(n) ?? { continue }
+                disarm_link(mut q, head, timer.link)?
+            }
+        }
+        ring_notify(mut q, header, previous, channel)?
+    }
+    if expired { reap_io_rings(mut rings) }
+}
+
+test "minimum waiting period releases partial completions or arms remaining timeout" {
+    let r = Request { fd: -1, tid: 1, id: 1, nr: 426, a: 0, b: 0, c: 2 }
+    let w = RingWait { request: r, first: 10, deadline: 100 }
+    assert w.next() == 10 && !w.expired(1, 9)
+    assert !w.expired(0, 10) && w.next() == 100
+    assert !w.expired(0, 99) && w.expired(0, 100)
+    w.first = 20
+    assert w.expired(1, 20)
+    w.first = 200
+    assert !w.expired(0, 100) && w.expired(0, 200)
+    w.deadline = 0
+    assert w.next() == 0 && !w.expired(0, 300)
+}

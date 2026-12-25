@@ -1,0 +1,136 @@
+namespace bvisor
+
+// The 16 Linux/amd64 RLIMIT slots belong to the thread group. Keep the
+// soft and hard values separately, including the full RLIM_INFINITY.
+@derive(std.Json, Copy)
+struct SavedLimit { soft: u64, hard: u64 }
+
+const LIMIT_COUNT: u64 = 16
+
+priv fn task_limit(pid: i32, id: u64) -> SavedLimit needs { Linux } fails { std.os.Errno } {
+    let values: [u64; 2] = [0, 0]
+    let _ = Linux.read_limit(302, pid.to_i64(), id.to_i64(), 0, mut values)?
+    SavedLimit { soft: values[0], hard: values[1] }
+}
+
+fn capture_limits(t: Task) -> Vec<SavedLimit> needs { Linux } fails { Error, std.os.Errno } {
+    ensure(t.pid > 0 && host_pidfd(t.pidfd)? == t.pid && !readable(t.pidfd, 0), "missing resource limit owner")?
+    let limits = Vec.with_capacity<SavedLimit>(LIMIT_COUNT)
+    for i in 0..LIMIT_COUNT { limits.push(task_limit(t.pid, i)?) }
+    validate_limits(limits, true)?
+    limits
+}
+
+fn validate_limits(limits: Vec<SavedLimit>, present: bool) fails { Error } {
+    ensure(limits.len() == (if present { LIMIT_COUNT } else { 0 }), "invalid saved resource limit count")?
+    for item in limits {
+        ensure(item.soft <= item.hard, "invalid saved resource limit pair")?
+    }
+}
+
+// Record the effective kernel mask, before the optional quota-based
+// CPU count adjustment. CPU IDs are bit positions, even on sparse sets.
+fn capture_affinity(pid: i32) -> Vec<u8> needs { Linux } fails { Error, std.os.Errno } {
+    let active = read_mask(pid)?
+    let n = active.len()
+    while n > 0 && active.byte(n - 1) == 0 { n = n - 1 }
+    let mask = Vec.with_capacity<u8>(n)
+    for i in 0..n { mask.push(active.byte(i)) }
+    validate_affinity(mask, true)?
+    mask
+}
+
+fn validate_affinity(mask: Vec<u8>, present: bool) fails { Error } {
+    if !present { ensure(mask.is_empty(), "unexpected saved affinity")?; return }
+    ensure(!mask.is_empty() && mask.len() <= 4096 && mask[mask.len() - 1] != 0, "invalid saved affinity")?
+}
+
+priv fn prepare_affinity(mut active: std.bytes.Bytes, mask: Vec<u8>) -> bool fails { Error } {
+    validate_affinity(mask, true)?
+    ensure(mask.len() <= active.len(), "saved CPU unavailable")?
+    let changed = false
+    for i in 0..active.len() {
+        let goal = if i < mask.len() { mask[i] } else { 0u8 }
+        let current = active.byte(i)
+        ensure((current & goal) == goal, "saved CPU outside launch affinity")?
+        if current != goal { active.set(i, goal); changed = true }
+    }
+    changed
+}
+
+priv fn apply_affinity(pid: i32, mask: Vec<u8>) needs { Linux } fails { Error, std.os.Errno } {
+    let active = read_mask(pid)?
+    if !prepare_affinity(mut active, mask)? { return }
+    let n = active.len()
+    let _ = Linux.affinity(203, pid.to_i64(), n, mut active.slice_mut(0, n))?
+    // Linux can silently intersect the request with another cpuset.
+    let current = read_mask(pid)?
+    ensure(!prepare_affinity(mut current, mask)?, "cannot restore CPU affinity")?
+}
+
+// PIDs come exclusively from the supervisor's traced child and its fork
+// events. All tasks are still stopped. Use the new guest's existing hard
+// bounds as ceilings. A reduced descriptor or address space limit takes
+// effect only after the loader has released its staging resources.
+priv fn apply_task_limits(pid: i32, limits: Vec<SavedLimit>, mask: Vec<u8>, native: Option<NativeSchedule>)
+    needs { Linux } fails { Error, std.os.Errno } {
+    ensure(pid > 0, "missing restored limit owner")?
+    let task = Linux.pidfd(434, pid.to_i64(), 128)?.to_i32()
+    defer close(task)
+    ensure(host_pidfd(task)? == pid && !readable(task, 0), "lost restored limit owner")?
+    apply_affinity(pid, mask)?
+    if native is .Some(saved) { restore_schedule(pid, saved)? }
+    if limits.is_empty() { return } // Worker threads share the leader's limits.
+    validate_limits(limits, true)?
+    for i in 0..LIMIT_COUNT {
+        let saved = limits[i]
+        let active = task_limit(pid, i)?
+        ensure(saved.hard <= active.hard, "restored hard resource limit exceeds launch limit")?
+        if saved.soft == active.soft && saved.hard == active.hard { continue }
+        let _ = Linux.set_task_limit(302, pid.to_i64(), i.to_i64(), [saved.soft, saved.hard], 0)?
+        let current = task_limit(pid, i)?
+        ensure(current.soft == saved.soft && current.hard == saved.hard, "cannot restore resource limits")?
+    }
+}
+
+fn resume_limits(t: Task, task: TaskImage, children: Vec<i32>) needs { Linux } fails { Error, std.os.Errno } {
+    if task.limits.is_empty() { return }
+    let offset = task.workers.len()
+    ensure(offset + task.forks.len() == children.len(), "missing task limit owner")?
+    for i in 0..task.forks.len() {
+        let fork = task.forks[i]
+        apply_task_limits(children[offset + i], fork.limits, fork.process.affinity, fork.process.native_schedule)?
+    }
+    for i in 0..offset {
+        let worker = task.workers[i]
+        apply_task_limits(children[i], [], worker.affinity, worker.native_schedule)?
+    }
+    apply_task_limits(t.pid, task.limits, task.affinity, task.native_schedule)?
+}
+
+test "saved affinity can only narrow a launch mask" {
+    let active = std.bytes.Bytes.zeroed(8)
+    active.set(0, 5)
+    active.set(3, 0x80)
+    assert !prepare_affinity(mut active, [5, 0, 0, 0x80])?
+    assert prepare_affinity(mut active, [1])?
+    assert active.byte(0) == 1 && active.byte(3) == 0
+    assert (try prepare_affinity(mut active, [2])).is_err()
+    assert (try validate_affinity([0, 0], true)).is_err()
+    assert (try validate_affinity([1, 0], true)).is_err()
+    assert (try validate_affinity([], true)).is_err()
+    assert (try validate_affinity([1], false)).is_err()
+}
+
+test "resource limit images require complete pairs including 64-bit infinity" {
+    let limits = Vec.new<SavedLimit>()
+    validate_limits(limits, false)?
+    assert (try validate_limits(limits, true)).is_err()
+    for i in 0..LIMIT_COUNT { limits.push(SavedLimit { soft: i, hard: 0xffffffffffffffff }) }
+    let decoded = std.json.decode<Vec<SavedLimit>>(std.json.encode(limits))?
+    validate_limits(decoded, true)?
+    assert decoded[15].hard == 0xffffffffffffffff
+    assert (try validate_limits(limits, false)).is_err()
+    limits[2].hard = 1
+    assert (try validate_limits(limits, true)).is_err()
+}

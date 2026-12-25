@@ -1,0 +1,319 @@
+namespace bvisor
+
+// Clone3 and selected scalar calls trigger syscall entry stops. Linux
+// reports exec and creation events so descendants inherit the policy.
+// TRACESYSGOOD | TRACEFORK | TRACEVFORK | TRACECLONE | TRACEEXEC | TRACESECCOMP
+const PLATFORM_OPTIONS: u64 = EXITKILL | 0x9f
+
+struct PendingClone {
+    original: std.bytes.Bytes
+    tid_output: u64
+}
+
+struct CloneTracer {
+    backend: TrapPlatform = .Notify
+    // An unaccepted server half has no fd for SO_PEERCRED. A complete
+    // creation history can still establish that only PID 1 could have
+    // initiated the connection. Any child or exec job ends that proof.
+    only_init: bool = false
+    indices: RingIndex = RingIndex {}
+    siglog: ForkLog = ForkLog {}
+    window: InitMemory = InitMemory {}
+    grants: UtsGrants = UtsGrants {}
+    more: bool = false
+    pausing: bool = false
+    held: Map<i32, u32> = Map.new<i32, u32>()
+    reaped: Map<i32, i32> = Map.new<i32, i32>()
+    newborn: Map<i32, std.bytes.Bytes> = Map.new<i32, std.bytes.Bytes>()
+    early: Map<i32, u32> = Map.new<i32, u32>()
+    active: Map<i32, bool> = Map.new<i32, bool>()
+    listening: Map<i32, bool> = Map.new<i32, bool>()
+    signals: i32 = -1
+    mask: Vec<u64> = []
+    calls: Map<i32, PendingClone> = Map.new<i32, PendingClone>()
+}
+
+fn start_tracer(backend: TrapPlatform) -> CloneTracer needs { Linux } fails { std.os.Errno } {
+    if !backend.traced() { return CloneTracer {} }
+    let mask: Vec<u64> = [65536, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let previous = mask.clone()
+    let _ = Linux.save_sigmask(0, mask, mut previous)?
+    CloneTracer { backend, signals: Linux.signalfd(-1, mask, CLOEXEC | 0x800)?, mask: previous, window: InitMemory { traced: true },
+        indices: RingIndex { enabled: true }, only_init: true }
+}
+
+fn trace_launch(pid: i32, pin: i32) needs { Linux } fails { Error, std.os.Errno } {
+    ensure(pid > 0 && host_pidfd(pin)? == pid && !readable(pin, 0), "lost ptrace launch owner")?
+    let _ = Linux.trace(101, SEIZE, pid.to_i64(), 0, PLATFORM_OPTIONS)?
+}
+
+priv fn platform_regs(pid: i32) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    let data = std.bytes.Bytes.zeroed(REG_SIZE)
+    let _ = Linux.trace_buf(101, 12, pid.to_i64(), 0, mut data.slice_mut(0, REG_SIZE))?
+    data
+}
+
+priv fn platform_set(pid: i32, mut regs: std.bytes.Bytes) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.trace_buf(101, 13, pid.to_i64(), 0, mut regs.slice_mut(0, REG_SIZE))?
+}
+
+// Never resume a filtered call until the original request has been
+// explicitly skipped or replaced. The stop must match both the filter's
+// event data and the syscall number in the saved register set.
+priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32)
+    needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    let pid = tid.to_i64()
+    let event = [0u64]
+    let _ = Linux.trace_vec(101, 0x4201, pid, 0, mut event)?
+    let regs = platform_regs(tid)?
+    ensure(event[0] <= 0xffff && std.bytes.load_u64_le(regs, 120) == event[0] &&
+        !tracer.calls.contains(tid), "unexpected ptrace filter stop")?
+    if event[0] != 435 {
+        let nr = event[0].to_u32()
+        ensure(tracer.backend.scalar(nr), "unexpected scalar syscall stop")?
+        let result = scalar_result(mut kernel, tid, nr, regs)
+        regs.put_u64_le(120, 0xffffffffffffffff)
+        regs.put_u64_le(80, if result.1 == 0 { result.0 } else { 0xffffffffffffffff - result.1.to_u64() + 1 })
+        platform_set(tid, mut regs)?
+        let _ = Linux.trace(101, 7, pid, 0, 0)?
+        return
+    }
+    let op = try { copy_clone_args(tid, std.bytes.load_u64_le(regs, 112), std.bytes.load_u64_le(regs, 104))? } catch {
+        std.os.Errno { code } => {
+            regs.put_u64_le(120, 0xffffffffffffffff)
+            regs.put_u64_le(80, 0xffffffffffffffff - code.to_u64() + 1)
+            platform_set(tid, mut regs)?
+            let _ = Linux.trace(101, 7, pid, 0, 0)?
+            return
+        },
+    }
+    tracer.calls.insert(tid, PendingClone { original: regs.clone(), tid_output: op.tid_output })
+    regs.put_u64_le(120, 56)
+    regs.put_u64_le(112, op.flags)
+    regs.put_u64_le(104, op.stack)
+    regs.put_u64_le(96, op.parent)
+    regs.put_u64_le(56, op.child)
+    regs.put_u64_le(72, op.tls)
+    platform_set(tid, mut regs)?
+    let _ = Linux.trace(101, 24, pid, 0, 0)?
+}
+
+// Restore orig_rax along with the five arguments. A signal may cause
+// Linux to restart creation after a -ERESTARTNOINTR exit. The restart
+// must go through clone3 translation again with the original arguments.
+// Keep Linux's return value, child stack and FS base.
+priv fn finish_clone(pid: i32, original: [u8]) needs { Linux } fails { Error, std.os.Errno } {
+    let regs = platform_regs(pid)?
+    ensure(std.bytes.load_u64_le(regs, 128) == std.bytes.load_u64_le(original, 128), "unexpected clone return site")?
+    for off in [120u64, 112u64, 104u64, 96u64, 56u64, 72u64] {
+        regs.put_u64_le(off, std.bytes.load_u64_le(original, off))
+    }
+    platform_set(pid, mut regs)?
+}
+
+priv fn trace_event_id(pid: i32) -> i32 needs { Linux } fails { Error, std.os.Errno } {
+    let event = [0u64]
+    let _ = Linux.trace_vec(101, 0x4201, pid.to_i64(), 0, mut event)?
+    ensure(event[0] > 0 && event[0] <= 0x7fffffff, "invalid ptrace event PID")?
+    event[0].to_i32()
+}
+
+priv fn begin_child(mut tracer: CloneTracer, pid: i32, regs: [u8], sig: u32) needs { Linux } fails { Error, std.os.Errno } {
+    ensure(sig == 5 || (sig >= 19 && sig <= 22), "unexpected child stop")?
+    if !regs.is_empty() { finish_clone(pid, regs)? }
+    tracer.active.insert(pid, true)
+    if sig != 5 { tracer.listening.insert(pid, true) }
+    let _ = Linux.trace(101, if sig == 5 { 7 } else { 0x4208 }, pid.to_i64(), 0, 0)?
+}
+
+// The creator is stopped at a kernel creation event. These two host
+// TIDs come only from waitpid and GETEVENTMSG. The filter forbids
+// selecting another PID namespace, so the child's innermost TID is
+// also the value returned in the creator's namespace. As in kernel_clone,
+// an inaccessible parent_tid does not undo successful creation.
+priv fn store_clone_tid(parent: i32, child: i32, address: u64) needs { Linux } fails { Error, std.os.Errno } {
+    if address == 0 || address >= 0x8000000000000000 - 3 { return }
+    let ids = caller_ids(proc_numeric("/proc/$child/status")) ?? {
+        fail Error { message: "missing clone guest identity" }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(ids.1.to_u32())
+    let local = copy_in(out)?
+    defer Linux.free(local)
+    // process_vm_writev checks for a writable destination. Never use
+    // forced ptrace writes or /proc/mem for an invalid guest pointer.
+    try { let _ = Linux.write_init(parent, [local, 4], 1, [address, 4], 1, 0)? } catch {
+        std.os.Errno { code: 14 } => return,
+        _ => ?,
+    }
+}
+
+// The two stops can arrive in either order. Do not block on the child
+// while servicing a parent (in particular, vfork needs the child to run).
+priv fn traced_child(mut tracer: CloneTracer, mut kernel: Kernel, parent: i32, forked: bool) needs { Linux } fails { Error, std.os.Errno } {
+    tracer.only_init = false
+    let pid = trace_event_id(parent)?
+    inherit_policies(mut kernel, parent, pid)?
+    if forked { tracer.siglog.inherit(parent, pid) }
+    if tracer.grants.enabled {
+        let inherited = tracer.grants.of_task(parent)
+        tracer.grants.assign(pid, inherited)
+    }
+    let original = if tracer.calls.get_view(parent) is .Some(call) {
+        if call.tid_output != 0 { store_clone_tid(parent, pid, call.tid_output)? }
+        call.original.clone()
+    } else { std.bytes.Bytes.new() }
+    if tracer.early.remove(pid) is .Some(sig) {
+        begin_child(mut tracer, pid, original, sig)?
+    } else {
+        ensure(!tracer.newborn.contains(pid), "duplicate child event")?
+        tracer.newborn.insert(pid, original)
+    }
+}
+
+priv fn trace_forget(mut tracer: CloneTracer, tid: i32) needs { Linux } {
+    if !tracer.indices.threads.is_empty() || !tracer.indices.issuers.is_empty() { tracer.indices.release(tid) }
+    let _ = tracer.siglog.children.remove(tid)
+    if tracer.siglog.threads.remove(tid) is .Some(log) { log.close_pins() }
+    if tracer.window.owner == tid { tracer.window.invalidate() }
+    if tracer.grants.enabled { tracer.grants.assign(tid, 0) }
+    let _ = tracer.held.remove(tid)
+    let _ = tracer.active.remove(tid)
+    let _ = tracer.calls.remove(tid)
+    let _ = tracer.early.remove(tid)
+    let _ = tracer.newborn.remove(tid)
+    let _ = tracer.listening.remove(tid)
+}
+
+priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, status: u32) needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    let pid = tid.to_i64()
+    let event = status >> 8
+    let sig = status & 255
+    if event == 7 { platform_syscall(mut tracer, mut kernel, tid)?; return }
+    if event == 1 || event == 2 || event == 3 {
+        traced_child(mut tracer, mut kernel, tid, event == 1)?
+    } else if event == 4 {
+        // A non-leader exec assumes its thread group leader's TID.
+        let old = trace_event_id(tid)?
+        exec_policies(mut kernel, old, tid)?
+        let inherited = tracer.grants.of_task(old)
+        let issuer = tracer.indices.issuers.lookup(old) ?? 0
+        trace_forget(mut tracer, old)
+        if old != tid { trace_forget(mut tracer, tid) }
+        if issuer != 0 { tracer.indices.issuers.insert(tid, issuer) }
+        if inherited != 0 { tracer.grants.assign(tid, inherited) }
+        tracer.active.insert(tid, true)
+    } else if event == 0 && sig == 133 {
+        let call = tracer.calls.remove(tid) ?? { fail Error { message: "unexpected syscall stop" } }
+        finish_clone(tid, call.original)?
+    } else if event == 128 {
+        if tracer.newborn.remove(tid) is .Some(original) {
+            begin_child(mut tracer, tid, original, sig)?
+            return
+        }
+        if !tracer.active.contains(tid) {
+            tracer.early.insert(tid, sig)
+            return
+        }
+        if sig >= 19 && sig <= 22 {
+            // A job-control group stop lasts until SIGCONT.
+            tracer.listening.insert(tid, true)
+            let _ = Linux.trace(101, 0x4208, pid, 0, 0)?
+            return
+        }
+        ensure(sig == 5, "unexpected seized stop")?
+        let _ = tracer.listening.remove(tid)
+    } else {
+        ensure(event == 0 && sig >= 1 && sig <= 64, "unknown platform stop")?
+        if !tracer.active.contains(tid) { tracer.active.insert(tid, true) }
+    }
+    let mode = if tracer.calls.contains(tid) { 24i64 } else { 7i64 }
+    let deliver = if event == 0 && sig != 133 { sig.to_u64() } else { 0 }
+    let _ = Linux.trace(101, mode, pid, 0, deliver)?
+}
+
+priv fn trace_dispatch(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, status: u32, init: i32)
+    needs { Linux, std.sys.Clock } {
+    // After de-threading the exec stop is reported under the group
+    // leader's TID, including when a worker did the exec.
+    if (status >> 8) == 4 { detach_ring_memory(mut kernel.io_rings, tid) }
+    try {
+        platform_stop(mut tracer, mut kernel, tid, status)?
+    } catch {
+        std.os.Errno { code: 3 } => return, // SIGKILL raced the stop
+        Error { .. } | std.os.Errno { .. } => {
+            let _ = Linux.signal_fd(424, init.to_i64(), 9, 0, 0) ?? -1
+        },
+    }
+}
+
+// A short-lived syscall stop is not a job-control stop. Hold the
+// actual events, including a competing signal or seccomp stop, until
+// thaw. A newborn cannot enter userspace before begin_child runs.
+fn trace_pause(mut tracer: CloneTracer, tasks: Vec<Task>) needs { Linux } fails { std.os.Errno } {
+    tracer.pausing = true
+    for task in tasks {
+        if !tracer.active.contains(task.pid) && !tracer.reaped.contains(task.runner) {
+            tracer.active.insert(task.pid, true)
+        }
+    }
+    for tid in tracer.active.keys_view() {
+        if tracer.listening.contains(tid) { continue }
+        try { let _ = Linux.trace(101, INTERRUPT, tid.to_i64(), 0, 0)? } catch {
+            std.os.Errno { code: 3 } => continue,
+            _ => ?,
+        }
+    }
+}
+
+fn trace_frozen(tracer: CloneTracer) -> bool {
+    for tid in tracer.active.keys_view() {
+        if !tracer.held.contains(tid) && !tracer.listening.contains(tid) { return false }
+    }
+    !tracer.more
+}
+
+fn trace_thaw(mut tracer: CloneTracer, mut kernel: Kernel, init: i32) needs { Linux, std.sys.Clock } {
+    tracer.pausing = false
+    let events = std.mem.replace(mut tracer.held, Map.new<i32, u32>())
+    for tid in events.keys_view() {
+        let status = events.lookup(tid) ?? { continue }
+        trace_dispatch(mut tracer, mut kernel, tid, status, init)
+    }
+}
+
+// __WALL includes automatically attached threads. Without WUNTRACED
+// only a ptraced task can produce a stop. The supervisor never attaches
+// to a PID supplied by the controller or the guest. Save direct exit
+// statuses for the pidfd path, and release descendant exits promptly
+// so their guest parents can wait for them.
+fn service_tracer(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Task>)
+    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let info = std.bytes.Bytes.zeroed(128)
+    let _ = Linux.read(tracer.signals, mut info.slice_mut(0, 128)) ?? -1
+    tracer.more = false
+    let status = [0i32]
+    for _ in 0..128 {
+        let tid = try { Linux.wait(-1, mut status, 0x40000001)? } catch {
+            std.os.Errno { code: 10 } => return,
+            std.os.Errno { code: 4 } => continue,
+            _ => ?,
+        }
+        if tid == 0 { return }
+        if (status[0] & 255) != 127 {
+            detach_ring_memory(mut kernel.io_rings, tid)
+            forget_policies(mut kernel, tid)
+            trace_forget(mut tracer, tid)
+            for t in tasks {
+                if t.runner == tid { tracer.reaped.insert(tid, status[0]); break }
+            }
+            continue
+        }
+        let stop = status[0].to_u32() >> 8
+        if tracer.pausing { tracer.held.insert(tid, stop) }
+        else { trace_dispatch(mut tracer, mut kernel, tid, stop, tasks[0].pidfd) }
+    }
+    // A single SIGCHLD may cover many events. Yield to the other
+    // descriptors between batches without waiting for another signal.
+    tracer.more = true
+}

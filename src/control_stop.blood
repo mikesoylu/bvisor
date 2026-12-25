@@ -1,0 +1,105 @@
+namespace bvisor
+
+// Parse nonnegative durations without floats or a locale dependency.
+// Nanoseconds must fit in the signed interval used by runsc. Walk the
+// fraction backwards so even a long decimal cannot overflow the scale.
+fn control_duration(text: str) -> u64 fails { Error } {
+    if text == "0" || text == "+0" { return 0 }
+    let pos = if text.starts_with("+") { 1u64 } else { 0u64 }
+    let total = 0u64
+    let bound = 9223372036854775807u64
+    ensure(pos < text.len(), "empty duration")?
+    while pos < text.len() {
+        let start = pos
+        while pos < text.len() && text.byte(pos) >= 48 && text.byte(pos) <= 57 { pos = pos + 1 }
+        let integer = if start == pos { 0u64 } else { number(text[start..pos])? }
+        let whole = pos > start
+        let decimal = pos < text.len() && text.byte(pos) == 46
+        if decimal { pos = pos + 1 }
+        let part = pos
+        if decimal {
+            while pos < text.len() && text.byte(pos) >= 48 && text.byte(pos) <= 57 { pos = pos + 1 }
+        }
+        ensure(whole || pos != part, "duration needs a number")?
+        let last = pos
+        // Do not slice across a UTF-8 microsecond unit.
+        let tail = text[pos..text.len()]
+        let scale = if tail.starts_with("ns") { pos = pos + 2; 1u64 }
+            else if tail.starts_with("us") { pos = pos + 2; 1000u64 }
+            else if tail.starts_with("µs") || tail.starts_with("μs") { pos = pos + 3; 1000u64 }
+            else if tail.starts_with("ms") { pos = pos + 2; 1000000u64 }
+            else if tail.starts_with("s") { pos = pos + 1; 1000000000u64 }
+            else if tail.starts_with("m") { pos = pos + 1; 60000000000u64 }
+            else if tail.starts_with("h") { pos = pos + 1; 3600000000000u64 }
+            else { fail Error { message: "unknown or missing duration unit" } }
+        let fraction = 0u64
+        while last > part {
+            last = last - 1
+            fraction = (fraction + (text.byte(last) - 48).to_u64() * scale) / 10
+        }
+        ensure(fraction <= bound - total && integer <= (bound - total - fraction) / scale, "duration too large")?
+        total = total + integer * scale + fraction
+    }
+    total
+}
+
+// A connected Unix client can have a packet queued even though the
+// supervisor observed the init pidfd first. Stop taking connections
+// after one bounded pass over the backlog. Keep the normal admission
+// limit and the original two-second deadline of each accepted client.
+fn drain_control(mut s: Supervisor) needs { Linux, std.sys.Clock, std.sys.Fs } {
+    let start = std.sys.Clock.now()
+    let end = start + std.num.min(s.control_grace, 2000000000)
+    if (Linux.fcntl(s.listener, 4, 0x800) ?? -1) == 0 {
+        while s.pending.len() < 128 {
+            let fd = Linux.accept(s.listener, 0, 0, CLOEXEC | 0x800) ?? { break }
+            s.pending.push((fd, end))
+        }
+    }
+    close(s.listener)
+    s.listener = -1
+    let poll = Vec.new<u64>()
+    while !s.pending.is_empty() {
+        poll.clear()
+        let next = end
+        for conn in s.pending {
+            poll.push(watch(conn.0))
+            next = std.num.min(next, conn.1)
+        }
+        let delay = deadline_ms(next, std.sys.Clock.now(), -1)
+        let count = poll.len()
+        let _ = try { Linux.poll(mut poll, count, delay)? } catch {
+            std.os.Errno { code: 4 } => continue,
+            std.os.Errno { code } => {
+                print(2, "runb: shutdown control poll failed: errno $code\n")
+                break
+            },
+        }
+        let now = std.sys.Clock.now()
+        let i = poll.len()
+        while i > 0 {
+            i = i - 1
+            let events = poll[i] >> 48
+            if events == 0 && now < end && now < s.pending[i].1 { continue }
+            let conn = s.pending.swap_remove(i) ?? { continue }
+            // Dispatch still checks credentials and closes passed fds.
+            if (events & 1) != 0 { dispatch(mut s, conn.0) }
+            else { close(conn.0) }
+        }
+    }
+    for conn in s.pending { close(conn.0) }
+    s.pending.clear()
+}
+
+test "control shutdown durations are exact nonnegative nanosecond intervals" {
+    assert control_duration("0")? == 0
+    assert control_duration("+1m2.75s")? == 62750000000
+    assert control_duration("1h.1s2ms3us4ns")? == 3600102003004
+    assert control_duration("0.001µs1.0009μs")? == 1001
+    assert control_duration("0.000000000999999999999s")? == 0
+    assert control_duration("9223372036.854775807s")? == 9223372036854775807
+    for bad in ["", "+", "1", ".", "ms", ".s", "-1ms", "2x", "10ms1", "1.2.3s",
+        "9223372036.854775808s", "9223372036854775807ns1ns", "18446744073709551616h"] {
+        assert (try control_duration(bad)).is_err()
+    }
+}

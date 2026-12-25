@@ -1,0 +1,211 @@
+namespace bvisor
+
+@derive(std.Json)
+struct ExecAffinity { initial: str = "", final: str = "" }
+@derive(std.Json)
+struct CpuAffinity {
+    createRuntime: str = ""
+    createContainer: str = ""
+    startContainer: str = ""
+    execRuntime: str = ""
+    execContainer: str = ""
+}
+@derive(std.Json)
+struct IoPriority { class: str, priority: u32 }
+@derive(std.Json)
+struct Scheduler {
+    policy: str
+    nice: i32 = 0
+    priority: u32 = 0
+    flags: Vec<str> = []
+    runtime: u64 = 0
+    deadline: u64 = 0
+    period: u64 = 0
+}
+@derive(std.Json, Copy)
+struct TimeOffset { secs: i64 = 0, nanosecs: u32 = 0 }
+
+fn validate_offsets(p: Platform) fails { Error } {
+    ensure(p.private_time || p.timeOffsets.len() == 0, "linux.timeOffsets requires the time namespace")?
+    for clock in p.timeOffsets.keys_view() {
+        ensure(clock == "monotonic" || clock == "boottime", "unsupported time namespace clock")?
+        if p.timeOffsets.lookup(clock) is .Some(offset) {
+            ensure(offset.nanosecs < 1000000000, "invalid time offset in nanoseconds")?
+        }
+    }
+}
+
+// The supervisor stays on the original clock for its own timers. Write
+// offsets before the first child is created in the time namespace.
+fn time_namespace(p: Platform) needs { Linux } fails { std.os.Errno } {
+    if !p.private_time { return }
+    let _ = Linux.unshare(0x80)?
+    for name in p.timeOffsets.keys_view() {
+        if p.timeOffsets.lookup(name) is .Some(offset) {
+            write_file("/proc/self/timens_offsets", "$name ${offset.secs} ${offset.nanosecs}\n")?
+        }
+    }
+}
+
+fn cpu_list(text: str) -> std.bytes.Bytes fails { Error } {
+    let mask = std.bytes.Bytes.zeroed(4096)
+    ensure(text.len() <= 4096, "CPU list too long")?
+    ensure(!text.is_empty() && !text.ends_with(","), "expected CPU IDs or ranges")?
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        ensure((b >= 48 && b <= 57) || b == 44 || b == 45, "expected decimal CPU IDs or ranges")?
+    }
+    for item in text.split(",") {
+        let pair = item.split("-")
+        ensure(!item.is_empty() && !item.ends_with("-") && pair.len() <= 2, "expected CPU IDs or ranges")?
+        let start = number(pair[0])?
+        let end = if pair.len() == 1 { start } else { number(pair[1])? }
+        ensure(start <= end && end < mask.len() * 8, "invalid CPU range")?
+        let first = start / 8
+        let last = end / 8
+        for index in first..last + 1 {
+            let bits = 255u8
+            if index == first { bits = bits << (start % 8).to_u8() }
+            if index == last { bits = bits & (255u8 >> (7 - end % 8).to_u8()) }
+            mask.set(index, mask.byte(index) | bits)
+        }
+    }
+    mask
+}
+
+// All lifecycle changes apply to the calling launcher only. The kernel
+// intersects even the explicit reset with the current cgroup's cpuset.
+fn set_self_cpus(mut mask: std.bytes.Bytes) needs { Linux } fails { std.os.Errno } {
+    let n = mask.len()
+    if n != 0 { let _ = Linux.affinity(203, 0, n, mut mask.slice_mut(0, n))? }
+}
+
+fn stage_affinity(text: str) needs { Linux } fails { Error, std.os.Errno } {
+    if text.is_empty() { return }
+    let mask = if text == "all" {
+        let all = std.bytes.Bytes.new()
+        all.resize(4096, 255)
+        all
+    } else { cpu_list(text)? }
+    set_self_cpus(mut mask)?
+}
+
+fn exec_affinity(p: Process, before: bool) needs { Linux } fails { Error, std.os.Errno } {
+    if p.cpuAffinity is .Some(cpu) {
+        if before { stage_affinity(cpu.execRuntime)? } else { stage_affinity(cpu.execContainer)? }
+    } else if p.execCPUAffinity is .Some(cpu) {
+        if before { stage_affinity(cpu.initial)? } else { stage_affinity(cpu.final)? }
+    }
+}
+
+priv fn validate_stage(text: str) fails { Error } {
+    if !text.is_empty() && text != "all" { let _ = cpu_list(text)? }
+}
+
+fn start_affinity(p: Process) needs { Linux } fails { Error, std.os.Errno } {
+    if p.cpuAffinity is .Some(cpu) { stage_affinity(cpu.startContainer)? }
+}
+
+fn io_level(io: IoPriority) -> i64 fails { Error } {
+    let class = match io.class {
+        "IOPRIO_CLASS_RT" => 1i64,
+        "IOPRIO_CLASS_BE" => 2i64,
+        "IOPRIO_CLASS_IDLE" => 3i64,
+        _ => fail Error { message: "unsupported I/O scheduling class" },
+    }
+    ensure(io.priority < 8, "invalid I/O scheduling priority")?
+    class * 8192 + io.priority.to_i64()
+}
+
+fn schedule_attr(s: Scheduler) -> std.bytes.Bytes fails { Error } {
+    let policy = match s.policy {
+        "SCHED_OTHER" => 0u32, "SCHED_FIFO" => 1u32, "SCHED_RR" => 2u32,
+        "SCHED_BATCH" => 3u32, "SCHED_IDLE" => 5u32, "SCHED_DEADLINE" => 6u32,
+        _ => fail Error { message: "unsupported scheduling policy: ${s.policy}" },
+    }
+    ensure(s.nice >= -20 && s.nice < 20, "invalid nice value")?
+    if policy == 1 || policy == 2 {
+        ensure(s.priority > 0 && s.priority < 100, "invalid realtime priority")?
+    } else { ensure(s.priority == 0, "priority requires SCHED_FIFO or SCHED_RR")? }
+    let flags = 0u64
+    for name in s.flags {
+        let bit = match name {
+            "SCHED_FLAG_RESET_ON_FORK" => 1u64, "SCHED_FLAG_RECLAIM" => 2u64,
+            "SCHED_FLAG_DL_OVERRUN" => 4u64, "SCHED_FLAG_KEEP_POLICY" => 8u64,
+            "SCHED_FLAG_KEEP_PARAMS" => 16u64,
+            "SCHED_FLAG_UTIL_CLAMP_MIN" => 32u64, "SCHED_FLAG_UTIL_CLAMP_MAX" => 64u64,
+            _ => fail Error { message: "unsupported scheduler flag: $name" },
+        }
+        flags = flags | bit
+    }
+    // Linux requires sched_attr v1 for utilization clamps. OCI names
+    // the flags without specifying numeric values. Use the zero defaults
+    // for requested bounds only and retain v0 for older configurations.
+    let size = if (flags & 96) != 0 { 56u64 } else { 48u64 }
+    let attr = std.bytes.Bytes.zeroed(size)
+    attr.put_u32_le(0, size.to_u32())
+    attr.put_u32_le(4, policy)
+    attr.put_u64_le(8, flags)
+    let nice = if s.nice < 0 { (4294967296i64 + s.nice.to_i64()).to_u32() } else { s.nice.to_u32() }
+    attr.put_u32_le(16, nice)
+    attr.put_u32_le(20, s.priority)
+    attr.put_u64_le(24, s.runtime)
+    attr.put_u64_le(32, s.deadline)
+    attr.put_u64_le(40, s.period)
+    attr
+}
+
+fn validate_schedule(p: Process) fails { Error } {
+    if p.oomScoreAdj is .Some(n) { ensure(n >= -1000 && n <= 1000, "invalid oomScoreAdj")? }
+    if p.scheduler is .Some(s) { let _ = schedule_attr(s)? }
+    if p.ioPriority is .Some(io) { let _ = io_level(io)? }
+    if p.cpuAffinity is .Some(cpu) {
+        validate_stage(cpu.createRuntime)?
+        validate_stage(cpu.createContainer)?
+        validate_stage(cpu.startContainer)?
+        validate_stage(cpu.execRuntime)?
+        validate_stage(cpu.execContainer)?
+    } else if p.execCPUAffinity is .Some(cpu) {
+        if !cpu.initial.is_empty() { let _ = cpu_list(cpu.initial)? }
+        if !cpu.final.is_empty() { let _ = cpu_list(cpu.final)? }
+    }
+}
+
+fn apply_schedule(p: Process) needs { Linux } fails { std.os.Errno, Error } {
+    if p.oomScoreAdj is .Some(n) { write_file("/proc/self/oom_score_adj", "$n")? }
+    if p.ioPriority is .Some(io) { let _ = Linux.task_priority(251, 1, 0, io_level(io)?)? }
+    if p.scheduler is .Some(s) { let _ = Linux.schedule(314, 0, schedule_attr(s)?, 0)? }
+}
+
+test "CPU list and Linux scheduler attribute encoding" {
+    let mask = cpu_list("0,2-4,5,17")?
+    assert cpu_ranges(limit_mask(mut mask, 0)) == "0,2-5,17"
+    for invalid in ["", "10-8", "8-", "32768", "0,,4", "0-1-2", "2,", ",2", "all", "+1", "1- 2"] {
+        let value = try cpu_list(invalid)
+        assert value.is_err()
+    }
+    let a = schedule_attr(Scheduler { policy: "SCHED_BATCH", nice: -1, flags: ["SCHED_FLAG_RESET_ON_FORK"] })?
+    assert std.bytes.load_u32_le(a, 4) == 3 && std.bytes.load_u32_le(a, 16) == 0xffffffff
+    assert std.bytes.load_u64_le(a, 8) == 1
+    assert io_level(IoPriority { class: "IOPRIO_CLASS_BE", priority: 3 })? == 16387
+}
+
+test "sparse, overlapping and full-byte CPU masks" {
+    let mask = cpu_list("2-17,16-22,30,29,26-28,32767")?
+    assert mask.byte(0) == 252 && mask.byte(1) == 255 && mask.byte(2) == 127
+    assert mask.byte(3) == 124 && mask.byte(4095) == 128
+    let all = cpu_list("0-32767")?
+    for i in 0..4096 { assert all.byte(i) == 255 }
+}
+
+test "scheduler flags select the Linux utilization clamp ABI" {
+    let s = Scheduler { policy: "SCHED_OTHER" }
+    assert schedule_attr(s)?.len() == 48
+    for flag in ["SCHED_FLAG_UTIL_CLAMP_MIN", "SCHED_FLAG_UTIL_CLAMP_MAX"] {
+        s.flags.push(flag.clone())
+        let attr = schedule_attr(s)?
+        assert attr.len() == 56 && std.bytes.load_u32_le(attr, 0) == 56
+        assert std.bytes.load_u64_le(attr, 8) == (if s.flags.len() == 1 { 32 } else { 96 })
+        assert std.bytes.load_u64_le(attr, 48) == 0
+    }
+}

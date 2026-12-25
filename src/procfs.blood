@@ -1,0 +1,146 @@
+namespace bvisor
+
+// One unpredictable UUID per sandbox, inherited by members through the
+// authenticated join channel. Guest procfs never needs the host boot ID.
+fn boot_id() -> str needs { Linux } fails { std.os.Errno } {
+    let raw = std.bytes.Bytes.zeroed(16)
+    if Linux.random(mut raw.slice_mut(0, 16), 0)? != 16 { fail std.os.Errno { code: 5 } }
+    raw.set(6, (raw.view_range(6, 7)[0] & 15) | 64)
+    raw.set(8, (raw.view_range(8, 9)[0] & 63) | 128)
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(36)
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push_byte(45) }
+        let b = raw.view_range(i, i + 1)[0]
+        out.push_byte(hex.byte((b >> 4).to_u64()))
+        out.push_byte(hex.byte((b & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+fn proc_stats(k: Kernel) -> str needs { Linux, std.sys.Clock } {
+    let u = Usage {}
+    if !k.group.is_empty() { u.cpu_fields(proc_text("${k.group}/cpu.stat")) }
+    let from_group = u.counters.cpu_total.is_some()
+    let sample = task_sample(k.dir, if from_group { .Stat } else { .StatWithCpu })
+    let ids = k.cpu.ids
+    let n = std.num.max(ids.len(), 1)
+    let ticks = (std.sys.Clock.now() - k.boot) / 10000000
+    let user = if from_group { u.user / 10000000 } else { sample.user_ticks }
+    let system = if from_group { u.system / 10000000 } else { sample.system_ticks }
+    let elapsed = ticks * n
+    let idle = elapsed - std.num.min(user + system, elapsed)
+    let text = "cpu  $user 0 $system $idle 0 0 0 0 0 0\n"
+    // The v2 controller reports only aggregate CPU time. Distribute the
+    // ticks evenly and conserve the total including indivisible ticks.
+    for i in 0..ids.len() {
+        let a = user / n + (if i < user % n { 1u64 } else { 0u64 })
+        let b = system / n + (if i < system % n { 1u64 } else { 0u64 })
+        let c = idle / n + (if i < idle % n { 1u64 } else { 0u64 })
+        text.push("cpu${ids[i]} $a 0 $b $c 0 0 0 0 0 0\n")
+    }
+    // Guest hardware interrupts and a lifetime fork counter are
+    // unavailable. Use the same empty vectors and count as runsc.
+    text.push("intr 0")
+    for _ in 0..16 { text.push(" 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0") }
+    let epoch = Linux.seconds(0) - (ticks / 100).to_i64()
+    text.push("\nctxt ${sample.switches}\nbtime $epoch\nprocesses 0\n")
+    text.push("procs_running ${sample.running}\nprocs_blocked ${sample.blocked}\n")
+    text.push("softirq 0 0 0 0 0 0 0 0 0 0 0\n")
+    text
+}
+
+// All synthetic file names beneath /proc and /sys use lowercase ASCII,
+// digits, underscores and hyphens. Skip reading a caller's directory link
+// for other relative leaves. Earlier components may include "./".
+fn virtual_leaf(path: str) -> bool {
+    let i = path.len()
+    while i > 0 {
+        i = i - 1
+        let b = path.byte(i)
+        if b == 47 { break }
+        if (b < 97 || b > 122) && (b < 48 || b > 57) && b != 95 && b != 45 { return false }
+    }
+    true
+}
+
+// This resolver only recognizes synthetic read-only endpoints. An
+// unrecognized path is left to ordinary guest path lookup. Avoid folding
+// '..' across a symlink, or changing the semantics of trailing slashes.
+fn virtual_path(r: Request, path: str) -> str needs { Linux, std.sys.Fs } {
+    if path.is_empty() || path.ends_with("/") || path.ends_with("/.") || path.contains("..") { return "" }
+    if path.starts_with("/") {
+        if path.starts_with("/proc/") || path.starts_with("/sys/") || path.starts_with("//") || path.starts_with("/./") {
+            if !path.contains("//") && !path.contains("/./") { return path.clone() }
+            return std.path.normalize(path)
+        }
+        return ""
+    }
+    if !virtual_leaf(path) { return "" }
+    let base = virtual_base(r)
+    if base.is_empty() { return "" }
+    let candidate = std.path.normalize("$base/$path")
+    if candidate.starts_with("/proc/") || candidate.starts_with("/sys/") { candidate } else { "" }
+}
+
+fn virtual_base(r: Request) -> str needs { Linux, std.sys.Fs } {
+    if !r.valid() { return "" }
+    let dir = r.a & 0xffffffff
+    let source = if r.nr == 2 || r.nr == 4 || r.nr == 6 || r.nr == 21 || r.nr == 89 || dir == 0xffffff9c { "/proc/${r.tid}/cwd" }
+        else if dir <= 0x7fffffff { "/proc/${r.tid}/fd/$dir" }
+        else { return "" }
+    let base = std.sys.Fs.read_link(source) ?? { return "" }
+    if !base.starts_with("/") || !r.valid() { return "" }
+    base
+}
+
+// A synthetic proc endpoint has no kernel dentry under subset=pid. Only
+// resolve direct descendants of known directories. All other bases,
+// parent traversal and paths outside the synthetic tree stay in Linux.
+fn scoped_proc(path: str, base: str, resolve: u64) -> str {
+    if path.is_empty() || path.ends_with("/") || path.ends_with("/.") || path.contains("..") ||
+        resolve > 63 || (resolve & 24) == 24 { return "" }
+    let absolute = path.starts_with("/")
+    if absolute && (resolve & 8) != 0 { return "" } // BENEATH
+    let root = if absolute && (resolve & 16) == 0 { "/" } else { base.clone() }
+    if root != "/" && root != "/proc" && !proc_directory_name(root) { return "" }
+    // The absolute /proc mount crosses a filesystem boundary. A lookup
+    // relative to the proc root can stay on that mount under NO_XDEV.
+    if root == "/" && (resolve & 1) != 0 { return "" }
+    let candidate = std.path.normalize("$root/$path")
+    if candidate.starts_with("/proc/") { candidate } else { "" }
+}
+
+fn virtual_open_path(r: Request, path: str, resolve: u64) -> str needs { Linux, std.sys.Fs } {
+    if resolve == 0 { return virtual_path(r, path) }
+    if path.starts_with("/") && (resolve & 16) == 0 { return scoped_proc(path, "/", resolve) }
+    scoped_proc(path, virtual_base(r), resolve)
+}
+
+test "relative virtual file lookup filters only the last path component" {
+    for name in ["version", "./version", "proc/sys/kernel/osrelease", "proc/net/icmp6",
+                 "sys/kernel/random/boot_id", "net/if_inet6", "sys/class/net/eth0/statistics/tx_bytes"] {
+        assert virtual_leaf(name)
+    }
+    assert virtual_leaf("sys/fs/aio-max-nr")
+    for name in ["source.cc", "data/archive.tar.gz", "notes-2.txt", "x/README", "hello world"] {
+        assert !virtual_leaf(name)
+    }
+}
+
+test "scoped proc lookups retain the directory boundary and detect mount crossings" {
+    assert scoped_proc("/proc/version", "/tmp", 6) == "/proc/version"
+    assert scoped_proc("/proc/version", "/tmp", 16).is_empty()
+    assert scoped_proc("/version", "/proc", 17) == "/proc/version"
+    assert scoped_proc("sys/./kernel//hostname", "/proc", 15) == "/proc/sys/kernel/hostname"
+    assert scoped_proc("proc/version", "/", 12) == "/proc/version"
+    assert scoped_proc("version", "/sys", 6).is_empty()
+    assert scoped_proc("/proc/version", "/", 9).is_empty()
+    assert scoped_proc("/proc/version", "/", 1).is_empty()
+    assert scoped_proc("proc/version", "/", 1).is_empty()
+    assert scoped_proc("version", "/proc", 24).is_empty()
+    assert scoped_proc("version", "/proc", 64).is_empty()
+    for name in ["version/", "version/.", "../proc/version", "alias/../version", ""] {
+        assert scoped_proc(name, "/proc", 8).is_empty()
+    }
+}

@@ -1,0 +1,169 @@
+namespace bvisor
+
+// Only allow IPv4 padding. This admits no source routing, timestamp
+// requests or other options requiring changes to the packet in transit.
+fn ipv4_header(pkt: [u8]) -> Option<u64> {
+    if pkt.len() < 20 || pkt[0] < 0x45 || pkt[0] > 0x4f { return .None }
+    let n = (pkt[0] & 15).to_u64() * 4
+    if n > pkt.len() || internet_checksum(pkt[0..n], 0) != 0 { return .None }
+    let end = false
+    for i in 20..n {
+        if pkt[i] == 0 { end = true }
+        else if end || pkt[i] != 1 { return .None }
+    }
+    .Some(n)
+}
+
+// RFC 8200, section 4.2. Consume Pad1, zero-filled PadN and options
+// whose action bits permit skipping. Keep ICMP quotes below the link MTU.
+const MAX_V6_OPTIONS: u64 = 256
+
+fn ipv6_options(pkt: [u8], start: u64) -> Option<u64> {
+    if start > pkt.len() || pkt.len() - start < 8 { return .None }
+    let length = 8 * (pkt[start + 1].to_u64() + 1)
+    if length > MAX_V6_OPTIONS || length > pkt.len() - start { return .None }
+    let end = start + length
+    let pos = start + 2
+    while pos < end {
+        let kind = pkt[pos]
+        if kind == 0 { pos = pos + 1; continue }
+        if kind >= 64 || pos + 2 > end { return .None }
+        let next = pos + 2 + pkt[pos + 1].to_u64()
+        if next > end { return .None }
+        if kind == 1 {
+            for i in pos + 2..next { if pkt[i] != 0 { return .None } }
+        }
+        pos = next
+    }
+    .Some(end)
+}
+
+// The supported order is Hop-by-Hop, Fragment, Destination, transport.
+// A Fragment header is removed during reassembly. Routing headers are
+// excluded so the base destination always controls the egress decision.
+fn ipv6_prefix(pkt: [u8]) -> Option<(u8, u64)> {
+    if pkt.len() < 40 { return .None }
+    if pkt[6] != 0 { return .Some((pkt[6], 40)) }
+    let end = ipv6_options(pkt, 40) ?? { return .None }
+    .Some((pkt[40], end))
+}
+
+fn ipv6_transport(pkt: [u8], kind: u8, offset: u64) -> Option<(u8, u64)> {
+    let start = offset
+    let proto = kind
+    if proto == 60 {
+        start = ipv6_options(pkt, offset) ?? { return .None }
+        proto = pkt[offset]
+    }
+    if start > pkt.len() || pkt.len() - start < 8 ||
+        (proto != 6 && proto != 17 && proto != 58) { return .None }
+    .Some((proto, start))
+}
+
+priv fn ipv6_option_packet(pkt: [u8], kind: u8) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(48)
+    b.copy_from_slice(0, pkt, 0, 40)
+    b.put_u16_be(4, (pkt.len() - 32).to_u16())
+    b.set(6, kind)
+    b.set(40, pkt[6])
+    b.set(42, 1)
+    b.set(43, 4)
+    b.push_bytes(pkt[40..pkt.len()])
+    b
+}
+
+test "IPv6 hop and destination options bound the transport header" {
+    let k = Tuple { v6: true, high: LINK_PREFIX, low: 2, local: 111, remote: 222, protocol: 17 }
+    let plain = reply_packet(k, 0, 0, 0, "message")
+    let dest = ipv6_option_packet(plain, 60)
+    let both = ipv6_option_packet(dest, 0)
+    let s = parse_packet(both) ?? { fail Error { message: "bad IPv6 options" } }
+    assert s.key.local == k.remote && s.key.remote == k.local && s.offset == 64
+    let quote = both.view_range(0, s.offset)
+    let error = udp_error_packet(s.key, quote, 111) ?? { fail Error { message: "missing option quote" } }
+    assert error.len() == 112 && error.byte(54) == 0 && error.byte(88) == 60 && error.byte(96) == 17
+    both.set(42, 30)
+    assert parse_packet(both).is_some()
+    for action in [64u8, 128u8, 192u8] {
+        both.set(42, action)
+        assert parse_packet(both).is_none()
+    }
+    both.set(42, 1)
+    both.set(43, 5)
+    assert parse_packet(both).is_none()
+    both.set(43, 4)
+    both.set(44, 1)
+    assert parse_packet(both).is_none()
+    both.set(44, 0)
+    both.set(41, 255)
+    assert parse_packet(both).is_none()
+    for kind in [0u8, 43u8, 44u8, 60u8] {
+        dest.set(40, kind)
+        assert parse_packet(dest).is_none()
+    }
+}
+
+test "IPv6 fragmentable destination options and per-fragment hop headers" {
+    let k = Tuple { v6: true, high: LINK_PREFIX, low: 2, local: 111, remote: 222, protocol: 6 }
+    let full = reply_packet(k, 7, 13, ACK | PSH, "123456789")
+    let packet = ipv6_option_packet(full, 60)
+    let first = ipv6_option_packet(ipv6_fragment(packet, 123, 0, 32, true), 0)
+    let last = ipv6_option_packet(ipv6_fragment(packet, 123, 32, 5, false), 0)
+    let q = Vec.new<Assembly>()
+    assert fragmented(first) && fragmented(last)
+    assert reassemble(mut q, last, 5).is_none()
+    let joined = reassemble(mut q, first, 6) ?? { fail Error { message: "missing IPv6 datagram" } }
+    let s = parse_packet(joined) ?? { fail Error { message: "corrupt IPv6 datagram" } }
+    assert joined.len() == 85 && s.seq == 7 && s.offset == 76
+    let expected = ipv6_option_packet(packet, 0)
+    provide { Linux } { assert Linux.compare(joined, expected, joined.len()) == 0 }
+    let short = ipv6_fragment(packet, 123, 0, 24, true)
+    assert reassemble(mut q, last, 7).is_none()
+    assert reassemble(mut q, short, 8).is_none() && q.is_empty()
+    let high = ipv6_fragment(packet, 123, 32, 5, false)
+    high.put_u16_be(42, 65528)
+    assert reassemble(mut q, high, 9).is_none()
+    assert reassemble(mut q, first, 10).is_none() && q.is_empty()
+    first.set(42, 64)
+    assert fragment_meta(first).is_none()
+}
+
+priv fn ipv4_option_packet(pkt: [u8], options: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(24)
+    b.copy_from_slice(0, pkt, 0, 20)
+    b.set(0, 0x46)
+    b.put_u16_be(2, (pkt.len() + 4).to_u16())
+    b.put_u32_be(20, options)
+    b.put_u16_be(10, 0)
+    b.put_u16_be(10, internet_checksum(b, 0))
+    b.push_bytes(pkt[20..pkt.len()])
+    b
+}
+
+test "IPv4 permits only checked padding and uses the first fragment's IHL" {
+    let k = Tuple { ip: GUEST_IP, local: 67, remote: 68, protocol: 17 }
+    let plain = reply_packet(k, 0, 0, 0, "123456789")
+    let full = ipv4_option_packet(plain, 0x01010000)
+    let seg = parse_packet(full) ?? { fail Error { message: "bad IPv4 options" } }
+    assert seg.offset == 32 && seg.key.local == 68 && seg.key.remote == 67
+    assert parse_packet(ipv4_option_packet(plain, 0x01000100)).is_none()
+    assert parse_packet(ipv4_option_packet(plain, 0x83030000)).is_none()
+    let first = ipv4_option_packet(plain.view_range(0, 36), 0x01010000)
+    first.put_u16_be(6, 0x2000)
+    first.put_u16_be(10, 0)
+    first.put_u16_be(10, internet_checksum(first.view_range(0, 24), 0))
+    let last = std.bytes.Bytes.zeroed(21)
+    last.copy_from_slice(0, plain, 0, 20)
+    last.set(20, plain.byte(36))
+    last.put_u16_be(6, 2)
+    last.put_u16_be(2, 21)
+    last.put_u16_be(10, 0)
+    last.put_u16_be(10, internet_checksum(last.view_range(0, 20), 0))
+    let q = Vec.new<Assembly>()
+    assert fragmented(first) && reassemble(mut q, last, 0).is_none()
+    let joined = reassemble(mut q, first, 1) ?? { fail Error { message: "bad IPv4 fragments" } }
+    assert parse_packet(joined).is_some() && joined.len() == full.len()
+    assert joined.byte(0) == 0x46 && joined.byte(21) == 1
+    full.set(21, 0)
+    assert parse_packet(full).is_none()
+}

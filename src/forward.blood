@@ -1,0 +1,267 @@
+namespace bvisor
+
+fn loopback_addr(port: u64) -> std.bytes.Bytes fails { Error } {
+    ensure(port > 0 && port <= 65535, "port must be in 1..65535")?
+    let addr = std.bytes.Bytes.zeroed(16)
+    addr.put_u16_le(0, 2)
+    addr.put_u16_be(2, port.to_u16())
+    addr.put_u32_be(4, 0x7f000001)
+    addr
+}
+
+fn dial_control(path: str) -> i32 needs { Linux } fails { Error, std.os.Errno } {
+    ensure(!path.is_empty() && path.len() < 108 && !has_nul(path), "invalid Unix socket path")?
+    let sock = Linux.socket(1, CLOEXEC | 1, 0)?
+    errdefer close(sock)
+    let addr = std.bytes.Bytes.new()
+    addr.push_u16_le(1)
+    addr.push_str(path)
+    addr.push_byte(0)
+    let _ = Linux.connect(sock, addr, addr.len().to_u32())?
+    sock
+}
+
+fn forward_addr(port: u64, ipv6: bool) -> std.bytes.Bytes fails { Error } {
+    if !ipv6 { return loopback_addr(port)? }
+    ensure(port > 0 && port <= 65535, "port must be in 1..65535")?
+    let addr = std.bytes.Bytes.zeroed(28)
+    addr.put_u16_le(0, 10)
+    addr.put_u16_be(2, port.to_u16())
+    addr.put_u32_be(20, 1) // ::1, never a wildcard address
+    addr
+}
+
+// Pin the original state directory across accepts. Reusing a container
+// name must never direct an existing listener at the replacement guest.
+fn forward_request(dir: i32, kind: str) -> i32 needs { Linux } fails { std.os.Errno } {
+    let fd = control_endpoint(dir, .NonblockingClient)?
+    errdefer close(fd)
+    send(fd, std.json.encode(Control { op: "port-forward", path: kind.clone() }))?
+    fd
+}
+
+fn forward_response(fd: i32) -> i32 needs { Linux }
+    fails { Error, std.os.Errno, std.json.Bad, std.Malformed } {
+    let msg = receive_fds(fd, 4096)?
+    errdefer close_all(msg.fds)
+    let result = std.json.decode<Response>(msg.body)?
+    ensure(result.error.is_empty(), result.error)?
+    ensure(msg.fds.len() == 1, "missing port-forward descriptor")?
+    msg.fds[0]
+}
+
+fn forward_watcher(dir: i32) -> i32 needs { Linux }
+    fails { Error, std.os.Errno, std.json.Bad, std.Malformed } {
+    let fd = forward_request(dir, "watch")?
+    defer close(fd)
+    ensure(readable(fd, 5000), "timeout waiting for container")?
+    forward_response(fd)?
+}
+
+// Each direction owns at most one outstanding chunk. Stop reading until
+// it has drained, independently of the reverse direction.
+struct Pipe {
+    buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    start: u64 = 0
+    end: u64 = 0
+    done: bool = false
+}
+
+fn Pipe.events(p: Pipe, src: i32, dst: i32) -> u64 {
+    if p.done { return 0xffffffff }
+    if p.start == p.end { return watch(src) }
+    dst.to_u64() | (4u64 << 32)
+}
+
+fn pump(mut p: Pipe, src: i32, dst: i32) needs { Linux } fails { std.os.Errno } {
+    try {
+        if p.start == p.end {
+            if p.buffer.is_empty() { p.buffer.resize(65536, 0) }
+            let count = Linux.recv(src, mut p.buffer.slice_mut(0, 65536), 0x40)?
+            if count == 0 {
+                let _ = Linux.shutdown(dst, 1)
+                p.done = true
+                return
+            }
+            p.start = 0
+            p.end = count.to_u64()
+        }
+        let sent = Linux.send(dst, p.buffer.view_range(p.start, p.end), 0x4040)?
+        if sent == 0 { fail std.os.Errno { code: 32 } }
+        p.start = p.start + sent.to_u64()
+    } catch {
+        std.os.Errno { code: 11 } | std.os.Errno { code: 4 } => return,
+        _ => ?,
+    }
+}
+
+struct Forward {
+    local: i32
+    control: i32
+    remote: i32 = -1
+    deadline: u64
+    up: Pipe = Pipe {}
+    down: Pipe = Pipe {}
+}
+
+fn Forward.release(f: Forward) needs { Linux } {
+    close(f.local)
+    close(f.remote)
+    close(f.control)
+}
+
+fn Forward.watchers(f: Forward) -> (u64, u64) {
+    if f.control >= 0 { return (watch(f.control), 0xffffffff) }
+    if f.deadline != 0 { return (f.remote.to_u64() | (4u64 << 32), 0xffffffff) }
+    (f.up.events(f.local, f.remote), f.down.events(f.remote, f.local))
+}
+
+// Set up the guest connection without blocking any established stream.
+// POLLOUT after EINPROGRESS can also indicate a refused connection.
+priv fn forward_step(mut f: Forward, addr: [u8], up: bool, down: bool, now: u64) -> bool needs { Linux }
+    fails { Error, std.os.Errno, std.json.Bad, std.Malformed } {
+    if f.deadline != 0 {
+        ensure(now < f.deadline, "guest connection timed out")?
+        if !up { return true }
+        if f.control >= 0 {
+            f.remote = forward_response(f.control)?
+            close(f.control)
+            f.control = -1
+            try {
+                let _ = Linux.connect(f.remote, addr, addr.len().to_u32())?
+            } catch {
+                std.os.Errno { code: 115 } => return true,
+                _ => ?,
+            }
+        } else {
+            let result: Vec<u32> = [0]
+            let size: Vec<u32> = [4]
+            let _ = Linux.peer(f.remote, 1, 4, mut result, mut size)?
+            if result[0] != 0 { fail std.os.Errno { code: result[0].to_i32() } }
+        }
+        f.deadline = 0
+        return true
+    }
+    if up { pump(mut f.up, f.local, f.remote)? }
+    if down { pump(mut f.down, f.remote, f.local)? }
+    !f.up.done || !f.down.done
+}
+
+fn start_forward(dir: i32, local: i32, family: str) -> Forward needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    errdefer close(local)
+    Forward { local, control: forward_request(dir, family)?, deadline: std.sys.Clock.now() + 15000000000 }
+}
+
+fn close_forwards(peers: Vec<Forward>) needs { Linux } {
+    for f in peers { f.release() }
+}
+
+fn forward(dir: str, spec: str, stream: str, ipv6: bool) needs { Linux, std.sys.Clock }
+    fails { Error, std.os.Errno, std.json.Bad, std.Malformed } {
+    let ports = spec.split(":")
+    ensure(ports.len() <= 2, "expected [LOCAL:]REMOTE")?
+    let addr = forward_addr(number(ports[ports.len() - 1])?, ipv6)?
+    let family = if ipv6 { "ipv6" } else { "ipv4" }
+    let root = open(dir, DIRECTORY | NOFOLLOW, 0)?
+    defer close(root)
+    let owner = forward_watcher(root)?
+    defer close(owner)
+    let peers = Vec.new<Forward>()
+    defer close_forwards(peers)
+    let listener = if stream.is_empty() {
+        let port = number(ports[0])?
+        ensure(port <= 65535, "invalid local port")?
+        let host = addr.clone()
+        host.put_u16_be(2, port.to_u16())
+        let sock = Linux.socket(if ipv6 { 10 } else { 2 }, 0x801 | CLOEXEC, 0)?
+        errdefer close(sock)
+        let _ = Linux.bind(sock, host, host.len().to_u32())?
+        let _ = Linux.listen(sock, 128)?
+        if port == 0 {
+            let size = host.len()
+            let length: Vec<u32> = [size.to_u32()]
+            let _ = Linux.sockname(sock, mut host.slice_mut(0, size), mut length)?
+            ensure(length[0].to_u64() == size, "invalid bound address")?
+            let selected = std.bytes.load_u16_be(host, 2)
+            write_all(1, "$selected\n")?
+        }
+        sock
+    } else {
+        ensure(ports.len() == 1, "--stream requires a single remote port")?
+        peers.push(start_forward(root, dial_control(stream)?, family)?)
+        -1i32
+    }
+    defer close(listener)
+
+    let poll = Vec.new<u64>()
+    let drain = 0u64
+    let retry = 0u64
+    while listener >= 0 || !peers.is_empty() {
+        poll.clear()
+        poll.push(if drain == 0 { watch(owner) } else { 0xffffffff })
+        poll.push(0xffffffff)
+        let timer = drain != 0
+        let pending = 0u64
+        for f in peers {
+            let pair = f.watchers()
+            poll.push(pair.0)
+            poll.push(pair.1)
+            if f.deadline != 0 { timer = true }
+            if f.control >= 0 { pending = pending + 1 }
+        }
+        // Leave room in the supervisor's control queue for lifecycle
+        // requests. Excess TCP clients wait on the listen backlog.
+        if listener >= 0 && drain == 0 && retry == 0 && pending < 8 && peers.len() < 128 {
+            poll[1] = watch(listener)
+        }
+        let count = poll.len()
+        let _ = Linux.poll(mut poll, count, if retry != 0 { 10 } else if timer { 100 } else { -1 })?
+        let now = std.sys.Clock.now()
+        if now >= retry { retry = 0 }
+        // Once init exits, let already buffered replies reach their clients.
+        if ready(poll[0]) { drain = now + 2000000000 }
+        if drain != 0 && now >= drain { return }
+        let i = peers.len()
+        while i > 0 {
+            i = i - 1
+            let up = ready(poll[2 + 2 * i])
+            let down = ready(poll[3 + 2 * i])
+            if !up && !down && peers[i].deadline == 0 { continue }
+            let keep = try { forward_step(mut peers[i], addr, up, down, now)? } catch {
+                std.os.Errno { .. } | Error { .. } | std.json.Bad { .. } | std.Malformed { .. } if listener >= 0 => false,
+                _ => ?,
+            }
+            if !keep {
+                let old = peers.swap_remove(i) ?? { continue }
+                old.release()
+            }
+        }
+        if drain != 0 {
+            if peers.is_empty() { return }
+        } else if ready(poll[1]) {
+            // Reserve a control connection before consuming an accept.
+            // AF_UNIX reports EAGAIN when other controllers fill the queue.
+            let control = try { forward_request(root, family)? } catch {
+                std.os.Errno { code: 11 } => { retry = now + 10000000; continue },
+                _ => ?,
+            }
+            errdefer close(control)
+            let local = try { Linux.accept(listener, 0, 0, CLOEXEC | 0x800)? } catch {
+                std.os.Errno { code: 11 } | std.os.Errno { code: 103 } => { close(control); continue },
+                _ => ?,
+            }
+            peers.push(Forward { local, control, deadline: now + 15000000000 })
+        }
+    }
+}
+
+test "port forwards listen only on the selected loopback address" {
+    let v4 = forward_addr(12345, false)?
+    assert v4.len() == 16 && std.bytes.load_u32_be(v4, 4) == 0x7f000001
+    let v6 = forward_addr(12345, true)?
+    assert v6.len() == 28 && std.bytes.load_u16_le(v6, 0) == 10
+    assert std.bytes.load_u16_be(v6, 2) == 12345
+    assert std.bytes.load_u64_be(v6, 8) == 0 && std.bytes.load_u64_be(v6, 16) == 1
+    assert (forward_addr(65536, true) ?? std.bytes.Bytes.new()).is_empty()
+    assert (forward_addr(0, false) ?? std.bytes.Bytes.new()).is_empty()
+}

@@ -1,0 +1,278 @@
+namespace bvisor
+
+// New mappings start as private anonymous read-write memory. The
+// loader can then remove write or all access from a checked subrange.
+const FORK_MAP_LIMIT: u64 = 128
+
+@derive(std.Json)
+struct ForkSpace {
+    unmapped: Vec<MemoryExtent> = []
+    shared: Vec<Region> = []
+    reopened: Vec<MemoryExtent> = []
+    added: Vec<MemoryExtent> = []
+    removed: Vec<MemoryExtent> = []
+    protected: Vec<ForkProtection> = []
+}
+
+fn ForkSpace.count(s: ForkSpace) -> u64 { s.unmapped.len() + s.shared.len() + s.reopened.len() + s.added.len() + s.removed.len() + s.protected.len() }
+
+struct ForkShape {
+    views: Vec<(Region, str, bool)> = []
+    fixed: str = ""
+    private: Vec<MemoryExtent> = []
+    reopened: Vec<MemoryExtent> = []
+    protected: Vec<ForkProtection> = []
+    anonymous: bool = true
+}
+
+// Linux omits the name on ordinary anonymous mappings. On a second
+// checkpoint an inherited private page can still be backed by the sealed
+// loader executable. Check both its device and inode in that case.
+fn private_line(line: str, exe: [u64]) -> bool fails { Error } {
+    let fields_end = line.trim()
+    if fields_end.ends_with(" rw-p 00000000 00:00 0") || fields_end.ends_with(" r--p 00000000 00:00 0") ||
+        fields_end.ends_with(" ---p 00000000 00:00 0") { return true }
+    if !line.ends_with("/memfd:bvisor-resume (deleted)") { return false }
+    let fields = line.split(" ")
+    let device = fields[3].split(":")
+    device.len() == 2 && exe[2] == 0 && (exe[0] & 0xfffff000000fff00) == 0 && number(fields[4])? == exe[1] &&
+        image_number(device[0])? == 0 && image_number(device[1])? == device_minor(exe[0])
+}
+
+// Different children can map the same hole. Advance past every
+// conflicting interval and recheck the parent's sorted regions.
+fn avoid_fork_maps(regions: Vec<Region>, size: u64, slots: Vec<ThreadSlot>) -> u64 fails { Error } {
+    let base = entry_page(regions, size)?
+    while true {
+        let old = base
+        for slot in slots {
+            for r in slot.space.shared {
+                if r.base >= base + size { break }
+                if r.end > base { base = r.end }
+            }
+            for p in slot.space.added {
+                if p.start >= base + size { break }
+                if p.end > base { base = p.end }
+            }
+        }
+        if base == old { break }
+        for r in regions {
+            if r.base >= base + size { break }
+            if r.end > base { base = r.end }
+        }
+        ensure(base + size <= 0x800000000000, "no space for fork setup")?
+    }
+    base
+}
+
+fn flexible_region(r: Region, m: MemoryLayout) -> bool {
+    r.mapped_fd == 0 && !r.external && r.flags == 6 && (m.stack < r.base || m.stack >= r.end) &&
+        (r.end <= m.heap || r.base >= m.heap_end) && (r.end <= m.data || r.base >= m.data_end) &&
+        (r.end <= m.code || r.base >= m.code_end)
+}
+
+// Subtract two ordered maps. Preserve boundaries from the first map
+// even for adjacent regions so a removal stays within a single VMA.
+fn fork_subtract(left: Vec<MemoryExtent>, right: Vec<MemoryExtent>) -> Vec<MemoryExtent> fails { Error } {
+    let pieces = Vec.new<MemoryExtent>()
+    let index = 0u64
+    for area in left {
+        let start = area.start
+        while index < right.len() && right[index].end <= start { index = index + 1 }
+        let i = index
+        while i < right.len() && right[i].start < area.end {
+            let other = right[i]
+            if other.start > start { pieces.push(MemoryExtent { start, end: other.start }) }
+            start = std.num.max(start, other.end)
+            i = i + 1
+        }
+        if start < area.end { pieces.push(MemoryExtent { start, end: area.end }) }
+        ensure(pieces.len() <= FORK_MAP_LIMIT, "too many fork mapping changes")?
+    }
+    pieces
+}
+
+fn private_region(span: MemoryExtent) -> Region {
+    Region { base: span.start, end: span.end, flags: 6 }
+}
+
+priv fn validate_map_ranges(list: Vec<MemoryExtent>, m: MemoryLayout) fails { Error } {
+    let last = 65536u64
+    let bytes = 0u64
+    for p in list {
+        ensure(p.start >= last && p.start < p.end && p.end <= 0x800000000000 &&
+            p.start % 4096 == 0 && p.end % 4096 == 0 && p.end - p.start <= MAX_PAGES_BYTES - bytes &&
+            flexible_region(private_region(p), m), "invalid fork mapping range")?
+        last = p.end
+        bytes = bytes + p.end - p.start
+    }
+}
+
+// Merge sorted, disjoint holes and additions with the inherited layout.
+// All later register, alternate stack and delta checks use this result.
+fn fork_map_regions(regions: Vec<Region>, m: MemoryLayout, space: ForkSpace) -> Vec<Region> fails { Error } {
+    ensure(space.count() <= FORK_MAP_LIMIT, "too many fork mapping changes")?
+    let changed = if space.unmapped.is_empty() { change_private_regions(regions, m, space)? }
+        else { change_private_regions(drop_fork_views(regions, space.unmapped)?, m, space)? }
+    if space.shared.is_empty() { return changed }
+    let final = merge_fork_views(changed, space.shared, m)?
+    ensure(final.len() <= MAX_REGIONS, "too many fork mappings")?
+    final
+}
+
+priv fn change_private_regions(regions: Vec<Region>, m: MemoryLayout, space: ForkSpace) -> Vec<Region> fails { Error } {
+    validate_map_ranges(space.reopened, m)?
+    validate_map_ranges(space.added, m)?
+    validate_map_ranges(space.removed, m)?
+    let result = Vec.with_capacity<Region>(regions.len() + space.count())
+    let a = 0u64
+    let b = 0u64
+    let opened = 0u64
+    for area in regions {
+        let r = area
+        if opened < space.reopened.len() && space.reopened[opened].start < r.end {
+            let p = space.reopened[opened]
+            ensure(r.base == p.start && r.end == p.end && (r.flags == 0 || r.flags == 4),
+                "fork write access needs a complete read-only or guard region")?
+            r.flags = 6
+            ensure(flexible_region(r, m), "fork write access needs private memory")?
+            opened = opened + 1
+        }
+        while a < space.added.len() && space.added[a].start < r.end {
+            let p = space.added[a]
+            ensure(p.end <= r.base, "new fork mapping overlaps inherited memory")?
+            result.push(private_region(p))
+            a = a + 1
+        }
+        let start = r.base
+        while b < space.removed.len() && space.removed[b].start < r.end {
+            let hole = space.removed[b]
+            let source = r
+            if (r.flags == 0 || r.flags == 4) && hole.start == r.base && hole.end == r.end { source.flags = 6 }
+            ensure(hole.start >= start && hole.end <= r.end && flexible_region(source, m),
+                "fork removal needs a private writable mapping or a complete private read-only or guard region")?
+            if start < hole.start { result.push(Region { base: start, end: hole.start, flags: 6 }) }
+            start = hole.end
+            b = b + 1
+        }
+        if start == r.base { result.push(r) }
+        else if start < r.end { result.push(Region { base: start, end: r.end, flags: 6 }) }
+    }
+    ensure(opened == space.reopened.len(), "fork write access outside inherited memory")?
+    ensure(b == space.removed.len(), "fork removal outside inherited memory")?
+    while a < space.added.len() {
+        result.push(private_region(space.added[a]))
+        a = a + 1
+    }
+    ensure(result.len() <= 1024, "too many fork mappings")?
+    result
+}
+
+fn child_regions(regions: Vec<Region>, m: MemoryLayout, heap_end: u64, space: ForkSpace) -> Vec<Region> fails { Error } {
+    if heap_end == 0 { return fork_map_regions(regions, m, space)? }
+    let resized = fork_heap_regions(regions, m, heap_end)?
+    if space.count() == 0 { return resized }
+    for p in space.removed {
+        ensure(p.end <= m.heap || p.start >= heap_end, "fork removal overlaps resized heap")?
+    }
+    fork_map_regions(resized, m, space)?
+}
+
+fn fork_reopened(task: TaskImage) -> u64 {
+    let n = 0u64
+    for child in task.forks { n = n + child.space.reopened.len() }
+    n
+}
+
+fn removed_protected(image: ProcessImage, flags: u32) -> u64 {
+    let count = 0u64
+    for child in image.task.forks {
+        for hole in child.space.removed {
+            if saved_region(image.regions, hole.start) is .Some(r) &&
+                r.flags == flags && r.base == hole.start && r.end == hole.end { count = count + 1 }
+        }
+    }
+    count
+}
+
+fn fork_map_count(forks: Vec<SavedFork>) -> u64 fails { Error } {
+    let count = 0u64
+    for child in forks {
+        count = count + child.space.count()
+        ensure(count <= FORK_MAP_LIMIT, "too many fork mapping changes")?
+    }
+    count
+}
+
+test "fork subtraction keeps the inherited region boundaries and partial holes" {
+    let areas: Vec<MemoryExtent> = [MemoryExtent { start: 0x20000, end: 0x25000 },
+        MemoryExtent { start: 0x25000, end: 0x28000 }]
+    let other: Vec<MemoryExtent> = [MemoryExtent { start: 0x1f000, end: 0x21000 },
+        MemoryExtent { start: 0x22000, end: 0x24000 }, MemoryExtent { start: 0x26000, end: 0x27000 }]
+    let added = fork_subtract(other, areas)?
+    assert added.len() == 1 && added[0].start == 0x1f000 && added[0].end == 0x20000
+    let removed = fork_subtract(areas, other)?
+    assert removed.len() == 4 && removed[0].start == 0x21000 && removed[0].end == 0x22000
+    assert removed[1].start == 0x24000 && removed[1].end == 0x25000
+    assert removed[2].start == 0x25000 && removed[2].end == 0x26000
+    assert removed[3].start == 0x27000 && removed[3].end == 0x28000
+}
+
+test "fork changes exclude protected ranges and setup pages avoid all descendants" {
+    let m = MemoryLayout { heap: 0x30000, heap_end: 0x32000, code: 0x40000, code_end: 0x41000,
+        data: 0x41000, data_end: 0x41800, stack: 0x42800, args: 0x42820, args_end: 0x42840,
+        env: 0x42840, env_end: 0x42860, auxv: [0, 0] }
+    let regions: Vec<Region> = [Region { base: 0x12000, end: 0x14000, flags: 6 },
+        Region { base: 0x30000, end: 0x32000, flags: 6 }]
+    let space = ForkSpace { added: [MemoryExtent { start: 0x10000, end: 0x12000 }],
+        removed: [MemoryExtent { start: 0x12000, end: 0x13000 }] }
+    let child = child_regions(regions, m, 0, space)?
+    assert child.len() == 3 && child[0].end == 0x12000 && child[1].base == 0x13000
+    let slots: Vec<ThreadSlot> = [ThreadSlot { tid: 2, space: space.clone() },
+        ThreadSlot { tid: 3, space: ForkSpace { added: [MemoryExtent { start: 0x14000, end: 0x15000 }] } }]
+    assert fork_entry_page(regions, 4096, .Some(m.clone()), slots)? == 0x15000
+    for start in [0u64, 65537u64, 0x12000u64, 0x30000u64, 0x32000u64, 0x40000u64, 0x41000u64, 0x42000u64] {
+        space.added[0] = MemoryExtent { start, end: start + 4096 }
+        assert (try child_regions(regions, m, 0x33000, space)).is_err()
+    }
+    space.added = []
+    regions[0].mapped_fd = 3
+    assert (try child_regions(regions, m, 0, space)).is_err()
+    regions[0].mapped_fd = 0
+    regions[0].flags = 7
+    assert (try child_regions(regions, m, 0, space)).is_err()
+    regions[0].flags = 0
+    assert (try child_regions(regions, m, 0, space)).is_err()
+    space.removed[0].end = regions[0].end
+    assert child_regions(regions, m, 0, space)?.len() == 1
+    regions[0].external = true
+    assert (try child_regions(regions, m, 0, space)).is_err()
+}
+
+test "temporary fork writes require full private read-only or guard regions" {
+    let m = MemoryLayout { heap: 0x30000, heap_end: 0x32000, code: 0x40000, code_end: 0x41000,
+        data: 0x41000, data_end: 0x41800, stack: 0x42800, args: 0x42820, args_end: 0x42840,
+        env: 0x42840, env_end: 0x42860, auxv: [0, 0] }
+    let span = MemoryExtent { start: 0x12000, end: 0x15000 }
+    let space = ForkSpace { reopened: [span], removed: [MemoryExtent { start: 0x13000, end: 0x14000 }] }
+    for flags in [0u32, 1, 2, 3, 4, 5, 6, 7] {
+        let r = Region { base: span.start, end: span.end, flags }
+        if flags == 0 || flags == 4 {
+            let out = child_regions([r], m, 0, space)?
+            assert out.len() == 2 && out[0].flags == 6 && out[1].flags == 6
+            assert out[0].end == 0x13000 && out[1].base == 0x14000
+            r.external = true
+            assert (try child_regions([r], m, 0, space)).is_err()
+            r.external = false
+            r.mapped_fd = 3
+            assert (try child_regions([r], m, 0, space)).is_err()
+            r.mapped_fd = 0
+            r.end = 0x16000
+        }
+        assert (try child_regions([r], m, 0, space)).is_err()
+    }
+    space.removed = []
+    space.reopened.push(span)
+    assert (try child_regions([Region { base: span.start, end: span.end, flags: 4 }], m, 0, space)).is_err()
+    assert (try child_regions([], m, 0, space)).is_err()
+}

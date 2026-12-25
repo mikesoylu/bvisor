@@ -1,0 +1,93 @@
+namespace bvisor
+
+const CNI_SERVICES: str = "io.bvisor.cni.services"
+
+@derive(Copy)
+struct CniService { address: PrivateAddress, protocol: u8, port: u16 }
+
+priv fn listed_service(allowed: Vec<CniService>, target: CniService) -> bool {
+    for entry in allowed {
+        if target.protocol == entry.protocol && target.port == entry.port &&
+            target.address.ip == entry.address.ip && target.address.high == entry.address.high &&
+            target.address.low == entry.address.low { return true }
+    }
+    false
+}
+
+// Parse both the trusted ceiling and a pod's request into the same
+// numeric form. Brackets distinguish an IPv6 literal from an IPv4 host.
+// Never resolve a hostname or accept a port range, zone, path or prefix.
+fn cni_services(cni: bool, raw: str) -> Vec<CniService> needs { Linux } fails { Error } {
+    if raw.is_empty() { return [] }
+    ensure(cni && raw.len() <= 1919, "expected CNI and up to 32 private services")?
+    let out = Vec.new<CniService>()
+    for field in raw.split(",") {
+        ensure(out.len() < 32, "too many CNI services")?
+        let protocol = if field.starts_with("tcp://") { 6u8 } else if field.starts_with("udp://") { 17u8 }
+            else { fail Error { message: "expected tcp:// or udp:// in CNI service" } }
+        let v6 = field[6..field.len()].starts_with("[")
+        let start = if v6 { 7u64 } else { 6u64 }
+        let endpoint = field[start..field.len()].clone()
+        let parts = endpoint.split(if v6 { "]:" } else { ":" })
+        ensure(parts.len() == 2, "expected a numeric address and port in CNI service")?
+        let address = private_address(parts[0])?
+        let port = number(parts[1])?
+        ensure(v6 == (address.high != 0) && port != 0 && port <= 65535 && parts[1] == "$port",
+            "invalid CNI service endpoint")?
+        let entry = CniService { address, protocol, port: port.to_u16() }
+        ensure(!listed_service(out, entry), "duplicate CNI service")?
+        out.push(entry)
+    }
+    out
+}
+
+fn pod_services(allowed: Vec<CniService>, raw: str) -> Vec<CniService> needs { Linux } fails { Error } {
+    let requested = cni_services(true, raw)?
+    for entry in requested {
+        ensure(listed_service(allowed, entry), "CNI service is not allowed by the daemon")?
+    }
+    requested
+}
+
+// Invoked only when opening a new flow to a normally denied destination.
+fn RelayPolicy.private_destination(p: RelayPolicy, dest: Tuple) -> bool {
+    if p.resolver(dest) { return true }
+    for entry in p.services {
+        if entry.port == dest.remote && entry.protocol == dest.protocol && entry.address.matches(dest) { return true }
+    }
+    false
+}
+
+test "CNI service selection requires exact private endpoints and matching protocol" {
+    provide { Linux } {
+        let tcp = "tcp://10.96.0.7:443"
+        let udp = "udp://[fd12:7::1]:555"
+        let grants = cni_services(true, "$tcp,$udp,udp://10.96.0.7:443")?
+        assert (try cni_services(false, tcp)).is_err()
+        assert cni_services(false, "")?.is_empty() && pod_services(grants, "")?.is_empty()
+        for bad in ["http://10.1.2.3:80", "tcp://guest:80", "udp://[10.2.3.4]:53", "tcp://fd12::7:80",
+            "tcp://[::ffff:10.0.0.1]:22", "udp://[fd12::1%eth0]:22", "tcp://10.1.2.3:0", "tcp://10.1.2.3:65536",
+            "tcp://10.1.2.3:080", "tcp://10.1.2.3:80/", "udp://0.0.0.0:1234", "tcp://127.0.0.1:1234",
+            "tcp://169.254.169.254:80", "tcp://8.8.8.8:22", "tcp://[::1]:22", "$udp,udp://[FD12:7::01]:555",
+            "$tcp,", "udp://[", "$tcp,$tcp", "tcp://10.96.0.0/16:443"] {
+            assert (try cni_services(true, bad)).is_err()
+        }
+        assert (try pod_services([], tcp)).is_err()
+        assert (try pod_services(grants, "$tcp,tcp://[fd12:7::1]:555")).is_err()
+        assert (try pod_services(grants, "tcp://10.96.0.7:444")).is_err()
+        let policy = RelayPolicy { services: pod_services(grants, "$tcp,udp://[FD12:7::01]:555")? }
+        let v4 = Tuple { protocol: 6, ip: 0x0a600007, local: 1234, remote: 443 }
+        let v6 = Tuple { protocol: 17, v6: true, high: 0xfd12000700000000, low: 1, local: 4444, remote: 555 }
+        assert upstream_address(v4, RelayPolicy {}).is_empty() && upstream_address(v6, RelayPolicy {}).is_empty()
+        assert std.bytes.load_u32_be(upstream_address(v4, policy), 4) == v4.ip
+        assert std.bytes.load_u64_be(upstream_address(v6, policy), 8) == v6.high
+        v4.protocol = 17
+        v6.low = 2
+        assert upstream_address(v4, policy).is_empty() && upstream_address(v6, policy).is_empty()
+        v4.protocol = 6
+        v4.ip = v4.ip + 1
+        v6.low = 1
+        v6.remote = 556
+        assert upstream_address(v4, policy).is_empty() && upstream_address(v6, policy).is_empty()
+    }
+}

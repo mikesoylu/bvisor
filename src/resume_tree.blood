@@ -1,0 +1,188 @@
+namespace bvisor
+
+// Fork setup runs from a sealed loader. Only block boundaries computed
+// here can be branch destinations. Neither offsets nor host PIDs are
+// loaded from image data. Plain sibling sets retain the original layout.
+const TREE_PARENT_IP: u64 = WORKER_CLONE + 8
+const TREE_CHILD_IP: u64 = TREE_PARENT_IP + 5
+
+fn plan_fork_tree(mut slots: Vec<ThreadSlot>) fails { Error } {
+    let tree = false
+    for i in 0..slots.len() {
+        let parent = slots[i].parent
+        if parent == 1 { continue }
+        ensure(parent > 1 && parent < slots[i].tid && (slots[i].forked || slots[i].worker.is_some()), "invalid child in fork plan")?
+        let j = (parent - 2).to_u64()
+        ensure(j < i && slots[j].tid == parent && slots[j].forked, "invalid parent in fork plan")?
+        slots[j].child_jump = .Some(0)
+        tree = true
+    }
+    if !tree { return }
+    let offsets = Vec.new<u64>()
+    let end = 0u64
+    for slot in slots {
+        offsets.push(end)
+        end = end + slot.storage()
+        ensure(end < 0x80000000, "fork setup exceeds branch range")?
+    }
+    // For each guest PID, next[pid] is the first remaining clone in
+    // that process, or its own final setup when there are no more.
+    let next = Vec.new<u64>()
+    next.push(0)
+    next.push(end)
+    for i in 0..offsets.len() { next.push(offsets[i] + TREE_CHILD_IP + slots[i].session_bytes()) }
+    let i = slots.len()
+    while i > 0 {
+        i = i - 1
+        let start = offsets[i]
+        let parent = slots[i].parent.to_u64()
+        let dest = next[parent]
+        slots[i].parent_jump = .Some(((0x100000000 + dest - start - TREE_PARENT_IP) & 0xffffffff).to_u32())
+        next[parent] = start
+        if slots[i].child_jump.is_some() {
+            let dest_child = next[i + 2]
+            ensure(dest_child >= start + slots[i].storage(), "invalid fork child branch")?
+            slots[i].child_jump = .Some((dest_child - start - TREE_CHILD_IP - slots[i].session_bytes()).to_u32())
+        }
+    }
+    ensure(next[1] == 0, "invalid initial fork slot")?
+}
+
+// Visit clones in namespace PID order, even when siblings are interleaved
+// with grandchildren. A parent retains the initial file table, cwd, umask
+// and private mappings until all its children have been created. Child
+// differences are always relative to the one saved init image.
+fn complete_workers(leader: Task, start: u64, slots: Vec<ThreadSlot>, base: u64, size: u64,
+    pages: [u8], mut children: Vec<i32>, mut process_log: ProcessLog)
+    -> u64 needs { Linux } fails { Error, std.os.Errno } {
+    let pending = Vec.new<(Task, u64)>()
+    let threads = Vec.new<(Task, u64)>()
+    let batch = Vec.new<WorkerSetup>()
+    let next = start
+    for slot in slots {
+        let parent = if slot.parent == 1 { leader } else {
+            for p in pending {
+                if p.0.internal == slot.parent { break p.0 }
+            } else { fail Error { message: "missing fork parent during restore" } }
+        }
+        let child = spawn_worker(parent, next, slot, mut children)?
+        if slot.child_jump.is_some() || slot.joining { pending.push((child, next)) }
+        else if slot.worker.is_some() {
+            if slot.parent != 1 && !slot.forked { threads.push((child, next)) }
+            else {
+                let ready = prepare_worker(child, next, slot, leader.pid, pages, mut process_log)?
+                finish_worker(child, next, slot, ready, base, size, mut process_log, mut batch)?
+            }
+        }
+        next = next + slot.storage()
+    }
+    complete_batch(mut batch)?
+    // A process can join a sibling's group even when the sibling is
+    // younger or still had children to create. Finish all leaders first.
+    for joining in [false, true] {
+        for p in pending {
+            let slot = slots[(p.0.internal - 2).to_u64()]
+            if slot.joining != joining { continue }
+            let ready = prepare_worker(p.0, p.1, slot, leader.pid, pages, mut process_log)?
+            // A new thread shares its leader's address space. Its
+            // pthread ID, rseq area and alternate stack can all be in
+            // child-only mappings. Complete them after page replay but
+            // before the leader queues signals, arms timers or releases
+            // the shared setup area.
+            for w in threads {
+                let thread = slots[(w.0.internal - 2).to_u64()]
+                if thread.parent != slot.tid { continue }
+                let after = prepare_worker(w.0, w.1, thread, leader.pid, pages, mut process_log)?
+                finish_worker(w.0, w.1, thread, after, base, size, mut process_log, mut batch)?
+            }
+            complete_batch(mut batch)?
+            finish_worker(p.0, p.1, slot, ready, base, size, mut process_log, mut batch)?
+        }
+    }
+    order_children(slots, mut children)?
+    next
+}
+
+// Clones are created in guest ID order. All image tables place
+// nonleader threads before descendant process leaders. Keep the original
+// host PID list intact for teardown until every live slot is accounted for.
+fn order_children(slots: Vec<ThreadSlot>, mut children: Vec<i32>) fails { Error } {
+    let count = 0u64
+    let first_process = children.len()
+    let workers = 0u64
+    for slot in slots {
+        if slot.worker.is_none() { continue }
+        if slot.forked { first_process = std.num.min(first_process, count) } else { workers = workers + 1 }
+        count = count + 1
+    }
+    ensure(count == children.len(), "inconsistent restored group size")?
+    if first_process == workers { return }
+    let ordered = Vec.with_capacity<i32>(count)
+    for forked in [false, true] {
+        let i = 0u64
+        for slot in slots {
+            if slot.worker.is_none() { continue }
+            if slot.forked == forked { ordered.push(children[i]) }
+            i = i + 1
+        }
+    }
+    children = ordered
+}
+
+test "a mixed tree routes clones, controls and descriptor closures to their owners" {
+    let task = TaskImage { cwd: "/", umask: 0 }
+    let first = SavedWorker { tid: 2, tls: 65536, name: [], blocked: 0, state: ThreadState {} }
+    let member = first.clone()
+    member.tid = 4
+    member.group = 2
+    member.parent_signal = 12
+    let local = first.clone()
+    local.tid = 5
+    let second = first.clone()
+    second.tid = 6
+    task.workers = [member, local]
+    task.forks = [SavedFork { process: first }, SavedFork { process: second }]
+    task.closes = [ForkDescriptor { tid: 2, fd: 7 }]
+    assert fork_magic(task, false) == FAMILY_IMAGE && fork_magic(task, true) == FAMILY_DEFLATE
+    let slots = process_slots(task)?
+    assert slots.len() == 5 && slots[1].worker.is_none()
+    assert slots[0].child_jump.is_some() && slots[0].closes.len() == 1 && slots[0].closes[0] == 7
+    assert !slots[2].forked && slots[2].parent == 2 && slots[2].closes.is_empty()
+    assert slots[2].registrations.len() == 1 && slots[2].registrations[0].length == 12
+    assert slots[3].parent == 1 && slots[3].registrations.is_empty()
+    let ids: Vec<i32> = [20, 40, 50, 60]
+    order_children(slots, mut ids)?
+    assert ids[0] == 40 && ids[1] == 50 && ids[2] == 20 && ids[3] == 60
+    ids.push(70)
+    assert (try order_children(slots, mut ids)).is_err()
+    for invalid in [0i32, 3i32, 4i32, 5i32, 6i32] {
+        task.workers[1].group = invalid
+        assert (try process_slots(task)).is_err()
+    }
+    task.workers[1].group = 1
+    task.workers[0].group = 1
+    assert fork_magic(task, false) == MIXED_IMAGE && fork_magic(task, true) == MIXED_DEFLATE
+}
+
+test "fork setup routes interleaved descendants back to the correct parent" {
+    // init -> 2, 4 and 2 -> 3, 6 and 3 -> 5
+    let slots = Vec.new<ThreadSlot>()
+    for pid in [1i32, 2i32, 1i32, 3i32, 2i32] {
+        slots.push(ThreadSlot { tid: slots.len().to_i32() + 2, parent: pid, forked: true })
+    }
+    slots[0].cwd = "/tmp"
+    slots[3].umask = .Some(63)
+    plan_fork_tree(mut slots)?
+    let offsets = Vec.new<u64>()
+    let end = 0u64
+    for slot in slots { offsets.push(end); end = end + slot.storage() }
+    assert TREE_CHILD_IP + (slots[0].child_jump ?? 0xffffffff).to_u64() == offsets[1]
+    assert offsets[1] + TREE_CHILD_IP + (slots[1].child_jump ?? 0xffffffff).to_u64() == offsets[3]
+    let returns = [offsets[2], offsets[4], end, offsets[1] + TREE_CHILD_IP, TREE_CHILD_IP]
+    for i in 0..slots.len() {
+        let jump = (slots[i].parent_jump ?? 0xffffffff).to_u64()
+        assert ((offsets[i] + TREE_PARENT_IP + jump) & 0xffffffff) == returns[i]
+    }
+    slots[3].parent = 6
+    assert (try plan_fork_tree(mut slots)).is_err()
+}

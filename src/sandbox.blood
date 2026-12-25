@@ -1,0 +1,201 @@
+namespace bvisor
+
+// The runtime root is the authority for sandbox membership. No caller
+// selects a namespace by path. Only a live sandbox owner can donate handles.
+const CRI_TYPE: str = "io.kubernetes.cri.container-type"
+const CRI_ID: str = "io.kubernetes.cri.sandbox-id"
+
+fn sandbox_id(id: str, o: Options, c: Config) -> str fails { Error } {
+    let kind = c.annotations.lookup(CRI_TYPE) ?? ""
+    let parent = c.annotations.lookup(CRI_ID) ?? ""
+    ensure(kind.is_empty() || kind == "container" || kind == "sandbox", "unknown CRI container type")?
+    if o.infrastructure || kind == "sandbox" {
+        ensure(o.sandbox.is_empty() && kind != "container", "a sandbox cannot join another sandbox")?
+        ensure(parent.is_empty() || parent == id, "sandbox annotation does not match container ID")?
+        return id.clone()
+    }
+    if kind.is_empty() && parent.is_empty() && o.sandbox.is_empty() { return "" }
+    ensure(parent.is_empty() || o.sandbox.is_empty() || parent == o.sandbox, "conflicting sandbox IDs")?
+    let name = if o.sandbox.is_empty() { parent } else { o.sandbox.clone() }
+    ensure(valid_id(name) && name != id, "expected the ID of a separate sandbox")?
+    ensure(c.linux.sysctl.len() == 0, "sysctls belong to the sandbox owner")?
+    ensure(!o.host_loopback, "configure --host-loopback on the sandbox owner")?
+    name
+}
+
+fn network_mode(o: Options) -> str {
+    if o.shim_cni { return "cni" }
+    if o.host_network { "host" } else if o.sandbox_network { "sandbox" } else { "none" }
+}
+
+@derive(std.Json)
+struct Shared {
+    worker_network: bool = false
+    queues: u32 = 1
+    vnet: bool = false
+    product: str = ""
+    hostname: str
+    domain: str
+    boot_id: str
+    network: str
+    uid: u32
+    gid: u32
+    boot: u64
+}
+
+fn share_sandbox(s: Supervisor, fd: i32, group: str, scopes: Vec<i32>) needs { Linux } fails { Error, std.os.Errno } {
+    let state = s.record.state
+    ensure(s.shim_group == group && (group.is_empty() || s.shim_sandboxes), "sandbox sharing disabled or in another namespace")?
+    ensure(s.record.sandbox == state.id, "target is not a sandbox owner")?
+    ensure(state.status == "running", "sandbox must be running")?
+    let user = open("/proc/self/ns/user", 0, 0)?
+    defer close(user)
+    let net = open("/proc/self/ns/net", 0, 0)?
+    defer close(net)
+    let ipc = open("/proc/self/ns/ipc", 0, 0)?
+    defer close(ipc)
+    let uts = open("/proc/self/ns/uts", 0, 0)?
+    defer close(uts)
+    let pidfd = Linux.pidfd(434, Linux.pid().to_i64(), 0)?.to_i32()
+    defer close(pidfd)
+    ensure(scopes.len() <= 1, "unexpected sandbox join descriptors")?
+    let worker_network = s.worker_net >= 0 && s.worker_scope >= 0 && !scopes.is_empty() &&
+        is_dir(scopes[0])? && same_namespace(scopes[0], s.worker_scope)?
+    let shared = Shared { worker_network, boot_id: s.kernel.boot_id.clone(), hostname: s.kernel.hostname.clone(), domain: s.kernel.domain.clone(), network: s.record.network.clone(),
+        queues: s.record.linkQueues, vnet: s.record.linkVnet,
+        uid: Linux.uid(), gid: Linux.gid(), boot: s.kernel.boot, product: s.config.annotations.lookup(PRODUCT_NAME) ?? "" }
+    let result = Response { output: std.json.encode(shared), pid: state.pid }
+    let memory = clone_pod_memory(s.pod_memory)?
+    defer close(memory)
+    let handles: Vec<i32> = [user, net, ipc, uts, pidfd]
+    if memory >= 0 { handles.push(memory) }
+    if worker_network { handles.push(s.worker_net) }
+    send_fds(fd, std.json.encode(result), handles)?
+}
+
+// Reuse a worker network only between supervisors that have already
+// authenticated a sandbox join and will share the same user namespace.
+// The root directory is an identity key. Never read a namespace path
+// from it and never place a mount or a control socket there.
+fn worker_scope(o: Options, sandbox: str) -> i32 needs { Linux, std.sys.Fs }
+    fails { Error, std.os.Errno, std.sys.IoError } {
+    if !o.null_gofer { return -1 }
+    let path = if o.shared_root.is_empty() { o.root.clone() } else { o.shared_root.clone() }
+    if !o.shared_root.is_empty() { check_root(path)? }
+    if sandbox.is_empty() { return -1 }
+    let fd = open(path, O_PATH | DIRECTORY | NOFOLLOW, 0)?
+    errdefer close(fd)
+    let st = stat_words(fd)?
+    ensure((st[3] >> 32) == Linux.uid().to_u64() && (st[3] & 63) == 0,
+        "shared root must be a private directory owned by the caller")?
+    fd
+}
+
+// The startup channel is a private socketpair shared only with our
+// worker. Receive the new namespace before the worker locks down its
+// descriptor table, then require the separate final readiness message.
+fn pin_worker_network(channel: i32) -> i32 needs { Linux } fails { std.os.Errno, Error, std.Malformed } {
+    ensure(readable(channel, 5000), "timed out waiting for worker namespace")?
+    let msg = receive_fds(channel, 4096)?
+    errdefer close_all(msg.fds)
+    ensure(msg.body == "namespace" && msg.fds.len() == 1, "missing worker namespace")?
+    let net = open("/proc/self/ns/net", CLOEXEC, 0)?
+    defer close(net)
+    check_worker_network(msg.fds[0], net)?
+    msg.fds[0]
+}
+
+fn check_worker_network(fd: i32, guest: i32) needs { Linux } fails { std.os.Errno } {
+    if namespace_type(fd)? != 0x40000000 || same_namespace(fd, guest)? {
+        fail std.os.Errno { code: 22 }
+    }
+    let owner = Linux.ioctl_arg(fd, 0xb701, 0)?
+    defer close(owner)
+    let user = open("/proc/self/ns/user", CLOEXEC, 0)?
+    defer close(user)
+    if !same_namespace(user, owner)? { fail std.os.Errno { code: 1 } }
+}
+
+struct Membership {
+    worker_net: i32 = -1
+    queues: u32 = 1
+    vnet: bool = false
+    owner: i32 = -1
+    memory: i32 = -1
+    product: str = ""
+    namespaces: Vec<i32> = []
+    hostname: str
+    domain: str
+    boot_id: str
+    network: str
+    boot: u64 = 0
+}
+
+fn membership(id: str, sandbox: str, c: Config, o: Options, scope: i32) -> Membership needs { Linux }
+    fails { Error, std.os.Errno, std.Malformed } {
+    if sandbox.is_empty() || id == sandbox {
+        return Membership { boot_id: boot_id()?, hostname: c.hostname.clone(), domain: c.domainname.clone(), network: network_mode(o),
+            queues: o.network_queues.to_u32(), vnet: o.sandbox_network && o.checksums.size() != 0 }
+    }
+    let group = if o.shim_group.is_empty() { "" } else { shim_owner_group(o, id, sandbox)? }
+    let fd = if group.is_empty() {
+        endpoint("${o.root}/$sandbox", false) ?? { fail Error { message: "sandbox '$sandbox' is unavailable" } }
+    } else { shim_owner_socket(o.bundle, sandbox)? }
+    defer close(fd)
+    let scopes = Vec.new<i32>()
+    if scope >= 0 { scopes.push(scope) }
+    send_fds(fd, std.json.encode(Control { op: "join", path: group }), scopes)?
+    ensure(readable(fd, 5000), "timeout joining sandbox")?
+    let msg = receive_fds(fd, 4096)?
+    errdefer close_all(msg.fds)
+    let res = std.json.decode<Response>(msg.body) ?? { fail Error { message: "invalid sandbox response" } }
+    ensure(res.error.is_empty(), res.error)?
+    ensure(c.linux.sandbox_pid == 0 || c.linux.sandbox_pid == res.pid, "CRI namespace PID differs from the sandbox owner")?
+    let share = std.json.decode<Shared>(res.output) ?? { fail Error { message: "invalid sandbox configuration" } }
+    let memory = o.shim_shm.is_some()
+    let extra = if memory { 6u64 } else { 5u64 }
+    ensure(!share.worker_network || scope >= 0, "unexpected worker namespace")?
+    ensure(msg.fds.len() == extra + (if share.worker_network { 1 } else { 0 }),
+        "incompatible sandbox namespace or shared memory configuration")?
+    ensure(share.uid == c.process.user.uid && share.gid == c.process.user.gid, "sandbox user mapping mismatch")?
+    ensure(!o.network_set || network_mode(o) == share.network, "network mode conflicts with sandbox")?
+    ensure(share.network != "host" || o.host_network, "host network members require --network=host")?
+    Membership { boot_id: share.boot_id, owner: msg.fds[4], namespaces: msg.fds.slice(0, 4),
+        queues: share.queues, vnet: share.vnet,
+        memory: if memory { msg.fds[5] } else { -1 },
+        worker_net: if share.worker_network { msg.fds[extra] } else { -1 },
+        hostname: share.hostname, domain: share.domain, network: share.network, boot: share.boot, product: share.product }
+}
+
+fn join_sandbox(m: Membership) needs { Linux } fails { std.os.Errno } {
+    defer close_all(m.namespaces)
+    // Join the owner's user namespace first. Its map grants no privileges
+    // in the initial user namespace. Each other handle has an explicit type.
+    let types: Vec<i32> = [0x10000000, 0x40000000, 0x08000000, 0x04000000]
+    for i in 0..types.len() { let _ = Linux.setns(m.namespaces[i], types[i])? }
+    let _ = Linux.unshare(0x20000)? // NEWPID follows the worker fork
+    mount("none", "/", "", 0x44000, "")?
+}
+
+test "shared roots enable the empty worker namespace unless explicitly separate" {
+    let a = options(["--shared-root=/scopes", "do", "true"], "/state")?
+    assert a.null_gofer && a.separate_gofer_net && a.shared_root == "/scopes"
+    let b = options(["--shared-root=/scopes", "--gofer-network-namespace=new", "do", "true"], "/state")?
+    let c = options(["--gofer-network-namespace=new", "--shared-root=/scopes", "do", "true"], "/state")?
+    assert b.separate_gofer_net && !b.null_gofer && c.separate_gofer_net && !c.null_gofer
+    assert (try options(["--shared-root=bad", "do", "true"], "/state")).is_err()
+}
+
+test "CRI sandbox membership is explicit and unambiguous" {
+    let c = parse_config(spec(["/bin/true"], "/"))?
+    let o = options(["create", "member"], "/r")?
+    assert sandbox_id("member", o, c)? == ""
+    c.annotations.insert(CRI_TYPE.clone(), "container")
+    let missing = try sandbox_id("member", o, c)
+    assert missing.is_err()
+    c.annotations.insert(CRI_ID.clone(), "pod")
+    assert sandbox_id("member", o, c)? == "pod"
+    o.sandbox = "other"
+    let mismatch = try sandbox_id("member", o, c)
+    assert mismatch.is_err()
+}

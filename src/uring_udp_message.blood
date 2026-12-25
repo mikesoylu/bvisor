@@ -1,0 +1,169 @@
+namespace bvisor
+
+// The descriptor, native msghdr and iovecs have separate lifetimes.
+// Prepare the layout for the whole chain before copying any payload.
+struct DatagramHeader {
+    destination: std.bytes.Bytes = std.bytes.Bytes.new()
+    address: u64
+    peer: u64
+    capacity: u64
+    control: ControlBuffer
+    transfer: AioTransfer
+}
+
+fn import_datagram(r: Request, data: [u8]) -> DatagramHeader needs { Linux } fails { std.os.Errno } {
+    if data[0] == 26 || data[0] == 47 {
+        let destination = udp_destination(r, std.bytes.load_u64_le(data, 8), std.bytes.load_u16_le(data, 44).to_u64())?
+        return DatagramHeader { address: 0, peer: 0, capacity: 0, control: ControlBuffer { ptr: 0, capacity: 0 },
+            transfer: AioTransfer { offset: 0, write: true }, destination }
+    }
+    let address = std.bytes.load_u64_le(data, 16)
+    let hdr = r.input(address, 56)?
+    let peer = std.bytes.load_u64_le(hdr, 0)
+    let capacity = std.bytes.load_u32_le(hdr, 8).to_u64()
+    let ptr = std.bytes.load_u64_le(hdr, 16)
+    let count = std.bytes.load_u64_le(hdr, 24)
+    let t = AioTransfer { offset: 0, write: data[0] == 9 || data[0] == 48 }
+    if peer != 0 && capacity > 0x7fffffff { fail std.os.Errno { code: 22 } }
+    let control = ControlBuffer { ptr: std.bytes.load_u64_le(hdr, 32), capacity: std.bytes.load_u64_le(hdr, 40) }
+    if multishot_receive(data) && (capacity > 0x7fffffef || control.capacity > 0x7fffffef - capacity) {
+        fail std.os.Errno { code: 75 }
+    }
+    if t.write && control.capacity != 0 { fail std.os.Errno { code: 95 } }
+    let destination = if t.write && peer != 0 && capacity != 0 {
+        udp_destination(r, peer, std.num.min(capacity, 128))?
+    } else { std.bytes.Bytes.new() }
+    if (data[1] & SQ_BUFFER_SELECT) != 0 {
+        // RECVMSG with selection imports a length only. A zero count
+        // requests the entire buffer and need not reference an iovec.
+        if count > 1 { fail std.os.Errno { code: 22 } }
+        if count == 1 { t.size = std.bytes.load_u64_le(r.input(ptr, 16)?, 8) & 0xffffffff }
+    } else if count != 0 {
+        if count > 64 { fail std.os.Errno { code: 90 } }
+        aio_vectors(mut t, r.input(ptr, count * 16)?)?
+    }
+    DatagramHeader { address, peer, capacity, control, transfer: t, destination }
+}
+
+// A single private iovec and a bounded sockaddr receive the packet.
+// No guest msghdr, vector, address or rights can reach recvmsg.
+fn receive_message(mut pins: SubmissionPins, r: Request, fd: i32, msg: DatagramHeader, flags: u32,
+    selected: Option<SelectedBuffer>, embedded: u64, scratch: DatagramScratch) -> (FileResult, u64) needs { Linux } fails { std.os.Errno } {
+    let limit = if selected is .Some(b) { b.size } else { msg.transfer.size }
+    let control = msg.control
+    let meta = DatagramMetadata { peer: msg.peer != 0, control: control.ptr != 0 && control.capacity != 0 }
+    let info = scratch.recv(r, fd, flags, std.num.min(limit, AIO_TRANSFER), meta)?
+    let full = info.full
+    let copied = info.copied
+    let out = DatagramOutput {}
+    if copied > 0 {
+        if selected is .Some(dest) { out.packet(dest.address, copied) }
+        else {
+            for part in msg.transfer.buffers {
+                if out.payload == copied { break }
+                out.packet(part.address, std.num.min(part.size, copied - out.payload))
+            }
+        }
+    }
+    if out.payload != copied { fail std.os.Errno { code: 5 } }
+    let peer = std.bytes.Bytes.zeroed(info.name)
+    if msg.peer != 0 {
+        let _ = Linux.get(mut peer.slice_mut(0, info.name), scratch.base + 16, info.name)
+        if embedded == 0 {
+            out.record(msg.peer, peer.view_range(0, std.num.min(msg.capacity, info.name)))
+            let size = std.bytes.Bytes.with_capacity(4)
+            size.push_u32_le(info.name.to_u32())
+            out.record(msg.address + 8, size)
+        }
+    }
+    if info.control != 0 {
+        let records = std.bytes.Bytes.zeroed(info.control)
+        let _ = Linux.get(mut records.slice_mut(0, info.control), scratch.base + 48, info.control)
+        control.udp(mut out, records, (flags & 0x2000) != 0)?
+    }
+    let output = info.flags | control.flags // ERRQUEUE, TRUNC, CTRUNC
+    let reported = if (flags & 32) != 0 { full } else { copied }
+    if embedded != 0 {
+        let size = info.name
+        let status = std.bytes.Bytes.with_capacity(44)
+        status.push_u32_le(size.to_u32())
+        status.push_u32_le(control.used.to_u32())
+        status.push_u32_le(reported.to_u32())
+        status.push_u32_le(output)
+        status.push_bytes(peer.view_range(0, std.num.min(size, msg.capacity)))
+        out.record(embedded, status)
+    } else if msg.address != 0 {
+        let status = std.bytes.Bytes.new()
+        status.push_u64_le(control.used)
+        status.push_u32_le(output)
+        out.record(msg.address + 40, status)
+    }
+    out.deliver(mut pins, r, scratch)?
+    (FileResult { value: reported,
+        short: (flags & 256) != 0 && ((control.capacity == 0 && full < limit) || (output & 40) != 0) }, copied)
+}
+
+fn ring_udp_message(mut pins: SubmissionPins, r: Request, mut q: IoRing, data: [u8], channel: i32, msg: DatagramHeader)
+    -> FileResult needs { Linux } fails { std.os.Errno } {
+    let socket = hold_transfer(mut pins, r, mut q, data, channel)?
+    let fd = socket.fd
+    if socket.tcp { return ring_tcp(mut pins, r, mut q, data, fd, channel, .Some(msg.clone()))? }
+    defer close(fd)
+    poll_transfer_first(fd, data, false)?
+    if msg.transfer.write {
+        let bytes = std.bytes.Bytes.with_capacity(msg.transfer.size)
+        for part in msg.transfer.buffers { bytes.push_bytes(r.input(part.address, part.size)?) }
+        return FileResult { value: send_udp_payload(r, channel, fd, bytes, msg.destination)? }
+    }
+    receive_one(mut pins, r, fd, mut q, msg, std.bytes.load_u32_le(data, 28), datagram_group(data), false)?
+}
+
+fn datagram_group(data: [u8]) -> Option<u16> {
+    if (data[1] & SQ_BUFFER_SELECT) != 0 { .Some(std.bytes.load_u16_le(data, 40)) } else { .None }
+}
+
+// Select on each nonblocking attempt. EAGAIN leaves the group available
+// for another request. A retry must never reuse a previous slot or index.
+fn receive_one(mut pins: SubmissionPins, r: Request, fd: i32, mut q: IoRing, msg: DatagramHeader,
+    flags: u32, group: Option<u16>, waiting: bool) -> FileResult needs { Linux } fails { std.os.Errno } {
+    let selected: Option<SelectedBuffer> = .None
+    if group is .Some(id) {
+        let b = q.choose_buffer(r, id, msg.transfer.size)?
+        if b.address == 0 { fail std.os.Errno { code: 105 } }
+        selected = .Some(b)
+    }
+    let scratch = datagram_scratch(if selected is .Some(b) { b.size } else { msg.transfer.size })?
+    defer Linux.free(scratch.base)
+    let result = try { receive_message(mut pins, r, fd, msg, flags, selected, 0, scratch)? } catch {
+        std.os.Errno { code: 11 } if (flags & 64) == 0 => {
+            if (flags & 0x2000) != 0 || !udp_read_closed(fd)? {
+                fail std.os.Errno { code: if waiting { 11 } else { 95 } }
+            }
+            if msg.address != 0 {
+                if msg.peer != 0 { socket_output(mut pins, r, msg.address + 8, [0, 0, 0, 0])? }
+                socket_output(mut pins, r, msg.address + 40, std.bytes.Bytes.zeroed(12))?
+            }
+            let length = if selected is .Some(b) { b.size } else { msg.transfer.size }
+            return FileResult { value: 0, short: (flags & 256) != 0 && msg.control.capacity == 0 && length != 0 }
+        },
+        _ => ?,
+    }
+    let value = result.0
+    if result.1 > 0 && selected is .Some(b) {
+        value.flags = q.commit_buffer(mut pins, r, b, result.1)?
+    }
+    value
+}
+
+test "only receives can select a buffer for an io_uring message" {
+    let sqe = std.bytes.Bytes.zeroed(64)
+    sqe.set(0, 9)
+    sqe.put_u32_le(24, 1)
+    assert ring_prepare(.None, sqe, false) == 0
+    sqe.set(1, SQ_BUFFER_SELECT)
+    assert ring_prepare(.None, sqe, false) == 95
+    sqe.set(0, 10)
+    assert ring_prepare(.None, sqe, false) == 0
+    sqe.put_u64_le(8, 1)
+    assert ring_prepare(.None, sqe, false) == 22
+}

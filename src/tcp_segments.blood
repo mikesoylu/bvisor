@@ -1,0 +1,107 @@
+namespace bvisor
+
+// TCP_MAXSEG reads 536 on a fresh socket and also when explicitly
+// limited to 536. Only the latter changes the next handshake. Remember
+// that ambiguous value by socket cookie across dup, fork and fd reuse.
+const INITIAL_MSS: u32 = 536
+
+struct TcpSegments {
+    explicit: Set<u64> = Set.new<u64>()
+    lost: bool = false
+    // A listener can pass a clamp to an accepted socket and close or
+    // change its setting before capture. Once the guest uses this option,
+    // save all TCP windows without guessing which ones were inherited.
+    windows: bool = false
+}
+
+fn TcpSegments.note(mut log: TcpSegments, cookie: u64, value: u32) {
+    if value != INITIAL_MSS { let _ = log.explicit.remove(cookie); return }
+    if log.explicit.contains(cookie) { return }
+    if cookie == 0 || log.explicit.len() == 4096 { log.lost = true; return }
+    let _ = log.explicit.insert(cookie)
+}
+
+fn set_segment_size(mut log: TcpSegments, r: Request, fd: i32) needs { Linux } fails { std.os.Errno } {
+    let len = r.e & 0xffffffff
+    if len < 4 || len > 0x7fffffff { fail std.os.Errno { code: 22 } }
+    let value = std.bytes.load_u32_le(r.input(r.d, 4)?, 0)
+    if value != 0 && (value < 88 || value > 32767) { fail std.os.Errno { code: 22 } }
+    let cookie = route_cookie(fd)?
+    if !r.valid() { return }
+    let _ = Linux.set_sock_int(54, fd.to_i64(), 6, 2, [value.to_i32()], 4)?
+    log.note(cookie, value)
+}
+
+fn capture_tcp_segments(mut image: TaskImage, t: Task, owners: Map<i32, Task>, log: TcpSegments, detached: DetachedStreams)
+    needs { Linux } fails { Error, std.os.Errno } {
+    if log.explicit.is_empty() && !log.lost && !log.windows { return }
+    for i in 0..image.entries.len() {
+        let net = image.entries[i].inet.clone() ?? { continue }
+        if !net.tcp || detached.inodes.contains(image.entries[i].inode) { continue }
+        let check_mss = net.peer_port == 0 && net.tuning.max_segment == 0
+        if !log.windows && !check_mss { continue }
+        ensure(!check_mss || !log.lost, "incomplete TCP segment size history")?
+        let fd = image.pin_socket(image.entries[i], t, owners)?
+        defer close(fd)
+        if log.windows { net.tuning.window_clamp = socket_option(fd, 6, 10)?[0] }
+        if check_mss && log.explicit.contains(route_cookie(fd)?) {
+            ensure(socket_option(fd, 6, 2)?[0] == INITIAL_MSS, "TCP segment size changed")?
+            net.tuning.max_segment = INITIAL_MSS.to_u16()
+        }
+        image.entries[i].inet = .Some(net)
+    }
+}
+
+fn restored_tcp_segments(mut log: TcpSegments, image: TaskImage, t: Task) needs { Linux } fails { Error, std.os.Errno } {
+    for f in image.entries {
+        let net = f.inet ?? { continue }
+        if net.tuning.window_clamp != 0 { log.windows = true }
+        if net.tuning.max_segment.to_u32() != INITIAL_MSS { continue }
+        let fd = Linux.get_task_fd(438, t.pidfd.to_i64(), f.fd.to_i64(), 0)?.to_i32()
+        defer close(fd)
+        ensure(socket_scalar(fd, 38)? == 6 && private_socket_namespace(fd)? &&
+            socket_option(fd, 6, 2)?[0] == INITIAL_MSS, "cannot identify restored TCP segment limit")?
+        log.note(route_cookie(fd)?, INITIAL_MSS)
+    }
+    ensure(!log.lost, "could not restore TCP segment size history")?
+}
+
+fn tcp_handshake_settings(entries: Vec<FileImage>) -> u64 {
+    let count = 0u64
+    for f in entries {
+        let net = f.inet ?? { continue }
+        if net.tuning.max_segment != 0 || net.tuning.delayed_acks { count = count + 1 }
+    }
+    count
+}
+
+test "only ambiguous TCP segment limits consume history" {
+    let log = TcpSegments {}
+    for i in 1..4097 { log.note(i, 536) }
+    log.note(9, 536)
+    log.note(10, 0)
+    log.note(11, 1400)
+    assert !log.explicit.contains(10) && !log.explicit.contains(11)
+    log.note(7000, 536)
+    log.note(8000, 536)
+    assert !log.lost
+    log.note(9000, 536)
+    assert log.lost
+}
+
+test "pre-connect segment limits describe TCP sockets before negotiation" {
+    let net = SavedInet { tcp: true, ipv6: false, wildcard: true, idle: true, port: 0 }
+    for value in [88u16, 536, 1200, 32767] {
+        net.tuning.max_segment = value
+        validate_inet(net)?
+    }
+    for value in [1u16, 87, 32768, 65535] {
+        net.tuning.max_segment = value
+        assert (try validate_inet(net)).is_err()
+    }
+    net.tuning.max_segment = 0
+    net.tuning.delayed_acks = true
+    validate_inet(net)?
+    net.tcp = false
+    assert (try validate_inet(net)).is_err()
+}

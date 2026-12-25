@@ -1,0 +1,117 @@
+namespace bvisor
+
+// A proc mount belongs to the PID namespace of the stopped guest.
+// Check it against init's own mount, never the supervisor's full proc.
+fn capture_proc_root(mut f: FileImage, file: i32, init: i32) needs { Linux } fails { Error, std.os.Errno } {
+    let expected = open("/proc/$init/root/proc", O_PATH | DIRECTORY | NOFOLLOW, 0)?
+    defer close(expected)
+    ensure(fs_type(file)? == 0x9fa0 && saved_mount(expected)? == saved_mount(file)? &&
+        stat_words(expected)?[0] == f.device && f.inode == 1, "wrong proc root descriptor")?
+    f.kind = "procroot"
+    f.directory = true
+    f.size = 0
+    f.seconds = 0
+    f.nanos = 0
+    validate_proc_root(f)?
+}
+
+fn validate_proc_root(f: FileImage) fails { Error } {
+    let path = (f.flags & 0x200000) != 0
+    let mask = if path { 0x2b0000u64 } else { 0xb8800u64 }
+    ensure(f.directory && !f.transient && f.path == "/proc" && f.inode == 1 && f.device != 0 &&
+        (f.flags & mask) == f.flags && (!path || f.offset == 0) && f.offset <= 4194562 &&
+        f.size == 0 && f.seconds == 0 && f.nanos == 0 && f.mode == 0 && f.bytes == 0 &&
+        f.counter == 0 && f.capacity == 0 && !f.semaphore && f.backing.is_none(),
+        "invalid saved proc root")?
+}
+
+// Run only in the confined loader after pivot. No path from the image
+// reaches openat2. Keep each alias on its original file description.
+fn restore_proc_root(f: FileImage) needs { Linux } fails { Error, std.os.Errno } {
+    validate_proc_root(f)?
+    let fd = Linux.open_in(437, -100, c"/proc", [f.flags | 0x80000, 0, 6], 24)?.to_i32()
+    defer { if fd != f.fd { close(fd) } }
+    ensure(fs_type(fd)? == 0x9fa0 && stat_words(fd)?[1] == 1, "restore needs guest procfs")?
+    if f.offset != 0 {
+        ensure(Linux.seek(fd, f.offset.to_i64(), 0)? == f.offset.to_i64(), "cannot restore proc root offset")?
+    }
+    install_descriptor(fd, f.fd)?
+}
+
+fn proc_roots(entries: Vec<FileImage>) -> u64 {
+    let count = 0u64
+    for f in entries { if f.kind == "procroot" && f.alias < 0 { count = count + 1 } }
+    count
+}
+
+priv fn pending_root_prefix(entries: Vec<FileImage>) -> bool {
+    for f in entries {
+        if f.kind == "procroot" && f.offset > 0 && f.offset < 256 { return true }
+    }
+    false
+}
+
+priv fn proc_order(k: Kernel) -> Vec<str> {
+    let names = Vec.new<str>()
+    for item in root_names(k) { names.push(item.name.clone()) }
+    names
+}
+
+fn save_proc_order(mut data: KernelImage, k: Kernel, entries: Vec<FileImage>) {
+    if k.proc_listings && pending_root_prefix(entries) { data.proc_order = proc_order(k) }
+}
+
+// Validate at decode, including in statefile. A saved value can only
+// select the same bounded virtual names as a command-line argument.
+fn root_image(data: KernelImage, entries: Vec<FileImage>) -> bool fails { Error } {
+    ensure(data.stubs.is_empty() || data.proc_listings, "proc stubs need directory listings")?
+    ensure(data.stubs.len() <= 64, "too many saved proc stubs")?
+    let seen = Set.new<str>()
+    for path in data.stubs {
+        ensure(path.starts_with("/proc/") && !seen.contains(path), "invalid saved proc stub")?
+        let parsed = proc_stubs(path[6..path.len()])?
+        ensure(parsed.len() == 1 && parsed[0] == path, "invalid saved proc stub name")?
+        seen.insert(path.clone())
+    }
+    let order = data.proc_order
+    let partial = data.proc_listings && pending_root_prefix(entries)
+    ensure(!order.is_empty() == partial, "missing or unexpected proc root index")?
+    if partial {
+        ensure(order.len() >= 2 && order.len() < 256 && order[0] == "." && order[1] == "..",
+            "invalid proc root prefix")?
+        let names = Set.new<str>()
+        for i in 2..order.len() {
+            let name = order[i]
+            ensure(valid_id(name) && virtual_leaf(name) && !std.text.is_ascii_digit(name.byte(0)) &&
+                !names.contains(name), "invalid proc root entry")?
+            names.insert(name.clone())
+        }
+    }
+    data.proc_listings || proc_roots(entries) > 0
+}
+
+fn resume_proc_settings(mut k: Kernel, data: KernelImage) fails { Error } {
+    if data.proc_listings { k.proc_listings = true }
+    if !data.stubs.is_empty() {
+        ensure(k.stubs.is_empty() || k.stubs == data.stubs, "proc stubs differ from checkpoint")?
+        k.stubs = data.stubs.clone()
+    }
+    if !data.proc_order.is_empty() {
+        ensure(k.proc && proc_order(k) == data.proc_order, "proc root listing changed across checkpoint")?
+    }
+}
+
+test "saved proc root can restore only a directory on the fixed guest mount" {
+    let f = FileImage { fd: 3, path: "/proc", kind: "procroot", directory: true, flags: 0xb8800,
+        device: 2, inode: 1, offset: 256, size: 0, seconds: 0, nanos: 0 }
+    file_image_valid(f, 2)?
+    for flags in [1u64, 2, 0x200, 0x200000, 0x10000000] {
+        f.flags = flags
+        assert (try file_image_valid(f, 2)).is_err()
+    }
+    f.flags = 0x290000
+    f.offset = 0
+    file_image_valid(f, 2)?
+    f.path = "/proc/1"
+    assert (try file_image_valid(f, 2)).is_err()
+}

@@ -1,0 +1,124 @@
+namespace bvisor
+
+// Look for watched inodes whose last application descriptor was closed.
+// Visit each selected tmpfs at most once. Never enter a nested mount,
+// follow a symlink or open a leaf for I/O based on a directory entry.
+struct WatchSearch {
+    wanted: Set<u64> = Set.new<u64>()
+    found: Map<u64, str> = Map.new<u64, str>()
+    budget: u64
+}
+
+priv fn search_marks(mut search: WatchSearch, parent: i32, name: str, path: str, depth: u64)
+    needs { Linux } fails { Error, std.os.Errno } {
+    ensure(depth < 128 && path.len() < 4096, "inotify search path too deep")?
+    let dir = provide { std.mem.Arena } {
+        try { Linux.open_in(437, parent.to_i64(), cstr(name)?, [0xb0000, 0, 15], 24)?.to_i32() }
+        catch {
+            std.os.Errno { code: 18 } => -1i32,
+            _ => ?,
+        }
+    }
+    if dir < 0 { return }
+    defer close(dir)
+    let dir_ino = stat_words(dir)?[1]
+    if search.wanted.contains(dir_ino) { search.found.insert(dir_ino, path.clone()) }
+    let buf = std.bytes.Bytes.zeroed(8192)
+    while search.found.len() < search.wanted.len() {
+        let n = Linux.getdents(217, dir.to_i64(), mut buf.slice_mut(0, 8192), 8192)?.to_u64()
+        if n == 0 { return }
+        let pos = 0u64
+        while pos < n && search.found.len() < search.wanted.len() {
+            ensure(n - pos >= 20, "truncated inotify search entry")?
+            let inode = std.bytes.load_u64_le(buf, pos)
+            let size = std.bytes.load_u16_le(buf, pos + 16).to_u64()
+            let ty = buf.byte(pos + 18)
+            ensure(size >= 20 && size <= n - pos, "invalid inotify search record")?
+            let start = pos + 19
+            pos = pos + size
+            ensure(search.budget > 0, "inotify search limit reached")?
+            search.budget = search.budget - 1
+            // tmpfs supplies d_type. Do not infer the type of a node
+            // at a mount boundary from the contents of the mounted tree.
+            if ty != 4 && (ty != 8 || !search.wanted.contains(inode) || search.found.contains(inode)) { continue }
+            let end = std.bytes.find_byte(buf, start, pos, 0)
+            ensure(end > start && end < pos, "invalid inotify search name")?
+            let leaf = buf.to_str_range(start, end) ?? { fail Error { message: "invalid inotify target encoding" } }
+            if leaf == "." || leaf == ".." { continue }
+            ensure(!leaf.contains("/"), "invalid inotify search component")?
+            let target = "$path/$leaf"
+            if ty == 4 { search_marks(mut search, dir, leaf, target, depth + 1)? }
+            else { search.found.insert(inode, target) }
+        }
+    }
+}
+
+priv fn add_watch_input(mut entries: Vec<FileImage>, root: i32, layer: str, layers: Map<str, Layer>,
+    device: u64, inode: u64, path: str, mut buffers: std.bytes.Bytes) needs { Linux } fails { Error, std.os.Errno } {
+    ensure(!entries.is_empty() && entries.len() < IMAGE_FILES && path.len() < 4096, "too many temporary inotify inputs")?
+    let node = saved_node(root, path)?
+    defer close(node)
+    let st = stat_words(node)?
+    let kind = st[3] & 0xf000
+    ensure(st[0] == device && st[1] == inode && (kind == 0x8000 || kind == 0x4000),
+        "watched inode changed during capture")?
+    let f = FileImage { fd: entries[entries.len() - 1].fd + 1, path: path.clone(),
+        directory: kind == 0x4000, offset: 0, flags: 0x200000,
+        device, inode, size: st[6], seconds: st[11], nanos: st[12] }
+    capture_regular(mut f, root, false, layers, mut buffers)?
+    ensure(f.layer == layer && f.layer_kind == "tmpfs", "inotify target is not private")?
+    f.transient = true
+    entries.push(f)
+}
+
+fn watch_device(device: u64) -> u64 {
+    (((device >> 8) & 4095) << 20) | device_minor(device)
+}
+
+fn find_watch_inputs(mut entries: Vec<FileImage>, marks: Map<i32, Vec<InodeWatch>>, root: i32,
+    layers: Map<str, Layer>, mut buffers: std.bytes.Bytes) needs { Linux } fails { Error, std.os.Errno } {
+    let missing = Vec.new<InodeWatch>()
+    let count = 0u64
+    for f in entries {
+        if f.kind != "inotify" || f.alias >= 0 { continue }
+        let list = marks.get_view(f.fd) ?? { fail Error { message: "missing inotify marks" } }
+        count = count + list.len()
+        ensure(count <= 256, "too many inotify marks")?
+        for i in 0..list.len() {
+            if resolve_mark(list[i], entries).is_none() { missing.push(list[i]) }
+        }
+    }
+    if missing.is_empty() { return }
+    let budget = ARCHIVE_ENTRIES
+    for path in layers.keys_view() {
+        let .Some(layer) = layers.get_view(path) else { continue }
+        if layer.kind != "tmpfs" || path == "/" { continue }
+        let mount = saved_node(root, path)?
+        defer close(mount)
+        let device = stat_words(mount)?[0]
+        let search = WatchSearch { budget }
+        for mark in missing {
+            if mark.device == watch_device(device) { search.wanted.insert(mark.inode) }
+        }
+        if search.wanted.len() == 0 { continue }
+        ensure(fs_type(mount)? == 0x01021994, "inotify search requires private tmpfs")?
+        search_marks(mut search, mount, ".", path, 0)?
+        ensure(search.found.len() == search.wanted.len(), "inotify target outside snapshot")?
+        budget = search.budget
+        for inode in search.found.keys_view() {
+            let target = search.found.lookup(inode) ?? { fail Error { message: "missing watch path" } }
+            add_watch_input(mut entries, root, path, layers, device, inode, target, mut buffers)?
+        }
+    }
+}
+
+fn temporary_watch(f: FileImage) -> bool {
+    f.transient && f.kind == "file" && f.flags == 0x200000 && f.layer_kind == "tmpfs" &&
+        !f.layer.is_empty() && f.version.is_none()
+}
+
+fn temporary_watches(task: TaskImage) -> u64 {
+    let count = 0u64
+    for f in task.entries { if temporary_watch(f) { count = count + 1 } }
+    count
+}

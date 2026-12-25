@@ -1,0 +1,462 @@
+namespace bvisor
+
+fn pointers(words: Vec<str>) -> Vec<u64> needs { std.mem.Arena } fails { std.os.Errno } {
+    let out = Vec.with_capacity<u64>(words.len() + 1)
+    for word in words { out.push(cstr(word)?.as_ptr()) }
+    out.push(0)
+    out
+}
+
+// The supervisor is still waiting for the launch handshake and cannot
+// serve notifications yet. A single iovec on the private seqpacket
+// socket keeps setup and exec errors independent of write tracing.
+priv fn gate_message(fd: i32, text: str) needs { Linux } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let ptr = cstr(text)?.as_ptr()
+        let n = Linux.write_vector(20, fd.to_i64(), [ptr, text.len()], 1, 0, 0, 0)?
+        if n != text.len().to_i64() { fail std.os.Errno { code: 5 } }
+    }
+}
+
+fn exec_program(p: Process, executable: i32, exec_path: str) needs { Linux } fails { std.os.Errno } {
+    if p.args.is_empty() { fail std.os.Errno { code: 22 } }
+    provide { std.mem.Arena } {
+        let argv = pointers(p.args)?
+        let env = pointers(p.env)?
+        if executable >= 0 { let _ = Linux.execfd(executable, argv, env)? }
+        let exe = if exec_path.is_empty() { p.args[0].clone() } else { exec_path.clone() }
+        if exe.contains("/") {
+            let _ = Linux.exec(cstr(exe)?, argv, env)?
+        } else {
+            let path = DEFAULT_PATH
+            for entry in p.env {
+                if entry.starts_with("PATH=") { path = entry[5..entry.len()].clone() }
+            }
+            let error = 2i32
+            for dir in path.split(":") {
+                let base = if dir.is_empty() { "." } else { dir.clone() }
+                let full = "$base/$exe"
+                try {
+                    let _ = Linux.exec(cstr(full)?, argv, env)?
+                } catch {
+                    std.os.Errno { code: 13 } => error = 13,
+                    std.os.Errno { code: 2 } | std.os.Errno { code: 20 } => continue,
+                    _ => ?,
+                }
+            }
+            fail std.os.Errno { code: error }
+        }
+    }
+}
+
+const LAST_CAPABILITY: u64 = 40 // CAP_CHECKPOINT_RESTORE
+
+fn drop_privileges() needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.prctl(38, 1, 0, 0, 0)? // PR_SET_NO_NEW_PRIVS
+    // SECBIT_NOROOT | SECBIT_NOROOT_LOCKED: executing as namespace root
+    // must not restore the capabilities dropped below.
+    let _ = Linux.prctl(28, 3, 0, 0, 0)?
+    for cap in 0..(LAST_CAPABILITY + 1) { let _ = Linux.prctl(24, cap, 0, 0, 0)? }
+    let _ = Linux.caps([0x20080522, 0], [0, 0, 0, 0, 0, 0])?
+}
+
+// This parent exists in the container PID namespace. The supervisor is
+// outside it and cannot create a grandchild namespace with a single fork.
+// Keep a reaper so the exact termination status crosses both boundaries.
+fn fork_private_init() needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.unshare(0x20000000)?
+    let child = Linux.fork()?
+    if child == 0 {
+        let _ = Linux.prctl(1, 9, 0, 0, 0)?
+        return
+    }
+    drop_privileges()?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let _ = Linux.close_range(0, 0xffffffff, 0)?
+    let status: Vec<i32> = [0]
+    let _ = Linux.wait(child, mut status, 0)?
+    Linux.exit(exit_code(status[0]).to_i32())
+}
+
+fn guest(root: str, c: Config, p: Process, group: str, gate: i32, files: Files, program: GuestFilters)
+    needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)? // parent death kills this guest
+    if files.thp_disable != 0 {
+        // PR_SET_THP_DISABLE survives fork and exec. The guest filter
+        // admits only the query, so all descendants keep this limit.
+        let _ = Linux.prctl(41, 1, (files.thp_disable & 2).to_u64(), 0, 0)?
+        ensure(inherited_thp()? == files.thp_disable, "cannot set transparent huge page policy")?
+    }
+    if files.startup < 0 { exec_affinity(p, true)? }
+    if files.new_pidns { fork_private_init()? }
+    let _ = Linux.session()?
+    let _ = Linux.signal(13, 0)
+    let stdio = files.fds
+    for i in 0..3 {
+        check_stream(stdio[i], .Standard)?
+        if stdio[i] != i.to_i32() { let _ = Linux.dup(stdio[i], i.to_i32())? }
+    }
+    if p.terminal { let _ = Linux.ioctl_arg(0, 0x540e, 0)? }
+    let bindings = std.bytes.Bytes.new()
+    if files.startup >= 0 {
+        let count = if files.saved_task is .Some(image) { image.entries.len() } else { 0u64 }
+        setup_proc(root, c, gate, count, mut bindings)?
+    }
+    enter_guest_group(group, files.device_dir)?
+    if files.startup < 0 { exec_affinity(p, false)? }
+    else if p.cpuAffinity is .Some(cpu) { stage_affinity(cpu.createContainer)? }
+    apply_schedule(p)?
+    let _ = Linux.unshare(0x02000000)?
+    if files.startup >= 0 {
+        if c.hooks.runtime() || !c.hooks.createContainer.is_empty() {
+            let _ = Linux.unshare(0x20000)?
+            before_pivot(files, c.hooks)?
+        }
+        close(files.startup)
+    }
+    if files.new_pidns { private_proc(root, c)? }
+    enter_root(root, c, false)?
+    provide { std.mem.Arena } { let _ = Linux.chdir(cstr(p.cwd)?)? }
+    if p.user.umask is .Some(mask) { let _ = Linux.mask(mask) }
+    let _ = Linux.close_range(3, 0xffffffff, 4)? // CLOSE_RANGE_CLOEXEC
+    // An outer sandbox may deny the new mount API. Keep the normal
+    // root rules in that case, with no additional queue permission.
+    let queues = try { queue_tree()? } catch {
+        std.os.Errno { code: 1 } | std.os.Errno { code: 13 } | std.os.Errno { code: 38 } => -1,
+        _ => ?,
+    }
+    if queues >= 0 && files.targets.contains(queues) {
+        let pin = Linux.fcntl(queues, 1030, descriptor_floor(files)?)?
+        close(queues)
+        queues = pin
+    }
+    drop_privileges()?
+    if c.linux.personality.is_some() {
+        let compat = if files.saved_task is .Some(image) { image.linux32 } else { domain32(c.linux) }
+        let _ = Linux.personality(135, if compat { 8 } else { 0 })?
+    }
+    if files.startup >= 0 && !c.hooks.startContainer.is_empty() { before_exec(gate, files, c)? }
+    let exe = remap(files)?
+    try { confine_fs(c, exe, false, queues)? } catch {
+        std.os.Errno { code } => fail Error { message: "Landlock filesystem setup failed (errno $code, ABI 5 required)" },
+    }
+    close(queues)
+    if files.saved_task is .Some(image) {
+        if !image.mqueues.is_empty() {
+            for lim in p.rlimits {
+                if lim.r#type == "RLIMIT_MSGQUEUE" { let _ = Linux.limit(12, [lim.soft, lim.hard])? }
+            }
+        }
+        install_routes(image, files.route_inputs)?
+        install_proc_directories(image, files.proc_inputs)?
+        if bindings.is_empty() { restore_files(image, files.buffers)? }
+        else {
+            let task = image.clone()
+            apply_bindings(mut task, bindings)?
+            restore_files(task, files.buffers)?
+        }
+    }
+    if files.image_copy != 0 {
+        ensure(files.saved_task.is_some() && files.image_copy >= 3 && exe > files.image_copy &&
+            gate > files.image_copy && anonymous_file(exe)?, "invalid sealed image descriptor")?
+        let _ = Linux.dup(exe, files.image_copy)?
+    }
+    // Pin this task's private procfs directory after the pivot, OCI
+    // masks, privilege drop and Landlock. A nested exec can have a
+    // different proc mount from init. Never substitute the supervisor's.
+    let net = guest_net_directory(c)
+    let handles = Vec.new<i32>()
+    if !files.netlink { handles.push(install_filter(program.base)?) }
+    if files.new_pidns {
+        let me = Linux.pidfd(434, Linux.pid().to_i64(), 0)?.to_i32()
+        handles.push(me)
+    }
+    if net >= 0 { handles.push(net) }
+    // With virtual netlink both sendmsg and sendmmsg need the listener.
+    // Transfer auxiliary handles first, then publish the listener's number
+    // with writev and keep it stable until the supervisor starts this task.
+    send_fds(gate, if files.netlink { "handles" } else { "ready" }, handles)?
+    close_all(handles)
+    let notify = if files.netlink { install_filter(program.base)? } else { -1i32 }
+    if notify >= 0 { gate_message(gate, "$notify")? }
+    // recv without a source address stays direct even with virtual
+    // netlink and read tracing. The guest OCI profile is not yet active.
+    let message = std.bytes.Bytes.zeroed(6)
+    ensure(Linux.recv(gate, mut message.slice_mut(0, 6), 0)? == 5 && message.to_str_range(0, 5)? == "start", "launch cancelled")?
+    close(notify)
+    // With no start hooks the final gate is the first start signal.
+    // Apply the mask before installing the OCI syscall profile.
+    if files.startup >= 0 && c.hooks.startContainer.is_empty() { start_affinity(p)? }
+    if files.infrastructure {
+        // This PID owns the sandbox lifetime. There is no workload
+        // executable, so close all inherited files explicitly.
+        let _ = Linux.close_range(0, 0xffffffff, 0)?
+        while true { let _ = Linux.pause() ?? -1 }
+    }
+    for lim in p.rlimits { let _ = Linux.limit(resource(lim.r#type)?, [lim.soft, lim.hard])? }
+    apply_profile(program)?
+    exec_program(p, exe, files.exec_path)?
+}
+
+@derive(Copy)
+struct Task {
+    pid: i32
+    runner: i32
+    pidfd: i32
+    gate: i32
+    notify: i32
+    net_dir: i32 = -1
+    client: i32 = -1
+    console: i32 = -1
+    internal: i32 = 1
+    peer_signals: bool = false
+}
+
+fn terminate(pid: i32) needs { Linux } {
+    if pid <= 0 { return }
+    let status: Vec<i32> = [0]
+    if (Linux.wait(pid, mut status, 1) ?? -1) != 0 { return }
+    let _ = Linux.kill(pid, 9) ?? -1
+    let _ = Linux.wait(pid, mut status, 0) ?? -1
+}
+
+fn release(t: Task) needs { Linux } {
+    close(t.pidfd)
+    close(t.console)
+    close(t.net_dir)
+    close(t.notify)
+    close(t.gate)
+    close(t.client)
+}
+
+// Apply a soft cap to the supervisor and both kinds of filesystem
+// workers. Keep the caller's limits for guest setup and subsequent exec
+// jobs. Only the OCI process settings should change the guest limit.
+@derive(Copy)
+struct HostFiles { soft: u64 = 0, hard: u64 = 0 }
+
+fn cap_host_files(maximum: u64) -> HostFiles needs { Linux } fails { std.os.Errno } {
+    if maximum == 0 { return HostFiles {} }
+    let bounds: Vec<u64> = [0, 0]
+    let _ = Linux.get_limit(7, mut bounds)?
+    if maximum >= bounds[0] { return HostFiles {} }
+    let _ = Linux.limit(7, [maximum, bounds[1]])?
+    HostFiles { soft: bounds[0], hard: bounds[1] }
+}
+
+fn spawn_task(root: str, c: Config, p: Process, group: str, files: Files, program: GuestFilters) -> Task
+    needs { Linux } fails { std.os.Errno, Error } {
+    let floor = descriptor_floor(files)?
+    let pair = socket_pair()?
+    errdefer close(pair.0)
+    let pid = Linux.fork()?
+    if pid == 0 {
+        close(pair.0)
+        if !files.launch_mask.is_empty() && (Linux.sigmask(2, files.launch_mask, 0) ?? -1) < 0 { Linux.exit(1) }
+        if files.inherited.soft > 0 {
+            if (Linux.limit(7, [files.inherited.soft, files.inherited.hard]) ?? -1) < 0 {
+                reply(pair.1, "cannot restore guest descriptor limit")
+                Linux.exit(1)
+            }
+        }
+        let gate = Linux.fcntl(pair.1, 1030, floor) ?? -1
+        if gate < 0 { Linux.exit(1) }
+        close(pair.1)
+        try { guest(root, c, p, group, gate, files, program)? } catch {
+            Error { message } => { gate_message(gate, message) ?? {} },
+            std.os.Errno { code } => {
+                let program_name = if p.args.is_empty() { "(no process)" } else { p.args[0].clone() }
+                gate_message(gate, "guest setup/exec $program_name: errno $code") ?? {}
+            },
+            std.Malformed { .. } => { gate_message(gate, "invalid start packet") ?? {} },
+        }
+        Linux.exit(127)
+    }
+    close(pair.1)
+    errdefer terminate(pid)
+    // An explicit PTY is a separate grant from inherited standard
+    // streams. Keep a stable duplicate for F_DUPFD_QUERY until exit.
+    let console = -1i32
+    if p.terminal && (c.linux.device_access & 128) != 0 && console_slave(files.fds[0])? {
+        console = Linux.fcntl(files.fds[0], 1030, 3)?
+    }
+    errdefer close(console)
+    let pidfd = Linux.pidfd(434, pid.to_i64(), 0)?.to_i32()
+    Task { pid, runner: pid, pidfd, gate: pair.0, notify: -1, console }
+}
+
+priv fn launch_packet(t: Task, nested: bool) -> Message needs { Linux } fails { std.os.Errno, Error, std.Malformed } {
+    let msg = receive_fds(t.gate, 4096)?
+    if msg.body != "handles" { return msg }
+    errdefer close_all(msg.fds)
+    let required = if nested { 1u64 } else { 0u64 }
+    ensure(msg.fds.len() == required || msg.fds.len() == required + 1, "unexpected launch descriptors")?
+    let owner = if nested { msg.fds[0] } else { t.pidfd }
+    ensure(readable(t.gate, 10000), "timed out waiting for the guest filter")?
+    let reply = recv(t.gate)?
+    let number = id_number(reply) ?? { fail Error { message: if reply.is_empty() { "guest filter installation failed" } else { reply.clone() } } }
+    let listener = Linux.get_task_fd(438, owner.to_i64(), number.to_i64(), 0)?.to_i32()
+    let fds: Vec<i32> = [listener]
+    for fd in msg.fds { fds.push(fd) }
+    Message { body: "ready", fds }
+}
+
+fn ready_task(mut t: Task, c: Config, files: Files) needs { Linux } fails { std.os.Errno, Error, std.Malformed } {
+    let timeout = if files.startup >= 0 && c.hooks.any() { -1i32 } else { 10000i32 }
+    ensure(readable(t.gate, timeout), "guest setup timed out")?
+    let msg = launch_packet(t, files.new_pidns)?
+    errdefer close_all(msg.fds)
+    if files.startup >= 0 && !c.hooks.startContainer.is_empty() && msg.body == "prepared" {
+        ensure(msg.fds.is_empty(), "unexpected hook descriptors")?
+        t.internal = internal_pid(t.pid)
+        return
+    }
+    let expected = if files.new_pidns { 2u64 } else { 1u64 }
+    ensure(msg.body == "ready" && (msg.fds.len() == expected || msg.fds.len() == expected + 1),
+        if msg.body.is_empty() { "guest died during setup" } else { msg.body.clone() })?
+    let workload = if files.new_pidns { host_pidfd(msg.fds[1])? } else { t.pid }
+    let internal = internal_pid(workload)
+    ensure(internal > 0 && (files.startup < 0 || internal == 1), "invalid guest PID during setup")?
+    if files.new_pidns {
+        // The waiting launch stub passed its own pidfd. The outer
+        // runner's pidfd refers to the private namespace reaper.
+        if files.trace_nested { trace_launch(workload, msg.fds[1])? }
+        close(msg.fds[1])
+    }
+    t.pid = workload
+    t.internal = internal
+    if msg.fds.len() > expected { t.net_dir = msg.fds[expected] }
+    t.notify = msg.fds[0]
+}
+
+// A launcher can allocate memory after receiving "start" (notably
+// while copying an OCI policy). Fixed mappings and unmaps notify on
+// every platform. There is no guest address metadata before exec.
+// Poll the close-on-exec gate last and give it priority so the first
+// workload request stays queued. Bound the whole launch by one deadline.
+priv fn observe_first_exec(t: Task, observe_exec: bool) needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    let end = std.sys.Clock.now() + 10000000000
+    let fds: Vec<u64> = [watch(t.notify), watch(t.gate)]
+    while true {
+        let ms = deadline_ms(end, std.sys.Clock.now(), 10000)
+        ensure(ms > 0 && Linux.poll(mut fds, 2, ms)? > 0, "exec timed out")?
+        if ready(fds[1]) { return }
+        ensure((fds[0] >> 48 & 1) != 0, "unexpected launcher exit")?
+        let buf: [u64; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let _ = Linux.ioctl_words(t.notify, 0xc0502100, mut buf)?
+        let r = received_request(t.notify, buf)
+        let mapping = r.nr == 9 || r.nr == 11 || r.nr == 25
+        let exec = observe_exec && (r.nr == 59 || r.nr == 322)
+        ensure(r.tid == t.pid.to_u32() && (mapping || exec), "unexpected launch notification")?
+        ensure(r.continued(), "launcher exec interrupted")?
+    }
+}
+
+@derive(Copy)
+enum LaunchMonitor { Gate, Trace, Observe }
+
+fn start_task(mut t: Task, monitor: LaunchMonitor) needs { Linux, std.sys.Clock }
+    fails { Error, std.os.Errno, std.Malformed } {
+    ensure(t.gate >= 0, "already started")?
+    if t.notify < 0 {
+        send(t.gate, "start")?
+        // startContainer hooks run before the workload filter is active.
+        // Transfer the listener only after they have exited.
+        let ready = launch_packet(t, false)?
+        errdefer close_all(ready.fds)
+        ensure(ready.body == "ready" && (ready.fds.len() == 1 || ready.fds.len() == 2),
+            if ready.body.is_empty() { "start hook exited" } else { ready.body.clone() })?
+        if ready.fds.len() == 2 { t.net_dir = ready.fds[1] }
+        t.notify = ready.fds[0]
+    }
+    if (monitor is .Trace) && t.runner == t.pid { trace_launch(t.pid, t.pidfd)? }
+    send(t.gate, "start")?
+    observe_first_exec(t, monitor is .Observe)?
+    let err = recv(t.gate)?
+    close(t.gate)
+    t.gate = -1
+    ensure(err.is_empty(), err)?
+}
+
+// PR_GET_THP_DISABLE reports 0 (default), 1 (disabled) or
+// 3 (disabled except for mappings explicitly advised by the task).
+fn valid_thp(policy: u32) -> bool {
+    policy == 0 || policy == 1 || policy == 3
+}
+
+fn inherited_thp() -> u32 needs { Linux } fails { Error, std.os.Errno } {
+    let policy = try { Linux.prctl(42, 0, 0, 0, 0)?.to_u32() } catch {
+        // A kernel built without CONFIG_TRANSPARENT_HUGEPAGE.
+        std.os.Errno { code: 22 } => 0u32,
+        _ => ?,
+    }
+    ensure(valid_thp(policy), "unknown transparent huge page policy")?
+    policy
+}
+
+fn restrict_thp(current: u32, saved: u32) -> u32 {
+    if current == 1 || saved == 1 { 1 }
+    else { current | saved }
+}
+
+test "restoring huge page policy can only reduce the set of eligible mappings" {
+    for value in [0u32, 1, 3] {
+        assert valid_thp(value)
+        assert restrict_thp(value, 0) == value && restrict_thp(0, value) == value
+        assert restrict_thp(value, 1) == 1 && restrict_thp(1, value) == 1
+    }
+    assert restrict_thp(3, 3) == 3
+    assert !valid_thp(2) && !valid_thp(4) && !valid_thp(0xffffffff)
+}
+
+struct Files {
+    device_dir: i32 = -1
+    thp_disable: u32 = 0
+    netlink: bool = false
+    trace_nested: bool = false
+    launch_mask: Vec<u64> = []
+    inherited: HostFiles = HostFiles {}
+    fds: Vec<i32>
+    targets: Vec<i32>
+    exec_path: str
+    infrastructure: bool = false
+    new_pidns: bool = false
+    startup: i32 = -1
+    state: Option<State> = .None
+    saved_task: Option<TaskImage> = .None
+    route_inputs: Vec<i32> = []
+    proc_inputs: Vec<i32> = []
+    image_copy: i32 = 0
+    buffers: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn descriptor_floor(files: Files) -> i32 fails { Error } {
+    ensure(files.fds.len() == 3 + files.targets.len(), "descriptor count mismatch")?
+    let floor = std.num.max(3i32, files.image_copy + 1)
+    if files.saved_task is .Some(task) {
+        for entry in task.entries { floor = std.num.max(floor, entry.fd + 1) }
+    }
+    for d in files.targets {
+        ensure(d == -1 || (d >= 3 && d <= 1048575), "invalid descriptor target")?
+        floor = std.num.max(floor, d + 1)
+    }
+    floor
+}
+
+// Duplicate above every target before installing any mapping. This also
+// handles cycles where one target is another mapping's source.
+fn remap(files: Files) -> i32 needs { Linux } fails { Error, std.os.Errno } {
+    let floor = descriptor_floor(files)?
+    let copies = Vec.new<i32>()
+    for j in 0..files.targets.len() {
+        let fd = files.fds[3 + j]
+        check_stream(fd, stream_kind(files.targets[j]))?
+        copies.push(Linux.fcntl(fd, 1030, floor)?)
+    }
+    let exe = -1i32
+    for i in 0..copies.len() {
+        let dst = files.targets[i]
+        if dst < 0 { exe = copies[i] } else { let _ = Linux.dup(copies[i], dst)? }
+    }
+    exe
+}

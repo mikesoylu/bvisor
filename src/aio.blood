@@ -1,0 +1,246 @@
+namespace bvisor
+
+// Linux native AIO, x86-64. Completion storage belongs to the supervisor.
+// No guest control block or context is passed to the host AIO subsystem.
+const AIO_CONTEXTS: u64 = 64
+const AIO_DEPTH: u64 = 4096
+const AIO_TOTAL: u64 = 16384
+const AIO_BATCH: u64 = 32
+const AIO_TRANSFER: u64 = 65536
+
+@derive(std.Json, Copy)
+struct AioEvent {
+    tag: u64
+    object: u64
+    result: u64
+}
+
+struct AioWait {
+    request: Request
+    deadline: u64
+}
+
+struct AioContext {
+    id: u64
+    group: i32
+    maps: i32
+    owner: i32
+    capacity: u64
+    events: Vec<AioEvent> = []
+    head: u64 = 0
+    count: u64 = 0
+    waiting: Vec<AioWait> = []
+    polls: Vec<AioPoll> = []
+}
+
+fn enqueue_aio(mut q: AioContext, event: AioEvent) {
+    let index = (q.head + q.count) % q.capacity
+    if index == q.events.len() { q.events.push(event) }
+    else { q.events[index] = event }
+    q.count = q.count + 1
+}
+
+fn aio_result(q: AioContext, count: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(count * 32)
+    for i in 0..count {
+        let event = q.events[(q.head + i) % q.capacity]
+        out.push_u64_le(event.tag)
+        out.push_u64_le(event.object)
+        out.push_u64_le(event.result)
+        out.push_u64_le(0)
+    }
+    out
+}
+
+fn release_aio(q: AioContext) needs { Linux } {
+    for waiter in q.waiting { waiter.request.respond(0, 22) }
+    close_polls(q.polls)
+    close(q.maps)
+    close(q.owner)
+}
+
+fn reap_aio(mut contexts: Vec<AioContext>) needs { Linux } {
+    let i = contexts.len()
+    while i > 0 {
+        i = i - 1
+        if readable(contexts[i].owner, 0) || !live_space(contexts[i].maps) {
+            let q = contexts.swap_remove(i) ?? { continue }
+            release_aio(q)
+        }
+    }
+}
+
+// libaio probes a word at offset 16 of its opaque handle before falling
+// back to io_getevents. Select a readable, non-ring slot in the task's
+// existing vDSO. Never modify the vDSO or use the handle as an I/O target.
+fn aio_handle(contexts: Vec<AioContext>, group: i32, r: Request) -> u64 needs { Linux } fails { std.os.Errno } {
+    let fd = open("/proc/${r.tid}/auxv", 0, 0)?
+    defer close(fd)
+    let raw = std.bytes.Bytes.zeroed(512)
+    let n = Linux.read(fd, mut raw.slice_mut(0, 512))?.to_u64()
+    let base = 0u64
+    for i in 0..(n / 16) {
+        if std.bytes.load_u64_le(raw, i * 16) == 33 { base = std.bytes.load_u64_le(raw, i * 16 + 8); break }
+    }
+    if base == 0 || base >= 0x800000000000 || (base & 4095) != 0 { fail std.os.Errno { code: 95 } }
+    let page = r.input(base, 4096)?
+    if std.bytes.load_u32_le(page, 0) != 0x464c457f { fail std.os.Errno { code: 95 } }
+    for slot in 0..128 {
+        if std.bytes.load_u32_le(page, slot * 32 + 16) == 0xa10a10a1 { continue }
+        let id = base + slot * 32
+        let taken = for q in contexts { if q.group == group && q.id == id { break true } } else { false }
+        if !taken { return id }
+    }
+    fail std.os.Errno { code: 11 }
+}
+
+fn setup_aio(mut contexts: Vec<AioContext>, group: i32, r: Request) needs { Linux } fails { std.os.Errno } {
+    let depth = r.a & 0xffffffff
+    if std.bytes.load_u64_le(r.input(r.b, 8)?, 0) != 0 || depth == 0 { fail std.os.Errno { code: 22 } }
+    reap_aio(mut contexts)
+    let total = depth
+    for q in contexts { total = total + q.capacity }
+    if depth > AIO_DEPTH || total > AIO_TOTAL || contexts.len() >= AIO_CONTEXTS { fail std.os.Errno { code: 11 } }
+    let id = aio_handle(contexts, group, r)?
+    let maps = open("/proc/${r.tid}/maps", 0, 0)?
+    errdefer close(maps)
+    let owner = Linux.pidfd(434, group.to_i64(), 0)?.to_i32()
+    errdefer close(owner)
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(id)
+    let code = r.copy_out(r.b, out)
+    if code != 0 { fail std.os.Errno { code: code.to_i32() } }
+    if !r.complete(0, 0) { close(owner); close(maps); return }
+    contexts.push(AioContext { id, maps, owner, group, capacity: depth })
+}
+
+fn relative_deadline(r: Request, address: u64) -> u64 needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if address == 0 { return 0 }
+    let data = r.input(address, 16)?
+    let sec = std.bytes.load_u64_le(data, 0)
+    let ns = std.bytes.load_u64_le(data, 8)
+    if sec > 0x7fffffffffffffff || ns >= 1000000000 { fail std.os.Errno { code: 22 } }
+    std.sys.Clock.now() + std.num.min(sec, 9223372035) * 1000000000 + ns
+}
+
+// A failed or interrupted copy must leave every completion available.
+fn deliver_aio(mut q: AioContext, wait: AioWait, now: u64) -> bool needs { Linux } {
+    let r = wait.request
+    if !r.valid() { return true }
+    if q.count < r.b && (wait.deadline == 0 || now < wait.deadline) { return false }
+    let count = std.num.min(q.count, r.c)
+    if count == 0 { r.respond(0, 0); return true }
+    let code = r.copy_out(r.d, aio_result(q, count))
+    if code != 0 { r.respond(0, code); return true }
+    if r.complete(count, 0) {
+        q.head = (q.head + count) % q.capacity
+        q.count = q.count - count
+    }
+    true
+}
+
+fn wake_aio(mut q: AioContext, now: u64) needs { Linux } {
+    if q.waiting.is_empty() { return }
+    let waits = std.mem.replace(mut q.waiting, Vec.new<AioWait>())
+    for waiter in waits {
+        if !deliver_aio(mut q, waiter, now) { q.waiting.push(waiter.clone()) }
+    }
+}
+
+fn aio_timeout(contexts: Vec<AioContext>, timeout: i32) -> i32 needs { std.sys.Clock } {
+    let deadline = 0u64
+    for q in contexts {
+        for w in q.waiting {
+            if w.deadline != 0 && (deadline == 0 || w.deadline < deadline) { deadline = w.deadline }
+        }
+    }
+    deadline_timeout(deadline, timeout)
+}
+
+fn expire_aio(mut contexts: Vec<AioContext>) needs { Linux, std.sys.Clock } {
+    if contexts.is_empty() { return }
+    let now = std.sys.Clock.now()
+    for i in 0..contexts.len() {
+        let due = for w in contexts[i].waiting {
+            if w.deadline != 0 && now >= w.deadline { break true }
+        } else { false }
+        if due { wake_aio(mut contexts[i], now) }
+    }
+}
+
+fn forget_aio(mut contexts: Vec<AioContext>, fd: i32) needs { Linux } {
+    for q in mut contexts {
+        let i = q.waiting.len()
+        while i > 0 {
+            i = i - 1
+            if q.waiting[i].request.fd == fd { let _ = q.waiting.swap_remove(i) ?? { continue } }
+        }
+    }
+    reap_aio(mut contexts)
+}
+
+fn aio_call(mut contexts: Vec<AioContext>, files: SyncDomain, cgroup: str, channel: i32, r: Request, sigset: u64)
+    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if !r.valid() { return }
+    let group = request_group(r)
+    if group == 0 || !r.valid() { fail std.os.Errno { code: 3 } }
+    if r.nr == 206 { setup_aio(mut contexts, group, r)?; return }
+    if r.nr == 210 {
+        if r.b >= 0x8000000000000000 { fail std.os.Errno { code: 14 } }
+        if std.bytes.load_u32_le(r.input(r.b + 8, 4)?, 0) != 0 { fail std.os.Errno { code: 22 } }
+    }
+    if r.nr == 333 && sigset != 0 {
+        // io_pgetevents can pass a pointer to a null signal mask. A
+        // temporary mask change cannot be atomic across notification.
+        let arg = r.input(sigset, 16)?
+        if std.bytes.load_u64_le(arg, 0) != 0 {
+            if std.bytes.load_u64_le(arg, 8) != 8 { fail std.os.Errno { code: 22 } }
+            fail std.os.Errno { code: 95 }
+        }
+    }
+    for i in 0..contexts.len() {
+        if contexts[i].group != group || contexts[i].id != r.a { continue }
+        if readable(contexts[i].owner, 0) || !live_space(contexts[i].maps) {
+            reap_aio(mut contexts)
+            break
+        }
+        if r.nr == 207 {
+            if !r.complete(0, 0) { return }
+            let q = contexts.swap_remove(i) ?? { return }
+            release_aio(q)
+        } else if r.nr == 210 {
+            cancel_aio(mut contexts[i], r, channel)?
+        } else if r.nr == 208 || r.nr == 333 {
+            if r.b > r.c || r.c > 0x7fffffff { fail std.os.Errno { code: 22 } }
+            let waiter = AioWait { request: r, deadline: relative_deadline(r, r.e)? }
+            let now = std.sys.Clock.now()
+            if !deliver_aio(mut contexts[i], waiter, now) {
+                wake_aio(mut contexts[i], now)
+                if contexts[i].waiting.len() >= 64 { fail std.os.Errno { code: 11 } }
+                contexts[i].waiting.push(waiter)
+            }
+        } else {
+            let limit = AIO_POLL_MAX
+            for j in 0..contexts.len() {
+                if j != i { limit = limit - contexts[j].polls.len() }
+            }
+            submit_aio(mut contexts[i], files, cgroup, channel, r, limit)?
+            wake_aio(mut contexts[i], std.sys.Clock.now())
+        }
+        return
+    }
+    fail std.os.Errno { code: 22 }
+}
+
+test "native AIO completions are ordered through ring wrap and carry signed results" {
+    let q = AioContext { id: 8, group: 1, maps: -1, owner: -1, capacity: 2 }
+    enqueue_aio(mut q, AioEvent { tag: 1, object: 2, result: 3 })
+    enqueue_aio(mut q, AioEvent { tag: 4, object: 5, result: 0xfffffffffffffff7 })
+    q.count = 1
+    q.head = 1
+    enqueue_aio(mut q, AioEvent { tag: 6, object: 7, result: 8 })
+    let out = aio_result(q, 2)
+    assert out.len() == 64 && std.bytes.load_u64_le(out, 0) == 4
+    assert std.bytes.load_u64_le(out, 16) == 0xfffffffffffffff7
+    assert std.bytes.load_u64_le(out, 40) == 7 && std.bytes.load_u64_le(out, 56) == 0
+}

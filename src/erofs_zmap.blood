@@ -1,0 +1,378 @@
+namespace bvisor
+
+// Each logical block has an index. A head starts a new extent at a byte
+// offset in that block. A non-head continues an earlier extent. Compact
+// indexes pack two or sixteen entries with a shared physical base.
+struct ErofsMap {
+    algorithms: u8 = 0
+    interlaced: bool = false
+    fragment: Option<u64> = .None
+    compact: bool
+    big: bool
+    base: u64
+    count: u64
+    two_start: u64 = 0
+    two_end: u64 = 0
+    inline_size: u64 = 0
+    inline_at: u64 = 0
+}
+
+@derive(Copy)
+struct IndexPack { at: u64, bytes: u64, slot: u64 = 0 }
+
+fn ErofsMap.pack(m: ErofsMap, index: u64) -> IndexPack {
+    if !m.compact { return IndexPack { at: m.base + index * 8, bytes: 8 } }
+    if index >= m.two_start && index < m.two_end {
+        let num = index - m.two_start
+        return IndexPack { at: m.base + m.two_start * 4 + num / 16 * 32, bytes: 32, slot: num % 16 }
+    }
+    let saved = if index < m.two_start { 0u64 } else { (m.two_end - m.two_start) * 2 }
+    IndexPack { at: m.base + (index / 2) * 8 - saved, bytes: 8, slot: index % 2 }
+}
+
+priv fn erofs_map(fs: Erofs, node: ErofsInode) -> ErofsMap needs { Linux } fails { std.os.Errno } {
+    let h = std.bytes.Bytes.zeroed(8)
+    erofs_exact(fs.fd, node.data, mut h.slice_mut(0, 8))?
+    // The high bit turns the other 63 bits into a packed file offset.
+    // This form has no map entries at all.
+    if (h.byte(7) & 128) != 0 {
+        let at = std.bytes.load_u64_le(h, 0) & 0x7fffffffffffffff
+        return ErofsMap { compact: false, big: false, base: 0, count: 0, fragment: .Some(at) }
+    }
+    let flags = std.bytes.load_u16_le(h, 4)
+    let codecs = h.byte(6)
+    if flags > 63 || (codecs & 0xcc) != 0 || (codecs & 15) == 1 || (codecs >> 4) == 1 || h.byte(7) != 0 {
+        fail std.os.Errno { code: 95 }
+    }
+    let compact = node.compressed == 3
+    let m = ErofsMap { compact, big: (flags & 6) != 0, algorithms: h.byte(6), interlaced: (flags & 16) != 0,
+        base: node.data + (if compact { 8 } else { 16 }), count: (node.size + fs.block - 1) / fs.block }
+    if (flags & 32) != 0 {
+        erofs_require((flags & 8) == 0)?
+        m.fragment = .Some(std.bytes.load_u32_le(h, 0).to_u64())
+    }
+    if m.interlaced { erofs_require((fs.features & 32) != 0)? }
+    if m.big {
+        erofs_require((fs.features & 2) != 0 && (!compact || (flags & 6) == 6))?
+    }
+    if compact && (flags & 1) != 0 {
+        let lead = ((32 - m.base % 32) % 32) / 4
+        if m.count > lead {
+            m.two_start = lead
+            m.two_end = lead + (m.count - lead) / 16 * 16
+        }
+    }
+    let last = m.pack(m.count - 1)
+    m.inline_at = last.at + last.bytes
+    erofs_require(m.inline_at <= fs.bytes)?
+    if (flags & 8) != 0 {
+        m.inline_size = std.bytes.load_u16_le(h, 2).to_u64()
+        erofs_require((fs.features & 16) != 0 && m.inline_size > 0 &&
+            m.inline_at % fs.block + m.inline_size <= fs.block && m.inline_at + m.inline_size <= fs.bytes)?
+    }
+    m
+}
+
+// Read only a window around the request, large enough for the maximum
+// possible extent on either side. No file-sized table or index cache.
+struct IndexWindow { start: u64, data: std.bytes.Bytes }
+
+priv fn erofs_window(fs: Erofs, m: ErofsMap, offset: u64, end: u64) -> IndexWindow needs { Linux } fails { std.os.Errno } {
+    // Each LZ4 length byte adds at most 255 bytes. A DEFLATE distance
+    // can recur at a higher ratio, so allow the full decoded extent.
+    let bound = if m.algorithms == 0 && m.fragment.is_none() {
+        std.num.min(EROFS_DECODED_MAX, std.num.max(1u64, fs.codecs.lz4_blocks) * fs.block * 256)
+    } else { EROFS_DECODED_MAX }
+    let first = if offset > bound { (offset - bound) / fs.block } else { 0u64 }
+    let a = m.pack(first)
+    let b = m.pack(std.num.min(m.count - 1, (end + bound) / fs.block))
+    let n = b.at + b.bytes - a.at
+    erofs_require(n > 0 && n <= 524288)?
+    let data = std.bytes.Bytes.zeroed(n)
+    erofs_exact(fs.fd, a.at, mut data.slice_mut(0, n))?
+    IndexWindow { start: a.at, data }
+}
+
+@derive(Copy)
+struct ClusterIndex { kind: u64, value: u64, block: u64 = 0, partial: bool = false }
+
+priv fn compact_index(pack: [u8], slot: u64) -> ClusterIndex {
+    let bit = slot * (if pack.len() == 32 { 14u64 } else { 16u64 })
+    let v = std.bytes.load_u32_le(pack, bit / 8).to_u64() >> (bit % 8)
+    ClusterIndex { kind: (v >> 12) & 3, value: v & 4095 }
+}
+
+// Resolve a head relative to the physical base stored at the end of its
+// pack. Large clusters record their count in the first continuation.
+priv fn compact_block(data: [u8], slot: u64, big: bool) -> u64 fails { std.os.Errno } {
+    let blocks = if big { 0u64 } else { 1u64 }
+    let i = slot
+    while i > 0 {
+        i = i - 1
+        let p = compact_index(data, i)
+        if p.kind == 2 {
+            if (p.value & 2048) != 0 {
+                erofs_require(big && p.value > 2048)?
+                blocks = blocks + p.value - 2048
+                if i == 0 { break }
+                i = i - 1
+                continue
+            }
+            if big {
+                erofs_require(p.value >= 2)?
+                if p.value > i + 2 { break }
+                i = i + 2 - p.value
+                continue
+            }
+            erofs_require(p.value != 0)?
+            if p.value > i { break }
+            i = i - p.value
+        }
+        blocks = blocks + 1
+    }
+    std.bytes.load_u32_le(data, data.len() - 4).to_u64() + blocks
+}
+
+priv fn cluster_index(m: ErofsMap, window: IndexWindow, index: u64) -> ClusterIndex fails { std.os.Errno } {
+    erofs_require(index < m.count)?
+    let group = m.pack(index)
+    erofs_require(group.at >= window.start && group.at + group.bytes <= window.start + window.data.len())?
+    let pos = group.at - window.start
+    let src = window.data.view_range(pos, pos + group.bytes)
+    if m.compact { return compact_index(src, group.slot) }
+    let flags = std.bytes.load_u16_le(src, 0)
+    let kind = (flags & 3).to_u64()
+    let partial = (flags & 0x8000) != 0
+    erofs_require((flags & 0x7ffc) == 0 && (!partial || kind == 1 || kind == 3))?
+    if kind == 2 { return ClusterIndex { kind, value: std.bytes.load_u16_le(src, 4).to_u64() } }
+    ClusterIndex { kind, partial, value: std.bytes.load_u16_le(src, 2).to_u64(), block: std.bytes.load_u32_le(src, 4).to_u64() }
+}
+
+@derive(Copy)
+struct CompressedExtent {
+    partial: bool = false
+    fragment: Option<u64> = .None
+    logical: u64
+    end: u64
+    physical: u64
+    bytes: u64
+    plain: bool
+    algorithm: u8 = 0
+}
+
+priv fn erofs_extent(fs: Erofs, node: ErofsInode, m: ErofsMap, window: IndexWindow, offset: u64)
+    -> CompressedExtent fails { std.os.Errno } {
+    // Walk actual entries in both directions. A malformed backreference
+    // cannot skip a head or trigger an unbounded chain of reads.
+    let i = offset / fs.block
+    let head = cluster_index(m, window, i)?
+    while head.kind == 2 || i * fs.block + head.value > offset {
+        erofs_require(i > 0)?
+        i = i - 1
+        head = cluster_index(m, window, i)?
+    }
+    erofs_require(head.value < fs.block)?
+    let start = i * fs.block + head.value
+    let end = node.size
+    let blocks = 1u64
+    let j = i + 1
+    while j < m.count {
+        let next = cluster_index(m, window, j)?
+        if next.kind != 2 {
+            erofs_require(next.value < fs.block)?
+            end = j * fs.block + next.value
+            break
+        }
+        if (next.value & 2048) != 0 {
+            erofs_require(m.big && j == i + 1 && next.value < 4096)?
+            blocks = next.value - 2048
+        }
+        j = j + 1
+    }
+    erofs_require(start <= offset && offset < end && end <= node.size &&
+        end - start <= EROFS_DECODED_MAX && blocks * fs.block <= EROFS_ENCODED_MAX)?
+    if head.partial {
+        erofs_require((fs.features & 32) != 0 && (end < node.size || (m.fragment.is_none() && m.inline_size == 0)))?
+    }
+    if end == node.size && m.fragment is .Some(low) {
+        let pos = if m.compact { low } else { (head.block << 32) | low }
+        return CompressedExtent { logical: start, end, physical: 0, bytes: 0, plain: false,
+            fragment: .Some(pos) }
+    }
+    erofs_require(blocks != 0)?
+    let algorithm = if head.kind == 3 { m.algorithms >> 4 } else { m.algorithms & 15 }
+    if head.kind == 0 { erofs_require(blocks == 1)? }
+    else if algorithm == 0 { erofs_require(blocks <= fs.codecs.lz4_blocks)? }
+    else if algorithm == 2 { erofs_require(fs.codecs.deflate_window != 0)? }
+    else { erofs_require(algorithm == 3 && fs.codecs.zstd_window != 0)? }
+    let inline_data = m.inline_size > 0 && end == node.size
+    // A boundary entry after a packed tail may follow a zero-block
+    // continuation. Only the actual disk-backed head needs a block.
+    if m.compact && !inline_data {
+        let group = m.pack(i)
+        let pos = group.at - window.start
+        head.block = compact_block(window.data.view_range(pos, pos + group.bytes), group.slot, m.big)?
+    }
+    let physical = if inline_data { m.inline_at } else { head.block * fs.block }
+    let bytes = if inline_data { m.inline_size } else { blocks * fs.block }
+    erofs_require(physical + bytes <= fs.bytes && (head.kind != 0 || end - start <= bytes))?
+    CompressedExtent { logical: start, end, physical, bytes, plain: head.kind == 0, algorithm, partial: head.partial }
+}
+
+// A single large extent can span many FUSE requests. Retain at most one
+// partial read per worker. FUSE node IDs include the immutable image slot.
+struct ErofsCache {
+    scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
+    zstd: std.compress.zstd.DecompressScratch = std.compress.zstd.DecompressScratch.new()
+    id: u64 = 0
+    start: u64 = 0
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn cached_extent(cache: ErofsCache, id: u64, offset: u64, end: u64, mut out: std.bytes.Bytes) -> u64 {
+    if cache.id != id || id == 0 || offset < cache.start { return offset }
+    let skip = offset - cache.start
+    if skip >= cache.data.len() { return offset }
+    let n = std.num.min(end - offset, cache.data.len() - skip)
+    out.push_bytes(cache.data.view_range(skip, skip + n))
+    offset + n
+}
+
+@derive(Copy)
+struct PackedRead { offset: u64, count: u64 }
+
+priv fn packed_read(fs: Erofs, node: ErofsInode, base: u64, length: u64, skip: u64, count: u64)
+    -> PackedRead fails { std.os.Errno } {
+    let .Some(file) = fs.packed else { fail std.os.Errno { code: 5 } }
+    erofs_require(file.nid != node.nid && base <= file.size && length <= file.size - base &&
+        skip <= length && count <= length - skip)?
+    PackedRead { offset: base + skip, count }
+}
+
+// Interlaced literal data starts at the logical in-block offset and
+// wraps once within its physical block. A partial read can cross the seam.
+priv fn plain_extent(fs: Erofs, part: CompressedExtent, interlaced: bool, skip: u64, mut dst: [u8])
+    needs { Linux } fails { std.os.Errno } {
+    let shift = if interlaced { (part.logical + skip) % fs.block } else { skip }
+    erofs_require(shift < part.bytes && dst.len() <= part.bytes)?
+    let count = dst.len()
+    let right = std.num.min(count, part.bytes - shift)
+    erofs_exact(fs.fd, part.physical + shift, mut dst[0..right])?
+    if right < count {
+        erofs_require(interlaced && part.bytes == fs.block)?
+        erofs_exact(fs.fd, part.physical, mut dst[right..count])?
+    }
+}
+
+priv fn compressed_ranges(fs: Erofs, node: ErofsInode, offset: u64, count: u64,
+    mut out: std.bytes.Bytes, mut cache: ErofsCache) -> Option<PackedRead> needs { Linux } fails { std.os.Errno } {
+    if offset >= node.size || count == 0 { return .None }
+    let id = fs.base + node.nid
+    let end = offset + std.num.min(count, node.size - offset)
+    let cursor = cached_extent(cache, id, offset, end, mut out)
+    if cursor == end { return .None }
+    let m = erofs_map(fs, node)?
+    if m.fragment is .Some(base) {
+        if m.count == 0 { return .Some(packed_read(fs, node, base, node.size, cursor, end - cursor)?) }
+        let .Some(file) = fs.packed else { fail std.os.Errno { code: 5 } }
+        erofs_require(node.nid != file.nid)?
+    }
+    let window = erofs_window(fs, m, cursor, end)?
+    let encoded = std.bytes.Bytes.new()
+    let pad = if (fs.features & 1) != 0 { fs.block } else { 0u64 }
+    while cursor < end {
+        let part = erofs_extent(fs, node, m, window, cursor)?
+        let skip = cursor - part.logical
+        let n = std.num.min(end, part.end) - cursor
+        let start = out.len()
+        if part.fragment is .Some(base) {
+            return .Some(packed_read(fs, node, base, part.end - part.logical, skip, n)?)
+        }
+        if part.plain {
+            out.resize(start + n, 0)
+            plain_extent(fs, part, m.interlaced, skip, mut out.slice_mut(start, start + n))?
+        } else {
+            encoded.resize(part.bytes, 0)
+            erofs_exact(fs.fd, part.physical, mut encoded.slice_mut(0, part.bytes))?
+            let size = part.end - part.logical
+            if part.algorithm == 0 && skip == 0 && size == n {
+                out.resize(start + n, 0)
+                lz4_extent(encoded, pad, part.partial, mut out.slice_mut(start, start + n))?
+            } else {
+                cache.id = 0
+                if part.algorithm == 3 {
+                    zstd_extent(encoded, fs.block, fs.codecs.zstd_window, size, part.partial,
+                        mut cache.zstd, mut cache.data)?
+                } else if part.algorithm == 2 {
+                    deflate_extent(encoded, fs.block, fs.codecs.deflate_window, size, part.partial,
+                        mut cache.scratch, mut cache.data)?
+                } else {
+                    if cache.data.len() < size { cache.data = std.bytes.Bytes.zeroed(size) }
+                    cache.data.resize(size, 0)
+                    lz4_extent(encoded, pad, part.partial, mut cache.data.slice_mut(0, size))?
+                }
+                cache.start = part.logical
+                cache.id = id
+                out.push_bytes(cache.data.view_range(skip, skip + n))
+            }
+        }
+        cursor = cursor + n
+    }
+    .None
+}
+
+// A packed file can itself have compressed extents but never another
+// packed reference. Use the same single-extent cache for both reads.
+fn erofs_compressed(fs: Erofs, node: ErofsInode, offset: u64, count: u64, mut out: std.bytes.Bytes, mut cache: ErofsCache)
+    needs { Linux } fails { std.os.Errno } {
+    let tail = compressed_ranges(fs, node, offset, count, mut out, mut cache)? ?? { return }
+    let .Some(file) = fs.packed else { fail std.os.Errno { code: 5 } }
+    if file.compressed != 0 {
+        let next = compressed_ranges(fs, file, tail.offset, tail.count, mut out, mut cache)?
+        erofs_require(next.is_none())?
+    } else { erofs_append(fs, file, tail.offset, tail.count, mut out)? }
+}
+
+test "EROFS packed reads validate the full tail and prevent nested references" {
+    let node = ErofsInode { nid: 40, mode: 0x8000, size: 73, uid: 0, gid: 0, links: 1,
+        seconds: 0, nanos: 0, data: 0, split: 0, tail: 0 }
+    let fs = Erofs { fd: -1, block: 4096, bytes: 8192, meta: 4096, root: 37, seconds: 0, nanos: 0 }
+    assert (try packed_read(fs, node, 0, 73, 0, 1)).is_err()
+    let file = ErofsInode { nid: 82, mode: 0x8000, size: 2048, uid: 0, gid: 0, links: 1,
+        seconds: 0, nanos: 0, data: 0, split: 0, tail: 0 }
+    fs.packed = .Some(file)
+    assert packed_read(fs, node, 1975, 73, 65, 8)?.offset == 2040
+    assert (try packed_read(fs, node, 1976, 73, 0, 1)).is_err()
+    assert (try packed_read(fs, node, 0xffffffffffffffff, 3, 1, 2)).is_err()
+    let .Some(packed) = fs.packed else { fail Error { message: "missing packed file" } }
+    assert (try packed_read(fs, packed, 0, 73, 0, 1)).is_err()
+}
+
+test "EROFS extent cache distinguishes images and inodes at the same offset" {
+    let id = EROFS_BASE + 37
+    let c = ErofsCache { id, start: 20 }
+    c.data.push_bytes("payload")
+    let out = std.bytes.Bytes.new()
+    assert cached_extent(c, id + EROFS_BASE, 20, 24, mut out) == 20
+    assert cached_extent(c, id + 1, 20, 24, mut out) == 20
+    assert cached_extent(c, id, 19, 24, mut out) == 19
+    assert cached_extent(c, id, 27, 32, mut out) == 27
+    assert cached_extent(c, id, 21, 23, mut out) == 23
+    assert cached_extent(c, id, 23, 33, mut out) == 27
+    assert out.to_str()? == "ayload"
+}
+
+test "EROFS compact index packs meet at the 32-byte boundary" {
+    let m = ErofsMap { compact: true, big: false, base: 8, count: 33, two_start: 6, two_end: 22 }
+    assert m.pack(0).at == 8 && m.pack(5).at == 24 && m.pack(5).slot == 1
+    assert m.pack(6).at == 32 && m.pack(21).bytes == 32 && m.pack(21).slot == 15
+    assert m.pack(22).at == 64 && m.pack(32).at == 104 && m.pack(32).bytes == 8
+    let b = std.bytes.Bytes.zeroed(8)
+    b.put_u16_le(0, 0x1000)
+    b.put_u32_le(4, 100)
+    assert compact_block(b, 1, false)? == 102
+    assert compact_block(b, 1, true)? == 101
+    b.put_u16_le(0, 0x2804)
+    assert compact_block(b, 1, true)? == 104
+    assert (try compact_block(b, 1, false)).is_err()
+}

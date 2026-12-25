@@ -1,0 +1,85 @@
+namespace bvisor
+
+// Reuse large, clean, non-writable private mappings from read-only
+// guest mounts. A mismatch, unsupported filesystem or missing handle
+// budget falls back to ordinary private bytes during capture.
+struct InputComparison {
+    fd: i32 = -1
+    path: str = ""
+    original: std.bytes.Bytes = std.bytes.Bytes.zeroed(131072)
+    actual: std.bytes.Bytes = std.bytes.Bytes.zeroed(131072)
+}
+
+fn clean_region(memory: i32, mut source: InputComparison, r: Region) -> bool needs { Linux } fails { std.os.Errno } {
+    let pos = 0u64
+    while pos < r.end - r.base {
+        let n = std.num.min(131072, r.end - r.base - pos)
+        if Linux.pread(source.fd, mut source.original.slice_mut(0, n), (r.mapped_offset + pos).to_i64())? != n.to_i64() ||
+            Linux.pread(memory, mut source.actual.slice_mut(0, n), (r.base + pos).to_i64())? != n.to_i64() ||
+            Linux.compare(source.original, source.actual, n) != 0 { return false }
+        pos = pos + n
+    }
+    true
+}
+
+fn reuse_input(mut task: TaskImage, mut source: InputComparison, memory: i32, root: i32, prefix: str, proxied: bool, line: str, original: Region)
+    -> Region needs { Linux } fails { Error, std.os.Errno } {
+    let r = original
+    let parts = line.split(" ")
+    if parts[4] == "0" || line.ends_with(" (deleted)") { return original }
+    let path = mapped_path(line, prefix)?
+    r.external = true
+    r.mapped_offset = image_number(parts[2])?
+    // Start with an O_PATH pin under the guest root. Only reopen the
+    // pinned regular file after checking mount, device, inode and size.
+    let node = saved_node(root, path)?
+    defer close(node)
+    let st = stat_words(node)?
+    if (st[3] & 0xf000) != 0x8000 || !read_only_mount(node)? { return original }
+    let version = SourceIdentity { device: st[0], inode: st[1], changed: st[13], nanos: st[14] }
+    let fd = if task.entries.is_empty() { 3i32 } else { task.entries[task.entries.len() - 1].fd + 1 }
+    let file = FileImage { fd, path, transient: true, version: .Some(version), offset: 0, flags: 0,
+        device: st[0], inode: st[1], size: st[6], seconds: st[11], nanos: st[12] }
+    file_image_valid(file, 2)?
+    if !bind_mapping(mut r, [file.clone()], parts, false)? { return original }
+    // Repeated FUSE opens can evict pages of other views of this
+    // library. Retain one validated description during this capture.
+    if source.fd < 0 || source.path != file.path || !same_file(stat_words(source.fd)?, file) {
+        close(source.fd)
+        source.fd = -1
+        source.fd = open("/proc/self/fd/$node", 0x900, 0)?
+        source.path = file.path.clone()
+    }
+    if !clean_region(memory, mut source, r)? { return original }
+    let after = stat_words(source.fd)?
+    if !same_file(after, file) || st[13] != after[13] || st[14] != after[14] { return original }
+    if proxied && fs_type(node)? == PROXY_FS { file.backing = .Some(source_identity(node)?) }
+    for existing in task.entries {
+        if existing.version is .Some(v) {
+            if v.device == version.device && v.inode == version.inode && v.changed == version.changed &&
+                v.nanos == version.nanos && existing.path == file.path && same_file(after, existing) {
+                r.mapped_fd = existing.fd
+                return r
+            }
+        }
+    }
+    if task.entries.len() >= IMAGE_FILES { return original }
+    task.entries.push(file)
+    r
+}
+
+fn capture_inputs(mut task: TaskImage, memory: i32, root: i32, prefix: str, proxied: bool, text: str, mut regions: Vec<Region>)
+    needs { Linux } {
+    if task.entries.len() >= IMAGE_FILES { return }
+    let source = InputComparison {}
+    defer close(source.fd)
+    let i = 0u64
+    for line in text.lines() {
+        if line.is_empty() || line.ends_with(" [vsyscall]") { continue }
+        let r = regions[i]
+        if r.mapped_fd == 0 && (r.flags == 4 || r.flags == 5) && r.end > r.base && r.end - r.base >= 65536 {
+            regions[i] = reuse_input(mut task, mut source, memory, root, prefix, proxied, line, r) ?? r
+        }
+        i = i + 1
+    }
+}

@@ -1,0 +1,273 @@
+namespace bvisor
+
+// Each record is a persistent per-VMA policy, never an operation that
+// discards existing pages. One VMA can have several policies at once.
+@derive(std.Json, Copy)
+struct PageAdvice {
+    start: u64
+    end: u64
+    kind: u32
+}
+
+const ADVICE_LIMIT: u64 = 1024
+
+fn advice_filter(mut b: std.bytes.Bytes) {
+    let block = std.bytes.Bytes.new()
+    insn(mut block, 0x20, 0, 0, 32)
+    for kind in [1u32, 2, 10, 14, 15, 16, 18] { rule(mut block, kind, NOTIFY) }
+    ret(mut block, ALLOW)
+    guarded(mut b, 28, block)
+}
+
+priv fn parse_advice(text: str) -> Vec<PageAdvice> fails { Error } {
+    let result = Vec.new<PageAdvice>()
+    let start = 0u64
+    let end = 0u64
+    let active = false
+    for line in text.lines() {
+        if line.starts_with("VmFlags:") {
+            ensure(active, "missing mapping header for VmFlags")?
+            active = false
+            if end > 0x800000000000 { continue }
+            let flags = line.split(" ")
+            for item in [("rr", 1u32), ("sr", 2u32), ("dc", 10u32), ("hg", 14u32),
+                         ("nh", 15u32), ("dd", 16u32), ("wf", 18u32)] {
+                if flags.contains(item.0) {
+                    ensure(result.len() < ADVICE_LIMIT, "too many memory advice records")?
+                    result.push(PageAdvice { start, end, kind: item.1 })
+                }
+            }
+            continue
+        }
+        let dash = 0u64
+        while dash < line.len() && line.byte(dash) != 32 && line.byte(dash) != 45 { dash = dash + 1 }
+        if dash == line.len() || line.byte(dash) != 45 { continue }
+        let sep = dash + 1
+        while sep < line.len() && line.byte(sep) != 32 { sep = sep + 1 }
+        ensure(!active && sep < line.len(), "invalid mapping header for VmFlags")?
+        start = image_number(line[0..dash])?
+        end = image_number(line[dash + 1..sep])?
+        // The loader supplies its own kernel pages. VVAR carries dd
+        // regardless of the application's madvise calls.
+        if line.ends_with(" [vvar]") || line.ends_with(" [vvar_vclock]") { end = 0xffffffffffffffff }
+        active = true
+    }
+    ensure(!active, "missing VmFlags in memory snapshot")?
+    result
+}
+
+fn advice_count(task: TaskImage) -> u64 {
+    let n = task.advice.len()
+    for child in task.forks { n = n + child.advice.len() }
+    n
+}
+
+fn capture_advice(mut task: TaskImage, t: Task, children: Vec<StoppedWorker>)
+    needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
+    task.advice = parse_advice(stopped_maps(t, "smaps", 4194304)?)?
+    let count = task.advice.len()
+    for i in 0..children.len() {
+        let records = parse_advice(stopped_maps(children[i].task, "smaps", 4194304)?)?
+        count = count + records.len()
+        ensure(count <= ADVICE_LIMIT, "too many memory advice records")?
+        task.forks[i].advice = records
+    }
+}
+
+priv fn validate_advice(records: Vec<PageAdvice>, regions: Vec<Region>, m: MemoryLayout) fails { Error } {
+    let previous = PageAdvice { start: 0, end: 0, kind: 0 }
+    for p in records {
+        let allowed = match p.kind {
+            1 | 2 | 10 | 14 | 15 | 16 | 18 => true,
+            _ => false,
+        }
+        let conflict = (previous.kind == 1 && p.kind == 2) || (previous.kind == 14 && p.kind == 15)
+        ensure(allowed && p.start >= 65536 && p.start < p.end &&
+            (p.start | p.end) % 4096 == 0 && p.end <= 0x800000000000 &&
+            (p.start >= previous.end || (p.start == previous.start && p.end == previous.end && p.kind > previous.kind && !conflict)),
+            "invalid or overlapping memory advice")?
+        let address = p.start
+        while address < p.end {
+            let r = saved_region(regions, address) ?? { fail Error { message: "memory advice covers a hole" } }
+            ensure(p.kind != 18 || flexible_region(r, m), "wipe-on-fork requires private writable memory")?
+            address = r.end
+        }
+        previous = p
+    }
+}
+
+priv fn wipe_overlap(records: Vec<PageAdvice>, r: Region) -> bool {
+    for p in records {
+        if p.kind == 18 && p.start < r.end && r.base < p.end { return true }
+    }
+    false
+}
+
+fn label_count(task: TaskImage) -> u64 {
+    let n = task.labels.len()
+    for child in task.forks { n = n + child.labels.len() }
+    n
+}
+
+priv fn labels_overlap(records: Vec<VmaLabel>, r: Region) -> bool {
+    for p in records {
+        if p.start >= r.end { return false }
+        if p.end > r.base { return true }
+    }
+    false
+}
+
+priv fn validate_labels(records: Vec<VmaLabel>, regions: Vec<Region>, m: MemoryLayout) fails { Error } {
+    ensure(records.len() <= LABEL_LIMIT, "too many named memory ranges")?
+    for i in 0..records.len() {
+        let p = records[i]
+        let ordered = i == 0 || records[i - 1].end < p.start ||
+            (records[i - 1].end == p.start && records[i - 1].name != p.name)
+        ensure(valid_vma_name(p.name) && p.start >= 65536 && p.start < p.end &&
+            (p.start | p.end) % 4096 == 0 && p.end <= 0x800000000000 && ordered,
+            "invalid or overlapping named memory ranges")?
+        let address = p.start
+        while address < p.end {
+            let r = saved_region(regions, address) ?? { fail Error { message: "named memory range covers a hole" } }
+            ensure(flexible_region(r, m), "named memory requires private writable pages")?
+            address = r.end
+        }
+    }
+}
+
+fn anonymous_replay(task: TaskImage, r: Region) -> bool {
+    if wipe_overlap(task.advice, r) || labels_overlap(task.labels, r) { return true }
+    for child in task.forks {
+        if wipe_overlap(child.advice, r) || labels_overlap(child.labels, r) { return true }
+    }
+    false
+}
+
+fn check_advice(image: ProcessImage) fails { Error } {
+    let n = advice_count(image.task)
+    let labels = label_count(image.task)
+    if n == 0 && labels == 0 { return }
+    let m = image.layout ?? { fail Error { message: "memory attributes require a restored layout" } }
+    ensure(labels <= 1024, "too many named memory ranges in checkpoint")?
+    let spaces = 0u64
+    if !image.kernel.bindings.is_empty() || !image.task.labels.is_empty() { spaces = 1 }
+    validate_labels(image.task.labels, image.regions, m)?
+    ensure(n <= ADVICE_LIMIT, "too many memory advice records")?
+    validate_advice(image.task.advice, image.regions, m)?
+    for child in image.task.forks {
+        if !child.bindings.is_empty() || !child.labels.is_empty() { spaces = spaces + 1 }
+        if child.advice.is_empty() && child.labels.is_empty() { continue }
+        let writable = child_regions(image.regions, m, child.heap_end, child.space)?
+        let final = protected_layout(writable, m, child.heap_end, child.space.protected)?
+        let bounds = m.clone()
+        if child.heap_end > bounds.heap_end { bounds.heap_end = child.heap_end }
+        validate_advice(child.advice, final, bounds)?
+        validate_labels(child.labels, final, bounds)?
+    }
+    ensure(spaces <= NUMA_SPACES, "too many address spaces with memory policies")?
+    for r in image.regions {
+        if anonymous_replay(image.task, r) {
+            ensure(flexible_region(r, m), "memory attribute needs private anonymous parent pages")?
+        }
+    }
+}
+
+// Force named or WIPEONFORK mappings to be anonymous. The
+// sealed staging memfd is already in payload order. Copy only its data
+// extents, with fixed scratch space, before creating any descendants.
+fn replay_anonymous(t: Task, fd: i32, regions: Vec<Region>) needs { Linux } fails { Error, std.os.Errno } {
+    if regions.is_empty() { return }
+    ensure(fd >= 0 && host_pidfd(t.pidfd)? == t.pid && !readable(t.pidfd, 0), "lost anonymous replay owner")?
+    let st = stat_words(fd)?
+    let size = st[6]
+    let maps = open("/proc/${t.pid}/maps", 0, 0)?
+    defer close(maps)
+    let memory = open("/proc/${t.pid}/mem", 1, 0)?
+    defer close(memory)
+    let buffer = std.bytes.Bytes.zeroed(131072)
+    for r in regions {
+        let cursor = r.mapped_offset
+        let end = cursor + (r.end - r.base)
+        ensure(end <= size && r.flags == 6 && writable_region(maps, r.base, r.end - r.base),
+            "invalid anonymous replay destination")?
+        while cursor < end {
+            let data = try { Linux.seek(fd, cursor.to_i64(), 3)?.to_u64() } catch {
+                std.os.Errno { code: 6 } => end,
+                _ => ?,
+            }
+            if data >= end { break }
+            let hole = std.num.min(end, Linux.seek(fd, data.to_i64(), 4)?.to_u64())
+            ensure(data >= cursor && hole > data, "invalid anonymous replay extent")?
+            cursor = data
+            while cursor < hole {
+                let n = std.num.min(hole - cursor, buffer.len())
+                let dest = r.base + (cursor - r.mapped_offset)
+                ensure(Linux.pread(fd, mut buffer.slice_mut(0, n), cursor.to_i64())? == n.to_i64() &&
+                    Linux.pwrite(memory, buffer.view_range(0, n), dest.to_i64())? == n.to_i64(),
+                    "incomplete anonymous replay")?
+                cursor = cursor + n
+            }
+        }
+    }
+}
+
+// Apply after every descendant has been cloned from the unmodified
+// image. Only future forks should see the saved inheritance policy.
+const ADVICE_ENTRY: u64 = 32
+
+fn emit_advice(mut code: std.bytes.Bytes, records: Vec<PageAdvice>) {
+    for p in records {
+        code.push_u16_le(0xbf48); code.push_u64_le(p.start)
+        code.push_u16_le(0xbe48); code.push_u64_le(p.end - p.start)
+        code.push_byte(0xba); code.push_u32_le(p.kind)
+        code.push_byte(0xb8); code.push_u32_le(28)
+        code.push_u16_le(0x050f)
+    }
+}
+
+fn complete_advice(t: Task, start: u64, records: Vec<PageAdvice>) -> u64 needs { Linux } fails { Error, std.os.Errno } {
+    let next = start
+    for p in records {
+        next = next + ADVICE_ENTRY
+        let regs = entry_stop(t)?
+        ensure(std.bytes.load_u64_le(regs, 128) == next && std.bytes.load_u64_le(regs, 120) == 28 &&
+            std.bytes.load_u64_le(regs, 112) == p.start && std.bytes.load_u64_le(regs, 104) == p.end - p.start &&
+            std.bytes.load_u64_le(regs, 96) == p.kind.to_u64(), "invalid memory advice operation")?
+        continue_setup(t, next, 28, p.start, p.end - p.start, p.kind.to_u64(), std.bytes.load_u64_le(regs, 56))?
+        let done = setup_stop(t)?
+        ensure(std.bytes.load_u64_le(done, 128) == next && std.bytes.load_u64_le(done, 80) == 0,
+            "cannot restore memory advice")?
+    }
+    next
+}
+
+test "checkpoint memory policies are sorted, bounded and confined to mapped ranges" {
+    let text = "10000-12000 rw-p 00000000 00:00 0\nVmFlags: rd wr dc dd wf\n20000-21000 r--p 00000000 00:00 0 [vvar]\nVmFlags: rd dd\n"
+    let list = parse_advice(text)?
+    assert list.len() == 3 && list[0].kind == 10 && list[1].kind == 16 && list[2].kind == 18
+    let m = MemoryLayout { code: 0, code_end: 0, data: 0, data_end: 0, heap: 196608, heap_end: 196608,
+        stack: 0, args: 0, args_end: 0, env: 0, env_end: 0, auxv: [] }
+    let r = Region { base: 65536, end: 73728, flags: 6 }
+    validate_advice(list, [r], m)?
+    let code = std.bytes.Bytes.new()
+    emit_advice(mut code, list)
+    assert code.len() == ADVICE_ENTRY * list.len()
+    r.mapped_fd = 3
+    assert (try validate_advice(list, [r], m)).is_err()
+    r.mapped_fd = 0
+    r.end = 69632
+    assert (try validate_advice(list, [r], m)).is_err()
+    r.end = 73728
+    for value in [0u32, 4, 9, 10, 11, 16, 17, 100, 0xffffffff] {
+        list[2].kind = value
+        assert (try validate_advice(list, [r], m)).is_err()
+    }
+    assert (try parse_advice("10000-11000 rw-p 00000000 00:00 0\n")).is_err()
+    let ordered = parse_advice("10000-12000 rw-p 00000000 00:00 0\nVmFlags: rd wr nh sr dd\n")?
+    validate_advice(ordered, [r], m)?
+    assert ordered.len() == 3 && ordered[0].kind == 2 && ordered[1].kind == 15 && ordered[2].kind == 16
+    for pair in ["rr sr", "hg nh"] {
+        let bad = parse_advice("10000-12000 rw-p 00000000 00:00 0\nVmFlags: rd wr ${pair}\n")?
+        assert (try validate_advice(bad, [r], m)).is_err()
+    }
+}

@@ -1,0 +1,155 @@
+namespace bvisor
+
+// Store only the source port. The address family comes from the receiving
+// socket, and restore can send only over the new private loopback interface.
+@derive(std.Json, Copy)
+struct Datagram {
+    source: u16
+    size: u32
+    hops: Option<u8> = .None
+    traffic: Option<u8> = .None
+}
+
+fn queued_udp(f: FileImage) -> bool {
+    if f.inet is .Some(net) { return !net.tcp && net.udp_charge != 0 }
+    false
+}
+
+fn udp_key(v6: bool, port: u16) -> u32 {
+    port.to_u32() | (if v6 { 65536u32 } else { 0u32 })
+}
+
+// Every peer must be a port held open in this task. It may be the
+// receiving socket itself. Never index unbound sockets by port zero. An
+// unconnected socket can receive messages from several such sources.
+// Only one receiver per port is bound during replay. No queued
+// datagram may depend on choosing a sender among several bindings.
+fn udp_endpoints(entries: Vec<FileImage>) -> Map<u32, i32> fails { Error } {
+    let reuse = reuse_plan(entries, false)?
+    let ports = Map.new<u32, i32>()
+    for f in entries {
+        ensure(f.datagrams.is_empty() || queued_udp(f) || queued_unix(f), "unexpected datagrams")?
+        let net = f.inet ?? { continue }
+        if net.tcp || net.port == 0 || reuse.later.contains(f.fd) { continue }
+        let key = udp_key(net.ipv6, net.port)
+        ensure(ports.lookup(key).is_none(), "duplicate UDP endpoint")?
+        ports.insert(key, f.fd)
+    }
+    for f in entries {
+        let net = f.inet ?? { continue }
+        if net.tcp { continue }
+        if net.peer_port != 0 {
+            ensure(ports.lookup(udp_key(net.ipv6, net.peer_port)).is_some(), "missing loopback UDP peer")?
+        }
+        ensure((net.udp_charge == 0) == f.datagrams.is_empty() && f.datagrams.len() <= SOCKET_QUEUE_MESSAGES,
+            "invalid UDP queue size")?
+        let total = 0u64
+        for msg in f.datagrams {
+            validate_packet_fields(net, msg)?
+            ensure(!reuse.shared.contains(udp_key(net.ipv6, msg.source)), "ambiguous shared UDP sender")?
+            ensure(ports.lookup(udp_key(net.ipv6, msg.source)).is_some() &&
+                (net.peer_port == 0 || net.peer_port == msg.source), "missing or mismatched UDP source")?
+            ensure(msg.size <= (if net.ipv6 { 65527 } else { 65507 }), "invalid UDP message length")?
+            total = total + msg.size.to_u64()
+        }
+        ensure(f.bytes == total && total <= SOCKET_QUEUE_LIMIT, "invalid UDP payload length")?
+    }
+    ports
+}
+
+fn self_udp(task: TaskImage) -> u64 {
+    let count = 0u64
+    for f in task.entries {
+        let net = f.inet ?? { continue }
+        if net.tcp || net.port == 0 { continue }
+        let sent = for msg in f.datagrams { if msg.source == net.port { break true } } else { false }
+        if net.peer_port == net.port || sent { count = count + 1 }
+    }
+    count
+}
+
+// SO_MEMINFO includes the receive memory charge and packet drop counter.
+// Empty datagrams consume queue space too, unlike the FIONREAD result.
+// Fail closed on a loss indication, including during replay.
+fn receive_charge(fd: i32) -> u32 needs { Linux } fails { Error, std.os.Errno } {
+    let info: Vec<u32> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let len: Vec<u32> = [36]
+    let _ = Linux.peer(fd, 1, 55, mut info, mut len)?
+    ensure(len[0] == 36 && info[8] == 0, "cannot verify UDP receive queue")?
+    info[0]
+}
+
+fn replay_datagram(fd: i32, target: [u8], data: [u8]) needs { Linux } fails { Error, std.os.Errno } {
+    ensure(Linux.send_to(fd, data, 0x4040, target, target.len().to_u32())?.to_u64() == data.len(),
+        "short datagram replay")?
+}
+
+// A larger saved SO_RCVBUF must take effect before a single datagram
+// is replayed. Preserve a larger default during staging if the guest
+// lowered the limit after receiving packets. Restore it during tuning.
+priv fn stage_udp_queue(fd: i32, net: SavedInet) needs { Linux } fails { Error, std.os.Errno } {
+    if net.rcvbuf > 0 && net.rcvbuf > socket_setting(fd, 8)?[0] { socket_buf(fd, 8, net.rcvbuf)? }
+}
+
+// Recreate the queue on an ephemeral non-reusable loopback socket. A
+// previously peeked zero-length packet can be skipped by SO_PEEK_OFF.
+// Refuse a memory charge mismatch before publishing the checkpoint.
+fn probe_datagrams(net: SavedInet, messages: Vec<Datagram>, data: [u8]) needs { Linux } fails { Error, std.os.Errno } {
+    let fd = Linux.socket(if net.ipv6 { 10 } else { 2 }, 2 | CLOEXEC | 0x800, 0)?
+    defer close(fd)
+    stage_udp_queue(fd, net)?
+    let addr = forward_addr(1, net.ipv6)?
+    addr.put_u16_be(2, 0)
+    let _ = Linux.bind(fd, addr, addr.len().to_u32())?
+    let len: Vec<u32> = [addr.len().to_u32()]
+    let n = addr.len()
+    let _ = Linux.sockname(fd, mut addr.slice_mut(0, n), mut len)?
+    let _ = loopback_port(addr, len[0], net.ipv6)?
+    let pos = 0u64
+    for msg in messages {
+        let end = pos + msg.size.to_u64()
+        replay_packet(fd, addr, data[pos..end], net, msg)?
+        pos = end
+    }
+    ensure(receive_charge(fd)? == net.udp_charge, "incomplete UDP queue")?
+}
+
+fn capture_datagrams(mut f: FileImage, fd: i32, mut out: std.bytes.Bytes) needs { Linux } fails { Error, std.os.Errno } {
+    let .Some(net) = f.inet else { fail Error { message: "missing UDP socket" } }
+    let start = out.len()
+    f.datagrams = read_packets(fd, f.inet, [], mut out)?
+    f.bytes = out.len() - start
+    probe_datagrams(net, f.datagrams, out.view_range(start, out.len()))?
+    ensure(receive_charge(fd)? == net.udp_charge && packet_charge(fd)? == 0, "UDP queue changed during capture")?
+}
+
+fn restore_datagrams(entries: Vec<FileImage>, data: [u8], offsets: Vec<u64>) needs { Linux } fails { Error, std.os.Errno } {
+    let ports = udp_endpoints(entries)?
+    // Bind all senders and the owner of each queue before connecting.
+    // Complete all connections before enqueuing the first message.
+    for f in entries {
+        let net = f.inet ?? { continue }
+        if net.tcp || net.peer_port == 0 { continue }
+        let addr = forward_addr(net.peer_port.to_u64(), net.ipv6)?
+        let _ = Linux.connect(f.fd, addr, addr.len().to_u32())?
+        ensure(peer_port(f.fd, net.ipv6)? == net.peer_port, "restored UDP peer changed")?
+        if net.ipv6 {
+            ensure((socket_option(f.fd, 41, 26)?[0] != 0) == net.v6only, "restored UDP IPv6 mode changed")?
+        }
+    }
+    for i in 0..entries.len() {
+        let f = entries[i]
+        let net = f.inet ?? { continue }
+        if net.tcp || f.datagrams.is_empty() { continue }
+        stage_udp_queue(f.fd, net)?
+        let addr = forward_addr(net.port.to_u64(), net.ipv6)?
+        let pos = offsets[i]
+        for msg in f.datagrams {
+            let fd = ports.lookup(udp_key(net.ipv6, msg.source)) ?? { fail Error { message: "missing UDP sender" } }
+            let end = pos + msg.size.to_u64()
+            replay_packet(fd, addr, data[pos..end], net, msg)?
+            pos = end
+        }
+        ensure(receive_charge(f.fd)? == net.udp_charge, "incomplete UDP replay")?
+    }
+}

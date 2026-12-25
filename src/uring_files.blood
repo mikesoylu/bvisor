@@ -1,0 +1,360 @@
+namespace bvisor
+
+// The guest ABI exposes fixed file indices, never these supervisor FDs.
+// Bound both the original table and the number of simultaneous tables.
+const RING_FILES: u64 = 64
+const RING_FILE_TOTAL: u64 = 256
+
+// The automatic allocator is independent of the range accepted by
+// explicit FILES_UPDATE. An empty interval disables automatic assignment.
+@derive(std.Json, Copy)
+struct FileAllocation {
+    start: u64 = 0
+    limit: u64 = 0
+    hint: u64 = 0
+}
+
+fn FileAllocation.valid(a: FileAllocation, size: u64) -> bool {
+    a.start <= a.hint && a.hint <= a.limit && a.limit <= size
+}
+
+fn FileAllocation.available(a: FileAllocation, files: Vec<i32>) -> u64 fails { std.os.Errno } {
+    if !a.valid(files.len()) { fail std.os.Errno { code: 22 } }
+    for i in a.hint..a.limit { if files[i] < 0 { return i } }
+    for i in a.start..a.hint { if files[i] < 0 { return i } }
+    fail std.os.Errno { code: 23 }
+}
+
+fn allocation_range(mut q: IoRing, r: Request, count: u64) needs { Linux } fails { std.os.Errno } {
+    if count != 0 || r.c == 0 { fail std.os.Errno { code: 22 } }
+    let range = r.input(r.c, 16)?
+    let start = std.bytes.load_u32_le(range, 0).to_u64()
+    let limit = start + std.bytes.load_u32_le(range, 4).to_u64()
+    if limit > 0xffffffff { fail std.os.Errno { code: 75 } }
+    if limit > q.fixed.len() || std.bytes.load_u64_le(range, 8) != 0 { fail std.os.Errno { code: 22 } }
+    if r.complete(0, 0) { q.allocation = FileAllocation { start, limit, hint: start } }
+}
+
+fn probe_data(count: u64) -> std.bytes.Bytes {
+    let n = std.num.min(count, 56)
+    let out = std.bytes.Bytes.zeroed(16 + n * 8)
+    out.set(0, 55)
+    out.set(1, n.to_u8())
+    for i in 0..n {
+        out.set(16 + i * 8, i.to_u8())
+        if inline_op(i.to_u8()) || deferred_op(i.to_u8()) || i == 15 || i == 20 {
+            out.put_u16_le(18 + i * 8, 1)
+        }
+    }
+    out
+}
+
+fn probe_ops(r: Request, count: u64) needs { Linux } fails { std.os.Errno } {
+    if count > 256 { fail std.os.Errno { code: 22 } }
+    let out = probe_data(count)
+    let input = r.input(r.c, out.len())?
+    for b in input.view_range(0, input.len()) {
+        if b != 0 { fail std.os.Errno { code: 22 } }
+    }
+    r.respond(0, r.copy_out(r.c, out))
+}
+
+fn pin_fixed(r: Request, files: SyncDomain, ids: Vec<(u64, u64)>, number: u32)
+    -> i32 needs { Linux } fails { std.os.Errno } {
+    if number == 0xffffffff { return -1 }
+    let target = r
+    target.a = number.to_u64()
+    let file = hold_io_file(target, files, InlineAccess {})?
+    errdefer close(file)
+    // Do not let a table pin its own open description or create a cycle
+    // through another ring, including a dup or a reopened backing file.
+    let st = stat_words(file)?
+    for id in ids {
+        if id.0 == st[0] && id.1 == st[1] { fail std.os.Errno { code: 9 } }
+    }
+    file
+}
+
+fn fixed_limit(r: Request, rings: Vec<IoRing>, count: u64) needs { Linux } fails { std.os.Errno } {
+    if count == 0 { fail std.os.Errno { code: 22 } }
+    if count > RING_FILES { fail std.os.Errno { code: 24 } }
+    let total = count
+    for q in rings { total = total + q.fixed.len() }
+    let limit: Vec<u64> = [0, 0]
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let _ = Linux.read_limit(302, r.tid.to_i64(), 7, 0, mut limit)?
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    if total > std.num.min(RING_FILE_TOTAL, limit[0]) { fail std.os.Errno { code: 24 } }
+}
+
+// The caller can use a registered slot in a later SQE in the same
+// batch. Keep all ring identities for the cycle check during submission.
+fn ring_backings(rings: Vec<IoRing>) -> Vec<(u64, u64)> {
+    let ids = Vec.new<(u64, u64)>()
+    for q in rings { ids.push((q.device, q.inode)) }
+    ids
+}
+
+@derive(Copy)
+struct FileRange {
+    start: u64 = 0
+    count: u64
+    address: u64
+    tags: u64 = 0
+    sparse: bool = false
+}
+
+// Both extended registrations use size in bytes. Their layouts and
+// reserved fields differ. Validate before following either pointer.
+fn registered_range(r: Request, opcode: u64, size: u64) -> FileRange needs { Linux } fails { std.os.Errno } {
+    if opcode == 0 || opcode == 2 { return FileRange { address: r.c, count: size } }
+    if opcode == 6 {
+        if size == 0 { fail std.os.Errno { code: 22 } }
+        let data = r.input(r.c, 16)?
+        if std.bytes.load_u32_le(data, 4) != 0 { fail std.os.Errno { code: 22 } }
+        return FileRange { start: std.bytes.load_u32_le(data, 0).to_u64(), count: size, address: std.bytes.load_u64_le(data, 8) }
+    }
+    if size != 32 { fail std.os.Errno { code: 22 } }
+    let data = r.input(r.c, 32)?
+    let first = std.bytes.load_u32_le(data, 0).to_u64()
+    let flags = std.bytes.load_u32_le(data, 4)
+    if opcode == 13 || opcode == 15 {
+        let addr = std.bytes.load_u64_le(data, 16)
+        if first == 0 || flags > 1 || std.bytes.load_u64_le(data, 8) != 0 || (flags == 1 && addr != 0) {
+            fail std.os.Errno { code: 22 }
+        }
+        return FileRange { count: first, address: addr, sparse: addr == 0, tags: std.bytes.load_u64_le(data, 24) }
+    }
+    let count = std.bytes.load_u32_le(data, 24).to_u64()
+    if count == 0 || flags != 0 || std.bytes.load_u32_le(data, 28) != 0 { fail std.os.Errno { code: 22 } }
+    FileRange { start: first, count, address: std.bytes.load_u64_le(data, 8), tags: std.bytes.load_u64_le(data, 16) }
+}
+
+struct FixedBatch {
+    pins: Vec<i32> = []
+    tags: Vec<u64> = []
+}
+
+fn stage_fixed(r: Request, files: SyncDomain, ids: Vec<(u64, u64)>, span: FileRange, update: bool)
+    -> FixedBatch needs { Linux } fails { std.os.Errno } {
+    if span.count == 0 || span.count > RING_FILES { fail std.os.Errno { code: 22 } }
+    let numbers = if span.sparse { std.bytes.Bytes.new() } else { r.input(span.address, span.count * 4)? }
+    let tags = if span.tags == 0 { std.bytes.Bytes.zeroed(span.count * 8) } else { r.input(span.tags, span.count * 8)? }
+    let batch = FixedBatch {}
+    errdefer close_all(batch.pins)
+    for i in 0..span.count {
+        let number = if span.sparse { 0xffffffffu32 } else { std.bytes.load_u32_le(numbers, i * 4) }
+        let tag = std.bytes.load_u64_le(tags, i * 8)
+        try {
+            let skip = update && number == 0xfffffffe
+            if tag != 0 && (skip || number == 0xffffffff) { fail std.os.Errno { code: 22 } }
+            let pin = if skip { -2i32 } else { pin_fixed(r, files, ids, number)? }
+            batch.pins.push(pin)
+            batch.tags.push(tag)
+        } catch {
+            std.os.Errno { code } => {
+                if !update || batch.pins.is_empty() { fail std.os.Errno { code } }
+                break
+            },
+        }
+    }
+    batch
+}
+
+// Stage the whole table and publish it only after a successful notification
+// reply. No live state changes on an interrupted or failed registration.
+fn register_files(mut rings: Vec<IoRing>, index: u64, files: SyncDomain, r: Request, span: FileRange)
+    needs { Linux } fails { std.os.Errno } {
+    if !rings[index].fixed.is_empty() { fail std.os.Errno { code: 16 } }
+    fixed_limit(r, rings, span.count)?
+    let batch = stage_fixed(r, files, ring_backings(rings), span, false)?
+    if !r.complete(0, 0) { close_all(batch.pins); return }
+    rings[index].fixed = batch.pins
+    rings[index].tags = batch.tags
+    rings[index].allocation = FileAllocation { limit: span.count }
+}
+
+fn check_update(size: u64, span: FileRange) fails { std.os.Errno } {
+    if span.count == 0 { fail std.os.Errno { code: 22 } }
+    if span.start + span.count > 0xffffffff { fail std.os.Errno { code: 75 } }
+    if size == 0 { fail std.os.Errno { code: 6 } }
+    if span.start + span.count > size { fail std.os.Errno { code: 22 } }
+}
+
+// A partial update changes only its successful prefix. Every fixed-file
+// operation in this implementation finishes before the next SQE. The
+// replaced descriptions can therefore be retired immediately.
+fn replace_fixed(mut q: IoRing, start: u64, batch: FixedBatch, head: u64)
+    needs { Linux } fails { std.os.Errno } {
+    let retired = Vec.new<u64>()
+    for i in 0..batch.pins.len() {
+        if batch.pins[i] == -2 { continue }
+        if q.tags[start + i] != 0 { retired.push(q.tags[start + i]) }
+        let index = start + i
+        if index >= q.allocation.start && index < q.allocation.limit {
+            if batch.pins[i] >= 0 { q.allocation.hint = index + 1 }
+            else if q.fixed[index] >= 0 { q.allocation.hint = index }
+        }
+        close(q.fixed[index])
+        q.fixed[start + i] = batch.pins[i]
+        q.tags[start + i] = batch.tags[i]
+    }
+    for tag in retired { ring_publish(mut q, head, tag, 0, true)? }
+}
+
+fn update_files(mut q: IoRing, ids: Vec<(u64, u64)>, files: SyncDomain, r: Request, span: FileRange, channel: i32)
+    needs { Linux } fails { std.os.Errno } {
+    check_update(q.fixed.len(), span)?
+    let header = ring_load(q.file, 0, CQE_BASE)?
+    let head = std.bytes.load_u32_le(header, 64).to_u64()
+    let previous = q.tail
+    let batch = stage_fixed(r, files, ids, span, true)?
+    if !r.complete(batch.pins.len(), 0) { close_all(batch.pins); return }
+    replace_fixed(mut q, span.start, batch, head)?
+    if previous != q.tail { ring_notify(mut q, header, previous, channel)? }
+}
+
+fn install_fixed(mut q: IoRing, ids: Vec<(u64, u64)>, files: SyncDomain, r: Request, addr: u64, number: u32)
+    needs { Linux } fails { std.os.Errno } {
+    if number > 0x7fffffff { fail std.os.Errno { code: 9 } }
+    let pin = pin_fixed(r, files, ids, number)?
+    errdefer close(pin)
+    let slot = q.allocation.available(q.fixed)?
+    let result = std.bytes.Bytes.new()
+    result.push_u32_le(slot.to_u32())
+    let code = r.copy_out(addr, result)
+    if code != 0 { fail std.os.Errno { code: code.to_i32() } }
+    q.fixed[slot] = pin
+    q.allocation.hint = slot + 1
+}
+
+fn submit_files_update(mut q: IoRing, ids: Vec<(u64, u64)>, files: SyncDomain, r: Request, head: u64, data: [u8])
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    if (data[1] & SQ_SKIP_SUCCESS) != data[1] || std.bytes.load_u16_le(data, 2) != 0 || std.bytes.load_u32_le(data, 28) != 0 ||
+        std.bytes.load_u64_le(data, 40) != 0 { fail std.os.Errno { code: 22 } }
+    let span = FileRange { start: std.bytes.load_u32_le(data, 8).to_u64(),
+        count: std.bytes.load_u32_le(data, 24).to_u64(), address: std.bytes.load_u64_le(data, 16) }
+    if span.start == 0xffffffff {
+        if span.count == 0 || span.count > RING_FILES { fail std.os.Errno { code: 22 } }
+        if q.fixed.is_empty() { fail std.os.Errno { code: 6 } }
+        let numbers = r.input(span.address, span.count * 4)?
+        for i in 0..span.count {
+            try {
+                install_fixed(mut q, ids, files, r, span.address + i * 4, std.bytes.load_u32_le(numbers, i * 4))?
+            } catch {
+                std.os.Errno { code } => { if i == 0 { fail std.os.Errno { code } }; return i },
+            }
+        }
+        return span.count
+    }
+    check_update(q.fixed.len(), span)?
+    let batch = stage_fixed(r, files, ids, span, true)?
+    let count = batch.pins.len()
+    replace_fixed(mut q, span.start, batch, head)?
+    count
+}
+
+fn register_ring(mut rings: Vec<IoRing>, mut indices: RingIndex, files: SyncDomain, r: Request, channel: i32)
+    needs { Linux } fails { std.os.Errno } {
+    let opcode = r.b & 0x7fffffff
+    if opcode >= RING_REG_OPS { fail std.os.Errno { code: 22 } }
+    let indexed = (r.b & REGISTER_INDEX) != 0
+    let fd = if indexed { -1i32 } else { r.held_file()? }
+    defer close(fd)
+    let st = if indexed { indices.identity(r)? } else {
+        let stat = stat_words(fd)?
+        (stat[0], stat[1])
+    }
+    reap_io_rings(mut rings)
+    let index = for i in 0..rings.len() {
+        if rings[i].device == st.0 && rings[i].inode == st.1 { break i }
+    } else { fail std.os.Errno { code: 9 } }
+    let count = r.d & 0xffffffff
+    indices.check_issuer(rings[index].issuer, r.tid.to_i32())?
+    if (rings[index].setup & RING_DISABLED) == 0 {
+        if rings[index].rules is .Some(rules) {
+            if (rules.registration & (1u64 << opcode)) == 0 { fail std.os.Errno { code: 13 } }
+        }
+    }
+    match opcode {
+        0 | 15 => register_buffers(mut rings[index], r, registered_range(r, opcode, count)?)?,
+        1 => {
+            if r.c != 0 || count != 0 { fail std.os.Errno { code: 22 } }
+            if rings[index].buffers.slots.is_empty() { fail std.os.Errno { code: 6 } }
+            if r.complete(0, 0) {
+                close(rings[index].buffers.maps)
+                rings[index].buffers = BufferTable {}
+            }
+        },
+        2 | 13 => register_files(mut rings, index, files, r, registered_range(r, opcode, count)?)?,
+        3 => {
+            if r.c != 0 || count != 0 { fail std.os.Errno { code: 22 } }
+            if rings[index].fixed.is_empty() { fail std.os.Errno { code: 6 } }
+            if r.complete(0, 0) {
+                rings[index].tags.clear()
+                rings[index].allocation = FileAllocation {}
+                close_all(std.mem.replace(mut rings[index].fixed, Vec.new<i32>()))
+            }
+        },
+        4 | 7 => {
+            if count != 1 { fail std.os.Errno { code: 22 } }
+            if rings[index].counter >= 0 { fail std.os.Errno { code: 16 } }
+            let counter = hold_counter(r, std.bytes.load_u32_le(r.input(r.c, 4)?, 0))?
+            if !r.complete(0, 0) { close(counter); return }
+            rings[index].counter = counter
+            rings[index].async_only = opcode == 7
+        },
+        5 => {
+            if count != 0 || r.c != 0 { fail std.os.Errno { code: 22 } }
+            if rings[index].counter < 0 { fail std.os.Errno { code: 6 } }
+            if r.complete(0, 0) {
+                close(rings[index].counter)
+                rings[index].counter = -1
+                rings[index].async_only = false
+            }
+        },
+        6 | 14 => {
+            let ids = ring_backings(rings)
+            update_files(mut rings[index], ids, files, r, registered_range(r, opcode, count)?, channel)?
+        },
+        8 => probe_ops(r, count)?,
+        11 => restrict_ring(mut rings[index], r, count)?,
+        12 => enable_ring(mut rings[index], mut indices, r, count)?,
+        16 => update_buffers(mut rings[index], r, registered_range(r, opcode, count)?, channel)?,
+        20 | 21 => update_ring_indices(mut indices, rings, r, opcode == 20, count)?,
+        22 | 23 | 26 => user_buffer_command(mut rings[index], r, opcode, count)?,
+        24 => sync_cancel(mut rings[index], r, count, channel)?,
+        25 => allocation_range(mut rings[index], r, count)?,
+        29 => register_clock(mut rings[index], r, count)?,
+        30 => clone_buffers(mut rings, index, indices, r, count)?,
+        _ => fail std.os.Errno { code: 22 },
+    }
+}
+
+test "automatic file slots wrap within the registered interval" {
+    let files: Vec<i32> = [-1, -1, 5, -1, -1]
+    let a = FileAllocation { start: 1, hint: 2, limit: 4 }
+    assert a.available(files)? == 3
+    a.hint = 4
+    assert a.available(files)? == 1
+    files[1] = 0
+    files[3] = 7
+    let full: Option<u64> = try a.available(files)
+    assert full.is_none()
+    assert !a.valid(3)
+    a.limit = 3
+    assert !a.valid(5)
+}
+
+test "ring probe lists exactly the supported operations and truncates small replies" {
+    let out = probe_data(256)
+    assert out.len() == 464 && out.view_range(0, 2)[0] == 55 && out.view_range(0, 2)[1] == 56
+    for i in 0..56 {
+        assert out.view_range(16 + i * 8, 17 + i * 8)[0] == i.to_u8()
+        let flags = std.bytes.load_u16_le(out, 18 + i * 8)
+        assert flags == if i <= 10 || i == 15 || i == 17 || i == 19 || i == 20 || i == 22 || i == 23 || i == 31 || i == 32 || i == 54 ||
+            i == 11 || i == 12 || i == 14 || i == 21 || i == 24 || i == 26 || i == 27 || i == 34 || i == 40 ||
+            i == 41 || i == 43 || i == 47 || i == 48 || i == 49 || i == 55 { 1 } else { 0 }
+    }
+    assert probe_data(0).len() == 16 && probe_data(4).len() == 48
+}

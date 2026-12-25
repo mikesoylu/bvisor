@@ -1,0 +1,290 @@
+namespace bvisor
+
+@derive(std.Json)
+struct TracePoint { name: str }
+@derive(std.Json)
+struct TraceConfig {
+    name: str
+    points: Vec<TracePoint>
+    output: str
+    maxBytes: u64 = 16777216
+}
+@derive(std.Json)
+struct TraceStats {
+    container: str
+    name: str
+    records: u64 = 0
+    bytes: u64 = 0
+    dropped: u64 = 0
+}
+
+struct TraceSession {
+    targets: Vec<TraceTarget> = []
+    remote: Option<RemoteTrace> = .None
+    stats: TraceStats
+    max: u64
+    fd: i32
+    calls: Map<u32, str> = Map.new<u32, str>()
+    tasks: Set<str> = Set.new<str>()
+}
+
+fn trace_names() -> Vec<str> {
+    let names: Vec<str> = ["container/start", "sentry/execve", "sentry/task_exit", "sentry/strace"]
+    let table = syscall_table()
+    for nr in notified_calls() { names.push("syscall/${table[nr.to_u64()]}/enter") }
+    names
+}
+
+// Compile the filter once at launch or on a debug command. Stderr
+// logging and structured trace sessions have independent selections.
+fn supervised_calls(backend: TrapPlatform) -> Vec<u32> {
+    let supported = notified_calls()
+    if backend is .SystrapSlow {
+        for nr in [102u32, 104, 107, 108] { supported.push(nr) }
+    }
+    supported
+}
+
+fn strace_filter(names: str, backend: TrapPlatform) -> Map<u32, str> fails { Error } {
+    let result = Map.new<u32, str>()
+    if names == "off" { return result }
+    let table = syscall_table()
+    let supported = supervised_calls(backend)
+    if names.is_empty() || names == "all" {
+        for nr in supported { result.insert(nr, table[nr.to_u64()].clone()) }
+    } else {
+        for raw in names.split(",") {
+            let name = raw.trim()
+            let found = for nr in supported {
+                if name == table[nr.to_u64()] {
+                    result.insert(nr, name.clone())
+                    break true
+                }
+            } else { false }
+            ensure(found, "not a supervised syscall: $name")?
+        }
+    }
+    result
+}
+
+test "stderr tracing is limited to supervised calls" {
+    let chosen = strace_filter("uname, socket,uname", .Notify)?
+    assert chosen.len() == 2 && chosen.contains(63) && chosen.contains(41)
+    assert strace_filter("off", .Notify)?.len() == 0
+    assert strace_filter("all", .Notify)?.len() == notified_calls().len()
+    assert strace_filter("fork,dup3,pipe", .Notify)?.contains(57)
+    assert strace_filter("getuid,getegid", .SystrapSlow)?.contains(102)
+    assert (try strace_filter("getuid", .Systrap)).is_err()
+    for invalid in ["unknown", "socket,", "getpid", "mount"] {
+        assert (try strace_filter(invalid, .Notify)).is_err()
+    }
+}
+
+fn trace_list(sessions: Vec<TraceSession>) -> Vec<TraceStats> {
+    let table = Vec.new<TraceStats>()
+    for s in sessions { table.push(s.stats.clone()) }
+    table
+}
+
+priv fn release_trace(s: TraceSession) needs { Linux } {
+    close(s.fd)
+    for target in s.targets { close(target.fd) }
+}
+
+fn remove_trace(mut sessions: Vec<TraceSession>, name: str) needs { Linux } fails { Error } {
+    for i in 0..sessions.len() {
+        if sessions[i].stats.name != name { continue }
+        let session = sessions.swap_remove(i) ?? { continue }
+        release_trace(session)
+        return
+    }
+    fail Error { message: "unknown trace session" }
+}
+
+fn trace_plan(config: TraceConfig, id: str) -> TraceSession fails { Error } {
+    ensure(valid_id(config.name) && !config.points.is_empty() && !config.output.is_empty(), "expected trace name, points and output")?
+    ensure(config.maxBytes > 0 && config.maxBytes <= 1073741824, "trace size must be in 1..1073741824")?
+    let s = TraceSession { stats: TraceStats { name: config.name.clone(), container: id.clone() }, fd: -1, max: config.maxBytes }
+    let calls = notified_calls()
+    let names = trace_names()
+    for point in config.points {
+        let i = 0u64
+        while i < names.len() && point.name != names[i] { i = i + 1 }
+        ensure(i < names.len(), "unknown trace point ${point.name}")?
+        if i < 4 { s.tasks.insert(point.name.clone()) }
+        else { s.calls.insert(calls[i - 4], point.name.clone()) }
+    }
+    s
+}
+
+@derive(Copy)
+struct TraceAvailability {
+    trace_io: bool = false
+    trace_calls: u32 = 0
+    inline_ids: bool = false
+}
+
+fn start_trace(mut sessions: Vec<TraceSession>, id: str, r: Control, fds: Vec<i32>, points: TraceAvailability) needs { Linux }
+    fails { Error, std.os.Errno, std.json.Bad } {
+    ensure(!fds.is_empty() && fds.len() <= 8, "expected trace output descriptors")?
+    let fd = fds[0]
+    let doc = std.json.Cursor.new(r.process)
+    let s = if (doc.opt_field("sinks")?).is_some() {
+        let config = remote_config(doc)?
+        ensure(points.trace_io || !config.1.needs_io(), "I/O trace points must be enabled at launch")?
+        ensure((config.1.trace_bits() & points.trace_calls) == config.1.trace_bits(), "additional syscall points must be enabled at launch")?
+        let required = 0u64
+        for sink in config.0 { if !sink.optional { required = required + 1 } }
+        remote_sockets(fds, required, config.0.len())?
+        remote_session(id, config.1)
+    } else {
+        ensure(fds.len() == 1, "expected a single trace file")?
+        let config = std.json.decode<TraceConfig>(r.process)?
+        let plan = trace_plan(config, id)?
+        let st = stat_words(fd)?
+        ensure((st[3] & 0xf03f) == 0x8000 && st[6] == 0 && (Linux.fcntl(fd, 3, 0)? & 3) == 1, "expected a new private output file")?
+        plan
+    }
+    if points.inline_ids {
+        for nr in s.calls.keys_view() {
+            ensure(!fixed_setter(nr), "credential tracing requires --systrap-disable-fast-path or --strace at launch")?
+        }
+        if s.remote is .Some(remote) {
+            for nr in remote.calls.keys_view() {
+                ensure(!fixed_setter(nr), "credential tracing requires --systrap-disable-fast-path or --strace at launch")?
+            }
+        }
+    }
+    let replace = false
+    for existing in sessions {
+        if existing.stats.name == s.stats.name { replace = true }
+    }
+    ensure(!replace || r.all, "trace already exists")?
+    ensure(replace || sessions.len() < 16, "too many trace sessions")?
+    // Prepare the complete replacement before retiring a live session.
+    errdefer release_trace(s)
+    if s.remote.is_some() {
+        for peer in fds { s.targets.push(TraceTarget { fd: Linux.fcntl(peer, 1030, 3)? }) }
+    } else { s.fd = Linux.fcntl(fd, 1030, 3)? }
+    if replace { remove_trace(mut sessions, s.stats.name)? }
+    sessions.push(s)
+}
+
+// Event names and IDs are restricted to safe ASCII at session creation.
+// Never send guest pointers, argv, env, paths or file contents to a sink.
+fn record_point(mut s: TraceSession, point: str, tid: i32, code: u8, at: u64, pc: str, event: str) needs { Linux } {
+    let location = if pc.is_empty() { "" } else { ",\"pc\":\"$pc\"" }
+    let line = "{\"time_ns\":$at,\"container_id\":\"${s.stats.container}\",\"thread_id\":$tid,\"point\":\"$point\",\"status\":$code$location$event}\n"
+    if line.len() > s.max - s.stats.bytes || (Linux.write(s.fd, line) ?? -1) != line.len().to_i64() {
+        s.stats.dropped = s.stats.dropped + 1
+        return
+    }
+    s.stats.bytes = s.stats.bytes + line.len()
+    s.stats.records = s.stats.records + 1
+}
+
+fn record_call(mut sessions: Vec<TraceSession>, r: Request, exec: bool) needs { Linux, std.sys.Clock } {
+    let tid = -1i32
+    let at = std.sys.Clock.now()
+    for i in 0..sessions.len() {
+        if sessions[i].remote is .Some(remote) {
+            let fields = remote.calls.lookup(r.nr) ?? { continue }
+            if fields.thread && tid < 0 { tid = internal_pid(r.tid.to_i32()) }
+            remote_call(mut sessions[i], fields, tid, r, exec)
+            continue
+        }
+        let point = sessions[i].calls.lookup(r.nr) ?? { continue }
+        if tid < 0 { tid = internal_pid(r.tid.to_i32()) }
+        record_point(mut sessions[i], point, tid, 0, at, dispatch_pc(r.nr), "")
+    }
+}
+
+// This filtered event is independent of per-syscall trace points.
+// Names come only from the compiled syscall table. No application
+// buffers or host TIDs are copied to the session.
+fn record_strace(mut sessions: Vec<TraceSession>, r: Request, name: str) needs { Linux, std.sys.Clock } {
+    let tid = -1i32
+    let at = std.sys.Clock.now()
+    for i in 0..sessions.len() {
+        if !sessions[i].tasks.contains("sentry/strace") { continue }
+        if tid < 0 { tid = internal_pid(r.tid.to_i32()) }
+        let event = ",\"syscall\":${r.nr},\"name\":\"$name\""
+        record_point(mut sessions[i], "sentry/strace", tid, 0, at, dispatch_pc(r.nr), event)
+    }
+}
+
+fn task_event(mut sessions: Vec<TraceSession>, name: str, pid: i32, code: u8) needs { Linux, std.sys.Clock } {
+    for i in 0..sessions.len() {
+        if sessions[i].tasks.contains(name) { record_point(mut sessions[i], name, pid, code, std.sys.Clock.now(), "", "") }
+    }
+}
+
+fn trace_client(o: Options) needs { Linux, std.sys.Fs }
+    fails { Error, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let cmd = o.command
+    if cmd == "trace-metadata" {
+        ensure(o.args.is_empty(), "trace metadata takes no arguments")?
+        print(1, "${std.json.encode(trace_names())}\n")
+        return
+    }
+    if cmd == "trace-list" && o.args.is_empty() {
+        let all = Vec.new<TraceStats>()
+        for id in ids(o.root)? {
+            let dir = "${o.root}/$id"
+            let rec = current(dir) ?? { continue }
+            if rec.state.status == "stopped" { continue }
+            let response = request(dir, Control { op: cmd.clone() })?
+            for item in std.json.decode<Vec<TraceStats>>(response.output)? { all.push(item.clone()) }
+        }
+        print(1, "${std.json.encode(all)}\n")
+        return
+    }
+    ensure(o.args.len() == 1, "expected one trace target")?
+    let id = resolve_id(o.root, o.args[0])?
+    ensure(!id.is_empty(), "unknown container")?
+    let dir = "${o.root}/$id"
+    if cmd == "trace-procfs" && o.format != "json" {
+        let fd = endpoint(dir, false)?
+        defer close(fd)
+        send(fd, std.json.encode(Control { op: "trace-dump" }))?
+        let msg = receive_fds(fd, 4096)?
+        defer close_all(msg.fds)
+        let res = std.json.decode<Response>(msg.body)?
+        ensure(res.error.is_empty() && msg.fds.len() == 1, res.error)?
+        stream_file(msg.fds[0], 0, DUMP_BYTES)?
+        return
+    }
+    if cmd == "trace-create" {
+        ensure(!o.trace_config.is_empty(), "trace create requires --config")?
+        let text = std.sys.Fs.read_regular_bounded_nofollow(o.trace_config, 32768)?.to_str()?
+        let doc = std.json.Cursor.new(text)
+        if (doc.opt_field("sinks")?).is_some() {
+            // The controller connects before opening a control request.
+            // The supervisor only receives a connected, verified socket.
+            let spec = remote_config(doc)?
+            let outputs = trace_sockets(spec.0)?
+            if outputs.is_empty() { return }
+            defer close_all(outputs)
+            let fd = endpoint(dir, false)?
+            defer close(fd)
+            let msg = Control { op: cmd.clone(), process: text, all: o.force }
+            send_fds(fd, std.json.encode(msg), outputs)?
+            let _ = response(fd)?
+            return
+        }
+        check_keys(doc, ["name", "output", "points", "maxBytes"])?
+        let config = std.json.decode<TraceConfig>(text)?
+        let _ = trace_plan(config, id)?
+        let fd = endpoint(dir, false)?
+        defer close(fd)
+        let out = open(config.output, 0xc1 | NOFOLLOW, 384)?
+        defer close(out)
+        errdefer discard_archives([config.output.clone()])
+        let msg = Control { op: cmd.clone(), process: text, all: o.force }
+        send_fds(fd, std.json.encode(msg), [out])?
+        let _ = response(fd)?
+    } else {
+        let result = request(dir, Control { op: cmd.clone(), path: o.trace_name.clone() })?
+        if !result.output.is_empty() { print(1, "${result.output}\n") }
+    }
+}

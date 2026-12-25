@@ -1,0 +1,94 @@
+namespace bvisor
+
+// The kernel reports percentages as decimal numbers and cumulative
+// stall time in microseconds. containerd expects doubles and a uint64.
+priv fn psi_data(parts: Vec<str>) -> std.bytes.Bytes fails { Error } {
+    let labels: Vec<str> = ["avg10", "avg60", "avg300", "total"]
+    let row = std.bytes.Bytes.new()
+    ensure(parts.len() == 5, "invalid pressure record")?
+    for i in 0..4 {
+        let pair = parts[i + 1].split("=")
+        ensure(pair.len() == 2 && pair[0] == labels[i], "invalid pressure field")?
+        if i == 3 { scalar(mut row, 4, number(pair[1])?) }
+        else {
+            let n = std.num.parse_f64(pair[1]) ?? { fail Error { message: "invalid stall percentage" } }
+            ensure(n >= 0.0 && n <= 100.0, "pressure average out of range")?
+            varint(mut row, (i + 1) * 8 + 1)
+            row.push_u64_le(n.to_bits())
+        }
+    }
+    row
+}
+
+fn shim_psi(mut out: std.bytes.Bytes, field: u64, source: str) {
+    if source.is_empty() { return }
+    let rows = std.bytes.Bytes.new()
+    let seen = 0u64
+    for line in source.lines() {
+        if line.is_empty() { continue }
+        let parts = line.split(" ")
+        let key = match parts[0] {
+            "some" => 1u64,
+            "full" => 2u64,
+            _ => return,
+        }
+        if (seen & key) != 0 { return }
+        seen = seen | key
+        let item = psi_data(parts) ?? { return }
+        embedded(mut rows, key, item)
+    }
+    if seen != 0 { embedded(mut out, field, rows) }
+}
+
+fn shim_io_stats(c: GroupStats) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    for item in c.devices {
+        let row = std.bytes.Bytes.new()
+        scalar(mut row, 1, item.major)
+        scalar(mut row, 2, item.minor)
+        scalar(mut row, 3, item.rbytes)
+        scalar(mut row, 4, item.wbytes)
+        scalar(mut row, 5, item.rios)
+        scalar(mut row, 6, item.wios)
+        embedded(mut data, 1, row)
+    }
+    shim_psi(mut data, 2, c.io_psi)
+    data
+}
+
+test "pressure averages are protobuf fixed64 doubles, cumulative stalls are microseconds" {
+    let some = "some avg10=0.01 avg60=3.76 avg300=99.99 total=60000\n"
+    let full = "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+    let io = rpc_message(shim_io_stats(GroupStats { io_psi: "$some$full" }))?
+    let pressure = rpc_message(io.bytes(2)?)?
+    let buffer = pressure.bytes(1)?
+    let data = buffer.view_of()
+    assert data.len() == 31 && data[0] == 9 && data[9] == 17 && data[18] == 25
+    assert std.bytes.load_u64_le(data, 1) == 0x3f847ae147ae147b
+    assert std.bytes.load_u64_le(data, 10) == 0x400e147ae147ae14
+    assert std.bytes.load_u64_le(data, 19) == 0x4058ff5c28f5c28f
+    assert rpc_message(data[27..])?.uint(4)? == 60000
+    assert pressure.bytes(2)?.len() == 29
+    for invalid in ["", "$some$some", "$some\nfull avg10=1.00", some.replace("3.76", "101.00")] {
+        assert shim_io_stats(GroupStats { io_psi: invalid.clone() }).is_empty()
+    }
+}
+
+test "per-device IO maps bytes and operation counts and fits the shim reply" {
+    let c = GroupStats {}
+    let item = DeviceIO { major: 259, minor: 1, rbytes: 13, wbytes: 14, rios: 15, wios: 16 }
+    c.devices.push(item)
+    let device = rpc_message(rpc_message(shim_io_stats(c))?.bytes(1)?)?
+    assert device.uint(1)? == 259 && device.uint(2)? == 1
+    for i in 3..7 { assert device.uint(i)? == i + 10 }
+    let max = 0xffffffffffffffffu64
+    c.devices.clear()
+    for i in 0..256 {
+        c.devices.push(DeviceIO { major: 4095, minor: 1048575 - i, rbytes: max, wbytes: max, rios: max, wios: max })
+    }
+    c.huge = [HugeStat { size: "1GB", current: max, maximum: max }, HugeStat { size: "2MB", current: max, maximum: max }]
+    // Two RDMA tables with up to 64 adapter names of 63 bytes plus
+    // two uint32 counters and protobuf framing for each row.
+    c.rdma.resize(2 * RDMA_ROWS * 80, 255)
+    assert shim_stats(Usage { counters: c }, max, max).len() < SHIM_STATS_LIMIT
+}

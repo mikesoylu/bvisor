@@ -1,0 +1,154 @@
+namespace bvisor
+
+struct Execution {
+    path: str = ""
+    stdout: str = ""
+    stderr: str = ""
+    debug: bool = false
+    debug_file: str = ""
+    debug_fd: i32 = -1
+    private_paths: Set<str> = Set.new<str>()
+    ports: Vec<PortMapping> = []
+    timeout: i32 = 20000
+}
+
+fn sandbox_mount(message: [u8]) -> (Mount, bool) fails { Error } {
+    let m = Mount { destination: "", r#type: "" }
+    let passthrough = false
+    for f in proto_entries("mounts", message)? {
+        if f.key == "target" { m.destination = f.text()?; continue }
+        ensure(m.r#type.is_empty(), "a mount must have one source")?
+        if f.key == "host_mount" {
+            m.r#type = "bind"
+            for entry in proto_entries(f.key, f.bytes)? {
+                if entry.key == "host_path" { m.source = entry.text()? }
+                else {
+                    for opt in proto_entries(entry.key, entry.bytes)? {
+                        ensure(opt.value <= 1, "invalid passthrough option")?
+                        passthrough = opt.value == 1
+                    }
+                }
+            }
+            ensure(absolute(m.source), "expected an absolute host_path")?
+            m.options = ["rw"]
+        } else {
+            ensure(f.bytes.is_empty(), "unsupported sandbox_tmpfs_mount option")?
+            m.r#type = "tmpfs"
+            m.options = ["mode=1777"]
+        }
+    }
+    validate_mount(m)?
+    m.destination = std.path.normalize(m.destination)
+    (m, passthrough)
+}
+
+fn sandbox_debug(mut execution: Execution, data: [u8]) fails { Error } {
+    let enabled = ""
+    for part in proto_entries("debug_options", data)? {
+        if part.key == "enable_debug_logs" { enabled = part.text()? }
+        else { execution.debug_file = part.text()? }
+    }
+    ensure(execution.debug_file.is_empty() || absolute(execution.debug_file), "expected absolute debug_log_file")?
+    execution.debug = match enabled {
+        "" => !execution.debug_file.is_empty(),
+        "true" | "1" => true,
+        "false" | "0" => false,
+        _ => fail Error { message: "invalid enable_debug_logs setting" },
+    }
+    ensure(execution.debug || execution.debug_file.is_empty(), "debug file provided with logging disabled")?
+}
+
+fn sandbox_env(mut env: Vec<str>, message: [u8]) needs { std.sys.Env } fails { Error } {
+    let key = ""
+    let value = ""
+    let policy = 0u64
+    let set = false
+    for f in proto_entries("env_vars", message)? {
+        if f.key == "name" { key = f.text()? }
+        else if f.key == "policy" { policy = f.value; ensure(policy == 1 || policy == 2, "invalid environment policy")? }
+        else { value = f.text()?; set = true }
+    }
+    ensure(!key.is_empty() && !key.contains("=") && set == (policy == 0), "expected a name and one environment value or policy")?
+    env.retain { item => !item.starts_with("$key=") }
+    if set { env.push("$key=$value") }
+    if policy == 1 {
+        if std.sys.Env.var(key) is .Some(s) { env.push("$key=$s") }
+    }
+}
+
+fn execution_options(mut o: Options) needs { std.sys.Fs, std.sys.Env }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    ensure(!o.execution.path.is_empty() && !o.args.is_empty(), "sandboxexec requires --options FILE and a command")?
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(o.execution.path, 1048576)?
+    let entries = sandbox_message(raw)?
+    let defaults = parse_config(spec(o.args, "/"))?
+    o.wrap.mounts = defaults.mounts.clone()
+    o.wrap.env = ["HOME=/"]
+    let targets = Set.new<str>()
+    for f in entries {
+        match f.key {
+            "mounts" => {
+                let parsed = sandbox_mount(f.bytes)?
+                let m = parsed.0
+                let dest = m.destination
+                ensure(!targets.contains(dest), "duplicate mount target: $dest")?
+                for base in defaults.mounts {
+                    ensure(dest != base.destination && !dest.starts_with("${base.destination}/"), "reserved mount target: $dest")?
+                }
+                targets.insert(dest.clone())
+                if parsed.1 {
+                    ensure(o.directfs && !o.overlay_all, "passthrough requires direct writable binds")?
+                } else if m.r#type == "bind" {
+                    // HostMount defaults to private writes even when the
+                    // global OCI overlay setting is absent or disabled.
+                    o.execution.private_paths.insert(dest.clone())
+                    o.overlay = true
+                }
+                o.wrap.mounts.push(m)
+            },
+            "stdout_file" => o.execution.stdout = f.text()?,
+            "stderr_file" => o.execution.stderr = f.text()?,
+            "env_vars" => sandbox_env(mut o.wrap.env, f.bytes)?,
+            "start_timeout_ms" => {
+                ensure(f.value <= 2147483647, "invalid start timeout")?
+                if f.value != 0 { o.execution.timeout = f.value.to_i32() }
+            },
+            "networking_options" => {
+                let external = false
+                for option in proto_entries(f.key, f.bytes)? {
+                    if option.key == "port_mappings" { map_port(mut o.execution.ports, option.bytes)?; continue }
+                    ensure(option.value <= 1, "invalid external networking option")?
+                    external = option.value == 1
+                }
+                ensure(!o.network_set || (!o.host_network && o.sandbox_network == external), "conflicting network settings")?
+                o.sandbox_network = external
+            },
+            "debug_options" => {
+                sandbox_debug(mut o.execution, f.bytes)?
+                if o.execution.debug { o.trace = true }
+            },
+            _ => fail Error { message: "unrecognized sandboxexec field: ${f.key}" },
+        }
+    }
+    if !targets.contains("/tmp") {
+        o.wrap.mounts.push(Mount { destination: "/tmp", r#type: "tmpfs", options: ["mode=1777"] })
+    }
+}
+
+fn sandbox_output(path: str) -> i32 needs { Linux } fails { std.os.Errno } {
+    if path.is_empty() || path == "/dev/null" { return open("/dev/null", 1, 0)? }
+    open(path, NOFOLLOW | 0xc1, 384)?
+}
+
+test "sandboxexec validates sources and mount targets" {
+    let message = sandbox_message("mounts: {target: '/work' host_mount: {host_path: '/data' options: {passthrough:true}}}")?
+    let value = sandbox_mount(message[0].bytes)?
+    let m = value.0
+    assert value.1
+    let private_mount = sandbox_message("mounts {target:'/test' host_mount {host_path:'/test'}}")?
+    assert !sandbox_mount(private_mount[0].bytes)?.1
+    assert m.r#type == "bind" && m.destination == "/work" && m.source == "/data"
+    let invalid = sandbox_message("mounts { target: '/work' host_mount {host_path: '/data'} sandbox_tmpfs_mount {} }")?
+    let bad = try sandbox_mount(invalid[0].bytes)
+    assert bad.is_err()
+}

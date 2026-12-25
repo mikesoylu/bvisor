@@ -1,0 +1,127 @@
+namespace bvisor
+
+// The private NIC has a 65535-byte MTU with no link-layer header.
+// Count all egress IP bytes, including each fragment's own headers.
+const LINK_MTU: u64 = 65535
+const TOKEN_SCALE: u64 = 1000000000
+
+struct QueueDiscipline {
+    mode: str = "fifo"
+    rate: u64 = 0
+    burst: u64 = 0
+}
+
+fn QueueDiscipline.validate(q: QueueDiscipline) fails { Error } {
+    ensure(q.mode == "none" || q.mode == "fifo" || q.mode == "tbf", "expected --qdisc=none, fifo or tbf")?
+    ensure(q.burst <= 0xffffffff, "--qdisc-tbf-burst exceeds 4294967295 bytes")?
+    if q.mode == "tbf" {
+        ensure(q.rate > 0, "tbf requires a positive --qdisc-tbf-rate in bytes per second")?
+        ensure(q.burst >= LINK_MTU, "--qdisc-tbf-burst must cover the 65535-byte sandbox MTU")?
+        ensure(q.rate <= q.burst * TOKEN_SCALE, "tbf rate exceeds one full burst per nanosecond")?
+    } else {
+        ensure(q.rate == 0 && q.burst == 0, "token bucket settings require --qdisc=tbf")?
+    }
+}
+
+// Apply the three permitted OCI queue hints together. A container may
+// opt into shaping or lower an operator's ceilings. It cannot remove a
+// ceiling, raise the rate or obtain network access via an annotation.
+fn QueueDiscipline.restrict(mut q: QueueDiscipline, values: Map<str, str>) fails { Error } {
+    if values.get_view("dev.gvisor.flag.qdisc") is .Some(mode) {
+        ensure(mode == "tbf", "only tbf may be selected by a queue annotation")?
+        q.mode = "tbf"
+    }
+    if values.get_view("dev.gvisor.flag.qdisc-tbf-rate") is .Some(rate) {
+        let limit = number(rate)?
+        ensure(q.rate == 0 || limit <= q.rate, "queue annotation exceeds configured rate")?
+        q.rate = limit
+    }
+    if values.get_view("dev.gvisor.flag.qdisc-tbf-burst") is .Some(burst) {
+        let limit = number(burst)?
+        ensure(q.burst == 0 || limit <= q.burst, "queue annotation exceeds configured burst")?
+        q.burst = limit
+    }
+    q.validate()?
+}
+
+// Retain only the packet at the head of the queue. When blocked, stop
+// reading the TUN descriptor. The rest of the backlog remains in its
+// bounded FIFO. Control traffic and remote reads keep making progress.
+struct TokenBucket {
+    rate: u64
+    capacity: u64
+    balance: u64
+    checked: u64 = 0
+    due: u64 = 0
+    packet: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn QueueDiscipline.bucket(q: QueueDiscipline) -> TokenBucket {
+    let capacity = q.burst * TOKEN_SCALE
+    TokenBucket { rate: q.rate, capacity, balance: capacity }
+}
+
+// Fixed point in billionths of a byte preserves fractions even for
+// small datagrams. Test for saturation before multiplying elapsed time
+// by the rate. Neither a long idle interval nor a fast link can wrap.
+fn TokenBucket.admit(mut bucket: TokenBucket, bytes: u64, now: u64) -> bool {
+    if bucket.rate == 0 { return true }
+    if now > bucket.checked {
+        let elapsed = now - bucket.checked
+        let space = bucket.capacity - bucket.balance
+        if elapsed > space / bucket.rate { bucket.balance = bucket.capacity }
+        else { bucket.balance = bucket.balance + elapsed * bucket.rate }
+        bucket.checked = now
+    }
+    let cost = bytes * TOKEN_SCALE
+    if bucket.balance >= cost {
+        bucket.balance = bucket.balance - cost
+        bucket.due = 0
+        return true
+    }
+    let delay = 1 + (cost - bucket.balance - 1) / bucket.rate
+    bucket.due = now + std.num.min(delay, 0xffffffffffffffff - now)
+    false
+}
+
+fn wait_packet(mut poll: Vec<u64>, deadline: u64, now: u64) needs { Linux } fails { std.os.Errno } {
+    let count = poll.len()
+    let delay = if deadline <= now { 0u64 } else { deadline - now }
+    let span: [u64; 2] = [delay / TOKEN_SCALE, delay % TOKEN_SCALE]
+    let _ = Linux.poll_nanos(271, mut poll, count, mut span, 0, 8)?
+}
+
+test "a private link spends one shared initial burst and retains fractional credit" {
+    let q = QueueDiscipline { mode: "tbf", rate: 3, burst: LINK_MTU }
+    q.validate()?
+    let bucket = q.bucket()
+    assert bucket.admit(12000, 1)
+    assert bucket.admit(LINK_MTU - 12000, 1)
+    assert !bucket.admit(1, 1) && bucket.due == 333333335
+    assert !bucket.admit(1, 333333334) && bucket.due == 333333335
+    assert bucket.admit(1, 333333335) && bucket.balance == 2
+    assert !bucket.admit(2, 333333335) && bucket.due == 1000000001
+    assert bucket.admit(2, 1000000001) && bucket.balance == 0
+    assert bucket.admit(LINK_MTU, 100000000000000)
+    assert !bucket.admit(1, 100000000000000)
+    let fast = QueueDiscipline { mode: "tbf", rate: 0xffffffff * TOKEN_SCALE, burst: 0xffffffff }
+    fast.validate()?
+    let full = fast.bucket()
+    assert full.admit(LINK_MTU, 1) && full.admit(LINK_MTU, 400000000000000)
+    assert full.balance == (0xffffffff - LINK_MTU) * TOKEN_SCALE
+}
+
+test "token bucket option bounds and inactive disciplines" {
+    for mode in ["none", "fifo"] {
+        let q = QueueDiscipline { mode: mode.clone() }
+        q.validate()?
+        let bucket = q.bucket()
+        for _ in 0..64 { assert bucket.admit(LINK_MTU, 0) }
+    }
+    for (rate, burst) in [(0u64, 65535u64), (1, 0), (1, 65534), (1, 4294967296), (65535000000001, 65535)] {
+        let q = QueueDiscipline { mode: "tbf", rate, burst }
+        assert (try q.validate()).is_err()
+    }
+    let invalid = QueueDiscipline { mode: "fifo", rate: 1 }
+    assert (try invalid.validate()).is_err()
+}

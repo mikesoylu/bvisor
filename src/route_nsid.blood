@@ -1,0 +1,93 @@
+namespace bvisor
+
+// A sandbox has one network namespace and no assigned peers. The relay
+// runs outside this namespace. Its namespace is never a lookup target.
+@derive(Copy)
+struct NamespaceQuery {
+    pid: Option<u32> = .None
+    fd: Option<u32> = .None
+    by_id: bool = false
+    target: bool = false
+}
+
+priv fn namespace_query(msg: [u8], strict: bool) -> NamespaceQuery fails { std.os.Errno } {
+    let q = NamespaceQuery {}
+    // rtgenmsg contains one family byte, padded to the next nlattr.
+    let pos = 20u64
+    while pos < msg.len() {
+        if msg.len() - pos < 4 {
+            if strict { fail std.os.Errno { code: 22 } }
+            break
+        }
+        let size = std.bytes.load_u16_le(msg, pos).to_u64()
+        let tag = std.bytes.load_u16_le(msg, pos + 2) & 0x3fff
+        if size < 4 || size > msg.len() - pos {
+            if strict { fail std.os.Errno { code: 22 } }
+            break
+        }
+        if tag > 0 && tag <= 4 {
+            if size < 8 { fail std.os.Errno { code: 34 } }
+            let value = std.bytes.load_u32_le(msg, pos + 4)
+            match tag {
+                1 => q.by_id = true,
+                2 => q.pid = .Some(value),
+                3 => q.fd = .Some(value),
+                _ => q.target = true,
+            }
+        } else if strict { fail std.os.Errno { code: 22 } }
+        pos = pos + ((size + 3) / 4) * 4
+    }
+    q
+}
+
+priv fn namespace_peer(r: Request, q: NamespaceQuery) needs { Linux } fails { std.os.Errno } {
+    if q.pid is .Some(pid) {
+        // Translation only checks existence within the caller's PID
+        // namespace. No host PID is exposed or used to open a process.
+        if pid == 0 || request_target(r, pid) == 0 { fail std.os.Errno { code: 3 } }
+    } else if q.fd is .Some(fd) {
+        let target = r
+        target.a = fd.to_u64()
+        let peer = target.held_file()?
+        defer close(peer)
+        let own = open("/proc/self/ns/net", CLOEXEC, 0)?
+        defer close(own)
+        if !same_namespace(peer, own)? { fail std.os.Errno { code: 22 } }
+    } else { fail std.os.Errno { code: if q.by_id { 2 } else { 22 } } }
+    if q.target { fail std.os.Errno { code: 22 } }
+}
+
+fn route_nsid(mut out: std.bytes.Bytes, sender: Option<Request>, msg: [u8], seq: u32, port: u32, strict: bool)
+    needs { Linux } fails { std.os.Errno } {
+    let dump = (std.bytes.load_u16_le(msg, 6) & 0x300) != 0
+    if dump {
+        if strict {
+            let q = namespace_query(msg, true)?
+            if q.by_id || q.fd.is_some() || q.pid.is_some() || q.target { fail std.os.Errno { code: 22 } }
+        }
+        route_done(mut out, 2, seq, port, 0, false)
+        return
+    }
+    let request = sender ?? { fail std.os.Errno { code: 22 } }
+    namespace_peer(request, namespace_query(msg, strict)?)?
+    let start = route_start(mut out, 88, 0, seq, port)
+    out.push_u32_le(0)
+    route_number(mut out, 1, 0xffffffff) // NETNSA_NSID_NOT_ASSIGNED
+    route_end(mut out, start)
+}
+
+test "namespace references use unaligned rtgenmsg headers and complete attributes" {
+    let msg = std.bytes.Bytes.zeroed(28)
+    msg.put_u16_le(20, 8)
+    msg.put_u16_le(22, 2)
+    msg.put_u32_le(24, 44)
+    for end in 21..28 {
+        assert (try namespace_query(msg.view_range(0, end), true)).is_err()
+    }
+    assert (namespace_query(msg, true)?.pid ?? 0) == 44
+    msg.put_u16_le(22, 0x8003)
+    assert (namespace_query(msg, true)?.fd ?? 0) == 44
+    msg.put_u16_le(22, 5)
+    assert (try namespace_query(msg, true)).is_err()
+    assert namespace_query(msg, false)?.fd.is_none()
+}

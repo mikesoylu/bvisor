@@ -1,0 +1,400 @@
+namespace bvisor
+
+// Measured socket timeouts are Linux timeval values after rounding.
+// The two timeval layouts coincide on amd64. Keep subsecond precision.
+const MAX_SOCKET_US: u64 = 2147483647999999
+
+fn socket_time_us(fd: i32, key: i32) -> u64 needs { Linux } fails { Error, std.os.Errno } {
+    let t = socket_setting(fd, key)?
+    ensure(t[4] == 16 && t[3] == 0 && t[2] < 1000000 && t[1] == 0 && t[0] <= 2147483647,
+        "unsupported socket timeout")?
+    t[0].to_u64() * 1000000 + t[2].to_u64()
+}
+
+fn set_socket_time(fd: i32, key: i32, us: u64) needs { Linux } fails { Error, std.os.Errno } {
+    if us == 0 { return }
+    let timeval = [(us / 1000000).to_i32(), 0, (us % 1000000).to_i32(), 0]
+    let _ = Linux.set_sock_int(54, fd.to_i64(), 1, key.to_i64(), timeval, 16)?
+    ensure(socket_time_us(fd, key)? == us, "cannot reproduce socket timeout")?
+}
+
+// Keep only deviations from a new socket. In particular, do not lock
+// Linux's TCP buffer autotuning when a listener has its original sizes.
+@derive(std.Json)
+struct InetTuning {
+    receive_us: u64 = 0
+    send_us: u64 = 0
+    keep_idle: u16 = 0
+    keep_interval: u16 = 0
+    keep_count: u8 = 0
+    syn_count: u8 = 0
+    user_ms: u32 = 0
+    cork: bool = false
+    notsent_lowat: u32 = 0
+    inq: bool = false
+    loopback_device: bool = false
+    peek_offset: i32 = -1
+    oob_inline: bool = false
+    window_clamp: u32 = 0
+    receive_lowat: u32 = 0
+    linger: bool = false
+    linger_seconds: u32 = 0
+    fin_seconds: i32 = 0
+    defer_seconds: u32 = 0
+    max_segment: u16 = 0
+    delayed_acks: bool = false
+    ip4: TcpIp = TcpIp {}
+    ip6: TcpIp = TcpIp {}
+    reno: bool = false
+}
+
+fn tcp_timer_overrides(task: TaskImage) -> u64 {
+    let count = 0u64
+    for f in task.entries {
+        let n = f.inet ?? { continue }
+        if n.tuning.fin_seconds != 0 || n.tuning.defer_seconds != 0 { count = count + 1 }
+    }
+    count
+}
+
+// Linux reports cumulative SYN retransmit delays. Starts at one
+// second, doubles through 64, then adds 120 for each remaining retry.
+priv fn deferred_timeout(seconds: u32) -> bool {
+    if seconds <= 127 { return (seconds & (seconds + 1)) == 0 }
+    seconds <= 29887 && (seconds - 127) % 120 == 0
+}
+
+fn InetTuning.has_linger(o: InetTuning) -> bool { o.linger || o.linger_seconds != 0 }
+
+fn inet_linger_count(task: TaskImage) -> u64 {
+    let count = 0u64
+    for f in task.entries {
+        if f.inet is .Some(net) && net.tuning.has_linger() { count = count + 1 }
+    }
+    count
+}
+
+priv fn tcp_output_tuned(o: InetTuning) -> bool { o.cork || o.notsent_lowat != 0 }
+
+fn tcp_output_settings(task: TaskImage) -> u64 {
+    let count = 0u64
+    for file in task.entries {
+        let net = file.inet ?? { continue }
+        if tcp_output_tuned(net.tuning) { count = count + 1 }
+    }
+    count
+}
+
+fn loopback_bindings(task: TaskImage) -> u64 {
+    let count = 0u64
+    for f in task.entries {
+        if f.inet is .Some(net) && net.tuning.loopback_device { count = count + 1 }
+    }
+    count
+}
+
+fn tcp_clamp_count(task: TaskImage) -> u64 {
+    let count = 0u64
+    for f in task.entries {
+        if f.inet is .Some(net) && net.tuning.window_clamp != 0 { count = count + 1 }
+    }
+    count
+}
+
+fn tcp_inline_count(task: TaskImage) -> u64 {
+    let count = 0u64
+    for f in task.entries {
+        if f.inet is .Some(net) && net.tuning.oob_inline { count = count + 1 }
+    }
+    count
+}
+
+fn tcp_input_hints(task: TaskImage) -> u64 {
+    let count = 0u64
+    for file in task.entries {
+        let net = file.inet ?? { continue }
+        if net.tuning.inq { count = count + 1 }
+    }
+    count
+}
+
+fn inet_low_water_marks(task: TaskImage) -> u64 {
+    let count = 0u64
+    for file in task.entries {
+        let net = file.inet ?? { continue }
+        if net.tuning.receive_lowat != 0 { count = count + 1 }
+    }
+    count
+}
+
+priv fn tcp_tuned(o: InetTuning) -> bool {
+    if o.reno || o.ip4.active() || o.ip6.active() { return true }
+    if o.max_segment != 0 || o.delayed_acks || o.window_clamp != 0 { return true }
+    if o.fin_seconds != 0 || o.defer_seconds != 0 { return true }
+    if tcp_output_tuned(o) || o.peek_offset != -1 || o.inq || o.oob_inline { return true }
+    o.keep_idle != 0 || o.keep_interval != 0 || o.keep_count != 0 || o.syn_count != 0 || o.user_ms != 0
+}
+
+fn tuned_sockets(task: TaskImage) -> u64 {
+    let count = 0u64
+    for f in task.entries {
+        let net = f.inet ?? { continue }
+        let o = net.tuning
+        if o.loopback_device || o.receive_us != 0 || o.send_us != 0 || o.receive_lowat != 0 || o.has_linger() || tcp_tuned(o) ||
+            ((!net.tcp || net.peer_port == 0) && (net.sndbuf != 0 || net.rcvbuf != 0)) {
+            count = count + 1
+        }
+    }
+    count
+}
+
+fn saved_buffer(size: u32) -> bool {
+    size == 0 || (size >= 2048 && size <= 16777216 && (size & 1) == 0)
+}
+
+fn validate_tuning(net: SavedInet) fails { Error } {
+    validate_tcp_ip(net)?
+    let o = net.tuning
+    // One is the default, represented by zero in an image. TCP may
+    // expand its receive buffer to fit the hint. Never request more
+    // than half the saved capacity or half the image buffer limit.
+    let low = o.receive_lowat
+    ensure(low != 1 && low <= 2147483647 && (!net.tcp ||
+        (low <= 8388608 && (net.rcvbuf == 0 || low <= net.rcvbuf / 2))), "invalid socket receive threshold")?
+    ensure(o.receive_us <= MAX_SOCKET_US && o.send_us <= MAX_SOCKET_US, "socket timeout out of range")?
+    ensure(o.linger_seconds <= 2147483647, "unsupported socket linger interval")?
+    ensure(o.peek_offset == -1 || (net.tcp && net.peer_port != 0), "unexpected TCP peek position")?
+    ensure(o.window_clamp == 0 || o.window_clamp >= 1152,
+        "invalid TCP receive window clamp")?
+    ensure((o.max_segment == 0 || (o.max_segment >= 88 && o.max_segment <= 32767)) &&
+        (net.peer_port == 0 || (o.max_segment == 0 && !o.delayed_acks)), "invalid TCP handshake options")?
+    ensure(o.fin_seconds >= -1 && o.fin_seconds <= 120 && deferred_timeout(o.defer_seconds),
+        "invalid TCP close or accept timer")?
+    ensure((net.tcp || !tcp_tuned(o)) && o.keep_idle <= 32767 && o.keep_interval <= 32767 &&
+        o.syn_count <= 127 && o.keep_count <= 127 && o.user_ms <= 2147483647, "invalid TCP settings")?
+    if !net.tcp || net.peer_port == 0 {
+        ensure(saved_buffer(net.sndbuf) && saved_buffer(net.rcvbuf), "invalid saved socket buffer")?
+    }
+}
+
+fn changed_setting(fd: i32, reference: i32, level: i32, key: i32) -> u32 needs { Linux }
+    fails { Error, std.os.Errno } {
+    let value = socket_option(fd, level, key)?
+    if value == socket_option(reference, level, key)? { return 0 }
+    let max = if level == 1 || key == 18 { 2147483647u32 } else if key <= 5 { 32767u32 } else { 127u32 }
+    ensure(value[4] == 4 && value[0] != 0 && value[0] <= max, "unrepresentable socket option")?
+    value[0]
+}
+
+fn socket_linger(fd: i32) -> (bool, u32) needs { Linux } fails { Error, std.os.Errno } {
+    let linger = socket_setting(fd, 13)?
+    ensure(linger[4] == 8 && linger[0] <= 1, "invalid socket linger setting")?
+    (linger[0] == 1, linger[1])
+}
+
+fn set_socket_linger(fd: i32, enabled: bool, seconds: u32) needs { Linux } fails { Error, std.os.Errno } {
+    if !enabled && seconds == 0 { return }
+    // Disabling SO_LINGER retains its last interval on Linux.
+    let _ = Linux.set_sock_int(54, fd.to_i64(), 1, 13, [1, seconds.to_i32()], 8)?
+    if !enabled { let _ = Linux.set_sock_int(54, fd.to_i64(), 1, 13, [0, 0], 8)? }
+    let actual = socket_linger(fd)?
+    ensure(actual.0 == enabled && actual.1 == seconds, "cannot restore socket linger setting")?
+}
+
+fn capture_tuning(mut net: SavedInet, fd: i32, reference: i32, connected: bool) needs { Linux }
+    fails { Error, std.os.Errno } {
+    let linger = socket_linger(fd)?
+    let opts = InetTuning { loopback_device: loopback_bound(fd)?,
+        receive_us: socket_time_us(fd, 20)?, send_us: socket_time_us(fd, 21)?,
+        receive_lowat: changed_setting(fd, reference, 1, 18)?, linger: linger.0, linger_seconds: linger.1 }
+    if net.tcp {
+        opts.ip4 = capture_tcp_ip(fd, reference, false)?
+        opts.reno = capture_congestion(fd, reference)?
+        if net.ipv6 {
+            opts.ip6 = capture_tcp_ip(fd, reference, true)?
+            opts.ip6.discovery = path_discovery(fd, reference, true)?
+        } else {
+            opts.ip4.discovery = path_discovery(fd, reference, false)?
+        }
+        opts.keep_idle = changed_setting(fd, reference, 6, 4)?.to_u16()
+        opts.keep_interval = changed_setting(fd, reference, 6, 5)?.to_u16()
+        opts.keep_count = changed_setting(fd, reference, 6, 6)?.to_u8()
+        opts.syn_count = changed_setting(fd, reference, 6, 7)?.to_u8()
+        opts.user_ms = changed_setting(fd, reference, 6, 18)?
+        let fin = socket_option(fd, 6, 8)?
+        if fin != socket_option(reference, 6, 8)? { opts.fin_seconds = fin[0].to_i32() }
+        opts.defer_seconds = socket_option(fd, 6, 9)?[0]
+        opts.cork = socket_option(fd, 6, 3)?[0] != 0
+        // The notsent threshold uses all 32 bits. Zero means to use
+        // the network namespace default, not a fixed threshold.
+        opts.notsent_lowat = socket_option(fd, 6, 25)?[0]
+        opts.inq = socket_option(fd, 6, 36)?[0] != 0
+        opts.oob_inline = socket_setting(fd, 10)?[0] != 0
+        if connected { opts.peek_offset = socket_scalar(fd, 42)?.to_i32() }
+        if !connected {
+            ensure(socket_option(reference, 6, 2)?[0] == INITIAL_MSS, "unexpected initial TCP segment size")?
+            let mss = socket_option(fd, 6, 2)?[0]
+            ensure(mss >= 88 && mss <= 32767, "unsupported TCP segment limit")?
+            if mss != INITIAL_MSS { opts.max_segment = mss.to_u16() }
+            opts.delayed_acks = socket_option(fd, 6, 12)?[0] == 0
+        }
+    }
+    net.tuning = opts
+    if !connected {
+        net.sndbuf = changed_setting(fd, reference, 1, 7)?
+        net.rcvbuf = changed_setting(fd, reference, 1, 8)?
+    }
+}
+
+priv fn restore_tcp_setting(fd: i32, key: i32, value: u32) needs { Linux } fails { Error, std.os.Errno } {
+    if value == 0 { return }
+    let _ = Linux.set_sock_int(54, fd.to_i64(), 6, key.to_i64(), [value.to_i32()], 4)?
+    ensure(socket_option(fd, 6, key)?[0] == value, "cannot restore TCP setting")?
+}
+
+// A restored listener must accept synthetic peers immediately, even
+// clients originally queued after a defer timeout. Set the listener's
+// policy only after the last such connect has finished.
+fn listener_defer(fd: i32, net: SavedInet) needs { Linux } fails { Error, std.os.Errno } {
+    if net.late_loopback {
+        bind_loopback_device(fd)?
+        ensure(loopback_bound(fd)?, "cannot restore delayed listener binding")?
+    }
+    if net.tcp && !net.idle && net.peer_port == 0 { restore_tcp_setting(fd, 9, net.tuning.defer_seconds)? }
+}
+
+// Install policy after reconnecting all internal pairs. An accepted
+// socket may have different options from its current listener. Neither
+// endpoint's saved timeout may shorten a staging operation.
+fn restore_inet_tuning(fd: i32, net: SavedInet) needs { Linux } fails { Error, std.os.Errno } {
+    let o = net.tuning
+    // Existing connections are reconstructed before listeners acquire
+    // their saved bindings. Pending peers inherit the listener policy.
+    if o.loopback_device && !net.late_loopback {
+        if !loopback_bound(fd)? { bind_loopback_device(fd)? }
+        ensure(loopback_bound(fd)?, "cannot restore loopback interface binding")?
+    }
+    set_socket_time(fd, 20, o.receive_us)?
+    set_socket_time(fd, 21, o.send_us)?
+    if net.tcp {
+        restore_tcp_ip(fd, o.ip4, false)?
+        if o.reno { restore_congestion(fd)? }
+        if net.ipv6 { restore_tcp_ip(fd, o.ip6, true)? }
+        // Listen resets quick ACK mode. Apply both preferences before
+        // creating pending clients and before a future guest connect.
+        restore_tcp_setting(fd, 2, o.max_segment.to_u32())?
+        if o.delayed_acks {
+            let _ = Linux.set_sock_int(54, fd.to_i64(), 6, 12, [0], 4)?
+            ensure(socket_option(fd, 6, 12)?[0] == 0, "cannot restore delayed acknowledgements")?
+        }
+        restore_tcp_setting(fd, 4, o.keep_idle.to_u32())?
+        restore_tcp_setting(fd, 5, o.keep_interval.to_u32())?
+        restore_tcp_setting(fd, 6, o.keep_count.to_u32())?
+        restore_tcp_setting(fd, 7, o.syn_count.to_u32())?
+        restore_tcp_setting(fd, 8, o.fin_seconds.to_u32())?
+        if net.idle || net.peer_port != 0 { restore_tcp_setting(fd, 9, o.defer_seconds)? }
+        restore_tcp_setting(fd, 18, o.user_ms)?
+        // Connected pairs have already replayed both directions. A
+        // low threshold or a cork must never delay that staging send.
+        restore_tcp_setting(fd, 25, o.notsent_lowat)?
+        if o.cork { restore_tcp_setting(fd, 3, 1)? }
+        if o.inq { restore_tcp_setting(fd, 36, 1)? }
+        // An accepted peer may inherit the opposite setting from a
+        // listener whose policy changed after the original accept.
+        let inline = if o.oob_inline { 1u32 } else { 0 }
+        if socket_setting(fd, 10)?[0] != inline {
+            let _ = Linux.set_sock_int(54, fd.to_i64(), 1, 10, [inline.to_i32()], 4)?
+            ensure(socket_setting(fd, 10)?[0] == inline, "cannot restore TCP inline urgent data setting")?
+        }
+    }
+    if !net.tcp || net.peer_port == 0 {
+        if net.sndbuf != 0 { socket_buf(fd, 7, net.sndbuf)? }
+        if net.rcvbuf != 0 { socket_buf(fd, 8, net.rcvbuf)? }
+    }
+    // TCP replay uses a temporary threshold. Install the saved one
+    // after the replay and buffer sizing, before restoring any polls.
+    if o.receive_lowat != 0 {
+        let before = socket_setting(fd, 8)?[0]
+        ensure(!net.tcp || o.receive_lowat <= before / 2, "socket receive threshold exceeds buffer")?
+        let _ = Linux.set_sock_int(54, fd.to_i64(), 1, 18, [o.receive_lowat.to_i32()], 4)?
+        ensure(socket_setting(fd, 18)?[0] == o.receive_lowat && socket_setting(fd, 8)?[0] == before,
+            "cannot reproduce socket receive threshold")?
+    }
+    // Buffer sizing and low-water changes can adjust the clamp. Apply
+    // the effective value last, after queued payloads have been staged.
+    if net.tcp { restore_tcp_setting(fd, 10, o.window_clamp)? }
+    restore_peek_offset(fd, o.peek_offset)?
+    set_socket_linger(fd, o.linger, o.linger_seconds)?
+}
+
+test "Internet linger tracks abortive close and disabled intervals independently" {
+    let net = SavedInet { ipv6: false, wildcard: true, port: 0, tcp: true, idle: true }
+    assert !net.tuning.has_linger()
+    net.tuning.linger = true
+    validate_inet(net)?
+    assert net.tuning.has_linger()
+    net.tcp = false
+    net.tuning.linger = false
+    net.tuning.linger_seconds = 2147483647
+    validate_inet(net)?
+    assert net.tuning.has_linger()
+    net.tuning.linger_seconds = 2147483648
+    assert (try validate_inet(net)).is_err()
+}
+
+test "saved socket limits respect Linux timer ranges and protocol" {
+    let n = SavedInet { ipv6: false, wildcard: true, port: 0, tcp: true, idle: true }
+    n.tuning = InetTuning { keep_count: 127, keep_idle: 32767, receive_us: MAX_SOCKET_US }
+    validate_inet(n)?
+    n.tcp = false
+    assert (try validate_inet(n)).is_err()
+    n.tuning = InetTuning { cork: true }
+    assert (try validate_inet(n)).is_err()
+    n.tuning = InetTuning { notsent_lowat: 1 }
+    assert (try validate_inet(n)).is_err()
+    n.tuning = InetTuning { inq: true }
+    assert (try validate_inet(n)).is_err()
+    n.tuning = InetTuning { send_us: MAX_SOCKET_US + 1 }
+    assert (try validate_inet(n)).is_err()
+    n.tuning = InetTuning {}
+    n.sndbuf = 16385
+    assert (try validate_inet(n)).is_err()
+}
+
+test "TCP FIN and delayed accepts require effective Linux timer values" {
+    let net = SavedInet { ipv6: false, wildcard: true, port: 0, tcp: true, idle: true }
+    net.tuning.fin_seconds = -1
+    for timeout in [0u32, 1, 3, 7, 31, 63, 127, 247, 367, 29887] {
+        net.tuning.defer_seconds = timeout
+        validate_inet(net)?
+    }
+    for timeout in [2u32, 64, 128, 246, 30007, 0xffffffff] {
+        net.tuning.defer_seconds = timeout
+        assert (try validate_inet(net)).is_err()
+    }
+    net.tuning.defer_seconds = 0
+    net.tuning.fin_seconds = 120
+    validate_inet(net)?
+    net.tcp = false
+    assert (try validate_inet(net)).is_err()
+    net.tcp = true
+    for timeout in [-2i32, 121] {
+        net.tuning.fin_seconds = timeout
+        assert (try validate_inet(net)).is_err()
+    }
+}
+
+test "Internet receive thresholds fit the socket and signed Linux ABI" {
+    let n = SavedInet { ipv6: false, wildcard: true, port: 0, tcp: true, idle: true, rcvbuf: 16384 }
+    n.tuning.receive_lowat = 8192
+    validate_inet(n)?
+    n.tuning.receive_lowat = 8193
+    assert (try validate_inet(n)).is_err()
+    n.tcp = false
+    n.tuning.receive_lowat = 2147483647
+    validate_inet(n)?
+    for value in [1u32, 0x80000000, 0xffffffff] {
+        n.tuning.receive_lowat = value
+        assert (try validate_inet(n)).is_err()
+    }
+}

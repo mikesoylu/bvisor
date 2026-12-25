@@ -1,0 +1,116 @@
+namespace bvisor
+
+// Packet logs describe L3 and transport headers. Never splice payload
+// bytes, socket addresses from strings or untrusted names into a line.
+priv fn packet_endpoint(pkt: [u8], at: u64, v6: bool) -> str {
+    if !v6 { return "${pkt[at]}.${pkt[at+1]}.${pkt[at+2]}.${pkt[at+3]}" }
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(39)
+    for i in 0..16 {
+        if i > 0 && i % 2 == 0 { out.push_byte(58) }
+        let byte = pkt[at+i].to_u64()
+        out.push_byte(digits.byte(byte >> 4))
+        out.push_byte(digits.byte(byte & 15))
+    }
+    out.to_str() ?? ""
+}
+
+// A summary needs the addresses and at most the first 20 bytes of
+// transport header. Do not put the body of a large echo, TCP segment
+// or datagram into the log queue. Two IPv6 option blocks may precede
+// the transport header. A fragment needs only its identification field.
+const MAX_PACKET_HEAD: u64 = 40 + 2 * MAX_V6_OPTIONS + 20
+
+fn packet_head(pkt: [u8]) -> u64 {
+    let n = pkt.len()
+    if n < 20 { return n }
+    let at = 0u64
+    let protocol = 0u8
+    if pkt[0] >> 4 == 6 {
+        if n < 40 { return n }
+        let prefix = ipv6_prefix(pkt) ?? { return 40 }
+        at = prefix.1
+        protocol = prefix.0
+        if protocol == 44 { return std.num.min(at + 8, n) }
+        if protocol == 60 {
+            let end = ipv6_options(pkt, at) ?? { return at }
+            protocol = pkt[at]
+            at = end
+        }
+    } else {
+        at = (pkt[0] & 15).to_u64() * 4
+        if at < 20 || at > n { return 20 }
+        if (std.bytes.load_u16_be(pkt, 6) & 0x3fff) != 0 { return at }
+        protocol = pkt[9]
+    }
+    std.num.min(at + (if protocol == 6 { 20u64 } else { 8u64 }), n)
+}
+
+fn packet_summary(pkt: [u8], inbound: bool, wire: u64) -> str {
+    let dir = if inbound { "in" } else { "out" }
+    let n = pkt.len()
+    let line = "packet $dir bytes=$wire"
+    if n < 20 { return line }
+    let v6 = pkt[0] >> 4 == 6
+    let at = 0u64
+    let protocol = 0u8
+    if v6 {
+        if n < 40 { return line }
+        line.push(" IPv6 ${packet_endpoint(pkt, 8, true)} -> ${packet_endpoint(pkt, 24, true)}")
+        let fields = ipv6_prefix(pkt) ?? { return line }
+        at = fields.1
+        protocol = fields.0
+        if protocol == 44 {
+            if n - at < 8 { return line }
+            return "$line fragment id=${std.bytes.load_u32_be(pkt, at + 4)}"
+        }
+        if protocol == 60 {
+            let end = ipv6_options(pkt, at) ?? { return line }
+            protocol = pkt[at]
+            at = end
+        }
+    } else {
+        if pkt[0] >> 4 != 4 { return line }
+        line.push(" IPv4 ${packet_endpoint(pkt, 12, false)} -> ${packet_endpoint(pkt, 16, false)}")
+        at = (pkt[0] & 15).to_u64() * 4
+        if at < 20 || at > n { return line }
+        if (std.bytes.load_u16_be(pkt, 6) & 0x3fff) != 0 {
+            return "$line fragment id=${std.bytes.load_u16_be(pkt, 4)}"
+        }
+        protocol = pkt[9]
+    }
+    if n - at < 8 { return line }
+    if (!v6 && protocol == 1) || (v6 && protocol == 58) {
+        return "$line ICMP type=${pkt[at]} code=${pkt[at+1]}"
+    }
+    if protocol == 6 || protocol == 17 {
+        let ports = "${std.bytes.load_u16_be(pkt, at)} -> ${std.bytes.load_u16_be(pkt, at + 2)}"
+        if protocol == 17 { return "$line UDP $ports" }
+        if n - at >= 20 { return "$line TCP $ports flags=${pkt[at+13]}" }
+    }
+    "$line protocol=$protocol"
+}
+
+test "packet summaries describe directions, endpoints and ports without payloads" {
+    let key = Tuple { ip: GATEWAY, protocol: 17, local: 1000, remote: 123 }
+    let v4 = reply_packet(key, 0, 0, 0, "hidden")
+    assert packet_head(v4) == 28
+    assert packet_summary(v4, true, v4.len()) == "packet in bytes=34 IPv4 192.0.2.1 -> 192.0.2.2 UDP 123 -> 1000"
+    key.v6 = true
+    key.high = LINK_PREFIX
+    key.low = 1
+    key.protocol = 6
+    let v6 = reply_packet(key, 10, 20, ACK, "hidden")
+    assert packet_head(v6) == 60
+    let summary = packet_summary(v6, false, v6.len())
+    assert summary.starts_with("packet out bytes=") && summary.ends_with(" TCP 123 -> 1000 flags=16")
+    for pkt in [v4, v6] {
+        for i in 0..pkt.len() + 1 {
+            let part = pkt.view_range(0, i)
+            let size = packet_head(part)
+            assert size <= i && size <= MAX_PACKET_HEAD
+            let whole = packet_summary(part, false, i)
+            assert !whole.contains("hidden") && whole == packet_summary(part[0..size], false, i)
+        }
+    }
+}

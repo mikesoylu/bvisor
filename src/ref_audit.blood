@@ -1,0 +1,178 @@
+namespace bvisor
+
+// A syscall may transfer descriptors into guest memory or a long-lived
+// supervisor object. Any other newly occupied supervisor slot is suspect.
+// The event loop is serial, so nothing else can change this file table
+// between snapshots. Never close a suspect slot or change a guest reply.
+@derive(Copy)
+struct RefAudit {
+    fd: i32 = -1
+    trace: bool = false
+    checked: u64 = 0
+    skipped: u64 = 0
+    retained: u64 = 0
+    suspected: u64 = 0
+}
+
+fn ref_snapshot() -> Vec<i32> needs { Linux } fails { Error, std.os.Errno } {
+    let dir = open("/proc/self/fd", DIRECTORY | NOFOLLOW, 0)?
+    defer close(dir)
+    let ids = proc_numbers(dir, 16385, "reference scan limit")?
+    // Exclude the walk itself, especially if it occupies a slot that
+    // the very next operation is going to use.
+    for i in 0..ids.len() {
+        if ids[i] == dir { let _ = ids.swap_remove(i) ?? -1; return ids }
+    }
+    fail Error { message: "incomplete descriptor scan" }
+}
+
+priv fn poll_reference(items: Vec<AioPoll>, fd: i32) -> bool {
+    for p in items { if fd == p.fd || fd == p.counter || fd == p.edge || fd == p.tcp_closer { return true } }
+    false
+}
+
+priv fn signal_reference(log: ThreadLog, fd: i32) -> bool {
+    if fd == log.maps { return true }
+    for stack in log.stacks { if fd == stack.pin { return true } }
+    false
+}
+
+// Test actual ownership, not an allowlist of operations. A syscall can
+// successfully install a new cached resource and still leak a temporary.
+priv fn owns_reference(k: Kernel, t: CloneTracer, fd: i32) -> bool {
+    if fd == t.window.directory || fd == t.window.maps || fd == t.window.memory ||
+        fd == k.static_dir || fd == k.proc_tree { return true }
+    for key in k.static_files.keys_view() {
+        if k.static_files.get_view(key) is .Some(b) { if fd == b.fd { return true } }
+    }
+    for item in k.notices { if fd == item.writer { return true } }
+    for key in k.attrs.files.keys_view() {
+        if k.attrs.files.get_view(key) is .Some(node) { if fd == node.pin { return true } }
+    }
+    for s in k.routes.sockets { if fd == s.writer { return true } }
+    for w in k.routes.waiting { if fd == w.reader { return true } }
+    for s in k.sems.sets { for adj in s.undo { if fd == adj.fd { return true } } }
+    for a in k.aio {
+        if fd == a.maps || fd == a.owner || poll_reference(a.polls, fd) { return true }
+    }
+    for q in k.io_rings {
+        if fd == q.file || fd == q.counter || fd == q.creator_maps || fd == q.buffers.maps ||
+            fd == q.user_buffers.maps || q.fixed.contains(fd) || poll_reference(q.polls, fd) { return true }
+    }
+    for id in t.indices.threads.keys_view() {
+        if t.indices.threads.get_view(id) is .Some(slots) {
+            for i in 0..slots.len() { if fd == slots[i].pin { return true } }
+        }
+    }
+    for p in k.rings.members { if fd == p.pin { return true } }
+    for p in k.numa.threads { if fd == p.pin { return true } }
+    for p in k.numa.spaces { if fd == p.maps { return true } }
+    for p in k.schedules { if fd == p.pin { return true } }
+    for p in k.process_log.owners { if fd == p.pin { return true } }
+    for p in k.process_log.posix.owners { if fd == p.pin { return true } }
+    if signal_reference(t.siglog.leader, fd) { return true }
+    for id in t.siglog.threads.keys_view() {
+        if t.siglog.threads.get_view(id) is .Some(log) { if signal_reference(log, fd) { return true } }
+    }
+    false
+}
+
+priv struct RefChange {
+    retained: u64 = 0
+    unknown: Vec<i32> = []
+}
+
+priv fn changes_since(k: Kernel, t: CloneTracer, before: Vec<i32>, after: Vec<i32>) -> RefChange {
+    let change = RefChange {}
+    if before.len() == after.len() {
+        let same = for i in 0..before.len() {
+            if before[i] != after[i] { break false }
+        } else { true }
+        if same { return change }
+    }
+    let slots = Set.new<i32>()
+    for fd in before { let _ = slots.insert(fd) }
+    for fd in after {
+        if slots.contains(fd) { continue }
+        if owns_reference(k, t, fd) { change.retained = change.retained + 1 }
+        else { change.unknown.push(fd) }
+    }
+    change
+}
+
+@derive(std.Json)
+priv struct RefWarning {
+    event: str = "ref-leak"
+    kind: str = "supervisor descriptor"
+    slot: i32
+    syscall: str
+    trace: Vec<str> = []
+}
+
+// Never resolve a target pathname. Report the file type and internal
+// dispatch site even when guest paths and strings contain sensitive data.
+priv fn reference_kind(fd: i32) -> str needs { Linux } {
+    let st = stat_words(fd) ?? { return "descriptor" }
+    match st[3] & 0xf000 {
+        0x1000 => "pipe",
+        0x2000 => "character device",
+        0x4000 => "directory",
+        0x6000 => "block device",
+        0x8000 => "regular file",
+        0xa000 => "symbolic link",
+        0xc000 => "socket",
+        _ => "descriptor",
+    }
+}
+
+priv fn ref_warning(nr: u32, slot: i32, trace: bool) -> RefWarning {
+    let names = syscall_table()
+    let i = nr.to_u64()
+    let name = if i < names.len() && !names[i].is_empty() { names[i].clone() } else { "sys_$nr" }
+    let warning = RefWarning { slot, syscall: name }
+    if trace {
+        warning.trace = ["service_call"]
+        let source = dispatch_location(nr)
+        if !source.is_empty() { warning.trace.push(source) }
+    }
+    warning
+}
+
+fn check_references(k: Kernel, t: CloneTracer, nr: u32, before: Option<Vec<i32>>) -> RefAudit needs { Linux } {
+    let a = k.audit
+    let old = before ?? { a.skipped = a.skipped + 1; return a }
+    let current = ref_snapshot() ?? { a.skipped = a.skipped + 1; return a }
+    let change = changes_since(k, t, old, current)
+    a.checked = a.checked + 1
+    a.retained = a.retained + change.retained
+    for slot in change.unknown {
+        if a.suspected < 128 {
+            let warning = ref_warning(nr, slot, a.trace)
+            warning.kind = reference_kind(slot)
+            print(a.fd, "${std.json.encode(warning)}\n")
+        }
+        a.suspected = a.suspected + 1
+    }
+    a
+}
+
+fn finish_references(a: RefAudit) needs { Linux } {
+    if a.fd < 0 { return }
+    let mode = if a.trace { "log-traces" } else { "log-names" }
+    print(a.fd, "{\"event\":\"ref-check\",\"mode\":\"$mode\",\"checked\":${a.checked},\"skipped\":${a.skipped},\"retained\":${a.retained},\"suspected\":${a.suspected}}\n")
+}
+
+test "reference audit distinguishes owners from temporary descriptor leaks" {
+    let k = Kernel { hostname: "", domain: "", boot_id: "", boot: 0, uts: std.bytes.Bytes.new() }
+    let t = CloneTracer {}
+    t.window.maps = 4
+    k.static_files.insert("/proc/version", VirtualBacking { fd: 7, name: std.bytes.Bytes.new() })
+    k.aio.push(AioContext { id: 1, group: 9, maps: 12, owner: 13, capacity: 16 })
+    let change = changes_since(k, t, [0, 1, 2, 5, 8], [0, 1, 2, 4, 7, 8, 9, 12, 13])
+    assert change.retained == 4 && change.unknown.len() == 1 && change.unknown[0] == 9
+    let names = ref_warning(257, 9, false)
+    let trace = ref_warning(257, 9, true)
+    assert names.syscall == "openat" && names.trace.is_empty()
+    assert trace.trace.len() == 2 && trace.trace[1].starts_with("src/kernel.blood:")
+    assert ref_warning(0xffffffff, 9, false).syscall == "sys_4294967295"
+}

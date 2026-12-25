@@ -1,0 +1,76 @@
+namespace bvisor
+
+// A multishot poll gets its own private edge-triggered descriptor. A
+// shared epoll set cannot add the same open description and number twice.
+// The guest never selects or receives the watch fd. Only a descriptor
+// already checked by prepare_poll or resume_poll can be registered here.
+fn watch_mask(edge: i32, op: i32, p: AioPoll) needs { Linux } fails { std.os.Errno } {
+    let record = std.bytes.Bytes.zeroed(12)
+    record.put_u32_le(0, 0x80000000 | p.mask.to_u32())
+    let _ = Linux.epoll_update(edge, op, p.fd, record)?
+}
+
+fn arm_multishot(p: AioPoll, files: SyncDomain) -> i32 needs { Linux } fails { std.os.Errno } {
+    if !pollable_special(p.fd, fs_type(p.fd)?, files)? { fail std.os.Errno { code: 95 } }
+    let edge = Linux.epoll_new(CLOEXEC)?
+    errdefer close(edge)
+    watch_mask(edge, 1, p)?
+    edge
+}
+
+fn read_edge(fd: i32) -> u64 needs { Linux } fails { std.os.Errno } {
+    let event = std.bytes.Bytes.zeroed(12)
+    let n = Linux.epoll_sample(232, fd.to_i64(), mut event.slice_mut(0, 12), 1, 0)?
+    if n == 0 { return 0 }
+    std.bytes.load_u32_le(event, 0).to_u64()
+}
+
+// A ready level may have vanished by the time we sample the event.
+// Retire a multishot poll on overflow so the pinned target cannot keep
+// waking a supervisor whose consumer has abandoned the queue.
+fn publish_edge(mut q: IoRing, head: u64, index: u64) needs { Linux } fails { std.os.Errno } {
+    let events = read_edge(q.polls[index].edge)?
+    if events == 0 { return }
+    let tag = q.polls[index].event.tag
+    if ring_cqe(mut q, head, tag, events, 2)? {
+        count_completion(mut q, head)?
+    } else {
+        let p = q.polls.swap_remove(index) ?? { return }
+        release_poll(p)
+    }
+}
+
+// Nonconsuming snapshot of the one-entry set. A fresh watch on a
+// still-ready target will post a new edge, which we must discard if the
+// old edge was already consumed before checkpoint.
+fn sampled_edge(p: AioPoll) -> Option<bool> needs { Linux } fails { std.os.Errno } {
+    if p.edge < 0 { return .None }
+    let pair = [p.fd.to_u64() | (p.mask << 32), poll_entry(p)]
+    let _ = Linux.poll(mut pair, 2, 0)?
+    if (pair[1] >> 48) > 1 { fail std.os.Errno { code: 22 } }
+    .Some((pair[0] >> 48) != 0 && (pair[1] >> 48) == 0)
+}
+
+fn restore_ring_poll(p: SavedAioPoll, t: Task, files: SyncDomain, channel: i32) -> AioPoll needs { Linux } fails { Error, std.os.Errno } {
+    let target = resume_poll(p, t, files, channel)?
+    errdefer release_poll(target)
+    target.link = arm_link(p.link)?
+    if p.read_group.is_some() {
+        if target.socket {
+            let family = socket_scalar(target.fd, 39)?
+            ensure(family == 2 || family == 10, "invalid resumed multishot socket")?
+            if target.tcp_closer >= 0 {
+                ensure(stream_ready(stream_state(target.fd)?), "invalid resumed multishot stream")?
+            }
+        } else {
+            ensure((stat_words(target.fd)?[3] & 0xf000) == 0x1000 &&
+                (Linux.fcntl(target.fd, 3, 0)? & 0x204001) == 0, "invalid resumed multishot pipe")?
+        }
+        target.read_group = p.read_group
+    }
+    if p.edge_consumed is .Some(consumed) {
+        target.edge = arm_multishot(target, files)?
+        if consumed { ensure(read_edge(target.edge)? != 0, "cannot restore consumed io_uring poll edge")? }
+    }
+    target
+}

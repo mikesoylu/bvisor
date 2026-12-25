@@ -1,0 +1,121 @@
+namespace bvisor
+
+// A hard link must name an earlier file, symlink, FIFO or runsc whiteout
+// in this archive. The registry is local to a single private mount. Pin
+// the verified inode before linking so no symlink from the archive can
+// redirect the operation to a different tree.
+const ARCHIVE_ENTRIES: u64 = 262144
+
+// Bound retained strings as well as row counts. Apply the same limits
+// on export so a completed layer fits the reader's indexes.
+@derive(Copy)
+struct ArchiveQuota { files: u64 = 0, dirs: u64 = 0, names: u64 = 0 }
+
+fn index_name(mut quota: ArchiveQuota, directory: bool, length: u64) fails { Error } {
+    if directory {
+        ensure(quota.dirs < ARCHIVE_ENTRIES, "snapshot directory index full")?
+        quota.dirs = quota.dirs + 1
+    } else {
+        ensure(quota.files < ARCHIVE_ENTRIES, "snapshot file index full")?
+        quota.files = quota.files + 1
+    }
+    quota.names = quota.names + length
+    ensure(quota.names <= 134217728, "snapshot name index full")?
+}
+
+@derive(Copy)
+struct ArchiveFile { dev: u64, ino: u64 }
+struct DirectoryTime { path: str, mtime: TarTime }
+struct ArchiveIndex {
+    attrs: TarAttributes = TarAttributes {}
+    quota: ArchiveQuota = ArchiveQuota {}
+    files: Map<str, ArchiveFile> = Map.new<str, ArchiveFile>()
+    dirs: Vec<DirectoryTime> = []
+}
+
+fn archive_pin(dir: i32, path: str) -> i32 needs { Linux } fails { std.os.Errno } {
+    archive_lookup(dir, path, O_PATH | CLOEXEC)?
+}
+
+// With RESOLVE_NO_SYMLINKS, O_PATH | O_NOFOLLOW permits the final
+// symlink itself while still rejecting all symlinks in parent paths.
+fn archive_link_pin(dir: i32, path: str) -> i32 needs { Linux } fails { std.os.Errno } {
+    archive_lookup(dir, path, O_PATH | CLOEXEC | NOFOLLOW)?
+}
+
+priv fn archive_lookup(dir: i32, path: str, flags: i32) -> i32 needs { Linux } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        // BENEATH | NO_SYMLINKS | NO_MAGICLINKS | NO_XDEV
+        Linux.open_in(437, dir.to_i64(), cstr(path)?, [flags.to_u64(), 0, 15], 24)?.to_i32()
+    }
+}
+
+fn register_entry(mut index: ArchiveIndex, path: str, fd: i32, whiteout: bool) needs { Linux }
+    fails { Error, std.os.Errno } {
+    index_name(mut index.quota, false, path.len())?
+    let st = stat_words(fd)?
+    let ty = st[3] & 0xf000
+    if whiteout { ensure(ty == 0x2000 && st[5] == 0, "invalid whiteout inode")? }
+    else { ensure(ty == 0x8000 || ty == 0x1000 || ty == 0xa000, "invalid hard link target")? }
+    index.files.insert(path.clone(), ArchiveFile { dev: st[0], ino: st[1] })
+}
+
+fn restore_link(index: ArchiveIndex, dir: i32, target: str, parent: i32, leaf: str) needs { Linux }
+    fails { Error, std.os.Errno } {
+    let expected = index.files.lookup(target) ?? { fail Error { message: "expected an earlier file in this archive" } }
+    let src = archive_link_pin(dir, target)?
+    defer close(src)
+    let st = stat_words(src)?
+    ensure(expected.dev == st[0] && expected.ino == st[1], "snapshot link source changed")?
+    provide { std.mem.Arena } {
+        // runsc shares a whiteout inode between deleted names. Recreate
+        // the deletion without ever opening or linking a device.
+        if (st[3] & 0xf000) == 0x2000 {
+            ensure(st[5] == 0, "unsupported archive device")?
+            let _ = Linux.mknodat(parent, cstr(leaf)?, 0x2000, 0)?
+            return
+        }
+        // AT_EMPTY_PATH links exactly the inode we pinned above.
+        let _ = Linux.hardlink(265, src.to_i64(), c"", parent.to_i64(), cstr(leaf)?, 0x1000)?
+    }
+}
+
+fn stamp_entry(parent: i32, name: str, mtime: TarTime) needs { Linux } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        // utimensat with UTIME_OMIT for atime. An empty path targets the
+        // pinned directory after all of its children have been created.
+        let flags = if name.is_empty() { 0x1000i64 } else { 0x100i64 }
+        let _ = Linux.stamp(280, parent.to_i64(), cstr(name)?, [0, 1073741822, mtime.seconds, mtime.nanos], flags)?
+    }
+}
+
+fn finish_directory_times(dir: i32, entries: Vec<DirectoryTime>) needs { Linux } fails { Error, std.os.Errno } {
+    for item in entries {
+        let fd = archive_pin(dir, item.path)?
+        defer close(fd)
+        ensure(is_dir(fd)?, "expected restored directory")?
+        stamp_entry(fd, "", item.mtime)?
+    }
+}
+
+// Dense entries and individual PAX extents can include whole pages
+// of zeros. Keep those pages unallocated in a newly created file.
+fn restore_payload(input: i32, out: i32, size: u64) needs { Linux } fails { Error, std.os.Errno } {
+    if size == 0 { return }
+    if size < 4096 { transfer(input, out, size)?; return }
+    let data = std.bytes.Bytes.zeroed(std.num.min(size, 65536))
+    let zero = std.bytes.Bytes.zeroed(4096)
+    restore_tar_data(input, out, size, mut data, zero)?
+    let _ = Linux.truncate(out, size.to_i64())?
+}
+
+fn restore_tar_data(input: i32, out: i32, size: u64, mut data: std.bytes.Bytes, zero: [u8])
+    needs { Linux } fails { Error, std.os.Errno } {
+    let left = size
+    while left > 0 {
+        let n = Linux.read(input, mut data.slice_mut(0, std.num.min(left, data.len())))?
+        ensure(n > 0, "truncated archive entry")?
+        save_sparse(out, data, zero, n.to_u64())?
+        left = left - n.to_u64()
+    }
+}

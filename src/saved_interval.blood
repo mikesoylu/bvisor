@@ -1,0 +1,203 @@
+namespace bvisor
+
+// ITIMER_REAL and alarm share a single process timer. Linux owns signal
+// delivery. Only the supervisor's estimate of its phase is checkpointed.
+// Times below are microseconds, the resolution of struct itimerval.
+@derive(std.Json, Copy)
+struct SavedInterval { remaining: u64, period: u64 }
+
+const MAX_INTERVAL_US: u64 = 9223372036854775
+
+@derive(Copy)
+struct ProcessOwner {
+    pid: i32
+    pin: i32
+    controls: ChildControls = ChildControls {}
+    deadline: u64 = 0
+    period: u64 = 0
+    // One bit per unsupported or unreadable ITIMER selector.
+    unknown: u32 = 0
+}
+
+struct ProcessLog {
+    posix: PosixLog = PosixLog {}
+    owners: Vec<ProcessOwner> = []
+    incomplete: bool = false
+}
+
+fn interval_now() -> u64 needs { Linux } fails { std.os.Errno } {
+    let stamp: [u64; 2] = [0, 0]
+    let _ = Linux.realtime(228, 1, mut stamp)?
+    stamp[0] * 1000000 + stamp[1] / 1000
+}
+
+priv fn timeval_us(data: [u8], offset: u64) -> u64 fails { Error } {
+    let sec = std.bytes.load_u64_le(data, offset)
+    let usec = std.bytes.load_u64_le(data, offset + 8)
+    ensure(usec < 1000000 && sec <= (MAX_INTERVAL_US - usec) / 1000000, "invalid interval timer")?
+    sec * 1000000 + usec
+}
+
+priv fn read_interval(r: Request) -> SavedInterval needs { Linux } fails { std.os.Errno, Error } {
+    if r.nr == 37 { return SavedInterval { remaining: (r.a & 0xffffffff) * 1000000, period: 0 } }
+    if r.b == 0 { return SavedInterval { remaining: 0, period: 0 } }
+    let data = r.input(r.b, 32)?
+    SavedInterval { remaining: timeval_us(data, 16)?, period: timeval_us(data, 0)? }
+}
+
+priv fn ProcessOwner.set(mut owner: ProcessOwner, which: u32, value: Option<SavedInterval>, now: u64) {
+    let bit = 1u32 << which
+    owner.unknown = owner.unknown | bit
+    let .Some(timer) = value else { return }
+    if which == 0 {
+        owner.deadline = if timer.remaining == 0 { 0 } else { now + timer.remaining }
+        owner.period = if timer.remaining == 0 { 0 } else { timer.period }
+    } else if timer.remaining != 0 || timer.period != 0 {
+        // Process CPU timers depend on kernel CPU accounting.
+        return
+    }
+    owner.unknown = owner.unknown & (0xffffffff ^ bit)
+}
+
+// Retain one pidfd per live process with an observed interval timer or
+// non-default child control. A reused PID must not inherit either.
+fn ProcessLog.owner(mut log: ProcessLog, pid: i32) -> u64 needs { Linux } fails { std.os.Errno, Error } {
+    log.track_owner(pid, false)?
+}
+
+// PIDFD_THREAD keeps a per-thread parent-death signal tied to that
+// exact TID. Group settings and timers still select the group leader.
+fn ProcessLog.track_owner(mut log: ProcessLog, pid: i32, thread: bool) -> u64 needs { Linux } fails { std.os.Errno, Error } {
+    ensure(pid > 0, "unknown process owner")?
+    let i = log.owners.len()
+    while i > 0 {
+        i = i - 1
+        let entry = log.owners[i]
+        if readable(entry.pin, 0) {
+            let _ = log.owners.swap_remove(i) ?? { continue }
+            close(entry.pin)
+        } else if entry.pid == pid && host_pidfd(entry.pin)? == pid { return i }
+    }
+    ensure(log.owners.len() < 128, "too many observed processes")?
+    let pin = Linux.pidfd(434, pid.to_i64(), if thread { 128 } else { 0 })?.to_i32()
+    errdefer close(pin)
+    ensure(host_pidfd(pin)? == pid, "lost process owner")?
+    log.owners.push(ProcessOwner { pid, pin })
+    log.owners.len() - 1
+}
+
+// Continue with exactly the same privileges and arguments as a direct
+// call. This observation never authorizes an operation. Linux copies
+// the argument again. Like rt_sigaction, callers must serialize changes
+// and keep the input stable if they intend to checkpoint the result.
+fn observe_interval(mut log: ProcessLog, r: Request, tasks: Vec<Task>) needs { Linux } {
+    let which = if r.nr == 37 { 0u32 } else { (r.a & 0xffffffff).to_u32() }
+    if which > 2 || log.incomplete || tasks.is_empty() || r.fd != tasks[0].notify { r.direct(); return }
+    let pid = if r.tid == tasks[0].pid.to_u32() { tasks[0].pid } else { request_group(r) }
+    if !r.valid() { return }
+    let value = try { Option.Some(read_interval(r)?) } catch {
+        std.os.Errno { .. } | Error { .. } => Option<SavedInterval>.None,
+    }
+    let i = log.owner(pid) ?? { log.incomplete = true; r.direct(); return }
+    let now = interval_now() ?? { log.incomplete = true; r.direct(); return }
+    if !r.continued() { return }
+    log.owners[i].set(which, value, now)
+    log.release_idle(i)
+}
+
+fn ProcessLog.release_idle(mut log: ProcessLog, i: u64) needs { Linux } {
+    if log.owners[i].deadline == 0 && log.owners[i].unknown == 0 && log.owners[i].controls.empty() {
+        let old = log.owners.swap_remove(i) ?? { return }
+        close(old.pin)
+    }
+}
+
+priv fn remaining_interval(owner: ProcessOwner, now: u64, ignored: bool) -> Option<SavedInterval> fails { Error } {
+    ensure(owner.unknown == 0, "disarm CPU or unobserved interval timers before checkpoint")?
+    if owner.deadline == 0 { return .None }
+    let remaining = 0u64
+    if owner.deadline > now { remaining = owner.deadline - now }
+    else if owner.period == 0 { return .None }
+    else {
+        // Linux forwards periodic deadlines on dequeue of SIGALRM.
+        // A pending SIGALRM is rejected separately by capture_pending.
+        ensure(!ignored, "cannot track an ignored periodic alarm after expiry")?
+        remaining = owner.period - ((now - owner.deadline) % owner.period)
+    }
+    .Some(SavedInterval { remaining, period: owner.period })
+}
+
+fn capture_interval(log: ProcessLog, t: Task, now: u64, ignored: bool, mut controls: ChildControls) -> Option<SavedInterval>
+    needs { Linux } fails { Error } {
+    ensure(!log.incomplete, "incomplete process observations")?
+    for owner in log.owners {
+        if owner.pid != t.pid || readable(owner.pin, 0) { continue }
+        ensure(host_pidfd(owner.pin)? == t.pid, "lost saved process owner")?
+        controls = owner.controls
+        return remaining_interval(owner, now, ignored)?
+    }
+    .None
+}
+
+fn capture_process_settings(log: ProcessLog, mut task: TaskImage, leader: Task, children: Vec<StoppedWorker>, now: u64)
+    needs { Linux } fails { Error } {
+    let ignored = (task.ignored & action_bit(14)) != 0
+    let caught = false
+    for action in task.handlers { if action.number == 14 { caught = true } }
+    task.interval = capture_interval(log, leader, now, ignored || !caught, mut task.controls)?
+    ensure(children.len() == task.forks.len(), "missing interval timer owner")?
+    for i in 0..children.len() {
+        let t = children[i].task
+        ensure(t.internal == task.forks[i].process.tid, "unexpected interval timer owner")?
+        let child_ignored = (fork_ignored(task.forks[i], task.ignored) & action_bit(14)) != 0
+        let timer = capture_interval(log, t, now, child_ignored, mut task.forks[i].controls)?
+        task.forks[i].interval = timer
+    }
+}
+
+priv fn valid_interval(saved: Option<SavedInterval>) -> u64 fails { Error } {
+    let .Some(value) = saved else { return 0 }
+    ensure(value.remaining > 0 && value.remaining <= MAX_INTERVAL_US && value.period <= MAX_INTERVAL_US,
+        "invalid saved interval timer")?
+    1
+}
+
+fn interval_count(task: TaskImage) -> u64 fails { Error } {
+    let count = valid_interval(task.interval)?
+    for child in task.forks { count = count + valid_interval(child.interval)? }
+    count
+}
+
+fn timer_registration(timer: SavedInterval) -> Registration {
+    Registration { call: 38, first: timer.period / 1000000, second: timer.period % 1000000,
+        third: timer.remaining / 1000000, last: timer.remaining % 1000000 }
+}
+
+fn resume_interval(mut log: ProcessLog, t: Task, ip: u64, op: Registration, data: u64)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let timer = SavedInterval { remaining: op.third * 1000000 + op.last, period: op.first * 1000000 + op.second }
+    let i = log.owner(t.pid)?
+    let now = interval_now()?
+    complete_registration(t, ip, op, data)?
+    log.owners[i].set(0, .Some(timer), now)
+}
+
+test "interval timers retain phase, expiration, selector and disarm semantics" {
+    let owner = ProcessOwner { pid: 1, pin: -1 }
+    let value = SavedInterval { remaining: 300, period: 20 }
+    owner.set(0, .Some(value), 100)
+    for sample in [(300u64, 100u64), (400u64, 20u64), (645u64, 15u64)] {
+        let result = remaining_interval(owner, sample.0, false)? ?? value
+        assert result.remaining == sample.1 && result.period == 20
+    }
+    assert (try remaining_interval(owner, 645, true)).is_err()
+    owner.set(1, .Some(value), 100)
+    assert (try remaining_interval(owner, 220, false)).is_err()
+    owner.set(1, .Some(SavedInterval { remaining: 0, period: 0 }), 210)
+    owner.set(0, .Some(SavedInterval { remaining: 40, period: 0 }), 220)
+    assert remaining_interval(owner, 260, false)?.is_none()
+    owner.set(0, .None, 0)
+    assert (try remaining_interval(owner, 300, false)).is_err()
+    owner.set(0, .Some(SavedInterval { remaining: 0, period: 30 }), 310)
+    assert owner.period == 0 && remaining_interval(owner, 315, false)?.is_none()
+}

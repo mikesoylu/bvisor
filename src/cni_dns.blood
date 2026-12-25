@@ -1,0 +1,92 @@
+namespace bvisor
+
+// Parsed on the daemon side, before forking the CNI worker. No resolver
+// lookup or names from the guest are involved in authorization.
+@derive(Copy)
+struct PrivateAddress { ip: u32 = 0, high: u64 = 0, low: u64 = 0 }
+
+fn private_address(raw: str) -> PrivateAddress needs { Linux } fails { Error } {
+    ensure(!raw.is_empty() && raw.len() <= 45 && !has_nul(raw), "expected a numeric private CNI address")?
+    let data = std.bytes.Bytes.zeroed(16)
+    let text = std.bytes.Bytes.with_capacity(raw.len() + 1)
+    text.push_str(raw)
+    text.push_byte(0)
+    if Linux.parse_ip(2, text, mut data.slice_mut(0, 16)) == 1 {
+        let ip = std.bytes.load_u32_be(data, 0)
+        ensure(ip >> 24 == 10 || ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8,
+            "expected an RFC 1918 CNI address")?
+        return PrivateAddress { ip }
+    }
+    ensure(Linux.parse_ip(10, text, mut data.slice_mut(0, 16)) == 1 && data.view_range(0, 1)[0] == 0xfd,
+        "expected a locally assigned IPv6 ULA address")?
+    PrivateAddress { high: std.bytes.load_u64_be(data, 0), low: std.bytes.load_u64_be(data, 8) }
+}
+
+fn cni_resolvers(cni: bool, raw: str) -> Vec<PrivateAddress> needs { Linux } fails { Error } {
+    if raw.is_empty() { return [] }
+    ensure(cni && raw.len() <= 137, "BVISOR_SHIM_CNI_DNS requires CNI and up to three addresses")?
+    let out = Vec.new<PrivateAddress>()
+    for name in raw.split(",") {
+        ensure(out.len() < 3, "too many CNI nameservers")?
+        let address = private_address(name)?
+        for prior in out {
+            ensure(prior.ip != address.ip || prior.high != address.high || prior.low != address.low,
+                "duplicate CNI address")?
+        }
+        out.push(address)
+    }
+    out
+}
+
+struct RelayPolicy {
+    flow_limit: u64 = 256
+    credit_page: u64 = 0
+    initial_pause: bool = false
+    delayed_ack: bool = true
+    gro: bool = false
+    checksums: LinkChecksums = LinkChecksums {}
+    software_gso: bool = true
+    loopback: bool = false
+    loopback_aliases: bool = false
+    dns: Vec<PrivateAddress> = []
+    services: Vec<CniService> = []
+}
+
+fn PrivateAddress.matches(entry: PrivateAddress, dest: Tuple) -> bool {
+    if dest.v6 { return entry.high != 0 && entry.high == dest.high && entry.low == dest.low }
+    entry.ip != 0 && entry.ip == dest.ip
+}
+
+fn RelayPolicy.resolver(p: RelayPolicy, dest: Tuple) -> bool {
+    if dest.remote != 53 || (dest.protocol != 6 && dest.protocol != 17) { return false }
+    for entry in p.dns {
+        if entry.matches(dest) { return true }
+    }
+    false
+}
+
+test "the CNI resolver grant is private, numeric, exact and limited to TCP and UDP port 53" {
+    provide { Linux } {
+        assert cni_resolvers(false, "")?.is_empty()
+        assert (try cni_resolvers(false, "10.0.0.53")).is_err()
+        for raw in ["0.0.0.0", "127.0.0.1", "192.0.2.1", "169.254.169.254", "100.64.0.1", "224.1.2.3",
+            "172.15.1.2", "172.32.1.2", "8.8.8.8", "10.0.0.5:53", "10.1.1.1,", "10.1.1.1,10.1.1.1",
+            "10.1.1.1,10.1.1.2,10.1.1.3,10.1.1.4", "fd00::1,fd00::01", "fd00::1%1", "localhost",
+            "::", "::1", "fc00::1", "fe80::53", "ff02::1", "::ffff:10.1.1.1", "2001:db8::53"] {
+            assert (try cni_resolvers(true, raw)).is_err()
+        }
+        let policy = RelayPolicy { dns: cni_resolvers(true, "10.0.0.53,FD12::1,172.31.1.2")? }
+        let v4 = Tuple { ip: 0x0a000035, remote: 53, protocol: 17, local: 1234 }
+        let v6 = Tuple { v6: true, high: 0xfd12000000000000, low: 1, remote: 53, protocol: 6, local: 2345 }
+        assert upstream_address(v4, RelayPolicy {}).is_empty()
+        assert upstream_address(v6, RelayPolicy {}).is_empty()
+        assert std.bytes.load_u32_be(upstream_address(v4, policy), 4) == v4.ip
+        assert std.bytes.load_u64_be(upstream_address(v6, policy), 8) == v6.high
+        v4.remote = 54
+        v6.low = 2
+        assert upstream_address(v4, policy).is_empty() && upstream_address(v6, policy).is_empty()
+        v4.remote = 53
+        v4.protocol = 1
+        assert !policy.resolver(v4)
+    }
+}

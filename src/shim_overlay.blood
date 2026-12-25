@@ -1,0 +1,189 @@
+namespace bvisor
+
+// A daemon setting applies to every task. A read-only OCI or snapshot
+// root stays read-only, including the system projection. Only allocate
+// a private layer if some writable data needs it.
+fn shim_writable_layer(mut o: Options, c: Config) {
+    if o.shim_group.is_empty() || !o.overlay || !c.root.readonly { return }
+    for i in 0..c.mounts.len() {
+        if o.shim_shm is .Some(slot) && slot == i { continue }
+        if private_volume(o, c.mounts[i]) { return }
+    }
+    o.overlay = false
+    o.overlay_all = false
+}
+
+test "read-only shim roots only allocate memory layers for private volumes" {
+    let o = Options { root: "", shim_group: "/tenant/id" }
+    let c = parse_config(spec(["/bin/true"], "/"))?
+    overlay_mode(mut o, "all:memory,size=8M")?
+    shim_writable_layer(mut o, c)
+    assert !o.overlay
+    c.mounts.push(Mount { r#type: "bind", destination: "/config", source: "/source", options: ["rw"] })
+    overlay_mode(mut o, "all:memory,size=8M")?
+    shim_writable_layer(mut o, c)
+    assert o.overlay && o.overlay_all && o.overlay_bytes == 8388608
+    overlay_mode(mut o, "root:memory")?
+    shim_writable_layer(mut o, c)
+    assert !o.overlay
+    c.root.readonly = false
+    overlay_mode(mut o, "root:memory")?
+    shim_writable_layer(mut o, c)
+    assert o.overlay && !o.overlay_all
+}
+
+// containerd's rootless OverlayFS snapshotter uses one store with numeric
+// snapshot IDs. Keep only the store and IDs. Never replay RPC mount data.
+struct ShimLayers {
+    store: str = ""
+    lower: Vec<str> = []
+    upper: str = ""
+}
+
+fn layer_id(mut layers: ShimLayers, path: str, leaf: str) -> str fails { Error } {
+    ensure(path.len() < 4096 && absolute(path) && !path.contains(",") && !path.contains("\\") &&
+        !path.contains(":") && std.path.normalize(path) == path, "invalid snapshot path")?
+    let parts = path.split("/")
+    let n = parts.len()
+    ensure(n >= 5 && parts[n-3] == "snapshots" && parts[n-1] == leaf &&
+        parts[1] != "proc" && parts[1] != "sys" && parts[1] != "dev", "unexpected snapshot layout")?
+    let id = parts[n-2].clone()
+    let value = std.num.parse_u64(id) ?? 0
+    ensure(value > 0 && id == "$value", "invalid snapshot ID")?
+    let store = path[0..path.len()-leaf.len()-id.len()-2].clone()
+    if layers.store.is_empty() { layers.store = store.clone() }
+    ensure(layers.store == store, "mixed snapshot stores")?
+    id
+}
+
+fn shim_overlay(mut o: Options, m: RpcMessage) fails { Error } {
+    let layers = ShimLayers {}
+    let work = ""
+    let user = false
+    let mode = ""
+    for f in m.fields {
+        if f.id != 4 { continue }
+        ensure(f.wire == 2, "invalid snapshot option")?
+        ensure(!f.data.is_empty() && f.data.len() <= 524300, "invalid overlay option length")?
+        let option = rpc_text(f.data)?
+        let parts = option.split("=")
+        match option {
+            "userxattr" => user = true,
+            "index=off" | "nodev" | "nosuid" => {},
+            "ro" | "rw" => {
+                ensure(mode.is_empty(), "duplicate snapshot mode")?
+                mode = option.clone()
+            },
+            _ => {
+                ensure(parts.len() == 2, "invalid overlay option")?
+                match parts[0] {
+                    "lowerdir" => {
+                        ensure(layers.lower.is_empty() && parts[1].len() <= 524288, "invalid snapshot lowerdir")?
+                        let paths = parts[1].split(":")
+                        ensure(paths.len() <= 128, "too many snapshot layers")?
+                        for path in paths {
+                            let id = layer_id(mut layers, path, "fs")?
+                            ensure(!layers.lower.contains(id), "duplicate snapshot lower layer")?
+                            layers.lower.push(id)
+                        }
+                    },
+                    "upperdir" => {
+                        ensure(layers.upper.is_empty(), "duplicate snapshot upperdir")?
+                        let id = layer_id(mut layers, parts[1], "fs")?
+                        layers.upper = id
+                    },
+                    "workdir" => {
+                        ensure(work.is_empty(), "duplicate snapshot workdir")?
+                        work = layer_id(mut layers, parts[1], "work")?
+                    },
+                    _ => fail Error { message: "unsupported overlay option" },
+                }
+            },
+        }
+    }
+    ensure(user && !layers.lower.is_empty() && layers.upper == work &&
+        !layers.lower.contains(work), "expected rootless overlay snapshot with distinct layers")?
+    ensure(!work.is_empty() || (mode != "rw" && layers.lower.len() > 1),
+        "overlay view needs multiple lower layers and read-only access")?
+    o.snapshot_ro = work.is_empty() || mode == "ro"
+    o.layers = layers
+}
+
+fn snapshot_directory(base: i32, path: str, resolve: u64) -> i32 needs { Linux } fails { std.os.Errno, Error } {
+    let fd = provide { std.mem.Arena } {
+        Linux.open_in(437, base.to_i64(), cstr(path)?, [0x290000, 0, resolve], 24)?.to_i32()
+    }
+    errdefer close(fd)
+    let st = stat_words(fd)?
+    ensure((st[3] >> 32) == Linux.uid().to_u64() && !kernel_filesystem(fs_type(fd)?),
+        "expected a local snapshot directory owned by the shim user")?
+    fd
+}
+
+// Called after unshare and MS_PRIVATE. Pin each input beneath a single
+// store without traversing symlinks or nested mounts. The mount target
+// is a fresh, private directory allocated by launch, never an RPC path.
+fn mount_snapshot(layers: ShimLayers, root: str, readonly: bool) needs { Linux } fails { std.os.Errno, Error } {
+    let store = snapshot_directory(-100, layers.store, 6)?
+    defer close(store)
+    let pins = Vec.new<i32>()
+    defer close_all(pins)
+    let lower = Vec.new<str>()
+    for id in layers.lower {
+        let fd = snapshot_directory(store, "$id/fs", 15)?
+        pins.push(fd)
+        lower.push("/proc/self/fd/$fd")
+    }
+    let paths = std.text.join(lower, ":")
+    let data = "userxattr,index=off,lowerdir=$paths"
+    if !layers.upper.is_empty() {
+        let upper = snapshot_directory(store, "${layers.upper}/fs", 15)?
+        pins.push(upper)
+        let work = snapshot_directory(store, "${layers.upper}/work", 15)?
+        pins.push(work)
+        data = "$data,upperdir=/proc/self/fd/$upper,workdir=/proc/self/fd/$work"
+    }
+    ensure(data.len() < 4096, "overlay option data too long")?
+    let flags = NOSUID | NODEV | (if readonly { 1 } else { 0 })
+    mount("overlay", root, "overlay", flags, data)?
+}
+
+test "containerd overlay options describe a single rootless snapshot store" {
+    let o = Options { root: "/state" }
+    let lo = "lowerdir=/a/snapshots/8/fs:/a/snapshots/3/fs"
+    let up = "upperdir=/a/snapshots/12/fs"
+    let work = "workdir=/a/snapshots/12/work"
+    let x = "userxattr"
+    let inputs: Vec<Vec<str>> = [
+        [lo.clone(), x.clone()],
+        [work.clone(), up.clone(), lo.clone(), x.clone(), "index=off"],
+        [lo.clone()],
+        [lo.clone(), x.clone(), "rw"],
+        [lo.clone(), x.clone(), work.clone()],
+        [lo.clone(), x.clone(), up.clone()],
+        [lo.clone(), x.clone(), lo.clone()],
+        [lo.clone(), x.clone(), work.clone(), work.clone(), up.clone()],
+        [lo.clone(), x.clone(), up.clone(), work.clone(), "ro", "rw"],
+        [lo.clone(), x.clone(), "metacopy=on"],
+        [lo.clone(), x.clone(), "uidmap=1:1:1"],
+        [lo.clone(), x.clone(), "suid"],
+        [lo.clone(), x.clone(), "upperdir=/a/snapshots/8/fs", "workdir=/a/snapshots/8/work"],
+        [lo.clone(), x.clone(), up.clone(), "workdir=/b/snapshots/12/work"],
+        [lo.clone(), x.clone(), up.clone(), "workdir=/a/snapshots/10/work"]]
+    for path in ["/", "relative", "/a/../a/snapshots/1/fs", "/a//snapshots/1/fs", "/a/snapshots/01/fs",
+        "/a/snapshots/1/fs,dev", "/a/snapshots/1/work", "/a/snapshots/12/fs", "/proc/snapshots/1/fs",
+        "/b/snapshots/1/fs", "/a/snapshots/1/fs:", "/a/snapshots/1/fs:/a/snapshots/1/fs"] {
+        inputs.push([up.clone(), work.clone(), x.clone(), "lowerdir=$path"])
+    }
+    for i in 0..inputs.len() {
+        let raw = std.bytes.Bytes.new()
+        embedded(mut raw, 1, "overlay")
+        embedded(mut raw, 2, "overlay")
+        for value in inputs[i] { embedded(mut raw, 4, value) }
+        if i > 1 { assert (try shim_snapshot(mut o, raw)).is_err(); continue }
+        shim_snapshot(mut o, raw)?
+        assert o.layers.lower.len() == 2 && o.layers.lower[0] == "8" && o.layers.store == "/a/snapshots"
+        if i == 0 { assert o.snapshot_ro && o.layers.upper.is_empty() }
+        else { assert !o.snapshot_ro && o.layers.upper == "12" }
+    }
+}

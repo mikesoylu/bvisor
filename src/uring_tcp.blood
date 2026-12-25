@@ -1,0 +1,316 @@
+namespace bvisor
+
+// Keep one checked TCP receive description within a single synchronous
+// enter. Recheck the actual open description on each request, including
+// aliases. A failed comparison always takes the ordinary pinning path.
+fn hold_transfer(mut pins: SubmissionPins, r: Request, mut q: IoRing, data: [u8], channel: i32)
+    -> HeldInet needs { Linux } fails { std.os.Errno } {
+    let receive = data[0] == 10 || data[0] == 27
+    if receive && (data[1] & 1) == 0 && pins.stream >= 0 {
+        let fd = std.bytes.load_u32_le(data, 4)
+        if !r.valid() { fail std.os.Errno { code: 2 } }
+        if fd <= 0x7fffffff &&
+            (Linux.compare_files(312, Linux.pid().to_i64(), r.tid.to_i64(), 0, pins.stream.to_i64(), fd.to_i64()) ?? -1) == 0 {
+            return HeldInet { fd: pins.stream, tcp: true }
+        }
+    }
+    let socket = hold_inet(pins.access, r, mut q, data)?
+    if receive && socket.tcp {
+        if pins.stream >= 0 { release_tcp(pins.tcp_closer, pins.stream) }
+        pins.stream = socket.fd
+        pins.tcp_closer = channel
+    }
+    socket
+}
+
+// The file has already been pinned and checked against the private
+// network namespace. Do not turn SEND into an implicit connection.
+fn stream_state(fd: i32) -> u32 needs { Linux } fails { std.os.Errno } {
+    let state = [0u32]
+    let size = [4u32]
+    let _ = Linux.peer(fd, 6, 11, mut state, mut size)?
+    if size[0] != 4 { fail std.os.Errno { code: 5 } }
+    state[0] & 255
+}
+
+fn stream_ready(state: u32) -> bool {
+    // ESTABLISHED, FIN_WAIT1/2, CLOSE, CLOSE_WAIT, LAST_ACK and
+    // CLOSING. TCP_CLOSE includes both new sockets and completed FINs.
+    state == 1 || state == 4 || state == 5 || state == 7 || state == 8 || state == 9 || state == 11
+}
+
+// The TCP in-queue hint includes FIN. SIOCINQ only counts readable
+// bytes. Ordinary receives only need a boolean, so they can skip the
+// extra state query when there is still payload.
+fn stream_hint(fd: i32, exact: bool) -> u64 needs { Linux } {
+    let queued = tcp_inq(fd) ?? 0
+    if queued > 0 && !exact { return queued }
+    let state = stream_state(fd) ?? 0
+    if state == 8 || state == 9 || state == 11 || state == 7 { queued + 1 } else { queued }
+}
+
+@derive(Copy)
+priv struct StreamRead {
+    result: FileResult
+    queued: u64
+}
+
+@derive(Copy)
+priv struct StreamOutput {
+    bundle: bool = false
+    header: u64 = 0
+    peer: bool = false
+    embedded: bool = false
+    control: ControlBuffer = ControlBuffer { ptr: 0, capacity: 0 }
+}
+
+// Check each writable region before taking bytes off the stream. The
+// subsequent output still checks the notification and the mappings.
+priv fn stream_destinations(mut pins: SubmissionPins, r: Request, transfer: AioTransfer, output: StreamOutput, discard: bool)
+    needs { Linux } fails { std.os.Errno } {
+    let header = output.header
+    if header == 0 && (discard || transfer.size == 0) { return }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let maps = pins.output_maps(r)?
+    if output.embedded {
+        if !writable_region(maps, header, 16) { fail std.os.Errno { code: 14 } }
+    } else if header != 0 && (!writable_region(maps, header + 40, 12) || (output.peer && !writable_region(maps, header + 8, 4))) {
+        fail std.os.Errno { code: 14 }
+    }
+    if discard { return }
+    for b in transfer.buffers {
+        if !writable_region(maps, b.address, b.size) { fail std.os.Errno { code: 14 } }
+    }
+}
+
+priv fn read_stream(mut pins: SubmissionPins, r: Request, fd: i32, t: AioTransfer, flags: u32,
+    output: StreamOutput, s: DatagramScratch) -> StreamRead needs { Linux } fails { std.os.Errno } {
+    let discard = (flags & 32) != 0
+    stream_destinations(mut pins, r, t, output, discard)?
+    if t.size > s.capacity { fail std.os.Errno { code: 5 } }
+    if !discard { let _ = Linux.fill(s.base + DATAGRAM_DATA, 0, t.size) }
+    let vector: [u64; 2] = [s.base + DATAGRAM_DATA, t.size]
+    let _ = Linux.put_words(s.base, vector, 16)
+    let hdr: [u64; 7] = [0, 0, s.base, 1, 0, 0, 0]
+    let cmsg = output.control
+    if cmsg.ptr != 0 && cmsg.capacity != 0 {
+        hdr[4] = s.base + 16
+        hdr[5] = 24
+        let _ = Linux.fill(s.base + 16, 0, 24)
+    }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    // Only DONTWAIT, PEEK and TRUNC. TCP TRUNC advances the cursor
+    // without initializing the destination, even with a positive result.
+    let n = Linux.recvmsg(fd, mut hdr, 64 | (flags & 34).to_i32())?.to_u64()
+    if n > t.size { fail std.os.Errno { code: 5 } }
+    let out = DatagramOutput {}
+    if !discard {
+        for part in t.buffers {
+            if out.payload == n { break }
+            out.packet(part.address, std.num.min(part.size, n - out.payload))
+        }
+        if out.payload != n { fail std.os.Errno { code: 5 } }
+    }
+    if hdr[5] != 0 {
+        if hdr[5] != 24 || hdr[4] != s.base + 16 { fail std.os.Errno { code: 5 } }
+        let record = std.bytes.Bytes.zeroed(24)
+        let _ = Linux.get(mut record.slice_mut(0, 24), s.base + 16, 24)
+        cmsg.tcp(mut out, record)?
+    }
+    let status_flags = (hdr[6] & 40).to_u32() | cmsg.flags
+    if output.embedded {
+        let status = std.bytes.Bytes.zeroed(16)
+        status.put_u32_le(4, cmsg.used.to_u32())
+        status.put_u32_le(8, n.to_u32())
+        status.put_u32_le(12, status_flags)
+        out.record(output.header, status)
+    } else if output.header != 0 {
+        if output.peer { out.record(output.header + 8, [0, 0, 0, 0]) }
+        let status = std.bytes.Bytes.zeroed(12)
+        status.put_u64_le(0, cmsg.used)
+        status.put_u32_le(8, status_flags)
+        out.record(output.header + 40, status)
+    }
+    out.deliver(mut pins, r, s)?
+    // Like Linux, WAITALL does not append another read when there is
+    // space for ancillary data. Truncation still breaks a soft link.
+    let incomplete = (cmsg.capacity == 0 && n < t.size) || (output.header != 0 && status_flags != 0)
+    let queued = stream_hint(fd, output.bundle)
+    let result = FileResult { value: n, flags: if queued > 0 { 4 } else { 0 }, short: (flags & 256) != 0 && incomplete }
+    StreamRead { result, queued }
+}
+
+// Bundle selection starts with the submitted limit. A full read can
+// append one batch sized from TCP's in-queue hint. Keep the first bid
+// and refresh the stream and incremental flags from the final read.
+fn stream_bundle(mut pins: SubmissionPins, r: Request, mut q: IoRing, fd: i32, id: u16, length: u64,
+    flags: u32, multi: bool, scratch: DatagramScratch) -> FileResult needs { Linux } fails { std.os.Errno } {
+    let group = q.bundle(r, id, length, false)?
+    let first = bundle_read(mut pins, r, mut q, fd, group, flags, multi, scratch, AIO_TRANSFER)?
+    let result = first.result
+    if group.last || group.partial || first.queued <= 1 || result.value == 0 ||
+        result.value != group.size || result.value >= AIO_TRANSFER || (flags & 32) != 0 { return result }
+    let next = try {
+        let more = q.bundle(r, id, first.queued, false)?
+        bundle_read(mut pins, r, mut q, fd, more, flags, multi, scratch, AIO_TRANSFER - result.value)?
+    } catch {
+        std.os.Errno { code } if code == 105 || code == 2 || code == 11 || code == 14 => {
+            result.flags = result.flags & 0xffff0001
+            result.short = multi
+            return result
+        },
+        _ => ?,
+    }
+    result.flags = (result.flags & 0xffff0001) | (next.result.flags & 20)
+    result.value = result.value + next.result.value
+    result.short = next.result.short
+    result
+}
+
+priv fn bundle_read(mut pins: SubmissionPins, r: Request, mut q: IoRing, fd: i32, group: DatagramBundle,
+    flags: u32, multi: bool, scratch: DatagramScratch, limit: u64) -> StreamRead needs { Linux } fails { std.os.Errno } {
+    let t = AioTransfer { offset: 0, write: false }
+    for b in group.buffers {
+        if t.size == limit { break }
+        add_aio_slice(mut t, b.address, std.num.min(b.size, limit - t.size))?
+    }
+    let read = read_stream(mut pins, r, fd, t, flags, StreamOutput { bundle: true }, scratch)?
+    let selected = commit_bundle(mut q, mut pins, r, group, read.result.value, false)?
+    read.result.flags = read.result.flags | selected
+    if multi && group.last { read.result.short = true }
+    read
+}
+
+fn check_stream_operation(fd: i32, data: [u8], waiting: bool) needs { Linux } fails { std.os.Errno } {
+    let flags = std.bytes.load_u32_le(data, 28)
+    // A blocking WAITALL needs a persistent cursor on the submitted
+    // vectors. Peeking or discarding does not advance that cursor.
+    if (flags & 0x140) == 0x100 && (!waiting || (flags & 34) != 0 || (data[1] & SQ_BUFFER_SELECT) != 0) {
+        fail std.os.Errno { code: 95 }
+    }
+    if (flags & 0x2000) != 0 ||
+        !stream_ready(stream_state(fd)?) { fail std.os.Errno { code: 95 } }
+}
+
+// RECVMSG multishot writes io_uring_recvmsg_out in the buffer, leaves
+// any reserved peer area untouched and skips the full control area.
+// EOF consumes only an embedded header. RECV at EOF consumes no slot.
+fn stream_shot(mut pins: SubmissionPins, r: Request, fd: i32, mut q: IoRing, b: SelectedBuffer,
+    flags: u32, template: Option<DatagramHeader>, scratch: DatagramScratch)
+    -> FileResult needs { Linux } fails { std.os.Errno } {
+    let output = StreamOutput {}
+    let prefix = 0u64
+    if template is .Some(h) {
+        prefix = 16 + h.capacity + h.control.capacity
+        if prefix > b.size || b.address >= 0x8000000000000000 { fail std.os.Errno { code: 14 } }
+        output = StreamOutput { header: b.address, embedded: true,
+            control: ControlBuffer { ptr: b.address + 16 + h.capacity, capacity: h.control.capacity } }
+    }
+    let t = AioTransfer { offset: 0, write: false }
+    add_aio_slice(mut t, b.address + prefix, std.num.min(b.size - prefix, AIO_TRANSFER))?
+    let result = read_stream(mut pins, r, fd, t, flags, output, scratch)?.result
+    result.short = result.value == 0
+    result.value = prefix + result.value
+    if result.value > 0 { result.flags = result.flags | q.commit_buffer(mut pins, r, b, result.value)? }
+    result
+}
+
+// Every retry selects anew. An empty stream consumes no buffer, even
+// if an earlier readiness event woke a different reader on this socket.
+fn receive_tcp(mut pins: SubmissionPins, r: Request, fd: i32, mut q: IoRing, header: DatagramHeader,
+    flags: u32, group: Option<u16>) -> FileResult needs { Linux } fails { std.os.Errno } {
+    let output = StreamOutput { header: header.address, peer: header.peer != 0, control: header.control }
+    if group is .Some(id) {
+        let b = q.choose_buffer(r, id, header.transfer.size)?
+        if b.address == 0 { fail std.os.Errno { code: 105 } }
+        let t = AioTransfer { offset: 0, write: false }
+        add_aio_slice(mut t, b.address, std.num.min(b.size, AIO_TRANSFER))?
+        let scratch = datagram_scratch(t.size)?
+        defer Linux.free(scratch.base)
+        let result = read_stream(mut pins, r, fd, t, flags, output, scratch)?.result
+        if result.value > 0 {
+            result.flags = result.flags | q.commit_buffer(mut pins, r, b, result.value)?
+        }
+        return result
+    }
+    let scratch = datagram_scratch(header.transfer.size)?
+    defer Linux.free(scratch.base)
+    read_stream(mut pins, r, fd, header.transfer, flags, output, scratch)?.result
+}
+
+priv fn stream_payload(mut pins: SubmissionPins, r: Request, mut q: IoRing, data: [u8],
+    msg: Option<DatagramHeader>, mut body: std.bytes.Bytes, mut result: FileResult)
+    needs { Linux } fails { std.os.Errno } {
+    if msg is .Some(h) {
+        if !h.destination.is_empty() || h.control.capacity != 0 { fail std.os.Errno { code: 95 } }
+        for part in h.transfer.buffers { body.push_bytes(r.input(part.address, part.size)?) }
+        return
+    }
+    if std.bytes.load_u64_le(data, 8) != 0 { fail std.os.Errno { code: 95 } }
+    let length = std.bytes.load_u32_le(data, 24).to_u64()
+    let address = std.bytes.load_u64_le(data, 16)
+    if datagram_group(data) is .Some(id) {
+        if q.user_buffers.find(id) == q.user_buffers.rings.len() { length = 0 }
+        let b = q.choose_buffer(r, id, length)?
+        length = std.num.min(b.size, AIO_TRANSFER)
+        address = b.address
+        result.flags = q.commit_buffer(mut pins, r, b, length)?
+    }
+    if length != 0 { body.push_bytes(r.input(address, std.num.min(length, AIO_TRANSFER))?) }
+}
+
+// Unless the send actually reaches the worker, transfer only a release
+// message. A failed gather must never send its successfully read prefix.
+fn ring_tcp(mut pins: SubmissionPins, r: Request, mut q: IoRing, data: [u8], fd: i32, channel: i32,
+    msg: Option<DatagramHeader>) -> FileResult needs { Linux } fails { std.os.Errno } {
+    // A receive pin belongs to SubmissionPins through the end of the
+    // batch. A send always owns a fresh pin for transfer to the worker.
+    let transferred = fd == pins.stream
+    defer { if !transferred { release_tcp(channel, fd) } }
+    check_stream_operation(fd, data, false)?
+    poll_transfer_first(fd, data, false)?
+    let flags = std.bytes.load_u32_le(data, 28)
+    if data[0] == 10 || data[0] == 27 {
+        let header = receive_header(data, msg)?
+        try {
+            if bundled(data) {
+                let scratch = datagram_scratch(AIO_TRANSFER)?
+                defer Linux.free(scratch.base)
+                let id = std.bytes.load_u16_le(data, 40)
+                return stream_bundle(mut pins, r, mut q, fd, id, header.transfer.size, flags, false, scratch)?
+            }
+            return receive_tcp(mut pins, r, fd, mut q, header, flags, datagram_group(data))?
+        } catch {
+            std.os.Errno { code: 11 } if (flags & 64) == 0 => fail std.os.Errno { code: 95 },
+            _ => ?,
+        }
+    }
+    let body = std.bytes.Bytes.new()
+    body.push_byte(84)
+    let result = FileResult { value: 0 }
+    try {
+        stream_payload(mut pins, r, mut q, data, msg, mut body, mut result)?
+    } catch {
+        std.os.Errno { code } => {
+            result.value = 0x100000000 - code.to_u64()
+            return result
+        },
+    }
+    transferred = true
+    result.value = send_stream(r, channel, fd, body, flags)?
+    result.short = (flags & 256) != 0 && result.value < body.len() - 1
+    result
+}
+
+// Consumes the pin, including on an interrupted handoff. The payload
+// starts after the private worker opcode.
+fn send_stream(r: Request, channel: i32, fd: i32, body: [u8], flags: u32) -> u64 needs { Linux } fails { std.os.Errno } {
+    let response = handoff_socket(r, channel, fd, body)?.to_u64()
+    if response > body.len() - 1 && response < 0xfffff001 { fail std.os.Errno { code: 5 } }
+    if response == 0xfffffff5 && (flags & 64) == 0 { 0x100000000 - 95 } else { response }
+}
+
+test "stream operations exclude connection setup and listening" {
+    for state in [0u32, 2, 3, 6, 10, 12] { assert !stream_ready(state) }
+    for state in [1u32, 4, 5, 7, 8, 9, 11] { assert stream_ready(state) }
+}

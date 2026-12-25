@@ -1,0 +1,87 @@
+namespace bvisor
+
+// nsfs links include an inode number from the source kernel. Use it
+// only for consistency checks, never to find a namespace on restore.
+priv fn namespace_label(f: FileImage) -> (str, u32) fails { Error } {
+    for (name, kind) in [("mnt", 0x20000u32), ("uts", UTS_NAMESPACE), ("ipc", 0x08000000u32),
+        ("user", 0x10000000u32), ("pid", 0x20000000u32), ("net", 0x40000000u32),
+        ("time", 0x80u32), ("cgroup", 0x02000000u32)] {
+        if f.path == "$name:[${f.inode}]" { return (name.clone(), kind) }
+    }
+    fail Error { message: "unknown namespace descriptor" }
+}
+
+fn validate_namespace_file(f: FileImage) fails { Error } {
+    let _ = namespace_label(f)?
+    let flags = f.flags & (0xffffffffffffffff ^ SAVED_CLOEXEC)
+    ensure(f.inode != 0 && f.inode <= 0xffffffff && f.device != 0 &&
+        (flags == 0x200000 || flags == 0x8000 || flags == 0x8800) &&
+        f.offset == 0 && f.bytes == 0 && f.size == 0 && f.mode == 0 &&
+        f.capacity == 0 && f.counter == 0 && !f.semaphore && f.backing.is_none(),
+        "invalid namespace descriptor")?
+}
+
+fn namespace_files(entries: Vec<FileImage>) -> u64 {
+    let count = 0u64
+    for f in entries { if f.kind == "namespace" && f.alias < 0 { count = count + 1 } }
+    count
+}
+
+// This runtime has one set of namespaces for the entire checkpointed
+// tree. Even an fd held by a child has to match the stopped init.
+fn capture_namespace_file(mut f: FileImage, file: i32, init: i32) needs { Linux } fails { Error, std.os.Errno } {
+    f.kind = "namespace"
+    let (name, kind) = namespace_label(f)?
+    let current = open("/proc/$init/ns/$name", CLOEXEC, 0)?
+    defer close(current)
+    ensure(namespace_type(current)? == kind && fs_type(file)? == NSFS_MAGIC && same_namespace(current, file)?,
+        "namespace descriptor does not belong to guest init")?
+}
+
+// The loader has already entered the private root, dropped capabilities
+// and installed Landlock. Resolve a fixed name relative to a pinned
+// procfs directory. An O_PATH open cannot answer NS_GET_NSTYPE itself.
+priv fn reopen_namespace(f: FileImage) -> i32 needs { Linux } fails { Error, std.os.Errno } {
+    let (name, kind) = namespace_label(f)?
+    let dir = open("/proc/self/ns", O_PATH | DIRECTORY | NOFOLLOW | CLOEXEC, 0)?
+    defer close(dir)
+    ensure(fs_type(dir)? == 0x9fa0, "namespace restore needs guest procfs")?
+    provide { std.mem.Arena } {
+        let entry = cstr(name)?
+        let fd = Linux.openat(dir, entry, CLOEXEC | (f.flags & 0x800).to_i32(), 0)?
+        errdefer close(fd)
+        ensure(namespace_type(fd)? == kind, "namespace type changed")?
+        if (f.flags & 0x200000) == 0 { return fd }
+        let path = Linux.openat(dir, entry, O_PATH | CLOEXEC, 0)?
+        errdefer close(path)
+        ensure(same_namespace(fd, path)?, "namespace link changed")?
+        close(fd)
+        path
+    }
+}
+
+fn restore_namespace_file(f: FileImage) needs { Linux } fails { Error, std.os.Errno } {
+    // Release all temporary handles before occupying a target slot.
+    let fd = reopen_namespace(f)?
+    defer { if fd != f.fd { close(fd) } }
+    install_descriptor(fd, f.fd)?
+}
+
+test "namespace files cannot request a path, payload or writable access" {
+    let f = FileImage { fd: 7, kind: "namespace", inode: 29, device: 4, path: "uts:[29]",
+        size: 0, offset: 0, flags: 0x88800, seconds: 0, nanos: 0 }
+    validate_namespace_file(f)?
+    assert namespace_label(f)?.1 == UTS_NAMESPACE
+    f.flags = 0x280000
+    validate_namespace_file(f)?
+    for name in ["../ns/uts:[29]", "uts:[30]", "uts:[029]", "pid_for_children:[29]", "uts:[29]/x"] {
+        f.path = name.clone()
+        assert (try validate_namespace_file(f)).is_err()
+    }
+    f.path = "net:[29]"
+    f.flags = 0x8002
+    assert (try validate_namespace_file(f)).is_err()
+    f.flags = 0x8000
+    f.bytes = 1
+    assert (try validate_namespace_file(f)).is_err()
+}

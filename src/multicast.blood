@@ -1,0 +1,240 @@
+namespace bvisor
+
+// Group joins are available only on the isolated loopback network.
+// The saved form has two network-order address halves, never a device
+// name, caller-provided option selector, socket ID or interface index.
+@derive(std.Json, Copy)
+struct MulticastGroup {
+    high: u64 = 0
+    low: u64
+}
+
+fn MulticastGroup.valid(g: MulticastGroup, v6: bool) -> bool {
+    if v6 { g.high >> 56 == 255 }
+    else { g.high == 0 && g.low >> 28 == 14 }
+}
+
+fn find_membership(items: Vec<MulticastGroup>, g: MulticastGroup) -> u64 {
+    for i in 0..items.len() {
+        if items[i].high == g.high && items[i].low == g.low { return i }
+    }
+    items.len()
+}
+
+// SO_COOKIE follows duplicates without keeping a socket alive after
+// guest close. A closed socket can leave a stale cookie. Bound the
+// observation log and refuse UDP checkpoints if it becomes incomplete.
+struct MembershipLog {
+    by_index: Set<u64> = Set.new<u64>()
+    groups: Map<u64, Vec<MulticastGroup>> = Map.new<u64, Vec<MulticastGroup>>()
+    count: u64 = 0
+    lost: bool = false
+}
+
+fn MembershipLog.record(mut log: MembershipLog, cookie: u64, g: MulticastGroup, join: bool) {
+    if log.lost { return }
+    let items = log.groups.remove(cookie) ?? []
+    let index = find_membership(items, g)
+    if join {
+        if cookie == 0 || log.count >= 4096 || items.len() >= 64 || index < items.len() { log.lost = true; return }
+        items.push(g)
+        log.count = log.count + 1
+    } else {
+        let _ = items.swap_remove(index) ?? { log.lost = true; return }
+        log.count = log.count - 1
+    }
+    if !items.is_empty() { log.groups.insert(cookie, items) }
+}
+
+// ip_mreq, ip_mreqn and ipv6_mreq. Do not ask Linux to select an
+// interface from its routing table. Require an explicit loopback choice.
+fn parse_membership(data: [u8], v6: bool) -> MulticastGroup fails { std.os.Errno } {
+    let group = if v6 {
+        if data.len() != 20 { fail std.os.Errno { code: 22 } }
+        if std.bytes.load_u32_le(data, 16) != 1 { fail std.os.Errno { code: 1 } }
+        MulticastGroup { high: std.bytes.load_u64_be(data, 0), low: std.bytes.load_u64_be(data, 8) }
+    } else {
+        if data.len() != 8 && data.len() != 12 { fail std.os.Errno { code: 22 } }
+        let address = std.bytes.load_u32_be(data, 4)
+        let index = if data.len() == 12 { std.bytes.load_u32_le(data, 8) } else { 0u32 }
+        if index > 1 || (address != 0x7f000001 && (address != 0 || index != 1)) { fail std.os.Errno { code: 1 } }
+        MulticastGroup { low: std.bytes.load_u32_be(data, 0).to_u64() }
+    }
+    if !group.valid(v6) { fail std.os.Errno { code: 22 } }
+    group
+}
+
+// The amd64 group_req contains an aligned sockaddr_storage. Read the
+// whole fixed record for EFAULT, but retain only a validated IP address.
+priv fn group_address(data: [u8], offset: u64, v6: bool) -> MulticastGroup fails { std.os.Errno } {
+    if offset > data.len() || data.len() - offset < 128 { fail std.os.Errno { code: 22 } }
+    if std.bytes.load_u16_le(data, offset) != (if v6 { 10 } else { 2 }) {
+        fail std.os.Errno { code: if v6 { 99 } else { 22 } }
+    }
+    if v6 {
+        MulticastGroup { high: std.bytes.load_u64_be(data, offset + 8), low: std.bytes.load_u64_be(data, offset + 16) }
+    } else {
+        MulticastGroup { low: std.bytes.load_u32_be(data, offset + 4).to_u64() }
+    }
+}
+
+priv fn group_request(data: [u8], v6: bool, join: bool) -> MulticastGroup fails { std.os.Errno } {
+    if data.len() != 136 { fail std.os.Errno { code: 22 } }
+    let g = group_address(data, 8, v6)?
+    if std.bytes.load_u32_le(data, 0) != 1 { fail std.os.Errno { code: 1 } }
+    if !g.valid(v6) { fail std.os.Errno { code: if join || v6 { 22 } else { 99 } } }
+    g
+}
+
+priv fn apply_membership(fd: i32, g: MulticastGroup, v6: bool, join: bool) needs { Linux } fails { std.os.Errno } {
+    if !g.valid(v6) { fail std.os.Errno { code: 22 } }
+    let data = std.bytes.Bytes.zeroed(if v6 { 20 } else { 12 })
+    if v6 {
+        data.put_u64_be(0, g.high)
+        data.put_u64_be(8, g.low)
+        data.put_u32_le(16, 1)
+    } else {
+        data.put_u32_be(0, g.low.to_u32())
+        data.put_u32_be(4, 0x7f000001)
+        data.put_u32_le(8, 1)
+    }
+    let option = if v6 { if join { 20i64 } else { 21i64 } } else if join { 35i64 } else { 36i64 }
+    let _ = Linux.set_sock_bytes(54, fd.to_i64(), if v6 { 41 } else { 0 }, option, data, data.len().to_i64())?
+}
+
+fn update_membership(mut log: MembershipLog, r: Request, fd: i32, cookie: u64, v6: bool, key: u32)
+    needs { Linux } fails { std.os.Errno } {
+    let generic = key == 42 || key == 45
+    let len = r.e & 0xffffffff
+    let size = if generic { 136u64 } else if v6 { 20u64 } else if len >= 12 { 12u64 } else { 8u64 }
+    if len > 0x7fffffff || len < size { fail std.os.Errno { code: 22 } }
+    let input = r.input(r.d, size)?
+    let join = key == 20 || key == 35 || key == 42
+    let group = if generic { group_request(input, v6, join)? } else { parse_membership(input, v6)? }
+    if !r.valid() { return }
+    apply_membership(fd, group, v6, join)?
+    log.record(cookie, group, join)
+}
+
+fn check_memberships(net: SavedInet) fails { Error } {
+    ensure((!net.tcp || !net.multicast.active()) && net.multicast.outgoing <= (if net.ipv6 { 1 } else { 2 }),
+        "invalid multicast socket settings")?
+    if net.memberships.is_empty() { return }
+    ensure(!net.tcp && net.udp_charge == 0 && net.memberships.len() <= 64, "multicast needs an empty UDP socket")?
+    for i in 0..net.memberships.len() {
+        let g = net.memberships[i]
+        ensure(g.valid(net.ipv6) && find_membership(net.memberships, g) == i, "invalid multicast membership")?
+    }
+}
+
+fn membership_count(task: TaskImage) -> u64 fails { Error } {
+    let n = 0u64
+    for f in task.entries {
+        let net = f.inet ?? { continue }
+        n = n + net.memberships.len()
+        ensure(n <= 4096, "too many multicast memberships")?
+    }
+    n
+}
+
+fn capture_memberships(mut image: TaskImage, t: Task, owners: Map<i32, Task>, log: MembershipLog)
+    needs { Linux } fails { Error, std.os.Errno } {
+    if log.count == 0 && log.by_index.is_empty() && !log.lost { return }
+    for i in 0..image.entries.len() {
+        let net = image.entries[i].inet.clone() ?? { continue }
+        if net.tcp { continue }
+        ensure(!log.lost, "incomplete multicast membership log")?
+        let fd = image.pin_socket(image.entries[i], t, owners)?
+        defer close(fd)
+        let cookie = verified_udp(fd, net.ipv6)?
+        if log.by_index.contains(cookie) {
+            ensure(!net.ipv6 && net.multicast.outgoing == 0, "ambiguous multicast interface")?
+            net.multicast.outgoing = 2
+        }
+        net.memberships = log.groups.lookup(cookie) ?? []
+        check_memberships(net)?
+        image.entries[i].inet = .Some(net)
+    }
+}
+
+// All descriptions have been staged in the new init, including the
+// temporary numbers for descendants. No saved instruction has run yet.
+fn restore_memberships(mut log: MembershipLog, image: TaskImage, t: Task)
+    needs { Linux } fails { Error, std.os.Errno } {
+    for f in image.entries {
+        let net = f.inet ?? { continue }
+        if net.memberships.is_empty() && !net.multicast.active() { continue }
+        check_memberships(net)?
+        let fd = Linux.get_task_fd(438, t.pidfd.to_i64(), f.fd.to_i64(), 0)?.to_i32()
+        defer close(fd)
+        let cookie = verified_udp(fd, net.ipv6)?
+        restore_multicast_options(fd, net.ipv6, net.multicast)?
+        if net.multicast.outgoing == 2 { log.outgoing(cookie, 2) }
+        for group in net.memberships {
+            apply_membership(fd, group, net.ipv6, true)?
+            log.record(cookie, group, true)
+        }
+    }
+    ensure(!log.lost, "could not restore multicast memberships")?
+}
+
+test "protocol-independent group requests discard socket ports, padding and scope" {
+    let data = std.bytes.Bytes.zeroed(136)
+    data.put_u16_le(8, 2)
+    data.put_u16_le(10, 222)
+    data.put_u32_be(12, 0xef010203)
+    assert (try group_request(data, false, true)).is_err()
+    data.put_u32_le(0, 1)
+    let v4 = group_request(data, false, true)?
+    assert v4.low == 0xef010203 && v4.high == 0
+    assert (try group_request(data, true, false)).is_err()
+    data.put_u16_le(8, 10)
+    data.put_u64_be(16, 0xff02000000000000)
+    data.put_u64_be(24, 123)
+    data.put_u32_le(32, 200)
+    let v6 = group_request(data, true, false)?
+    assert v6.low == 123 && v6.high == 0xff02000000000000
+    assert (try group_request(data, false, true)).is_err()
+    assert (try group_request(data.view_range(0, 135), true, true)).is_err()
+    data.put_u32_le(0, 2)
+    assert (try group_request(data, true, true)).is_err()
+}
+
+test "multicast addresses need the correct family, private loopback and a distinct socket owner" {
+    let data = std.bytes.Bytes.zeroed(20)
+    data.put_u32_be(0, 0xef010203)
+    assert (try parse_membership(data.view_range(0, 8), false)).is_err()
+    data.put_u32_be(4, 0x7f000001)
+    let v4 = parse_membership(data.view_range(0, 8), false)?
+    assert v4.valid(false) && !v4.valid(true)
+    data.put_u32_le(8, 2)
+    assert (try parse_membership(data.view_range(0, 12), false)).is_err()
+    data.put_u32_le(8, 1)
+    data.put_u32_be(0, 0x7f000001)
+    assert (try parse_membership(data.view_range(0, 12), false)).is_err()
+    data.put_u64_be(0, 0xff02000000000000)
+    data.put_u64_be(8, 1)
+    assert (try parse_membership(data, true)).is_err()
+    data.put_u32_le(16, 1)
+    let v6 = parse_membership(data, true)?
+    assert v6.valid(true) && !v6.valid(false)
+    let log = MembershipLog {}
+    log.record(1, v4, true)
+    log.record(2, v4, true)
+    log.record(1, v4, false)
+    assert log.count == 1 && !log.lost && !log.groups.contains(1) && log.groups.contains(2)
+    log.record(2, v4, true)
+    assert log.lost
+    let net = SavedInet { ipv6: false, port: 8080, wildcard: true, tcp: false, memberships: [v4] }
+    check_memberships(net)?
+    net.memberships.push(v4)
+    assert (try check_memberships(net)).is_err()
+    net.memberships = [v6]
+    assert (try check_memberships(net)).is_err()
+    net.ipv6 = true
+    net.udp_charge = 1
+    assert (try check_memberships(net)).is_err()
+    net.udp_charge = 0
+    net.tcp = true
+    assert (try check_memberships(net)).is_err()
+}

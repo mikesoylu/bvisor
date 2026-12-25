@@ -1,0 +1,353 @@
+namespace bvisor
+
+// A TCP pair is fully contained in a single stopped task. Peer identities
+// are reciprocal port numbers on the same family's exact loopback address.
+// There is no address, host descriptor, or route supplied by the image.
+@derive(Copy)
+struct TcpPair {
+    client: u64
+    server: u64
+    listener: i32 = -1
+    waiting: bool = false
+    shared: bool = false
+}
+
+fn connected_tcp(f: FileImage) -> bool {
+    if f.inet is .Some(net) { return net.tcp && net.peer_port != 0 }
+    false
+}
+
+fn peer_port(fd: i32, v6: bool) -> u16 needs { Linux } fails { Error, std.os.Errno } {
+    let data = std.bytes.Bytes.zeroed(28)
+    let size: Vec<u32> = [28]
+    let _ = Linux.remote_addr(52, fd.to_i64(), mut data.slice_mut(0, 28), mut size)?
+    loopback_port(data, size[0], v6)?
+}
+
+fn loopback_port(data: [u8], length: u32, v6: bool) -> u16 needs { Linux } fails { Error } {
+    let port = std.bytes.load_u16_be(data, 2)
+    let expected = forward_addr(port.to_u64(), v6)?
+    ensure(length.to_u64() == expected.len() && Linux.compare(data, expected, expected.len()) == 0,
+        "peer must be on loopback")?
+    port
+}
+
+// In ESTABLISHED, POLLRDHUP can only be a local read shutdown. After
+// sending a FIN a locally closed read side also sets POLLHUP. CLOSE_WAIT
+// already implies EOF. Reject unexpected combinations including urgent
+// data, socket errors and transitional states on the receiving side.
+priv fn tcp_closure(state: u32, events: u64) -> u8 fails { Error } {
+    // FIN_WAIT1 is transient. SIOCOUTQ counts its unacknowledged FIN
+    // and tcp_ready waits for it to drain before either side is saved.
+    match state {
+        1 if events == 0 => 0u8,
+        1 if events == 0x2000 => 4u8,
+        4 | 5 if events == 0 => 1u8,
+        4 | 5 if events == 0x2010 => 5u8,
+        8 if events == 0x2000 => 2u8,
+        _ => fail Error { message: "unsupported TCP state, socket error or urgent data" },
+    }
+}
+
+fn tcp_shutdown_state(fd: i32) -> u8 needs { Linux } fails { Error, std.os.Errno } {
+    let info: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let size: [u32; 1] = [32]
+    let _ = Linux.peer(fd, 6, 11, mut info, mut size)?
+    ensure(size[0] == 32, "short TCP_INFO")?
+    let poll: [u64; 1] = [fd.to_u64() | (0x2002u64 << 32)]
+    let _ = Linux.poll(mut poll, 1, 0)?
+    tcp_closure(info[0] & 255, poll[0] >> 48)?
+}
+
+fn tcp_read_shutdown(entries: Vec<FileImage>) -> u64 {
+    let total = 0u64
+    for f in entries {
+        let net = f.inet ?? { continue }
+        if (net.fin & 4) != 0 { total = total + 1 }
+    }
+    total
+}
+
+fn check_connected(fd: i32, f: FileImage) needs { Linux } fails { Error, std.os.Errno } {
+    let .Some(net) = f.inet else { fail Error { message: "missing connection" } }
+    ensure(tcp_shutdown_state(fd)? == net.fin, "TCP shutdown state changed")?
+}
+
+fn tcp_inq(fd: i32) -> u64 needs { Linux } fails { std.os.Errno } {
+    let size = std.bytes.Bytes.zeroed(4)
+    let _ = Linux.ioctl(fd, 0x541b, mut size.slice_mut(0, 4))?
+    std.bytes.load_u32_le(size, 0).to_u64()
+}
+
+fn tcp_ready(mut image: TaskImage, t: Task, owners: Map<i32, Task>) needs { Linux } fails { Error, std.os.Errno } {
+    let pairs = tcp_pairs(image.entries)?
+    // Wait for delayed acknowledgements once across the whole set.
+    // Both endpoints must be quiescent before peeking either queue.
+    for attempt in 0..51 {
+        let buffered = false
+        for f in image.entries {
+            if !connected_tcp(f) { continue }
+            let fd = image.pin_socket(f, t, owners)?
+            defer close(fd)
+            check_connected(fd, f)?
+            if packet_charge(fd)? != 0 { buffered = true; break }
+        }
+        if !buffered { validate_tcp_queues(mut image.entries, pairs)?; return }
+        if attempt < 50 {
+            let pause = [0xffffffffu64]
+            let _ = Linux.poll(mut pause, 1, 5)?
+        }
+    }
+    fail Error { message: "TCP has unacknowledged data" }
+}
+
+fn capture_tcp_queue(mut f: FileImage, fd: i32, mut buffers: std.bytes.Bytes) needs { Linux } fails { Error, std.os.Errno } {
+    let n = tcp_inq(fd)?
+    let start = buffers.len()
+    ensure(n <= SOCKET_QUEUE_LIMIT && n <= MAX_FD_BYTES - start, "TCP receive queue exceeds checkpoint limit")?
+    if n > 0 {
+        let net = f.inet ?? { fail Error { message: "missing TCP connection" } }
+        let offset = net.tuning.peek_offset
+        if offset != -1 { set_peek_offset(fd, -1)? }
+        errdefer { if offset != -1 { let _ = Linux.set_sock_int(54, fd.to_i64(), 1, 42, [offset], 4) ?? -1 } }
+        buffers.resize(start + n, 0)
+        ensure(Linux.recv(fd, mut buffers.slice_mut(start, start + n), 0x142)?.to_u64() == n,
+            "short TCP checkpoint peek")?
+        restore_peek_offset(fd, offset)?
+    }
+    check_connected(fd, f)?
+    ensure(tcp_inq(fd)? == n && packet_charge(fd)? == 0, "TCP queue changed during capture")?
+    f.bytes = n
+}
+
+fn socket_buf(fd: i32, key: i32, wanted: u32) needs { Linux } fails { Error, std.os.Errno } {
+    if socket_setting(fd, key)?[0] == wanted { return }
+    // Linux reports twice the requested value, including bookkeeping.
+    let _ = Linux.set_sock_int(54, fd.to_i64(), 1, key.to_i64(), [(wanted / 2).to_i32()], 4)?
+    ensure(socket_setting(fd, key)?[0] == wanted, "cannot reproduce socket buffer size")?
+}
+
+fn restore_tcp_options(fd: i32, net: SavedInet, shared: bool) needs { Linux } fails { Error, std.os.Errno } {
+    // The accepted side may have changed its inherited option.
+    restore_reuse_port(fd, net)?
+    if !shared { let _ = Linux.set_sock_int(54, fd.to_i64(), 1, 2, [if net.reuse { 1 } else { 0 }], 4)? }
+    let _ = Linux.set_sock_int(54, fd.to_i64(), 1, 9, [if net.keepalive { 1 } else { 0 }], 4)?
+    let _ = Linux.set_sock_int(54, fd.to_i64(), 6, 1, [if net.nodelay { 1 } else { 0 }], 4)?
+    socket_buf(fd, 7, net.sndbuf)?
+    socket_buf(fd, 8, net.rcvbuf)?
+    ensure(peer_port(fd, net.ipv6)? == net.peer_port, "restored TCP peer changed")?
+    if net.ipv6 {
+        ensure((socket_option(fd, 41, 26)?[0] != 0) == net.v6only, "restored IPv6 mode changed")?
+    }
+}
+
+// Reserve a private staging descriptor above all final descriptor slots.
+// The only possible connection target is a freshly built loopback listener
+// in the new, unshared network namespace, before any guest code executes.
+fn bound_tcp(net: SavedInet, floor: i32, shared: bool) -> i32 needs { Linux } fails { Error, std.os.Errno } {
+    let tmp = Linux.socket(if net.ipv6 { 10 } else { 2 }, 1 | CLOEXEC | 0x800, 0)?
+    defer close(tmp)
+    if net.ipv6 {
+        let _ = Linux.set_sock_int(54, tmp.to_i64(), 41, 26, [if net.v6only { 1 } else { 0 }], 4)?
+    }
+    // Binding directly to ::1 implicitly turns on IPV6_V6ONLY. A dual
+    // stack endpoint can bind :: and select ::1 on connect or accept.
+    let bind = net.clone()
+    bind.wildcard = net.ipv6 && !net.v6only
+    let addr = local_address(bind)?
+    if shared { let _ = Linux.set_sock_int(54, tmp.to_i64(), 1, 2, [1], 4)? }
+    let _ = Linux.bind(tmp, addr, addr.len().to_u32())?
+    Linux.fcntl(tmp, 1030, floor)?
+}
+
+fn tcp_payload(fd: i32, receiver: i32, data: [u8]) needs { Linux } fails { Error, std.os.Errno } {
+    if data.is_empty() { return }
+    let sent = 0u64
+    let deadline = 0u64
+    while sent < data.len() {
+        let n = try { Linux.send(fd, data[sent..data.len()], 0x4040)? } catch {
+            std.os.Errno { code: 11 } => 0i64,
+            _ => ?,
+        }
+        sent = sent + n.to_u64()
+        if sent == data.len() { break }
+        // A single nonblocking send can fill a small SO_SNDBUF. Share
+        // one time budget across all partial sends and final delivery.
+        let now = ring_clock_now(1)?
+        if deadline == 0 { deadline = now + 250000000 }
+        let events = [fd.to_u64() | (4u64 << 32)]
+        ensure(now < deadline && Linux.poll(mut events, 1, deadline_ms(deadline, now, -1))? == 1 &&
+            (events[0] >> 48) == 4, "timed out sending TCP queue")?
+    }
+    // SO_RCVLOWAT can be clamped to half of the receive buffer. For
+    // large transfers poll the byte count without changing that option.
+    if tcp_inq(receiver)? == data.len() { return }
+    if deadline == 0 { deadline = ring_clock_now(1)? + 250000000 }
+    if data.len() <= PAIR_BUFFER {
+        let _ = Linux.set_sock_int(54, receiver.to_i64(), 1, 18, [data.len().to_i32()], 4)?
+        let _ = readable(receiver, deadline_ms(deadline, ring_clock_now(1)?, -1))
+        let _ = Linux.set_sock_int(54, receiver.to_i64(), 1, 18, [1], 4)?
+    }
+    let delay = 1i32
+    while tcp_inq(receiver)? != data.len() {
+        let wait = deadline_ms(deadline, ring_clock_now(1)?, delay)
+        ensure(wait > 0, "incomplete TCP queue replay")?
+        let pause = [0xffffffffu64]
+        let _ = Linux.poll(mut pause, 1, wait)?
+        delay = std.num.min(delay * 2, 8)
+    }
+}
+
+fn connect_loopback(outgoing: i32, b: SavedInet, listener: i32) needs { Linux } fails { Error, std.os.Errno } {
+    let addr = forward_addr(b.port.to_u64(), b.ipv6)?
+    let pending = try { Linux.connect(outgoing, addr, addr.len().to_u32())? != 0 } catch {
+        std.os.Errno { code: 115 } => true,
+        _ => ?,
+    }
+    if pending {
+        let events = [outgoing.to_u64() | (4u64 << 32)]
+        ensure(Linux.poll(mut events, 1, 250)? == 1 && socket_setting(outgoing, 4)?[0] == 0,
+            "failed to connect restored TCP pair")?
+    }
+    ensure(readable(listener, 250), "TCP loopback reconnect timed out")?
+}
+
+fn restore_connection(client: FileImage, server: FileImage, cdata: [u8], sdata: [u8], listener: i32, floor: i32, shared: bool)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let .Some(a) = client.inet else { fail Error { message: "missing TCP client" } }
+    let .Some(b) = server.inet else { fail Error { message: "missing TCP server" } }
+    let outgoing = bound_tcp(a, floor, shared)?
+    defer close(outgoing)
+    connect_loopback(outgoing, b, listener)?
+    let incoming = Linux.accept(listener, 0, 0, CLOEXEC | 0x800)?
+    let accepted = try { Linux.fcntl(incoming, 1030, floor)? } catch {
+        std.os.Errno { code } => { close(incoming); fail std.os.Errno { code } },
+    }
+    close(incoming)
+    defer close(accepted)
+    restore_tcp_options(outgoing, a, shared)?
+    restore_tcp_options(accepted, b, false)?
+    tcp_payload(outgoing, accepted, sdata)?
+    tcp_payload(accepted, outgoing, cdata)?
+    // Install both receive queues first. A read shutdown leaves queued
+    // bytes readable. A FIN, if present, must come from its original end.
+    if (a.fin & 4) != 0 { ensure(Linux.shutdown(outgoing, 0) == 0, "cannot replay TCP read shutdown")? }
+    if (b.fin & 4) != 0 { ensure(Linux.shutdown(accepted, 0) == 0, "cannot replay TCP read shutdown")? }
+    if (a.fin & 3) != 0 {
+        let writer = if (a.fin & 1) != 0 { outgoing } else { accepted }
+        let reader = if (a.fin & 1) != 0 { accepted } else { outgoing }
+        ensure(Linux.shutdown(writer, 1) == 0, "cannot replay TCP shutdown")?
+        let poll = [reader.to_u64() | (0x2000u64 << 32)]
+        ensure(Linux.poll(mut poll, 1, 250)? == 1, "TCP shutdown replay timed out")?
+    }
+    check_connected(outgoing, client)?
+    check_connected(accepted, server)?
+    restore_inet_tuning(outgoing, a)?
+    restore_inet_tuning(accepted, b)?
+    let _ = Linux.dup(outgoing, client.fd)?
+    let _ = Linux.dup(accepted, server.fd)?
+}
+
+fn restore_internet(task: TaskImage, data: [u8]) needs { Linux } fails { Error, std.os.Errno } {
+    let present = for f in task.entries { if f.inet.is_some() { break true } } else { false }
+    if !present { return }
+    let floor = task.entries[task.entries.len() - 1].fd + 1
+    let offsets = Vec.new<u64>()
+    let udp = reuse_plan(task.entries, false)?
+    let pos = 0u64
+    for f in task.entries {
+        offsets.push(pos)
+        pos = pos + f.bytes
+        let net = f.inet ?? { continue }
+        if !net.tcp && !udp.later.contains(f.fd) { restore_inet(f, net)? }
+    }
+    restore_datagrams(task.entries, data, offsets)?
+    for f in task.entries {
+        let net = f.inet ?? { continue }
+        if udp.later.contains(f.fd) { restore_inet(f, net)? }
+    }
+    restore_udp_shutdown(task.entries)?
+    let pairs = tcp_pairs(task.entries)?
+    // Dual-stack TCP clients have to bind :: before connect selects
+    // ::1. Only then can a 127.0.0.1 socket bind the same port. Close
+    // temporary wildcard listeners before staging any IPv4 sockets.
+    for ipv6 in [true, false] {
+        let family = Vec.new<TcpPair>()
+        for pair in pairs {
+            let net = task.entries[pair.client].inet ?? { fail Error { message: "missing TCP socket" } }
+            if net.ipv6 == ipv6 { family.push(pair) }
+        }
+        restore_tcp_family(task, data, offsets, family, floor, ipv6)?
+    }
+    for f in task.entries {
+        let net = f.inet ?? { continue }
+        if !net.tcp { restore_inet_tuning(f.fd, net)? }
+    }
+}
+
+priv fn restore_tcp_family(task: TaskImage, data: [u8], offsets: Vec<u64>, pairs: Vec<TcpPair>, floor: i32, ipv6: bool)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let reuse = reuse_plan(task.entries, true)?
+    for f in task.entries {
+        let net = f.inet ?? { continue }
+        if net.tcp && net.ipv6 == ipv6 && net.peer_port == 0 && !reuse.later.contains(f.fd) { restore_inet(f, net)? }
+    }
+    let temporary = Map.new<u16, i32>()
+    defer {
+        for id in temporary.keys_view() { close(temporary.lookup(id) ?? -1) }
+    }
+    for pair in pairs {
+        if pair.waiting { continue }
+        let a = task.entries[pair.client]
+        let b = task.entries[pair.server]
+        let .Some(net) = b.inet else { fail Error { message: "missing TCP pair" } }
+        let fd = pair.listener
+        if fd < 0 {
+            let id = net.port
+            fd = temporary.lookup(id) ?? -1
+            if fd < 0 {
+                fd = bound_tcp(net, floor, false)?
+                temporary.insert(id, fd)
+                let _ = Linux.listen(fd, 1)?
+            }
+        }
+        let start = offsets[pair.client]
+        let other = offsets[pair.server]
+        restore_connection(a, b, data[start..start + a.bytes], data[other..other + b.bytes], fd, floor, pair.shared)?
+    }
+    for f in task.entries {
+        let net = f.inet ?? { continue }
+        if net.tcp && net.ipv6 == ipv6 && net.peer_port == 0 && !reuse.later.contains(f.fd) {
+            restore_inet_tuning(f.fd, net)?
+        }
+    }
+    restore_tcp_queues(task.entries, pairs, floor)?
+    for f in task.entries {
+        let net = f.inet ?? { continue }
+        if !net.tcp || net.ipv6 != ipv6 { continue }
+        if reuse.later.contains(f.fd) {
+            restore_inet(f, net)?
+            restore_inet_tuning(f.fd, net)?
+        }
+        listener_defer(f.fd, net)?
+    }
+    // Every socket bound to the same client port must have REUSEADDR
+    // until the last connection is in place. Restore and check the
+    // original option before any guest instruction can observe it.
+    for pair in pairs {
+        if !pair.shared { continue }
+        let client = task.entries[pair.client]
+        let net = client.inet ?? { fail Error { message: "missing shared TCP client" } }
+        if !net.reuse { let _ = Linux.set_sock_int(54, client.fd.to_i64(), 1, 2, [0], 4)? }
+        ensure((socket_setting(client.fd, 2)?[0] != 0) == net.reuse, "wrong restored TCP port reuse")?
+    }
+}
+
+test "TCP FIN and local read shutdown need consistent poll events" {
+    assert tcp_closure(1, 0)? == 0 && tcp_closure(1, 0x2000)? == 4
+    assert tcp_closure(4, 0)? == 1 && tcp_closure(5, 0x2010)? == 5
+    assert tcp_closure(8, 0x2000)? == 2
+    assert (try tcp_closure(1, 2)).is_err() && (try tcp_closure(1, 0x2008)).is_err()
+    assert (try tcp_closure(5, 0x2000)).is_err() && (try tcp_closure(4, 0x10)).is_err()
+    assert (try tcp_closure(8, 0)).is_err() && (try tcp_closure(6, 0x2010)).is_err()
+}

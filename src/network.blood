@@ -1,0 +1,117 @@
+namespace bvisor
+
+// A CRI relay switches into the pinned pod network before dropping
+// capabilities. The supervisor and guest never enter the CNI namespace.
+fn host_sockets(fd: i32, o: Options, pod: i32, capture: i32, index: u64, credit: u64, passt: Passt) needs { Linux, std.sys.Clock } fails { Error, std.os.Errno, std.Malformed } {
+    if !o.network_proxy.is_empty() || passt.fd >= 0 { packet_worker(fd, o, capture, passt)?; return }
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    if o.netgofer != "off" { let _ = Linux.prctl(15, c"rb-netgofer".as_ptr(), 0, 0, 0)? }
+    else if o.sandbox_network { let _ = Linux.prctl(15, c"rb-relay".as_ptr(), 0, 0, 0)? }
+    if pod >= 0 { let _ = Linux.setns(pod, 0x40000000)? }
+    let _ = Linux.prctl(38, 1, 0, 0, 0)?
+    let _ = Linux.caps([0x20080522, 0], [0, 0, 0, 0, 0, 0])?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let _ = Linux.dup(fd, 0)?
+    if capture >= 0 {
+        // Keep fd 1 available for the supervisor's TUN descriptor.
+        let _ = Linux.dup(capture, 2)?
+        close(1)
+        let _ = Linux.close_range(3, 0xffffffff, 0)?
+    } else { let _ = Linux.close_range(1, 0xffffffff, 0)? }
+    if index == 0 && !o.cni_ports.is_empty() {
+        ensure(pod >= 0, "port forwarding requires a CNI network")?
+        send_cni_ports(0, o.cni_ports)?
+    }
+    let role: Worker = if !o.sandbox_network { .Factory } else if o.qdisc.rate != 0 { .ShapedTransport } else { .Transport }
+    if o.netgofer != "off" {
+        let rules = Linux.landlock_new(444, [FILE_RIGHTS], 8, 0)?
+        let _ = Linux.landlock_enter(446, rules, 0)?
+        close(rules.to_i32())
+    }
+    confine_worker(role)?
+    send(0, "ready")?
+    if o.sandbox_network {
+        let extra = if index < 256 % o.network_queues { 1u64 } else { 0u64 }
+        transport(0, RelayPolicy { initial_pause: o.pause_network, loopback: o.host_loopback, delayed_ack: o.delayed_ack,
+            loopback_aliases: o.netgofer == "proxy-loopback",
+            flow_limit: 256 / o.network_queues + extra, credit_page: credit,
+            gro: o.gro, software_gso: o.software_gso,
+            checksums: o.checksums,
+            dns: o.cni_dns.clone(), services: o.cni_services.clone() }, o.qdisc,
+            if capture >= 0 { 2 } else { -1 }, !o.pcap_log.is_empty())?
+        return
+    }
+    let packet = std.bytes.Bytes.zeroed(12)
+    while Linux.recv(0, mut packet.slice_mut(0, 12), 0x20)? == 12 {
+        let family = std.bytes.load_u32_le(packet, 0)
+        let kind = std.bytes.load_u32_le(packet, 4)
+        let proto = std.bytes.load_u32_le(packet, 8)
+        if family == 1 || !socket_allowed(family.to_u64(), kind.to_u64(), proto.to_u64()) {
+            send(0, "97")?
+            continue
+        }
+        try {
+            let sock = Linux.socket(family.to_i32(), kind.to_i32() | CLOEXEC, proto.to_i32())?
+            defer close(sock)
+            send_fds(0, "ok", [sock])?
+        } catch { std.os.Errno { code } => send(0, "$code")? }
+    }
+}
+
+fn network_workers(o: Options, handle: str, mut ports: MappedPorts, capture: i32) -> Vec<Broker> needs { Linux, std.sys.Clock }
+    fails { std.os.Errno, Error, std.Malformed } {
+    ensure(o.cni_ports.is_empty() || (o.shim_cni && ports.bindings.is_empty()), "conflicting CNI port mappings")?
+    ensure(o.cni_dns.is_empty() || o.shim_cni, "private nameservers require CNI")?
+    ensure(o.cni_services.is_empty() || o.shim_cni, "private service endpoints require CNI")?
+    let pod = if o.shim_cni { pin_cni(o, handle)? } else { -1 }
+    defer close(pod)
+    let workers = Vec.new<Broker>()
+    if !o.host_network && !o.sandbox_network { return workers }
+    errdefer stop_network(workers)
+    let credit = shared_credit(o.qdisc, o.network_queues)?
+    errdefer { if credit != 0 { let _ = Linux.release_map(11, credit, 4096) ?? -1 } }
+    // All processors use the same pinned CNI namespace. Only queue
+    // zero installs published ports and donates them to the supervisor.
+    for index in 0..o.network_queues {
+        workers.push(new_relay(o, pod, mut ports, capture, index, credit)?)
+    }
+    if credit != 0 { let _ = Linux.release_map(11, credit, 4096)? }
+    workers
+}
+
+fn stop_network(workers: Vec<Broker>) needs { Linux } {
+    for worker in workers { stop_broker(worker); terminate(worker.passt) }
+}
+
+priv fn new_relay(o: Options, pod: i32, mut ports: MappedPorts, capture: i32, index: u64, credit: u64)
+    -> Broker needs { Linux, std.sys.Clock } fails { std.os.Errno, Error, std.Malformed } {
+    let sidecar = start_passt(o.passt)?
+    defer close(sidecar.fd)
+    errdefer terminate(sidecar.pid)
+    let pair = socket_pair()?
+    errdefer close(pair.0)
+    let pid = Linux.fork()?
+    if pid == 0 {
+        try { host_sockets(pair.1, o, pod, capture, index, credit, sidecar)? } catch {
+            Error { .. } | std.os.Errno { .. } | std.Malformed { .. } => worker_exit(1),
+        }
+        worker_exit(0)
+    }
+    close(pair.1)
+    errdefer terminate(pid)
+    if index == 0 && !o.cni_ports.is_empty() { ports = receive_cni_ports(pair.0, o.cni_ports)? }
+    ensure(readable(pair.0, 5000) && recv(pair.0)? == "ready", "network worker startup failed")?
+    Broker { pid, channel: pair.0, passt: sidecar.pid }
+}
+
+fn host_socket(channel: i32, r: Request) needs { Linux } fails { std.os.Errno, std.Malformed } {
+    let request = std.bytes.Bytes.new()
+    request.push_u32_le(r.a.to_u32())
+    request.push_u32_le(r.b.to_u32())
+    request.push_u32_le(r.c.to_u32())
+    let _ = Linux.send(channel, request, 0x4000)?
+    let res = receive_fds(channel, 16)?
+    defer close_all(res.fds)
+    if res.fds.len() == 1 { r.inject(res.fds[0], r.b.to_u32()) }
+    else { r.respond(0, (number(res.body) ?? 5).to_u32()) }
+}

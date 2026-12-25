@@ -1,0 +1,395 @@
+namespace bvisor
+
+// Read EROFS in the confined FUSE worker.
+// Every address below is relative to a pinned image descriptor.
+@derive(Copy)
+struct ErofsDevice {
+    fd: i32
+    start: u64
+    length: u64
+}
+
+struct Erofs {
+    base: u64 = 0
+    fd: i32
+    features: u32 = 0
+    codecs: ErofsCodecs = ErofsCodecs {}
+    packed: Option<ErofsInode> = .None
+    devices: Vec<ErofsDevice> = []
+    device_mask: u16 = 0
+    block: u64
+    bytes: u64
+    meta: u64
+    xattr_base: u64 = 0
+    prefixes: Vec<std.bytes.Bytes> = []
+    root: u64
+    seconds: u64
+    nanos: u64
+}
+
+struct ErofsInode {
+    nid: u64
+    mode: u32
+    size: u64
+    uid: u32
+    gid: u32
+    links: u32
+    seconds: u64
+    nanos: u64
+    data: u64
+    split: u64
+    tail: u64
+    attr_size: u64 = 0
+    chunk: u64 = 0
+    stride: u64 = 0
+    compressed: u16 = 0
+}
+
+fn erofs_require(ok: bool) fails { std.os.Errno } {
+    if !ok { fail std.os.Errno { code: 5 } }
+}
+
+// The superblock uses CRC32C seeded with all ones, with no final XOR.
+priv fn erofs_crc(buf: [u8]) -> u32 {
+    let crc = 0xffffffffu32
+    for b in buf {
+        crc = crc ^ b.to_u32()
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (if (crc & 1) == 0 { 0u32 } else { 0x82f63b78u32 })
+        }
+    }
+    crc
+}
+
+fn erofs_exact(fd: i32, offset: u64, mut dst: [u8]) needs { Linux } fails { std.os.Errno } {
+    let n = Linux.pread(fd, mut dst, offset.to_i64())?
+    erofs_require(n.to_u64() == dst.len())?
+}
+
+priv fn erofs_super(fd: i32, length: u64, mut sb: std.bytes.Bytes) -> Erofs fails { std.os.Errno } {
+    erofs_require(sb.len() >= 128 && std.bytes.load_u32_le(sb, 0) == 0xe0f5e1e2)?
+    let shift = sb.byte(12).to_u64()
+    let features = std.bytes.load_u32_le(sb, 80)
+    if shift < 9 || shift > 16 || sb.byte(13) != 0 || sb.byte(90) != 0 ||
+        (features & 0xffffff80) != 0 || (std.bytes.load_u32_le(sb, 8) & 40) != 0 {
+        fail std.os.Errno { code: 95 }
+    }
+    let block = 1u64 << shift
+    let end = if block > 1024 { block - 1024 } else { block }
+    let bytes = std.bytes.load_u32_le(sb, 36).to_u64() * block
+    let meta = std.bytes.load_u32_le(sb, 40).to_u64() * block
+    erofs_require(end <= sb.len() && bytes >= 1024 + end && bytes <= length && meta < bytes)?
+    if (std.bytes.load_u32_le(sb, 8) & 1) != 0 {
+        let expected = std.bytes.load_u32_le(sb, 4)
+        sb.put_u32_le(4, 0)
+        erofs_require(expected == erofs_crc(sb.view_range(0, end)))?
+    }
+    let codecs = if (features & 2) != 0 { erofs_codecs(sb.view_range(0, end), block)? } else { ErofsCodecs {} }
+    Erofs { fd, features, codecs, block, bytes, meta, root: std.bytes.load_u16_le(sb, 14).to_u64(),
+        xattr_base: std.bytes.load_u32_le(sb, 44).to_u64() * block,
+        seconds: std.bytes.load_u64_le(sb, 24), nanos: std.bytes.load_u32_le(sb, 32).to_u64() }
+}
+
+fn erofs_open(fd: i32, devices: Vec<i32>) -> Erofs needs { Linux } fails { std.os.Errno } {
+    let st = stat_words(fd)?
+    erofs_require(node_kind(st) == 0x8000 && st[6] >= 1536)?
+    let n = std.num.min(st[6] - 1024, 3072)
+    let sb = std.bytes.Bytes.zeroed(n)
+    erofs_exact(fd, 1024, mut sb.slice_mut(0, n))?
+    if sb.byte(12) > 12 && sb.byte(12) <= 16 {
+        let end = (1u64 << sb.byte(12).to_u64()) - 1024
+        erofs_require(end <= st[6] - 1024)?
+        sb.resize(end, 0)
+        erofs_exact(fd, 1024 + n, mut sb.slice_mut(n, end))?
+    }
+    let fs = erofs_super(fd, st[6], mut sb)?
+    if (fs.features & 8) != 0 { erofs_devices(mut fs, sb, st[6], devices)? }
+    else { erofs_require(devices.is_empty())? }
+    let root = erofs_inode(fs, fs.root)?
+    erofs_require((root.mode & 0xf000) == 0x4000)?
+    if (fs.features & 32) != 0 {
+        let nid = std.bytes.load_u64_le(sb, 96)
+        if nid != 0 {
+            let file = erofs_inode(fs, nid)?
+            erofs_require((file.mode & 0xf000) == 0x8000)?
+            fs.packed = .Some(file)
+        }
+    }
+    if (fs.features & 64) != 0 || sb.byte(91) != 0 { fs.prefixes = erofs_prefixes(fs, sb)? }
+    fs
+}
+
+// Use either appended data or a complete ordered set of staged files.
+// Never interpret the tags in the device table as host paths.
+priv fn erofs_devices(mut fs: Erofs, sb: [u8], length: u64, devices: Vec<i32>) needs { Linux } fails { std.os.Errno } {
+    let count = std.bytes.load_u16_le(sb, 86).to_u64()
+    let start = std.bytes.load_u16_le(sb, 88).to_u64() * 128
+    erofs_require(devices.is_empty() || devices.len() == count)?
+    if count == 0 { return }
+    erofs_require(count <= 1024 && start >= 1152 && start + count * 128 <= fs.bytes)?
+    let slots = std.bytes.Bytes.zeroed(count * 128)
+    erofs_exact(fs.fd, start, mut slots.slice_mut(0, count * 128))?
+    let mask = 1u64
+    while mask < count { mask = mask * 2 + 1 }
+    fs.device_mask = mask.to_u16()
+    for i in 0..count {
+        let pos = i * 128 + 64
+        let bytes = std.bytes.load_u32_le(slots, pos).to_u64() * fs.block
+        let base = std.bytes.load_u32_le(slots, pos + 4).to_u64() * fs.block
+        if devices.is_empty() {
+            erofs_require(bytes == 0 || (base >= fs.bytes && base + bytes <= length))?
+            fs.devices.push(ErofsDevice { fd: fs.fd, start: base, length: bytes })
+        } else {
+            let st = stat_words(devices[i])?
+            erofs_require(node_kind(st) == 0x8000 && st[6] >= bytes)?
+            fs.devices.push(ErofsDevice { fd: devices[i], start: 0, length: bytes })
+        }
+    }
+}
+
+fn erofs_position(fs: Erofs, nid: u64) -> u64 fails { std.os.Errno } {
+    // Divide before multiplying the caller-supplied 64-bit node number.
+    erofs_require(nid < (fs.bytes - fs.meta) / 32)?
+    let at = fs.meta + nid * 32
+    erofs_require(at >= 1152)?
+    at
+}
+
+priv fn erofs_decode(fs: Erofs, nid: u64, at: u64, b: [u8]) -> ErofsInode fails { std.os.Errno } {
+    erofs_require(b.len() >= 32)?
+    let format = std.bytes.load_u16_le(b, 0)
+    let ext = (format & 1) != 0
+    let inline_data = (format >> 1) == 2
+    let compressed = (format >> 1) == 1 || (format >> 1) == 3
+    let chunks = (format >> 1) == 4 && (fs.features & 4) != 0
+    if !inline_data && !chunks && !compressed && format > 1 { fail std.os.Errno { code: 95 } }
+    let width = if ext { 64u64 } else { 32u64 }
+    erofs_require(b.len() >= width)?
+    let xattrs = std.bytes.load_u16_le(b, 2).to_u64()
+    let mode = std.bytes.load_u16_le(b, 4).to_u32()
+    let kind = mode & 0xf000
+    if kind != 0x4000 && kind != 0x8000 && kind != 0xa000 { fail std.os.Errno { code: 2 } }
+    let size = if ext { std.bytes.load_u64_le(b, 8) } else { std.bytes.load_u32_le(b, 8).to_u64() }
+    let links = if ext { std.bytes.load_u32_le(b, 44) } else { std.bytes.load_u16_le(b, 6).to_u32() }
+    let uid = if ext { std.bytes.load_u32_le(b, 24) } else { std.bytes.load_u16_le(b, 24).to_u32() }
+    let gid = if ext { std.bytes.load_u32_le(b, 28) } else { std.bytes.load_u16_le(b, 26).to_u32() }
+    let seconds = if ext { std.bytes.load_u64_le(b, 32) } else { fs.seconds }
+    let nanos = if ext { std.bytes.load_u32_le(b, 40).to_u64() } else { fs.nanos }
+    erofs_require(size <= 0x7fffffffffffffff && nanos < 1000000000 && links > 0)?
+    if kind == 0x4000 { erofs_require(size >= 12)? }
+    if kind == 0xa000 { erofs_require(size > 0 && size < 4096)? }
+    let data = std.bytes.load_u32_le(b, 16).to_u64() * fs.block
+    let attr_size = if xattrs == 0 { 0u64 } else { 8 + 4 * xattrs }
+    let tail = at + width + attr_size
+    if compressed {
+        if kind != 0x8000 || fs.block > 4096 { fail std.os.Errno { code: 95 } }
+        let header = (tail + 7) & 0xfffffffffffffff8
+        erofs_require(size > 0 && header + 8 <= fs.bytes)?
+        return ErofsInode { nid, mode, size, uid, gid, links, seconds, nanos,
+            data: header, split: 0, tail, attr_size, compressed: format >> 1 }
+    }
+    if chunks {
+        let flags = std.bytes.load_u32_le(b, 16)
+        if kind != 0x8000 || flags > 63 { fail std.os.Errno { code: 95 } }
+        let chunk = fs.block << (flags & 31).to_u64()
+        let stride = if (flags & 32) == 0 { 4u64 } else { 8u64 }
+        let table = (tail + stride - 1) / stride * stride
+        let count = (size + chunk - 1) / chunk
+        erofs_require(table <= fs.bytes && count <= (fs.bytes - table) / stride)?
+        return ErofsInode { nid, mode, size, uid, gid, links, seconds, nanos, data: table, split: 0, tail, attr_size, chunk, stride }
+    }
+    erofs_require(size <= fs.bytes)?
+    let split = if inline_data { size - size % fs.block } else { size }
+    erofs_require(tail <= fs.bytes && (split == 0 || data + split <= fs.bytes))?
+    if inline_data {
+        erofs_require(split < size && tail % fs.block + (size - split) <= fs.block &&
+            tail + (size - split) <= fs.bytes)?
+    }
+    ErofsInode { nid, mode, size, uid, gid, links, seconds, nanos, data, split, tail, attr_size }
+}
+
+fn erofs_inode(fs: Erofs, nid: u64) -> ErofsInode needs { Linux } fails { std.os.Errno } {
+    let at = erofs_position(fs, nid)?
+    let n = std.num.min(fs.bytes - at, 64)
+    let b = std.bytes.Bytes.zeroed(n)
+    erofs_exact(fs.fd, at, mut b.slice_mut(0, n))?
+    erofs_decode(fs, nid, at, b)?
+}
+
+// READDIRPLUS requests usually walk a run of nearby inodes. Batch
+// their headers within one request. Validate every offset before the
+// cache lookup and pass only the current inode's bytes to the decoder.
+struct ErofsBatch {
+    start: u64 = 0
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn ErofsBatch.read(mut batch: ErofsBatch, fs: Erofs, nid: u64)
+    -> ErofsInode needs { Linux } fails { std.os.Errno } {
+    let at = erofs_position(fs, nid)?
+    let n = std.num.min(fs.bytes - at, 64)
+    if at < batch.start || at + n > batch.start + batch.data.len() {
+        let size = std.num.min(fs.bytes - at, 4096)
+        batch.data.resize(size, 0)
+        erofs_exact(fs.fd, at, mut batch.data.slice_mut(0, size))?
+        batch.start = at
+    }
+    let p = at - batch.start
+    erofs_decode(fs, nid, at, batch.data.view_range(p, p + n))?
+}
+
+test "EROFS inode batches bound the last compact and extended records" {
+    let fs = Erofs { fd: -1, block: 4096, bytes: 4096, meta: 0, root: 40, seconds: 0, nanos: 0 }
+    let batch = ErofsBatch { start: 4000, data: std.bytes.Bytes.zeroed(96) }
+    batch.data.put_u16_le(0, 1)
+    batch.data.put_u16_le(4, 0x81a4)
+    batch.data.put_u32_le(44, 1)
+    batch.data.put_u16_le(68, 0x8180)
+    batch.data.put_u16_le(70, 2)
+    provide { Linux } {
+        assert batch.read(fs, 125)?.mode == 0x81a4
+        assert batch.read(fs, 127)?.links == 2
+        batch.data.put_u16_le(64, 1)
+        assert (try batch.read(fs, 127)).is_err()
+        assert (try batch.read(fs, 128)).is_err()
+    }
+}
+
+// Read the short run of indexes for this request at once. Coalesce
+// adjacent physical chunks. A null address is an explicit zero range.
+priv fn erofs_chunks(fs: Erofs, node: ErofsInode, offset: u64, length: u64, start: u64, mut out: std.bytes.Bytes)
+    needs { Linux } fails { std.os.Errno } {
+    let first = offset / node.chunk
+    let count = (offset + length - 1) / node.chunk - first + 1
+    let n = count * node.stride
+    erofs_require(count <= 257)?
+    let table = std.bytes.Bytes.zeroed(n)
+    erofs_exact(fs.fd, node.data + first * node.stride, mut table.slice_mut(0, n))?
+    let span = 0u64
+    let source = fs.fd
+    let base = 0u64
+    let dst = start
+    let done = 0u64
+    for i in 0..count {
+        let entry = i * node.stride
+        let dev = if node.stride == 8 { std.bytes.load_u16_le(table, entry + 2) & fs.device_mask } else { 0u16 }
+        let block = std.bytes.load_u32_le(table, entry + node.stride - 4)
+        let skip = (offset + done) % node.chunk
+        let part = std.num.min(node.chunk - skip, length - done)
+        let hole = block == 0xffffffff
+        let pos = block.to_u64() * fs.block + skip
+        let fd = fs.fd
+        if !hole {
+            if dev == 0 { erofs_require(pos + part <= fs.bytes)? }
+            else {
+                erofs_require(dev.to_u64() <= fs.devices.len())?
+                let device = fs.devices[dev.to_u64() - 1]
+                erofs_require(pos + part <= device.length)?
+                fd = device.fd
+                pos = pos + device.start
+            }
+        }
+        if span != 0 && (hole || fd != source || pos != base + span) {
+            erofs_exact(source, base, mut out.slice_mut(dst, dst + span))?
+            span = 0
+        }
+        if !hole {
+            if span == 0 {
+                source = fd
+                base = pos
+                dst = start + done
+            }
+            span = span + part
+        }
+        done = done + part
+    }
+    if span > 0 { erofs_exact(source, base, mut out.slice_mut(dst, dst + span))? }
+}
+
+// A single read may cross from whole data blocks to an inline inode tail.
+// Fill the FUSE reply directly, keeping reads bounded by its request size.
+fn erofs_append(fs: Erofs, node: ErofsInode, offset: u64, count: u64, mut out: std.bytes.Bytes)
+    needs { Linux } fails { std.os.Errno } {
+    if offset >= node.size || count == 0 { return }
+    let n = std.num.min(count, node.size - offset)
+    erofs_require(n <= FUSE_SIZE && node.compressed == 0)?
+    let start = out.len()
+    out.resize(start + n, 0)
+    if node.chunk != 0 {
+        erofs_chunks(fs, node, offset, n, start, mut out)?
+        return
+    }
+    let whole = if offset < node.split { std.num.min(node.split - offset, n) } else { 0u64 }
+    if whole > 0 {
+        erofs_exact(fs.fd, node.data + offset, mut out.slice_mut(start, start + whole))?
+    }
+    if n > whole {
+        erofs_exact(fs.fd, node.tail + (offset + whole - node.split), mut out.slice_mut(start + whole, start + n))?
+    }
+}
+
+test "EROFS reads cannot coalesce adjacent offsets across files" {
+    provide { Linux } {
+        let image = Linux.memfd(c"image", 11)?
+        defer close(image)
+        let a = Linux.memfd(c"one", 11)?
+        defer close(a)
+        let b = Linux.memfd(c"two", 11)?
+        defer close(b)
+        let raw = std.bytes.Bytes.zeroed(4096)
+        raw.put_u16_le(1024 + 86, 2)
+        raw.put_u16_le(1024 + 88, 9)
+        raw.put_u32_le(1152 + 64, 2)
+        raw.put_u32_le(1280 + 64, 2)
+        // First device block 0, second device block 1, hole, first device block 1.
+        raw.put_u16_le(1538, 1)
+        raw.put_u16_le(1546, 2)
+        raw.put_u32_le(1548, 1)
+        raw.put_u32_le(1556, 0xffffffff)
+        raw.put_u16_le(1562, 1)
+        raw.put_u32_le(1564, 1)
+        write_all(image, raw)?
+        let data = std.bytes.Bytes.zeroed(1024)
+        data.set(511, 11)
+        data.set(512, 33)
+        write_all(a, data)?
+        data.set(512, 22)
+        write_all(b, data)?
+        let fs = Erofs { fd: image, block: 512, bytes: 4096, meta: 0, root: 36, seconds: 1, nanos: 0 }
+        let sb = raw.view_range(1024, 1152)
+        assert (try erofs_devices(mut fs, sb, 4096, [a])).is_err()
+        erofs_devices(mut fs, sb, 4096, [a, b])?
+        let node = ErofsInode { nid: 39, mode: 0x81a4, size: 2048, uid: 0, gid: 0, links: 1,
+            seconds: 1, nanos: 0, data: 1536, split: 0, tail: 0, chunk: 512, stride: 8 }
+        let out = std.bytes.Bytes.new()
+        erofs_append(fs, node, 511, 1026, mut out)?
+        assert out.len() == 1026 && out.byte(0) == 11 && out.byte(1) == 22
+        assert out.byte(513) == 0 && out.byte(1025) == 33
+        fs.devices[1].length = 512
+        assert (try erofs_append(fs, node, 512, 1, mut out)).is_err()
+    }
+}
+
+test "EROFS validates the superblock and bounds each inode extent" {
+    assert erofs_crc("123456789") == 0x1cf96d7c
+    let sb = std.bytes.Bytes.zeroed(3072)
+    sb.put_u32_le(0, 0xe0f5e1e2)
+    sb.set(12, 12)
+    sb.put_u32_le(36, 2)
+    let fs = erofs_super(-1, 8192, mut sb)?
+    assert (try erofs_super(-1, 8191, mut sb)).is_err()
+    assert (try erofs_position(fs, 0xffffffffffffffff)).is_err()
+    let b = std.bytes.Bytes.zeroed(32)
+    b.put_u16_le(0, 4)
+    b.put_u16_le(4, 0x81ed)
+    b.put_u16_le(6, 1)
+    b.put_u32_le(8, 4097)
+    b.put_u32_le(16, 1)
+    let n = erofs_decode(fs, 36, 1152, b)?
+    assert n.split == 4096 && n.tail == 1184
+    b.put_u32_le(16, 2)
+    assert (try erofs_decode(fs, 36, 1152, b)).is_err()
+    b.put_u32_le(16, 1)
+    b.put_u32_le(8, 8191)
+    assert (try erofs_decode(fs, 36, 1152, b)).is_err()
+}

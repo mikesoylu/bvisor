@@ -1,0 +1,398 @@
+namespace bvisor
+
+@derive(std.Json, Copy)
+struct Interest { target: i32, events: u32, data: u64, consumed: bool = false }
+
+const POLL_ONCE: u32 = 0x40000000
+const POLL_EDGE: u32 = 0x80000000
+const EPOLL_INTERESTS: u64 = 16384
+
+fn epoll_counts(entries: Vec<FileImage>) -> (u64, u64) fails { Error } {
+    let total = 0u64
+    let largest = 0u64
+    for f in entries {
+        let n = f.interests.len()
+        ensure(n < IMAGE_FILES && n <= EPOLL_INTERESTS - total, "too many epoll watches")?
+        largest = std.num.max(largest, n)
+        total = total + n
+    }
+    (total, largest)
+}
+
+fn Interest.disabled(w: Interest) -> bool {
+    (w.events & POLL_ONCE) != 0 && (w.events & 0x3fffffff) == 0
+}
+
+fn Interest.edge(w: Interest) -> bool {
+    (w.events & (POLL_EDGE | POLL_ONCE)) == POLL_EDGE
+}
+
+// Read to EOF. A single procfs read can end on a record boundary even
+// when more watches follow. Never treat a partial set as the whole set.
+fn descriptor_text(path: str) -> str needs { Linux } fails { Error, std.os.Errno } {
+    bounded_proc_lines(path, 131072)?
+}
+
+fn bounded_proc_lines(path: str, limit: u64) -> str needs { Linux } fails { Error, std.os.Errno } {
+    proc_records(path, limit, false)?
+}
+
+fn proc_records(path: str, limit: u64, empty: bool) -> str needs { Linux } fails { Error, std.os.Errno } {
+    let fd = open(path, 0, 0)?
+    defer close(fd)
+    let bytes = std.bytes.Bytes.zeroed(1024)
+    read_proc_records(fd, mut bytes, limit, empty)?
+}
+
+fn read_proc_records(fd: i32, mut bytes: std.bytes.Bytes, limit: u64, empty: bool) -> str needs { Linux } fails { Error, std.os.Errno } {
+    let pos = 0u64
+    loop {
+        if pos == bytes.len() {
+            ensure(pos < limit, "procfs metadata too large")?
+            bytes.resize(std.num.min(2 * pos, limit), 0)
+        }
+        let end = bytes.len()
+        let n = Linux.read(fd, mut bytes.slice_mut(pos, end))?
+        if n == 0 { break }
+        pos = pos + n.to_u64()
+    }
+    if pos == 0 && empty { return "" }
+    ensure(pos > 0 && bytes.view_range(pos - 1, pos)[0] == 10, "missing descriptor metadata")?
+    bytes.to_str_range(0, pos) ?? { fail Error { message: "invalid descriptor metadata" } }
+}
+
+fn parse_interest(line: str) -> Interest fails { Error } {
+    let fields = Vec.new<str>()
+    for part in line.replace(":", " ").split(" ") {
+        if !part.is_empty() { fields.push(part.clone()) }
+    }
+    ensure(fields.len() >= 6 && fields[0] == "tfd" && fields[2] == "events" && fields[4] == "data",
+        "invalid epoll watch")?
+    let events = image_number(fields[3])?
+    ensure(events <= 0xffffffff, "invalid epoll flags")?
+    Interest { target: id_number(fields[1])?, events: events.to_u32(), data: image_number(fields[5])? }
+}
+
+// A forked family can have several open descriptions at the same guest
+// number. fdinfo and KCMP_EPOLL_TFD traverse the same tree in order.
+// Count occurrences at that number while the whole family is stopped.
+fn capture_interests(mut f: FileImage, info: str, t: Task, owners: Map<i32, Task>, replacements: Vec<ForkReplacement>)
+    needs { Linux } fails { Error, std.os.Errno } {
+    if f.alias >= 0 { return }
+    let pid = t.pid.to_i64()
+    let offsets = Map.new<i32, u32>()
+    for line in info.lines() {
+        if !line.starts_with("tfd:") { continue }
+        let item = parse_interest(line)?
+        // The original target number may have been reused after close.
+        // Anonymous inodes can share dev/ino. KCMP_EPOLL_TFD compares the
+        // actual open file description with the registration in epoll.
+        let offset = offsets.lookup(item.target) ?? 0u32
+        let slot = [f.fd.to_u32(), item.target.to_u32(), offset]
+        offsets.insert(item.target, offset + 1)
+        ensure(f.interests.len() < IMAGE_FILES - 1 && original_number(replacements, item.target) == item.target,
+            "too many epoll watches or closed target")?
+        // A process may have closed the watched descriptor while
+        // another family member holds it at the registered number.
+        let owner = owners.lookup(item.target) ?? t
+        if Linux.compare_watch(312, owner.pid.to_i64(), pid, 7, item.target.to_i64(), slot)? != 0 {
+            let alternate = for op in replacements {
+                if op.fd != item.target { continue }
+                let child = owners.lookup(op.source) ?? { fail Error { message: "unknown epoll target owner" } }
+                if Linux.compare_watch(312, child.pid.to_i64(), pid, 7, op.fd.to_i64(), slot)? == 0 { break op.source }
+            } else { -1i32 }
+            ensure(alternate >= 3, "epoll target was closed or reused")?
+            item.target = alternate
+        }
+        f.interests.push(item)
+    }
+}
+
+fn validate_interests(f: FileImage, entries: Vec<FileImage>, numbers: Map<i32, u64>) fails { Error } {
+    if f.interests.is_empty() { return }
+    ensure(f.kind == "epoll" && f.alias < 0 && f.interests.len() < entries.len(),
+        "invalid checkpoint watch list")?
+    let seen = Set.new<i32>()
+    for item in f.interests {
+        ensure(!seen.contains(item.target) && (item.events & 0xc00027df) == item.events &&
+            (item.disabled() || (item.events & 0x18) == 0x18) &&
+            (!item.consumed || item.edge()),
+            "unsupported epoll watch mode or duplicate target")?
+        seen.insert(item.target)
+        let index = numbers.lookup(item.target) ?? { fail Error { message: "unknown epoll target" } }
+        let p = entries[index]
+        let found = stable_poll_target(p) || p.kind == "timerfd" || p.kind == "epoll" ||
+            (p.kind == "signalfd" && !item.consumed)
+        if p.kind == "epoll" && item.consumed {
+            ensure((item.events & 0x41) != 0, "invalid consumed nested epoll edge")?
+        }
+        if p.kind == "timerfd" && item.consumed {
+            let timer = poll_timer(entries, p) ?? { fail Error { message: "missing timerfd target" } }
+            ensure((item.events & 1) != 0 && timer.ticks > 0 && timer.interval == 0,
+                "invalid consumed timer edge")?
+        }
+        if p.kind == "eventfd" && item.consumed {
+            ensure(((item.events & 1) != 0 && p.counter > 0) ||
+                ((item.events & 4) != 0 && p.counter < 0xfffffffffffffffe),
+                "invalid consumed counter edge")?
+        }
+        ensure(found, "epoll target has no restorable event source")?
+    }
+}
+
+fn stable_poll_target(f: FileImage) -> bool {
+    f.kind == "pipe" || f.kind == "fifo" || f.kind == "socketpair" || f.kind == "inet" || f.kind == "route" ||
+        f.kind == "unix" || f.kind == "eventfd" || f.kind == "pty" || f.kind == "inotify" || f.kind == "pidfd" ||
+        f.kind == "mqueue"
+}
+
+fn poll_timer(entries: Vec<FileImage>, f: FileImage) -> Option<SavedTimer> {
+    if f.alias < 0 { return f.timer }
+    for source in entries {
+        if source.fd == f.alias && source.kind == "timerfd" { return source.timer }
+    }
+    .None
+}
+
+fn source_ready(t: Task, target: i32, events: u32) -> bool needs { Linux } fails { Error, std.os.Errno } {
+    let fd = Linux.get_task_fd(438, t.pidfd.to_i64(), target.to_i64(), 0)?.to_i32()
+    defer close(fd)
+    let check = [fd.to_u64() | ((events & 0x27df).to_u64() << 32)]
+    let _ = Linux.poll(mut check, 1, 0)?
+    ensure(((check[0] >> 48) & 0x20) == 0, "invalid epoll descriptor")?
+    (check[0] >> 48) != 0
+}
+
+// Polling the epoll file does not deliver events. An empty result
+// means all ready edges have already been delivered. A positive result
+// identifies an edge only if no other target can explain it. Never
+// sample a set that might poll a signalfd in the supervisor's context.
+fn capture_edge_state(mut task: TaskImage, t: Task, owners: Map<i32, Task>) needs { Linux } fails { Error, std.os.Errno } {
+    let sources = epoll_sources(task.entries)?
+    let primed = Set.new<i32>()
+    let idle = Set.new<i32>()
+    let timers = Map.new<i32, SavedTimer>()
+    let sets = Map.new<i32, i32>()
+    let sampled = Set.new<i32>()
+    for f in task.entries {
+        if f.kind == "epoll" { sets.insert(f.fd, if f.alias < 0 { f.fd } else { f.alias }) }
+        if f.kind == "pipe" || f.kind == "epoll" || f.kind == "inotify" { primed.insert(f.fd) }
+        if f.kind == "timerfd" && poll_timer(task.entries, f) is .Some(timer) { timers.insert(f.fd, timer) }
+    }
+    for f in mut task.entries {
+        let ready = Vec.new<u64>()
+        for i in 0..f.interests.len() {
+            let item = f.interests[i]
+            if !item.edge() && !item.disabled() { continue }
+            // validate_signal_edges checks the actual stopped guest
+            // queues after all workers, forks and timers are captured.
+            if sources.signals.contains(item.target) {
+                if !item.disabled() && sets.lookup(item.target) is .Some(child) {
+                    sampled.insert(child)
+                    idle.insert(child)
+                }
+                continue
+            }
+            // Restore can temporarily make these descriptors ready
+            // before any live watches exist, regardless of current state.
+            if item.disabled() && primed.contains(item.target) { continue }
+            if timers.lookup(item.target) is .Some(timer) {
+                if item.disabled() || timer.ticks == 0 || (item.events & 1) == 0 { continue }
+                ensure(timer.interval == 0, "ambiguous periodic timerfd edge")?
+                ready.push(i)
+            } else {
+                ensure(sources.stable.contains(item.target), "epoll state needs a stable event source")?
+                if sets.lookup(item.target) is .Some(child) { sampled.insert(child) }
+                let events = if item.disabled() { 0x2045u32 } else { item.events & 0x27df }
+                let active = source_ready(owners.lookup(item.target) ?? t, original_number(task.replacements, item.target), events)?
+                if item.disabled() {
+                    ensure(active, "cannot reproduce disabled epoll watch on an idle target")?
+                } else if active { ready.push(i) }
+            }
+        }
+        if ready.is_empty() { continue }
+        for item in f.interests {
+            if item.disabled() { continue }
+            if sets.lookup(item.target) is .Some(child) { sampled.insert(child) }
+            ensure(sources.stable.contains(item.target) || timers.lookup(item.target).is_some(),
+                "epoll readiness depends on a signal or an unstable nested set")?
+        }
+        let ep = original_number(task.replacements, f.fd)
+        if !source_ready(owners.lookup(f.fd) ?? t, ep, 1)? {
+            for i in ready { f.interests[i].consumed = true }
+            continue
+        }
+        ensure(ready.len() == 1, "ambiguous pending edges in an epoll set")?
+        for i in 0..f.interests.len() {
+            let item = f.interests[i]
+            if i == ready[0] || item.disabled() { continue }
+            // Recheck timers here. One could have expired since the
+            // saved tick sample and caused the epoll file to wake up.
+            let owner = owners.lookup(item.target) ?? t
+            ensure(!source_ready(owner, original_number(task.replacements, item.target), item.events)?,
+                "ambiguous pending edge in an epoll set")?
+        }
+    }
+    verify_nested_sources(task, t, owners, sets, timers, sources.signals, mut sampled, mut idle)?
+}
+
+// A watched epoll descriptor can have several numbers. Resolve aliases
+// before computing depth, including for cycle detection on image decode.
+fn epoll_order(entries: Vec<FileImage>) -> Vec<u64> fails { Error } {
+    let canonical = Map.new<i32, i32>()
+    let levels = Map.new<i32, u64>()
+    let order = Vec.new<u64>()
+    let count = 0u64
+    for f in entries {
+        if f.kind != "epoll" { continue }
+        canonical.insert(f.fd, if f.alias < 0 { f.fd } else { f.alias })
+        if f.alias < 0 { count = count + 1 }
+    }
+    for depth in 0..5 {
+        if order.len() == count { break }
+        for i in 0..entries.len() {
+            let f = entries[i]
+            if f.kind != "epoll" || f.alias >= 0 || levels.lookup(f.fd).is_some() { continue }
+            let ready = for item in f.interests {
+                let target = canonical.lookup(item.target) ?? { continue }
+                if (levels.lookup(target) ?? 5) >= depth { break false }
+            } else { true }
+            if ready { levels.insert(f.fd, depth); order.push(i) }
+        }
+    }
+    ensure(order.len() == count, "epoll cycle or excessive nesting")?
+    order
+}
+
+// Epoll keys include the guest number as well as the description. A
+// temporary fork slot keeps the description live until the child dup3.
+// Install at the original number inside the single-threaded loader,
+// retaining a pin even when the displaced descriptor is the set itself.
+fn install_interest(ep: i32, item: Interest, target: i32, consume: bool, mut record: std.bytes.Bytes)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let events = if item.disabled() { item.events | 0x2045 } else { item.events }
+    record.put_u32_le(0, events)
+    record.put_u64_le(4, item.data)
+    if target == item.target {
+        let _ = Linux.epoll_update(ep, 1, target, record)?
+    } else {
+        let keep = Linux.fcntl(target, 1030, 3)?
+        defer close(keep)
+        let _ = Linux.dup(item.target, target)?
+        let _ = Linux.epoll_update(if ep == target { keep } else { ep }, 1, target, record)?
+        let _ = Linux.dup(keep, target)?
+    }
+    if consume {
+        let n = Linux.epoll_sample(232, ep.to_i64(), mut record.slice_mut(0, 12), 1, 0)?
+        ensure(n == 1 && std.bytes.load_u64_le(record, 4) == item.data, "epoll state replay failed")?
+    }
+}
+
+fn restore_interests(task: TaskImage, pipes: Map<i32, i32>, data: [u8]) needs { Linux } fails { Error, std.os.Errno } {
+    // Every target, including duplicates and higher numbered descriptors,
+    // has already been installed. epoll_event is packed on x86-64.
+    let record = std.bytes.Bytes.zeroed(12)
+    let order = epoll_order(task.entries)?
+    let notifications = restore_watches(task, order, mut record)?
+    // A newly created anonymous pipe is writable. For a reader, insert
+    // one temporary byte and take it back before loading any saved bytes.
+    // No live watch, guest thread or external peer can see this event.
+    if !pipes.is_empty() {
+        for i in order {
+            for item in task.entries[i].interests {
+                if !item.disabled() { continue }
+                let writer = pipes.lookup(item.target) ?? { continue }
+                if writer >= 0 { ensure(Linux.write(writer, [1])? == 1, "failed to prime pipe watch")? }
+                install_interest(task.entries[i].fd, item, original_number(task.replacements, item.target), true, mut record)?
+                if writer >= 0 {
+                    let byte: [u8; 1] = [0]
+                    ensure(Linux.read(item.target, mut byte)? == 1 && byte[0] == 1, "failed to drain pipe watch")?
+                }
+            }
+        }
+    }
+    finish_pipes(task.entries, pipes, data)?
+    let nested = Set.new<i32>()
+    for f in task.entries { if f.kind == "epoll" { nested.insert(f.fd) } }
+    restore_disabled_sets(task, order, nested, mut record)?
+    let signals = restore_disabled_signals(task, order, mut record)?
+    // A disabled one-shot may refer to a timer whose ticks have since
+    // been drained. Reproduce it before any live registration exists.
+    // timerfd_settime clears the temporary tick before guest execution.
+    let timers = Set.new<i32>()
+    for f in task.entries { if f.kind == "timerfd" { timers.insert(f.fd) } }
+    if !timers.is_empty() {
+        for i in order {
+            for item in task.entries[i].interests {
+                if !item.disabled() || !timers.contains(item.target) { continue }
+                seed_ticks(item.target, 1)?
+                install_interest(task.entries[i].fd, item, original_number(task.replacements, item.target), true, mut record)?
+                let _ = Linux.timer_set(item.target, 0, [0, 0, 0, 0], 0)?
+            }
+        }
+        for f in task.entries {
+            if f.timer is .Some(t) && t.ticks != 0 { program_timer(f.fd, t)? }
+        }
+    }
+    for i in order {
+        let f = task.entries[i]
+        // First reproduce registrations whose event has already been
+        // delivered. Consume one event on the new set only, before
+        // adding other live targets or any enclosing epoll set.
+        for first in [true, false] {
+            for item in f.interests {
+                if first != (item.consumed || item.disabled()) { continue }
+                if item.disabled() && (timers.contains(item.target) || pipes.contains(item.target) ||
+                    nested.contains(item.target) || signals.contains(item.target) ||
+                    notifications.contains(item.target)) { continue }
+                install_interest(f.fd, item, original_number(task.replacements, item.target), first, mut record)?
+            }
+        }
+    }
+    // A timer with no saved ticks can expire while replaying a consumed
+    // edge on another target. Arm it only once all sets have been rebuilt.
+    // An elapsed absolute deadline then wakes every live enclosing set.
+    for f in task.entries {
+        if f.timer is .Some(t) && t.ticks == 0 { program_timer(f.fd, t)? }
+    }
+}
+
+// A disabled one-shot may target an empty epoll set. Add a temporary
+// ready counter to the inner set, consume the outer event, then remove
+// the counter. All ordinary registrations are installed later. Even a
+// target with signalfd watches is still empty at this stage.
+priv fn restore_disabled_sets(task: TaskImage, order: Vec<u64>, sets: Set<i32>, mut record: std.bytes.Bytes)
+    needs { Linux } fails { Error, std.os.Errno } {
+    for i in order {
+        for item in task.entries[i].interests {
+            if !item.disabled() || !sets.contains(item.target) { continue }
+            let tmp = Linux.event(1, CLOEXEC | 0x800)?
+            defer close(tmp)
+            record.put_u32_le(0, 1)
+            record.put_u64_le(4, 0)
+            let _ = Linux.epoll_update(item.target, 1, tmp, record)?
+            install_interest(task.entries[i].fd, item, original_number(task.replacements, item.target), true, mut record)?
+            let _ = Linux.epoll_update(item.target, 2, tmp, record)?
+        }
+    }
+}
+
+fn restore_poll_file(f: FileImage) needs { Linux } fails { Error, std.os.Errno } {
+    let flags = CLOEXEC | (f.flags & 0x800).to_i32()
+    let fd = match f.kind {
+        "epoll" => Linux.epoll_new(CLOEXEC)?,
+        "inotify" => Linux.inotify_new(294, flags.to_i64())?.to_i32(),
+        "signalfd" => Linux.signalfd(-1, [f.counter, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], flags)?,
+        "timerfd" => blank_timer(f, flags)?,
+        _ => fail Error { message: "unknown poll descriptor" },
+    }
+    defer { if fd != f.fd { close(fd) } }
+    let _ = Linux.fcntl(fd, 4, flags & 0x800)?
+    install_descriptor(fd, f.fd)?
+}
+
+test "epoll records retain full width tags and handle padded proc fields" {
+    let w = parse_interest("tfd:    12 events:    2019 data: cafebabedeadc0de  pos:0 ino:416 sdev:10")?
+    assert w.target == 12 && w.events == 0x2019 && w.data == 0xcafebabedeadc0de
+    assert (try parse_interest("tfd: 1 events: 100000000 data: 1")).is_err()
+}

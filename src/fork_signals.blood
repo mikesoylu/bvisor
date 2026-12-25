@@ -1,0 +1,195 @@
+namespace bvisor
+
+// A fork copies the calling thread's stack registration and the
+// current signal table. A later registration is private to that process.
+// Keep a bounded snapshot only for direct kernel fork events. An exec,
+// an unsupported registration or a missing event invalidates the copy.
+struct ChildSignals {
+    caught: Map<u32, SavedAction> = Map.new<u32, SavedAction>()
+    stack: Option<SignalStack> = .None
+    invalid: bool = false
+}
+
+struct ForkLog {
+    init: i32 = 0
+    leader: ThreadLog = ThreadLog {}
+    threads: Map<i32, ThreadLog> = Map.new<i32, ThreadLog>()
+    children: Map<i32, ChildSignals> = Map.new<i32, ChildSignals>()
+}
+
+@derive(std.Json)
+struct ForkSignals {
+    ignored: u64
+    handlers: Vec<SavedAction>
+    stack: Option<SignalStack> = .None
+}
+
+fn ForkLog.inherit(mut log: ForkLog, parent: i32, child: i32) needs { Linux } {
+    if log.init == 0 || log.children.len() >= 128 { return }
+    if parent == log.init {
+        if log.leader.unknown_stack || log.leader.maps < 0 || !live_space(log.leader.maps) { return }
+        log.children.insert(child, ChildSignals { caught: log.leader.caught.clone(), stack: log.leader.stack })
+    } else if log.children.get_view(parent) is .Some(previous) {
+        let copy = previous.to_owned()
+        log.children.insert(child, copy)
+    }
+}
+
+fn observe_child_signal(mut child: ChildSignals, r: Request) needs { Linux } {
+    if r.nr == 218 { child.invalid = true; return }
+    if r.nr == 131 {
+        if r.a != 0 { child.stack = read_signal_stack(r) ?? { child.invalid = true; return } }
+        return
+    }
+    let sig = (r.a & 0xffffffff).to_u32()
+    if r.nr != 13 || r.b == 0 || r.d != 8 || !user_signal(sig) { return }
+    let _ = child.caught.remove(sig)
+    let value = read_action(r, sig) ?? { return }
+    if value is .Some(saved) { child.caught.insert(sig, saved) }
+}
+
+fn same_action(old: Option<SavedAction>, action: SavedAction) -> bool {
+    let .Some(a) = old else { return false }
+    a.number == action.number && a.flags == action.flags && a.mask == action.mask &&
+        a.handler == action.handler && a.restorer == action.restorer
+}
+
+priv fn same_stack(a: Option<SignalStack>, b: Option<SignalStack>) -> bool {
+    let .Some(first) = a else { return b.is_none() }
+    let .Some(second) = b else { return false }
+    first.base == second.base && first.size == second.size && first.flags == second.flags
+}
+
+priv fn same_dispositions(task: TaskImage, child: ForkSignals) -> bool {
+    if task.ignored != child.ignored || !same_stack(task.signal_stack, child.stack) ||
+        task.handlers.len() != child.handlers.len() { return false }
+    for i in 0..task.handlers.len() {
+        if !same_action(.Some(task.handlers[i]), child.handlers[i]) { return false }
+    }
+    true
+}
+
+fn fork_signal_state(task: TaskImage) -> bool {
+    if !task.handlers.is_empty() || task.signal_stack.is_some() { return true }
+    for child in task.forks { if child.signals.is_some() { return true } }
+    false
+}
+
+fn check_child_reaping(actions: Vec<SavedAction>, ignored: u64) fails { Error } {
+    ensure((ignored & action_bit(17)) == 0, "fork checkpoint needs default SIGCHLD")?
+    for a in actions { ensure(a.number != 17, "fork checkpoint needs default SIGCHLD")? }
+}
+
+fn validate_fork_signals(task: TaskImage, child: SavedFork, regions: Vec<Region>, rsp: u64) fails { Error } {
+    let .Some(value) = child.signals else {
+        validate_signal_stack(task.signal_stack, regions, rsp)?
+        return
+    }
+    ensure(!same_dispositions(task, value), "redundant fork signal table")?
+    check_child_reaping(value.handlers, value.ignored)?
+    validate_actions(value.handlers, value.ignored, regions)?
+    validate_signal_stack(value.stack, regions, rsp)?
+}
+
+fn capture_fork_signals(task: TaskImage, log: ForkLog, pid: i32, status: str) -> Option<ForkSignals> fails { Error } {
+    let ignored = image_number(descriptor_info(status, "SigIgn:")?)?
+    let caught = image_number(descriptor_info(status, "SigCgt:")?)?
+    let value = ForkSignals { ignored, handlers: [] }
+    if log.init == 0 {
+        // Without a fork event, only use actions with a single possible
+        // value and a matching caught bit. Procfs cannot identify a stack.
+        ensure(!log.leader.had_stack && (log.leader.ambiguous & caught) == 0,
+            "use ptrace for changing fork handlers or alternate stacks")?
+        let mask = 0u64
+        for a in task.handlers {
+            let bit = action_bit(a.number)
+            if (caught & bit) != 0 { mask = mask | bit; value.handlers.push(a) }
+        }
+        ensure(mask == caught, "unobserved child signal handler")?
+    } else {
+        let data = log.children.get_view(pid) ?? { fail Error { message: "untracked child signal table" } }
+        ensure(!data.invalid, "unobserved child signal state")?
+        value.stack = data.stack
+        for bit in 0..64 {
+            if (caught & (1u64 << bit)) == 0 { continue }
+            let sig = bit.to_u32() + 1
+            let a = data.caught.lookup(sig) ?? { fail Error { message: "unknown fork action for signal $sig" } }
+            value.handlers.push(a)
+        }
+    }
+    if same_dispositions(task, value) { .None } else { .Some(value) }
+}
+
+fn fork_ignored(child: SavedFork, inherited: u64) -> u64 {
+    if child.signals is .Some(value) { value.ignored } else { inherited }
+}
+
+fn resume_fork_signals(mut log: ForkLog, task: TaskImage, children: Vec<i32>) fails { Error } {
+    ensure(task.forks.len() == children.len(), "missing restored fork signal tables")?
+    for i in 0..children.len() {
+        if log.init == 0 {
+            if task.forks[i].signals is .Some(table) {
+                if table.stack.is_some() { log.leader.had_stack = true }
+                for a in table.handlers {
+                    if !same_action(log.leader.caught.lookup(a.number), a) {
+                        log.leader.ambiguous = log.leader.ambiguous | action_bit(a.number)
+                    }
+                }
+            }
+            continue
+        }
+        let state = ChildSignals {}
+        if task.forks[i].signals is .Some(table) {
+            state.stack = table.stack
+            for a in table.handlers { state.caught.insert(a.number, a) }
+        } else {
+            state.caught = log.leader.caught.clone()
+            state.stack = task.signal_stack
+        }
+        log.children.insert(children[i], state)
+    }
+}
+
+// Every process inherits init's table. A parent finishes creating its
+// descendants before executing its own delta, even in nested trees.
+fn fork_signal_ops(task: TaskImage, child: SavedFork) -> Vec<Registration> {
+    let ops = Vec.new<Registration>()
+    let .Some(table) = child.signals else { return ops }
+    if !same_stack(task.signal_stack, table.stack) {
+        if table.stack is .Some(s) { ops.push(Registration { call: 131, first: s.base, second: s.flags.to_u64(), third: s.size }) }
+        else { ops.push(Registration { call: 131, second: 2 }) }
+    }
+    let changes = task.ignored ^ table.ignored
+    for a in task.handlers { changes = changes | action_bit(a.number) }
+    for a in table.handlers {
+        let bit = action_bit(a.number)
+        changes = changes & (0xffffffffffffffff ^ bit)
+        let old = for before in task.handlers {
+            if before.number == a.number { break Option.Some(before) }
+        } else { Option<SavedAction>.None }
+        if !same_action(old, a) { ops.push(handler_registration(a)) }
+    }
+    for bit in 0..64 {
+        if (changes & (1u64 << bit)) == 0 { continue }
+        ops.push(Registration { call: 13, arg: bit + 1, fourth: 8, first: (table.ignored >> bit) & 1 })
+    }
+    ops
+}
+
+test "fork signal setup replaces inherited dispositions and disables the alternate stack" {
+    let action = SavedAction { number: 10, handler: 65536, flags: 0x4000000, restorer: 65539, mask: 0 }
+    let task = TaskImage { cwd: "/", umask: 0, ignored: action_bit(12), handlers: [action],
+        signal_stack: .Some(SignalStack { base: 131072, size: 32768 }) }
+    let w = SavedWorker { tid: 2, name: [], tls: 65536, blocked: 0, state: ThreadState {} }
+    let child = SavedFork { process: w }
+    assert fork_signal_ops(task, child).is_empty()
+    child.signals = .Some(ForkSignals { ignored: action_bit(10), handlers: [] })
+    let changed = fork_signal_ops(task, child)
+    assert changed.len() == 3 && changed[0].call == 131 && changed[0].second == 2
+    assert changed[1].call == 13 && changed[1].arg == 10 && changed[1].first == 1
+    assert changed[2].call == 13 && changed[2].arg == 12 && changed[2].first == 0
+    action.mask = action_bit(15)
+    child.signals = .Some(ForkSignals { ignored: task.ignored, handlers: [action], stack: task.signal_stack })
+    let replaced = fork_signal_ops(task, child)
+    assert replaced.len() == 1 && replaced[0].call == 13 && replaced[0].last == action.mask
+}

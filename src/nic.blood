@@ -1,0 +1,205 @@
+namespace bvisor
+
+// Guest link is point to point. The host worker receives IPv4 and IPv6 packets
+// over the TUN descriptor and uses ordinary connected TCP and UDP sockets.
+// It never opens a raw IP socket or changes the host's routing table.
+const GUEST_IP: u32 = 0xc0000202
+const GATEWAY: u32 = 0xc0000201
+const LINK_PREFIX: u64 = 0x20010db800000000
+
+fn interface_request() -> std.bytes.Bytes {
+    let req = std.bytes.Bytes.zeroed(40)
+    req.copy_from_slice(0, "eth0", 0, 4)
+    req
+}
+
+fn netlink_change(m: [u8]) needs { Linux } fails { std.os.Errno, Error } {
+    let fd = Linux.socket(16, 3 | CLOEXEC, 0)?
+    defer close(fd)
+    let addr = std.bytes.Bytes.zeroed(12)
+    addr.put_u16_le(0, 16)
+    let _ = Linux.connect(fd, addr, 12)?
+    let _ = Linux.send(fd, m, 0)?
+    let out = std.bytes.Bytes.zeroed(512)
+    let n = Linux.recv(fd, mut out.slice_mut(0, 512), 0)?
+    ensure(n >= 20 && std.bytes.load_u16_le(out, 4) == 2 && std.bytes.load_u32_le(out, 16) == 0, "failed sandbox network configuration")?
+}
+
+fn link_route(index: u32, family: u8) needs { Linux } fails { std.os.Errno, Error } {
+    let m = std.bytes.Bytes.zeroed(36)
+    m.put_u32_le(0, 36)
+    m.put_u16_le(4, 24) // RTM_NEWROUTE
+    m.put_u16_le(6, 0x605)
+    m.put_u32_le(8, 1)
+    m.set(16, family)
+    m.set(20, 254)
+    m.set(21, 4)
+    m.set(22, 253)
+    m.set(23, 1)
+    m.put_u16_le(28, 8)
+    m.put_u16_le(30, 4) // RTA_OIF
+    m.put_u32_le(32, index)
+    netlink_change(m)?
+}
+
+fn ipv6_link(index: u32) needs { Linux } fails { std.os.Errno, Error } {
+    if proc_text("/proc/sys/net/ipv6/conf/eth0/disable_ipv6").trim() != "0" { return }
+    let m = std.bytes.Bytes.zeroed(44)
+    m.put_u32_le(0, 44)
+    m.put_u16_le(4, 20) // RTM_NEWADDR
+    m.put_u16_le(6, 0x605)
+    m.put_u32_le(8, 1)
+    m.set(16, 10)
+    m.set(17, 64)
+    m.set(18, 2) // IFA_F_NODAD on a private point-to-point link
+    m.put_u32_le(20, index)
+    m.put_u16_le(24, 20)
+    m.put_u16_le(26, 1)
+    m.put_u64_be(28, LINK_PREFIX)
+    m.put_u64_be(36, 2)
+    netlink_change(m)?
+    link_route(index, 10)?
+}
+
+priv fn open_queue(mode: LinkChecksums, multi: bool) -> i32 needs { Linux } fails { std.os.Errno } {
+    let tun = open("/dev/net/tun", 2, 0)?
+    errdefer close(tun)
+    let req = interface_request()
+    let flags = if mode.size() != 0 { 0x5001u16 } else { 0x1001u16 } // IFF_TUN | IFF_NO_PI [| IFF_VNET_HDR]
+    req.put_u16_le(16, if multi { flags | 0x100 } else { flags }) // IFF_MULTI_QUEUE
+    let _ = Linux.ioctl(tun, 0x400454ca, mut req.slice_mut(0, 40))?
+    if mode.size() != 0 {
+        let size = std.bytes.Bytes.zeroed(4)
+        size.put_u32_le(0, VNET_BYTES.to_u32())
+        let _ = Linux.ioctl(tun, 0x400454d8, mut size.slice_mut(0, 4))? // TUNSETVNETHDRSZ
+        // TUN_F_CSUM plus TUN_F_TSO4 and TUN_F_TSO6 when requested.
+        let features = if mode.gso { 7i32 } else if mode.tx { 1i32 } else { 0i32 }
+        let _ = Linux.ioctl_arg(tun, 0x400454d0, features)?
+    }
+    tun
+}
+
+// Attach every queue to the same, still-down private eth0 before
+// assigning addresses. Its queue count stays fixed while guests run.
+priv fn activate_link(passt: bool) needs { Linux } fails { std.os.Errno, Error } {
+    let sock = Linux.socket(2, 2 | CLOEXEC, 0)?
+    defer close(sock)
+    let req = interface_request()
+    req.put_u16_le(16, 2)
+    req.put_u32_be(20, GUEST_IP)
+    let _ = Linux.ioctl(sock, 0x8916, mut req.slice_mut(0, 40))?
+    req.put_u32_be(20, 0xffffff00)
+    let _ = Linux.ioctl(sock, 0x891c, mut req.slice_mut(0, 40))?
+    req.put_u32_le(16, (if passt { PASST_MTU } else { LINK_MTU }).to_u32())
+    let _ = Linux.ioctl(sock, 0x8922, mut req.slice_mut(0, 40))?
+    let _ = Linux.ioctl(sock, 0x8913, mut req.slice_mut(0, 40))?
+    req.put_u16_le(16, std.bytes.load_u16_le(req, 16) | 1)
+    let _ = Linux.ioctl(sock, 0x8914, mut req.slice_mut(0, 40))?
+    let _ = Linux.ioctl(sock, 0x8933, mut req.slice_mut(0, 40))?
+    let index = std.bytes.load_u32_le(req, 16)
+    link_route(index, 2)?
+    if !passt { ipv6_link(index)? }
+}
+
+// Only called in a fresh private network namespace after installing
+// eth0. Keep 127.0.0.1 on lo, and let the relay reach explicitly
+// requested IPv4 loopback aliases, including embedded DNS servers.
+fn route_loopback_aliases() needs { Linux } fails { std.os.Errno } {
+    let sock = Linux.socket(2, 2 | CLOEXEC, 0)?
+    defer close(sock)
+    let req = std.bytes.Bytes.zeroed(40)
+    req.copy_from_slice(0, "lo", 0, 2)
+    req.put_u16_le(16, 2)
+    req.put_u32_be(20, 0xffffffff)
+    let _ = Linux.ioctl(sock, 0x891c, mut req.slice_mut(0, 40))?
+    write_file("/proc/sys/net/ipv4/conf/eth0/route_localnet", "1")?
+}
+
+// No implicit routes to the host loopback, local services, private
+// subnets, multicast or link-local endpoints. An explicit loopback mapping
+// translates only the virtual gateway. This is not a general egress ACL.
+fn upstream(ip: u32, loop_enabled: bool) -> u32 {
+    if ip == GATEWAY && loop_enabled { return 0x7f000001 }
+    let a = ip >> 24
+    let b = (ip >> 16) & 255
+    if a == 0 || a == 10 || a == 127 || a >= 224 { return 0 }
+    if a == 100 && b >= 64 && b <= 127 { return 0 }
+    if a == 169 && b == 254 { return 0 }
+    if a == 172 && b >= 16 && b <= 31 { return 0 }
+    if a == 192 && (b == 0 || b == 168) { return 0 }
+    if a == 198 && (b == 18 || b == 19) { return 0 }
+    if (ip >> 8) == 0xc63364 || (ip >> 8) == 0xcb0071 { return 0 }
+    ip
+}
+
+fn configure_nic(workers: Vec<Broker>, mode: LinkChecksums) needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
+    for worker in workers {
+        let tun = open_queue(mode, workers.len() > 1)?
+        defer close(tun)
+        send_fds(worker.channel, "link", [tun])?
+        ensure(readable(worker.channel, 5000) && recv(worker.channel)? == "up", "sandbox link failed to start")?
+    }
+    activate_link(workers.len() == 1 && workers[0].passt > 0)?
+}
+
+test "IPv4 link destination policy" {
+    assert upstream(0x7f000001, true) == 0
+    assert upstream(GATEWAY, false) == 0
+    assert upstream(GATEWAY, true) == 0x7f000001
+    assert upstream(0xa9fe0001, true) == 0
+    assert upstream(0x0a010203, true) == 0
+    assert upstream(0x08080808, false) == 0x08080808
+}
+
+// Restrict IPv6 to global unicast. Block translation, transition and
+// documentation ranges. Only the explicit gateway alias maps to ::1.
+fn global_v6(high: u64) -> bool {
+    if high >> 61 != 1 { return false }
+    if high >> 48 == 0x2002 || high >> 32 == 0x20010db8 { return false }
+    if high >> 41 == 0x100080 || high >> 44 == 0x3fff0 { return false }
+    true
+}
+
+fn upstream_address(k: Tuple, policy: RelayPolicy) -> std.bytes.Bytes {
+    if k.v6 {
+        let alias_enabled = k.high == LINK_PREFIX && k.low == 1 && policy.loopback
+        if !alias_enabled && !global_v6(k.high) && !policy.private_destination(k) { return std.bytes.Bytes.new() }
+        let addr = std.bytes.Bytes.zeroed(28)
+        addr.put_u16_le(0, 10)
+        addr.put_u16_be(2, k.remote)
+        addr.put_u64_be(8, if alias_enabled { 0 } else { k.high })
+        addr.put_u64_be(16, k.low)
+        return addr
+    }
+    let ip = upstream(k.ip, policy.loopback)
+    if policy.loopback_aliases && k.ip > 0x7f000001 && k.ip < 0x7fffffff { ip = k.ip }
+    if ip == 0 && policy.private_destination(k) { ip = k.ip }
+    if ip == 0 { return std.bytes.Bytes.new() }
+    let addr = std.bytes.Bytes.zeroed(16)
+    addr.put_u16_le(0, 2)
+    addr.put_u16_be(2, k.remote)
+    addr.put_u32_be(4, ip)
+    addr
+}
+
+test "netgofer loopback aliases exclude guest localhost and broadcast" {
+    let policy = RelayPolicy { loopback_aliases: true }
+    let k = Tuple { ip: 0x7f00000b, protocol: 17, local: 4040, remote: 53 }
+    assert upstream_address(k, RelayPolicy {}).is_empty()
+    assert std.bytes.load_u32_be(upstream_address(k, policy), 4) == k.ip
+    for ip in [0x7f000000u32, 0x7f000001, 0x7fffffff, 0xa9fe0001, GATEWAY, 0x0a000001] {
+        k.ip = ip
+        assert upstream_address(k, policy).is_empty()
+    }
+}
+
+test "IPv6 destination policy and explicit gateway" {
+    let k = Tuple { v6: true, high: LINK_PREFIX, low: 1, protocol: 6, local: 12, remote: 80 }
+    assert upstream_address(k, RelayPolicy {}).is_empty()
+    let address = upstream_address(k, RelayPolicy { loopback: true })
+    assert address.len() == 28 && std.bytes.load_u64_be(address, 8) == 0 && std.bytes.load_u64_be(address, 16) == 1
+    for prefix in [0u64, 0xfe80000000000000u64, 0xfc00000000000000u64, 0x2002000000000000u64, 0x2001000000000000u64] {
+        assert !global_v6(prefix)
+    }
+    assert global_v6(0x2606000000000000)
+}

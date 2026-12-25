@@ -1,0 +1,91 @@
+namespace bvisor
+
+// Polling an epoll file rechecks its ready list recursively. A signalfd
+// would observe the supervisor's signal queues. An idle timer can be
+// checked again after sampling the enclosing sets. A readable timer
+// must have no future expirations that could raise a second edge.
+struct EpollSources {
+    stable: Set<i32>
+    signals: Map<i32, u64>
+    watched: u64
+}
+
+fn epoll_sources(entries: Vec<FileImage>) -> EpollSources fails { Error } {
+    let stable = Set.new<i32>()
+    let sets = Set.new<i32>()
+    let signals = Map.new<i32, u64>()
+    let watched = 0u64
+    for f in entries {
+        if f.kind == "signalfd" { signals.insert(f.fd, f.counter) }
+        if stable_poll_target(f) { stable.insert(f.fd) }
+        if f.kind == "timerfd" && poll_timer(entries, f) is .Some(t) {
+            if t.ticks == 0 || (t.interval == 0 && t.remaining == 0 && (t.deadline ?? 0) == 0) {
+                stable.insert(f.fd)
+            }
+        }
+        if f.kind == "epoll" { sets.insert(f.fd) }
+    }
+    for i in epoll_order(entries)? {
+        let safe = true
+        let guarded = false
+        let mask = 0u64
+        for item in entries[i].interests {
+            if item.disabled() || stable.contains(item.target) { continue }
+            if signals.lookup(item.target) is .Some(bits) {
+                ensure(!item.consumed, "consumed edge depends on a signal")?
+                guarded = true
+                mask = mask | bits
+                if item.edge() { watched = watched | bits }
+                continue
+            }
+            ensure(!item.edge() || !sets.contains(item.target), "edge depends on an unstable timer in a nested set")?
+            safe = false
+        }
+        if safe {
+            let fd = entries[i].fd
+            if guarded { signals.insert(fd, mask) } else { stable.insert(fd) }
+            for f in entries {
+                if f.kind != "epoll" || f.alias != fd { continue }
+                if guarded { signals.insert(f.fd, mask) } else { stable.insert(f.fd) }
+            }
+        }
+    }
+    EpollSources { stable, signals, watched }
+}
+
+// Walk only the subgraphs sampled for edge detection, from parents to
+// children. Without a guest reader, an expiration changes an idle fd to
+// readable and cannot be cleared between this check and the earlier poll.
+// For a set containing signal watches we never poll the set itself.
+// Prove the ordinary leaves idle here. validate_signal_edges checks the
+// signal masks after collecting every thread's and process's pending queue.
+fn verify_nested_sources(task: TaskImage, t: Task, owners: Map<i32, Task>, sets: Map<i32, i32>,
+    timers: Map<i32, SavedTimer>, signals: Map<i32, u64>, mut sampled: Set<i32>, mut idle: Set<i32>)
+    needs { Linux } fails { Error, std.os.Errno } {
+    if sampled.is_empty() || (timers.is_empty() && idle.is_empty()) { return }
+    let order = epoll_order(task.entries)?
+    let i = order.len()
+    while i > 0 {
+        i = i - 1
+        let f = task.entries[order[i]]
+        if !sampled.contains(f.fd) { continue }
+        let quiet = idle.contains(f.fd)
+        for item in f.interests {
+            if item.disabled() { continue }
+            if sets.lookup(item.target) is .Some(child) {
+                sampled.insert(child)
+                if quiet { idle.insert(child) }
+                continue
+            }
+            if signals.contains(item.target) { continue }
+            let owner = owners.lookup(item.target) ?? t
+            let number = original_number(task.replacements, item.target)
+            if timers.lookup(item.target) is .Some(timer) {
+                ensure((!quiet || timer.ticks == 0) && source_ready(owner, number, 1)? == (timer.ticks != 0),
+                    "active or changed timerfd during nested epoll sampling")?
+            } else if quiet {
+                ensure(!source_ready(owner, number, item.events)?, "active source beside a nested signal watch")?
+            }
+        }
+    }
+}

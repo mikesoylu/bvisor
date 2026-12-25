@@ -1,0 +1,109 @@
+namespace bvisor
+
+// Keep the timer on the operation, never in a map keyed by user_data.
+// Guest tags can be reused, and a poll update can rename the target.
+// For relative timeouts 'at' holds a duration until the target is armed
+// and again while it is in a checkpoint.
+@derive(std.Json, Copy)
+struct LinkDeadline {
+    tag: u64
+    clock: u32
+    absolute: bool
+    at: u64
+    skip: bool
+}
+
+fn timeout_clock(flags: u32) -> u32 {
+    if (flags & 4) != 0 { 7 } else if (flags & 8) != 0 { 0 } else { 1 }
+}
+
+fn link_request(r: Request, rules: Option<RingRestrictions>, offsets: RingOffsets, data: [u8])
+    -> LinkDeadline needs { Linux } fails { std.os.Errno } {
+    if rules is .Some(mask) {
+        if !mask.permits(15, data[1]) { fail std.os.Errno { code: 13 } }
+    }
+    let flags = std.bytes.load_u32_le(data, 28)
+    if (data[1] & SQ_SKIP_SUCCESS) != data[1] || std.bytes.load_u16_le(data, 2) != 0 ||
+        std.bytes.load_u32_le(data, 4) != 0xffffffff || std.bytes.load_u64_le(data, 8) != 0 ||
+        std.bytes.load_u32_le(data, 24) != 1 || (flags & 45) != flags || (flags & 12) == 12 ||
+        std.bytes.load_u64_le(data, 40) != 0 { fail std.os.Errno { code: 22 } }
+    let clock = timeout_clock(flags)
+    let absolute = (flags & 1) != 0
+    let ns = ring_duration(r, std.bytes.load_u64_le(data, 16))?
+    LinkDeadline { tag: std.bytes.load_u64_le(data, 32), clock, absolute,
+        at: if absolute { offsets.host(clock, ns) } else { ns }, skip: (data[1] & SQ_SKIP_SUCCESS) != 0 }
+}
+
+fn arm_link(link: Option<LinkDeadline>) -> Option<LinkDeadline> needs { Linux } fails { std.os.Errno } {
+    let d = link ?? { return .None }
+    if !d.absolute { d.at = d.at + ring_clock_now(ring_clock(d.clock, false))? }
+    .Some(d)
+}
+
+fn save_link(link: Option<LinkDeadline>, mut times: RingTimes) -> Option<LinkDeadline> needs { Linux } fails { std.os.Errno } {
+    let d = link ?? { return .None }
+    if !d.absolute {
+        let now = times.sample(ring_clock(d.clock, false))?
+        d.at = if d.at > now { d.at - now } else { 0 }
+    }
+    .Some(d)
+}
+
+fn valid_link(d: LinkDeadline) -> bool {
+    (d.clock == 0 || d.clock == 1 || d.clock == 7) && d.at <= RING_MAX_NS
+}
+
+fn updated_link(d: LinkDeadline, shifts: RingOffsets, ns: u64, absolute: bool)
+    -> LinkDeadline needs { Linux } fails { std.os.Errno } {
+    let value = d
+    value.absolute = absolute
+    value.at = if absolute { shifts.host(d.clock, ns) } else { ring_clock_now(ring_clock(d.clock, false))? + ns }
+    value
+}
+
+fn update_link(mut q: IoRing, tag: u64, ns: u64, absolute: bool) needs { Linux } fails { std.os.Errno } {
+    for p in mut q.polls {
+        if p.link is .Some(d) && d.tag == tag {
+            p.link = .Some(updated_link(d, q.offsets, ns, absolute)?)
+            return
+        }
+    }
+    for t in mut q.timers {
+        if t.link is .Some(d) && d.tag == tag {
+            t.link = .Some(updated_link(d, q.offsets, ns, absolute)?)
+            return
+        }
+    }
+    fail std.os.Errno { code: 2 }
+}
+
+fn IoRing.pending(q: IoRing) -> u64 {
+    let count = q.polls.len() + q.timers.len()
+    for p in q.polls { if p.link.is_some() { count = count + 1 } }
+    for t in q.timers { if t.link.is_some() { count = count + 1 } }
+    count
+}
+
+fn link_limit(link: Option<LinkDeadline>, mut times: RingTimes, limit: i32) -> i32 needs { Linux } fails { std.os.Errno } {
+    let d = link ?? { return limit }
+    deadline_ms(d.at, times.sample(ring_clock(d.clock, d.absolute))?, limit)
+}
+
+fn disarm_link(mut q: IoRing, head: u64, link: Option<LinkDeadline>) needs { Linux } fails { std.os.Errno } {
+    if link is .Some(d) && !d.skip { let _ = ring_cqe(mut q, head, d.tag, RING_CANCELED, 0)? }
+}
+
+fn expire_link(mut q: IoRing, head: u64, link: Option<LinkDeadline>) needs { Linux } fails { std.os.Errno } {
+    if link is .Some(d) && !d.skip { let _ = ring_cqe(mut q, head, d.tag, 0x100000000 - 62, 0)? }
+}
+
+fn finish_ring_poll(mut q: IoRing, head: u64, p: AioPoll, result: u64, expired: bool) needs { Linux } fails { std.os.Errno } {
+    release_poll(p)
+    if expired { expire_link(mut q, head, p.link)? }
+    let value = if result == RING_CANCELED && p.receive is .Some(w) && w.copied != 0 { w.copied } else { result }
+    if value == RING_CANCELED || !p.skip_success {
+        let flags = if p.receive is .Some(w) { w.read_flags } else { 0u32 }
+        if ring_cqe(mut q, head, p.event.tag, value, flags)? { count_completion(mut q, head)? }
+    }
+    if !expired { disarm_link(mut q, head, p.link)? }
+}

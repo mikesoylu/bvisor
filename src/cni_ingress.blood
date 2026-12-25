@@ -1,0 +1,95 @@
+namespace bvisor
+
+const CNI_INGRESS: str = "io.bvisor.cni.ingress"
+
+// The daemon's list is a ceiling. Only the sandbox annotation can
+// request listeners, even if containerd copies it to every member.
+fn pod_ingress(allowed: Vec<PortMapping>, raw: str, ipv6: bool) -> Vec<PortMapping> fails { Error } {
+    let requested = cni_forwards(true, raw)?
+    for p in mut requested {
+        let granted = for permit in allowed { if permit.ipv6 == ipv6 && permit.host == p.host { break true } } else { false }
+        ensure(granted, "CNI ingress port is not allowed by the daemon")?
+        p.ingress = true
+        p.ipv6 = ipv6
+    }
+    requested
+}
+
+// Never accept a wildcard, loopback, link-local or multicast address
+// for pod-facing listeners. Private pod and node addresses are expected.
+fn pod_unicast(ip: u32) -> bool {
+    let first = ip >> 24
+    first != 0 && first != 127 && first < 224 && ip >> 16 != 0xa9fe
+}
+
+fn pod_peer(addr: [u8], len: u32) -> bool {
+    len == 16 && addr.len() == 16 && std.bytes.load_u16_le(addr, 0) == 2 &&
+        std.bytes.load_u16_be(addr, 2) > 0 && pod_unicast(std.bytes.load_u32_be(addr, 4))
+}
+
+// Called only by the worker in the pinned CNI namespace. SIOCGIFADDR
+// obtains eth0's primary IPv4 address without changing the interface.
+fn cni_address(ports: Vec<PortMapping>) -> u32 needs { Linux } fails { Error, std.os.Errno } {
+    for p in ports {
+        if !p.ingress || p.ipv6 { continue }
+        let sock = Linux.socket(2, 2 | CLOEXEC, 0)?
+        defer close(sock)
+        let req = interface_request()
+        let _ = Linux.ioctl(sock, 0x8915, mut req.slice_mut(0, 40))?
+        let ip = std.bytes.load_u32_be(req, 20)
+        ensure(std.bytes.load_u16_le(req, 16) == 2 && pod_unicast(ip), "expected a CNI address on eth0")?
+        return ip
+    }
+    0
+}
+
+// Connecting to the virtual interface instead of guest loopback keeps
+// localhost-only services private even if their port was requested.
+fn pod_target(p: PortMapping, addr: [u8], mut ip: u32) -> std.bytes.Bytes fails { Error } {
+    let target = loopback_addr(p.guest)?
+    ensure(!p.ipv6 && !p.udp && p.host == p.guest && addr.len() == 16 && std.bytes.load_u16_le(addr, 0) == 2 &&
+        std.bytes.load_u16_be(addr, 2).to_u64() == p.host, "wrong CNI listener")?
+    let local = std.bytes.load_u32_be(addr, 4)
+    if p.ingress {
+        ensure(pod_unicast(local) && (ip == 0 || ip == local), "wrong CNI ingress address")?
+        ip = local
+        target.put_u32_be(4, GUEST_IP)
+    } else {
+        ensure(local == 0x7f000001, "wrong CNI loopback address")?
+    }
+    target
+}
+
+test "CNI pod ports require a daemon grant and a matching request" {
+    let allowed = cni_forwards(true, "80,443,8080")?
+    assert pod_ingress(allowed, "", false)?.is_empty()
+    assert (try pod_ingress([], "80", false)).is_err()
+    assert (try pod_ingress(allowed, "80", true)).is_err()
+    allowed.push(PortMapping { host: 8443, guest: 8443, ipv6: true })
+    assert (try pod_ingress(allowed, "8443", false)).is_err()
+    assert pod_ingress(allowed, "8443", true)?[0].ipv6
+    for invalid in ["80,8443", "8080,8080", "80:8080", "080", "443/udp"] {
+        assert (try pod_ingress(allowed, invalid, false)).is_err()
+    }
+    let ports = pod_ingress(allowed, "443,80", false)?
+    assert ports.len() == 2 && ports[0].ingress && ports[1].ingress
+    assert !allowed[1].ingress
+    let addr = loopback_addr(443)?
+    let ip = 0u32
+    assert !pod_peer(addr, 16)
+    assert (try pod_target(ports[0], addr, mut ip)).is_err()
+    assert std.bytes.load_u32_be(pod_target(allowed[1], addr, mut ip)?, 4) == 0x7f000001
+    for invalid in [0u32, 0x7fffffff, 0xa9fe0001, 0xe0000001, 0xffffffff] {
+        addr.put_u32_be(4, invalid)
+        assert !pod_peer(addr, 16)
+        assert (try pod_target(ports[0], addr, mut ip)).is_err()
+    }
+    addr.put_u32_be(4, 0x0a010203)
+    assert pod_peer(addr, 16) && !mapped_client(addr, 16)
+    assert (try pod_target(allowed[1], addr, mut ip)).is_err()
+    assert (try pod_target(ports[1], addr, mut ip)).is_err()
+    assert std.bytes.load_u32_be(pod_target(ports[0], addr, mut ip)?, 4) == GUEST_IP
+    assert ip == 0x0a010203
+    addr.put_u32_be(4, ip + 1)
+    assert (try pod_target(ports[0], addr, mut ip)).is_err()
+}

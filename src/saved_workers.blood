@@ -1,0 +1,380 @@
+namespace bvisor
+
+// Includes namespace init. The image never contains host task IDs.
+const THREAD_LIMIT: u64 = 256
+// Bound the number of short-lived setup threads used to recreate gaps.
+const MAX_GUEST_TID: i32 = 512
+const THREAD_IMAGE: str = "RB65THR1"
+const THREAD_DEFLATE: str = "RB65TZP1"
+
+@derive(std.Json)
+struct SavedWorker {
+    linux32: bool = false
+    numa_policy: Option<u32> = .None
+    session_ring: u32 = 0
+    group: i32 = 1
+    parent_signal: u32 = 0
+    pending: Vec<PendingSignal> = []
+    native_schedule: Option<NativeSchedule> = .None
+    affinity: Vec<u8> = []
+    schedule: Option<GuestSchedule> = .None
+    tid: i32
+    tls: u64
+    name: Vec<u8>
+    blocked: u64
+    state: ThreadState
+    signal_stack: Option<SignalStack> = .None
+}
+
+struct CpuState {
+    regs: std.bytes.Bytes
+    extended: std.bytes.Bytes
+}
+
+fn check_worker_ids(workers: Vec<SavedWorker>) fails { Error } {
+    let previous = 1i32
+    for w in workers {
+        ensure(w.tid > previous && w.tid <= MAX_GUEST_TID, "invalid saved thread ID or order")?
+        previous = w.tid
+    }
+}
+
+// Leaders and pthreads occupy the same PID namespace. Validate the
+// total number of slots before building per-process plans or reading
+// any variable-length CPU states from the image.
+fn last_task_id(task: TaskImage) -> u64 fails { Error } {
+    ensure(task.workers.len() < THREAD_LIMIT && task.forks.len() < FORK_LIMIT, "checkpoint family too large")?
+    check_worker_ids(task.workers)?
+    let n = task.workers.len()
+    let index = 0u64
+    let child = 1i32
+    for f in task.forks {
+        let id = f.process.tid
+        ensure(id > child && id <= MAX_GUEST_TID, "invalid fork PID or order")?
+        while index < n && task.workers[index].tid < id { index = index + 1 }
+        ensure(index == n || task.workers[index].tid != id, "fork PID overlaps a thread ID")?
+        child = id
+    }
+    let last = if n == 0 { 1i32 } else { task.workers[n - 1].tid }
+    (if child > last { child } else { last }).to_u64()
+}
+
+test "mixed process and thread IDs share a bounded range" {
+    let task = TaskImage { cwd: "/", umask: 18 }
+    let w = SavedWorker { tid: 2, tls: 0, name: [], blocked: 0, state: ThreadState {} }
+    for id in 2..129 {
+        w.tid = id.to_i32()
+        task.forks.push(SavedFork { process: w.clone() })
+    }
+    for id in 129..384 {
+        w.tid = id.to_i32()
+        task.workers.push(w.clone())
+    }
+    assert last_task_id(task)? == 383
+    task.workers[254].tid = 512
+    assert last_task_id(task)? == 512
+    task.workers[254].tid = 513
+    assert (try last_task_id(task)).is_err()
+    task.workers[254].tid = 512
+    task.workers[0].tid = 128
+    assert (try last_task_id(task)).is_err()
+    task.workers[0].tid = 129
+    task.forks[126].process.tid = 381
+    assert (try last_task_id(task)).is_err()
+    task.forks[126].process.tid = 510
+    assert last_task_id(task)? == 512
+    w.tid = 511
+    task.forks.push(SavedFork { process: w.clone() })
+    assert (try last_task_id(task)).is_err()
+    let _ = task.forks.pop()?
+    task.workers[254].tid = 511
+    w.tid = 512
+    task.workers.push(w.clone())
+    assert (try last_task_id(task)).is_err()
+}
+
+
+// Check the pthread TID field against the stopped guest at both ends.
+// PEEKDATA returns a word. Keep this access within the field's page.
+fn check_worker_tid(t: Task, address: u64) needs { Linux } fails { Error, std.os.Errno } {
+    let word = [0u64]
+    let _ = Linux.trace_vec(101, 2, t.pid.to_i64(), address & 0xfffffffffffffff8, mut word)?
+    ensure(((word[0] >> ((address & 4) * 8)) & 0xffffffff) == t.internal.to_u64(), "invalid pthread ID address")?
+}
+
+priv fn process_magic(threaded: bool, compressed: bool) -> str {
+    if threaded { return if compressed { THREAD_DEFLATE } else { THREAD_IMAGE } }
+    if compressed { DEFLATE_IMAGE } else { IMAGE_MAGIC }
+}
+
+fn has_workers(task: TaskImage, group: i32) -> bool {
+    for w in task.workers { if w.group == group { return true } }
+    false
+}
+
+fn validate_workers(task: TaskImage, regions: Vec<Region>, states: Vec<CpuState>, xsize: u64) fails { Error } {
+    ensure(task.workers.len() < THREAD_LIMIT && task.workers.len() + task.forks.len() == states.len(), "invalid worker count")?
+    if task.workers.is_empty() { return }
+    check_worker_ids(task.workers)?
+    for worker in task.workers {
+        if worker.group == 1 { continue }
+        let found = for f in task.forks { if f.process.tid == worker.group { break true } } else { false }
+        ensure(found && worker.tid > worker.group, "invalid worker process")?
+    }
+    validate_worker_group(task, 1, task.thread, regions, states, xsize)?
+}
+
+// All validated thread registrations are at least four-byte aligned.
+// Tag the three address types independently so the same numeric address
+// can still be used for different purposes in different threads.
+priv fn track_thread_areas(mut seen: Set<u64>, state: ThreadState) -> bool {
+    (state.clear_tid == 0 || seen.insert(state.clear_tid)) &&
+        (state.robust == 0 || seen.insert(state.robust | 1)) &&
+        (state.rseq == 0 || seen.insert(state.rseq | 2))
+}
+
+test "process-local thread registrations reject duplicates of each kind" {
+    let seen = Set.new<u64>()
+    let _ = track_thread_areas(mut seen, ThreadState {})
+    for i in 0..THREAD_LIMIT {
+        let start = 65536u64 + i * 128
+        assert track_thread_areas(mut seen, ThreadState { clear_tid: start, robust: start + 8, rseq: start + 32 })
+    }
+    assert !track_thread_areas(mut seen, ThreadState { clear_tid: 65536 })
+    assert !track_thread_areas(mut seen, ThreadState { robust: 65536 + 255 * 128 + 8 })
+    assert !track_thread_areas(mut seen, ThreadState { rseq: 65536 + 64 * 128 + 32 })
+    assert track_thread_areas(mut seen, ThreadState { clear_tid: 65544, robust: 65568, rseq: 65536 })
+}
+
+// A TLS base and registration address need only be unique within the
+// owning address space. Different descendants can reuse the same pages.
+fn validate_worker_group(task: TaskImage, group: i32, leader: ThreadState, regions: Vec<Region>,
+    states: Vec<CpuState>, xsize: u64) fails { Error } {
+    if !has_workers(task, group) { return }
+    let areas = Set.new<u64>()
+    let _ = track_thread_areas(mut areas, leader)
+    let tls = Set.new<u64>()
+    for i in 0..task.workers.len() {
+        let worker = task.workers[i]
+        if worker.group != group { continue }
+        let regs = states[i].regs
+        check_image_context(regions, regs)?
+        validate_signal_stack(worker.signal_stack, regions, std.bytes.load_u64_le(regs, 152))?
+        ensure(worker.name.len() <= 15 && !worker.name.contains(0) &&
+            (worker.blocked & 0x40100) == 0, "invalid saved thread identity or mask")?
+        ensure(states[i].extended.len() == xsize && std.bytes.load_u64_le(regs, 120) == 0xffffffffffffffff &&
+            std.bytes.load_u64_le(regs, 168) == worker.tls && tls.insert(worker.tls) &&
+            registered_area(regions, worker.tls, 8, 8), "invalid saved thread context")?
+        let state = worker.state
+        ensure(state.clear_tid != 0, "missing thread exit address")?
+        validate_thread(state, regions)?
+        ensure(track_thread_areas(mut areas, state), "duplicate thread registration")?
+    }
+}
+
+@derive(Copy)
+struct StoppedWorker { task: Task, parent: i32 = 1 }
+
+fn release_workers(workers: Vec<StoppedWorker>, release: i64) needs { Linux } {
+    for w in workers {
+        let _ = Linux.trace(101, release, w.task.pid.to_i64(), 0, 0) ?? -1
+    }
+}
+
+// Confirm the snapshot of the stopped worker against the namespace
+// translations made on both sides of its ptrace stop.
+// The first NSpid entry must be the same host TID as Pid. The second
+// belongs to our guest. Match the single namespace required on resume.
+priv fn worker_status_id(info: str, host: i32) -> i32 fails { Error } {
+    let ids = descriptor_info(info, "NSpid:")?.split("\t")
+    ensure(host > 0 && ids.len() == 2 && id_number(ids[0])? == host &&
+        id_number(descriptor_info(info, "Pid:")?)? == host, "inconsistent worker status")?
+    id_number(ids[1])?
+}
+
+test "worker identity requires matching IDs and a single nested namespace" {
+    assert worker_status_id("pos:\t0\nPid:\t900\nNSpid:\t900\t3\n", 900)? == 3
+    for info in ["Pid:\t901\nNSpid:\t900\t3", "Pid:\t900\nNSpid:\t901\t3",
+        "Pid:\t900\nNSpid:\t900", "Pid:\t900\nNSpid:\t900\t3\t1", "Pid:\t-1\nNSpid:\t-1"] {
+        assert (try worker_status_id(info, 900)).is_err()
+    }
+}
+
+// Run only while the original child is stopped. Enumerate its own task
+// directory, hold a PIDFD_THREAD handle per stop and recheck membership
+// after the stop. No client request or image can choose a host TID.
+fn stop_workers(leader: Task, tracer: CloneTracer, mut workers: Vec<StoppedWorker>)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let path = "/proc/${leader.pid}/task"
+    let entries = proc_ids(path, THREAD_LIMIT, "checkpoint thread limit exceeded")?
+    if entries.len() == 1 && entries[0] == leader.pid { return }
+    let start = workers.len()
+    ensure(start + entries.len() <= THREAD_LIMIT, "checkpoint thread limit exceeded")?
+    let ns = open("/proc/self/ns/pid_for_children", 0, 0)?
+    defer close(ns)
+    ensure(Linux.ioctl_arg(ns, 0x8004b706, leader.internal)? == leader.pid, "missing guest thread leader")?
+    for pid in entries {
+        if pid == leader.pid { continue }
+        ensure(pid > 0, "invalid thread identity")?
+        let pin = Linux.pidfd(434, pid.to_i64(), 128)?.to_i32()
+        defer close(pin)
+        // Translate both the TID and thread group into the namespace
+        // of the stopped leader. Reject an exited pin before the stop.
+        let tid = Linux.ioctl_arg(ns, 0x8004b708, pid)?
+        let watch_pin = [watch(pin)]
+        ensure(Linux.ioctl_arg(ns, 0x8004b709, pid)? == leader.internal &&
+            Linux.poll(mut watch_pin, 1, 0)? == 0, "missing worker")?
+        ensure(tid > leader.internal && tid <= MAX_GUEST_TID, "invalid worker identity or guest TID above $MAX_GUEST_TID")?
+        let task = Task { pid, runner: pid, pidfd: -1, gate: -1, notify: leader.notify, internal: tid }
+        capture_stop(task, tracer, 0)?
+        workers.push(StoppedWorker { task, parent: leader.internal })
+        // Both identities must translate back. PIDFD_THREAD reports
+        // this thread's own exit even if its leader is still alive.
+        ensure(Linux.ioctl_arg(ns, 0x8004b706, tid)? == pid &&
+            Linux.ioctl_arg(ns, 0x8004b707, tid)? == leader.pid &&
+            Linux.poll(mut watch_pin, 1, 0)? == 0,
+            "thread changed during checkpoint")?
+        // KCMP_VM, FILES, FS and SIGHAND must all be shared.
+        for kind in 1..5 {
+            ensure(Linux.compare_files(312, leader.pid.to_i64(), pid.to_i64(), kind.to_i64(), 0, 0)? == 0,
+                "threads have separate process resources")?
+        }
+    }
+    let final = proc_ids(path, THREAD_LIMIT, "thread group changed")?
+    entries.sort()
+    final.sort()
+    ensure(workers.len() - start + 1 == entries.len() && final == entries, "thread group changed")?
+}
+
+// Linux writes an unescaped name between the first '(' and the final
+// ") " in stat. In status it escapes newline and backslash in Name.
+// proc_numeric can replace non-UTF-8 bytes with '?'. Read comm directly
+// in those ambiguous cases to keep exact guest bytes in the image.
+priv fn plain_task_name(raw: [u8], escaped: bool) -> Option<Vec<u8>> {
+    if raw.len() > 15 { return .None }
+    let name = Vec.with_capacity<u8>(raw.len())
+    for b in raw {
+        if b == 63 || (escaped && b == 92) { return .None }
+        name.push(b)
+    }
+    .Some(name)
+}
+
+priv fn status_task_name(status: str) -> Option<Vec<u8>> {
+    if !status.starts_with("Name:\t") { return .None }
+    let raw = std.bytes.of_str(status)
+    let end = std.bytes.find_byte(raw, 6, std.num.min(22u64, raw.len()), 10)
+    if end >= raw.len() || end >= 22 { return .None }
+    plain_task_name(raw[6..end], true)
+}
+
+fn stat_task_name(stat: str, rest: str) -> Option<Vec<u8>> {
+    if stat.len() < rest.len() + 4 { return .None }
+    let raw = std.bytes.of_str(stat)
+    let end = raw.len() - rest.len() - 2
+    let start = std.bytes.find_byte(raw, 0, end, 40)
+    if start >= end || raw[end] != 41 || raw[end + 1] != 32 { return .None }
+    plain_task_name(raw[start + 1..end], false)
+}
+
+test "task names preserve spaces and closing delimiters or require raw comm" {
+    let value: Vec<u8> = [32, 97, 41, 32, 98, 32]
+    assert status_task_name("Name:\t a) b \nTgid:\t23\n") == .Some(value.clone())
+    assert stat_task_name("23 ( a) b ) S 0", "S 0") == .Some(value)
+    assert stat_task_name("42 (a\\b) S 3", "S 3") == .Some([97, 92, 98])
+    assert status_task_name("Name:\t\n") == .Some([])
+    assert status_task_name("Name:\t123456789012345\n").is_some()
+    for input in ["Name:\ta?b\n", "Name:\ta\\nb\n", "Name:\t1234567890123456\n", "Name:\tbad", "Other:\ta\n"] {
+        assert status_task_name(input).is_none()
+    }
+    assert stat_task_name("23 (?) S", "S").is_none()
+}
+
+fn task_name(pid: i32) -> Vec<u8> needs { Linux } fails { Error, std.os.Errno } {
+    let comm = open("/proc/$pid/comm", 0, 0)?
+    defer close(comm)
+    let raw = std.bytes.Bytes.zeroed(17)
+    let n = Linux.read(comm, mut raw.slice_mut(0, 17))?.to_u64()
+    ensure(n > 0 && n <= 16 && raw.view_range(0, n)[n - 1] == 10, "invalid guest task name")?
+    let name = Vec.new<u8>()
+    for b in raw.view_range(0, n - 1) { name.push(b) }
+    name
+}
+
+// All threads are stopped and KCMP_VM has already confirmed sharing.
+// Hold one memory descriptor and parse one map per descendant group.
+struct WorkerMemory {
+    pid: i32
+    fd: i32
+    maps: Vec<Region>
+}
+
+priv fn tracked_workers(log: ThreadLog) needs { Linux } fails { Error } {
+    ensure(!log.changed && log.maps >= 0 && live_space(log.maps), "untracked thread registrations")?
+}
+
+// Capture in guest TID order, independent of procfs enumeration order.
+fn capture_workers(mut task: TaskImage, family: ForkLog, workers: Vec<StoppedWorker>, forks: Vec<StoppedWorker>,
+    memory: i32, regions: Vec<Region>, mut interrupted: Map<i32, std.bytes.Bytes>) -> Vec<CpuState>
+    needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
+    let contexts = Vec.new<CpuState>()
+    if workers.is_empty() { return contexts }
+    let ids = Vec.with_capacity<i32>(workers.len())
+    let tasks = Map.new<i32, StoppedWorker>()
+    let spaces = Map.new<i32, WorkerMemory>()
+    let handles = Vec.new<i32>()
+    defer close_all(handles)
+    let init = false
+    for w in workers {
+        ids.push(w.task.internal)
+        tasks.insert(w.task.internal, w)
+        if w.parent == 1 { init = true; continue }
+        if spaces.contains(w.parent) { continue }
+        let owner = for p in forks {
+            if p.task.internal == w.parent { break p.task }
+        } else { fail Error { message: "missing worker owner" } }
+        let log = family.threads.get_view(owner.pid) ?? { fail Error { message: "missing child thread log" } }
+        tracked_workers(log)?
+        let fd = open("/proc/${owner.pid}/mem", 0, 0)?
+        handles.push(fd)
+        let maps = parse_regions(stopped_maps(owner, "maps", MAX_META)?)?
+        ensure(maps.len() <= 1024, "too many worker mappings")?
+        spaces.insert(w.parent, WorkerMemory { pid: owner.pid, fd, maps })
+    }
+    if init { tracked_workers(family.leader)? }
+    ids.sort()
+    for tid in ids {
+        let w = tasks.lookup(tid) ?? { fail Error { message: "unknown stopped worker" } }
+        if w.parent == 1 {
+            contexts.push(capture_worker(mut task, family.leader, w, memory, regions, mut interrupted)?)
+        } else {
+            let space = spaces.get_view(w.parent) ?? { fail Error { message: "missing worker memory" } }
+            let log = family.threads.get_view(space.pid) ?? { fail Error { message: "missing child thread log" } }
+            contexts.push(capture_worker(mut task, log, w, space.fd, space.maps, mut interrupted)?)
+        }
+    }
+    contexts
+}
+
+priv fn capture_worker(mut task: TaskImage, log: ThreadLog, w: StoppedWorker, memory: i32, regions: Vec<Region>,
+    mut interrupted: Map<i32, std.bytes.Bytes>) -> CpuState needs { Linux } fails { Error, std.os.Errno } {
+    let t = w.task
+    let pending_fd = InterruptedFd {}
+    let regs = stopped_regs(t, memory, mut interrupted, mut pending_fd)?
+    validate_interrupted_fd(task, w.parent, pending_fd)?
+    let tls = std.bytes.load_u64_le(regs, 168)
+    let address = log.children.lookup(tls) ?? { fail Error { message: "unknown thread TLS base" } }
+    let info = ThreadState { clear_tid: address }
+    capture_thread(mut info, t, regions)?
+    check_worker_tid(t, address)?
+    let status = proc_numeric("/proc/${t.pid}/status")
+    ensure(worker_status_id(status, t.pid)? == t.internal, "stopped worker identity changed")?
+    let pending = capture_pending(t.pid, w.parent, false, status)?
+    let mask = [0u64]
+    let _ = Linux.trace_vec(101, 0x420a, t.pid.to_i64(), 8, mut mask)?
+    let name = status_task_name(status) ?? task_name(t.pid)?
+    task.workers.push(SavedWorker { tid: t.internal, group: w.parent, tls, name, blocked: mask[0],
+        state: info, affinity: capture_affinity(t.pid)?, native_schedule: .Some(read_schedule(t.pid)?), pending,
+        signal_stack: worker_stack(log, t.pid)? })
+    CpuState { regs, extended: get_extended(t)? }
+}

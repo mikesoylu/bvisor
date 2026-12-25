@@ -1,0 +1,194 @@
+namespace bvisor
+
+// The high bit of the length selects a different metadata encoding. Older
+// readers reject this as oversized. The prefix still describes the process
+// features and the CPU state and page stream keep their original layout.
+const WIRE_LENGTH: u64 = 0x8000000000000000
+
+fn wire_text(mut out: std.bytes.Bytes, s: str) fails { Error } {
+    ensure(s.len() <= MAX_META, "oversized wire string")?
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+fn wire_string(mut src: std.bytes.Reader) -> str fails { Error } {
+    let bad = Error { message: "invalid checkpoint string" }
+    let size = src.u32_le() ?? { fail bad }
+    let raw = src.take(size.to_u64()) ?? { fail bad }
+    std.text.from_utf8_slice(raw) ?? { fail bad }
+}
+
+fn wire_identity(mut out: std.bytes.Bytes, id: SourceIdentity) {
+    out.push_u64_le(id.device)
+    out.push_u64_le(id.inode)
+    out.push_u64_le(id.changed)
+    out.push_u64_le(id.nanos)
+}
+
+fn read_wire_identity(mut src: std.bytes.Reader) -> SourceIdentity fails { Error } {
+    let bad = Error { message: "short checkpoint file identity" }
+    let device = src.u64_le() ?? { fail bad }
+    let inode = src.u64_le() ?? { fail bad }
+    let changed = src.u64_le() ?? { fail bad }
+    let nanos = src.u64_le() ?? { fail bad }
+    SourceIdentity { device, inode, changed, nanos }
+}
+
+// A nonzero length prefixes the derived JSON representation for files
+// with nested state. Zero selects the common descriptor layout. Bits 0..10
+// indicate nonzero integer fields, 11..13 booleans, 14..15 identities.
+fn wire_file(mut out: std.bytes.Bytes, f: FileImage) fails { Error } {
+    if f.extents.is_some() || !f.interests.is_empty() || !f.watches.is_empty() ||
+        f.timer.is_some() || f.socket.is_some() || f.unix.is_some() || f.unix_device != 0 ||
+        f.route.is_some() || f.pty.is_some() || f.inet.is_some() || !f.datagrams.is_empty() {
+        wire_text(mut out, std.json.encode(f))?
+        return
+    }
+    out.push_u32_le(0)
+    out.push_u32_le(f.fd.to_u32())
+    out.push_u32_le(f.alias.to_u32())
+    out.push_u32_le(f.reopen.to_u32())
+    out.push_u32_le(f.seals)
+    let fields: [u64; 11] = [f.mode, f.bytes, f.capacity, f.counter, f.offset, f.flags,
+        f.device, f.inode, f.size, f.seconds, f.nanos]
+    let bits = 0u16
+    if f.directory { bits = bits | 2048 }
+    if f.transient { bits = bits | 4096 }
+    if f.semaphore { bits = bits | 8192 }
+    if f.version.is_some() { bits = bits | 16384 }
+    if f.backing.is_some() { bits = bits | 32768 }
+    for i in 0..11 { if fields[i] != 0 { bits = bits | (1u16 << i.to_u16()) } }
+    out.push_u16_le(bits)
+    for value in fields { if value != 0 { out.push_u64_le(value) } }
+    if f.version is .Some(id) { wire_identity(mut out, id) }
+    if f.backing is .Some(id) { wire_identity(mut out, id) }
+    wire_text(mut out, f.kind)?
+    wire_text(mut out, f.path)?
+    wire_text(mut out, f.layer)?
+    wire_text(mut out, f.layer_kind)?
+}
+
+fn read_wire_file(mut src: std.bytes.Reader) -> FileImage fails { Error } {
+    let bad = Error { message: "invalid wire descriptor" }
+    let json = wire_string(mut src)?
+    if !json.is_empty() { return std.json.decode<FileImage>(json) ?? { fail bad } }
+    let fd = (src.u32_le() ?? { fail bad }).to_i32()
+    let alias = (src.u32_le() ?? { fail bad }).to_i32()
+    let reopen = (src.u32_le() ?? { fail bad }).to_i32()
+    let seals = src.u32_le() ?? { fail bad }
+    let bits = src.u16_le() ?? { fail bad }
+    let values: [u64; 11] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..11 {
+        if (bits & (1u16 << i.to_u16())) != 0 {
+            values[i] = src.u64_le() ?? { fail bad }
+            ensure(values[i] != 0, "noncanonical wire descriptor")?
+        }
+    }
+    let f = FileImage { fd, alias, reopen, seals, directory: (bits & 2048) != 0,
+        transient: (bits & 4096) != 0, semaphore: (bits & 8192) != 0,
+        mode: values[0], bytes: values[1], capacity: values[2], counter: values[3],
+        offset: values[4], flags: values[5], device: values[6], inode: values[7],
+        size: values[8], seconds: values[9], nanos: values[10], path: "" }
+    if (bits & 16384) != 0 { f.version = .Some(read_wire_identity(mut src)?) }
+    if (bits & 32768) != 0 { f.backing = .Some(read_wire_identity(mut src)?) }
+    f.kind = wire_string(mut src)?
+    f.path = wire_string(mut src)?
+    f.layer = wire_string(mut src)?
+    f.layer_kind = wire_string(mut src)?
+    f
+}
+
+fn encode_wire(mut image: ProcessImage) -> std.bytes.Bytes fails { Error } {
+    let areas = std.mem.replace(mut image.regions, Vec.new<Region>())
+    let files = std.mem.replace(mut image.task.entries, Vec.new<FileImage>())
+    let core = std.json.encode(image)
+    image.regions = areas
+    image.task.entries = files
+    let out = std.bytes.Bytes.new()
+    out.push_str("RBW1")
+    out.push_u32_le(image.regions.len().to_u32())
+    out.push_u32_le(image.task.entries.len().to_u32())
+    wire_text(mut out, core)?
+    for r in image.regions {
+        ensure(r.flags <= 7, "invalid wire mapping flags")?
+        out.push_u64_le(r.base)
+        out.push_u64_le(r.end)
+        out.push_u64_le(r.mapped_offset)
+        out.push_u32_le(r.mapped_fd.to_u32())
+        out.push_u32_le(if r.external { r.flags | 8 } else { r.flags })
+    }
+    for f in image.task.entries {
+        wire_file(mut out, f)?
+        ensure(out.len() <= MAX_META, "process metadata exceeds limit")?
+    }
+    out
+}
+
+fn read_wire_area(mut src: std.bytes.Reader) -> Region fails { Error } {
+    let bad = Error { message: "invalid wire mapping" }
+    let base = src.u64_le() ?? { fail bad }
+    let end = src.u64_le() ?? { fail bad }
+    let mapped_offset = src.u64_le() ?? { fail bad }
+    let mapped_fd = (src.u32_le() ?? { fail bad }).to_i32()
+    let bits = src.u32_le() ?? { fail bad }
+    ensure(bits <= 15, "invalid wire mapping bits")?
+    Region { base, end, mapped_offset, mapped_fd, flags: bits & 7, external: bits >= 8 }
+}
+
+fn decode_wire(data: [u8]) -> ProcessImage fails { Error } {
+    let bad = Error { message: "invalid wire process metadata" }
+    let src = std.bytes.Reader.new(data)
+    let tag = src.take(4) ?? { fail bad }
+    ensure((std.text.from_utf8_slice(tag) ?? "") == "RBW1", "invalid wire image tag")?
+    let n = (src.u32_le() ?? { fail bad }).to_u64()
+    let m = (src.u32_le() ?? { fail bad }).to_u64()
+    ensure(n > 0 && n <= MAX_REGIONS && m <= IMAGE_FILES, "invalid wire table counts")?
+    let core = wire_string(mut src)?
+    let image = std.json.decode<ProcessImage>(core) ?? { fail bad }
+    ensure(image.regions.is_empty() && image.task.entries.is_empty(), "duplicate wire tables")?
+    for _ in 0..n { image.regions.push(read_wire_area(mut src)?) }
+    for _ in 0..m { image.task.entries.push(read_wire_file(mut src)?) }
+    ensure(src.is_empty(), "trailing wire process metadata")?
+    image
+}
+
+test "wire descriptor roundtrip covers all packed fields and nested fallback" {
+    let version = SourceIdentity { device: 3, inode: 2, changed: 1, nanos: 4 }
+    let f = FileImage { fd: 17, alias: 6, reopen: -1, directory: true, transient: true, version: .Some(version),
+        layer: "l", layer_kind: "tmpfs", mode: 1, seals: 47, bytes: 2, capacity: 3, counter: 4,
+        semaphore: true, path: "/abc/def", offset: 5, flags: 6, device: 7, inode: 8, size: 9, seconds: 10,
+        nanos: 11, backing: .Some(SourceIdentity { device: 45, inode: 55, changed: 65, nanos: 75 }) }
+    let out = std.bytes.Bytes.new()
+    wire_file(mut out, f)?
+    assert std.bytes.load_u32_le(out, 0) == 0
+    let src = std.bytes.Reader.new(out)
+    assert std.json.encode(read_wire_file(mut src)?) == std.json.encode(f)
+    assert src.is_empty()
+    for n in 0..out.len() {
+        let short = std.bytes.Reader.new(out.view_range(0, n))
+        assert (try read_wire_file(mut short)).is_err()
+    }
+    f.extents = .Some([MemoryExtent { start: 0, end: 8192 }])
+    let nested = std.bytes.Bytes.new()
+    wire_file(mut nested, f)?
+    assert std.bytes.load_u32_le(nested, 0) > 0
+    let reader = std.bytes.Reader.new(nested)
+    assert std.json.encode(read_wire_file(mut reader)?) == std.json.encode(f)
+    assert reader.is_empty()
+}
+
+test "wire encoding preserves signed mapped IDs and the original image" {
+    let area = Region { base: 4096, end: 8192, flags: 5, mapped_fd: -129, mapped_offset: 12288 }
+    let f = FileImage { fd: 9, offset: 0, flags: 0, path: "", device: 0, inode: 0,
+        size: 0, seconds: 0, nanos: 0, kind: "eventfd", counter: 9223372036854775808 }
+    let image = ProcessImage { container: "unit", cpu_features: "", created: 7,
+        process: Process { args: ["/init"] }, task: TaskImage { cwd: "/", umask: 18, entries: [f] },
+        kernel: KernelImage { boot_id: "", uptime: 1, hostname: "", domain: "", queue_generation: 0, sem_generation: 0 },
+        regions: [area], xsize: 512 }
+    let json = std.json.encode(image)
+    let saved = encode_wire(mut image)?
+    assert std.json.encode(image) == json && saved.len() < json.len()
+    assert std.json.encode(decode_wire(saved)?) == json
+    saved.push_str("x")
+    assert (try decode_wire(saved)).is_err()
+}

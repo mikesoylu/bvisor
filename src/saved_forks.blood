@@ -1,0 +1,206 @@
+namespace bvisor
+
+// A tree of processes in a private PID namespace. The
+// signature changes whenever an older loader would lose process state.
+const FORK_IMAGE: str = "RB65FRK1"
+const FORK_DEFLATE: str = "RB65FZP1"
+const FORK_FLAGS_IMAGE: str = "RB65FRK2"
+const FORK_FLAGS_DEFLATE: str = "RB65FZP2"
+const FORK_FS_IMAGE: str = "RB65FRK3"
+const FORK_FS_DEFLATE: str = "RB65FZP3"
+const FORK_TREE_IMAGE: str = "RB65FRK4"
+const FORK_TREE_DEFLATE: str = "RB65FZP4"
+const FORK_FILES_IMAGE: str = "RB65FRK5"
+const FORK_FILES_DEFLATE: str = "RB65FZP5"
+const FORK_SIGNALS_IMAGE: str = "RB65FRK6"
+const FORK_SIGNALS_DEFLATE: str = "RB65FZP6"
+const FORK_GROUPS_IMAGE: str = "RB65FRK7"
+const FORK_GROUPS_DEFLATE: str = "RB65FZP7"
+const FORK_HEAP_IMAGE: str = "RB65FRK8"
+const FORK_HEAP_DEFLATE: str = "RB65FZP8"
+const FORK_MAP_IMAGE: str = "RB65FRK9"
+const FORK_MAP_DEFLATE: str = "RB65FZP9"
+const FAMILY_IMAGE: str = "RB65MIX2"
+const FAMILY_DEFLATE: str = "RB65MZP2"
+const MIXED_IMAGE: str = "RB65MIX1"
+const MIXED_DEFLATE: str = "RB65MZP1"
+const FORK_LIMIT: u64 = 128
+const FORK_BYTES: u64 = 67108864
+
+@derive(std.Json)
+struct SavedFork {
+    advice: Vec<PageAdvice> = []
+    labels: Vec<VmaLabel> = []
+    process: SavedWorker
+    bindings: Vec<Binding> = []
+    controls: ChildControls = ChildControls {}
+    interval: Option<SavedInterval> = .None
+    posix: Vec<PosixTimer> = []
+    signals: Option<ForkSignals> = .None
+    limits: Vec<SavedLimit> = []
+    parent: i32 = 1
+    session: i32 = 1
+    group: i32 = 1
+    heap_end: u64 = 0
+    space: ForkSpace = ForkSpace {}
+    changes: Vec<MemoryExtent> = []
+    // Empty fields mean the child inherits the init's filesystem state.
+    cwd: str = ""
+    umask: Option<u32> = .None
+}
+
+fn fork_magic(task: TaskImage, compressed: bool) -> str {
+    for w in task.workers {
+        if w.group != 1 { return if compressed { FAMILY_DEFLATE } else { FAMILY_IMAGE } }
+    }
+    if !task.workers.is_empty() { return if compressed { MIXED_DEFLATE } else { MIXED_IMAGE } }
+    for child in task.forks {
+        if child.space.count() != 0 { return if compressed { FORK_MAP_DEFLATE } else { FORK_MAP_IMAGE } }
+    }
+    for child in task.forks {
+        if child.heap_end != 0 { return if compressed { FORK_HEAP_DEFLATE } else { FORK_HEAP_IMAGE } }
+    }
+    for child in task.forks {
+        if child.group != 1 || child.session != 1 {
+            return if compressed { FORK_GROUPS_DEFLATE } else { FORK_GROUPS_IMAGE }
+        }
+    }
+    if fork_signal_state(task) {
+        return if compressed { FORK_SIGNALS_DEFLATE } else { FORK_SIGNALS_IMAGE }
+    }
+    if !task.replacements.is_empty() {
+        return if compressed { FORK_FILES_DEFLATE } else { FORK_FILES_IMAGE }
+    }
+    for child in task.forks {
+        if child.parent != 1 {
+            return if compressed { FORK_TREE_DEFLATE } else { FORK_TREE_IMAGE }
+        }
+    }
+    for child in task.forks {
+        if !child.cwd.is_empty() || child.umask.is_some() {
+            return if compressed { FORK_FS_DEFLATE } else { FORK_FS_IMAGE }
+        }
+    }
+    if !task.cloexec_changes.is_empty() {
+        return if compressed { FORK_FLAGS_DEFLATE } else { FORK_FLAGS_IMAGE }
+    }
+    if compressed { FORK_DEFLATE } else { FORK_IMAGE }
+}
+
+fn validate_fork_context(child: SavedFork, cwd: str, umask: u32) fails { Error } {
+    if !child.cwd.is_empty() {
+        ensure(child.cwd != cwd && child.cwd.len() < 4096 && absolute(child.cwd) &&
+            std.path.normalize(child.cwd) == child.cwd, "invalid fork working directory")?
+    }
+    if child.umask is .Some(value) {
+        ensure(value <= 511 && value != umask, "invalid fork umask")?
+    }
+}
+
+fn fork_bytes(forks: Vec<SavedFork>) -> u64 fails { Error } {
+    let total = 0u64
+    let count = 0u64
+    for child in forks {
+        count = count + child.changes.len()
+        ensure(count <= MAX_EXTENTS, "too many fork memory ranges")?
+        let end = 65536u64
+        for part in child.changes {
+            ensure(part.start >= end && part.start < part.end && part.end <= 0x800000000000 &&
+                part.start % 4096 == 0 && part.end % 4096 == 0, "invalid fork memory range")?
+            ensure(part.end - part.start <= FORK_BYTES - total, "fork differences exceed 64 MiB")?
+            total = total + (part.end - part.start)
+            end = part.end
+        }
+    }
+    total
+}
+
+fn image_payload(task: TaskImage) -> u64 fails { Error } {
+    descriptor_bytes(task)? + shm_bytes(task.segments)? + fork_bytes(task.forks)?
+}
+
+fn same_rseq(a: ThreadState, b: ThreadState) -> bool {
+    a.rseq == b.rseq && a.size == b.size && a.signature == b.signature
+}
+
+fn validate_forks(task: TaskImage, regions: Vec<Region>, layout: MemoryLayout, leader: [u8], states: Vec<CpuState>, xsize: u64)
+    fails { Error } {
+    let threads = task.workers.len()
+    ensure(!task.forks.is_empty() && task.forks.len() < FORK_LIMIT && threads < THREAD_LIMIT &&
+        threads + task.forks.len() == states.len() && task.thread.clear_tid != 0, "unsupported fork family")?
+    check_child_reaping(task.handlers, task.ignored)?
+    let _ = job_counts(task.forks)?
+    let _ = fork_map_count(task.forks)?
+    let _ = fork_bytes(task.forks)?
+    validate_fork_files(task)?
+    let previous = 1i32
+    let live = Set.new<i32>()
+    let _ = live.insert(1)
+    for i in 0..task.forks.len() {
+        let child = task.forks[i]
+        validate_fork_context(child, task.cwd, task.umask)?
+        validate_fork_views(task, child)?
+        let p = child.process
+        ensure(live.contains(child.parent), "missing or out-of-order fork parent")?
+        let _ = live.insert(p.tid)
+        let regs = states[threads + i].regs
+        ensure(p.group == 1 && p.tid > previous && p.tid <= MAX_GUEST_TID && p.name.len() <= 15 && !p.name.contains(0) &&
+            (p.blocked & 0x40100) == 0 && p.signal_stack.is_none(), "invalid fork child identity")?
+        previous = p.tid
+        ensure(states[threads + i].extended.len() == xsize && std.bytes.load_u64_le(regs, 120) == 0xffffffffffffffff &&
+            std.bytes.load_u64_le(regs, 168) == p.tls && std.bytes.load_u64_le(leader, 168) == p.tls &&
+            registered_area(regions, p.tls, 8, 8) && task.thread.clear_tid == p.state.clear_tid &&
+            same_rseq(task.thread, p.state), "invalid fork child registers")?
+        if child.heap_end != 0 || child.space.count() != 0 {
+            let writable = child_regions(regions, layout, child.heap_end, child.space)?
+            let final = protected_layout(writable, layout, child.heap_end, child.space.protected)?
+            validate_child_memory(task, child, final, writable, regs)?
+            validate_worker_group(task, p.tid, p.state, final, states, xsize)?
+        } else {
+            validate_child_memory(task, child, regions, regions, regs)?
+            validate_worker_group(task, p.tid, p.state, regions, states, xsize)?
+        }
+    }
+}
+
+priv fn validate_child_memory(task: TaskImage, child: SavedFork, regions: Vec<Region>, writable: Vec<Region>, regs: [u8]) fails { Error } {
+    let _ = image_size(regions, regs)?
+    validate_thread(child.process.state, regions)?
+    validate_bindings(child.bindings, regions)?
+    ensure(registered_area(regions, child.process.tls, 8, 8), "fork child lost its TLS mapping")?
+    validate_fork_signals(task, child, regions, std.bytes.load_u64_le(regs, 152))?
+    for part in child.changes {
+        ensure(registered_area(writable, part.start, part.end - part.start, 4096),
+            "fork differences require private writable pages")?
+    }
+}
+
+test "fork filesystem state must be canonical, bounded and distinct" {
+    let p = SavedWorker { tid: 2, name: [], tls: 65536, blocked: 0, state: ThreadState {} }
+    let child = SavedFork { process: p }
+    validate_fork_context(child, "/", 18)?
+    for path in ["/", "relative", "//var", "/./var", "/tmp/../var", "/bad\0cwd"] {
+        child.cwd = path.clone()
+        assert (try validate_fork_context(child, "/", 18)).is_err()
+    }
+    child.cwd = "/ok"
+    for value in [0u32, 511u32, 512u32, 18u32] {
+        child.umask = .Some(value)
+        assert (try validate_fork_context(child, "/", 18)).is_err() == (value > 511 || value == 18)
+    }
+}
+
+test "fork page differences must be ordered, aligned, bounded and private" {
+    let p = SavedWorker { tid: 2, name: [], tls: 65536, blocked: 0, state: ThreadState {} }
+    let child = SavedFork { process: p, changes: [MemoryExtent { start: 65536, end: 69632 }] }
+    assert fork_bytes([child.clone()])? == 4096
+    let area = Region { base: 65536, end: 73728, flags: 6 }
+    assert registered_area([area], 65536, 4096, 4096)
+    area.mapped_fd = 4
+    assert !registered_area([area], 65536, 4096, 4096)
+    for offset in [0u64, 65536u64, 69633u64, 0xfffffffffffff000u64] {
+        child.changes.push(MemoryExtent { start: offset, end: 73728 })
+        assert (try fork_bytes([child.clone()])).is_err()
+        let _ = child.changes.pop()?
+    }
+}

@@ -1,0 +1,283 @@
+namespace bvisor
+
+// The kernel speaks FUSE to a read-only server rooted at the private
+// source tree. Paths contain arbitrary Linux bytes. A node owns no file
+// descriptor, so a directory walk cannot exhaust the open-file limit.
+struct FuseNode {
+    path: std.bytes.Bytes
+    dev: u64
+    ino: u64
+    mode: u32
+    refs: u64 = 1
+    exclusive: bool = false
+}
+
+@derive(Copy)
+struct FuseHandle {
+    fd: i32
+    node: u64
+    directory: bool
+}
+
+struct InodeTable {
+    device: u64
+    exclusive: bool
+    ids: Map<u64, u64> = Map.new<u64, u64>()
+}
+
+struct FuseTree {
+    images: Vec<Erofs> = []
+    extent: ErofsCache = ErofsCache {}
+    image_slots: Map<str, u64> = Map.new<str, u64>()
+    nodes: Map<u64, FuseNode> = Map.new<u64, FuseNode>()
+    shared_tables: Map<u64, u64> = Map.new<u64, u64>()
+    exclusive_tables: Map<u64, u64> = Map.new<u64, u64>()
+    tables: Vec<InodeTable> = []
+    recent: u64 = 0
+    number_count: u64 = 0
+    dcache: u64 = 65535
+    handles: Map<u64, FuseHandle> = Map.new<u64, FuseHandle>()
+    opened: Map<u64, Set<i32>> = Map.new<u64, Set<i32>>()
+    handle: u64 = 0
+    path_bytes: u64 = 0
+    root_cache: bool = false
+    bind_cache: bool = false
+    no_open: bool = false
+}
+
+// Internal inode numbers stay stable across hard links, lookups and
+// readdir. Separate namespaces prevent a bind alias from inheriting the
+// cache policy of the bundle root. Never return a host device number.
+// A directory walk normally stays on one device. Keep that table hot
+// and use the complete 64-bit inode as a key without formatting it.
+fn inode_number(mut tree: FuseTree, dev: u64, ino: u64, exclusive: bool) -> u64 fails { std.os.Errno } {
+    if tree.tables.is_empty() || tree.tables[tree.recent].device != dev || tree.tables[tree.recent].exclusive != exclusive {
+        let table = if exclusive { tree.exclusive_tables.lookup(dev) } else { tree.shared_tables.lookup(dev) }
+        if table is .Some(index) {
+            tree.recent = index
+        } else {
+            if tree.number_count >= 262144 { fail std.os.Errno { code: 28 } }
+            tree.recent = tree.tables.len()
+            tree.tables.push(InodeTable { device: dev, exclusive })
+            if exclusive { tree.exclusive_tables.insert(dev, tree.recent) }
+            else { tree.shared_tables.insert(dev, tree.recent) }
+        }
+    }
+    let i = tree.recent
+    if tree.tables[i].ids.lookup(ino) is .Some(number) { return number }
+    if tree.number_count >= 262144 { fail std.os.Errno { code: 28 } }
+    tree.number_count = tree.number_count + 1
+    tree.tables[i].ids.insert(ino, tree.number_count)
+    tree.number_count
+}
+
+
+// Every lookup is anchored inside the worker's pivoted read-only root.
+// Only the final O_PATH lookup may identify a symlink. Send its contents
+// back to the guest for resolution inside the guest mount namespace.
+fn proxy_open(path: [u8], flags: i32) -> i32 needs { Linux } fails { std.os.Errno } {
+    let mode = (flags | CLOEXEC | NOFOLLOW).to_u64()
+    Linux.anchored(437, -100, path, [mode, 0, 0x16], 24)?.to_i32()
+}
+
+fn proxy_stat(path: [u8]) -> [u64; 18] needs { Linux } fails { std.os.Errno } {
+    let fd = proxy_open(path, O_PATH)?
+    defer close(fd)
+    stat_words(fd)?
+}
+
+fn node_kind(st: [u64]) -> u32 { (st[3] & 0xf000).to_u32() }
+
+fn check_node(node: FuseNode, st: [u64]) fails { std.os.Errno } {
+    if st[0] != node.dev || st[1] != node.ino || node_kind(st) != node.mode {
+        fail std.os.Errno { code: 116 }
+    }
+}
+
+// GETATTR and checkpoint identity both need the stat record that
+// validated the reopened file. Collect and check it exactly once.
+fn node_stat(node: FuseNode) -> [u64; 18] needs { Linux } fails { std.os.Errno } {
+    let st = proxy_stat(node.path)?
+    check_node(node, st)?
+    st
+}
+
+fn node_file(node: FuseNode, flags: i32) -> i32 needs { Linux } fails { std.os.Errno } {
+    let fd = proxy_open(node.path, flags)?
+    errdefer close(fd)
+    check_node(node, stat_words(fd)?)?
+    fd
+}
+
+fn proxy_child(base: [u8], name: [u8]) -> std.bytes.Bytes fails { std.os.Errno } {
+    if name.len() == 0 || name.len() > 255 || (name.len() == 1 && name[0] == 46) ||
+        (name.len() == 2 && name[0] == 46 && name[1] == 46) { fail std.os.Errno { code: 22 } }
+    for b in name { if b == 0 || b == 47 { fail std.os.Errno { code: 22 } } }
+    if base.len() + name.len() + 1 > 4096 { fail std.os.Errno { code: 36 } }
+    let next = std.bytes.Bytes.with_capacity(base.len() + name.len() + 1)
+    next.push_bytes(base[0..base.len() - 1])
+    if base.len() > 2 { next.push_byte(47) }
+    next.push_bytes(name)
+    next.push_byte(0)
+    next
+}
+
+fn proxy_root(mut tree: FuseTree) needs { Linux } fails { std.os.Errno } {
+    let path = std.bytes.Bytes.new()
+    path.push_byte(47)
+    path.push_byte(0)
+    let st = proxy_stat(path)?
+    let root = inode_number(mut tree, st[0], st[1], false)?
+    tree.nodes.insert(root, FuseNode { path, dev: st[0], ino: st[1], mode: 0x4000 })
+}
+
+fn proxy_lookup(mut tree: FuseTree, parent: u64, name: [u8], mut out: std.bytes.Bytes)
+    needs { Linux } fails { std.os.Errno } {
+    if parent == 1 && !tree.images.is_empty() {
+        let key = std.text.from_utf8_slice(name) ?? { fail std.os.Errno { code: 2 } }
+        if tree.image_slots.lookup(key) is .Some(slot) {
+            let fs = tree.images[slot]
+            erofs_reply_entry(fs, erofs_inode(fs, fs.root)?, mut out)
+            return
+        }
+    }
+    let p = tree.nodes.get_view(parent) ?? { fail std.os.Errno { code: 116 } }
+    if p.mode != 0x4000 { fail std.os.Errno { code: 20 } }
+    let path = proxy_child(p.path, name)?
+    let exclusive = if parent != 1 { p.exclusive }
+        else if name.len() == 1 && name[0] == 114 { tree.root_cache }
+        else { tree.bind_cache }
+    let st = proxy_stat(path)?
+    let mode = node_kind(st)
+    if mode != 0x4000 && mode != 0x8000 && mode != 0xa000 { fail std.os.Errno { code: 2 } }
+    if tree.nodes.len() >= 65536 || tree.path_bytes + path.len() > 16777216 { fail std.os.Errno { code: 28 } }
+    let id = inode_number(mut tree, st[0], st[1], exclusive)?
+    let refs = 1u64
+    if tree.nodes.remove(id) is .Some(old) {
+        tree.path_bytes = tree.path_bytes - old.path.len()
+        refs = refs + old.refs
+    }
+    tree.path_bytes = tree.path_bytes + path.len()
+    tree.nodes.insert(id, FuseNode { path, dev: st[0], ino: st[1], mode, refs, exclusive })
+    let ttl = cache_seconds(exclusive)
+    // Linux owns the live references. Above the requested number of
+    // non-root nodes expire new name lookups immediately. Existing
+    // file handles, inode numbers and immutable file data stay valid.
+    let entry_time = if tree.nodes.len() > tree.dcache + 1 { 0u64 } else { ttl }
+    out.push_u64_le(id)
+    out.push_u64_le(1)
+    out.push_u64_le(entry_time)
+    out.push_u64_le(ttl)
+    out.push_u64_le(0)
+    fuse_attributes(mut out, id, st)
+}
+
+fn proxy_forget(mut tree: FuseTree, id: u64, count: u64) {
+    if id <= 1 || count == 0 { return }
+    let node = tree.nodes.remove(id) ?? { return }
+    if node.refs > count {
+        node.refs = node.refs - count
+        tree.nodes.insert(id, node)
+    } else { tree.path_bytes = tree.path_bytes - node.path.len() }
+}
+
+fn proxy_handle(tree: FuseTree, id: u64, fh: u64, directory: bool) -> i32 fails { std.os.Errno } {
+    let h = tree.handles.lookup(fh) ?? { fail std.os.Errno { code: 9 } }
+    if h.node != id || h.directory != directory { fail std.os.Errno { code: 9 } }
+    h.fd
+}
+
+fn proxy_acquire(mut tree: FuseTree, id: u64, directory: bool, flags: u32, mut out: std.bytes.Bytes)
+    needs { Linux } fails { std.os.Errno } {
+    // Reject write modes, creation, truncation and append even if a
+    // future kernel sends them on this read-only connection.
+    if (flags & 0x643) != 0 { fail std.os.Errno { code: 30 } }
+    let node = tree.nodes.get_view(id) ?? { fail std.os.Errno { code: 116 } }
+    if node.mode == 0xa000 { fail std.os.Errno { code: 40 } }
+    if directory != (node.mode == 0x4000) { fail std.os.Errno { code: if directory { 20 } else { 21 } } }
+    let fd = node_file(node, if directory { DIRECTORY } else { 0x900 })?
+    // An immutable directory can retain its getdents pages across opens.
+    let cache = if !node.exclusive { 0u32 } else if directory { 10u32 } else { 2u32 }
+    let fds = tree.opened.remove(id) ?? Set.new<i32>()
+    let _ = fds.insert(fd)
+    tree.opened.insert(id, fds)
+    tree.handle = tree.handle + 1
+    tree.handles.insert(tree.handle, FuseHandle { fd, node: id, directory })
+    out.push_u64_le(tree.handle)
+    out.push_u32_le(cache)
+    out.push_u32_le(0)
+}
+
+fn proxy_release(mut tree: FuseTree, id: u64, fh: u64, directory: bool) needs { Linux } fails { std.os.Errno } {
+    let fd = proxy_handle(tree, id, fh, directory)?
+    let _ = tree.handles.remove(fh)
+    if tree.opened.remove(id) is .Some(fds) {
+        let _ = fds.remove(fd)
+        if fds.len() > 0 { tree.opened.insert(id, fds) }
+    }
+    close(fd)
+}
+
+test "proxy stat refuses changes to device, inode and file type" {
+    let node = FuseNode { dev: 55, ino: 9, mode: 0x8000, path: std.bytes.Bytes.new() }
+    let st: Vec<u64> = [55, 9, 1, 0x81a4]
+    check_node(node, st)?
+    for i in [0u64, 1u64, 3u64] {
+        let changed = st.clone()
+        changed[i] = 0
+        assert (try check_node(node, changed)).is_err()
+    }
+}
+
+test "proxy names are exactly one Linux component" {
+    let root: Vec<u8> = [47, 0]
+    for part in ["", ".", "..", "a/b", "/abs"] {
+        let invalid: Option<std.bytes.Bytes> = try proxy_child(root, part)
+        assert invalid.is_none()
+    }
+    let dir = proxy_child(root, "bin")?
+    let child = proxy_child(dir, [0xff, 0x31])?
+    assert child.len() == 8 && child.view_range(5, 6)[0] == 0xff
+    assert child.view_range(7, 8)[0] == 0
+}
+
+test "explicit inode policy selects a compatible backend independent of option order" {
+    assert !options(["--inode-numbers=virtual", "version"], "/tmp")?.directfs
+    assert options(["--inode-numbers=passthrough", "version"], "/tmp")?.directfs
+    assert (try options(["--directfs", "--inode-numbers=virtual", "version"], "/tmp")).is_err()
+    assert (try options(["--inode-numbers=virtual", "--directfs=true", "version"], "/tmp")).is_err()
+    assert (try options(["--directfs=false", "--inode-numbers=passthrough", "version"], "/tmp")).is_err()
+    assert (try options(["--inode-numbers=other", "version"], "/tmp")).is_err()
+}
+
+test "proxy inode tables preserve high bits, hard links and the connection-wide quota" {
+    let tree = FuseTree {}
+    let high = 0xffffffffffffffffu64
+    let a = inode_number(mut tree, high, high, false)?
+    assert a == 1
+    assert inode_number(mut tree, high, high, true)? == 2
+    assert inode_number(mut tree, high, 0xffffffff, false)? == 3
+    assert inode_number(mut tree, 0xffffffff, high, false)? == 4
+    assert inode_number(mut tree, high, high, false)? == a
+    assert tree.number_count == 4 && tree.tables.len() == 3
+    tree.number_count = 262143
+    assert inode_number(mut tree, high, 0, false)? == 262144
+    assert (try inode_number(mut tree, 1, 8, false)).is_err()
+    assert (try inode_number(mut tree, high, 8, true)).is_err()
+    assert inode_number(mut tree, high, high, true)? == 2
+    assert inode_number(mut tree, high, high, false)? == a
+    assert tree.number_count == 262144 && tree.tables.len() == 3
+}
+
+test "inode numbers and open handles are separate" {
+    let tree = FuseTree {}
+    assert inode_number(mut tree, 2, 9, false)? == 1
+    let a = inode_number(mut tree, 2, 8, false)?
+    assert a == inode_number(mut tree, 2, 8, false)?
+    assert a != inode_number(mut tree, 2, 8, true)?
+    assert a != inode_number(mut tree, 3, 8, false)?
+    tree.handles.insert(4, FuseHandle { fd: 27, node: a, directory: false })
+    assert proxy_handle(tree, a, 4, false)? == 27
+    let wrong: Option<i32> = try proxy_handle(tree, a, 4, true)
+    assert wrong.is_none()
+}

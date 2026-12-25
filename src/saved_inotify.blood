@@ -1,0 +1,236 @@
+namespace bvisor
+
+// Bind every mark to an already verified file in the same private
+// tmpfs snapshot. Never deserialize a separate pathname or file handle.
+@derive(std.Json, Copy)
+struct FileWatch { wd: i32, target: i32, mask: u32 }
+
+@derive(Copy)
+struct InodeWatch { wd: i32, device: u64, inode: u64, mask: u32 }
+
+priv fn tracked_changes(mask: u32) -> bool {
+    // Reading the archive may trigger ACCESS, OPEN and CLOSE_NOWRITE.
+    // Do not accept watches with any of those events. The remaining
+    // flags include IN_EXCL_UNLINK and IN_ONESHOT.
+    (mask & 0xfce) != 0 && (mask & 0x84000fce) == mask
+}
+
+priv fn inode_watch(line: str) -> InodeWatch fails { Error } {
+    let p = line.split(" ")
+    ensure(p.len() >= 6 && p[0] == "inotify" && p[1].starts_with("wd:") &&
+        p[2].starts_with("ino:") && p[3].starts_with("sdev:") && p[4].starts_with("mask:") &&
+        p[5] == "ignored_mask:0", "malformed inotify mark")?
+    let wd = image_number(p[1][3..p[1].len()])?
+    let inode = image_number(p[2][4..p[2].len()])?
+    let device = image_number(p[3][5..p[3].len()])?
+    let mask = image_number(p[4][5..p[4].len()])?
+    ensure(wd > 0 && wd < 0x7fffffff && inode > 0 && device <= 0xffffffff &&
+        mask <= 0xffffffff && tracked_changes(mask.to_u32()), "unsupported inotify watch or read event")?
+    InodeWatch { wd: wd.to_i32(), inode, device, mask: mask.to_u32() }
+}
+
+priv fn idle_inotify(fd: i32) needs { Linux } fails { Error, std.os.Errno } {
+    let size = std.bytes.Bytes.zeroed(4)
+    let _ = Linux.ioctl(fd, 0x541b, mut size.slice_mut(0, 4))?
+    let poll = [fd.to_u64() | (1u64 << 32)]
+    ensure(std.bytes.load_u32_le(size, 0) == 0 && Linux.poll(mut poll, 1, 0)? == 0,
+        "drain inotify events before checkpoint")?
+}
+
+// Do this before opening files for reading. Even a rejected checkpoint
+// must not manufacture a read event or consume a one-shot watch.
+fn inspect_watches(t: Task, fd: i32) -> Vec<InodeWatch> needs { Linux } fails { Error, std.os.Errno } {
+    let held = Linux.get_task_fd(438, t.pidfd.to_i64(), fd.to_i64(), 0)?.to_i32()
+    defer close(held)
+    idle_inotify(held)?
+    let text = descriptor_text("/proc/${t.pid}/fdinfo/$fd")?
+    let order = Vec.new<i32>()
+    let seen = Map.new<i32, InodeWatch>()
+    for line in text.lines() {
+        if !line.starts_with("inotify") { continue }
+        let item = inode_watch(line)?
+        ensure(order.len() < 128 && seen.lookup(item.wd).is_none(), "invalid inotify watch set")?
+        order.push(item.wd)
+        seen.insert(item.wd, item)
+    }
+    // The kernel reports only active marks. A new instance or one
+    // whose last IN_IGNORED was drained can have an empty list.
+    idle_inotify(held)?
+    order.sort()
+    let items = Vec.with_capacity<InodeWatch>(order.len())
+    for wd in order {
+        let item = seen.lookup(wd) ?? { fail Error { message: "missing inotify mark" } }
+        items.push(item)
+    }
+    items
+}
+
+priv fn watched_file(f: FileImage) -> bool {
+    f.kind == "file" && f.alias < 0 && (!f.transient || temporary_watch(f)) &&
+        f.layer_kind == "tmpfs" && !f.layer.is_empty()
+}
+
+fn resolve_mark(mark: InodeWatch, entries: Vec<FileImage>) -> Option<FileWatch> {
+    for f in entries {
+        if !watched_file(f) || f.inode != mark.inode { continue }
+        if watch_device(f.device) == mark.device {
+            return .Some(FileWatch { wd: mark.wd, target: f.fd, mask: mark.mask })
+        }
+    }
+    .None
+}
+
+fn attach_watches(mut entries: Vec<FileImage>, marks: Map<i32, Vec<InodeWatch>>) fails { Error } {
+    for i in 0..entries.len() {
+        if entries[i].kind != "inotify" || entries[i].alias >= 0 { continue }
+        let list = marks.get_view(entries[i].fd) ?? { fail Error { message: "missing inotify descriptor" } }
+        let items = Vec.new<FileWatch>()
+        for j in 0..list.len() {
+            let watch = resolve_mark(list[j], entries) ?? { fail Error { message: "inotify target outside private tmpfs" } }
+            items.push(watch)
+        }
+        entries[i].watches = items
+    }
+}
+
+fn empty_inotify_count(task: TaskImage) -> u64 {
+    let count = 0u64
+    for f in task.entries {
+        if f.kind == "inotify" && f.alias < 0 && f.watches.is_empty() { count = count + 1 }
+    }
+    count
+}
+
+fn file_watch_count(task: TaskImage) -> u64 fails { Error } {
+    let count = 0u64
+    for f in task.entries {
+        let source = f.kind == "inotify" && f.alias < 0
+        ensure((source || f.watches.is_empty()) && f.watches.len() <= 128, "invalid inotify instance")?
+        if !source { continue }
+        count = count + f.watches.len()
+        ensure(count <= 256, "too many inotify marks")?
+        let last = 0i32
+        let seen = Set.new<i32>()
+        for item in f.watches {
+            ensure(item.wd > last && item.wd < 2147483647 && tracked_changes(item.mask) &&
+                seen.insert(item.target), "invalid inotify watch")?
+            let found = for p in task.entries {
+                if p.fd == item.target { break watched_file(p) }
+            } else { false }
+            ensure(found, "invalid inotify target")?
+            last = item.wd
+        }
+    }
+    count
+}
+
+priv fn add_saved_mark(fd: i32, item: FileWatch, target: FileImage) needs { Linux }
+    fails { Error, std.os.Errno } {
+    // Only a verified private layer is eligible. Bind via the descriptor
+    // in the new guest's procfs after installation and privilege drop.
+    ensure(watched_file(target) && fs_type(item.target)? == 0x01021994 &&
+        same_file(stat_words(item.target)?, target), "inotify target changed")?
+    let path = "/proc/self/fd/${item.target}"
+    let pin = open(path, O_PATH | CLOEXEC, 0)?
+    defer close(pin)
+    ensure(same_file(stat_words(pin)?, target), "inotify needs the guest's procfs descriptor links")?
+    let wd = provide { std.mem.Arena } {
+        Linux.inotify_watch(254, fd.to_i64(), cstr(path)?, item.mask.to_u64())?
+    }
+    ensure(wd == item.wd.to_i64(), "inotify watch descriptor changed")?
+}
+
+// An empty instance has no saved target. Generate one event with a
+// fresh non-executable memory file in the loader. No saved pathname or
+// descriptor participates and the anonymous file is closed immediately.
+priv fn temporary_ignored(fd: i32) needs { Linux } fails { Error, std.os.Errno } {
+    let tmp = Linux.memfd(c"bvisor-inotify", 11)?
+    defer close(tmp)
+    let path = "/proc/self/fd/$tmp"
+    let pin = open(path, O_PATH | CLOEXEC, 0)?
+    defer close(pin)
+    let original = stat_words(tmp)?
+    let resolved = stat_words(pin)?
+    ensure(original[0] == resolved[0] && original[1] == resolved[1] && (resolved[3] & 0xf000) == 0x8000,
+        "cannot verify temporary inotify target")?
+    let wd = provide { std.mem.Arena } {
+        Linux.inotify_watch(254, fd.to_i64(), cstr(path)?, 4)?
+    }
+    ensure(wd == 1, "unexpected temporary watch descriptor")?
+    let _ = Linux.inotify_remove(255, fd.to_i64(), 1)?
+}
+
+// Removing a temporary mark emits IN_IGNORED without changing the
+// verified target. Deliver the disabled epoll registrations while that
+// event is readable, then drain and check it before adding real marks.
+priv fn prime_inotify(task: TaskImage, fd: i32, aliases: Map<i32, i32>,
+    order: Vec<u64>, mut record: std.bytes.Bytes) needs { Linux } fails { Error, std.os.Errno } {
+    for i in order {
+        for item in task.entries[i].interests {
+            if !item.disabled() || (aliases.lookup(item.target) ?? -1) != fd { continue }
+            install_interest(task.entries[i].fd, item, original_number(task.replacements, item.target), true, mut record)?
+        }
+    }
+    let event = std.bytes.Bytes.zeroed(16)
+    ensure(readable(fd, 0) && Linux.read(fd, mut event.slice_mut(0, 16))? == 16 &&
+        std.bytes.load_u32_le(event, 0) == 1 && std.bytes.load_u32_le(event, 4) == 0x8000 &&
+        std.bytes.load_u64_le(event, 8) == 0, "unexpected inotify event during epoll replay")?
+    idle_inotify(fd)?
+}
+
+fn restore_watches(task: TaskImage, order: Vec<u64>, mut record: std.bytes.Bytes)
+    -> Set<i32> needs { Linux } fails { Error, std.os.Errno } {
+    let aliases = Map.new<i32, i32>()
+    let disabled = Set.new<i32>()
+    for f in task.entries {
+        if f.kind == "inotify" { aliases.insert(f.fd, if f.alias < 0 { f.fd } else { f.alias }) }
+    }
+    if aliases.is_empty() { return disabled }
+    let prime = Set.new<i32>()
+    for i in order {
+        for item in task.entries[i].interests {
+            if item.disabled() && aliases.lookup(item.target) is .Some(fd) {
+                prime.insert(fd)
+                disabled.insert(item.target)
+            }
+        }
+    }
+    for f in task.entries {
+        if f.kind != "inotify" || f.alias >= 0 { continue }
+        if f.watches.is_empty() && prime.contains(f.fd) {
+            temporary_ignored(f.fd)?
+            prime_inotify(task, f.fd, aliases, order, mut record)?
+        }
+        let next = 1i32
+        for item in f.watches {
+            let index = for i in 0..task.entries.len() {
+                if task.entries[i].fd == item.target { break i }
+            } else { fail Error { message: "missing inotify target" } }
+            if next == 1 && prime.contains(f.fd) {
+                add_saved_mark(f.fd, FileWatch { wd: 1, target: item.target, mask: 4 }, task.entries[index])?
+                let _ = Linux.inotify_remove(255, f.fd.to_i64(), 1)?
+                prime_inotify(task, f.fd, aliases, order, mut record)?
+                next = 2
+            }
+            if item.wd != next {
+                // INOTIFY_IOC_SETNEXTWD takes the number directly, never
+                // an image pointer. The ordinary guest filter denies it.
+                let _ = Linux.ioctl_arg(f.fd, 0x40044900, item.wd)?
+            }
+            next = item.wd + 1
+            add_saved_mark(f.fd, item, task.entries[index])?
+        }
+        idle_inotify(f.fd)?
+    }
+    disabled
+}
+
+test "inotify marks use hex fields and never restore handles or read watches" {
+    let m = inode_watch("inotify wd:a ino:42 sdev:ff mask:84000fc0 ignored_mask:0 fhandle-bytes:c fhandle-type:1")?
+    assert m.wd == 10 && m.device == 255 && m.inode == 66 && m.mask == 0x84000fc0
+    for mask in ["0", "1", "20", "10", "fff", "84000000", "100000002", "40000004"] {
+        assert (try inode_watch("inotify wd:1 ino:1 sdev:1 mask:$mask ignored_mask:0")).is_err()
+    }
+    assert (try inode_watch("inotify wd:1 ino:1 sdev:1 mask:2 ignored_mask:1")).is_err()
+    assert (try inode_watch("inotify wd:ffffffff ino:1 sdev:1 mask:2 ignored_mask:0")).is_err()
+}

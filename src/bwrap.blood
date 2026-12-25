@@ -1,0 +1,223 @@
+namespace bvisor
+
+// Build the same launch plan as an OCI bundle. An empty tmpfs is the
+// starting filesystem unless the first mount explicitly selects a root.
+struct Wrap {
+    parent: i32 = -1
+    parents: Vec<i32> = []
+    die_with_parent: bool = false
+    root: str = ""
+    readonly: bool = false
+    mounts: Vec<Mount> = []
+    hostname: str = "bvisor"
+    unshare_user: bool = false
+    custom_ids: bool = false
+    uid: u32 = 0
+    gid: u32 = 0
+    argv0: str = ""
+    mode: str = ""
+    env: Vec<str> = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "TERM=xterm"]
+}
+
+// Pin the parent observed on entry and this launcher before forking.
+// The supervisor watches both identities without polling numeric PIDs.
+fn wrap_parents(parent: i32) -> Vec<i32> needs { Linux } fails { Error, std.os.Errno } {
+    ensure(parent > 0, "bwrap parent is outside the PID namespace")?
+    let fd = Linux.pidfd(434, parent.to_i64(), 0)?.to_i32()
+    errdefer close(fd)
+    ensure(Linux.parent_pid() == parent && !readable(fd, 0), "bwrap parent exited during startup")?
+    let launcher = Linux.pidfd(434, Linux.pid().to_i64(), 0)?.to_i32()
+    [fd, launcher]
+}
+
+// The guest always drops the full set. Validate explicit drops so an
+// invalid name cannot silently appear to have the requested effect.
+priv fn wrap_capability(name: str) -> bool {
+    let cap = std.text.ascii_upper_str(name.trim())
+    if cap == "ALL" { return true }
+    let key = if cap.starts_with("CAP_") { cap[4..cap.len()].clone() } else { cap.clone() }
+    match key {
+        "CHOWN" | "DAC_OVERRIDE" | "DAC_READ_SEARCH" | "FOWNER" | "FSETID" | "KILL" |
+        "SETGID" | "SETUID" | "SETPCAP" | "LINUX_IMMUTABLE" | "NET_BIND_SERVICE" |
+        "NET_BROADCAST" | "NET_ADMIN" | "NET_RAW" | "IPC_LOCK" | "IPC_OWNER" |
+        "SYS_MODULE" | "SYS_RAWIO" | "SYS_CHROOT" | "SYS_PTRACE" | "SYS_PACCT" |
+        "SYS_ADMIN" | "SYS_BOOT" | "SYS_NICE" | "SYS_RESOURCE" | "SYS_TIME" |
+        "SYS_TTY_CONFIG" | "MKNOD" | "LEASE" | "AUDIT_WRITE" | "AUDIT_CONTROL" |
+        "SETFCAP" | "MAC_OVERRIDE" | "MAC_ADMIN" | "SYSLOG" | "WAKE_ALARM" |
+        "BLOCK_SUSPEND" | "AUDIT_READ" | "PERFMON" | "BPF" | "CHECKPOINT_RESTORE" => true,
+        _ => false,
+    }
+}
+
+fn wrap_option(mut w: Wrap, key: str, args: Vec<str>, mut i: u64, parts: Vec<str>) fails { Error } {
+    match key {
+        "unshare-all" | "unshare-net" | "unshare-user" | "unshare-uts" | "unshare-pid" |
+        "unshare-ipc" | "unshare-cgroup" | "new-session" | "as-pid-1" | "die-with-parent" => {
+            ensure(parts.len() == 1, "--$key takes no value")?
+            if key == "die-with-parent" { w.die_with_parent = true }
+            if key == "unshare-user" || key == "unshare-all" { w.unshare_user = true }
+        },
+        "clearenv" => { ensure(parts.len() == 1, "--clearenv takes no value")?; w.env.clear() },
+        "uid" | "gid" => {
+            let id = id_number(opt_value(args, mut i, parts)?)?.to_u32()
+            if key == "uid" { w.uid = id } else { w.gid = id }
+            w.custom_ids = true
+        },
+        "hostname" => w.hostname = opt_value(args, mut i, parts)?,
+        "cap-drop" => ensure(wrap_capability(opt_value(args, mut i, parts)?), "unknown bwrap capability")?,
+        "argv0" => {
+            ensure(w.argv0.is_empty(), "--argv0 specified twice")?
+            w.argv0 = opt_value(args, mut i, parts)?
+            ensure(!w.argv0.is_empty(), "empty --argv0")?
+        },
+        "setenv" | "unsetenv" => {
+            let name = opt_value(args, mut i, parts)?
+            ensure(!name.is_empty() && !name.contains("="), "invalid environment name")?
+            w.env.retain { s => !s.starts_with("$name=") }
+            if key == "setenv" {
+                let value = opt_value(args, mut i, [key.clone()])?
+                w.env.push("$name=$value")
+            }
+        },
+        "bind" | "ro-bind" => {
+            let src = opt_value(args, mut i, parts)?
+            let dst = opt_value(args, mut i, [key.clone()])?
+            let readonly = key == "ro-bind"
+            ensure(!src.is_empty(), "empty bind source")?
+            if dst == "/" {
+                ensure(w.root.is_empty() && w.mounts.is_empty(), "root bind must be the first mount")?
+                w.root = src
+                w.readonly = readonly
+            } else {
+                let m = Mount { destination: dst, source: src, r#type: "bind", options: [if readonly { "ro" } else { "rw" }] }
+                validate_mount(m)?
+                w.mounts.push(m)
+            }
+        },
+        "perms" => {
+            let mode = opt_value(args, mut i, parts)?
+            ensure(!mode.is_empty() && mode.len() <= 4 && !mode.contains(" "), "expected octal mode")?
+            ensure(read_oct(mode, 0, mode.len())? <= 1023, "invalid directory mode")?
+            w.mode = mode
+        },
+        "dev" | "proc" | "tmpfs" | "dir" => {
+            let dst = opt_value(args, mut i, parts)?
+            ensure(absolute(dst) && std.path.normalize(dst) != "/", "expected absolute mountpoint")?
+            if key == "dev" {
+                ensure(dst == "/dev", "--dev requires /dev")?
+                w.mounts.push(Mount { destination: dst, r#type: "tmpfs", options: ["mode=755"] })
+                w.mounts.push(Mount { destination: "/dev/pts", r#type: "devpts", options: ["newinstance", "ptmxmode=0666", "mode=0620"] })
+                w.mounts.push(Mount { destination: "/dev/shm", r#type: "tmpfs", options: ["mode=1777", "noexec"] })
+            } else if key == "proc" {
+                ensure(dst == "/proc", "--proc requires /proc")?
+                w.mounts.push(Mount { destination: dst, r#type: "proc" })
+            } else {
+                let mode = if w.mode.is_empty() { "0755" } else { w.mode.clone() }
+                w.mounts.push(Mount { destination: dst, r#type: key.clone(), options: ["mode=$mode"] })
+                w.mode = ""
+            }
+        },
+        _ => fail Error { message: "unsupported bwrap option --$key" },
+    }
+}
+
+const WRAP_HELP: str = r#"runb bwrap [OPTIONS] [--] COMMAND [ARG ...]
+
+  --bind SRC DEST | --ro-bind SRC DEST    Mount a file or directory
+  --tmpfs DEST | --dir DEST               Make private storage or a directory
+  --perms OCTAL                           Mode for the next --dir or --tmpfs
+  --dev /dev | --proc /proc               Set up the standard device or process tree
+  --chdir DIR                             Translate a bound host path or use a guest path
+  --clearenv | --setenv KEY VALUE | --unsetenv KEY
+  --hostname NAME | --argv0 NAME
+  --unshare-all | --unshare-user          Required for --uid UID and --gid GID
+  --unshare-cgroup | --unshare-ipc | --unshare-net | --unshare-pid | --unshare-uts
+  --cap-drop NAME | --new-session | --as-pid-1 | --die-with-parent
+  --version | --help
+
+The default environment contains PATH and TERM. The command runs as guest PID 1
+with no capabilities. A root bind of / projects only the system directories.
+"#
+
+// Match complete path components and translate only within a declared
+// bind. Never use a host directory handle as a guest working directory.
+priv fn wrap_translation(base: str, host: str, m: Mount) -> Option<str> {
+    if m.source.is_empty() { return .None }
+    let path = if m.source.starts_with("/") { m.source.clone() } else { std.path.join(base, m.source) }
+    // Host / is a selective system directory projection. Most working
+    // directories do not exist in it and a later bind can supply one.
+    let root = std.path.normalize(path)
+    if root == "/" || !absolute(root) { return .None }
+    if host == root { return .Some(std.path.normalize(m.destination)) }
+    if !host.starts_with("$root/") { return .None }
+    let suffix = host[root.len() + 1..host.len()].clone()
+    .Some(std.path.normalize(std.path.join(m.destination, suffix)))
+}
+
+fn wrap_cwd(o: Options) -> str fails { Error } {
+    if o.command == "bwrap" && absolute(o.bundle) {
+        let raw = if o.cwd.is_empty() { o.bundle.clone() } else if o.cwd.starts_with("/") { o.cwd.clone() }
+            else { std.path.join(o.bundle, o.cwd) }
+        ensure(absolute(raw), "invalid bwrap working directory")?
+        let host = std.path.normalize(raw)
+        let root = Mount { source: o.wrap.root.clone(), destination: "/" }
+        if wrap_translation(o.bundle, host, root) is .Some(path) { return path }
+        for m in o.wrap.mounts {
+            if m.r#type == "bind" && wrap_translation(o.bundle, host, m) is .Some(path) {
+                return path
+            }
+        }
+    }
+    if o.cwd.is_empty() { "/" } else { o.cwd.clone() }
+}
+
+test "bwrap maps the launcher working directory only from a matching source" {
+    let o = options(["bwrap", "--ro-bind", "/", "/", "--ro-bind", "/work", "/tree", "--", "true"], "/state")?
+    o.bundle = "/work/repo"
+    assert wrap_cwd(o)? == "/tree/repo"
+    o.cwd = "src"
+    assert wrap_cwd(o)? == "/tree/repo/src"
+    o.cwd = "/work"
+    assert wrap_cwd(o)? == "/tree"
+    o.cwd = "/working"
+    assert wrap_cwd(o)? == "/working"
+    o.command = "sandboxexec"
+    o.cwd = "/work"
+    assert wrap_cwd(o)? == "/work"
+}
+
+fn wrap_config(o: Options) -> Config fails { Error } {
+    let w = o.wrap
+    ensure(w.mode.is_empty(), "--perms needs --dir or --tmpfs")?
+    ensure(!o.args.is_empty(), "bwrap requires a command")?
+    ensure(!w.custom_ids || w.unshare_user, "bwrap --uid and --gid require --unshare-user or --unshare-all")?
+    let cwd = wrap_cwd(o)?
+    let p = Process { args: o.args.clone(), user: User { uid: w.uid, gid: w.gid }, env: w.env.clone(), cwd }
+    if !w.argv0.is_empty() { p.args[0] = w.argv0.clone() }
+    validate_process(p)?
+    ensure(!w.hostname.is_empty() && w.hostname.len() <= 64, "invalid hostname")?
+    let root = Root { path: if w.root.is_empty() { "/" } else { w.root.clone() }, readonly: w.readonly }
+    Config { ociVersion: "1.2.1", root, hostname: w.hostname.clone(), process: p, mounts: w.mounts.clone() }
+}
+
+test "bwrap preserves order and command arguments" {
+    let o = options(["bwrap", "--clearenv", "--ro-bind", "/usr", "/usr", "--setenv", "A", "b=c", "--tmpfs", "/tmp", "--", "true", "--foo"], "/state")?
+    let c = wrap_config(o)?
+    assert c.mounts[1].destination == "/tmp"
+    assert c.process.args[1] == "--foo"
+    assert c.process.env == ["A=b=c"]
+}
+
+test "bwrap validates capability names, argv0 and option adjacency" {
+    let o = options(["bwrap", "--cap-drop", "all", "--cap-drop", "CAP_KILL", "--cap-drop", "net_raw",
+        "--die-with-parent", "--as-pid-1", "--", "true"], "/tmp")?
+    assert o.wrap.die_with_parent
+    let cases: Vec<Vec<str>> = [["--cap-add", "SYS_ADMIN"], ["--cap-drop", "unknown"], ["--argv0", ""],
+        ["--argv0", "a", "--argv0", "b"], ["--perms", "0600", "--chdir", "/", "--dir", "/d"]]
+    for bad in cases {
+        let args: Vec<str> = ["bwrap"]
+        for a in bad { args.push(a.clone()) }
+        args.push("true")
+        assert (try options(args, "/tmp")).is_err()
+    }
+}

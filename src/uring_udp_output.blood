@@ -1,0 +1,64 @@
+namespace bvisor
+
+// The payload precedes the copied name, length, ancillary records and
+// final status in guest write order. All ranges belong to one packet.
+// Padding between control messages remains owned by the guest.
+struct DatagramOutput {
+    payload: u64 = 0
+    targets: Vec<AioSlice> = []
+    metadata: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn DatagramOutput.packet(mut out: DatagramOutput, address: u64, size: u64) {
+    if size == 0 { return }
+    out.targets.push(AioSlice { address, size })
+    out.payload = out.payload + size
+}
+
+fn DatagramOutput.record(mut out: DatagramOutput, address: u64, bytes: [u8]) {
+    if bytes.is_empty() { return }
+    out.targets.push(AioSlice { address, size: bytes.len() })
+    out.metadata.push_bytes(bytes)
+}
+
+// The private recvmsg header area is no longer in use. Stage the
+// reconstructed records there. Only the precise lengths of the payload
+// and the filtered records can be read by process_vm_writev.
+priv fn DatagramOutput.scatter(out: DatagramOutput, mut pins: SubmissionPins, r: Request, s: DatagramScratch)
+    -> bool needs { Linux } fails { std.os.Errno } {
+    if !pins.access.use_vm || out.targets.len() < 2 || out.metadata.len() > DATAGRAM_DATA { return false }
+    let dest = ReadDestinations { remote: Vec.with_capacity<u64>(out.targets.len() * 2) }
+    for part in out.targets { if !dest.add(part) { return false } }
+    if dest.total != out.payload + out.metadata.len() { fail std.os.Errno { code: 5 } }
+    if !out.metadata.is_empty() { let _ = Linux.put(s.base, out.metadata) }
+    let local: [u64; 4] = [s.base + DATAGRAM_DATA, out.payload, s.base, out.metadata.len()]
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let n = try { Linux.write_init(r.tid.to_i32(), local, 2, dest.remote, out.targets.len(), 0)? } catch {
+        std.os.Errno { code } if code == 1 || code == 13 || code == 38 => {
+            pins.access.use_vm = false
+            return false
+        },
+        _ => fail std.os.Errno { code: 14 },
+    }
+    // A positive short write may have changed earlier destinations.
+    // Never replay those writes, including when the ranges overlap.
+    if n != dest.total.to_i64() { fail std.os.Errno { code: 14 } }
+    true
+}
+
+fn DatagramOutput.deliver(out: DatagramOutput, mut pins: SubmissionPins, r: Request, s: DatagramScratch)
+    needs { Linux } fails { std.os.Errno } {
+    if out.payload > s.capacity { fail std.os.Errno { code: 5 } }
+    if out.scatter(mut pins, r, s)? { return }
+    let pos = 0u64
+    for part in out.targets {
+        if pos < out.payload {
+            if part.size > out.payload - pos { fail std.os.Errno { code: 5 } }
+            s.output(mut pins, r, part.address, pos, part.size)?
+        } else {
+            let i = pos - out.payload
+            socket_output(mut pins, r, part.address, out.metadata.view_range(i, i + part.size))?
+        }
+        pos = pos + part.size
+    }
+}

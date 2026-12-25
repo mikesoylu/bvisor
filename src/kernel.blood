@@ -1,0 +1,525 @@
+namespace bvisor
+
+struct Kernel {
+    audit: RefAudit = RefAudit {}
+    init_signal: i32 = 0
+    peer_pending: u64 = 0
+    peer_release: u64 = 0
+    peer_mask_until: u64 = 0
+    peer_send_until: u64 = 0
+    peer_waiting: Vec<PeerWait> = []
+    hostname: str
+    linux32: bool = false
+    domain: str
+    boot_id: str
+    dir: str = ""
+    group: str = ""
+    anonymous: Set<u64> = Set.new<u64>()
+    broker: i32 = -1
+    proxied: bool = false
+    image_device: u64 = 0
+    root_fd: i32 = -1
+    probes: ProbeCache = ProbeCache {}
+    restricted: Set<i32> = Set.new<i32>()
+    devpts: Set<u64> = Set.new<u64>()
+    landlock_abi: u64 = 0
+    cached_opens: u64 = 0
+    static_files: Map<str, VirtualBacking> = Map.new<str, VirtualBacking>()
+    static_dir: i32 = -1
+    proc_tree: i32 = -1
+    notices: Vec<CheckpointNotice> = []
+    stubs: Vec<str> = []
+    proc_listings: bool = false
+    thp_disable: u32 = 0
+    gvisor_marker: bool = false
+    spec_environment: str = ""
+    compact_stubs: bool = false
+    proc_entries: Vec<ProcName> = []
+    private_tcp_options: bool = false
+    attrs: GuestAttrs = GuestAttrs {}
+    filesystems: SyncDomain = SyncDomain {}
+    network: i32 = -1
+    routes: RouteDomain = RouteDomain {}
+    shutdowns: ShutdownLog = ShutdownLog {}
+    memberships: MembershipLog = MembershipLog {}
+    tcp_segments: TcpSegments = TcpSegments {}
+    proc: bool = false
+    sysfs: bool = false
+    cgroup_mount: bool = false
+    cpu: CpuView = CpuView {}
+    numa: Numa = Numa {}
+    rings: Keyrings = Keyrings {}
+    loads: Loads = Loads {}
+    queues: QueueDomain = QueueDomain {}
+    sems: SemDomain = SemDomain {}
+    completions: i32 = -1
+    aio: Vec<AioContext> = []
+    io_rings: Vec<IoRing> = []
+    launch: LaunchMonitor = .Gate
+    shared_vm: bool = false
+    has_advice: bool = false
+    offsets: RingOffsets = RingOffsets {}
+    masks: Vec<str> = []
+    opens: u64 = 0
+    boot: u64
+    uts: std.bytes.Bytes
+    calls: u64 = 0
+    coverage: std.bytes.Bytes = std.bytes.Bytes.new()
+    sockets: u64 = 0
+    init_pid: i32 = 0
+    memory: u64 = 0
+    tasks: u64 = 1
+    process_log: ProcessLog = ProcessLog {}
+    schedules: Vec<ScheduleOwner> = []
+    trace: bool = false
+    trace_output: LogOutput = LogOutput {}
+    trace_size: u64 = 0
+    trace_event: bool = false
+    user_log: UserLog = UserLog {}
+    trace_filter: Map<u32, str> = Map.new<u32, str>()
+    sessions: Vec<TraceSession> = []
+}
+
+fn Kernel.new(hostname: str, domain: str, boot_id: str, trace: bool) -> Kernel needs { std.sys.Clock } {
+    let uts = std.bytes.Bytes.new()
+    for field in ["Linux", hostname.clone(), "6.1.0-bvisor", "#1 SMP bvisor", "x86_64", domain.clone()] {
+        let n = uts.len()
+        uts.push_str(field)
+        uts.resize(n + 65, 0)
+    }
+    Kernel { hostname: hostname.clone(), boot_id: boot_id.clone(), domain: domain.clone(), boot: std.sys.Clock.now(), uts, trace }
+}
+
+fn Kernel.info(k: Kernel) -> std.bytes.Bytes needs { Linux, std.sys.Clock } {
+    let buf = std.bytes.Bytes.zeroed(112)
+    let u = proc_memory(k, false)
+    buf.put_u64_le(0, (std.sys.Clock.now() - k.boot) / 1000000000)
+    buf.put_u64_le(8, k.loads.one)
+    buf.put_u64_le(16, k.loads.five)
+    buf.put_u64_le(24, k.loads.fifteen)
+    buf.put_u64_le(32, k.memory)
+    buf.put_u64_le(40, u.free(k.memory))
+    buf.put_u64_le(48, u.shared)
+    let threads = if k.group.is_empty() { runnable_tasks(k.dir).total }
+        else { number(proc_text("${k.group}/pids.current").trim()) ?? runnable_tasks(k.dir).total }
+    buf.put_u16_le(80, std.num.min(threads, 65535).to_u16())
+    buf.put_u32_le(104, 1)
+    buf
+}
+
+@derive(Copy)
+struct Request {
+    fd: i32
+    flags6: u32 = 0
+    id: u64
+    tid: u32
+    nr: u32
+    a: u64
+    b: u64
+    c: u64
+    d: u64 = 0
+    e: u64 = 0
+}
+
+fn Request.valid(r: Request) -> bool needs { Linux } {
+    let expected: [u64; 1] = [r.id]
+    (Linux.ioctl_in(r.fd, 0x40082102, expected) ?? -1) == 0
+}
+
+// Pin only the requesting thread's file table and reject O_PATH
+// before metadata operations. The caller owns the returned duplicate.
+fn Request.held_file(r: Request) -> i32 needs { Linux } fails { std.os.Errno } {
+    let fd = r.a & 0xffffffff
+    if fd > 0x7fffffff { fail std.os.Errno { code: 9 } }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let task = Linux.pidfd(434, r.tid.to_i64(), 128)?
+    defer close(task.to_i32())
+    r.held_by(task)?
+}
+
+priv fn Request.duplicate_entry(r: Request, task: i64) -> i32 needs { Linux } fails { std.os.Errno } {
+    let fd = r.a & 0xffffffff
+    if fd > 0x7fffffff { fail std.os.Errno { code: 9 } }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let copy = Linux.get_task_fd(438, task, fd.to_i64(), 0)?.to_i32()
+    errdefer close(copy)
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    copy
+}
+
+fn Request.held_by(r: Request, task: i64) -> i32 needs { Linux } fails { std.os.Errno } {
+    let copy = r.duplicate_entry(task)?
+    errdefer close(copy)
+    if (Linux.fcntl(copy, 3, 0)? & O_PATH) != 0 { fail std.os.Errno { code: 9 } }
+    copy
+}
+
+// fsopen cannot grant an fs context, and inherited contexts cannot be
+// configured either. Any open descriptor (including O_PATH) is the wrong
+// type. Distinguish it from an empty slot using the caller's own table.
+priv fn refuse_fsconfig(r: Request) needs { Linux } fails { std.os.Errno } {
+    if !r.valid() { return }
+    let task = Linux.pidfd(434, r.tid.to_i64(), 128)?
+    defer close(task.to_i32())
+    let entry = r.duplicate_entry(task)?
+    defer close(entry)
+    r.respond(0, 22)
+}
+
+fn Request.input(r: Request, address: u64, size: u64) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    if address == 0 || address >= 0x8000000000000000 || size > 65536 {
+        fail std.os.Errno { code: 14 }
+    }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let p = checked_alloc(size)?
+    defer Linux.free(p)
+    let n = Linux.peek(r.tid.to_i32(), [p, size], 1, [address, size], 1, 0)?
+    if n != size.to_i64() || !r.valid() { fail std.os.Errno { code: 14 } }
+    let buf = std.bytes.Bytes.zeroed(size)
+    let _ = Linux.get(mut buf.slice_mut(0, size), p, size)
+    buf
+}
+
+// PROCMAP_QUERY on /proc/TID/maps. A single result can cover multiple
+// pages. Query every intersecting VMA before copying the first byte.
+fn mapped_region(maps: i32, address: u64, size: u64, access: u64) -> bool needs { Linux } {
+    if address == 0 || address >= 0x8000000000000000 || size > 0x8000000000000000 - address { return false }
+    let cursor = address
+    while cursor < address + size {
+        let query: [u64; 13] = [104, access, cursor, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        if (Linux.ioctl_words(maps, 0xc0686611, mut query) ?? -1) != 0 { return false }
+        let start = query[3]
+        let end = query[4]
+        if start > cursor || end <= cursor || (query[5] & access) != access { return false }
+        cursor = end
+    }
+    true
+}
+
+fn writable_region(maps: i32, address: u64, size: u64) -> bool needs { Linux } {
+    mapped_region(maps, address, size, 2) // PROCMAP_QUERY_VMA_WRITABLE
+}
+
+fn check_memory_api() needs { Linux } fails { Error, std.os.Errno } {
+    let addr = checked_alloc(1)?
+    defer Linux.free(addr)
+    let maps = open("/proc/self/maps", 0, 0)?
+    defer close(maps)
+    ensure(writable_region(maps, addr, 1), "PROCMAP_QUERY required for guest memory access (Linux 6.11+)")?
+}
+
+// Pin the address space before validating the notification. A stale TID
+// cannot redirect the write to another process. proc mem may force writes
+// to read-only private pages, so check the guest's mapping first. Other
+// guest threads can still race permission changes in their shared address
+// space. The check is for guest ABI behavior, not cross-task isolation.
+fn Request.copy_out(r: Request, address: u64, data: [u8]) -> u32 needs { Linux } {
+    if address == 0 || address >= 0x8000000000000000 { return 14 }
+    let base = "/proc/${r.tid}"
+    let mem = open("$base/mem", 1, 0) ?? -1
+    if mem < 0 { return 14 }
+    defer close(mem)
+    let maps = open("$base/maps", 0, 0) ?? -1
+    if maps < 0 { return 14 }
+    defer close(maps)
+    r.write_memory(mem, maps, address, data)
+}
+
+fn Request.write_memory(r: Request, mem: i32, maps: i32, address: u64, data: [u8]) -> u32 needs { Linux } {
+    if !r.valid() { return 2 }
+    if !writable_region(maps, address, data.len()) { return 14 }
+    if !r.valid() { return 2 }
+    let n = Linux.pwrite(mem, data, address.to_i64()) ?? -1
+    if n == data.len().to_i64() { 0 } else { 14 }
+}
+
+fn Request.respond(r: Request, value: u64, errno: u32) needs { Linux } {
+    let _ = r.complete(value, errno)
+}
+
+fn Request.complete(r: Request, value: u64, errno: u32) -> bool needs { Linux } {
+    // seccomp_notif_resp on amd64 packs error and flags in the final word.
+    let error = if errno == 0 { 0u64 } else { 0x100000000 - errno.to_u64() }
+    let response: [u64; 3] = [r.id, value, error]
+    (Linux.ioctl_in(r.fd, 0xc0182101, response) ?? -1) == 0
+}
+
+fn Request.inject(r: Request, fd: i32, flags: u32) needs { Linux } {
+    // seccomp_notif_addfd pairs flags with srcfd and newfd with newfd_flags.
+    let source = 2 | (fd.to_u64() << 32) // SECCOMP_ADDFD_FLAG_SEND
+    let target = (flags & 0x80000).to_u64() << 32
+    try {
+        let _ = Linux.ioctl_in(r.fd, 0x40182103, [r.id, source, target])?
+    } catch { std.os.Errno { code } => r.respond(0, code.to_u32()) }
+}
+
+fn socket_allowed(family: u64, kind: u64, proto: u64) -> bool {
+    if kind > 0x8080f || (kind & 0x7f7f0) != 0 { return false }
+    let ty = kind & 15
+    match family {
+        1 => proto == 0 && (ty == 1 || ty == 2 || ty == 5),
+        2 | 10 => (ty == 1 && (proto == 0 || proto == 6)) || (ty == 2 && (proto == 0 || proto == 17)),
+        _ => false,
+    }
+}
+
+fn ping_socket(family: u64, kind: u64, proto: u64) -> bool {
+    (kind & 0xfffffffffff7f7ff) == 2 && ((family == 2 && proto == 1) || (family == 10 && proto == 58))
+}
+
+fn Request.socket(r: Request, host: i32) needs { Linux } {
+    // Datagram ping sockets are confined to the private network. Their
+    // identifiers and ping_group_range checks belong to the guest.
+    if ping_socket(r.a, r.b, r.c) {
+        r.direct()
+        return
+    }
+    if !socket_allowed(r.a, r.b, r.c) { r.respond(0, 97); return }
+    if host >= 0 && r.a != 1 {
+        try { host_socket(host, r)? } catch {
+            std.os.Errno { code } => r.respond(0, code.to_u32()),
+            std.Malformed { .. } => r.respond(0, 5),
+        }
+        return
+    }
+    // The three arguments are immutable scalars. Perform the checked
+    // operation under the guest's own credentials and resource limits.
+    r.direct()
+}
+
+fn received_request(fd: i32, buf: [u64]) -> Request {
+    // The notification header occupies two words. The next two contain
+    // the syscall and audit architecture, then the instruction pointer.
+    Request {
+        fd, id: buf[0], tid: (buf[1] & 0xffffffff).to_u32(),
+        flags6: (buf[9] & 0xffffffff).to_u32(), nr: (buf[2] & 0xffffffff).to_u32(),
+        a: buf[4], b: buf[5], c: buf[6], d: buf[7], e: buf[8],
+    }
+}
+
+fn observe_call(mut k: Kernel, r: Request, exec: bool) needs { Linux, std.sys.Clock } {
+    k.calls = k.calls + 1
+    if r.nr.to_u64() < k.coverage.len() { k.coverage.set(r.nr.to_u64(), 1) }
+    if !k.sessions.is_empty() { record_call(mut k.sessions, r, exec) }
+    if k.trace {
+        if k.trace_filter.get_view(r.nr) is .Some(name) {
+            if k.trace_event {
+                if !k.sessions.is_empty() { record_strace(mut k.sessions, r, name) }
+            } else {
+                let message = "runb: tid=${r.tid} syscall=${r.nr} name=$name${trace_argument(r, k.trace_size)}"
+                if k.trace_output.enabled() { k.trace_output.emit("debug", message) }
+                else { print(2, "$message\n") }
+                k.user_log.trace(r.nr, name)
+            }
+        }
+    }
+}
+
+fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTracer)
+    needs { Linux, std.sys.Fs, std.sys.Clock } {
+    let buf: [u64; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if (Linux.ioctl_words(fd, 0xc0502100, mut buf) ?? -1) != 0 { return }
+    let r = received_request(fd, buf)
+    let before = Option<Vec<i32>>.None
+    if k.audit.fd >= 0 {
+        let snapshot: Option<Vec<i32>> = try ref_snapshot()
+        before = snapshot
+    }
+    defer {
+        if k.audit.fd >= 0 {
+            k.audit = check_references(k, tracer, r.nr, before)
+        }
+    }
+    observe_call(mut k, r, !tasks.is_empty() && fd != tasks[0].notify)
+    match r.nr {
+        0 | 1 | 17 | 18 | 22 | 32 | 33 | 57 | 253 | 283 | 284 | 290 | 292 | 293 | 294 => r.direct(),
+        9 | 11 | 25 => replace_mapping(mut k.numa, r),
+        28 => {
+            k.has_advice = true
+            r.direct()
+        },
+        13 | 56 | 131 | 218 => {
+            if r.nr == 56 && (r.a & 0x10100) == 0x100 {
+                k.shared_vm = true
+                r.direct()
+            } else { observe_registration(mut tracer.siglog, r, tasks) }
+        },
+        58 => {
+            k.shared_vm = true
+            r.direct()
+        },
+        59 | 322 => {
+            if fd == tasks[0].notify { tracer.window.before_exec() }
+            if k.shared_vm && !k.io_rings.is_empty() {
+                let group = request_group(r)
+                if group <= 0 { r.respond(0, 3); return }
+                if !r.valid() { return }
+                detach_ring_memory(mut k.io_rings, group)
+            }
+            r.direct()
+        },
+        16 => {
+            if k.restricted.contains(r.fd) { r.respond(0, 1); return }
+            try { descriptor_control(k.devpts, tasks, r)? } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        37 | 38 => observe_interval(mut k.process_log, r, tasks),
+        222 | 223 => observe_posix(mut k.process_log.posix, r, tasks),
+        2 | 257 | 437 | 4 | 6 | 21 | 262 | 269 | 332 | 439 => {
+            if k.restricted.contains(r.fd) { r.direct(); return }
+            try {
+                if r.nr == 2 || r.nr == 257 || r.nr == 437 { serve_open(mut k, r, tasks)? }
+                else { serve_metadata(mut k, r, tasks, mut tracer.window)? }
+            } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+                std.Malformed { .. } => r.direct(),
+            }
+        },
+        78 | 217 => {
+            try { proc_getdents(mut k, r, tasks[0], mut tracer.window)? } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        89 | 267 => {
+            if !k.proc || k.restricted.contains(r.fd) { r.direct(); return }
+            serve_readlink(mut k, r, tasks[0], mut tracer.window)
+        },
+        41 => {
+            k.sockets = k.sockets + 1
+            if r.a == 16 { route_call(mut k.routes, r, buf[9]) }
+            else { r.socket(k.network) }
+        },
+        54 | 55 => {
+            let level = r.b & 0xffffffff
+            let socket_key = r.c & 0xffffffff
+            if level != 0 && level != 6 && level != 41 && !(level == 1 && (socket_key == 6 || socket_key == 10 || socket_key == 25 || socket_key == 42)) {
+                route_call(mut k.routes, r, buf[9])
+                return
+            }
+            if k.restricted.contains(r.fd) { r.respond(0, 1); return }
+            try {
+                isolated_socket_call(mut k.memberships, mut k.tcp_segments, r, k.completions, k.routes)?
+                r.respond(0, 0)
+            } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        42 | 44 | 45 | 46 | 47 | 49 | 51 | 52 | 299 | 307 => route_call(mut k.routes, r, buf[9]),
+        48 => observe_shutdown(mut k.shutdowns, r),
+        14 => peer_signal_mask(mut k, tasks[0], r, k.peer_send_until),
+        62 | 200 | 234 => peer_init_signal(mut k, tasks[0], r, k.peer_mask_until),
+        63 => guest_uname(k, mut tracer.window, tasks[0], r),
+        64 | 65 | 66 | 220 => {
+            if k.queues.shared { r.direct() }
+            else { sem_call(mut k.sems, r, k.queues.uid, k.queues.gid) }
+        },
+        68 | 69 | 70 | 71 => queue_call(mut k.queues, r),
+        99 => r.respond(0, tracer.window.output(tasks[0], r, r.a, k.info())),
+        103 => if r.a == 3 || r.a == 9 || r.a == 10 { r.respond(0, 0) } else { r.respond(0, 1) },
+        102 | 104 | 105 | 106 | 107 | 108 | 113 | 114 | 117 | 119 | 122 | 123 => {
+            let result = identity_call(r, k.queues.uid, k.queues.gid)
+            r.respond(result.0, result.1)
+        },
+        125 | 126 => guest_caps(mut tracer.grants, r),
+        137 | 138 => {
+            if k.restricted.contains(r.fd) { r.direct(); return }
+            let stats = image_stats(r, k.image_device) ?? .None
+            if stats is .Some(bytes) { r.respond(0, tracer.window.output(tasks[0], r, r.b, bytes)) }
+            else { r.direct() }
+        },
+        140 | 141 | 144 | 145 | 314 | 315 => {
+            try { guest_scheduling(mut k.schedules, r, tracer.signals >= 0)? } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        157 => {
+            match r.a & 0xffffffff {
+                1 => parent_death_signal(mut k.process_log, r, tasks),
+                23 => if tracer.grants.enabled && (r.b & 0xffffffff) == 21 { r.respond(1, 0) } else { r.direct() },
+                36 => observe_control(mut k.process_log, r, tasks, request_group(r)),
+                47 => r.respond(0, ambient_error(r)),
+                0x53564d41 => {
+                    try { set_vma_name(mut k.numa, r)? } catch {
+                        std.os.Errno { code } => r.respond(0, code.to_u32()),
+                    }
+                },
+                _ => r.respond(0, 1),
+            }
+        },
+        170 | 171 => set_uts(mut k, tracer.grants, r),
+        162 | 306 => {
+            try { sync_call(k.filesystems, r)? } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        188 | 189 | 190 | 191 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 => {
+            let device = if k.restricted.contains(r.fd) { 0u64 } else { k.image_device }
+            try { attr_call(mut k.attrs, r, device)? } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        204 => r.affinity(k.cpu, tasks[0], mut tracer.window),
+        206 | 207 | 208 | 209 | 210 | 333 => {
+            // io_pgetevents has a full-width pointer in argument six.
+            let sigset = buf[9]
+            try { aio_call(mut k.aio, k.filesystems, k.group, k.completions, r, sigset)? } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        237 | 238 | 239 => {
+            try { numa_call(mut k.numa, r)? } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        250 => {
+            try { session_call(mut k.rings, r, k.queues.uid, k.queues.gid, tracer.signals >= 0)? } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        308 => {
+            try { guest_setns(tracer.grants, r)? } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        309 => r.getcpu(k.cpu, tasks[0], mut tracer.window),
+        310 | 311 => self_transfer(r),
+        425 | 426 | 427 => {
+            let arg_size = buf[9]
+            let access = tracer.window.access(tasks[0], r)
+            try {
+                io_ring_call(mut k.io_rings, mut tracer.indices, mut k.attrs, k.filesystems, k.group, k.completions,
+                    k.offsets, r, arg_size, access, mut k.shutdowns)?
+            } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        431 => {
+            try { refuse_fsconfig(r)? } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        438 => {
+            try { pidfd_duplicate(r)? } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        444 | 445 | 446 => {
+            try { guest_landlock(mut k.restricted, r, k.landlock_abi)? } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        _ => {
+            k.user_log.unsupported(r.nr)
+            r.respond(0, 38)
+        },
+    }
+}
+
+test "socket policy" {
+    assert socket_allowed(1, 0x80001, 0)
+    assert socket_allowed(10, 0x802, 17)
+    assert !socket_allowed(17, 3, 0)
+    assert !socket_allowed(2, 3, 1)
+    assert !socket_allowed(2, 1, 255)
+}

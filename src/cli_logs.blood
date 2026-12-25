@@ -1,0 +1,141 @@
+namespace bvisor
+
+struct LogOutput {
+    fd: i32 = -1
+    format: str = "text"
+    stderr: bool = false
+}
+
+struct CliLogs {
+    path: str = ""
+    inherited: i32 = -1
+    debug_inherited: i32 = -1
+    debug_user: bool = false
+    errors: LogOutput = LogOutput {}
+    pattern: str = ""
+    commands: str = ""
+    debug: LogOutput = LogOutput {}
+}
+
+fn log_format(name: str) -> bool { name == "text" || name == "json" || name == "json-k8s" }
+
+priv fn log_command(command: str) -> str {
+    if command.is_empty() || command == "help-syscalls" { return "help" }
+    if command.starts_with("profile-") { return "profile" }
+    if command.starts_with("trace-") { return "trace" }
+    if command == "upper" { return "tar" }
+    // A bad command may be logged too. Never splice arbitrary command
+    // text, path separators or parent traversal into a filename.
+    if !valid_id(command) { return "unknown" }
+    command.clone()
+}
+
+fn debug_selected(commands: str, command: str) -> bool {
+    if commands.is_empty() { return true }
+    let exclude = commands.starts_with("!")
+    let start = if exclude { 1u64 } else { 0u64 }
+    let names = commands[start..commands.len()].clone().split(",")
+    names.contains(log_command(command)) != exclude
+}
+
+fn log_path(pattern: str, command: str, now: std.time.Timestamp) -> str {
+    let path = pattern.clone()
+    if path.ends_with("/") { path.push("runb.log.%TIMESTAMP%.%COMMAND%.txt") }
+    let time = std.time.format_rfc3339(now).replace("-", "").replace(":", "").replace("T", "-").replace("Z", "")
+    if time.len() == 15 { time.push(".") }
+    time.push("000000")
+    path.replace("%TIMESTAMP%", time[0..22]).replace("%COMMAND%", log_command(command))
+}
+
+priv fn log_record(format: str, level: str, message: str, now: std.time.Timestamp) -> str {
+    let when = std.time.format_rfc3339(now)
+    if format == "text" {
+        let line = message.replace("\r", "\\r").replace("\n", "\\n")
+        return "$when $level $line\n"
+    }
+    let field = if format == "json-k8s" { "log" } else { "msg" }
+    "{\"time\":\"$when\",\"level\":\"$level\",\"$field\":${std.json.encode(message)}}\n"
+}
+
+fn LogOutput.enabled(out: LogOutput) -> bool { out.fd >= 0 || out.stderr }
+
+fn LogOutput.emit(out: LogOutput, level: str, message: str) needs { Linux, std.sys.Clock } {
+    if !out.enabled() { return }
+    let record = log_record(out.format, level, message, std.sys.Clock.wall())
+    if out.fd >= 0 { print(out.fd, record) }
+    if out.stderr { print(2, record) }
+}
+
+// A dedicated writer reports sink errors in the stopped container
+// record. Ordinary CLI diagnostics remain best effort on each output.
+fn LogOutput.write_record(out: LogOutput, level: str, message: str) needs { Linux, std.sys.Clock }
+    fails { std.os.Errno } {
+    let record = log_record(out.format, level, message, std.sys.Clock.wall())
+    if out.fd >= 0 { write_all(out.fd, record)? }
+    if out.stderr { write_all(2, record)? }
+}
+
+// Validate all inherited descriptor numbers before allocating any log
+// files, sockets or duplicates. Only a validated descriptor becomes live.
+fn bind_log_fd(fd: i32, option: str) needs { Linux } fails { Error, std.os.Errno } {
+    if fd < 0 { return }
+    let access = Linux.fcntl(fd, 3, 0)? & 3
+    ensure(fd > 2 && (access == 1 || access == 2) && (stat_words(fd)?[3] & 0xf000) == 0x8000 &&
+        !kernel_filesystem(fs_type(fd)?), "$option requires a writable regular file above stderr")?
+    let _ = Linux.fcntl(fd, 2, 1)?
+}
+
+fn CliLogs.bind(mut logs: CliLogs, command: str) needs { Linux } fails { Error, std.os.Errno } {
+    bind_log_fd(logs.inherited, "--log-fd")?
+    logs.errors.fd = logs.inherited
+    bind_log_fd(logs.debug_inherited, "--debug-log-fd")?
+    if logs.debug_inherited < 0 { return }
+    if debug_selected(logs.commands, command) { logs.debug.fd = logs.debug_inherited }
+    else { close(logs.debug_inherited) }
+}
+
+fn CliLogs.start(mut logs: CliLogs, command: str) needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    if logs.errors.fd < 0 && !logs.path.is_empty() {
+        logs.errors.fd = open_log_file(logs.path, "--log")?
+    }
+    if logs.debug_inherited < 0 && !logs.pattern.is_empty() && debug_selected(logs.commands, command) {
+        let path = log_path(logs.pattern, command, std.sys.Clock.wall())
+        logs.debug.fd = open_log_file(path, "--debug-log")?
+    }
+    if logs.debug.enabled() { logs.debug.emit("info", "runb ${log_command(command)} started") }
+}
+
+fn cli_warning(o: Options, message: str) needs { Linux, std.sys.Clock } {
+    if !o.logs.debug.stderr { print(2, "runb: warning: $message\n") }
+    o.logs.errors.emit("warning", message)
+    o.logs.debug.emit("warning", message)
+}
+
+fn report(o: Options, message: str) -> u8 needs { Linux, std.sys.Clock } {
+    if !o.logs.debug.stderr { print(2, "runb: $message\n") }
+    o.logs.errors.emit("error", message)
+    o.logs.debug.emit("error", message)
+    1
+}
+
+test "log paths use the public command, UTC microseconds and safe components" {
+    let t = std.time.parse_rfc3339("2026-02-03T01:23:45.123456789Z")?
+    assert log_path("/logs/", "trace-list", t) == "/logs/runb.log.20260203-012345.123456.trace.txt"
+    let s = std.time.parse_rfc3339("2026-02-03T01:23:45Z")?
+    assert log_path("log.%COMMAND%.%TIMESTAMP%", "../x", s) == "log.unknown.20260203-012345.000000"
+    assert log_path("%COMMAND%", "..", s) == "unknown"
+    assert debug_selected("", "run") && debug_selected("!create,start", "run")
+    assert !debug_selected("!create,start", "start") && !debug_selected("run", "running")
+    assert debug_selected("profile,trace", "profile-cpu") && debug_selected("tar", "upper")
+}
+
+test "logs encode exactly one record in each format" {
+    let now = std.time.parse_rfc3339("2026-02-03T01:23:45Z")?
+    for format in ["text", "json", "json-k8s"] {
+        let line = log_record(format, "error", "bad\r\n\"name\"", now)
+        assert line.ends_with("\n") && line.contains("bad\\r\\n")
+        if format == "text" { assert line.contains(" error bad") }
+        if format == "json" { assert line.contains("\"msg\":") }
+        if format == "json-k8s" { assert line.contains("\"log\":") }
+    }
+}

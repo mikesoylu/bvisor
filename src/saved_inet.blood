@@ -1,0 +1,340 @@
+namespace bvisor
+
+@derive(Copy)
+struct InetQueueSizes {
+    tcp: u64 = 0
+    udp: u64 = 0
+    largest_tcp: u64 = 0
+    largest_udp: u64 = 0
+    most_datagrams: u64 = 0
+}
+
+fn inet_queue_sizes(entries: Vec<FileImage>) -> InetQueueSizes {
+    let sizes = InetQueueSizes {}
+    for f in entries {
+        let net = f.inet ?? { continue }
+        if net.tcp {
+            sizes.tcp = sizes.tcp + f.bytes
+            sizes.largest_tcp = std.num.max(sizes.largest_tcp, f.bytes)
+        } else {
+            sizes.udp = sizes.udp + f.bytes
+            sizes.largest_udp = std.num.max(sizes.largest_udp, f.bytes)
+            sizes.most_datagrams = std.num.max(sizes.most_datagrams, f.datagrams.len())
+        }
+    }
+    sizes
+}
+
+// Only sockets on an isolated loopback network are portable. Restore
+// accepts no host address, host descriptor or raw sockaddr bytes.
+// Connected TCP requires a reciprocal endpoint or a verified accept
+// queue on the corresponding listener in this same image.
+@derive(std.Json)
+struct SavedInet {
+    ipv6: bool
+    wildcard: bool
+    port: u16
+    tcp: bool
+    // TCP_CLOSE before listen/connect, or UDP with no local port yet.
+    idle: bool = false
+    pending: bool = false
+    // Listener acquired SO_BINDTODEVICE after its pending handshake.
+    late_loopback: bool = false
+    backlog: u32 = 0
+    peer_port: u16 = 0
+    // Bit 0 sent a FIN, bit 1 received one, bit 2 closed reads locally.
+    // Once a FIN is received, local read shutdown is indistinguishable.
+    fin: u8 = 0
+    udp_charge: u32 = 0
+    udp_shutdown: u8 = 0
+    memberships: Vec<MulticastGroup> = []
+    multicast: MulticastOptions = MulticastOptions {}
+    sndbuf: u32 = 0
+    rcvbuf: u32 = 0
+    reuse: bool = false
+    reuse_port: bool = false
+    keepalive: bool = false
+    nodelay: bool = false
+    v6only: bool = false
+    tuning: InetTuning = InetTuning {}
+    packet: PacketTuning = PacketTuning {}
+}
+
+@derive(Copy)
+struct NetworkCheckpoint {
+    local: bool = false
+    disconnect: bool = false
+    strict: bool = false
+}
+
+fn network_checkpoint(o: Options) -> NetworkCheckpoint {
+    NetworkCheckpoint { local: o.allow_connected, disconnect: o.disconnect_tcp, strict: o.strict_network }
+}
+
+// With an external link, admit only sockets that can be recreated without
+// sending traffic to that link or opening a listener on it. capture_inet
+// and peer_port already require exact loopback addresses for non-wildcard
+// bindings and all peers. Check again on restore before staging any socket.
+fn NetworkCheckpoint.validate(policy: NetworkCheckpoint, task: TaskImage, mode: str) fails { Error } {
+    ensure(mode == "sandbox" || !sandbox_route_image(task), "saved route socket requires a sandbox link")?
+    if mode == "none" && !(policy.disconnect && policy.strict) { return }
+    for f in task.entries {
+        if mode != "none" {
+            if f.kind == "route" {
+                ensure(mode == "sandbox" && policy.local, "netlink checkpoints require a tracked private network")?
+                if f.route is .Some(route) && route.protocol == 0 {
+                    ensure(route.link.is_some(), "saved route socket requires an isolated network")?
+                }
+                continue
+            }
+            if f.kind != "inet" { continue }
+            ensure(mode == "sandbox" && policy.local,
+                "Internet socket checkpoints require a private network and local socket tracking")?
+        }
+        let net = f.inet ?? { continue }
+        ensure(!policy.strict || !policy.disconnect || !net.tcp || (!net.pending && net.peer_port == 0),
+            "TCP disconnect conflicts with --net-disconnect-ok=false")?
+        if mode == "sandbox" {
+            ensure(!net.wildcard || (net.idle && net.port == 0), "sandbox checkpoint needs loopback bindings")?
+            ensure(net.memberships.is_empty() && !net.multicast.active(), "sandbox multicast state cannot migrate")?
+        }
+    }
+}
+
+test "network image eligibility depends on both the source and destination network" {
+    let udp = SavedInet { ipv6: false, wildcard: false, port: 124, tcp: false }
+    let f = FileImage { fd: 3, path: "socket:[1]", device: 0, inode: 1, offset: 0,
+        flags: 2, bytes: 0, seconds: 0, nanos: 0, kind: "inet", size: 0, inet: .Some(udp) }
+    let t = TaskImage { cwd: "/", umask: 0, entries: [f] }
+    let policy = NetworkCheckpoint {}
+    policy.validate(t, "none")?
+    assert (try policy.validate(t, "sandbox")).is_err()
+    policy.local = true
+    policy.validate(t, "sandbox")?
+    assert (try policy.validate(t, "host")).is_err()
+    t.entries[0].inet = .Some(SavedInet { ipv6: true, wildcard: true, port: 80, tcp: true })
+    assert (try policy.validate(t, "sandbox")).is_err()
+    t.entries[0].inet = .Some(SavedInet { ipv6: true, wildcard: false, port: 80, tcp: true, pending: true })
+    policy.disconnect = true
+    policy.validate(t, "none")?
+    policy.strict = true
+    assert (try policy.validate(t, "none")).is_err()
+    policy.disconnect = false
+    policy.validate(t, "sandbox")?
+}
+
+fn idle_inet(task: TaskImage) -> u64 {
+    let count = 0u64
+    for f in task.entries {
+        let net = f.inet ?? { continue }
+        if net.idle { count = count + 1 }
+    }
+    count
+}
+
+fn validate_inet(net: SavedInet) fails { Error } {
+    check_memberships(net)?
+    validate_tuning(net)?
+    ensure(valid_packet_tuning(net), "invalid IP metadata settings")?
+    ensure(!net.pending || (net.tcp && !net.idle && net.peer_port == 0), "invalid pending TCP listener")?
+    ensure(!net.late_loopback || (net.pending && net.tuning.loopback_device), "invalid delayed listener binding")?
+    ensure((net.port > 0 || (net.idle && net.wildcard)) && net.backlog <= 0x7fffffff &&
+        (net.ipv6 || !net.v6only) && (net.tcp || (net.backlog == 0 && !net.nodelay)),
+        "invalid Internet socket metadata")?
+    if net.idle {
+        ensure((net.tcp || net.port == 0) && net.peer_port == 0 && net.backlog == 0 && net.udp_charge == 0,
+            "invalid idle Internet socket")?
+    }
+    if net.tcp { ensure(net.udp_charge == 0, "unexpected TCP datagrams")? }
+    ensure(net.udp_shutdown == 0 || (!net.tcp && net.udp_shutdown <= 3),
+        "invalid UDP shutdown state")?
+    if net.peer_port > 0 {
+        ensure(!net.wildcard && net.backlog == 0 && (!net.tcp || net.port != net.peer_port),
+            "invalid loopback peer")?
+    }
+    if net.tcp && net.peer_port > 0 {
+        ensure((net.fin <= 2 || net.fin == 4 || net.fin == 5) &&
+            net.sndbuf > 0 && net.sndbuf <= 16777216 && net.rcvbuf > 0 && net.rcvbuf <= 16777216,
+            "invalid loopback connection")?
+    } else { ensure(net.fin == 0, "unexpected TCP state")? }
+}
+
+fn local_address(net: SavedInet) -> std.bytes.Bytes fails { Error } {
+    if net.port == 0 {
+        ensure(net.wildcard, "unbound socket needs a wildcard address")?
+        let data = std.bytes.Bytes.zeroed(if net.ipv6 { 28 } else { 16 })
+        data.put_u16_le(0, if net.ipv6 { 10 } else { 2 })
+        return data
+    }
+    let data = forward_addr(net.port.to_u64(), net.ipv6)?
+    if net.wildcard { data.put_u32_be(if net.ipv6 { 20 } else { 4 }, 0) }
+    data
+}
+
+fn net_cookie(fd: i32) -> u64 needs { Linux } fails { Error, std.os.Errno } {
+    let data: [u32; 2] = [0, 0]
+    let length: [u32; 1] = [8]
+    let _ = Linux.peer(fd, 1, 71, mut data, mut length)?
+    ensure(length[0] == 8 && (data[0] | data[1]) != 0, "missing network namespace cookie")?
+    data[0].to_u64() | (data[1].to_u64() << 32)
+}
+
+fn default_sockopts(fd: i32, reference: i32, level: i32, keys: Vec<i32>) needs { Linux } fails { Error, std.os.Errno } {
+    for key in keys {
+        ensure(socket_option(fd, level, key)? == socket_option(reference, level, key)?,
+            "modified socket option $level/$key")?
+    }
+}
+
+fn listener_queue(fd: i32) -> (u32, bool) needs { Linux } fails { Error, std.os.Errno } {
+    // In TCP_LISTEN, Linux exports the ready queue length and the
+    // effective listen backlog as tcpi_unacked and tcpi_sacked.
+    let tcp: Vec<u32> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let size: Vec<u32> = [32]
+    let _ = Linux.peer(fd, 6, 11, mut tcp, mut size)?
+    ensure(size[0] == 32 && (tcp[0] & 255) == 10 && tcp[6] <= 1, "unsupported TCP listener queue")?
+    (tcp[7], tcp[6] == 1)
+}
+
+// A socket can return to TCP_CLOSE after an error or disconnect. Refuse
+// residual counters, queued data, errors and shutdowns. Never read SO_ERROR,
+// which would clear a pending error in the original process.
+priv fn idle_tcp(fd: i32) -> bool needs { Linux } fails { Error, std.os.Errno } {
+    let words = Vec.new<u32>()
+    for _ in 0..36 { words.push(0) }
+    let size = [144u32]
+    let _ = Linux.peer(fd, 6, 11, mut words, mut size)?
+    ensure(size[0] == 144, "short TCP_INFO")?
+    if (words[0] & 255) != 7 { return false }
+    // tcpi_bytes_acked, tcpi_bytes_received, tcpi_segs_out and tcpi_segs_in.
+    for i in 30..36 { ensure(words[i] == 0, "TCP socket was already in use")? }
+    ensure(tcp_inq(fd)? == 0 && packet_charge(fd)? == 0, "idle TCP socket has buffered data")?
+    true
+}
+
+// Only the private link's exact source can use this exception. Check
+// sockaddr family, size, local port and IPv6 flow/scope fields too.
+fn private_link_binding(addr: [u8], v6: bool) -> bool {
+    if addr.len() != (if v6 { 28 } else { 16 }) || std.bytes.load_u16_be(addr, 2) == 0 { return false }
+    if !v6 {
+        return std.bytes.load_u16_le(addr, 0) == 2 && std.bytes.load_u32_be(addr, 4) == GUEST_IP &&
+            std.bytes.load_u64_le(addr, 8) == 0
+    }
+    std.bytes.load_u16_le(addr, 0) == 10 && std.bytes.load_u32_le(addr, 4) == 0 &&
+        std.bytes.load_u64_be(addr, 8) == LINK_PREFIX && std.bytes.load_u64_be(addr, 16) == 2 &&
+        std.bytes.load_u32_le(addr, 24) == 0
+}
+
+fn capture_inet(fd: i32, family: u32, inode: u64, mut detached: DetachedStreams) -> SavedInet
+    needs { Linux } fails { Error, std.os.Errno } {
+    let kind = socket_setting(fd, 3)?[0]
+    let proto = socket_setting(fd, 38)?[0]
+    let tcp = kind == 1 && proto == 6
+    let stream = tcp && socket_setting(fd, 30)?[0] == 0
+    ensure(tcp || (kind == 2 && proto == 17), "only loopback TCP and UDP sockets can be saved")?
+    let reference = Linux.socket(family.to_i32(), kind.to_i32() | CLOEXEC, 0)?
+    defer close(reference)
+    ensure(net_cookie(fd)? == net_cookie(reference)?, "socket belongs to another network namespace")?
+    let v6 = family == 10
+    let length: Vec<u32> = [28]
+    let data = std.bytes.Bytes.zeroed(28)
+    let _ = Linux.sockname(fd, mut data.slice_mut(0, 28), mut length)?
+    let net = SavedInet { ipv6: v6, tcp, port: std.bytes.load_u16_be(data, 2),
+        wildcard: std.bytes.load_u32_be(data, if v6 { 20 } else { 4 }) == 0,
+        reuse: socket_setting(fd, 2)?[0] != 0, keepalive: socket_setting(fd, 9)?[0] != 0 }
+    let expected = local_address(net)?
+    ensure(length[0].to_u64() == expected.len(), "invalid socket address length")?
+    let drop_link = detached.enabled && stream && private_link_binding(data.view_range(0, expected.len()), v6)
+    if !drop_link {
+        ensure(Linux.compare(data, expected, expected.len()) == 0, "only loopback and wildcard bindings can be saved")?
+    }
+    net.reuse_port = socket_setting(fd, 15)?[0] != 0
+    default_sockopts(fd, reference, 1, [16, 19])?
+    net.idle = if tcp { stream && idle_tcp(fd)? } else { net.port == 0 }
+    ensure(!drop_link || !net.idle, "cannot disconnect a bound idle TCP socket")?
+    capture_tuning(mut net, fd, reference, stream && !net.idle)?
+    if tcp { default_sockopts(fd, reference, 0, [11])? }
+    else if v6 { default_sockopts(fd, reference, 0, [1, 2, 8, 12, 13])? }
+    if v6 {
+        if tcp { default_sockopts(fd, reference, 41, [25])? }
+        net.v6only = socket_option(fd, 41, 26)?[0] != 0
+    }
+    if tcp {
+        net.nodelay = socket_option(fd, 6, 1)?[0] != 0
+        if stream && !net.idle {
+            net.fin = tcp_shutdown_state(fd)?
+            if drop_link {
+                // No peer address, queued bytes, host socket or relay
+                // identity enters the image. Leave the live stream alone.
+                net.disconnect()
+                validate_inet(net)?
+                detached.inodes.insert(inode)
+                return net
+            }
+            net.peer_port = peer_port(fd, v6)?
+            net.sndbuf = socket_setting(fd, 7)?[0]
+            net.rcvbuf = socket_setting(fd, 8)?[0]
+            validate_inet(net)?
+            return net
+        }
+        if !net.idle {
+            let queue = listener_queue(fd)?
+            net.backlog = queue.0
+            net.pending = queue.1
+        }
+    } else {
+        net.packet = capture_packet_tuning(fd, reference, v6)?
+        net.multicast = capture_multicast_options(fd, v6)?
+        net.peer_port = try { peer_port(fd, v6)? } catch {
+            std.os.Errno { code: 107 } => 0u16,
+            _ => ?,
+        }
+        ensure(packet_charge(fd)? == 0, "UDP socket has pending output")?
+        net.udp_charge = receive_charge(fd)?
+    }
+    // Do not consume SO_ERROR. For UDP even an empty datagram has a
+    // receive charge and makes the descriptor readable.
+    let poll: Vec<u64> = [fd.to_u64() | (0x2003u64 << 32)]
+    let _ = Linux.poll(mut poll, 1, 0)?
+    // Resolve a write-only shutdown after checking all namespaces.
+    if !tcp {
+        if poll[0] >> 48 == 0x2001 { net.udp_shutdown = 1 }
+        if poll[0] >> 48 == 0x2011 { net.udp_shutdown = 3 }
+    }
+    let expected_events = if !tcp { udp_events(net) }
+        else if net.idle { 16u64 } else if net.pending { 1u64 } else { 0u64 }
+    ensure((poll[0] >> 48) == expected_events,
+        "unexpected Internet socket readiness, shutdown or error")?
+    validate_inet(net)?
+    net
+}
+
+fn restore_inet(f: FileImage, net: SavedInet) needs { Linux } fails { Error, std.os.Errno } {
+    let family = if net.ipv6 { 10i32 } else { 2i32 }
+    let kind = if net.tcp { 1i32 } else { 2i32 }
+    // Stage listeners in nonblocking mode for connection replay. The
+    // common descriptor pass restores the original file status flags.
+    let fd = Linux.socket(family, kind | CLOEXEC | 0x800, 0)?
+    defer { if fd != f.fd { close(fd) } }
+    if net.ipv6 {
+        let _ = Linux.set_sock_int(54, fd.to_i64(), 41, 26, [if net.v6only { 1 } else { 0 }], 4)?
+    }
+    if net.reuse { let _ = Linux.set_sock_int(54, fd.to_i64(), 1, 2, [1], 4)? }
+    if net.reuse_port { restore_reuse_port(fd, net)? }
+    if net.keepalive { let _ = Linux.set_sock_int(54, fd.to_i64(), 1, 9, [1], 4)? }
+    if net.nodelay { let _ = Linux.set_sock_int(54, fd.to_i64(), 6, 1, [1], 4)? }
+    if !net.tcp { restore_packet_tuning(fd, net)? }
+    let binding = net.clone()
+    if !net.tcp && net.peer_port != 0 && net.ipv6 && !net.v6only { binding.wildcard = true }
+    // bind(port=0) would allocate a port before the workload requests one.
+    if net.port != 0 {
+        let addr = local_address(binding)?
+        let _ = Linux.bind(fd, addr, addr.len().to_u32())?
+    }
+    if net.tcp && !net.idle {
+        let _ = Linux.listen(fd, net.backlog.to_i32())?
+        let queue = listener_queue(fd)?
+        ensure(queue.0 == net.backlog && !queue.1, "restored TCP backlog differs")?
+    }
+    install_descriptor(fd, f.fd)?
+}

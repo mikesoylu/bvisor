@@ -1,0 +1,167 @@
+namespace bvisor
+
+// Compressed images use the same metadata and CPU records as raw
+// images. Parent pages and the descriptor and fork data are separate sequences
+// of independent zlib streams. Their expanded lengths follow from the
+// validated mapping layout and descriptor table, never the compressed data.
+const DEFLATE_IMAGE: str = "RB65ZIP1"
+const IMAGE_CHUNK: u64 = 262144
+
+struct ImageCompressor {
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    out: Vec<u8> = []
+    zero_block: std.bytes.Bytes = std.bytes.Bytes.new()
+    scratch: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new()
+}
+
+fn emit_block(mut state: ImageCompressor, fd: i32, data: [u8]) needs { Linux } fails { std.os.Errno, Error } {
+    state.out.clear()
+    let stored = std.compress.deflate.deflate_zlib_level_with_scratch_into(data, 1, mut state.scratch, mut state.out)
+    ensure(stored > 0 && stored <= IMAGE_CHUNK * 2, "compressed checkpoint block too large")?
+    let header = std.bytes.Bytes.new()
+    header.push_u32_le(stored.to_u32())
+    write_all(fd, header)?
+    write_all(fd, state.out)?
+}
+
+fn flush_blocks(mut state: ImageCompressor, fd: i32) needs { Linux } fails { std.os.Errno, Error } {
+    if state.pending.is_empty() { return }
+    let data = std.mem.replace(mut state.pending, std.bytes.Bytes.new())
+    emit_block(mut state, fd, data)?
+    data.resize(0, 0)
+    state.pending = data
+}
+
+fn write_blocks(mut state: ImageCompressor, fd: i32, data: [u8]) needs { Linux } fails { std.os.Errno, Error } {
+    let pos = 0u64
+    while pos < data.len() {
+        if state.pending.is_empty() && data.len() - pos >= IMAGE_CHUNK {
+            emit_block(mut state, fd, data[pos..pos + IMAGE_CHUNK])?
+            pos = pos + IMAGE_CHUNK
+        } else {
+            let count = std.num.min(IMAGE_CHUNK - state.pending.len(), data.len() - pos)
+            state.pending.push_bytes(data[pos..pos + count])
+            pos = pos + count
+            if state.pending.len() == IMAGE_CHUNK { flush_blocks(mut state, fd)? }
+        }
+    }
+}
+
+// Keep zlib block boundaries identical across mappings. A hole can start
+// or end partway through a block that also contains ordinary guest bytes.
+fn write_page_gap(mut state: ImageCompressor, fd: i32, length: u64, compressed: bool)
+    needs { Linux } fails { std.os.Errno, Error } {
+    if !compressed { let _ = Linux.seek(fd, length.to_i64(), 1)?; return }
+    let left = length
+    if !state.pending.is_empty() {
+        let take = std.num.min(IMAGE_CHUNK - state.pending.len(), left)
+        state.pending.resize(state.pending.len() + take, 0)
+        left = left - take
+        if state.pending.len() == IMAGE_CHUNK { flush_blocks(mut state, fd)? }
+    }
+    if left >= IMAGE_CHUNK && state.zero_block.is_empty() {
+        let zeros = std.bytes.Bytes.zeroed(IMAGE_CHUNK)
+        state.out.clear()
+        let size = std.compress.deflate.deflate_zlib_level_with_scratch_into(zeros, 1, mut state.scratch, mut state.out)
+        ensure(size > 0 && size <= IMAGE_CHUNK * 2, "compressed zero block too large")?
+        state.zero_block.push_u32_le(size.to_u32())
+        state.zero_block.push_bytes(state.out)
+    }
+    while left >= IMAGE_CHUNK {
+        write_all(fd, state.zero_block)?
+        left = left - IMAGE_CHUNK
+    }
+    if left > 0 { state.pending.resize(left, 0) }
+}
+
+fn inflate_block(data: [u8], limit: u64, mut scratch: std.compress.deflate.InflateScratch, mut out: Vec<u8>)
+    fails { Error } {
+    ensure(limit > 0 && limit <= IMAGE_CHUNK, "invalid process image block size")?
+    let options = std.compress.deflate.Options { max_out: limit, size_hint: limit, max_blocks: 8192 }
+    out.clear()
+    let result = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(data, options, mut scratch, mut out)
+        ?? { fail Error { message: "invalid compressed process image" } }
+    ensure(result.written == limit && result.consumed == data.len(), "compressed checkpoint block length mismatch")?
+}
+
+// Decode at most one block at a time. With no destination, statefile
+// still checks stream boundaries, checksums and the final file length.
+fn read_blocks(input: i32, output: i32, pages: u64, descriptors: u64) -> std.bytes.Bytes
+    needs { Linux } fails { std.os.Errno, Error } {
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let out = Vec.with_capacity<u8>(IMAGE_CHUNK)
+    let buffers = std.bytes.Bytes.new()
+    let zeros = std.bytes.Bytes.zeroed(IMAGE_CHUNK)
+    let verified = std.bytes.Bytes.new()
+    for part in 0..2 {
+        let left = if part == 0 { pages } else { descriptors }
+        while left > 0 {
+            let count = std.num.min(left, IMAGE_CHUNK)
+            let header = read_image(input, 4)?
+            let size = std.bytes.load_u32_le(header, 0).to_u64()
+            ensure(size > 0 && size <= IMAGE_CHUNK * 2, "invalid compressed block length")?
+            let data = read_image(input, size)?
+            // Reuse only a byte-identical full block already inflated,
+            // checksum verified and compared with zero in this image.
+            let full = part == 0 && count == IMAGE_CHUNK
+            if full && size == verified.len() && Linux.compare(data, verified, size) == 0 {
+                if output >= 0 { let _ = Linux.seek(output, count.to_i64(), 1)? }
+            } else {
+                inflate_block(data, count, mut scratch, mut out)?
+                if full && verified.is_empty() && Linux.compare(out, zeros, count) == 0 {
+                    verified = data
+                }
+                if output >= 0 {
+                    if part == 0 { save_sparse(output, out, zeros, count)? }
+                    else { buffers.push_bytes(out) }
+                }
+            }
+            left = left - count
+        }
+        if part == 0 && output >= 0 {
+            let _ = Linux.truncate(output, Linux.seek(output, 0, 1)?)?
+        }
+    }
+    ensure(Linux.seek(input, 0, 1)?.to_u64() == stat_words(input)?[6], "trailing compressed checkpoint data")?
+    buffers
+}
+
+test "compressed holes retain partial blocks, trailing length and the descriptor boundary" {
+    provide { Linux } {
+        let input = Linux.memfd(c"compressed", 1)?
+        defer close(input)
+        let output = Linux.memfd(c"pages", 1)?
+        defer close(output)
+        let state = ImageCompressor {}
+        write_blocks(mut state, input, "first")?
+        write_page_gap(mut state, input, 4 * IMAGE_CHUNK + 17, true)?
+        write_page_gap(mut state, input, 10, true)?
+        write_blocks(mut state, input, "next")?
+        write_page_gap(mut state, input, 2 * IMAGE_CHUNK - 36, true)?
+        flush_blocks(mut state, input)?
+        write_blocks(mut state, input, "tail")?
+        flush_blocks(mut state, input)?
+        let _ = Linux.seek(input, 0, 0)?
+        let extra = read_blocks(input, output, 6 * IMAGE_CHUNK, 4)?
+        assert Linux.compare(extra, "tail", 4) == 0
+        let info = stat_words(output)?
+        assert info[6] == 6 * IMAGE_CHUNK && info[8] <= 16
+        let _ = Linux.seek(output, 0, 0)?
+        assert Linux.compare(read_image(output, 6)?, "first\0", 6) == 0
+        let _ = Linux.seek(output, (4 * IMAGE_CHUNK + 31).to_i64(), 0)?
+        assert Linux.compare(read_image(output, 6)?, "\0next\0", 6) == 0
+    }
+}
+
+test "checkpoint deflate requires complete bounded blocks" {
+    let payload = "bvisor"
+    let data = std.compress.deflate.deflate_zlib_level(payload, 1)
+    let out = Vec.new<u8>()
+    let scratch = std.compress.deflate.InflateScratch.new()
+    inflate_block(data, payload.len(), mut scratch, mut out)?
+    assert out.len() == payload.len() && out[0] == payload.byte(0)
+    assert (try inflate_block(data, 1, mut scratch, mut out)).is_err()
+    assert (try inflate_block(data, payload.len() + 1, mut scratch, mut out)).is_err()
+    data.push(0)
+    assert (try inflate_block(data, payload.len(), mut scratch, mut out)).is_err()
+}

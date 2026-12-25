@@ -1,0 +1,72 @@
+namespace bvisor
+
+// A single fixed-size page for a shaped multiqueue link. Only the
+// packet workers inherit it. The supervisor unmaps its copy before
+// starting any other workers or the guest. Never store pointers, packet
+// data or limits in this region. Rate and capacity remain local.
+fn shared_credit(q: QueueDiscipline, queues: u64) -> u64 needs { Linux } fails { std.os.Errno } {
+    if queues == 1 || q.rate == 0 { return 0 }
+    // mmap(NULL, page, READ|WRITE, SHARED|ANONYMOUS, -1, 0)
+    let page = Linux.shared_map(9, 0, 4096, 3, 33, -1, 0)?.to_u64()
+    errdefer { let _ = Linux.release_map(11, page, 4096) ?? -1 }
+    if page == 0 { fail std.os.Errno { code: 12 } }
+    let code = Linux.spin_init(page, 1) // PTHREAD_PROCESS_SHARED
+    if code != 0 { fail std.os.Errno { code } }
+    let _ = Linux.put_words(page + 8, [q.burst * TOKEN_SCALE, 0], 16)
+    page
+}
+
+// A busy lock delays the pending packet. Never spin or wait on another
+// worker while the supervisor needs the relay to handle a pause or stop.
+// The same monotonic balance applies across all queues, including after
+// a pause and for queue settings supplied by the bundle.
+fn TokenBucket.claim(mut bucket: TokenBucket, page: u64, size: u64, now: u64) -> bool
+    needs { Linux } fails { std.os.Errno } {
+    if page == 0 { return bucket.admit(size, now) }
+    let code = Linux.spin_try(page)
+    if code == 16 {
+        bucket.due = now.saturating_add(20000)
+        return false
+    }
+    if code != 0 { fail std.os.Errno { code } }
+    let values: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let _ = Linux.get(mut values, page + 8, 16)
+    bucket.balance = std.num.min(bucket.capacity, std.bytes.load_u64_le(values, 0))
+    bucket.checked = std.bytes.load_u64_le(values, 8)
+    let clock = std.num.max(now, bucket.checked)
+    let admitted = bucket.admit(size, clock)
+    let _ = Linux.put_words(page + 8, [bucket.balance, bucket.checked], 16)
+    let status = Linux.spin_release(page)
+    if status != 0 { fail std.os.Errno { code: status } }
+    admitted
+}
+
+test "two transmit queues spend one shared burst and defer contention" {
+    provide { Linux } {
+        let q = QueueDiscipline { mode: "tbf", rate: 1000, burst: LINK_MTU }
+        assert shared_credit(q, 1)? == 0
+        assert shared_credit(QueueDiscipline {}, 2)? == 0
+        let page = shared_credit(q, 2)?
+        defer { let _ = Linux.release_map(11, page, 4096) ?? -1 }
+        let a = q.bucket()
+        let b = q.bucket()
+        assert a.claim(page, LINK_MTU - 1, 100)?
+        assert b.claim(page, 1, 99)?
+        assert !b.claim(page, 1, 101)? && b.due == 1000100
+        assert !a.claim(page, 1, 1000099)?
+        assert b.claim(page, 1, 1000100)?
+        assert !a.claim(page, 1, 1000100)?
+        assert Linux.spin_try(page) == 0
+        // Exercise real contention from another process without ever
+        // trying to recursively acquire a POSIX lock on this thread.
+        let pid = Linux.fork()?
+        if pid == 0 {
+            let admitted = b.claim(page, 1, 2000100) ?? true
+            Linux.exit(if !admitted && b.due > 2000100 { 0 } else { 1 })
+        }
+        let status: [i32; 1] = [0]
+        assert Linux.wait(pid, mut status, 0)? == pid && status[0] == 0
+        assert Linux.spin_release(page) == 0
+        assert a.claim(page, 1, 2000100)?
+    }
+}

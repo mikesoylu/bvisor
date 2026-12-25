@@ -1,0 +1,302 @@
+namespace bvisor
+
+// The descriptor table owns these bytes. Keep a reference to the same
+// open file across overlapping views, preserving write-through behavior.
+// Writable mappings require a private copy of the underlying bytes.
+fn mapping_source(r: Region, f: FileImage) -> bool {
+    f.alias < 0 && mapping_rights(r, f)
+}
+
+// Duplicate entries have the same permissions as their checked source.
+// They can remain open in a child after its original fd was closed.
+fn mapping_rights(r: Region, f: FileImage) -> bool {
+    if f.directory || (f.flags & 0x200000) != 0 || (f.flags & 3) == 1 { return false }
+    let readonly = (f.flags & 3) == 0
+    if f.kind != "memfd" && !(f.kind == "file" && (readonly || !f.layer.is_empty())) { return false }
+    if r.mapped_offset % 4096 != 0 || r.mapped_offset >= f.size || r.base >= r.end { return false }
+    if r.external {
+        return f.version.is_some() && (r.flags == 4 || r.flags == 5) && r.end - r.base <= f.size - r.mapped_offset
+    }
+    if (r.flags & 1) != 0 || f.version.is_some() { return false }
+    let bytes = f.size - r.mapped_offset
+    // A final partial page can be mapped read-only. Writable tails can
+    // hold dirty data past EOF that the file image would not contain.
+    if r.end - r.base > bytes && (!readonly || r.end - r.base - bytes >= 4096) { return false }
+    (r.flags & 2) == 0 || ((f.flags & 3) == 2 && (f.seals & 24) == 0)
+}
+
+// All threads are stopped. Match the device and inode
+// recorded by /proc/PID/maps to the actual fstat result for its open fd.
+fn bind_mapping(mut r: Region, files: Vec<FileImage>, parts: Vec<str>, writable: bool) -> bool fails { Error } {
+    let dev = parts[3].split(":")
+    ensure(dev.len() == 2, "missing mapping device")?
+    let major = image_number(dev[0])?
+    let minor = image_number(dev[1])?
+    let inode = number(parts[4])?
+    for f in files {
+        if inode == 0 || f.inode != inode || !mapping_source(r, f) { continue }
+        if writable != ((f.flags & 3) == 2 && (f.seals & 24) == 0) { continue }
+        let device = f.device
+        if major != (((device >> 8) & 4095) | ((device >> 32) & 0xfffff000)) ||
+            minor != ((device & 255) | ((device >> 12) & 0xffffff00)) { continue }
+        r.mapped_fd = f.fd
+        return true
+    }
+    false
+}
+
+fn file_mappings(image: ProcessImage) -> Vec<Region> fails { Error } {
+    validate_segments(image.task, image.regions)?
+    let views = Vec.new<Region>()
+    let used = Set.new<i32>()
+    for r in image.regions {
+        if r.mapped_fd == 0 {
+            ensure(r.mapped_offset == 0 && !r.external, "unexpected private mapping offset")?
+            continue
+        }
+        if r.mapped_fd > 0 {
+            let found = for f in image.task.entries {
+                if f.fd == r.mapped_fd && mapping_source(r, f) { break true }
+            } else { false }
+            ensure(found, "invalid saved mapping descriptor or range")?
+            used.insert(r.mapped_fd)
+        }
+        let .Some(m) = image.layout else { fail Error { message: "missing mapping layout" } }
+        ensure((r.end <= m.heap || r.base >= m.heap_end) && (m.stack < r.base || m.stack >= r.end),
+            "saved file mapping overlaps the heap or stack")?
+        views.push(r)
+    }
+    for f in image.task.entries {
+        for item in f.watches { used.insert(item.target) }
+    }
+    for f in image.task.entries {
+        ensure(!f.transient || used.contains(f.fd), "unused temporary image descriptor")?
+        if f.transient && f.kind == "memfd" { validate_anonymous(f, image.regions)? }
+    }
+    views
+}
+
+fn mapped_bytes(views: Vec<Region>) -> u64 {
+    let total = 0u64
+    for r in views { total = total + (r.end - r.base) }
+    total
+}
+
+// Linux limits the native ELF program header table to one ELF page.
+// Keep the temporary segment and at most 71 private loads in the ELF.
+// Extra private mappings use a short-lived copy of the sealed image
+// descriptor. The child closes it before any saved code can execute.
+struct MappingPlan {
+    advice: Vec<PageAdvice> = []
+    anonymous: Vec<Region> = []
+    shm: Vec<ShmCall> = []
+    loads: Vec<Region> = []
+    stack_load: Option<Region> = .None
+    maps: Vec<Region> = []
+    temporary: i32 = 0
+    cleanup: Vec<i32> = []
+    registrations: Vec<Registration> = []
+    pending: Vec<PendingSignal> = []
+    posix: Vec<PosixTimer> = []
+    scratch: u64 = 0
+    workers: Vec<ThreadSlot> = []
+    after_fork: Vec<i32> = []
+    worker_bytes: u64 = 0
+    descriptor_bytes: u64 = 0
+}
+
+fn plan_mappings(regions: Vec<Region>, stack: Option<Region>, task: TaskImage, operations: u64) -> MappingPlan fails { Error } {
+    let timer_count = posix_count(task)?
+    let plan = MappingPlan { advice: task.advice.clone(), registrations: registrations(task), workers: process_slots(task)?, pending: task.pending.clone() }
+    // The first page also contains the fixed PR_SET_MM layout. Place
+    // longer runs of fcntl instructions after the jump over that data.
+    ensure(operations <= IMAGE_FILES, "too many descriptor operations")?
+    if operations > 128 { plan.descriptor_bytes = operations * DESCRIPTOR_ENTRY }
+    if timer_count != 0 {
+        plan.posix = task.posix.clone()
+        plan.scratch = 4096
+    }
+    plan.shm = shm_calls(task, regions)?
+    for w in plan.workers { plan.worker_bytes = plan.worker_bytes + w.storage() }
+    for op in task.closes { if op.tid == 1 { plan.after_fork.push(op.fd) } }
+    for op in task.replacements { plan.after_fork.push(op.source) }
+    let pos = 0u64
+    let stack_base = if stack is .Some(r) { r.base } else { 0u64 }
+    // Timer output needs its own PT_LOAD with RW permissions.
+    let load_limit = if plan.scratch == 0 { 70u64 } else { 69u64 }
+    let advised = advice_count(task) != 0 || label_count(task) != 0
+    for original in regions {
+        let r = original
+        if r.mapped_fd < 0 { continue }
+        if r.mapped_fd != 0 { plan.maps.push(r); continue }
+        r.mapped_offset = pos
+        pos = pos + (r.end - r.base)
+        // Linux places its own randomized stack before loading the
+        // executable. Keep the saved stack at a low staging address.
+        // Defer other private mappings in the top 32 GiB until after
+        // exec cleanup (16 GiB of amd64 randomization plus headroom).
+        if r.base == stack_base {
+            plan.stack_load = .Some(r)
+            continue
+        }
+        if advised && anonymous_replay(task, r) {
+            // MADV_WIPEONFORK cannot be applied to a file-backed PT_LOAD.
+            plan.anonymous.push(r)
+            r.mapped_offset = 0
+            plan.maps.push(r)
+            continue
+        }
+        if plan.loads.len() < load_limit && (stack.is_none() || r.end <= 0x7ff800000000) {
+            plan.loads.push(r)
+            continue
+        }
+        if plan.temporary == 0 {
+            plan.temporary = 3
+            for f in task.entries { plan.temporary = std.num.max(plan.temporary, f.fd + 1) }
+        }
+        r.mapped_fd = plan.temporary
+        plan.maps.push(r)
+    }
+    ensure(plan.maps.is_empty() || stack.is_some(), "mapping setup needs a saved layout")?
+    for f in task.entries { if f.transient { plan.cleanup.push(f.fd) } }
+    if plan.temporary != 0 { plan.cleanup.push(plan.temporary) }
+    let start = 4096 + entry_size(plan)
+    for r in mut plan.anonymous { r.mapped_offset = r.mapped_offset + start }
+    for r in mut plan.loads { r.mapped_offset = r.mapped_offset + start }
+    if plan.stack_load is .Some(r) {
+        r.mapped_offset = r.mapped_offset + start
+        plan.stack_load = .Some(r)
+    }
+    ensure(stack.is_some() == plan.stack_load.is_some(), "missing stack load")?
+    for r in mut plan.maps {
+        if plan.temporary != 0 && r.mapped_fd == plan.temporary { r.mapped_offset = r.mapped_offset + start }
+    }
+    plan
+}
+
+// The read-only stack source is adjacent to the executable's setup
+// area in virtual memory. Its file offset stays in payload order.
+fn MappingPlan.span(plan: MappingPlan) -> u64 {
+    let size = entry_size(plan)
+    if plan.stack_load is .Some(r) { size + (r.end - r.base) } else { size }
+}
+
+// In a single-task restore the last munmap can discard both ranges.
+// Otherwise discard the stack copy before cloning any address spaces.
+fn MappingPlan.release_size(plan: MappingPlan) -> u64 {
+    if plan.workers.is_empty() { plan.span() } else { entry_size(plan) }
+}
+
+const MAPPING_ENTRY: u64 = 49
+
+fn MappingPlan.extended(plan: MappingPlan) -> bool {
+    !plan.advice.is_empty() || plan.descriptor_bytes != 0 || plan.scratch != 0 || !plan.maps.is_empty() || !plan.shm.is_empty() || !plan.registrations.is_empty() ||
+        !plan.workers.is_empty() || !plan.pending.is_empty()
+}
+
+fn entry_size(plan: MappingPlan) -> u64 {
+    if !plan.extended() { return 4096 }
+    // Include descriptor cleanup and the final munmap.
+    let bytes = plan.descriptor_bytes + plan.advice.len() * ADVICE_ENTRY + plan.maps.len() * MAPPING_ENTRY + plan.shm.len() * SHM_ENTRY +
+        12 * (plan.cleanup.len() + plan.after_fork.len()) + plan.worker_bytes +
+        plan.registrations.len() * (REGISTRATION_ENTRY + 32) + plan.pending.len() * SIGNAL_ENTRY + signal_bytes(plan.pending)
+    let timers = posix_code(plan.posix) + plan.posix.len() * POSIX_DATA
+    4096 + ((bytes + timers + 22 + 4095) / 4096) * 4096 + plan.scratch
+}
+
+fn mapped_prot(r: Region) -> u32 { ((r.flags & 4) >> 2) | (r.flags & 2) | ((r.flags & 1) << 2) }
+
+fn mapped_flags(r: Region, temporary: i32) -> u32 {
+    // MAP_FIXED_NOREPLACE refuses collisions with the new process.
+    if r.mapped_fd == 0 { return 0x100022 } // private anonymous fork mapping
+    if r.mapped_fd == temporary || r.external { 0x100002 } else { 0x100001 }
+}
+
+priv fn mapping_handle(r: Region) -> u32 {
+    if r.mapped_fd == 0 { 0xffffffff } else { r.mapped_fd.to_u32() }
+}
+
+fn emit_mapping(mut code: std.bytes.Bytes, r: Region, temporary: i32) {
+    // Both the base and OCI seccomp filters are active.
+    code.push_u16_le(0xbf48); code.push_u64_le(r.base)
+    code.push_byte(0xbe); code.push_u32_le((r.end - r.base).to_u32())
+    code.push_byte(0xba); code.push_u32_le(mapped_prot(r))
+    code.push_u16_le(0xba41); code.push_u32_le(mapped_flags(r, temporary))
+    code.push_u16_le(0xb841); code.push_u32_le(mapping_handle(r))
+    code.push_u16_le(0xb949); code.push_u64_le(r.mapped_offset)
+    code.push_byte(0xb8); code.push_u32_le(9)
+    code.push_u16_le(0x050f)
+}
+
+fn complete_mapping(t: Task, ip: u64, r: Region, temporary: i32) needs { Linux } fails { Error, std.os.Errno } {
+    let regs = entry_stop(t)?
+    ensure(std.bytes.load_u64_le(regs, 128) == ip && std.bytes.load_u64_le(regs, 120) == 9 &&
+        std.bytes.load_u64_le(regs, 112) == r.base && std.bytes.load_u64_le(regs, 104) == r.end - r.base &&
+        std.bytes.load_u64_le(regs, 96) == mapped_prot(r).to_u64() &&
+        std.bytes.load_u64_le(regs, 56) == mapped_flags(r, temporary).to_u64() &&
+        std.bytes.load_u64_le(regs, 72) == mapping_handle(r).to_u64() &&
+        std.bytes.load_u64_le(regs, 64) == r.mapped_offset, "invalid mapping setup operation")?
+    let result = std.bytes.load_u64_le(entry_stop(t)?, 80)
+    if result >= 0xfffffffffffff001 {
+        let code = (0xffffffffffffffff - result) + 1
+        fail Error { message: "cannot restore memory mapping (errno $code)" }
+    }
+    ensure(result == r.base, "restored memory mapping at unexpected address")?
+}
+
+test "shared mapped bytes require a saved matching file and suitable access" {
+    let f = FileImage { fd: 9, kind: "memfd", path: "/memfd:input (deleted)", offset: 0, flags: 2,
+        device: 0x1200034, inode: 999, size: 8192, seconds: 1, nanos: 0 }
+    let line = "400000-401000 rw-s 00001000 00:1234 999 /memfd:input (deleted)"
+    let r = parse_regions(line)?[0]
+    assert bind_mapping(mut r, [f.clone()], line.split(" "), true)?
+    assert r.mapped_fd == 9 && r.mapped_offset == 4096 && mapped_prot(r) == 3
+    let code = std.bytes.Bytes.new()
+    emit_mapping(mut code, r, 0)
+    assert code.len() == MAPPING_ENTRY
+    assert mapped_flags(r, 0) == 0x100001
+    f.seals = 16
+    assert !mapping_source(r, f)
+    f.seals = 0
+    f.flags = 0
+    assert !mapping_source(r, f)
+    f.flags = 2
+    f.size = 8191
+    assert !mapping_source(r, f)
+    f.size = 8192
+    f.device = 0x1200035
+    assert !bind_mapping(mut r, [f.clone()], line.split(" "), true)?
+    f.kind = "file"
+    assert !mapping_source(r, f)
+}
+
+test "large memory images use bounded ELF headers and close staging handles" {
+    let regions = Vec.new<Region>()
+    for n in 0..1024 {
+        let base = 0x800000 + n * 8192
+        regions.push(Region { base, end: base + 4096, flags: 6 })
+    }
+    let plan = plan_mappings(regions, .Some(regions[1023]), TaskImage { cwd: "/", umask: 0 }, 0)?
+    let .Some(stack) = plan.stack_load else { fail Error { message: "missing stack source" } }
+    assert plan.loads.len() == 70 && plan.maps.len() == 953 && stack.base == regions[1023].base
+    assert plan.span() == entry_size(plan) + 4096 && plan.release_size() == plan.span()
+    assert plan.temporary == 3 && plan.cleanup.len() == 1 && plan.cleanup[0] == 3
+    assert plan.maps[0].mapped_offset == plan.loads[69].mapped_offset + 4096
+    assert stack.mapped_offset == plan.maps[952].mapped_offset + 4096
+    assert mapped_flags(plan.maps[0], plan.temporary) == 0x100002
+    assert entry_size(plan) >= 4096 + MAPPING_ENTRY * 953 + 34
+}
+
+test "saved stack bytes and neighboring high ranges cannot replace the launcher stack" {
+    let top = 0x800000000000u64
+    let near = Region { base: top - 1048576, end: top - 1044480, flags: 4 }
+    let stack = Region { base: top - 65536, end: top - 4096, flags: 6 }
+    let regions: Vec<Region> = [Region { base: 65536, end: 69632, flags: 5 }, near, stack]
+    let plan = plan_mappings(regions, .Some(stack), TaskImage { cwd: "/", umask: 0 }, 0)?
+    assert plan.loads.len() == 1 && plan.maps.len() == 1
+    assert plan.maps[0].base == near.base && plan.maps[0].mapped_fd == plan.temporary
+    let .Some(source) = plan.stack_load else { fail Error { message: "no stack load" } }
+    assert source.mapped_offset == plan.maps[0].mapped_offset + 4096
+    assert plan.span() - entry_size(plan) == stack.end - stack.base
+    assert entry_page(regions, plan.span())? == 69632
+}

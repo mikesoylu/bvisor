@@ -1,0 +1,219 @@
+namespace bvisor
+
+// The payload is an opaque union sigval. It is copied only to the
+// new guest's own sigevent. The supervisor never dereferences it.
+@derive(std.Json, Copy)
+struct PosixTimer {
+    id: u32
+    clock: u32
+    signal: u32
+    payload: u64
+    notify: u32
+    target: i32 = 0
+    pending: bool = false
+    remaining: u64 = 0
+    deadline: u64 = 0
+    period: u64 = 0
+}
+
+fn PosixTimer.value(t: PosixTimer) -> u64 {
+    if t.pending { return 1 }
+    if t.deadline != 0 { t.deadline } else { t.remaining }
+}
+
+fn PosixTimer.flags(t: PosixTimer) -> u64 {
+    if t.deadline != 0 { 1 } else { 0 } // TIMER_ABSTIME
+}
+
+fn posix_timer_text(pid: i32) -> str needs { Linux } fails { Error, std.os.Errno } {
+    proc_records("/proc/$pid/timers", 32768, true)?
+}
+
+priv fn timer_target(host: i32, t: Task, workers: Vec<StoppedWorker>) -> i32 fails { Error } {
+    if host == t.pid { return t.internal }
+    for w in workers { if w.parent == t.internal && w.task.pid == host { return w.task.internal } }
+    fail Error { message: "POSIX timer target is no longer live" }
+}
+
+// /proc/PID/timers lists the notification policy and clock but omits
+// itimerspec. Only translate live TIDs from our stopped process.
+priv fn parse_posix(text: str, t: Task, workers: Vec<StoppedWorker>) -> Vec<PosixTimer> fails { Error } {
+    let records = Vec.new<PosixTimer>()
+    if text.is_empty() { return records }
+    let lines = text.lines()
+    ensure(lines.len() % 4 == 0 && lines.len() <= 4 * POSIX_TIMER_LIMIT, "unexpected POSIX timer list")?
+    let ids = Set.new<u32>()
+    for index in 0..(lines.len() / 4) {
+        let i = index * 4
+        ensure(lines[i].starts_with("ID: ") && lines[i+1].starts_with("signal: ") &&
+            lines[i+2].starts_with("notify: ") && lines[i+3].starts_with("ClockID: "), "invalid POSIX timer")?
+        let id = number(lines[i][4..lines[i].len()])?
+        let value = lines[i+1][8..lines[i+1].len()].clone().split("/")
+        let mode = lines[i+2][8..lines[i+2].len()].clone().split(".")
+        let clock = number(lines[i+3][9..lines[i+3].len()])?
+        ensure(id < POSIX_TIMER_LIMIT && !ids.contains(id.to_u32()) && value.len() == 2 && mode.len() == 2 &&
+            (clock == 0 || clock == 1 || clock == 7), "unsupported POSIX timer ID or clock")?
+        let _ = ids.insert(id.to_u32())
+        let signal = number(value[0])?
+        let notify = match mode[0] {
+            "signal/pid" => 0u32,
+            "none/pid" => 1u32,
+            "signal/tid" => 4u32,
+            _ => fail Error { message: "unsupported timer notification mode" },
+        }
+        let host = id_number(mode[1])?
+        ensure((notify == 4 || host == t.pid) && signal <= 64, "unexpected POSIX timer target")?
+        let target = if notify == 4 { timer_target(host, t, workers)? } else { 0i32 }
+        records.push(PosixTimer { id: id.to_u32(), clock: clock.to_u32(), signal: signal.to_u32(),
+            payload: image_number(value[1])?, notify, target })
+    }
+    records
+}
+
+// An absolute deadline can pass during storage. Only allow immediate
+// delivery when every restored thread in this process blocks the signal.
+// Reuse the queue rules for job control and libc's reserved signals.
+priv fn blocked_timer(timer: PosixTimer, mask: u64) -> bool {
+    let bit = pending_bit(timer.signal) ?? 0
+    (mask & bit) != 0
+}
+
+priv fn timer_phase(mut timer: PosixTimer, setting: TimerArm, offsets: RingOffsets, times: RingTimes,
+    mask: u64) fails { Error } {
+    ensure(setting.known, "set or disarm unobserved POSIX timer before checkpoint")?
+    timer.remaining = 0
+    timer.deadline = 0
+    timer.pending = false
+    timer.period = 0
+    if setting.value == 0 { return }
+    // SIGEV_NONE never queues a signal. Restoring the original guest
+    // deadline preserves the period's phase across downtime, including
+    // under a time namespace. Linux advances it on timer_gettime.
+    if setting.absolute && timer.notify == 1 {
+        timer.deadline = setting.value
+        timer.period = setting.period
+        return
+    }
+    let id = ring_clock(timer.clock, setting.absolute)
+    let now = if id == 0 { times.wall } else if id == 7 { times.boot } else { times.mono }
+    let then = if id == 7 { setting.boot } else { setting.mono }
+    let deadline = if setting.absolute { offsets.host(id, setting.value) }
+        else { std.num.min(RING_MAX_NS, then + setting.value) }
+    if deadline > now {
+        if setting.absolute && blocked_timer(timer, mask) { timer.deadline = setting.value }
+        else { timer.remaining = deadline - now }
+        timer.period = setting.period
+    } else if setting.period != 0 {
+        // Linux advances SIGEV_NONE timers when queried. Signal timers
+        // can have a last overrun count that procfs does not expose.
+        ensure(timer.notify == 1, "reset expired periodic signal timer before checkpoint")?
+        timer.period = setting.period
+        timer.remaining = setting.period - ((now - deadline) % setting.period)
+    }
+}
+
+fn capture_posix(log: PosixLog, t: Task, workers: Vec<StoppedWorker>, offsets: RingOffsets, times: RingTimes, mask: u64)
+    -> Vec<PosixTimer> needs { Linux } fails { Error, std.os.Errno } {
+    let records = parse_posix(posix_timer_text(t.pid)?, t, workers)?
+    if records.is_empty() { return records }
+    ensure(!log.incomplete, "incomplete POSIX timer observations")?
+    for owner in log.owners {
+        if owner.pid != t.pid || readable(owner.pin, 0) { continue }
+        ensure(host_pidfd(owner.pin)? == t.pid, "lost POSIX timer owner")?
+        for timer in mut records {
+            let id = timer.id.to_u64()
+            if id < owner.arms.len() { timer_phase(mut timer, owner.arms[id], offsets, times, mask)? }
+        }
+        break
+    }
+    let ordered = Vec.with_capacity<PosixTimer>(records.len())
+    for id in 0..POSIX_TIMER_LIMIT {
+        for timer in records { if id == timer.id.to_u64() { ordered.push(timer); break } }
+    }
+    ordered
+}
+
+priv fn validate_posix(timers: Vec<PosixTimer>, pid: i32, workers: Vec<SavedWorker>, mask: u64) -> u64 fails { Error } {
+    let next = 0u64
+    for t in timers {
+        ensure(t.id.to_u64() >= next && t.id.to_u64() < POSIX_TIMER_LIMIT &&
+            (t.clock == 0 || t.clock == 1 || t.clock == 7) && (t.notify == 0 || t.notify == 1 || t.notify == 4) &&
+            t.signal <= 64 && (t.notify == 1 || t.signal != 0) && t.period <= RING_MAX_NS && t.remaining <= RING_MAX_NS &&
+            t.deadline <= RING_MAX_NS && (t.deadline == 0 || (t.remaining == 0 && (t.notify == 1 || blocked_timer(t, mask)))) &&
+            (t.value() != 0 || t.period == 0), "invalid saved POSIX timer")?
+        if t.pending {
+            ensure(t.notify != 1 && blocked_timer(t, mask) && t.remaining == 0 && t.deadline == 0 &&
+                t.period == 0, "unexpected pending POSIX timer")?
+        }
+        next = t.id.to_u64() + 1
+        if t.notify == 4 {
+            let live = t.target == pid
+            for worker in workers { if worker.group == pid && worker.tid == t.target { live = true } }
+            ensure(live && t.target > 0, "invalid saved timer thread")?
+        } else { ensure(t.target == 0, "unexpected timer thread")? }
+    }
+    next
+}
+
+fn absolute_posix(task: TaskImage, signals_only: bool) -> u64 {
+    let count = 0u64
+    for t in task.posix { if t.deadline > 0 && (!signals_only || t.notify != 1) { count = count + 1 } }
+    for child in task.forks {
+        for t in child.posix { if t.deadline > 0 && (!signals_only || t.notify != 1) { count = count + 1 } }
+    }
+    count
+}
+
+fn posix_count(task: TaskImage) -> u64 fails { Error } {
+    let slots = validate_posix(task.posix, 1, task.workers, blocked_signals(task))?
+    let count = task.posix.len()
+    for child in task.forks {
+        slots = slots + validate_posix(child.posix, child.process.tid, task.workers, blocked_fork(child, task.ignored, task.workers))?
+        count = count + child.posix.len()
+    }
+    ensure(slots <= 256 && count <= POSIX_TIMER_LIMIT, "too many saved POSIX timers")?
+    count
+}
+
+test "POSIX timer target translation is limited to the owning process" {
+    let leader = Task { pid: 12034, runner: 12034, pidfd: 3, gate: -1, notify: 4 }
+    let one = "ID: 0\nsignal: 14/0000000000000000\nnotify: signal/pid.12034\nClockID: 1\n"
+    let two = "ID: 2\nsignal: 35/feedcafeffffffff\nnotify: signal/tid.12400\nClockID: 7\n"
+    let worker = leader
+    worker.pid = 12400
+    worker.internal = 3
+    let parsed = parse_posix("$two$one", leader, [StoppedWorker { task: worker }])?
+    assert parsed.len() == 2 && parsed[0].target == 3 && parsed[0].payload == 0xfeedcafeffffffff
+    assert parsed[1].signal == 14 && parsed[1].notify == 0
+    for text in [two.clone(), "$one$one", one.replace("12034", "3"), one.replace("ID: 0", "ID: 128"),
+        one.replace("ClockID: 1", "ClockID: 3")] {
+        assert (try parse_posix(text, leader, [])).is_err()
+    }
+}
+
+test "POSIX signal timers reject unknown overrun counts" {
+    let timer = PosixTimer { id: 0, clock: 7, signal: 10, payload: 0, notify: 0 }
+    let arm = TimerArm { value: 50, period: 20, boot: 100 }
+    timer_phase(mut timer, arm, RingOffsets {}, RingTimes { boot: 120 }, 0)?
+    assert timer.remaining == 30 && timer.period == 20
+    assert (try timer_phase(mut timer, arm, RingOffsets {}, RingTimes { boot: 155 }, action_bit(10))).is_err()
+    timer.notify = 1
+    timer_phase(mut timer, arm, RingOffsets {}, RingTimes { boot: 155 }, 0)?
+    assert timer.remaining == 15
+    arm.absolute = true
+    timer_phase(mut timer, arm, RingOffsets { boot: TimeOffset { nanosecs: 10 } }, RingTimes { boot: 20 }, 0)?
+    assert timer.deadline == 50 && timer.remaining == 0 && timer.period == 20
+    assert timer.value() == 50 && timer.flags() == 1
+    assert validate_posix([timer], 1, [], 0)? == 1
+    timer.notify = 0
+    assert (try validate_posix([timer], 1, [], 0)).is_err()
+    assert validate_posix([timer], 1, [], action_bit(10))? == 1
+    timer_phase(mut timer, arm, RingOffsets { boot: TimeOffset { nanosecs: 10 } }, RingTimes { boot: 20 }, 0)?
+    assert timer.remaining == 20 && timer.deadline == 0 && timer.flags() == 0
+    timer_phase(mut timer, arm, RingOffsets {}, RingTimes { boot: 20 }, action_bit(10))?
+    assert timer.remaining == 0 && timer.deadline == 50 && timer.flags() == 1
+    for n in [9u32, 18, 19, 22, 32, 33] {
+        timer.signal = n
+        assert (try validate_posix([timer], 1, [], 0xffffffffffffffff)).is_err()
+    }
+}

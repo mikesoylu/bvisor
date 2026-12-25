@@ -1,0 +1,259 @@
+namespace bvisor
+
+const PORT_FLOOR: str = "net.ipv4.ip_unprivileged_port_start"
+const PORT_RANGE: str = "net.ipv4.ip_local_port_range"
+const SHM_CLEANUP: str = "kernel.shm_rmid_forced"
+
+// Procfs handlers can interpret leading zeroes as octal and can accept
+// incomplete values. Check every field before changing the new namespace.
+fn control_number(text: str, low: u64, high: u64) -> u64 fails { Error } {
+    ensure(!text.is_empty() && text.len() <= 20, "invalid sysctl number")?
+    let n = number(text)?
+    ensure(text == "$n" && n >= low && n <= high, "invalid sysctl value")?
+    n
+}
+
+priv fn ordered_fields(value: str, count: u64, low: u64, high: u64) -> Vec<u64> fails { Error } {
+    let fields = Vec.new<u64>()
+    let floor = low
+    for word in value.replace("\t", " ").split(" ") {
+        if word.is_empty() { continue }
+        floor = control_number(word, floor, high)?
+        fields.push(floor)
+    }
+    ensure(fields.len() == count, "invalid network sysctl range")?
+    fields
+}
+
+priv fn control_pair(value: str, low: u64, high: u64) -> (u64, u64) fails { Error } {
+    let fields = ordered_fields(value, 2, low, high)?
+    (fields[0], fields[1])
+}
+
+// A network namespace has its own TCP autotuning settings. Keep each
+// of its minimum, initial and maximum sizes within the inherited value.
+// Linux doubles SO_SNDBUF and SO_RCVBUF, so keep the initial size even
+// for an established-socket checkpoint.
+priv fn tcp_sizes(value: str) -> Vec<u64> fails { Error } {
+    let sizes = ordered_fields(value, 3, 4096, 16777216)?
+    ensure(sizes[1] % 2 == 0, "expected an even initial TCP buffer size")?
+    sizes
+}
+
+priv fn check_sizes(requested: Vec<u64>, initial: str) fails { Error } {
+    let limits = ordered_fields(initial, 3, 1, 2147483647)?
+    ensure(requested.len() == 3, "missing TCP buffer size")?
+    for i in 0..3 { ensure(requested[i] <= limits[i], "cannot increase TCP memory budget")? }
+}
+
+priv fn reserved_ports(value: str) fails { Error } {
+    if value.is_empty() { return }
+    ensure(!value.ends_with(",") && !value.ends_with("-"), "incomplete reserved port range")?
+    for item in value.split(",") {
+        let fields = item.split("-")
+        ensure((fields.len() == 1 || fields.len() == 2) && !item.ends_with("-"), "invalid reserved ports")?
+        let low = control_number(fields[0], 1, 65535)?
+        if fields.len() == 2 { let _ = control_number(fields[1], low, 65535)? }
+    }
+}
+
+// OCI and Kubernetes may spell a sysctl with dots or slashes. None of
+// our allowed names contains a literal dot inside a component. Resolve
+// aliases before validation, namespace setup and checkpoint comparison.
+fn normalize_sysctls(values: Map<str, str>) -> Map<str, str> fails { Error } {
+    let result = Map.new<str, str>()
+    for key in values.keys_view() {
+        ensure(!key.contains("/") || !key.contains("."), "mixed sysctl separators")?
+        let name = key.replace("/", ".")
+        ensure(!result.contains(name), "duplicate sysctl: $name")?
+        result.insert(name, values.lookup(key) ?? { fail Error { message: "missing sysctl" } })
+    }
+    result
+}
+
+test "sysctl aliases resolve before validation and duplicate detection" {
+    let values = Map.new<str, str>()
+    values.insert("net/ipv4/ip_default_ttl", "61")
+    values.insert("kernel/shm_rmid_forced", "1")
+    let result = normalize_sysctls(values)?
+    validate_sysctls(result)?
+    assert result.lookup("net.ipv4.ip_default_ttl") == .Some("61")
+    assert result.lookup(SHM_CLEANUP) == .Some("1")
+    values.insert("net.ipv4.ip_default_ttl", "61")
+    assert (try normalize_sysctls(values)).is_err()
+    for name in ["net/ipv4.ip_default_ttl", "/net/ipv4/ip_default_ttl", "net//ipv4/ip_default_ttl",
+        "net/ipv4/../ipv4/ip_default_ttl", "net/ipv4/ip_default_ttl/", "kernel/core_pattern"] {
+        let bad = Map.new<str, str>()
+        bad.insert(name.clone(), "1")
+        if (try normalize_sysctls(bad)) is .Ok(settings) {
+            assert (try validate_sysctls(settings)).is_err()
+        }
+    }
+}
+
+fn validate_sysctls(values: Map<str, str>) fails { Error } {
+    let floor = 0u64
+    let low = 65535u64
+    for key in values.keys_view() {
+        let ipc = ipc_control(key)
+        ensure(network_control(key) || key == SHM_CLEANUP || queue_or_sem_control(key) || ipc.is_some(), "unsupported sysctl: $key")?
+        let raw = values.get_view(key) ?? { fail Error { message: "missing sysctl" } }
+        ensure(raw.len() < 4096 && !has_nul(raw), "invalid sysctl length")?
+        if ipc is .Some(setting) {
+            let _ = control_number(raw.trim(), setting.low, setting.high)?
+            continue
+        }
+        if queue_or_sem_control(key) { continue }
+        let value = raw.trim()
+        match key {
+            "net.ipv4.ip_unprivileged_port_start" => { floor = control_number(value, 0, 65535)? },
+            "net.ipv4.ip_local_port_range" => { low = control_pair(value, 1, 65535)?.0 },
+            "net.ipv4.ping_group_range" => { let _ = control_pair(value, 0, 4294967294)? },
+            "net.ipv4.tcp_rmem" | "net.ipv4.tcp_wmem" => { let _ = tcp_sizes(value)? },
+            "net.ipv4.tcp_notsent_lowat" => { let _ = control_number(value, 0, 4294967295)? },
+            "kernel.shm_rmid_forced" | "net.ipv4.ip_forward" | "net.ipv4.tcp_slow_start_after_idle" |
+            "net.ipv6.conf.all.disable_ipv6" | "net.ipv6.conf.default.disable_ipv6" => {
+                let _ = control_number(value, 0, 1)?
+            },
+            "net.core.somaxconn" => { let _ = control_number(value, 0, 2147483647)? },
+            "net.ipv4.ip_local_reserved_ports" => reserved_ports(value)?,
+            "net.ipv4.ip_default_ttl" | "net.ipv4.tcp_keepalive_probes" => { let _ = control_number(value, 1, 255)? },
+            "net.ipv4.tcp_syncookies" => { let _ = control_number(value, 0, 2)? },
+            "net.ipv4.tcp_fin_timeout" | "net.ipv4.tcp_keepalive_time" | "net.ipv4.tcp_keepalive_intvl" => {
+                let _ = control_number(value, 1, 2147483)?
+            },
+            _ => fail Error { message: "unsupported sysctl: $key" },
+        }
+    }
+    let _ = ipc_limits(values)?
+    ensure(floor <= low, "ephemeral ports overlap privileged ports")?
+}
+
+// The only GID that maps into the new user namespace is the workload
+// group. Linux requires both endpoints to map. Narrow an inclusive
+// request to this group, never expand it to grant a missing permission.
+fn ping_group(values: Map<str, str>, gid: u32) -> str fails { Error } {
+    if values.get_view("net.ipv4.ping_group_range") is .Some(value) {
+        let range = control_pair(value.trim(), 0, 4294967294)?
+        ensure(gid.to_u64() >= range.0 && gid.to_u64() <= range.1, "ping range lacks the mapped GID")?
+    }
+    "$gid $gid"
+}
+
+// Called only by the sandbox owner after NEWNET and NEWIPC. Linux enforces the
+// privileged port boundary on both writes. Lower it before moving the
+// range down, raise it only after the new range has been installed.
+fn configure_sysctls(values: Map<str, str>) needs { Linux } fails { std.os.Errno } {
+    if values.is_empty() { return }
+    let first = false
+    let floor = values.lookup(PORT_FLOOR) ?? ""
+    let path = "/proc/sys/net/ipv4/ip_unprivileged_port_start"
+    if !floor.is_empty() && values.contains(PORT_RANGE) {
+        let current = number(proc_text(path).trim()) ?? { fail std.os.Errno { code: 22 } }
+        first = (number(floor.trim()) ?? 65536) < current
+        if first { write_file(path, floor.trim())? }
+    }
+    for key in values.keys_view() {
+        if key == PORT_FLOOR || queue_or_sem_control(key) || key == "net.ipv4.ping_group_range" { continue }
+        if ipc_control(key) is .Some(setting) {
+            setting.lower(values.get_view(key) ?? { fail std.os.Errno { code: 22 } })?
+            continue
+        }
+        if key == SHM_CLEANUP {
+            let cleanup = values.get_view(key) ?? { fail std.os.Errno { code: 22 } }
+            write_file("/proc/sys/kernel/shm_rmid_forced", cleanup.trim())?
+            continue
+        }
+        if !network_control(key) { fail std.os.Errno { code: 22 } }
+        let file = key.replace(".", "/")
+        let value = values.get_view(key) ?? { fail std.os.Errno { code: 22 } }
+        if key == "net.ipv4.tcp_rmem" || key == "net.ipv4.tcp_wmem" {
+            let sizes = tcp_sizes(value.trim()) ?? { fail std.os.Errno { code: 22 } }
+            let initial = proc_text("/proc/sys/$file").trim()
+            check_sizes(sizes, initial) ?? { fail std.os.Errno { code: 22 } }
+            write_file("/proc/sys/$file", "${sizes[0]} ${sizes[1]} ${sizes[2]}")?
+            let actual = tcp_sizes(proc_text("/proc/sys/$file").trim()) ?? { fail std.os.Errno { code: 22 } }
+            if sizes != actual { fail std.os.Errno { code: 22 } }
+        } else if key == "net.ipv4.ip_local_reserved_ports" && value.trim().is_empty() {
+            write_file("/proc/sys/$file", "\n")?
+        } else { write_file("/proc/sys/$file", value.trim())? }
+    }
+    if !floor.is_empty() && !first { write_file(path, floor.trim())? }
+}
+
+// Socket images store only deviations from namespace defaults. Compare
+// the launch policy by key. Never apply a setting from the image.
+fn check_saved_sysctls(saved: Map<str, str>, actual: Map<str, str>) fails { Error } {
+    ensure(saved.len() == actual.len(), "sysctls differ from checkpoint")?
+    for key in saved.keys_view() {
+        ensure(saved.get_view(key) == actual.get_view(key), "sysctl differs from checkpoint: $key")?
+    }
+}
+
+test "TCP memory controls can only lower each component of the initial budget" {
+    let sizes = tcp_sizes("4096 8192\t 1048576")?
+    check_sizes(sizes, "4096\t16384\t4194304")?
+    for initial in ["2048 16384 4194304", "4096 4096 4194304", "4096 16384 262144", "", "16384 4194304"] {
+        assert (try check_sizes(sizes, initial)).is_err()
+    }
+    for invalid in ["1 2 3", "4096 8192", "4096 8193 16384", "8192 4096 16384", "4096 4096 16777217",
+        "4096 4096 4096 4096", "4096 4096 04096", "4096 8192\n16384"] {
+        assert (try tcp_sizes(invalid)).is_err()
+    }
+}
+
+test "IPC cleanup is independent from private network settings" {
+    let options = Map.new<str, str>()
+    assert !network_visible(SHM_CLEANUP)
+    for name in ["kernel.shmall.extra", "kernel.shm_rmid_forced.extra", "net.kernel.shm_rmid_forced"] {
+        options.insert(name.clone(), "1")
+        assert (try validate_sysctls(options)).is_err()
+        options.clear()
+    }
+    for invalid in ["-1", "2", "00", "1 0", "0\n1"] {
+        options.insert(SHM_CLEANUP.clone(), invalid.clone())
+        assert (try validate_sysctls(options)).is_err()
+    }
+    options.insert(SHM_CLEANUP.clone(), "1")
+    validate_sysctls(options)?
+}
+
+test "ping requests only select the mapped group and network flags are binary" {
+    let values = Map.new<str, str>()
+    assert ping_group(values, 42)? == "42 42"
+    values.insert("net.ipv4.ping_group_range", "7 2147483647")
+    assert ping_group(values, 7)? == "7 7"
+    assert (try ping_group(values, 6)).is_err()
+    for key in ["net.ipv4.ip_forward", "net.ipv6.conf.all.disable_ipv6", "net.ipv6.conf.default.disable_ipv6"] {
+        values.insert(key.clone(), "2")
+        assert (try validate_sysctls(values)).is_err()
+        values.insert(key.clone(), "1")
+        validate_sysctls(values)?
+    }
+    values.insert("net.core.somaxconn", "2147483647")
+    validate_sysctls(values)?
+    values.insert("net.core.somaxconn", "2147483648")
+    assert (try validate_sysctls(values)).is_err()
+}
+
+test "private TCP settings have explicit names and decimal bounds" {
+    let options = Map.new<str, str>()
+    options.insert(PORT_FLOOR.clone(), "50000")
+    options.insert(PORT_RANGE.clone(), "50000\t 50199")
+    options.insert("net.ipv4.ip_local_reserved_ports", "1,5-6,65535")
+    options.insert("net.ipv4.tcp_fin_timeout", "30")
+    options.insert("net.ipv4.tcp_syncookies", "2")
+    options.insert("net.ipv4.tcp_keepalive_probes", "9")
+    validate_sysctls(options)?
+    options.insert(PORT_RANGE.clone(), "40000 50200")
+    assert (try validate_sysctls(options)).is_err()
+    for pair in [("tcp_keepalive_probes", "256"), ("ip_default_ttl", "0"), ("tcp_fin_timeout", "0"),
+        ("tcp_keepalive_time", "010"), ("tcp_keepalive_intvl", "-2"), ("tcp_syncookies", "3"),
+        ("ip_local_port_range", "1"), ("ip_local_port_range", "5 4"), ("ip_local_port_range", "2 3 4"),
+        ("ip_local_reserved_ports", "1,2\0,3"), ("ip_local_reserved_ports", "1,,2"),
+        ("ip_local_reserved_ports", "1,2-"), ("ip_local_reserved_ports", "5-4"), ("tcp_syncookies.more", "1")] {
+        let bad = Map.new<str, str>()
+        bad.insert("net.ipv4.${pair.0}", pair.1.clone())
+        assert (try validate_sysctls(bad)).is_err()
+    }
+}

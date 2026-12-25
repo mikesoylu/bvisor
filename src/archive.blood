@@ -1,0 +1,434 @@
+namespace bvisor
+
+// Restricted tar for the private overlay upper. File and directory names are
+// always interpreted relative to a pinned directory, never the host cwd.
+fn octal(mut block: std.bytes.Bytes, offset: u64, width: u64, value: u64) fails { Error } {
+    let n = value
+    for i in 1..width {
+        block.set(offset + width - i - 1, 48 + (n & 7).to_u8())
+        n = n >> 3
+    }
+    ensure(n == 0, "ustar numeric field overflow")?
+}
+
+fn checksum(block: [u8]) -> u64 {
+    let sum = 0u64
+    for i in 0..512 {
+        sum = sum + (if i >= 148 && i < 156 { 32u64 } else { block[i].to_u64() })
+    }
+    sum
+}
+
+fn header(path: str, kind: u8, size: u64, mode: u64, time: u64, link: str) -> std.bytes.Bytes fails { Error } {
+    let b = std.bytes.Bytes.zeroed(512)
+    let start = ustar_start(path) ?? { fail Error { message: "path does not fit in ustar header" } }
+    if start > 0 {
+        b.copy_from_slice(345, path, 0, start - 1)
+    }
+    ensure(link.len() <= 100, "link does not fit in ustar header")?
+    b.copy_from_slice(0, path, start, path.len() - start)
+    octal(mut b, 100, 8, mode & 1023)?
+    octal(mut b, 108, 8, 0)?
+    octal(mut b, 116, 8, 0)?
+    octal(mut b, 124, 12, size)?
+    octal(mut b, 136, 12, time)?
+    b.set(156, kind)
+    b.copy_from_slice(157, link, 0, link.len())
+    b.copy_from_slice(257, "ustar", 0, 5)
+    b.copy_from_slice(263, "00", 0, 2)
+    if kind == 51 {
+        octal(mut b, 329, 8, 0)?
+        octal(mut b, 337, 8, 0)?
+    }
+    let sum = checksum(b)
+    octal(mut b, 148, 7, sum)?
+    b.set(155, 32)
+    b
+}
+
+fn transfer(from_fd: i32, to_fd: i32, count: u64) needs { Linux } fails { std.os.Errno, Error } {
+    if count == 0 { return }
+    let data = std.bytes.Bytes.zeroed(std.num.min(count, 65536))
+    let left = count
+    while left > 0 {
+        let n = Linux.read(from_fd, mut data.slice_mut(0, std.num.min(left, 65536)))?
+        ensure(n > 0, "short file in snapshot")?
+        write_all(to_fd, data.view_range(0, n.to_u64()))?
+        left = left - n.to_u64()
+    }
+}
+
+fn opaque(fd: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    let value = std.bytes.Bytes.zeroed(1)
+    provide { std.mem.Arena } {
+        let n = try { Linux.getxattr(cstr("/proc/self/fd/$fd")?, c"user.overlay.opaque", mut value.slice_mut(0, 1))? } catch {
+            std.os.Errno { code: 61 } => 0i64,
+            _ => ?,
+        }
+        n == 1 && value.view_range(0, 1)[0] == 121
+    }
+}
+
+fn archive(dir: i32, out: i32, layer: Layer, sockets: Vec<UnixNode>, nanos: bool) needs { Linux, std.sys.Fs }
+    fails { Error, std.os.Errno, std.sys.IoError } {
+    let upper = layer.kind == "upper" || layer.kind == "volume"
+    let writer = ArchiveWriter { nanos }
+    for n in sockets {
+        if n.layer != layer.path { continue }
+        n.validate()?
+        ensure(layer.kind == "tmpfs", "cannot omit Unix sockets outside tmpfs")?
+        let relative = n.path[layer.path.len() + 1..n.path.len()].clone()
+        ensure(!writer.omitted.contains(relative), "duplicate socket omission")?
+        writer.omitted.insert(relative, n.clone())
+    }
+    archive_directory(dir, "", out, 0, if upper { .Upper } else { .Volume }, mut writer)?
+    ensure(writer.omitted.is_empty(), "missing Unix socket during export")?
+}
+
+struct ArchiveWriter {
+    nanos: bool
+    stream: bool = false
+    quota: ArchiveQuota = ArchiveQuota {}
+    attrs: Map<str, std.bytes.Bytes> = Map.new<str, std.bytes.Bytes>()
+    links: Map<str, str> = Map.new<str, str>()
+    omitted: Map<str, UnixNode> = Map.new<str, UnixNode>()
+}
+
+// One write per small entry, including its zero padding. A destination
+// supplied as stdout may be a pipe, terminal or preexisting file. Only
+// use sparse seeks in new regular files owned by the exporter.
+priv fn archive_payload(data: i32, out: i32, mut head: std.bytes.Bytes, size: u64, stream: bool)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let padding = (512 - size % 512) % 512
+    if size <= 4096 {
+        let pos = head.len()
+        let end = pos + size
+        head.resize(end + padding, 0)
+        while pos < end {
+            let n = Linux.read(data, mut head.slice_mut(pos, end))?
+            ensure(n > 0, "short file in snapshot")?
+            pos = pos + n.to_u64()
+        }
+        write_all(out, head)?
+        return
+    }
+    write_all(out, head)?
+    if stream { transfer(data, out, size)? }
+    else { copy_image_range(data, out, size)? }
+    if padding > 0 { write_all(out, std.bytes.Bytes.zeroed(padding))? }
+}
+
+priv fn archive_directory(dir: i32, prefix: str, out: i32, depth: u64, source: ArchiveSource,
+    mut writer: ArchiveWriter) needs { Linux, std.sys.Fs }
+    fails { Error, std.os.Errno, std.sys.IoError } {
+    ensure(depth < 128, "snapshot nested too deeply")?
+    let upper = !(source is .Volume)
+    let standalone = source is .RootTar
+    let src = "/proc/self/fd/$dir"
+    for entry in std.sys.Fs.list(src)? {
+        let name = entry.name
+        ensure(name != "." && name != ".." && !name.contains("/"), "invalid directory entry")?
+        // A real upper name with this prefix would be ambiguous on import.
+        ensure(!upper || !name.starts_with(".wh."), "reserved overlay name: $name")?
+        let path = "$prefix$name"
+        // A child mount has its own image and must not pull host binds
+        // into this archive. RESOLVE_NO_XDEV stops at the mount boundary.
+        let node = provide { std.mem.Arena } {
+            try { Linux.open_in(437, dir.to_i64(), cstr(name)?, [0x2a0000, 0, 1], 24)?.to_i32() } catch {
+                std.os.Errno { code: 18 } => -1i32,
+                _ => ?,
+            }
+        }
+        if node < 0 { continue }
+        defer close(node)
+        let st = stat_words(node)?
+        let kind = st[3] & 0xf000
+        if kind == 0xc000 {
+            let n = writer.omitted.remove(path) ?? { fail Error { message: "unsupported snapshot entry: $path" } }
+            ensure(n.matches(st), "Unix socket changed during export")?
+            continue
+        }
+        let length = if standalone { path.len() - 2 } else { path.len() }
+        ensure(length < 4096, "snapshot path too long")?
+        let time = tar_time(st, writer.nanos)?
+        let linkable = kind == 0x8000 || kind == 0x1000 || kind == 0xa000
+        if linkable && st[2] > 1 {
+            let key = "${st[0]}/${st[1]}"
+            if writer.links.get_view(key) is .Some(first) {
+                write_all(out, tar_header(path, 49, 0, st[3], time, first, false)?)?
+                continue
+            }
+            writer.links.insert(key, path.clone())
+        }
+        if linkable || kind == 0x4000 || (kind == 0x2000 && standalone) {
+            index_name(mut writer.quota, kind == 0x4000, length)?
+        }
+        match kind {
+            0x1000 => write_all(out, tar_header(path, 54, 0, st[3], time, "", false)?)?,
+            0x4000 => {
+                let hidden = upper && opaque(node)?
+                let entry_name = if standalone { "$path/" } else { path.clone() }
+                let attrs = writer.take_attrs(st)
+                write_all(out, tar_entry_header(entry_name, 53, 0, st[3], time, "", hidden && standalone, attrs)?)?
+                if hidden && !standalone {
+                    write_all(out, tar_header("$path/.wh..wh..opq", 48, 0, 0, time, "", false)?)?
+                }
+                archive_directory(node, "$path/", out, depth + 1, source, mut writer)?
+            },
+            0x8000 => {
+                let data = open("/proc/self/fd/$node", 0, 0)?
+                defer close(data)
+                let size = st[6]
+                let attrs = writer.take_attrs(st)
+                if size >= 4096 && st[8] <= (size - 4096) / 512 {
+                    if export_tar_runs(data, out, path, st, time, attrs, writer.stream)? { continue }
+                    let _ = Linux.seek(data, 0, 0)?
+                }
+                let head = tar_entry_header(path, 48, size, st[3], time, "", false, attrs)?
+                archive_payload(data, out, mut head, size, writer.stream)?
+            },
+            0xa000 => {
+                // Read the same inode used to identify hard links, even
+                // if the original directory entry has since been renamed.
+                let data = std.bytes.Bytes.zeroed(4096)
+                let n = Linux.readlink_fd(267, node.to_i64(), c"", mut data.slice_mut(0, 4096), 4096)?
+                ensure(n > 0 && n < 4096, "invalid snapshot symlink length")?
+                let link = field_text(data, 0, n.to_u64())?
+                write_all(out, tar_header(path, 50, 0, st[3], time, link, false)?)?
+            },
+            0x2000 if standalone && st[5] == 0 => write_all(out, tar_header(path, 51, 0, 0, time, "", false)?)?,
+            0x2000 if upper && st[5] == 0 => write_all(out, tar_header("$prefix.wh.$name", 48, 0, 0, time, "", false)?)?,
+            _ => fail Error { message: "unsupported snapshot entry: $path" },
+        }
+    }
+}
+
+fn read_oct(block: [u8], start: u64, size: u64) -> u64 fails { Error } {
+    let value = 0u64
+    for byte in block[start..start + size] {
+        if byte == 0 || byte == 32 { break }
+        ensure(byte >= 48 && byte <= 55, "invalid octal in snapshot")?
+        value = value * 8 + byte.to_u64() - 48
+    }
+    value
+}
+
+fn field_text(block: [u8], start: u64, size: u64) -> str fails { Error } {
+    let end = std.bytes.find_byte(block, start, start + size, 0)
+    std.text.from_utf8_slice(block[start..end]) ?? { fail Error { message: "invalid path encoding" } }
+}
+
+@derive(Copy)
+enum ArchiveSource { Volume, Upper, RootTar }
+
+priv fn extract_entry(dir: i32, input: i32, block: [u8], source: ArchiveSource, ext: TarExtension,
+    mut index: ArchiveIndex) needs { Linux } fails { Error, std.os.Errno } {
+    let imported = source is .RootTar
+    let upper = !(source is .Volume)
+    ensure(checksum(block) == read_oct(block, 148, 8)? && field_text(block, 257, 6)? == "ustar", "invalid snapshot header")?
+    ensure(ext.link.is_empty() || block[156] == 49 || block[156] == 50, "unexpected PAX link")?
+    ensure(ext.logical.is_none() || block[156] == 48, "sparse map requires a regular file")?
+    let path = ext.path.clone()
+    if path.is_empty() {
+        let prefix = field_text(block, 345, 155)?
+        let tail = field_text(block, 0, 100)?
+        path = if prefix.is_empty() { tail.clone() } else { "$prefix/$tail" }
+    }
+    let size = read_oct(block, 124, 12)?
+    let mode = (read_oct(block, 100, 8)? & 1023).to_u32()
+    let mtime = ext.time ?? TarTime { seconds: read_oct(block, 136, 12)? }
+    if imported {
+        ensure(!ext.opaque || block[156] == 53, "PAX opacity requires a directory")?
+        path = tar_relative(path, block[156] == 53)?
+        index.attrs.add(path, block[156], ext.attrs)?
+        if path == "." {
+            ensure(size == 0 && index.dirs.is_empty() && index.files.is_empty(), "invalid archive root directory")?
+            let _ = Linux.chmod(dir, mode)?
+            if ext.opaque { set_opaque(dir)? }
+            index_name(mut index.quota, true, 1)?
+            index.dirs.push(DirectoryTime { path: ".", mtime })
+            return
+        }
+    }
+    let parts = path.split("/")
+    ensure(!parts.is_empty() && parts.len() <= 128, "invalid snapshot path")?
+    let leaf = parts[parts.len() - 1]
+    let whiteout = upper && leaf.starts_with(".wh.")
+    if whiteout {
+        ensure(ext.attrs.attributes.is_empty(), "attributes on an overlay whiteout")?
+        ensure(block[156] == 48 && size == 0 && ext.logical.is_none(), "invalid overlay whiteout")?
+    }
+    let extra = if !whiteout { 0u64 } else if leaf == ".wh..wh..opq" { 13 } else { 4 }
+    ensure(path.len() < 4096 + extra, "snapshot path too long")?
+    let parent = Linux.fcntl(dir, 1030, 3)?
+    defer { close(parent) }
+    for i in 0..parts.len() {
+        let part = parts[i]
+        ensure(!part.is_empty() && part != "." && part != "..", "invalid snapshot component")?
+        if i + 1 < parts.len() {
+            let next = component(parent, part, false, 0)?
+            close(parent)
+            parent = next
+        }
+    }
+    provide { std.mem.Arena } {
+        let name = cstr(leaf)?
+        match block[156] {
+            53 if size == 0 => {
+                index_name(mut index.quota, true, path.len())?
+                let _ = Linux.mkdirat(parent, name, mode)?
+                if ext.opaque {
+                    let child = archive_pin(dir, path)?
+                    defer close(child)
+                    set_opaque(child)?
+                }
+                index.dirs.push(DirectoryTime { path: path.clone(), mtime })
+            },
+            49 if size == 0 => {
+                let link = if ext.link.is_empty() { field_text(block, 157, 100)? } else { ext.link.clone() }
+                if imported { link = tar_relative(link, false)? }
+                ensure(link.len() < 4096, "snapshot hard link too long")?
+                restore_link(index, dir, link, parent, leaf)?
+            },
+            51 if imported && upper && size == 0 => {
+                // A zero-device whiteout hides the matching lower name.
+                ensure(read_oct(block, 329, 8)? == 0 && read_oct(block, 337, 8)? == 0, "unsupported archive device")?
+                let _ = Linux.mknodat(parent, name, 0x2000, 0)?
+                let dst = archive_pin(dir, path)?
+                defer close(dst)
+                register_entry(mut index, path, dst, true)?
+            },
+            54 if size == 0 => {
+                let _ = Linux.mknodat(parent, name, 0x1000 | mode, 0)?
+                let dst = archive_pin(dir, path)?
+                defer close(dst)
+                register_entry(mut index, path, dst, false)?
+                stamp_entry(parent, leaf, mtime)?
+            },
+            50 if size == 0 => {
+                let link = if ext.link.is_empty() { field_text(block, 157, 100)? } else { ext.link.clone() }
+                ensure(link.len() < 4096, "snapshot symlink too long")?
+                let _ = Linux.symlinkat(cstr(link)?, parent, name)?
+                let dst = archive_link_pin(dir, path)?
+                defer close(dst)
+                register_entry(mut index, path, dst, false)?
+                stamp_entry(parent, leaf, mtime)?
+            },
+            48 if upper && size == 0 && leaf == ".wh..wh..opq" => {
+                ensure(parts.len() > 1, "invalid root opacity marker")?
+                set_opaque(parent)?
+            },
+            48 if upper && size == 0 && leaf.starts_with(".wh.") => {
+                let removed = leaf[4..leaf.len()].clone()
+                ensure(!removed.is_empty() && removed != "." && removed != "..", "invalid whiteout")?
+                let _ = Linux.mknodat(parent, cstr(removed)?, 0x2000, 0)?
+            },
+            48 => {
+                let dst = Linux.openat(parent, name, CLOEXEC | NOFOLLOW | 0xc1, mode)?
+                defer close(dst)
+                if ext.logical is .Some(logical) { restore_tar_runs(input, dst, size, logical)? }
+                else { restore_payload(input, dst, size)? }
+                register_entry(mut index, path, dst, false)?
+                stamp_entry(parent, leaf, mtime)?
+                let _ = Linux.seek(input, ((512 - size % 512) % 512).to_i64(), 1)?
+            },
+            _ => fail Error { message: "unsupported snapshot record" },
+        }
+    }
+}
+
+fn restore_archive(path: str, root: str, upper: bool) needs { Linux } fails { Error, std.os.Errno } {
+    let _ = unpack_archive(path, root, if upper { .Upper } else { .Volume })?
+}
+
+priv fn unpack_archive(path: str, root: str, source: ArchiveSource) -> TarAttributes needs { Linux }
+    fails { Error, std.os.Errno } {
+    let imported = source is .RootTar
+    let input = if imported { open_root_tar(path)? } else { open(path, NOFOLLOW | 0x800, 0)? }
+    defer close(input)
+    let st = stat_words(input)?
+    ensure((st[3] & 0xf000) == 0x8000, "expected a regular snapshot")?
+    let dir = open(root, DIRECTORY | NOFOLLOW, 0)?
+    defer close(dir)
+    let mask = Linux.mask(0)
+    defer restore_umask(mask)
+    let block = std.bytes.Bytes.zeroed(512)
+    let zero = std.bytes.Bytes.zeroed(512)
+    let index = ArchiveIndex {}
+    while true {
+        let n = Linux.read(input, mut block.slice_mut(0, 512))?
+        ensure(n == 512, "truncated snapshot")?
+        if std.bytes.load_u64_le(block, 0) == 0 {
+            ensure(Linux.compare(block, zero, 512) == 0, "malformed archive end")?
+            let pos = Linux.seek(input, 0, 1)?.to_u64()
+            ensure(st[6] >= pos + 512 && st[6] % 512 == 0 &&
+                st[6] - pos <= (if imported { 1048576 } else { 512 }), "invalid tar end padding")?
+            for _ in 0..((st[6] - pos) / 512) {
+                ensure(Linux.read(input, mut block.slice_mut(0, 512))? == 512 &&
+                    Linux.compare(block, zero, 512) == 0, "nonempty tar end block")?
+            }
+            break
+        }
+        let ext = TarExtension {}
+        if block.byte(156) == 120 {
+            ext = read_tar_extension(input, block, imported)?
+            ensure(Linux.read(input, mut block.slice_mut(0, 512))? == 512 &&
+                block.byte(156) != 120, "expected one entry after PAX header")?
+        }
+        extract_entry(dir, input, block, source, ext, mut index)?
+    }
+    finish_directory_times(dir, index.dirs)?
+    index.attrs
+}
+
+fn restore_umask(mask: u32) needs { Linux } { let _ = Linux.mask(mask) }
+
+fn overlay(root: str, layer: str, lower: i32, image: str, imported: bool) -> TarAttributes needs { Linux }
+    fails { Error, std.os.Errno } {
+    let upper = target(layer, "/upper", false)?
+    defer close(upper)
+    let work = target(layer, "/work", false)?
+    defer close(work)
+    let attrs = if image.is_empty() { TarAttributes {} }
+        else { unpack_archive(image, "$layer/upper", if imported { .RootTar } else { .Upper })? }
+    let data = "userxattr,lowerdir=/proc/self/fd/$lower,upperdir=/proc/self/fd/$upper,workdir=/proc/self/fd/$work"
+    mount("overlay", root, "overlay", NOSUID | NODEV, data)?
+    attrs
+}
+
+test "tar header checksum and numeric fields" {
+    let h = header("sub/hello", 48, 12345, 420, 0, "")?
+    assert read_oct(h, 124, 12)? == 12345
+    assert read_oct(h, 148, 8)? == checksum(h)
+    assert field_text(h, 0, 100)? == "sub/hello"
+}
+
+fn export_upper(dir: str, file: str) needs { Linux, std.sys.Fs }
+    fails { Error, std.os.Errno, std.Malformed, std.sys.IoError, std.json.Bad } {
+    let sock = endpoint(dir, false)?
+    defer close(sock)
+    send(sock, std.json.encode(Control { op: "upper" }))?
+    let msg = receive_fds(sock, 4096)?
+    defer close_all(msg.fds)
+    let res = std.json.decode<Response>(msg.body)?
+    ensure(res.error.is_empty() && (msg.fds.len() == 1 || msg.fds.len() == 2), res.error)?
+    let out = if file.is_empty() { 1 } else { open(file, NOFOLLOW | 0xc1, 384)? }
+    defer { if out != 1 { close(out) } }
+    errdefer {
+        if !file.is_empty() {
+            try { std.sys.Fs.remove(file)? } catch { std.sys.IoError { .. } => print(2, "unable to remove incomplete archive\n") }
+        }
+    }
+    let root = msg.fds[0]
+    let st = stat_words(root)?
+    let nanos = res.output == "nanoseconds"
+    let writer = ArchiveWriter { nanos, stream: file.is_empty() }
+    if msg.fds.len() == 2 { writer.attributes(msg.fds[1])? }
+    let attrs = writer.take_attrs(st)
+    write_all(out, tar_entry_header("./", 53, 0, st[3], tar_time(st, nanos)?, "", opaque(root)?, attrs)?)?
+    index_name(mut writer.quota, true, 1)?
+    // runsc keys directories by the complete path including both slashes.
+    archive_directory(root, "./", out, 0, .RootTar, mut writer)?
+    ensure(writer.attrs.is_empty(), "attributed file changed during upper export")?
+    write_all(out, std.bytes.Bytes.zeroed(1024))?
+}

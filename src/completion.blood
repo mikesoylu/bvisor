@@ -1,0 +1,217 @@
+namespace bvisor
+
+// Wait for the supervisor to release its pin before touching the socket.
+// The marker 3 represents every unsupported direction.
+priv fn socket_released() -> bool needs { Linux } fails { std.os.Errno } {
+    let release = receive_binary_fds(0, 1)?
+    if !release.fds.is_empty() || release.body.len() != 1 { fail std.os.Errno { code: 5 } }
+    release.body.byte(0) == 43
+}
+
+priv fn finish_shutdown(how: u8) -> u32 needs { Linux } fails { std.os.Errno } {
+    if !socket_released()? { return 2 }
+    if how == 3 { return 22 }
+    try {
+        let _ = Linux.checked_shutdown(1, how.to_i32())?
+        0u32
+    } catch { std.os.Errno { code } => code.to_u32() }
+}
+
+priv fn reply_socket(code: u32) needs { Linux } fails { std.os.Errno } {
+    close(1)
+    let reply = std.bytes.Bytes.new()
+    reply.push_u32_le(code)
+    if Linux.send(0, reply, 0x4000)? != 4 { fail std.os.Errno { code: 5 } }
+}
+
+// A guest can change O_NONBLOCK on a shared open file description even
+// after POLLOUT. Write in a separate, unprivileged process outside its
+// PID namespace. The supervisor waits for at most one acknowledgement.
+fn completion_loop(channel: i32, rings: bool) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(15, c"rb-completion".as_ptr(), 0, 0, 0)?
+    let _ = Linux.dup(channel, 0)?
+    let _ = Linux.close_range(1, 0xffffffff, 0)?
+    drop_privileges()?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let rules = Linux.landlock_new(444, [FILE_RIGHTS], 8, 0)?
+    let _ = Linux.landlock_enter(446, rules, 0)?
+    close(rules.to_i32())
+    confine_worker(if rings { .RingCompletion } else { .Completion })?
+    let one = std.bytes.Bytes.new()
+    one.push_u64_le(1)
+    while true {
+        let msg = receive_binary_fds(0, if rings { AIO_TRANSFER + 30 } else { 1 })?
+        if msg.body.is_empty() || msg.fds.len() != 1 || msg.fds[0] != 1 { return }
+        if msg.body.len() == 1 && msg.body.byte(0) == 82 {
+            // 'R' releases a TCP poll pin. Neither kind of worker ever
+            // reads or writes the socket for a release.
+            let _ = socket_released()?
+            reply_socket(0)?
+            continue
+        }
+        if rings && msg.body.byte(0) == 83 {
+            // 'S' and SHUT_RD, SHUT_WR, SHUT_RDWR or 3 (invalid how).
+            if msg.body.len() != 2 || msg.body.byte(1) > 3 { return }
+            reply_socket(finish_shutdown(msg.body.byte(1))?)?
+            continue
+        }
+        if rings && msg.body.byte(0) == 84 {
+            // 'T' and the complete send payload. A TCP write may be short.
+            if msg.body.len() - 1 > AIO_TRANSFER { return }
+            let code = if !socket_released()? { 0xfffffffeu32 } else {
+                try { Linux.send(1, msg.body.view_range(1, msg.body.len()), 0x4040)?.to_u32() }
+                catch { std.os.Errno { code } => (0x100000000 - code.to_u64()).to_u32() }
+            }
+            reply_socket(code)?
+            continue
+        }
+        if rings && msg.body.byte(0) == 85 {
+            // 'U', address length, optional sockaddr and binary payload.
+            if msg.body.len() < 2 { return }
+            let naddr = msg.body.byte(1).to_u64()
+            let start = 2 + naddr
+            if start > msg.body.len() || msg.body.len() - start > AIO_TRANSFER { return }
+            let addr = msg.body.view_range(2, start)
+            if naddr != 0 && !udp_address_allowed(addr) { return }
+            let packet = msg.body.view_range(start, msg.body.len())
+            let code = try {
+                let n = if naddr == 0 { Linux.send(1, packet, 0x4040)? }
+                    else { Linux.send_to(1, packet, 0x4040, addr, naddr.to_u32())? }
+                if n.to_u64() == packet.len() { 0u32 } else { 5u32 }
+            } catch { std.os.Errno { code } => code.to_u32() }
+            reply_socket(code)?
+            continue
+        }
+        if msg.body.len() != 1 || msg.body.byte(0) != 43 { return }
+        let written = try {
+            Linux.write(1, one)?
+        } catch {
+            // A saturated counter is already readable.
+            std.os.Errno { code: 11 } => 0,
+            _ => ?,
+        }
+        if written != 8 && written != 0 { return }
+        close(1)
+        send(0, "+")?
+    }
+}
+
+fn start_completions(rings: bool) -> Broker needs { Linux } fails { std.os.Errno } {
+    let pair = socket_pair()?
+    errdefer close(pair.0)
+    errdefer close(pair.1)
+    let pid = Linux.fork()?
+    if pid == 0 {
+        try { completion_loop(pair.1, rings)? } catch {
+            std.os.Errno { code } => worker_exit(code),
+        }
+        worker_exit(0)
+    }
+    close(pair.1)
+    Broker { pid, channel: pair.0 }
+}
+
+// A socket error is a successful exchange. Only transport failures
+// invalidate the channel, just as for eventfd increments.
+fn transmit_datagram(channel: i32, fd: i32, packet: [u8], addr: [u8]) -> u32 needs { Linux } fails { std.os.Errno } {
+    if packet.len() > AIO_TRANSFER { fail std.os.Errno { code: 90 } }
+    if !addr.is_empty() && !udp_address_allowed(addr) { fail std.os.Errno { code: 22 } }
+    let body = std.bytes.Bytes.with_capacity(packet.len() + 2 + addr.len())
+    body.push_byte(85)
+    body.push_byte(addr.len().to_u8())
+    body.push_bytes(addr)
+    body.push_bytes(packet)
+    errdefer { let _ = Linux.shutdown(channel, 2) }
+    send_binary_rights(channel, body, [fd])?
+    socket_result(channel)?
+}
+
+// Consume the pin. Wait for the worker only after relinquishing our
+// reference. A concurrent close and SO_LINGER can make this the final
+// reference even if the guest owned the socket at submission time.
+fn transmit_shutdown(r: Request, channel: i32, fd: i32, how: u8) -> u32 needs { Linux } fails { std.os.Errno } {
+    handoff_socket(r, channel, fd, [83, how])?
+}
+
+fn handoff_socket(r: Request, channel: i32, fd: i32, message: [u8]) -> u32 needs { Linux } fails { std.os.Errno } {
+    finish_socket_pin(channel, fd, message, .Some(r))?
+}
+
+// The poll owner has already checked the socket at submission or
+// restore. No notification need remain live for the final close.
+fn release_tcp(channel: i32, fd: i32) needs { Linux } {
+    let _ = finish_socket_pin(channel, fd, [82], .None) ?? 0
+}
+
+priv fn finish_socket_pin(channel: i32, fd: i32, message: [u8], request: Option<Request>)
+    -> u32 needs { Linux } fails { std.os.Errno } {
+    errdefer { let _ = Linux.shutdown(channel, 2) }
+    {
+        defer close(fd)
+        send_binary_rights(channel, message, [fd])?
+    }
+    let active = if request is .Some(r) { r.valid() } else { true }
+    send(channel, if active { "+" } else { "-" })?
+    socket_result(channel)?
+}
+
+priv fn socket_result(channel: i32) -> u32 needs { Linux } fails { std.os.Errno } {
+    if !readable(channel, 250) { fail std.os.Errno { code: 110 } }
+    let reply = std.bytes.Bytes.zeroed(4)
+    if Linux.recv(channel, mut reply.slice_mut(0, 4), 0x60)? != 4 { fail std.os.Errno { code: 5 } }
+    std.bytes.load_u32_le(reply, 0)
+}
+
+fn event_counter(fd: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    anonymous_kind(fd, "anon_inode:[eventfd]")?
+}
+
+fn anonymous_kind(fd: i32, label: str) -> bool needs { Linux } fails { std.os.Errno } {
+    if fs_type(fd)? != 0x09041934 { return false }
+    let buf = std.bytes.Bytes.zeroed(32)
+    let n = provide { std.mem.Arena } {
+        Linux.readlink_fd(267, -100, cstr("/proc/self/fd/$fd")?, mut buf.slice_mut(0, 32), 32)?
+    }
+    if n.to_u64() != label.len() { return false }
+    buf.resize(label.len(), 0)
+    (buf.to_str() ?? "") == label
+}
+
+fn hold_counter(r: Request, number: u32) -> i32 needs { Linux } fails { std.os.Errno } {
+    let target = r
+    target.a = number.to_u64()
+    let fd = target.held_file()?
+    errdefer close(fd)
+    if !event_counter(fd)? { fail std.os.Errno { code: 22 } }
+    fd
+}
+
+fn signal_counter(channel: i32, fd: i32) needs { Linux } fails { std.os.Errno } {
+    if fd < 0 { return }
+    let fds: Vec<u64> = [fd.to_u64() | (4u64 << 32)]
+    if Linux.poll(mut fds, 1, 0)? == 0 { return }
+    // On worker failure the supervisor sees channel hangup and ends
+    // the container. Never reuse a channel with an outstanding reply.
+    errdefer { let _ = Linux.shutdown(channel, 2) }
+    send_fds(channel, "+", [fd])?
+    if !readable(channel, 250) { fail std.os.Errno { code: 110 } }
+    let byte = std.bytes.Bytes.zeroed(1)
+    if Linux.recv(channel, mut byte.slice_mut(0, 1), 0x60)? != 1 || byte.view_range(0, 1)[0] != 43 {
+        fail std.os.Errno { code: 5 }
+    }
+}
+
+test "only event counters can be signalled" {
+    provide { Linux } {
+        let event = Linux.event(0, 0)?
+        defer close(event)
+        assert event_counter(event)?
+        let timer = Linux.timer_new(1, 0)?
+        defer close(timer)
+        assert !event_counter(timer)?
+        let file = Linux.memfd(c"anon_inode:[eventfd]", 1)?
+        defer close(file)
+        assert !event_counter(file)?
+    }
+}

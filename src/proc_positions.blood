@@ -1,0 +1,135 @@
+namespace bvisor
+
+// Save one ordered index per partially read directory. Directory
+// offsets are opaque. Never use their numeric ordering or infer an
+// entry from its inode number, which changes across mounts.
+@derive(std.Json)
+struct ProcSlot {
+    name: str
+    next: u64
+    directory: bool
+}
+
+@derive(std.Json)
+struct ProcIndex {
+    path: str
+    slots: Vec<ProcSlot> = []
+}
+
+fn read_directory_index(fd: i32, path: str, limit: u64) -> ProcIndex needs { Linux } fails { Error, std.os.Errno } {
+    let data = ProcIndex { path: path.clone() }
+    let buf = std.bytes.Bytes.zeroed(8192)
+    loop {
+        let n = Linux.getdents(217, fd.to_i64(), mut buf.slice_mut(0, 8192), 8192)?.to_u64()
+        if n == 0 { return data }
+        let pos = 0u64
+        while pos < n {
+            ensure(n - pos >= 24 && data.slots.len() < limit, "invalid directory listing length")?
+            let length = std.bytes.load_u16_le(buf, pos + 16).to_u64()
+            let next = std.bytes.load_u64_le(buf, pos + 8)
+            let kind = buf.byte(pos + 18)
+            ensure(length >= 24 && length % 8 == 0 && length <= n - pos && (kind == 4 || kind == 8),
+                "invalid directory entry")?
+            let start = pos + 19
+            pos = pos + length
+            let end = std.bytes.find_byte(buf, start, pos, 0)
+            ensure(end > start && end < pos, "invalid directory name")?
+            let name = buf.to_str_range(start, end) ?? { fail Error { message: "invalid directory encoding" } }
+            data.slots.push(ProcSlot { name, next, directory: kind == 4 })
+        }
+    }
+}
+
+fn capture_proc_positions(mut task: TaskImage, tree: i32) needs { Linux } fails { Error, std.os.Errno } {
+    for f in task.entries {
+        if f.kind != "procdir" || f.offset == 0 || f.alias >= 0 { continue }
+        let seen = for index in task.proc_positions { if index.path == f.path { break true } } else { false }
+        if seen { continue }
+        // A separate open must never consume the application's cursor.
+        let fd = Linux.anchored(437, tree.to_i64(), "${f.path}\0", [0xb0000, 0, 0x15], 24)?.to_i32()
+        defer close(fd)
+        task.proc_positions.push(read_directory_index(fd, f.path, 256)?)
+    }
+}
+
+priv fn valid_slots(entries: Vec<ProcSlot>) -> Set<u64> fails { Error } {
+    ensure(entries.len() >= 2 && entries.len() <= 256, "invalid proc index length")?
+    let names = Set.new<str>()
+    let offsets = Set.new<u64>()
+    for i in 0..entries.len() {
+        let item = entries[i]
+        if i < 2 {
+            ensure(item.directory && item.name == (if i == 0 { "." } else { ".." }), "invalid proc index prefix")?
+        } else {
+            ensure(item.name.len() <= 64 && valid_id(item.name) && virtual_leaf(item.name) &&
+                !names.contains(item.name), "invalid proc index name")?
+            names.insert(item.name.clone())
+        }
+        ensure(item.next > 0 && item.next <= 0x7fffffffffffffff && !offsets.contains(item.next),
+            "invalid proc index cookie")?
+        offsets.insert(item.next)
+    }
+    offsets
+}
+
+fn validate_proc_positions(task: TaskImage) fails { Error } {
+    ensure(task.proc_positions.len() <= 32, "too many proc directory indexes")?
+    let paths = Set.new<str>()
+    let count = 0u64
+    for index in task.proc_positions {
+        ensure(proc_directory_name(index.path) && !paths.contains(index.path), "invalid proc index path")?
+        paths.insert(index.path.clone())
+        let offsets = valid_slots(index.slots)?
+        let used = false
+        count = count + index.slots.len()
+        ensure(count <= 768, "too many proc index entries")?
+        for f in task.entries {
+            if f.kind != "procdir" || f.offset == 0 || f.path != index.path { continue }
+            ensure(offsets.contains(f.offset), "unknown proc directory position")?
+            used = true
+        }
+        ensure(used, "unused proc index")?
+    }
+    for f in task.entries {
+        if f.kind == "procdir" && f.offset > 0 { ensure(paths.contains(f.path), "missing proc index")? }
+    }
+}
+
+// The restore policy determines all names. No saved slot is ever used
+// for a path lookup. Require identical cookies, ordering and file types.
+fn check_proc_positions(mut k: Kernel, task: TaskImage) needs { Linux } fails { Error, std.os.Errno } {
+    for index in task.proc_positions {
+        let fd = proc_listing(mut k, index.path, 0)?
+        defer close(fd)
+        let current = read_directory_index(fd, index.path, 256)?
+        ensure(current.slots.len() == index.slots.len(), "proc directory changed")?
+        for i in 0..index.slots.len() {
+            let saved = index.slots[i]
+            let actual = current.slots[i]
+            ensure(saved.name == actual.name && saved.directory == actual.directory && saved.next == actual.next,
+                "proc directory order or position changed")?
+        }
+    }
+}
+
+test "directory positions require complete indexes and exact opaque cookies" {
+    let data = ProcIndex { path: "/proc/sys" }
+    data.slots.push(ProcSlot { name: ".", directory: true, next: 1 })
+    data.slots.push(ProcSlot { name: "..", directory: true, next: 20 })
+    data.slots.push(ProcSlot { name: "kernel", directory: true, next: 7 })
+    let task = TaskImage { cwd: "/", umask: 18 }
+    task.entries.push(FileImage { fd: 3, path: "/proc/sys", kind: "procdir", directory: true,
+        device: 1, inode: 3, offset: 7, flags: 0xb8000, seconds: 0, nanos: 0, size: 0 })
+    assert (try validate_proc_positions(task)).is_err()
+    task.proc_positions.push(data)
+    validate_proc_positions(task)?
+    task.entries[0].offset = 8
+    assert (try validate_proc_positions(task)).is_err()
+    task.entries[0].offset = 20
+    validate_proc_positions(task)?
+    task.proc_positions[0].slots[2].next = 20
+    assert (try validate_proc_positions(task)).is_err()
+    task.proc_positions[0].slots[2].next = 9
+    task.proc_positions[0].slots[2].name = "kernel/hostname"
+    assert (try validate_proc_positions(task)).is_err()
+}

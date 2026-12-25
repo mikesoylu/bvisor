@@ -1,0 +1,132 @@
+namespace bvisor
+
+@derive(Copy)
+struct MemoryEvents {
+    low: u64 = 0
+    high: u64 = 0
+    maximum: u64 = 0
+    oom: u64 = 0
+    killed: u64 = 0
+}
+
+fn memory_events(text: str) -> MemoryEvents {
+    let counts = MemoryEvents {}
+    for line in text.lines() {
+        let fields = line.split(" ")
+        if fields.len() != 2 { continue }
+        let n = number(fields[1]) ?? 0
+        match fields[0] {
+            "low" => counts.low = n,
+            "high" => counts.high = n,
+            "max" => counts.maximum = n,
+            "oom" => counts.oom = n,
+            "oom_kill" => counts.killed = n,
+            _ => {},
+        }
+    }
+    counts
+}
+
+struct Observers {
+    source: i32 = -1
+    last: MemoryEvents = MemoryEvents {}
+    clients: Vec<i32> = []
+}
+
+fn read_counts(fd: i32) -> MemoryEvents needs { Linux } fails { std.os.Errno, std.Malformed } {
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let n = Linux.pread(fd, mut buf.slice_mut(0, 4096), 0)?
+    buf.resize(n.to_u64(), 0)
+    memory_events(buf.to_str()?)
+}
+
+fn subscribe(mut s: Supervisor, fd: i32) needs { Linux }
+    fails { Error, std.os.Errno, std.Malformed } {
+    ensure(s.events.clients.len() < 128, "too many event subscribers")?
+    if s.events.clients.is_empty() && !s.group.is_empty() {
+        let source = open("${s.group}/memory.events", 0, 0) ?? -1
+        if source >= 0 {
+            errdefer close(source)
+            s.events.last = read_counts(source)?
+            s.events.source = source
+        }
+    }
+    s.events.clients.push(fd)
+    success(fd, Response { output: stats_text(s.record.state, s.kernel, sample_usage(s.kernel, .Events)) })
+}
+
+fn publish_oom(mut events: Observers, id: str) needs { Linux } {
+    if events.source < 0 { return }
+    let counts = read_counts(events.source) ?? {
+        close(events.source)
+        events.source = -1
+        return
+    }
+    let delta = counts.killed - std.num.min(events.last.killed, counts.killed)
+    events.last = counts
+    if delta == 0 { return }
+    let line = "{\"type\":\"oom\",\"id\":\"$id\",\"data\":{\"oom\":${counts.oom},\"oom_kill\":${counts.killed},\"delta\":$delta}}\n"
+    let payload = std.json.encode(Response { output: line })
+    for client in events.clients { reply(client, payload) }
+}
+
+// Use POLLPRI for changes to a kernfs attribute. A plain POLLIN watch
+// would fire continuously because the counters are always readable.
+fn observe_fds(events: Observers, mut fds: Vec<u64>) {
+    for fd in events.clients { fds.push(watch(fd)) }
+    if events.source >= 0 { fds.push(events.source.to_u64() | (2u64 << 32)) }
+}
+
+fn service_observers(mut events: Observers, id: str, fds: Vec<u64>, base: u64) needs { Linux } {
+    let i = events.clients.len()
+    if events.source >= 0 && ready(fds[base + i]) { publish_oom(mut events, id) }
+    while i > 0 {
+        i = i - 1
+        if ready(fds[base + i]) {
+            let closed = events.clients.swap_remove(i) ?? { continue }
+            close(closed)
+        }
+    }
+    if events.clients.is_empty() && events.source >= 0 {
+        close(events.source)
+        events.source = -1
+    }
+}
+
+fn stream_events(o: Options, dir: str) needs { Linux, std.sys.Clock }
+    fails { Error, std.os.Errno, std.Malformed, std.json.Bad } {
+    let fd = endpoint(dir, false)?
+    defer close(fd)
+    send(fd, std.json.encode(Control { op: "subscribe" }))?
+    let first = response(fd)?
+    write_all(1, first.output)?
+    let period = o.interval * 1000000000
+    let next = std.sys.Clock.now() + period
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= next {
+            let res = try { request(dir, Control { op: "events" })? } catch {
+                std.os.Errno { .. } | Error { .. } => {
+                    ensure(readable(fd, 50), "lost event subscription")?
+                    let end = response(fd)?
+                    if end.code < 0 { return }
+                    write_all(1, end.output)?
+                    continue
+                },
+                _ => ?,
+            }
+            write_all(1, res.output)?
+            next = now + period
+        } else if readable(fd, ((next - now + 999999) / 1000000).to_i32()) {
+            let item = response(fd)?
+            if item.code < 0 { return }
+            write_all(1, item.output)?
+        }
+    }
+}
+
+test "memory pressure, OOM and task kills are distinct" {
+    let m = memory_events("low 3\nhigh 8\nmax 20\noom 7\noom_kill 4\noom_group_kill 1\n")
+    assert m.oom == 7 && m.killed == 4
+    assert m.low == 3 && m.high == 8 && m.maximum == 20
+}

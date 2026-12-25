@@ -1,0 +1,106 @@
+namespace bvisor
+
+// Versioned Linux/amd64 clone_args. No host pointer or PID is stored in
+// this translation. Only scalar clone flags and guest addresses survive.
+@derive(Copy)
+struct CloneRequest {
+    flags: u64
+    stack: u64
+    parent: u64
+    tid_output: u64 = 0
+    child: u64
+    tls: u64
+}
+
+fn decode_clone_args(args: [u8]) -> CloneRequest fails { std.os.Errno } {
+    if args.len() < 64 { fail std.os.Errno { code: 22 } }
+    if args.len() > 4096 { fail std.os.Errno { code: 7 } }
+    // The caller zero-fills the entire known structure before the copy.
+    for i in 88..args.len() { if args[i] != 0 { fail std.os.Errno { code: 7 } } }
+    let flags = std.bytes.load_u64_le(args, 0)
+    let signal = std.bytes.load_u64_le(args, 32)
+    if (flags & 0xff) != 0 || (flags & 0x400000) != 0 || signal > 64 ||
+        ((flags & 0x18000) != 0 && signal != 0) { fail std.os.Errno { code: 22 } }
+    if args.len() >= 80 && std.bytes.load_u64_le(args, 72) != 0 { fail std.os.Errno { code: 1 } }
+    if args.len() >= 72 && std.bytes.load_u64_le(args, 64) != 0 { fail std.os.Errno { code: 22 } }
+    // glibc posix_spawn retries using legacy clone when CLEAR_SIGHAND
+    // is unavailable. Do not silently drop the requested behavior.
+    if (flags & 0x100000000) != 0 { fail std.os.Errno { code: 38 } }
+    if (flags & SAFE_CLONE_FLAGS.to_u64()) != flags { fail std.os.Errno { code: 1 } }
+    let low = std.bytes.load_u64_le(args, 40)
+    let size = std.bytes.load_u64_le(args, 48)
+    if (low == 0) != (size == 0) || size >= 0x8000000000000000 ||
+        low >= 0x8000000000000000 - size { fail std.os.Errno { code: 22 } }
+    let pidfd = (flags & 0x1000) != 0
+    // Keep CLONE_PIDFD on the scalar operation. Its output occupies
+    // legacy clone's only parent slot. The creation stop handles the
+    // separate guest TID store before either task reaches userspace.
+    let parent = std.bytes.load_u64_le(args, if pidfd { 8 } else { 24 })
+    let tid_output = 0u64
+    if pidfd && (flags & 0x100000) != 0 {
+        tid_output = std.bytes.load_u64_le(args, 24)
+        if parent == tid_output { fail std.os.Errno { code: 22 } }
+        flags = flags ^ 0x100000
+    }
+    CloneRequest { flags: flags | signal, stack: low + size, parent, tid_output,
+        child: std.bytes.load_u64_le(args, 16), tls: std.bytes.load_u64_le(args, 56) }
+}
+
+// Only the supervisor's own ptrace-stopped child can reach this point.
+// A sibling may mutate the table during or after the copy. The resulting
+// private values are range checked and the kernel never reads it again.
+fn copy_clone_args(pid: i32, address: u64, size: u64) -> CloneRequest needs { Linux } fails { std.os.Errno } {
+    if size < 64 { fail std.os.Errno { code: 22 } }
+    if size > 4096 { fail std.os.Errno { code: 7 } }
+    if address == 0 || address >= 0x8000000000000000 - size { fail std.os.Errno { code: 14 } }
+    let p = checked_alloc(size)?
+    defer Linux.free(p)
+    if Linux.peek(pid, [p, size], 1, [address, size], 1, 0)? != size.to_i64() { fail std.os.Errno { code: 14 } }
+    let args = std.bytes.Bytes.zeroed(std.num.max(88u64, size))
+    let _ = Linux.get(mut args.slice_mut(0, size), p, size)
+    decode_clone_args(args)?
+}
+
+test "clone3 uses only safe scalar clone arguments" {
+    let args = std.bytes.Bytes.zeroed(96)
+    args.put_u64_le(0, 0x3d0f00)
+    args.put_u64_le(8, 0xff0)
+    args.put_u64_le(16, 0xaa0)
+    args.put_u64_le(24, 0xcc0)
+    args.put_u64_le(40, 0x10000)
+    args.put_u64_le(48, 32768)
+    args.put_u64_le(56, 0x7000)
+    let t = decode_clone_args(args)?
+    assert t.flags == 0x3d0f00 && t.stack == 0x18000 && t.parent == 0xcc0 && t.child == 0xaa0 && t.tls == 0x7000
+    args.put_u64_le(32, 17)
+    assert (try decode_clone_args(args)).is_err()
+    args.put_u64_le(0, 0x1000)
+    let f = decode_clone_args(args)?
+    assert f.flags == 0x1011 && f.parent == 0xff0 && f.tid_output == 0
+    args.put_u64_le(0, 0x101000)
+    let both = decode_clone_args(args)?
+    assert both.flags == 0x1011 && both.parent == 0xff0 && both.tid_output == 0xcc0
+    args.put_u64_le(24, 0xff0)
+    assert (try decode_clone_args(args)).is_err()
+    args.put_u64_le(32, 0)
+    for flag in [1u64, 0x8000u64, 0x101000u64, 0x20000u64, 0x800000u64, 0x10000000u64,
+        0x20000000u64, 0x100000000u64, 0x200000000u64, 0x8000000000000000u64] {
+        args.put_u64_le(0, flag)
+        assert (try decode_clone_args(args)).is_err()
+    }
+    args.put_u64_le(0, 0)
+    args.put_u64_le(48, 0xffffffffffffffff)
+    assert (try decode_clone_args(args)).is_err()
+    args.put_u64_le(48, 4096)
+    args.set(93, 1)
+    assert (try decode_clone_args(args)).is_err()
+    let filter = workload_filter(FilterConfig { backend: .Ptrace })
+    let input = std.bytes.Bytes.zeroed(64)
+    input.put_u32_le(4, 0xc000003e)
+    input.put_u32_le(0, 435)
+    assert evaluate(filter, input)? == TRACE_CLONE3
+    assert evaluate(workload_filter(FilterConfig {}), input)? == ENOSYS
+    input.put_u32_le(0, 56)
+    input.put_u64_le(16, 0x20000011)
+    assert evaluate(filter, input)? == EPERM
+}

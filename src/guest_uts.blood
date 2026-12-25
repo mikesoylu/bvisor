@@ -1,0 +1,116 @@
+namespace bvisor
+
+// The real guest capability sets are empty. This one virtual permission
+// only controls the two names returned by the Blood UTS implementation.
+const UTS_CAP: u32 = 1 << 21 // CAP_SYS_ADMIN
+const UTS_ALLOWED: u32 = 1
+const UTS_ENABLED: u32 = 3
+
+@derive(std.Json)
+struct OciCapabilities {
+    bounding: Vec<str> = []
+    permitted: Vec<str> = []
+    effective: Vec<str> = []
+    inheritable: Vec<str> = []
+    ambient: Vec<str> = []
+}
+
+fn uts_requested(p: Process) -> bool {
+    let .Some(c) = p.capabilities else { return false }
+    c.bounding.contains("CAP_SYS_ADMIN") && c.permitted.contains("CAP_SYS_ADMIN") &&
+        c.effective.contains("CAP_SYS_ADMIN")
+}
+
+// Entries exist only for traced tasks in a standalone PID namespace.
+// An omitted entry has no virtual permissions. Task IDs come from the
+// trusted launch or from kernel events, never from the syscall payload.
+struct UtsGrants {
+    enabled: bool = false
+    threads: Map<i32, u32> = Map.new<i32, u32>()
+}
+
+fn UtsGrants.assign(mut grants: UtsGrants, pid: i32, value: u32) {
+    if value == 0 { let _ = grants.threads.remove(pid) }
+    else { grants.threads.insert(pid, value) }
+}
+
+fn UtsGrants.start(mut grants: UtsGrants, pid: i32, p: Process) {
+    if grants.enabled && uts_requested(p) { grants.assign(pid, UTS_ENABLED) }
+}
+
+fn UtsGrants.of_task(grants: UtsGrants, pid: i32) -> u32 {
+    grants.threads.lookup(pid) ?? 0
+}
+
+fn uts_capset(current: u32, data: [u8]) -> u32 fails { std.os.Errno } {
+    let effective = std.bytes.load_u32_le(data, 0)
+    let permitted = std.bytes.load_u32_le(data, 4)
+    for i in 8..data.len() { if data[i] != 0 { fail std.os.Errno { code: 1 } } }
+    if (effective & permitted) != effective || (permitted != 0 && (permitted != UTS_CAP || current == 0)) {
+        fail std.os.Errno { code: 1 }
+    }
+    if effective != 0 { UTS_ENABLED } else if permitted != 0 { UTS_ALLOWED } else { 0 }
+}
+
+fn virtual_capget(grants: UtsGrants, r: Request, pid: u32, size: u64) needs { Linux } {
+    if pid > 0x7fffffff { r.respond(0, 22); return }
+    let tid = request_target(r, pid)
+    if tid == 0 { r.respond(0, 3); return }
+    let rights = grants.of_task(tid.to_i32())
+    let data = std.bytes.Bytes.zeroed(size)
+    if rights != 0 { data.put_u32_le(4, UTS_CAP) }
+    if rights == UTS_ENABLED { data.put_u32_le(0, UTS_CAP) }
+    r.respond(0, r.copy_out(r.b, data))
+}
+
+fn uts_field(k: Kernel, start: u64) -> str {
+    let end = std.bytes.find_byte(k.uts, start, start + 65, 0)
+    k.uts.to_str_range(start, end) ?? ""
+}
+
+fn update_uts(mut k: Kernel, start: u64, value: [u8]) needs { Linux } {
+    for i in 0..65 { k.uts.set(start + i, if i < value.len() { value[i] } else { 0 }) }
+    // A previous reader keeps its sealed instance until close. Subsequent
+    // opens must observe the current value, including after another exec.
+    let path = if start == 65 { "/proc/sys/kernel/hostname" } else { "/proc/sys/kernel/domainname" }
+    if k.static_files.remove(path) is .Some(old) { close(old.fd) }
+}
+
+fn valid_uts_field(bytes: [u8]) -> bool {
+    if bytes.len() > 64 { return false }
+    let end = std.bytes.find_byte(bytes, 0, bytes.len(), 0)
+    (try std.bytes.validate_utf8(bytes[0..end])).is_ok()
+}
+
+fn set_uts(mut k: Kernel, grants: UtsGrants, r: Request) needs { Linux } {
+    if grants.of_task(r.tid.to_i32()) != UTS_ENABLED { r.respond(0, 1); return }
+    let length = r.b & 0xffffffff
+    if length > 64 { r.respond(0, 22); return }
+    let bytes = if length == 0 { std.bytes.Bytes.new() }
+        else { r.input(r.a, length) ?? { r.respond(0, 14); return } }
+    // The synthetic proc files use UTF-8 strings. Validate the portion
+    // before the first NUL, and preserve the whole field for uname.
+    if !valid_uts_field(bytes) { r.respond(0, 22); return }
+    if r.complete(0, 0) { update_uts(mut k, if r.nr == 170 { 65 } else { 325 }, bytes) }
+}
+
+test "virtual UTS capability cannot be added after being dropped" {
+    let p = std.json.decode<Process>(r#"{"args":["/app"],"capabilities":{"effective":["CAP_SYS_ADMIN"],"permitted":["CAP_SYS_ADMIN"],"bounding":["CAP_SYS_ADMIN"]}}"#)?
+    assert uts_requested(p)
+    let partial = std.json.decode<Process>(r#"{"args":["/app"],"capabilities":{"effective":["CAP_SYS_ADMIN"]}}"#)?
+    assert !uts_requested(partial)
+    let grants = UtsGrants { enabled: true }
+    grants.start(21, p)
+    grants.assign(22, grants.of_task(21))
+    grants.assign(21, 0)
+    assert grants.of_task(21) == 0 && grants.of_task(22) == UTS_ENABLED
+    let data = std.bytes.Bytes.zeroed(24)
+    assert uts_capset(UTS_ENABLED, data)? == 0
+    data.put_u32_le(4, UTS_CAP)
+    assert uts_capset(UTS_ENABLED, data)? == UTS_ALLOWED
+    data.put_u32_le(0, UTS_CAP)
+    assert uts_capset(UTS_ALLOWED, data)? == UTS_ENABLED
+    assert (try uts_capset(0, data)).is_err()
+    data.put_u32_le(12, 1)
+    assert (try uts_capset(UTS_ENABLED, data)).is_err()
+}

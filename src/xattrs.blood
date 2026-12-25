@@ -1,0 +1,230 @@
+namespace bvisor
+
+// Guest-only user.* attributes. Retain an O_PATH pin for the lifetime
+// of each populated inode so rename, unlink, aliasing and inode reuse
+// never redirect a value. Host attributes are neither read nor modified.
+struct ExtendedAttribute { name: std.bytes.Bytes, value: std.bytes.Bytes }
+struct AttrNode { pin: i32, attributes: Vec<ExtendedAttribute> = [] }
+struct GuestAttrs {
+    files: Map<str, AttrNode> = Map.new<str, AttrNode>()
+    used: u64 = 0
+}
+const ATTR_BUDGET: u64 = 4194304
+const ATTR_INODES: u64 = 1024
+const ATTR_NAMES: u64 = 256
+
+fn attr_index(node: AttrNode, name: [u8]) -> u64 {
+    for i in 0..node.attributes.len() {
+        let entry = node.attributes[i].name.view_of()
+        if entry.len() != name.len() { continue }
+        let j = 0u64
+        while j < name.len() && entry[j] == name[j] { j = j + 1 }
+        if j == name.len() { return i }
+    }
+    ATTR_NAMES
+}
+
+fn attr_charge(pair: ExtendedAttribute) -> u64 {
+    128 + pair.name.len() + pair.value.len()
+}
+
+fn attr_change(store: GuestAttrs, key: str, pair: ExtendedAttribute, flags: u64, remove: bool)
+    -> (u64, u64) fails { std.os.Errno } {
+    if flags > 3 { fail std.os.Errno { code: 22 } }
+    let size = store.used
+    let index = ATTR_NAMES
+    if store.files.get_view(key) is .Some(file) {
+        index = attr_index(file, pair.name)
+        if index < ATTR_NAMES {
+            if (flags & 1) != 0 { fail std.os.Errno { code: 17 } }
+            size = size - attr_charge(file.attributes[index])
+        } else if file.attributes.len() >= ATTR_NAMES && !remove && (flags & 2) == 0 {
+            fail std.os.Errno { code: 28 }
+        }
+    }
+    if index == ATTR_NAMES && (remove || (flags & 2) != 0) { fail std.os.Errno { code: 61 } }
+    if !remove {
+        if !store.files.contains(key) && store.files.len() >= ATTR_INODES { fail std.os.Errno { code: 28 } }
+        size = size + attr_charge(pair)
+        if size > ATTR_BUDGET { fail std.os.Errno { code: 28 } }
+    }
+    (index, size)
+}
+
+@derive(Copy)
+enum AttrMutation { Set, Remove, RingSet }
+
+fn attr_set(mut store: GuestAttrs, r: Request, fd: i32, key: str, move pair: ExtendedAttribute,
+    mutation: AttrMutation)
+    needs { Linux } fails { std.os.Errno } {
+    let remove = mutation is .Remove
+    let queued = mutation is .RingSet
+    let flags = if remove { 0u64 } else { r.e & 0xffffffff }
+    let change = attr_change(store, key, pair, flags, remove)?
+    let fresh = if store.files.contains(key) { -1 } else { Linux.fcntl(fd, 1030, 3)? }
+    let node = store.files.remove(key) ?? AttrNode { pin: fresh }
+    let previous = if change.0 < ATTR_NAMES {
+        let old = node.attributes.swap_remove(change.0) ?? {
+            store.files.insert(key.clone(), node)
+            fail std.os.Errno { code: 5 }
+        }
+        Option<ExtendedAttribute>.Some(old)
+    } else { Option<ExtendedAttribute>.None }
+    // The single supervisor finishes this mutation before servicing the
+    // next request. A ring publishes a CQE instead of replying directly
+    // to io_uring_enter. Check the notification before committing either.
+    let current = if queued { r.valid() } else { r.complete(0, 0) }
+    if !current {
+        if previous is .Some(old) { node.attributes.push(old) }
+        if fresh >= 0 { close(fresh) } else { store.files.insert(key.clone(), node) }
+        if queued { fail std.os.Errno { code: 2 } }
+        return
+    }
+    if !remove { node.attributes.push(pair) }
+    store.used = change.1
+    if node.attributes.is_empty() { close(node.pin) }
+    else { store.files.insert(key.clone(), node) }
+}
+
+fn attr_output(r: Request, data: [u8], address: u64, size: u64) needs { Linux } fails { std.os.Errno } {
+    if size != 0 && data.len() > size { fail std.os.Errno { code: 34 } }
+    let err = if size == 0 || data.len() == 0 { 0u32 } else { r.copy_out(address, data) }
+    r.respond(data.len(), err)
+}
+
+fn attr_get(store: GuestAttrs, r: Request, key: str, name: [u8]) needs { Linux } fails { std.os.Errno } {
+    let node = store.files.get_view(key) ?? { fail std.os.Errno { code: 61 } }
+    let index = attr_index(node, name)
+    if index == ATTR_NAMES { fail std.os.Errno { code: 61 } }
+    attr_output(r, node.attributes[index].value, r.c, r.d)?
+}
+
+fn attr_list(store: GuestAttrs, r: Request, key: str) needs { Linux } fails { std.os.Errno } {
+    let names = std.bytes.Bytes.new()
+    if store.files.get_view(key) is .Some(node) {
+        for pair in node.attributes {
+            names.push_bytes(pair.name)
+            names.push_byte(0)
+        }
+    }
+    attr_output(r, names, r.b, r.c)?
+}
+
+// Resolve only the copied pathname against the requesting task's root.
+// Absolute symlinks stay inside that root. Magic links are never followed.
+fn attr_target(r: Request) -> i32 needs { Linux, std.sys.Fs } fails { std.os.Errno } {
+    let variant = (r.nr - 188) % 3
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    if variant == 2 {
+        let copy = r.held_file()?
+        defer close(copy)
+        // A metadata pin must never extend an open pipe, lock or writer.
+        return open("/proc/self/fd/$copy", O_PATH, 0)?
+    }
+    guest_path_pin(r, variant == 1)?
+}
+
+fn guest_path_pin(r: Request, nofollow: bool) -> i32 needs { Linux, std.sys.Fs } fails { std.os.Errno } {
+    let path = r.string_bytes(r.a, 4096)?
+    if path.is_empty() { fail std.os.Errno { code: 2 } }
+    let target = std.bytes.Bytes.new()
+    if path.view_of()[0] != 47 {
+        let cwd = std.sys.Fs.read_link("/proc/${r.tid}/cwd") ?? { fail std.os.Errno { code: 2 } }
+        if !cwd.starts_with("/") || cwd.ends_with(" (deleted)") { fail std.os.Errno { code: 2 } }
+        target.push_str(cwd)
+        target.push_byte(47)
+    }
+    target.push_bytes(path)
+    target.push_byte(0)
+    let base = open("/proc/${r.tid}/root", O_PATH | DIRECTORY, 0)?
+    defer close(base)
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let flags = O_PATH | CLOEXEC | (if nofollow { NOFOLLOW } else { 0 })
+    Linux.anchored(437, base.to_i64(), target, [flags.to_u64(), 0, 0x12], 24)?.to_i32()
+}
+
+fn attr_namespace(name: [u8], write: bool) fails { std.os.Errno } {
+    if name.len() == 0 || name.len() > 255 { fail std.os.Errno { code: 34 } }
+    if name.len() < 5 || name[0] != 117 || name[1] != 115 || name[2] != 101 ||
+        name[3] != 114 || name[4] != 46 {
+        fail std.os.Errno { code: if write { 1 } else { 61 } }
+    }
+    if name.len() == 5 { fail std.os.Errno { code: 22 } }
+}
+
+fn attr_name(r: Request, address: u64) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    let name = try { r.string_bytes(address, 256)? } catch {
+        std.os.Errno { code: 36 } => fail std.os.Errno { code: 34 },
+        _ => ?,
+    }
+    if name.is_empty() { fail std.os.Errno { code: 34 } }
+    name
+}
+
+fn attr_access(fd: i32, st: [u64], name: [u8], write: bool) needs { Linux } fails { std.os.Errno } {
+    attr_namespace(name, write)?
+    let kind = st[3] & 0xf000
+    if (kind != 0x8000 && kind != 0x4000) || kernel_filesystem(fs_type(fd)?) {
+        fail std.os.Errno { code: if write { 1 } else { 61 } }
+    }
+    if write && kind == 0x4000 && (st[3] & 512) != 0 && (st[3] >> 32) != Linux.uid().to_u64() {
+        fail std.os.Errno { code: 1 }
+    }
+    // AT_EMPTY_PATH | AT_EACCESS on the pinned inode. The supervisor
+    // has the guest's IDs and lacks DAC override and read-search powers.
+    let _ = Linux.access_target(439, fd.to_i64(), c"", if write { 2 } else { 4 }, 0x1200)?
+}
+
+fn attr_call(mut store: GuestAttrs, r: Request, image: u64) needs { Linux, std.sys.Fs } fails { std.os.Errno } {
+    let op = (r.nr - 188) / 3
+    let write = op == 0 || op == 3
+    let name = if op == 2 { std.bytes.Bytes.new() } else { attr_name(r, r.b)? }
+    let fd = attr_target(r)?
+    defer close(fd)
+    if !r.valid() { return }
+    let st = stat_words(fd)?
+    let key = "${st[0]}/${st[1]}"
+    if image != 0 && st[0] == image && st[1] >= EROFS_BASE && (st[3] & 0xf000) != 0xa000 {
+        if write { fail std.os.Errno { code: 30 } }
+        if op == 1 { attr_access(fd, st, name, false)? }
+        let info = mount_info(fd)?
+        if info[0] != PROXY_FS || (info[10] & 1) == 0 { fail std.os.Errno { code: 61 } }
+        let data = read_image_attr(fd, name)?
+        if op == 1 { attr_output(r, data, r.c, r.d)? }
+        else { attr_output(r, data, r.b, r.c)? }
+        return
+    }
+    if op == 2 { attr_list(store, r, key)?; return }
+    attr_access(fd, st, name, write)?
+    if op == 1 { attr_get(store, r, key, name)?; return }
+    if op == 0 && r.d > 65536 { fail std.os.Errno { code: 7 } }
+    let value = if op == 0 && r.d != 0 { r.input(r.c, r.d)? } else { std.bytes.Bytes.new() }
+    attr_set(mut store, r, fd, key, ExtendedAttribute { name, value }, if op == 3 { .Remove } else { .Set })?
+}
+
+test "only nonempty user attribute names, including non-UTF8 suffixes" {
+    attr_namespace([117, 115, 101, 114, 46, 255], false)?
+    for name in ["", "user", "user.", "security.capability", "trusted.overlay.opaque", "system.posix_acl_access"] {
+        assert (try attr_namespace(name, true)).is_err()
+    }
+}
+
+test "attribute replacement is bounded and failure leaves accounting unchanged" {
+    let store = GuestAttrs {}
+    let old = ExtendedAttribute { name: std.bytes.Bytes.zeroed(5), value: std.bytes.Bytes.zeroed(50) }
+    let new = ExtendedAttribute { name: std.bytes.Bytes.zeroed(5), value: std.bytes.Bytes.zeroed(51) }
+    let missing = ExtendedAttribute { name: std.bytes.Bytes.zeroed(7), value: std.bytes.Bytes.new() }
+    assert (try attr_change(store, "a", old, 2, false)).is_err()
+    let result = attr_change(store, "a", old, 1, false)?
+    assert result.0 == ATTR_NAMES && result.1 == 183
+    store.used = result.1
+    store.files.insert("a", AttrNode { pin: -1, attributes: [old] })
+    assert (try attr_change(store, "a", new, 1, false)).is_err()
+    assert (try attr_change(store, "a", missing, 0, true)).is_err()
+    assert (try attr_change(store, "a", new, 3, false)).is_err()
+    assert attr_change(store, "a", new, 2, false)?.1 == 184
+    assert attr_change(store, "a", new, 0, true)?.1 == 0
+    store.used = ATTR_BUDGET
+    assert (try attr_change(store, "a", new, 0, false)).is_err()
+    assert store.used == ATTR_BUDGET
+}

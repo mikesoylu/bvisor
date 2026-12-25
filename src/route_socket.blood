@@ -1,0 +1,157 @@
+namespace bvisor
+
+// Deliver replies in packet order over a one-way local socket. The guest
+// holds only the read end. Poll and epoll see the actual receive queue.
+// SO_COOKIE identifies duplicates without retaining the guest description.
+@derive(Copy)
+struct RouteSocket {
+    protocol: u32 = 0
+    cookie: u64
+    inode: u64
+    writer: i32
+    kind: u32
+    rcvbuf: u32 = 0
+    sndbuf: u32 = 0
+    port: u32 = 0
+    pending_error: u32 = 0
+    options: RouteOptions = RouteOptions {}
+}
+
+struct RouteDomain {
+    diagnostics: bool = false
+    uevent: bool = false
+    hidden: Set<u64> = Set.new<u64>()
+    links: Vec<RouteLink> = []
+    sockets: Vec<RouteSocket> = []
+    waiting: Vec<RouteWait> = []
+}
+
+fn RouteDomain.enabled(d: RouteDomain) -> bool {
+    !d.links.is_empty() || d.diagnostics || d.uevent
+}
+
+fn route_cookie(fd: i32) -> u64 needs { Linux } fails { std.os.Errno } {
+    let cookie: [u32; 2] = [0, 0]
+    let len: [u32; 1] = [8]
+    let _ = Linux.peer(fd, 1, 57, mut cookie, mut len)?
+    if len[0] != 8 { fail std.os.Errno { code: 5 } }
+    cookie[0].to_u64() | (cookie[1].to_u64() << 32)
+}
+
+fn route_pair(flags: i32) -> (i32, i32) needs { Linux } fails { std.os.Errno } {
+    let pair: [i32; 2] = [-1, -1]
+    let _ = Linux.pair(1, 5 | CLOEXEC | flags, 0, mut pair)?
+    errdefer { close(pair[0]); close(pair[1]) }
+    if Linux.shutdown(pair[0], 1) != 0 { fail std.os.Errno { code: 5 } }
+    (pair[0], pair[1])
+}
+
+priv fn route_open(mut d: RouteDomain, r: Request) needs { Linux } fails { std.os.Errno } {
+    let kind = r.b & 15
+    let enabled = (r.c == 0 && !d.links.is_empty()) || (r.c == 4 && d.diagnostics) || (r.c == 15 && d.uevent)
+    if !enabled || r.a != 16 || (kind != 2 && kind != 3) || r.b > 0x80803 ||
+        (r.b & 0x7f7f0) != 0 { fail std.os.Errno { code: 97 } }
+    if d.sockets.len() >= 128 { fail std.os.Errno { code: 24 } }
+    let pair = route_pair((r.b & 0x800).to_i32())?
+    defer close(pair.0)
+    errdefer close(pair.1)
+    d.sockets.push(RouteSocket { cookie: route_cookie(pair.0)?, inode: stat_words(pair.0)?[1],
+        sndbuf: socket_setting(pair.0, 7)?[0], rcvbuf: socket_setting(pair.0, 8)?[0],
+        writer: pair.1, kind: kind.to_u32(), protocol: r.c.to_u32() })
+    r.inject(pair.0, (r.b & 0x80000).to_u32())
+}
+
+priv fn route_port(d: RouteDomain, protocol: u32, want: u32, preferred: u32) -> u32 fails { std.os.Errno } {
+    let candidate = if want > 0 { want } else { preferred }
+    if candidate == 0 { fail std.os.Errno { code: 3 } }
+    for i in 0..d.sockets.len() + 1 {
+        let used = for item in d.sockets {
+            if item.port == candidate && item.protocol == protocol { break true }
+        } else { false }
+        if !used { return candidate }
+        if want > 0 { fail std.os.Errno { code: 98 } }
+        candidate = 0xffffffff - i.to_u32()
+    }
+    fail std.os.Errno { code: 98 }
+}
+
+priv fn route_operation(mut d: RouteDomain, index: u64, r: Request, sixth: u64)
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    if r.nr == 54 { route_option(mut d.sockets[index], r)?; return 0 }
+    if r.nr == 51 || r.nr == 52 || r.nr == 55 {
+        route_info(r, d.sockets[index])?
+        if r.nr == 55 && (r.b & 0xffffffff) == 1 && (r.c & 0xffffffff) == 4 {
+            d.sockets[index].pending_error = 0
+        }
+        return 0
+    }
+    if r.nr == 307 && mmsg_limit(r)? == 0 { return 0 }
+    let requested = 0u32
+    let groups = 0u32
+    if r.nr == 42 || r.nr == 49 {
+        let size = r.c & 0xffffffff
+        if r.nr == 42 && size >= 2 && size <= 128 && std.bytes.load_u16_le(r.input(r.b, 2)?, 0) == 0 {
+            // AF_UNSPEC disconnects without binding the socket.
+            d.sockets[index].options.connected = false
+            return 0
+        }
+        let address = route_destination(r, r.b, r.c & 0xffffffff)?
+        requested = address.0
+        groups = address.1
+        if r.nr == 42 && (requested != 0 || groups != 0) { fail std.os.Errno { code: 1 } }
+        if (groups & group_mask(d.sockets[index].protocol)) != groups { fail std.os.Errno { code: 95 } }
+        if r.nr == 49 && d.sockets[index].port != 0 && requested != d.sockets[index].port {
+            fail std.os.Errno { code: 22 }
+        }
+    }
+    if d.sockets[index].port == 0 {
+        let preferred = if requested == 0 { guest_task_id(r, "NStgid:", true) } else { 0u32 }
+        let port = route_port(d, d.sockets[index].protocol, requested, preferred)?
+        if !r.valid() { fail std.os.Errno { code: 2 } }
+        d.sockets[index].port = port
+    }
+    if r.nr == 42 { d.sockets[index].options.connected = true }
+    if r.nr == 49 {
+        d.sockets[index].options.groups = groups
+        if groups != 0 { d.sockets[index].options.memberships = true }
+    }
+    if r.nr == 44 || r.nr == 46 { return route_send(r, sixth, d, d.sockets[index])? }
+    if r.nr == 307 { return route_send_many(r, d, d.sockets[index])? }
+    0
+}
+
+priv fn route_dispatch(mut d: RouteDomain, r: Request, sixth: u64) needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if r.nr == 41 { route_open(mut d, r)?; return }
+    // A SOL_NETLINK operation must match a live virtual endpoint.
+    let option = (r.nr == 54 || r.nr == 55) && (r.b & 0xffffffff) == 270
+    if !d.sockets.is_empty() {
+        let fd = r.held_file() ?? { if option { fail std.os.Errno { code: 92 } }; r.direct(); return }
+        defer close(fd)
+        let cookie = route_cookie(fd) ?? { if option { fail std.os.Errno { code: 92 } }; r.direct(); return }
+        for i in 0..d.sockets.len() {
+            if d.sockets[i].cookie == cookie {
+                let op = r.c & 0xffffffff
+                if r.nr == 54 && (r.b & 0xffffffff) == 1 && (op == 7 || op == 8) {
+                    netlink_buffer(mut d.sockets[i], fd, r)?
+                    r.respond(0, 0)
+                    return
+                }
+                if r.nr == 45 || r.nr == 47 || r.nr == 299 {
+                    receive_route(mut d, r, sixth, fd, i)?
+                    return
+                }
+                let result = route_operation(mut d, i, r, sixth)?
+                r.respond(result, 0)
+                return
+            }
+        }
+    }
+    if option { fail std.os.Errno { code: 92 } }
+    r.direct()
+}
+
+fn route_call(mut d: RouteDomain, r: Request, sixth: u64) needs { Linux, std.sys.Clock } {
+    try { route_dispatch(mut d, r, sixth)? } catch {
+        std.os.Errno { code } => r.respond(0, code.to_u32()),
+    }
+}

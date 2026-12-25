@@ -1,0 +1,392 @@
+namespace bvisor
+
+// A diagnostic socket uses the same private, one-way transport as
+// NETLINK_ROUTE. Only the supervisor can issue the fixed table reads.
+fn hide_channel(mut d: RouteDomain, fd: i32) needs { Linux } fails { Error, std.os.Errno } {
+    let inode = stat_words(fd)?[1]
+    let peer = query_unix(fd, inode)?
+    let _ = d.hidden.insert(inode)
+    let _ = d.hidden.insert(peer.0.peer)
+}
+
+struct DiagnosticQuery {
+    rules: Vec<DiagnosticRule> = []
+    single: bool = false
+    family: u8
+    protocol: u8
+    states: u32
+    show: u32 = 0
+    source: u16 = 0
+    dest: u16 = 0
+    index: u32 = 0
+}
+
+priv fn diagnostic_request(msg: [u8]) -> DiagnosticQuery fails { std.os.Errno } {
+    if msg.len() < 16 { fail std.os.Errno { code: 22 } }
+    let kind = std.bytes.load_u16_le(msg, 4)
+    if kind == 21 { fail std.os.Errno { code: 1 } } // SOCK_DESTROY
+    if kind != 20 { fail std.os.Errno { code: 95 } }
+    let flags = std.bytes.load_u16_le(msg, 6)
+    let single = flags == 1 || flags == 5
+    if !single && flags != 0x301 && flags != 0x305 { fail std.os.Errno { code: 95 } }
+    if msg.len() < 24 { fail std.os.Errno { code: 22 } }
+    let q = DiagnosticQuery { family: msg[16], protocol: msg[17], single, states: std.bytes.load_u32_le(msg, 20) }
+    if q.family == 16 {
+        if msg.len() != 36 { fail std.os.Errno { code: 22 } }
+        q.show = std.bytes.load_u32_le(msg, 24)
+        if q.single || std.bytes.load_u16_le(msg, 18) != 0 || q.states != 0 || q.show > 15 {
+            fail std.os.Errno { code: 95 }
+        }
+    } else if q.family == 1 {
+        if msg.len() != 40 { fail std.os.Errno { code: 22 } }
+        q.show = std.bytes.load_u32_le(msg, 28)
+        let inode = std.bytes.load_u32_le(msg, 24)
+        if single && inode == 0 { fail std.os.Errno { code: 22 } }
+        if q.protocol != 0 || std.bytes.load_u16_le(msg, 18) != 0 || (!single && inode != 0) ||
+            (q.show & 0x7d) != q.show { fail std.os.Errno { code: 95 } }
+    } else if q.family == 2 || q.family == 10 {
+        // Only typed, local filters. No raw or extended protocols.
+        if msg.len() < 72 { fail std.os.Errno { code: 22 } }
+        if (q.protocol != 6 && q.protocol != 17) || msg[19] != 0 { fail std.os.Errno { code: 95 } }
+        q.show = msg[18].to_u32()
+        if single {
+            if msg.len() != 72 { fail std.os.Errno { code: 95 } }
+            if q.family == 2 {
+                for pos in [32u64, 48] {
+                    for b in msg[pos..pos + 12] { if b != 0 { fail std.os.Errno { code: 22 } } }
+                }
+            }
+        } else {
+            for b in msg[28..60] { if b != 0 { fail std.os.Errno { code: 95 } } }
+            q.rules = diagnostic_filter(msg[72..msg.len()])?
+        }
+        // The request and response both encode ports in network order.
+        q.source = std.bytes.load_u16_le(msg, 24)
+        q.dest = std.bytes.load_u16_le(msg, 26)
+        q.index = std.bytes.load_u32_le(msg, 60)
+    } else { fail std.os.Errno { code: 97 } }
+    let cookie = std.bytes.load_u64_le(msg, if q.family == 1 { 32 } else if q.family == 16 { 28 } else { 64 })
+    if !single && cookie != 0 && cookie != 0xffffffffffffffff { fail std.os.Errno { code: 95 } }
+    q
+}
+
+// Five basic tables and five with additional statistics. No guest sequence
+// number, port, filter, state mask, extension mask or attribute goes to Linux.
+priv fn diagnostic_template(family: u8, protocol: u8, detail: bool) -> std.bytes.Bytes fails { std.os.Errno } {
+    let unix = family == 1
+    let size = if unix { 40u64 } else { 72u64 }
+    let req = std.bytes.Bytes.zeroed(size)
+    req.put_u32_le(0, size.to_u32())
+    req.put_u16_le(4, 20)
+    req.put_u16_le(6, 0x301)
+    req.put_u32_le(8, 1)
+    req.put_u32_le(20, 0xffffffff)
+    if unix {
+        req.set(16, 1)
+        req.put_u32_le(28, if detail { 0x7d } else { 0x55 }) // optional ICONS and MEMINFO
+    } else {
+        match family {
+            2 => req.set(16, 2),
+            10 => req.set(16, 10),
+            _ => fail std.os.Errno { code: 97 },
+        }
+        match protocol {
+            6 => req.set(17, 6),
+            17 => req.set(17, 17),
+            _ => fail std.os.Errno { code: 95 },
+        }
+        if detail { req.set(18, if protocol == 6 { 0xff } else { 0xf1 }) }
+    }
+    req
+}
+
+struct DiagnosticTable {
+    rows: std.bytes.Bytes = std.bytes.Bytes.new()
+    visible: Set<u64> = Set.new<u64>()
+}
+
+priv fn DiagnosticTable.accept(mut table: DiagnosticTable, q: DiagnosticQuery, packet: [u8], hidden: Set<u64>)
+    -> bool fails { std.os.Errno } {
+    let pos = 0u64
+    while pos < packet.len() {
+        if packet.len() - pos < 16 { fail std.os.Errno { code: 5 } }
+        let len = std.bytes.load_u32_le(packet, pos).to_u64()
+        let kind = std.bytes.load_u16_le(packet, pos + 4)
+        let flags = std.bytes.load_u16_le(packet, pos + 6)
+        let step = (len + 3) / 4 * 4
+        if len < 16 || step > packet.len() - pos || std.bytes.load_u32_le(packet, pos + 8) != 1 {
+            fail std.os.Errno { code: 5 }
+        }
+        if (flags & 16) != 0 { fail std.os.Errno { code: 4 } } // NLM_F_DUMP_INTR
+        if kind == 3 {
+            if len < 20 || std.bytes.load_u32_le(packet, pos + 16) != 0 || pos + step != packet.len() {
+                fail std.os.Errno { code: 5 }
+            }
+            return true
+        }
+        if kind == 2 { fail std.os.Errno { code: 95 } }
+        if kind != 20 || (flags & 2) == 0 || len < (if q.family == 1 { 32 } else { 88 }) ||
+            packet[pos + 16] != q.family { fail std.os.Errno { code: 5 } }
+        if q.family == 1 {
+            let inode = std.bytes.load_u32_le(packet, pos + 20).to_u64()
+            if inode == 0 || hidden.contains(inode) { pos = pos + step; continue }
+            let _ = table.visible.insert(inode)
+        }
+        table.rows.push_bytes(packet[pos..pos + len])
+        pos = pos + step
+    }
+    false
+}
+
+priv fn diagnostic_table(q: DiagnosticQuery, d: RouteDomain) -> DiagnosticTable needs { Linux } fails { std.os.Errno } {
+    let detail = if q.family == 1 { (q.show & 40) != 0 } else { q.show != 0 }
+    let req = diagnostic_template(q.family, q.protocol, detail)?
+    let hidden = if q.family == 1 { private_channels(d)? } else { Set.new<u64>() }
+    let fd = Linux.socket(16, 3 | CLOEXEC | 0x800, 4)?
+    defer close(fd)
+    let kernel = std.bytes.Bytes.zeroed(12)
+    kernel.put_u16_le(0, 16)
+    let _ = Linux.connect(fd, kernel, 12)?
+    if Linux.send(fd, req, 0)? != req.len().to_i64() { fail std.os.Errno { code: 5 } }
+    let table = DiagnosticTable {}
+    let packet = std.bytes.Bytes.zeroed(65536)
+    let origin = std.bytes.Bytes.zeroed(12)
+    let budget = 1048576u64
+    for _ in 0..128 {
+        let size = [12u32]
+        let len = Linux.receive_from(45, fd.to_i64(), mut packet.slice_mut(0, 65536), 65536, 0x60,
+            mut origin.slice_mut(0, 12), mut size)?.to_u64()
+        if size[0] != 12 || std.bytes.load_u16_le(origin, 0) != 16 || std.bytes.load_u64_le(origin, 4) != 0 {
+            fail std.os.Errno { code: 5 }
+        }
+        if len == 0 || len > 65536 || len > budget { fail std.os.Errno { code: 90 } }
+        budget = budget - len
+        if table.accept(q, packet.view_range(0, len), hidden)? { return table }
+    }
+    fail std.os.Errno { code: 90 }
+}
+
+// Read-only checkpoint evidence. This does not need to expose a
+// diagnostic socket or a kernel-generated record to the guest.
+fn local_inet_diagnostics(ipv6: bool, protocol: u8) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    let q = DiagnosticQuery { family: if ipv6 { 10 } else { 2 }, protocol, states: 0xffffffff }
+    let table = diagnostic_table(q, RouteDomain {})?
+    table.rows
+}
+
+priv fn selected_state(q: DiagnosticQuery, state: u8) -> bool {
+    state < 32 && (q.states & (1u32 << state.to_u32())) != 0
+}
+
+priv fn inet_record(mut out: std.bytes.Bytes, q: DiagnosticQuery, msg: [u8], seq: u32, port: u32, visible: Set<u64>)
+    fails { std.os.Errno } {
+    if !q.single && (!selected_state(q, msg[17]) ||
+        (q.source != 0 && q.source != std.bytes.load_u16_le(msg, 20)) ||
+        (q.dest != 0 && q.dest != std.bytes.load_u16_le(msg, 22)) ||
+        (q.index != 0 && q.index != std.bytes.load_u32_le(msg, 56)) || !diagnostic_match(q.rules, msg)) { return }
+    let start = route_start(mut out, 20, if q.single { 0 } else { 2 }, seq, port)
+    out.push_bytes(msg[16..24])
+    let bytes = if q.family == 2 { 4u64 } else { 16u64 }
+    for pos in [24u64, 40] {
+        out.push_bytes(msg[pos..pos + bytes])
+        out.resize(out.len() + 16 - bytes, 0)
+    }
+    out.push_bytes(msg[56..60])
+    out.push_u64_le(0xffffffffffffffff) // INET_DIAG_NOCOOKIE
+    out.push_bytes(msg[68..88]) // timers, queue sizes, mapped UID, inode
+    if q.show != 0 { diagnostic_attributes(mut out, q, msg[88..msg.len()], visible)? }
+    route_end(mut out, start)
+}
+
+priv fn unix_diagnostic(mut out: std.bytes.Bytes, q: DiagnosticQuery, msg: [u8], seq: u32, port: u32, visible: Set<u64>)
+    fails { std.os.Errno } {
+    if (!q.single && !selected_state(q, msg[18])) || !pair_type(msg[17]) { return }
+    let start = route_start(mut out, 20, if q.single { 0 } else { 2 }, seq, port)
+    out.push_bytes(msg[16..19])
+    out.push_byte(0)
+    out.push_bytes(msg[20..24])
+    out.push_u64_le(0xffffffffffffffff)
+    diagnostic_attributes(mut out, q, msg[32..msg.len()], visible)?
+    route_end(mut out, start)
+}
+
+priv fn visible_clients(data: [u8], visible: Set<u64>) -> bool {
+    if data.len() % 4 != 0 || data.len() > 256 { return false }
+    for i in 0..data.len() / 4 {
+        if !visible.contains(std.bytes.load_u32_le(data, i * 4).to_u64()) { return false }
+    }
+    true
+}
+
+priv fn congestion_name(data: [u8]) -> bool {
+    if data.len() < 2 || data.len() > 16 || data[data.len() - 1] != 0 { return false }
+    for b in data[0..data.len() - 1] {
+        if (b < 48 || b > 57) && (b < 65 || b > 90) && (b < 97 || b > 122) && b != 45 && b != 95 { return false }
+    }
+    true
+}
+
+priv fn inet_attribute(q: DiagnosticQuery, kind: u16, data: [u8]) -> bool {
+    let tcp = q.protocol == 6
+    let n = data.len()
+    match kind {
+        1 => (q.show & 1) != 0 && n == 16, // MEMINFO
+        2 => tcp && (q.show & 2) != 0 && n >= 248, // INFO
+        3 | 9 => tcp && (q.show & 4) != 0 && n == 16, // VEGASINFO, DCTCPINFO
+        4 => tcp && (q.show & 8) != 0 && congestion_name(data),
+        5 => (q.show & 16) != 0 && n == 1,
+        6 => q.family == 10 && (q.show & 32) != 0 && n == 1,
+        7 => (q.show & 64) != 0 && n == 36, // SKMEMINFO
+        8 => n == 1 && data[0] <= 3,
+        11 => q.family == 10 && n == 1 && data[0] <= 1,
+        16 => tcp && (q.show & 4) != 0 && n == 20, // BBRINFO
+        _ => false,
+    }
+}
+
+priv fn diagnostic_attributes(mut out: std.bytes.Bytes, q: DiagnosticQuery, msg: [u8], visible: Set<u64>)
+    fails { std.os.Errno } {
+    let pos = 0u64
+    while pos < msg.len() {
+        if msg.len() - pos < 4 { fail std.os.Errno { code: 5 } }
+        let len = std.bytes.load_u16_le(msg, pos).to_u64()
+        let kind = std.bytes.load_u16_le(msg, pos + 2)
+        let step = (len + 3) / 4 * 4
+        if len < 4 || step > msg.len() - pos { fail std.os.Errno { code: 5 } }
+        let data = msg[pos + 4..pos + len]
+        if q.family == 1 {
+            let show = match kind {
+                0 => (q.show & 1) != 0 && len >= 5 && len <= 112,
+                2 => (q.show & 4) != 0 && len == 8 && visible.contains(std.bytes.load_u32_le(data, 0).to_u64()),
+                3 => (q.show & 8) != 0 && visible_clients(data, visible),
+                4 => (q.show & 16) != 0 && len == 12,
+                5 => (q.show & 32) != 0 && len == 40,
+                6 => len == 5 && data[0] <= 3,
+                7 => (q.show & 64) != 0 && len == 8,
+                _ => false,
+            }
+            if show { route_attr(mut out, kind, data) }
+        } else if inet_attribute(q, kind, data) {
+            // Limit TCP_INFO to the known fields through tcpi_total_rto_time.
+            if kind == 2 { route_attr(mut out, kind, data[0..248]) }
+            else { route_attr(mut out, kind, data) }
+        }
+        pos = pos + step
+    }
+}
+
+fn diagnostic_responses(d: RouteDomain, data: [u8], frames: Vec<RouteFrame>, endpoint: RouteSocket)
+    -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    if !d.diagnostics || frames.len() != 1 { fail std.os.Errno { code: 95 } }
+    let msg = data[frames[0].start..frames[0].end]
+    let seq = std.bytes.load_u32_le(msg, 8)
+    let out = std.bytes.Bytes.new()
+    try {
+        let q = diagnostic_request(msg)?
+        if q.family == 16 { return netlink_diagnostic(q, d, seq, endpoint.port)? }
+        let table = diagnostic_table(q, d)?
+        let pos = if q.single { single_diagnostic(q, msg, table.rows)? } else { 0u64 }
+        while pos < table.rows.len() {
+            let len = std.bytes.load_u32_le(table.rows, pos).to_u64()
+            let row = table.rows.view_range(pos, pos + len)
+            if q.family == 1 { unix_diagnostic(mut out, q, row, seq, endpoint.port, table.visible)? }
+            else { inet_record(mut out, q, row, seq, endpoint.port, table.visible)? }
+            if q.single {
+                if (std.bytes.load_u16_le(msg, 6) & 4) != 0 {
+                    route_error(mut out, msg, seq, endpoint.port, 0, endpoint.options)
+                }
+                if out.len() > ROUTE_REPLY { fail std.os.Errno { code: 90 } }
+                return out
+            }
+            if out.len() > ROUTE_REPLY - 20 { fail std.os.Errno { code: 90 } }
+            pos = pos + len
+        }
+        let done = route_start(mut out, 3, 2, seq, endpoint.port)
+        out.push_u32_le(0)
+        route_end(mut out, done)
+    } catch {
+        std.os.Errno { code } => {
+            out.resize(0, 0)
+            route_error(mut out, msg, seq, endpoint.port, code.to_u32(), endpoint.options)
+        },
+    }
+    out
+}
+
+test "diagnostic dumps accept only fixed protocols and discard the sender's control fields" {
+    let request = diagnostic_template(2, 17, false)?
+    request.put_u32_le(8, 77)
+    request.put_u32_le(12, 127)
+    request.put_u32_le(20, 128)
+    request.put_u16_le(24, 0x5000)
+    let parsed = diagnostic_request(request)?
+    assert parsed.states == 128 && parsed.source == 0x5000
+    let fixed = diagnostic_template(parsed.family, parsed.protocol, false)?
+    assert std.bytes.load_u32_le(fixed, 8) == 1 && std.bytes.load_u32_le(fixed, 12) == 0
+    assert std.bytes.load_u32_le(fixed, 20) == 0xffffffff && std.bytes.load_u32_le(fixed, 24) == 0
+    for n in 0..72 { assert (try diagnostic_request(request.view_range(0, n))).is_err() }
+    for pos in [17u64, 19, 28, 59, 64] {
+        let msg = request.clone()
+        msg.set(pos, 48)
+        assert (try diagnostic_request(msg)).is_err()
+    }
+    request.put_u16_le(4, 21)
+    assert (try diagnostic_request(request)).is_err()
+}
+
+test "diagnostic table framing rejects partial or interrupted dumps and drops private endpoints" {
+    let q = DiagnosticQuery { family: 1, protocol: 0, states: 0xffffffff }
+    let hidden = Set.new<u64>()
+    let _ = hidden.insert(142)
+    let row = std.bytes.Bytes.zeroed(32)
+    row.put_u32_le(0, 32)
+    row.put_u32_le(4, 0x20014)
+    row.put_u32_le(8, 1)
+    row.put_u32_le(16, 0x10101)
+    row.put_u32_le(20, 142)
+    let table = DiagnosticTable {}
+    assert !table.accept(q, row, hidden)?
+    assert table.rows.is_empty() && !table.visible.contains(142)
+    for n in 1..32 { assert (try table.accept(q, row.view_range(0, n), hidden)).is_err() }
+    row.put_u32_le(20, 133)
+    assert !table.accept(q, row, hidden)?
+    assert table.visible.contains(133) && table.rows.len() == 32
+    row.put_u16_le(6, 18)
+    assert (try table.accept(q, row, hidden)).is_err()
+}
+
+test "socket extensions keep only known statistics and rebuild padding" {
+    let q = DiagnosticQuery { family: 2, protocol: 6, states: 2, show: 255 }
+    let data = std.bytes.Bytes.new()
+    let info = std.bytes.Bytes.zeroed(256)
+    info.set(247, 3)
+    info.set(248, 9)
+    route_attr(mut data, 2, info)
+    for kind in [15u16, 17, 18, 19, 20, 21, 22, 0xffff] { route_attr(mut data, kind, b"private\0") }
+    route_attr(mut data, 4, b"bad\n\0")
+    route_attr(mut data, 4, b"bad\0tail\0")
+    route_attr(mut data, 4, b"nonul")
+    route_attr(mut data, 4, b"test-1\0")
+    data.set(data.len() - 1, 127)
+    let out = std.bytes.Bytes.new()
+    let visible = Set.new<u64>()
+    diagnostic_attributes(mut out, q, data, visible)?
+    assert out.len() == 264 && std.bytes.load_u16_le(out, 0) == 252 && out.view_range(251, 252)[0] == 3
+    assert std.bytes.load_u16_le(out, 254) == 4 && std.bytes.load_u16_le(out, 262) == 0
+    assert (try diagnostic_attributes(mut out, q, data.view_range(0, data.len() - 1), visible)).is_err()
+}
+
+test "pending client list requires every inode to be visible" {
+    let visible = Set.new<u64>()
+    let _ = visible.insert(3)
+    let pending = std.bytes.Bytes.new()
+    pending.push_u32_le(3)
+    pending.push_u32_le(9)
+    assert !visible_clients(pending, visible)
+    let _ = visible.insert(9)
+    assert visible_clients(pending, visible)
+    pending.push_byte(0)
+    assert !visible_clients(pending, visible)
+    pending.resize(260, 0)
+    assert !visible_clients(pending, visible)
+}

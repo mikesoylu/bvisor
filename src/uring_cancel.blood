@@ -1,0 +1,123 @@
+namespace bvisor
+
+// Linux io_uring cancel_flags. Without a selector the key is user_data.
+const CANCEL_ALL: u32 = 1
+const CANCEL_FD: u32 = 2
+const CANCEL_ANY: u32 = 4
+const CANCEL_FIXED: u32 = 8
+const CANCEL_TAG: u32 = 16
+const CANCEL_OP: u32 = 32
+
+@derive(Copy)
+struct CancelSelector {
+    polls: bool
+    timers: bool
+    by_tag: bool
+    all: bool
+    tag: u64
+}
+
+fn cancel_selector(op: u8, tag: u64, flags: u32, opcode: u32) -> CancelSelector fails { std.os.Errno } {
+    let any = (flags & CANCEL_ANY) != 0
+    let fd = (flags & CANCEL_FD) != 0
+    let kind = (flags & CANCEL_OP) != 0
+    if flags > 63 || (any && (fd || kind)) || ((flags & CANCEL_FIXED) != 0 && !fd) ||
+        (op != 14 && flags != 0) || (!kind && opcode != 0) { fail std.os.Errno { code: 22 } }
+    CancelSelector {
+        polls: op != 12 && (!kind || opcode == 6),
+        timers: op != 7 && !fd && (!kind || opcode == 11),
+        by_tag: !any && ((!fd && !kind) || (flags & CANCEL_TAG) != 0),
+        all: any || (flags & CANCEL_ALL) != 0, tag,
+    }
+}
+
+// Find an existing poll pin for the exact open file description. Never
+// open or duplicate an arbitrary cancellation target into the supervisor.
+// After the first match, compare only our stable pins with F_DUPFD_QUERY.
+fn cancel_file(q: IoRing, r: Request, fd: u32, fixed: bool) -> i32 needs { Linux } fails { std.os.Errno } {
+    if fixed {
+        let index = fd.to_u64()
+        if index >= q.fixed.len() || q.fixed[index] < 0 { fail std.os.Errno { code: 9 } }
+        return q.fixed[index]
+    }
+    if fd > 0x7fffffff { fail std.os.Errno { code: 9 } }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let caller = r.tid.to_i64()
+    let here = Linux.pid().to_i64()
+    // With no polls, still validate the requested descriptor for EBADF.
+    if q.polls.is_empty() {
+        let _ = Linux.compare_files(312, here, caller, 0, q.file.to_i64(), fd.to_i64())?
+    }
+    for p in q.polls {
+        if Linux.compare_files(312, here, caller, 0, p.fd.to_i64(), fd.to_i64())? == 0 { return p.fd }
+    }
+    -1
+}
+
+fn ring_cancel(mut q: IoRing, r: Request, head: u64, op: u8, tag: u64, flags: u32, opcode: u32,
+    fd: u32, fixed: bool) -> u64 needs { Linux } fails { std.os.Errno } {
+    let matchers = cancel_selector(op, tag, flags, opcode)?
+    let by_file = (flags & CANCEL_FD) != 0
+    if fixed && !by_file { fail std.os.Errno { code: 22 } }
+    let pin = if by_file { cancel_file(q, r, fd, fixed || (flags & CANCEL_FIXED) != 0)? } else { -1 }
+    let selected = Vec.new<u64>()
+    if (matchers.polls || op == 14) && (!by_file || pin >= 0) {
+        for i in 0..q.polls.len() {
+            let p = q.polls[i]
+            if p.receive is .Some(w) {
+                if op != 14 || ((flags & CANCEL_OP) != 0 && opcode != w.opcode()) { continue }
+            } else if p.read_group.is_some() {
+                if op != 14 || ((flags & CANCEL_OP) != 0 && opcode != 49) { continue }
+            } else if !matchers.polls { continue }
+            if matchers.by_tag && p.event.tag != matchers.tag { continue }
+            if by_file && p.fd != pin && Linux.fcntl(pin, 1027, p.fd)? != 1 { continue }
+            selected.push(i)
+            if !matchers.all { break }
+        }
+    }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let count = selected.len()
+    while !selected.is_empty() {
+        let i = selected.pop() ?? { break }
+        let p = q.polls.swap_remove(i) ?? { continue }
+        finish_ring_poll(mut q, head, p, RING_CANCELED, false)?
+    }
+    if matchers.timers && (count == 0 || matchers.all) {
+        let i = 0u64
+        while i < q.timers.len() {
+            if matchers.by_tag && q.timers[i].tag != matchers.tag { i = i + 1; continue }
+            let timer = q.timers.swap_remove(i) ?? { break }
+            ring_publish(mut q, head, timer.tag, RING_CANCELED, false)?
+            disarm_link(mut q, head, timer.link)?
+            count = count + 1
+            if !matchers.all { break }
+        }
+    }
+    if matchers.all { return count }
+    if count == 0 { fail std.os.Errno { code: 2 } }
+    0
+}
+
+// IORING_REGISTER_SYNC_CANCEL returns the match result in the syscall.
+// The supervisor serializes polls, pending receives and timers,
+// so no worker can be executing an operation we must wait
+// for. Linux consults the timespec only in that EALREADY case.
+fn sync_cancel(mut q: IoRing, r: Request, count: u64, channel: i32)
+    needs { Linux } fails { std.os.Errno } {
+    if count != 1 || r.c == 0 { fail std.os.Errno { code: 22 } }
+    let data = r.input(r.c, 64)?
+    let fields = data.view_range(32, 64)
+    for i in 1..32 {
+        if fields[i] != 0 { fail std.os.Errno { code: 22 } }
+    }
+    let tag = std.bytes.load_u64_le(data, 0)
+    let fd = std.bytes.load_u32_le(data, 8)
+    let flags = std.bytes.load_u32_le(data, 12)
+    let opcode = if (flags & CANCEL_OP) != 0 { fields[0].to_u32() } else { 0 }
+    let header = ring_load(q.file, 0, CQE_BASE)?
+    let head = std.bytes.load_u32_le(header, 64).to_u64()
+    let previous = q.tail
+    let result = ring_cancel(mut q, r, head, 14, tag, flags, opcode, fd, false)?
+    if q.tail != previous { ring_notify(mut q, header, previous, channel)? }
+    let _ = r.complete(result, 0)
+}

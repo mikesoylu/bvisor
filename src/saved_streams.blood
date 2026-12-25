@@ -1,0 +1,257 @@
+namespace bvisor
+
+// Binary data follows the last memory page. Each open file description
+// has one payload regardless of the number of aliases. Descriptor numbers
+// and lengths in metadata are checked before allocating any buffers.
+const MAX_FD_BYTES: u64 = 67108864
+const MAX_PIPE_SIZE: u64 = 1048576
+
+fn descriptor_bytes(task: TaskImage) -> u64 fails { Error } {
+    let total = 0u64
+    for f in task.entries {
+        ensure(f.bytes <= MAX_FD_BYTES - total, "descriptor payloads exceed 64 MiB")?
+        total = total + f.bytes
+    }
+    total
+}
+
+fn descriptor_info(text: str, field: str) -> str fails { Error } {
+    // Status and fdinfo records can have many fields. Keep the source
+    // intact and allocate only the matching value, including a final
+    // line without a newline. All slice boundaries follow ASCII LF.
+    let raw = std.bytes.of_str(text)
+    let at = 0u64
+    while at < raw.len() {
+        let end = std.bytes.find_byte(raw, at, raw.len(), 10)
+        if text[at..end].starts_with(field) { return text[at + field.len()..end].trim().clone() }
+        at = end + 1
+    }
+    fail Error { message: "missing descriptor field $field" }
+}
+
+test "descriptor fields are anchored to complete lines" {
+    let status = "Name:\tδPid:\t123\nTracerPid:\t9\nPid:\t423 \nNSpid:\t423\t34"
+    assert descriptor_info(status, "Pid:")? == "423"
+    assert descriptor_info(status, "NSpid:")? == "423\t34"
+    assert (try descriptor_info(status, "Spid:")).is_err()
+    assert descriptor_info("A:\t\nB:\tx\n", "A:")? == ""
+}
+
+fn stream_valid(f: FileImage) fails { Error } {
+    let allowed = if f.kind == "fifo" { 0x88803u64 } else { 0x80803u64 }
+    ensure(f.offset == 0 && f.backing.is_none() && (f.flags & allowed) == f.flags, "invalid stream descriptor metadata")?
+    let mode = f.flags & 3
+    match f.kind {
+        "pipe" | "fifo" => {
+            if f.kind == "pipe" {
+                ensure(f.mode == 0 || (f.mode >= 4096 && f.mode < 4608 && f.mode != 4480), "invalid pipe mode")?
+                ensure(f.path == "pipe:[${f.inode}]" && mode <= 1, "unsupported pipe type")?
+            } else { ensure(mode <= 2, "invalid FIFO mode")? }
+            ensure(f.capacity >= 4096 && f.capacity <= MAX_PIPE_SIZE && (f.capacity & (f.capacity - 1)) == 0,
+                "invalid pipe capacity")?
+            ensure(f.bytes <= f.capacity && (f.bytes == 0 || (mode != 1 && f.alias < 0)), "invalid pipe payload")?
+        },
+        "socketpair" | "unix" | "inet" | "route" => {
+            ensure(f.path == "socket:[${f.inode}]" && mode == 2 && f.bytes <= SOCKET_QUEUE_LIMIT, "invalid socket descriptor")?
+        },
+        "eventfd" => {
+            ensure(f.path == "anon_inode:[eventfd]" && mode == 2 && f.bytes == 0 &&
+                f.counter != 0xffffffffffffffff, "invalid event counter")?
+        },
+        "inotify" => ensure(f.path == "anon_inode:inotify" && f.bytes == 0 && mode == 0 &&
+            f.capacity == 0 && f.counter == 0 && !f.semaphore, "invalid inotify descriptor")?,
+        "epoll" | "timerfd" | "signalfd" => {
+            let label = if f.kind == "epoll" { "eventpoll" } else { f.kind.clone() }
+            ensure(f.path == "anon_inode:[$label]" && f.bytes == 0 && mode == 2, "invalid poll file")?
+            if f.kind == "signalfd" { ensure((f.counter & 0x40100) == 0, "invalid signal descriptor mask")? }
+        },
+        _ => fail Error { message: "unsupported saved descriptor type" },
+    }
+}
+
+fn pipe_modes(entries: Vec<FileImage>) -> u64 {
+    let count = 0u64
+    for f in entries {
+        if f.kind == "pipe" && f.alias < 0 && f.mode != 0 { count = count + 1 }
+    }
+    count
+}
+
+fn pipe_partner(f: FileImage, entries: Vec<FileImage>) -> i32 fails { Error } {
+    let peer = -1i32
+    for p in entries {
+        if p.kind != "pipe" || p.inode != f.inode || p.device != f.device || p.alias >= 0 || p.fd == f.fd { continue }
+        ensure(peer == -1 && p.mode == f.mode && p.capacity == f.capacity && ((p.flags ^ f.flags) & 1) != 0, "invalid pipe endpoints")?
+        peer = p.fd
+    }
+    peer
+}
+
+fn pipe_capacity(fd: i32, capacity: u64) needs { Linux } fails { Error, std.os.Errno } {
+    if Linux.fcntl(fd, 1032, 0)?.to_u64() == capacity { return }
+    ensure(Linux.fcntl(fd, 1031, capacity.to_i32())?.to_u64() == capacity, "cannot restore pipe capacity")?
+}
+
+// Copy through tee(2) into a separate nonblocking pipe. Reading the
+// original here would consume input even if the checkpoint were aborted.
+fn capture_pipe(mut f: FileImage, t: Task, mut buffers: std.bytes.Bytes, payload: bool) needs { Linux }
+    fails { Error, std.os.Errno } {
+    let fd = Linux.get_task_fd(438, t.pidfd.to_i64(), f.fd.to_i64(), 0)?.to_i32()
+    defer close(fd)
+    f.capacity = Linux.fcntl(fd, 1032, 0)?.to_u64()
+    stream_valid(f)?
+    if !payload || f.alias >= 0 || (f.flags & 1) != 0 { return }
+    let count = std.bytes.Bytes.zeroed(4)
+    let _ = Linux.ioctl(fd, 0x541b, mut count.slice_mut(0, 4))? // FIONREAD
+    let len = std.bytes.load_u32_le(count, 0).to_u64()
+    if len == 0 { return }
+    ensure(len <= f.capacity && len <= MAX_FD_BYTES - buffers.len(), "pipe contents exceed image limit")?
+    let ends: Vec<i32> = [0, 0]
+    let _ = Linux.pipe(mut ends, CLOEXEC | 0x800)?
+    defer close_all(ends)
+    pipe_capacity(ends[1], f.capacity)?
+    ensure(Linux.tee(fd, ends[1], len, 2)?.to_u64() == len, "short pipe snapshot")?
+    let start = buffers.len()
+    buffers.resize(start + len, 0)
+    let pos = start
+    while pos < start + len {
+        let n = Linux.read(ends[0], mut buffers.slice_mut(pos, start + len))?
+        ensure(n > 0, "truncated pipe contents")?
+        pos = pos + n.to_u64()
+    }
+    f.bytes = len
+}
+
+fn check_pipe_peers(task: TaskImage, t: Task, owners: Map<i32, Task>, notices: Vec<CheckpointNotice>)
+    needs { Linux } fails { Error, std.os.Errno } {
+    for f in task.entries {
+        if f.kind != "pipe" || f.alias >= 0 || pipe_partner(f, task.entries)? >= 0 { continue }
+        // A notification is completed in the image before this check.
+        if f.bytes == 8 && notification_reader(notices, f) { continue }
+        // Other single endpoints are self-contained only after the peer closes.
+        let owner = owners.lookup(f.fd) ?? t
+        let actual = original_number(task.replacements, f.fd)
+        let fd = Linux.get_task_fd(438, owner.pidfd.to_i64(), actual.to_i64(), 0)?.to_i32()
+        defer close(fd)
+        let poll: Vec<u64> = [fd.to_u64()]
+        let _ = Linux.poll(mut poll, 1, 0)?
+        let expected = if (f.flags & 1) == 0 { 16u64 } else { 8u64 }
+        ensure(((poll[0] >> 48) & expected) != 0, "pipe has an external endpoint")?
+    }
+}
+
+fn capture_stream(mut f: FileImage, mode: u64, info: str, t: Task, offsets: RingOffsets, mut buffers: std.bytes.Bytes)
+    needs { Linux } fails { Error, std.os.Errno } {
+    if mode == 0x1000 && f.path == "pipe:[${f.inode}]" {
+        f.kind = "pipe"
+        capture_pipe(mut f, t, mut buffers, true)?
+    } else if mode == 0 && f.path == "anon_inode:[eventfd]" {
+        f.kind = "eventfd"
+        f.counter = image_number(descriptor_info(info, "eventfd-count:")?)?
+        let flag = number(descriptor_info(info, "eventfd-semaphore:")?)?
+        ensure(flag <= 1, "invalid eventfd semaphore state")?
+        f.semaphore = flag == 1
+    } else if mode == 0 && f.path == "anon_inode:[eventpoll]" {
+        f.kind = "epoll"
+    } else if mode == 0 && f.path == "anon_inode:inotify" {
+        f.kind = "inotify"
+    } else if mode == 0 && f.path == "anon_inode:[signalfd]" {
+        f.kind = "signalfd"
+        f.counter = image_number(descriptor_info(info, "sigmask:")?)?
+    } else if mode == 0 && f.path == "anon_inode:[timerfd]" {
+        f.kind = "timerfd"
+        if f.alias < 0 { f.timer = .Some(capture_timer(f, t, info, offsets)?) }
+    } else { fail Error { message: "checkpoint cannot save special descriptor ${f.fd}" } }
+}
+
+fn install_descriptor(fd: i32, target: i32) needs { Linux } fails { std.os.Errno } {
+    if fd == target { let _ = Linux.fcntl(fd, 2, 0)? }
+    else { let _ = Linux.dup(fd, target)? }
+}
+
+fn restore_counter(f: FileImage) needs { Linux } fails { std.os.Errno } {
+    let flags = (f.flags & 0x800).to_i32() | CLOEXEC | (if f.semaphore { 1 } else { 0 })
+    let fd = Linux.event(0, flags)?
+    defer { if fd != f.fd { close(fd) } }
+    if f.counter > 0 {
+        let buf = std.bytes.Bytes.new()
+        buf.push_u64_le(f.counter)
+        write_all(fd, buf)?
+    }
+    install_descriptor(fd, f.fd)?
+}
+
+// Reserve both ends above every requested descriptor before installing
+// either. This also handles a reversed pair, a closed peer and sparse FDs.
+fn restore_pipe(f: FileImage, peer: i32, data: [u8], floor: i32) needs { Linux } fails { Error, std.os.Errno } {
+    let tmp: Vec<i32> = [0, 0]
+    let _ = Linux.pipe(mut tmp, CLOEXEC | 0x800)?
+    errdefer close_all(tmp)
+    pipe_capacity(tmp[1], f.capacity)?
+    if f.mode != 0 {
+        let _ = Linux.chmod(tmp[0], (f.mode & 511).to_u32())?
+        ensure((stat_words(tmp[0])?[3] & 65535) == f.mode, "cannot restore pipe mode")?
+    }
+    if !data.is_empty() { write_all(tmp[1], data)? }
+    let rd = Linux.fcntl(tmp[0], 1030, floor)?
+    defer close(rd)
+    let wr = Linux.fcntl(tmp[1], 1030, floor)?
+    defer close(wr)
+    close_all(tmp)
+    tmp.clear()
+    if (f.flags & 1) == 0 {
+        let _ = Linux.dup(rd, f.fd)?
+        if peer >= 0 { let _ = Linux.dup(wr, peer)? }
+    } else {
+        let _ = Linux.dup(wr, f.fd)?
+    }
+}
+
+// Leave paired pipes empty and nonblocking while restoring disabled
+// one-shot watches. Map each reader to its writer and writers to -1.
+// A lone reader needs its bytes before the temporary writer is closed.
+fn restore_pipes(task: TaskImage, data: [u8]) -> Map<i32, i32> needs { Linux } fails { Error, std.os.Errno } {
+    let pairs = Map.new<i32, i32>()
+    if task.entries.is_empty() { return pairs }
+    let floor = task.entries[task.entries.len() - 1].fd + 1
+    let pos = 0u64
+    for f in task.entries {
+        if f.kind == "pipe" && f.alias < 0 {
+            let peer = pipe_partner(f, task.entries)?
+            if peer < 0 { restore_pipe(f, peer, data[pos..pos + f.bytes], floor)? }
+            else if (f.flags & 1) == 0 {
+                restore_pipe(f, peer, data[0..0], floor)?
+                pairs.insert(f.fd, peer)
+                pairs.insert(peer, -1)
+            }
+        }
+        pos = pos + f.bytes
+    }
+    for f in task.entries {
+        if f.kind == "pipe" && f.alias >= 0 && pairs.lookup(f.alias) is .Some(writer) { pairs.insert(f.fd, writer) }
+    }
+    pairs
+}
+
+fn finish_pipes(entries: Vec<FileImage>, pairs: Map<i32, i32>, data: [u8]) needs { Linux } fails { std.os.Errno } {
+    let pos = 0u64
+    for f in entries {
+        if f.kind == "pipe" && f.bytes > 0 && pairs.lookup(f.fd) is .Some(writer) {
+            write_all(writer, data[pos..pos + f.bytes])?
+        }
+        pos = pos + f.bytes
+    }
+    for f in entries {
+        if f.kind == "pipe" && f.alias < 0 { let _ = Linux.fcntl(f.fd, 4, (f.flags & 0x800).to_i32())? }
+    }
+}
+
+test "private restore pipe capacity round trip" {
+    provide { Linux } {
+        let ends: Vec<i32> = [0, 0]
+        let _ = Linux.pipe(mut ends, CLOEXEC | 0x800)?
+        defer close_all(ends)
+        pipe_capacity(ends[1], 4096)?
+        assert Linux.fcntl(ends[0], 1032, 0)? == 4096
+    }
+}

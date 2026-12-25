@@ -1,0 +1,253 @@
+namespace bvisor
+
+// A read fault on a hole in a shmem-backed PT_LOAD allocates the page.
+// Let the ELF loader supply anonymous zero-fill at the end of a private
+// RW segment instead. Neither the original addresses nor permissions
+// change. Keep a file-backed first page in each segment.
+struct LoadTable {
+    regions: Vec<Region> = []
+    files: Vec<u64> = []
+    extra: u64
+    probes: u64 = 512
+}
+
+// A fragmented segment can have more holes than the ELF has program
+// headers. Keep the prefix file-backed and replay the few data runs in
+// its zero-filled tail before the first guest instruction. These records
+// are derived only from the loader file, never decoded from image JSON.
+struct LoadReplay {
+    ranges: Vec<MemoryExtent> = []
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    probes: u64 = 2048
+    max_bytes: u64 = REPLAY_BYTES
+}
+
+const REPLAY_BYTES: u64 = 8388608
+
+priv fn fragmented_load(mut replay: LoadReplay, fd: i32, r: Region) -> Option<u64>
+    needs { Linux } fails { Error, std.os.Errno } {
+    let length = r.end - r.base
+    if length < 8388608 || replay.probes == 0 { return .None }
+    let limit = r.mapped_offset + length
+    let hole = Linux.seek(fd, r.mapped_offset.to_i64(), 4) ?? { return .None }
+    if hole < r.mapped_offset.to_i64() { return .None }
+    let start = std.num.max(r.mapped_offset + 4096, hole.to_u64())
+    if start + 4194304 > limit || start % 4096 != 0 { return .None }
+    sparse_load(mut replay, fd, r, start, 8)?
+}
+
+// An unaligned checkpoint header can make a single populated page
+// occupy three pages in the staging file. Count actual extents against
+// both the global byte budget and one quarter of the candidate range.
+priv fn sparse_load(mut replay: LoadReplay, fd: i32, r: Region, start: u64, min_runs: u64) -> Option<u64>
+    needs { Linux } fails { Error, std.os.Errno } {
+    let limit = r.mapped_offset + (r.end - r.base)
+    let cursor = start
+    let total = 0u64
+    let runs = Vec.new<MemoryExtent>()
+    while cursor < limit {
+        if replay.probes == 0 { return .None }
+        replay.probes = replay.probes - 1
+        let data = try { Linux.seek(fd, cursor.to_i64(), 3)?.to_u64() } catch {
+            std.os.Errno { code: 6 } => limit,
+            _ => ?,
+        }
+        if data >= limit { break }
+        let next = Linux.seek(fd, data.to_i64(), 4) ?? { return .None }
+        let end = std.num.min(next.to_u64(), limit)
+        if data < cursor || end <= data || (data | end) % 4096 != 0 { return .None }
+        total = total + (end - data)
+        if total > replay.max_bytes - replay.bytes.len() || total * 4 > limit - start { return .None }
+        runs.push(MemoryExtent { start: data, end })
+        cursor = end
+    }
+    if runs.len() < min_runs { return .None }
+    let pos = replay.bytes.len()
+    replay.bytes.resize(pos + total, 0)
+    for run in runs {
+        let n = run.end - run.start
+        let addr = r.base + (run.start - r.mapped_offset)
+        ensure(Linux.pread(fd, mut replay.bytes.slice_mut(pos, pos + n), run.start.to_i64())? == n.to_i64(),
+            "incomplete sparse load")?
+        replay.ranges.push(MemoryExtent { start: addr, end: addr + n })
+        pos = pos + n
+    }
+    .Some(start - r.mapped_offset)
+}
+
+// Private mappings deferred past exec stack cleanup do not have an ELF
+// zero-fill tail. For a sufficiently sparse extent use one anonymous
+// mapping instead and replay the data runs after mapping setup. Keep
+// the mapping count and every setup instruction length fixed.
+fn late_sparse_loads(mut plan: MappingPlan, fd: i32, layout: Option<MemoryLayout>, early: LoadReplay)
+    -> (bool, LoadReplay) needs { Linux } fails { Error, std.os.Errno } {
+    let replay = LoadReplay { probes: early.probes, max_bytes: REPLAY_BYTES - early.bytes.len() }
+    let changed = false
+    if plan.temporary <= 0 { return (false, replay) }
+    let memory = layout ?? { return (false, replay) }
+    for r in mut plan.maps {
+        if r.mapped_fd != plan.temporary || r.end - r.base < 1048576 || replay.probes == 0 { continue }
+        let candidate = r
+        candidate.mapped_fd = 0
+        if !flexible_region(candidate, memory) { continue }
+        if (sparse_load(mut replay, fd, candidate, candidate.mapped_offset, 0)?).is_none() { continue }
+        r.mapped_fd = 0
+        r.mapped_offset = 0
+        changed = true
+    }
+    (changed, replay)
+}
+
+// The supervisor has stopped its own freshly exec'd, single-threaded
+// child. Replay only selected private RW regions outside code, data,
+// heap, stack and the setup program. Check each actual VMA.
+fn replay_loads(t: Task, replay: LoadReplay) needs { Linux } fails { Error, std.os.Errno } {
+    if replay.ranges.is_empty() { return }
+    ensure(host_pidfd(t.pidfd)? == t.pid && !readable(t.pidfd, 0), "lost sparse resume task")?
+    let mem = open("/proc/${t.pid}/mem", 1, 0)?
+    defer close(mem)
+    let maps = open("/proc/${t.pid}/maps", 0, 0)?
+    defer close(maps)
+    let pos = 0u64
+    for run in replay.ranges {
+        let n = run.end - run.start
+        ensure(n <= replay.bytes.len() - pos && writable_region(maps, run.start, n),
+            "missing sparse load destination")?
+        ensure(Linux.pwrite(mem, replay.bytes.view_range(pos, pos + n), run.start.to_i64())? == n.to_i64(),
+            "incomplete sparse load restore")?
+        pos = pos + n
+    }
+    ensure(pos == replay.bytes.len(), "unexpected sparse load size")?
+}
+
+fn LoadTable.add(mut t: LoadTable, r: Region, bytes: u64) {
+    t.regions.push(r)
+    t.files.push(bytes)
+}
+
+fn split_load(mut table: LoadTable, fd: i32, original: Region) needs { Linux } fails { std.os.Errno } {
+    let r = original
+    let limit = r.mapped_offset + (r.end - r.base)
+    let cursor = r.mapped_offset
+    while table.probes > 0 && limit - cursor >= 1048576 {
+        table.probes = table.probes - 1
+        let hole = Linux.seek(fd, cursor.to_i64(), 4) ?? break
+        if hole.to_u64() < cursor || hole.to_u64() >= limit { break }
+        let start = std.num.max(r.mapped_offset + 4096, hole.to_u64())
+        let data = try { Linux.seek(fd, hole, 3)?.to_u64() } catch {
+            std.os.Errno { code: 6 } => limit,
+            _ => ?,
+        }
+        let end = std.num.min(data, limit)
+        if end <= cursor || (end | start) % 4096 != 0 { break }
+        cursor = end
+        if end < start + 1048576 { continue }
+        if end < limit && table.extra == 0 { break }
+        let part = r
+        part.end = r.base + (end - r.mapped_offset)
+        table.add(part, start - r.mapped_offset)
+        if end == limit { return }
+        table.extra = table.extra - 1
+        r.base = part.end
+        r.mapped_offset = end
+    }
+    table.add(r, r.end - r.base)
+}
+
+fn resume_load_header(fd: i32, layout: Vec<Region>, entry: u64, memory: Option<MemoryLayout>, mut replay: LoadReplay)
+    -> std.bytes.Bytes needs { Linux } fails { Error, std.os.Errno } {
+    // The entire program header table, including the setup code and any
+    // timer scratch page, must fit in the reserved first 4096 bytes.
+    ensure(layout.len() <= 72, "too many ELF loads")?
+    let table = LoadTable { extra: 72 - layout.len() }
+    for r in layout {
+        if r.end - r.base >= 1048576 && memory is .Some(m) && flexible_region(r, m) {
+            if (fragmented_load(mut replay, fd, r)?) is .Some(prefix) { table.add(r, prefix) }
+            else { split_load(mut table, fd, r)? }
+        } else { table.add(r, r.end - r.base) }
+    }
+    let header = image_header(table.regions, entry)
+    for i in 0..table.regions.len() {
+        header.put_u64_le(72 + i * 56, table.regions[i].mapped_offset)
+        header.put_u64_le(96 + i * 56, table.files[i])
+    }
+    header
+}
+
+test "fragmented private loads keep the prefix and replay data only within the segment" {
+    provide { Linux } {
+        let fd = Linux.memfd(c"fragmented", 1)?
+        defer close(fd)
+        let r = Region { base: 4194304, end: 12582912, flags: 6, mapped_offset: 8192 }
+        let _ = Linux.pwrite(fd, "head", 8192)?
+        let _ = Linux.pwrite(fd, "next", 8396800)?
+        for i in 1..8 {
+            let _ = Linux.pwrite(fd, "data", (8192 + 524288 * i).to_i64())?
+        }
+        let replay = LoadReplay {}
+        assert (fragmented_load(mut replay, fd, r)?).is_none()
+        assert replay.bytes.is_empty() && replay.ranges.is_empty()
+        let _ = Linux.pwrite(fd, "end", 8396797)?
+        assert (fragmented_load(mut replay, fd, r)? ?? 0) == 4096
+        assert replay.ranges.len() == 8 && replay.bytes.len() == 32768
+        assert replay.ranges[0].start == r.base + 524288 && replay.ranges[7].end == r.end
+        assert Linux.compare(replay.bytes, "data", 4) == 0 && Linux.compare(replay.bytes.view_range(32765, 32768), "end", 3) == 0
+        replay.probes = 2
+        assert (fragmented_load(mut replay, fd, r)?).is_none()
+        assert replay.ranges.len() == 8 && replay.bytes.len() == 32768
+        let _ = Linux.pwrite(fd, std.bytes.Bytes.zeroed(2097152), 8192 + 4194304)?
+        replay.probes = 2048
+        assert (fragmented_load(mut replay, fd, r)?).is_none()
+        assert replay.ranges.len() == 8 && replay.bytes.len() == 32768
+    }
+}
+
+test "late loads share early byte and extent budgets and retain non-private mappings" {
+    provide { Linux } {
+        let fd = Linux.memfd(c"late", 1)?
+        defer close(fd)
+        let _ = Linux.pwrite(fd, "late", 8192)?
+        let _ = Linux.pwrite(fd, "outside", 1052672)?
+        let memory = MemoryLayout {
+            code: 0, code_end: 8192, data: 8192, data_end: 16384, heap: 16384, heap_end: 32768,
+            stack: 8388608, args: 0, args_end: 0, env: 0, env_end: 0, auxv: [],
+        }
+        let plan = MappingPlan { temporary: 9, maps: [
+            Region { base: 2097152, end: 3145728, flags: 6, mapped_offset: 4096, mapped_fd: 7 },
+            Region { base: 4194304, end: 5242880, flags: 6, mapped_offset: 4096, mapped_fd: 9 },
+            Region { base: 8388608, end: 9437184, flags: 6, mapped_offset: 4096, mapped_fd: 9 },
+        ] }
+        let early = LoadReplay { probes: 1 }
+        let partial = late_sparse_loads(mut plan, fd, .Some(memory.clone()), early)?
+        assert !partial.0 && partial.1.probes == 0 && partial.1.bytes.is_empty()
+        early.probes = 8
+        early.bytes.resize(REPLAY_BYTES - 4095, 0)
+        let full = late_sparse_loads(mut plan, fd, .Some(memory.clone()), early)?
+        assert !full.0 && full.1.ranges.is_empty() && plan.maps[1].mapped_fd == 9
+        early.bytes.resize(REPLAY_BYTES - 4096, 0)
+        let ok = late_sparse_loads(mut plan, fd, .Some(memory), early)?
+        assert ok.0 && ok.1.bytes.len() == 4096 && ok.1.ranges.len() == 1
+        assert ok.1.ranges[0].start == plan.maps[1].base + 4096 && Linux.compare(ok.1.bytes, "late", 4) == 0
+        assert plan.maps[1].mapped_fd == 0 && plan.maps[1].mapped_offset == 0
+        assert plan.maps[0].mapped_fd == 7 && plan.maps[2].mapped_fd == 9
+    }
+}
+
+test "ELF zero-fill splits only at large holes and respects the program header limit" {
+    provide { Linux } {
+        let fd = Linux.memfd(c"loads", 1)?
+        defer close(fd)
+        let r = Region { base: 4194304, end: 12582912, flags: 6, mapped_offset: 8192 }
+        let _ = Linux.truncate(fd, 8396800)?
+        let _ = Linux.pwrite(fd, "first", 8192)?
+        let _ = Linux.pwrite(fd, "second", 4202496)?
+        let t = LoadTable { extra: 1 }
+        split_load(mut t, fd, r)?
+        assert t.files.len() == 2 && t.files[0] == 4096 && t.files[1] == 4096
+        assert t.regions[0].base == r.base && t.regions[0].end == 8388608
+        assert t.regions[1].base == 8388608 && t.regions[1].mapped_offset == 4202496 && t.regions[1].end == r.end
+        let full = LoadTable { extra: 0 }
+        split_load(mut full, fd, r)?
+        assert full.regions.len() == 1 && full.files[0] == r.end - r.base
+    }
+}

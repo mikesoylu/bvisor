@@ -1,0 +1,484 @@
+namespace bvisor
+
+// Shared by the family union, staging descriptors and temporary inputs.
+const IMAGE_FILES: u64 = 512
+
+// Keep only guest-relative file identity and position. Each entry either
+// opens one description inside the new pivoted root or duplicates an
+// earlier one to retain a shared offset. Reopening never creates or truncates a file.
+@derive(std.Json)
+struct FileImage {
+    fd: i32
+    alias: i32 = -1
+    // An independent open description backed by an earlier memfd.
+    // A dup of this open uses alias, just like a dup of the first open.
+    reopen: i32 = -1
+    kind: str = "file"
+    directory: bool = false
+    transient: bool = false
+    version: Option<SourceIdentity> = .None
+    layer: str = ""
+    layer_kind: str = ""
+    mode: u64 = 0
+    seals: u32 = 0
+    extents: Option<Vec<MemoryExtent>> = .None
+    interests: Vec<Interest> = []
+    watches: Vec<FileWatch> = []
+    timer: Option<SavedTimer> = .None
+    socket: Option<SocketEnd> = .None
+    unix: Option<UnixEndpoint> = .None
+    // Populated from a fresh supervisor mount pin only after validation.
+    unix_device: u64 = 0
+    route: Option<SavedRoute> = .None
+    pty: Option<SavedPty> = .None
+    inet: Option<SavedInet> = .None
+    datagrams: Vec<Datagram> = []
+    bytes: u64 = 0
+    capacity: u64 = 0
+    counter: u64 = 0
+    semaphore: bool = false
+    path: str
+    offset: u64
+    flags: u64
+    device: u64
+    inode: u64
+    size: u64
+    seconds: u64
+    nanos: u64
+    backing: Option<SourceIdentity> = .None
+}
+
+@derive(std.Json)
+struct TaskImage {
+    advice: Vec<PageAdvice> = []
+    labels: Vec<VmaLabel> = []
+    linux32: bool = false
+    proc_positions: Vec<ProcIndex> = []
+    controls: ChildControls = ChildControls {}
+    locks: Vec<SavedLock> = []
+    segments: Vec<ShmSegment> = []
+    mqueues: Vec<QueueImage> = []
+    interval: Option<SavedInterval> = .None
+    posix: Vec<PosixTimer> = []
+    pending: Vec<PendingSignal> = []
+    native_schedule: Option<NativeSchedule> = .None
+    affinity: Vec<u8> = []
+    limits: Vec<SavedLimit> = []
+    schedule: Option<GuestSchedule> = .None
+    entries: Vec<FileImage> = []
+    rings: Vec<SavedIoRing> = []
+    ring_indices: Vec<SavedRingIndex> = []
+    cwd: str
+    umask: u32
+    ignored: u64 = 0
+    blocked: u64 = 0
+    handlers: Vec<SavedAction> = []
+    signal_stack: Option<SignalStack> = .None
+    thread: ThreadState = ThreadState {}
+    workers: Vec<SavedWorker> = []
+    forks: Vec<SavedFork> = []
+    closes: Vec<ForkDescriptor> = []
+    cloexec_changes: Vec<ForkDescriptor> = []
+    replacements: Vec<ForkReplacement> = []
+}
+
+fn same_file(st: [u64], f: FileImage) -> bool {
+    let kind = if f.directory { 0x4000u64 } else { 0x8000u64 }
+    (st[3] & 0xf000) == kind && st[0] == f.device && st[1] == f.inode &&
+        st[6] == f.size && st[11] == f.seconds && st[12] == f.nanos
+}
+
+fn file_image_valid(f: FileImage, previous: i32) fails { Error } {
+    ensure(f.fd > previous && f.fd < 1048575, "invalid checkpoint descriptor number")?
+    ensure(f.reopen == -1 || (f.reopen > 2 && f.reopen < f.fd && f.kind == "memfd" &&
+        !f.transient && f.alias == -1), "invalid memfd reopen reference")?
+    if f.version is .Some(v) {
+        ensure(f.transient && f.layer.is_empty() && v.device == f.device && v.inode == f.inode &&
+            v.nanos < 1000000000, "invalid mapped file version")?
+    }
+    if f.transient {
+        let shared = f.kind == "memfd" && f.path == SHARED_NAME && f.version.is_none() && f.flags == 2 &&
+            f.seals == SHARED_SEALS && f.mode == 384 && f.size > 0 && f.size % 4096 == 0 &&
+            f.inode > 0 && f.seconds == 0 && f.nanos == 0 && f.extents.is_some()
+        let mapping = (shared || (f.kind == "file" && f.flags == 0)) && !f.directory
+        ensure((mapping || temporary_watch(f)) && f.offset == 0 && f.alias == -1,
+            "invalid temporary descriptor")?
+    }
+    if f.kind == "fifo" {
+        fifo_file_valid(f)?
+    } else if f.layer.is_empty() {
+        ensure(f.layer_kind.is_empty() && (f.kind != "file" || f.bytes == 0), "invalid file payload")?
+    } else {
+        ensure(f.kind == "file" && f.backing.is_none() && absolute(f.layer) && std.path.normalize(f.layer) == f.layer &&
+            in_layer(f.path, f.layer) && f.mode <= 1023 && f.bytes == (if f.alias < 0 && !f.directory { f.size } else { 0 }),
+            "invalid checkpoint file layer")?
+        ensure(if f.layer == "/" { f.layer_kind == "upper" }
+            else { f.layer_kind == "tmpfs" || f.layer_kind == "volume" || f.layer_kind == "file" },
+            "invalid checkpoint layer type")?
+    }
+    ensure(!f.directory || f.kind == "file" || f.kind == "procdir" || f.kind == "procroot", "invalid directory descriptor")?
+    ensure(f.socket.is_some() == (f.kind == "socketpair" && f.alias < 0), "invalid Unix socket state")?
+    ensure(f.unix.is_some() == (f.kind == "unix" && f.alias < 0), "invalid Unix endpoint state")?
+    ensure(f.unix_device == 0, "unexpected Unix socket mount binding")?
+    ensure(f.route.is_some() == (f.kind == "route" && f.alias < 0), "invalid saved route endpoint")?
+    ensure(f.inet.is_some() == (f.kind == "inet" && f.alias < 0), "invalid Internet socket state")?
+    if f.inet is .Some(net) {
+        validate_inet(net)?
+        if net.tcp { ensure(f.bytes == 0 || (net.peer_port > 0 && f.bytes <= SOCKET_QUEUE_LIMIT), "invalid TCP queue")? }
+    }
+    ensure(f.extents.is_none() || (f.kind == "memfd" && f.alias < 0), "unexpected sparse descriptor")?
+    ensure(f.pty.is_some() == (f.kind == "pty" && f.inode == 2 && f.alias < 0), "invalid saved PTY state")?
+    if f.kind == "memfd" { memory_valid(f)?; return }
+    ensure(f.seals == 0, "unexpected descriptor seals")?
+    if f.kind == "pty" { validate_pty(f)?; return }
+    if f.kind == "device" { validate_saved_device(f)?; return }
+    if f.kind == "namespace" { validate_namespace_file(f)?; return }
+    if f.kind == "procdir" { validate_proc_directory(f)?; return }
+    if f.kind == "procroot" { validate_proc_root(f)?; return }
+    if f.kind == "pidfd" { validate_init_pidfd(f)?; return }
+    if f.kind == "mqueue" { validate_mqueue_file(f)?; return }
+    if f.kind != "file" { stream_valid(f)?; return }
+    // Exclude creation, truncation and unnamed files. Directory position
+    // cookies are only meaningful on the original filesystem.
+    let path_only = (f.flags & 0x200000) != 0
+    let allowed = if path_only { 0x2b0000u64 } else if f.directory { 0xb8800u64 } else { 0x1a9c03u64 }
+    ensure(f.offset <= 0x7fffffffffffffff && (f.flags & allowed) == f.flags && (f.flags & 3) != 3 &&
+        (f.directory || (f.flags & 0x10000) == 0), "unsupported checkpoint file flags")?
+    ensure(f.offset == 0 || (!path_only && (!f.directory || (f.layer.is_empty() && f.backing.is_none()))),
+        "cannot restore directory position on a new mount")?
+    // A descriptor name can include private data and control bytes.
+    // Report the guest number and a fixed reason, never the name.
+    if !absolute(f.path) || f.path != std.path.normalize(f.path) {
+        fail Error { message: "unsupported checkpoint descriptor ${f.fd} (noncanonical path)" }
+    }
+    if f.path.ends_with(" (deleted)") {
+        fail Error { message: "unsupported checkpoint descriptor ${f.fd} (deleted path)" }
+    }
+    for area in ["/proc", "/dev", "/sys"] {
+        if in_layer(f.path, area) { fail Error { message: "unsupported checkpoint descriptor ${f.fd} ($area)" } }
+    }
+}
+
+fn validate_task_image(image: TaskImage) fails { Error } {
+    validate_schedule_image(image.schedule)?
+    for w in image.workers { validate_schedule_image(w.schedule)? }
+    for child in image.forks { validate_schedule_image(child.process.schedule)? }
+    ensure(absolute(image.cwd) && image.umask <= 511 && image.entries.len() <= IMAGE_FILES, "invalid saved task metadata")?
+    let previous = 2i32
+    let numbers = Map.new<i32, u64>()
+    let spans = 0u64
+    for f in image.entries {
+        file_image_valid(f, previous)?
+        if f.extents is .Some(items) {
+            spans = spans + items.len()
+            ensure(spans <= MAX_EXTENTS, "too many memfd data ranges")?
+        }
+        validate_timer(f)?
+        if f.alias != -1 {
+            let n = numbers.lookup(f.alias) ?? { fail Error { message: "invalid duplicate file reference" } }
+            let src = image.entries[n]
+            ensure(!src.transient && src.alias < 0 && src.kind == f.kind && src.device == f.device && src.inode == f.inode &&
+                src.offset == f.offset && src.path == f.path && src.directory == f.directory &&
+                ((src.flags ^ f.flags) | SAVED_CLOEXEC) == SAVED_CLOEXEC &&
+                src.layer == f.layer && src.layer_kind == f.layer_kind && src.mode == f.mode && src.seals == f.seals &&
+                src.size == f.size && src.seconds == f.seconds && src.nanos == f.nanos &&
+                src.capacity == f.capacity && src.counter == f.counter && src.semaphore == f.semaphore &&
+                f.bytes == 0, "inconsistent duplicate descriptor")?
+        } else if f.kind == "pipe" { let _ = pipe_partner(f, image.entries)? }
+        else if f.kind == "socketpair" { let _ = unix_peer(f, image.entries)? }
+        if f.kind == "memfd" && f.alias < 0 { validate_memory_source(f, image.entries)? }
+        numbers.insert(f.fd, numbers.len())
+        previous = f.fd
+    }
+    validate_mqueues(image)?
+    let _ = epoll_counts(image.entries)?
+    for f in image.entries { validate_interests(f, image.entries, numbers)? }
+    let _ = tcp_pairs(image.entries)?
+    let _ = pty_pairs(image)?
+    let _ = fifo_count(image.entries)?
+    let _ = file_watch_count(image)?
+    let _ = saved_routes(image)?
+    if unix_count(image)?.0 > 0 { let _ = unix_outputs(image.entries)? }
+    let _ = udp_endpoints(image.entries)?
+    let _ = epoll_sources(image.entries)?
+    validate_io_rings(image, numbers)?
+    let _ = descriptor_bytes(image)?
+    ensure(((image.blocked | image.ignored) & 0x180040100) == 0, "unsupported signal mask")?
+}
+
+// Files opened before the guest pivot can appear in procfs under
+// the supervisor's mount path. Strip only this exact guest root. All
+// callers still check the guest path against device and inode.
+fn guest_file_path(raw: str, prefix: str) -> str {
+    if prefix.len() > 1 && raw.starts_with("$prefix/") { return raw[prefix.len()..raw.len()].clone() }
+    raw.clone()
+}
+
+// For a named regular file in the stopped family, two different
+// offsets exclude a shared description. Keep all opens of a memfd in
+// one bucket so separate offsets still reuse the same memory payload.
+// Only KCMP_FILE distinguishes a dup from another open at the same offset.
+// Every member is stopped and each bucket holds one representative
+// per description, ordered by kcmp. Keep the actual descriptor number
+// separate from its temporary slot in the image.
+@derive(Copy)
+struct CapturedOpen { pid: i32, actual: i32, slot: i32, memory: i32 }
+
+priv fn index_open(mut files: Map<str, Vec<CapturedOpen>>, mut f: FileImage, pid: i32, slot: i32, memfd: bool,
+    named: bool)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let key = if named { "${f.device}:${f.inode}:${f.offset}" } else { "${f.device}:${f.inode}" }
+    let bucket = files.remove(key) ?? Vec.new<CapturedOpen>()
+    let low = 0u64
+    let high = bucket.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let other = bucket[mid]
+        let cmp = Linux.compare_files(312, pid.to_i64(), other.pid.to_i64(), 0, f.fd.to_i64(), other.actual.to_i64())?
+        if cmp == 0 {
+            f.alias = other.slot
+            files.insert(key, bucket)
+            return
+        }
+        ensure(cmp == 1 || cmp == 2, "cannot order open file descriptions")?
+        if cmp == 1 { high = mid } else { low = mid + 1 }
+    }
+    // Every independently opened memfd points at the first image
+    // slot holding the payload, regardless of the order returned by kcmp.
+    if !bucket.is_empty() { f.reopen = bucket[0].memory }
+    let memory = if memfd && f.reopen < 0 { slot } else { f.reopen }
+    let i = bucket.len()
+    let item = CapturedOpen { pid, actual: f.fd, slot, memory }
+    bucket.push(item)
+    while i > low {
+        bucket[i] = bucket[i - 1]
+        i = i - 1
+    }
+    bucket[low] = item
+    files.insert(key, bucket)
+}
+
+fn capture_files(mut image: TaskImage, rings: Vec<IoRing>, routes: RouteDomain, t: Task, root: i32, prefix: str, proxied: bool,
+    layers: Map<str, Layer>, forks: Vec<StoppedWorker>, devices: Set<u64>, offsets: RingOffsets, proc_tree: i32,
+    notices: Vec<CheckpointNotice>, mut detached: DetachedStreams,
+    mut buffers: std.bytes.Bytes)
+    -> Map<i32, Task> needs { Linux, std.sys.Fs }
+    fails { Error, std.os.Errno, std.sys.IoError } {
+    let base = "/proc/${t.pid}"
+    let fds = Vec.new<i32>()
+    let owners = Map.new<i32, Task>()
+    let inherited = Map.new<u64, str>()
+    if forks.is_empty() {
+        fds = proc_ids("$base/fd", IMAGE_FILES + 3, "checkpoint allows at most $IMAGE_FILES other files besides standard streams")?
+    } else {
+        let union = family_files(t, forks)?
+        fds = union.fds
+        owners = union.owner
+        inherited = union.locks
+        image.closes = union.missing
+        image.cloexec_changes = union.toggles
+        image.replacements = union.replacements
+    }
+    fds.sort()
+    ensure(fds.len() >= 3 && fds.len() <= IMAGE_FILES + 3 && fds[0] == 0 && fds[1] == 1 && fds[2] == 2, "checkpoint needs standard streams and at most $IMAGE_FILES other files")?
+    let standard = Vec.new<[u64; 18]>()
+    for i in 0..3 {
+        let stream = open("$base/fd/$i", O_PATH, 0)?
+        defer close(stream)
+        standard.push(stat_words(stream)?)
+    }
+    let queues = capture_mqueues(mut image.mqueues)?
+    let files = Map.new<str, Vec<CapturedOpen>>()
+    let events = Map.new<u64, CapturedOpen>()
+    let lock_owners = Set.new<u64>()
+    let scan_budget = MAX_PAGES_BYTES
+    let names = Vec.new<str>()
+    let marks = Map.new<i32, Vec<InodeWatch>>()
+    for n in 3..fds.len() {
+        let fd = fds[n]
+        let owner = owners.lookup(fd) ?? t
+        let actual = original_number(image.replacements, fd)
+        let path = std.sys.Fs.read_link("/proc/${owner.pid}/fd/$actual")?
+        if path == "anon_inode:inotify" {
+            // Preflight every owner before archive reads can trigger
+            // a watch, retaining a separate list for each staged open.
+            marks.insert(fd, inspect_watches(owner, actual)?)
+        }
+        names.push(guest_file_path(path, prefix))
+    }
+    let interests = 0u64
+    for n in 3..fds.len() {
+        let fd = fds[n]
+        let owner = owners.lookup(fd) ?? t
+        let actual = original_number(image.replacements, fd)
+        let entry = "/proc/${owner.pid}/fd/$actual"
+        let file = open(entry, O_PATH, 0)?
+        defer close(file)
+        let st = stat_words(file)?
+        let offset = 0xffffffffffffffffu64
+        let flags = 0xffffffffffffffffu64
+        let info = descriptor_text("/proc/${owner.pid}/fdinfo/$actual")?
+        for line in info.lines() {
+            if line.starts_with("pos:") { offset = number(line[4..line.len()].trim())? }
+            if line.starts_with("flags:") {
+                let value = line[6..line.len()].trim()
+                flags = read_oct(value, 0, value.len())?
+            }
+        }
+        let f = FileImage { fd: actual, path: names[n - 3].clone(), offset, flags,
+            device: st[0], inode: st[1], size: st[6], seconds: st[11], nanos: st[12] }
+        let pid = owner.pid.to_i64()
+        for j in 0..3 {
+            if st[0] != standard[j][0] || st[1] != standard[j][1] { continue }
+            ensure((st[3] & 0xf000) != 0x1000 &&
+                Linux.compare_files(312, pid, pid, 0, actual.to_i64(), j.to_i64())? != 0,
+                "extra descriptor shares a standard stream")?
+        }
+        // Eliminate impossible alias pairs before kcmp. In particular,
+        // all eventfds share an anonymous inode but have distinct IDs.
+        let mqueue = queues.device != 0 && st[0] == queues.device
+        let memfd = !mqueue && (st[3] & 0xf000) == 0x8000 && f.path.starts_with("/memfd:") && st[2] == 0
+        if f.path == "anon_inode:[eventfd]" {
+            let id = number(descriptor_info(info, "eventfd-id:")?)?
+            if events.lookup(id) is .Some(other) {
+                ensure(Linux.compare_files(312, pid, other.pid.to_i64(), 0, actual.to_i64(), other.actual.to_i64())? == 0,
+                    "inconsistent eventfd identity")?
+                f.alias = other.slot
+            } else { events.insert(id, CapturedOpen { pid: owner.pid, actual, slot: fd, memory: -1 }) }
+        } else {
+            let named = (st[3] & 0xf000) == 0x8000 && st[2] != 0 && absolute(f.path)
+            index_open(mut files, mut f, owner.pid, fd, memfd, named)?
+        }
+        if mqueue {
+            capture_mqueue_file(mut f, mut image.mqueues, mut queues, owner, st)?
+        } else if memfd {
+            capture_memory(mut f, owner, file, st, mut buffers, mut scan_budget)?
+        } else if (st[3] & 0xf000) == 0 && f.path == "anon_inode:[pidfd]" {
+            capture_init_pidfd(mut f, file, owner, t)?
+        } else if (st[3] & 0xf000) == 0x8000 && !absolute(f.path) && fs_type(file)? == NSFS_MAGIC {
+            capture_namespace_file(mut f, file, t.pid)?
+        } else if (st[3] & 0xf000) == 0x4000 && f.path == "/proc" {
+            capture_proc_root(mut f, file, t.pid)?
+        } else if (st[3] & 0xf000) == 0x4000 && proc_directory_name(f.path) {
+            capture_proc_directory(mut f, file, proc_tree)?
+        } else if (st[3] & 0xf000) == 0x8000 || (st[3] & 0xf000) == 0x4000 {
+            f.directory = (st[3] & 0xf000) == 0x4000
+            capture_regular(mut f, root, proxied, layers, mut buffers)?
+        } else if (st[3] & 0xf000) == 0xc000 && f.path == "socket:[${f.inode}]" {
+            capture_socket(mut f, info, owner, t, routes, root, layers, mut detached, mut buffers)?
+        } else if (st[3] & 0xf000) == 0x2000 {
+            if !capture_device(mut f, root, st)? {
+                capture_pty(mut f, owner, devices, st)?
+            }
+        } else if (st[3] & 0xf000) == 0x1000 && absolute(f.path) {
+            capture_fifo(mut f, owner, root, layers, image.entries, mut buffers)?
+        } else { capture_stream(mut f, st[3] & 0xf000, info, owner, offsets, mut buffers)? }
+        if f.kind == "pipe" {
+            // Zero denotes the historical default. Retain the type bit
+            // so an explicit mode 0000 remains distinguishable.
+            if (st[3] & 4095) != 384 { f.mode = st[3] & 65535 }
+            if !notices.is_empty() { save_notification(notices, mut f, mut buffers)? }
+        }
+        // Apply the same allowlist at capture and when decoding the
+        // staging operations. Only the per-type capture routines can
+        // identify a private PTY, FIFO or other supported endpoint.
+        if actual != fd || owner.pid != t.pid {
+            ensure(replacement_file(f), "unsupported independent fork descriptor")?
+        }
+        if f.kind == "epoll" {
+            capture_interests(mut f, info, owner, owners, image.replacements)?
+            interests = interests + f.interests.len()
+            ensure(interests <= EPOLL_INTERESTS, "too many epoll watches")?
+        }
+        f.fd = fd
+        capture_locks(mut image.locks, mut lock_owners, f, owner, info, rings, st, forks, inherited)?
+        image.entries.push(f)
+    }
+    check_pty_packets(image, t, owners)?
+    if !marks.is_empty() {
+        find_watch_inputs(mut image.entries, marks, root, layers, mut buffers)?
+        attach_watches(mut image.entries, marks)?
+    }
+    classify_unix_names(mut image.entries)?
+    check_pipe_peers(image, t, owners, notices)?
+    check_route_owners(image, routes)?
+    capture_proc_positions(mut image, proc_tree)?
+    capture_io_rings(mut image, rings, t)?
+    owners
+}
+
+// Called after entering the guest root and dropping all capabilities.
+// Gate and executable descriptors were moved above every restored number.
+fn restore_files(image: TaskImage, buffers: [u8]) needs { Linux } fails { Error, std.os.Errno } {
+    ensure(descriptor_bytes(image)? == buffers.len(), "invalid descriptor data length")?
+    restore_mqueues(image)?
+    let pipes = restore_pipes(image, buffers)?
+    restore_fifos(image.entries, buffers)?
+    restore_ptys(image)?
+    for f in image.entries {
+        if f.unix is .Some(s) { restore_unix_endpoint(f, s)? }
+    }
+    restore_socket_pairs(image, buffers)?
+    restore_pending_accepts(image)?
+    restore_internet(image, buffers)?
+    provide { std.mem.Arena } {
+        let _ = Linux.chdir(cstr(image.cwd)?)?
+        let _ = Linux.mask(image.umask)
+        let pos = 0u64
+        for f in image.entries {
+            let start = pos
+            pos = pos + f.bytes
+            if f.alias >= 0 {
+                let _ = Linux.dup(f.alias, f.fd)?
+                continue
+            }
+            if f.kind == "pipe" { continue }
+            if f.kind == "procdir" || f.kind == "mqueue" { continue }
+            if f.kind == "fifo" || f.kind == "socketpair" || f.kind == "inet" ||
+                f.kind == "route" || f.kind == "unix" || f.kind == "pty" {
+                let _ = Linux.fcntl(f.fd, 4, (f.flags & 0x800).to_i32())?
+                continue
+            }
+            if f.kind == "memfd" {
+                if f.reopen < 0 { restore_memory(f, buffers[start..pos], image.entries)? }
+                continue
+            }
+            if f.kind == "eventfd" { restore_counter(f)?; continue }
+            if f.kind == "device" { restore_device(f)?; continue }
+            if f.kind == "namespace" { restore_namespace_file(f)?; continue }
+            if f.kind == "procroot" { restore_proc_root(f)?; continue }
+            if f.kind == "pidfd" { restore_init_pidfd(f)?; continue }
+            if f.kind != "file" { restore_poll_file(f)?; continue }
+            if (f.flags & 3) != 0 {
+                let pin = Linux.open_in(437, -100, cstr(f.path)?, [0x280000, 0, 6], 24)?.to_i32()
+                defer close(pin)
+                ensure(same_file(stat_words(pin)?, f), "checkpoint output file has changed")?
+            }
+            let path_only = (f.flags & 0x200000) != 0
+            let flags = if path_only { f.flags | 0x80000 } else { f.flags | 0x80900 }
+            let fd = Linux.open_in(437, -100, cstr(f.path)?, [flags, 0, 6], 24)?.to_i32()
+            defer { if fd != f.fd { close(fd) } }
+            let st = stat_words(fd)?
+            ensure(same_file(st, f), "checkpoint input file has changed")?
+            if f.version is .Some(v) {
+                ensure(read_only_mount(fd)? && v.changed == st[13] && v.nanos == st[14],
+                    "private mapping input version changed")?
+            }
+            if !path_only {
+                if f.offset > 0 { let _ = Linux.seek(fd, f.offset.to_i64(), 0)? }
+                let _ = Linux.fcntl(fd, 4, f.flags.to_i32())?
+            }
+            install_descriptor(fd, f.fd)?
+        }
+    }
+    restore_unix_datagrams(image.entries, buffers)?
+    restore_unix_shutdown(image.entries)?
+    restore_interests(image, pipes, buffers)?
+    for bit in 0..64 {
+        let sig = bit.to_i32() + 1
+        if sig == 9 || sig == 19 || sig == 32 || sig == 33 { continue }
+        let handler = (image.ignored >> bit) & 1
+        ensure(Linux.signal(sig, handler) != 0xffffffffffffffff, "cannot restore signal disposition")?
+    }
+    let _ = Linux.sigmask(2, [image.blocked, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0)?
+}

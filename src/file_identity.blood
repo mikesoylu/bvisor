@@ -1,0 +1,172 @@
+namespace bvisor
+
+// FUSE device numbers are assigned per mount. Inode numbers are private
+// per connection and can depend on lookup order. Never use either as a
+// durable checkpoint identity. The worker answers this fixed request
+// only for the supervisor PID in the namespace that owns the connection.
+const PROXY_FS: u64 = 0x65735546
+const IDENTITY_NAME: str = "user.bvisor.input"
+
+@derive(std.Json, Copy)
+struct SourceIdentity { device: u64, inode: u64, changed: u64, nanos: u64 }
+
+fn identity_request(caller: u32, supervisor: u32, req: [u8]) -> bool {
+    if caller == 0 || caller != supervisor || req.len() != 9 + IDENTITY_NAME.len() ||
+        req[req.len() - 1] != 0 || std.bytes.load_u32_le(req, 0) != 32 { return false }
+    for i in 0..IDENTITY_NAME.len() {
+        if req[8 + i] != IDENTITY_NAME.byte(i) { return false }
+    }
+    true
+}
+
+fn fuse_identity(tree: FuseTree, id: u64, caller: u32, supervisor: u32, req: [u8], mut out: std.bytes.Bytes)
+    needs { Linux } fails { std.os.Errno } {
+    if !identity_request(caller, supervisor, req) { fail std.os.Errno { code: 61 } }
+    if id >= EROFS_BASE {
+        let fs = tree.images[erofs_slot(tree, id)?]
+        let _ = erofs_inode(fs, id - fs.base)?
+        let image = stat_words(fs.fd)?
+        for i in [0u64, 1u64, 13u64, 14u64] { out.push_u64_le(image[i]) }
+        return
+    }
+    let node = tree.nodes.get_view(id) ?? { fail std.os.Errno { code: 116 } }
+    if node.mode != 0x8000 && node.mode != 0x4000 { fail std.os.Errno { code: 22 } }
+    let st = node_stat(node)?
+    for i in [0u64, 1u64, 13u64, 14u64] { out.push_u64_le(st[i]) }
+}
+
+fn source_identity(fd: i32) -> SourceIdentity needs { Linux } fails { std.os.Errno, Error } {
+    ensure(fs_type(fd)? == PROXY_FS, "expected a proxied input file")?
+    let data = std.bytes.Bytes.zeroed(32)
+    let n = provide { std.mem.Arena } {
+        Linux.getxattr(cstr("/proc/self/fd/$fd")?, cstr(IDENTITY_NAME)?, mut data.slice_mut(0, 32))?
+    }
+    ensure(n == 32, "missing input identity")?
+    SourceIdentity { device: std.bytes.load_u64_le(data, 0), inode: std.bytes.load_u64_le(data, 8),
+        changed: std.bytes.load_u64_le(data, 16), nanos: std.bytes.load_u64_le(data, 24) }
+}
+
+// Verify the same source on the newly staged mount. The guest still
+// verifies the local device, inode, size and mtime when opening the final
+// path after pivot, masked mounts and Landlock setup.
+fn rebind_inputs(mut task: TaskImage, root: str, o: Options, buffers: [u8], mounts: Map<str, PinnedMount>, devices: Set<u64>)
+    needs { Linux } fails { std.os.Errno, Error } {
+    if task.entries.is_empty() { return }
+    let base = open(root, O_PATH | DIRECTORY | NOFOLLOW, 0)?
+    defer close(base)
+    let pos = 0u64
+    let pts = 0u64
+    let fifos = Map.new<str, str>()
+    for i in 0..task.entries.len() {
+        let f = task.entries[i]
+        if f.kind == "pty" {
+            if pts == 0 { pts = new_pty_device(base, devices)? }
+            task.entries[i].device = pts
+            continue
+        }
+        let start = pos
+        pos = pos + f.bytes
+        if bound_unix_node(f) is .Some(n) {
+            let pin = mounts.get_view(n.layer) ?? { fail Error { message: "missing Unix socket tmpfs" } }
+            let layer = o.restored.get_view(n.layer) ?? { fail Error { message: "missing Unix socket archive" } }
+            ensure(pin.kind == "tmpfs" && layer.kind == "tmpfs", "wrong Unix socket layer")?
+            let device = stat_words(pin.fd)?[0]
+            verify_socket_parent(base, n, device)?
+            task.entries[i].unix_device = device
+            continue
+        }
+        if f.backing.is_none() && f.layer.is_empty() { continue }
+        let fd = saved_node(base, f.path)?
+        defer close(fd)
+        if f.kind == "fifo" {
+            let pin = mounts.get_view(f.layer) ?? { fail Error { message: "missing FIFO tmpfs" } }
+            let layer = o.restored.get_view(f.layer) ?? { fail Error { message: "missing FIFO archive" } }
+            let node = stat_words(fd)?
+            ensure(pin.kind == "tmpfs" && layer.kind == "tmpfs" && fs_type(fd)? == 0x01021994 &&
+                saved_mount(fd)? == saved_mount(pin.fd)? && (node[3] & 65535) == (0x1000 | f.mode) &&
+                node[6] == 0 && f.archive_time(o, node)?, "wrong FIFO or mount in archive")?
+            verify_fifo_links(mut fifos, f, node)?
+            task.entries[i].device = node[0]
+            task.entries[i].inode = node[1]
+            task.entries[i].seconds = node[11]
+            task.entries[i].nanos = node[12]
+            continue
+        }
+        if f.backing is .Some(old) {
+            ensure(!o.directfs, "checkpoint requires --directfs=false")?
+            let current = source_identity(fd)?
+            ensure(old.device == current.device && old.inode == current.inode && old.changed == current.changed &&
+                old.nanos == current.nanos, "checkpoint input file has changed")?
+        } else {
+            verify_layer_file(f, base, fd, o, buffers[start..pos])?
+        }
+        let st = stat_words(fd)?
+        let archived = !f.layer.is_empty()
+        task.entries[i].device = st[0]
+        task.entries[i].inode = st[1]
+        if archived {
+            task.entries[i].seconds = st[11]
+            task.entries[i].nanos = st[12]
+            if task.entries[i].directory { task.entries[i].size = st[6] }
+        }
+    }
+}
+
+// For mounts after procfs the supervisor verifies inputs after the fork.
+// Send the resolved stat fields and socket mount binding on the existing
+// private launch socket. The child already has all names and payloads.
+const BINDING_SIZE: u64 = 48
+
+fn send_bindings(gate: i32, task: TaskImage) needs { Linux } fails { std.os.Errno } {
+    let data = std.bytes.Bytes.new()
+    data.push_byte(1)
+    for f in task.entries {
+        data.push_u64_le(f.device)
+        data.push_u64_le(f.inode)
+        data.push_u64_le(f.size)
+        data.push_u64_le(f.seconds)
+        data.push_u64_le(f.nanos)
+        data.push_u64_le(f.unix_device)
+    }
+    if Linux.send(gate, data, 0x4000)?.to_u64() != data.len() { fail std.os.Errno { code: 5 } }
+}
+
+fn recv_bindings(gate: i32, entries: u64) -> std.bytes.Bytes needs { Linux } fails { Error, std.os.Errno } {
+    // Size the receive buffer from the validated image. MSG_TRUNC
+    // returns the full packet length even if the sender exceeds it.
+    ensure(entries <= IMAGE_FILES, "too many mount bindings")?
+    let expected = entries * BINDING_SIZE + 1
+    let size = std.num.max(2u64, expected)
+    let data = std.bytes.Bytes.zeroed(size)
+    let n = Linux.recv(gate, mut data.slice_mut(0, size), 0x20)?.to_u64()
+    if n == 2 && std.bytes.load_u16_le(data, 0) == 0x6b6f { return std.bytes.Bytes.new() }
+    ensure(n == expected && data.view_range(0, 1)[0] == 1, "invalid mount acknowledgement")?
+    data.resize(n, 0)
+    data
+}
+
+fn apply_bindings(mut task: TaskImage, data: [u8]) fails { Error } {
+    ensure(data.len() == 1 + task.entries.len() * BINDING_SIZE, "invalid mount binding count")?
+    for i in 0..task.entries.len() {
+        let pos = 1 + i * BINDING_SIZE
+        task.entries[i].device = std.bytes.load_u64_le(data, pos)
+        task.entries[i].inode = std.bytes.load_u64_le(data, pos + 8)
+        task.entries[i].size = std.bytes.load_u64_le(data, pos + 16)
+        task.entries[i].seconds = std.bytes.load_u64_le(data, pos + 24)
+        task.entries[i].nanos = std.bytes.load_u64_le(data, pos + 32)
+        task.entries[i].unix_device = std.bytes.load_u64_le(data, pos + 40)
+    }
+}
+
+test "proxy identity records are visible only to the original supervisor" {
+    let req = std.bytes.Bytes.zeroed(8)
+    req.put_u32_le(0, 32)
+    req.push_str(IDENTITY_NAME)
+    req.push_byte(0)
+    assert identity_request(55, 55, req)
+    assert !identity_request(0, 0, req)
+    assert !identity_request(56, 55, req)
+    assert !identity_request(55, 55, req.view_range(0, 2))
+    req.set(9, 0)
+    assert !identity_request(55, 55, req)
+}

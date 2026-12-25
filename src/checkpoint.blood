@@ -1,0 +1,893 @@
+namespace bvisor
+
+// Process images are local to the native x86-64 ABI. Store plain typed
+// metadata, then user_regs_struct, NT_X86_XSTATE and private pages in
+// increasing address order. No host PIDs, paths to map or kernel handles.
+const IMAGE_MAGIC: str = "RB65MEM1"
+const REG_SIZE: u64 = 216
+const MAX_XSTATE: u64 = 65536
+const MAX_META: u64 = 1048576
+const MAX_REGIONS: u64 = 1024
+const MAX_PAGES_BYTES: u64 = 1073741824
+
+@derive(std.Json, Copy)
+struct Region {
+    base: u64
+    end: u64
+    flags: u32
+    // Positive for files. -1 is unresolved and cannot appear on disk.
+    // -2 through -129 encode System V shared memory IDs 0 through 127.
+    mapped_fd: i32 = 0
+    mapped_offset: u64 = 0
+    external: bool = false
+}
+
+@derive(std.Json)
+struct ProcessImage {
+    container: str
+    cpu_features: str
+    created: i64
+    process: Process
+    seccomp: Option<Profile> = .None
+    peer_signals: bool = false
+    restore_spec: Option<RestoreSpec> = .None
+    sysctls: Option<Map<str, str>> = .None
+    task: TaskImage
+    layout: Option<MemoryLayout> = .None
+    attributes: str = ""
+    kernel: KernelImage
+    regions: Vec<Region>
+    xsize: u64
+}
+
+struct Resume {
+    fd: i32 = -1
+    replay: LoadReplay = LoadReplay {}
+    late_replay: LoadReplay = LoadReplay {}
+    setup: u64 = 0
+    stack: Option<Region> = .None
+    plan: MappingPlan = MappingPlan {}
+    ops: Vec<DescriptorOp> = []
+    buffers: std.bytes.Bytes = std.bytes.Bytes.new()
+    private_pages: std.bytes.Bytes = std.bytes.Bytes.new()
+    shm_pages: std.bytes.Bytes = std.bytes.Bytes.new()
+    task: Option<TaskImage> = .None
+    kernel: Option<KernelImage> = .None
+    regs: std.bytes.Bytes = std.bytes.Bytes.new()
+    extended: std.bytes.Bytes = std.bytes.Bytes.new()
+    workers: Vec<CpuState> = []
+}
+
+fn image_number(text: str) -> u64 fails { Error } {
+    ensure(!text.is_empty() && text.len() <= 16, "invalid hex field")?
+    let n = 0u64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let digit = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 }
+            else { fail Error { message: "invalid hex digit" } }
+        n = (n << 4) | digit.to_u64()
+    }
+    n
+}
+
+fn parse_regions(text: str) -> Vec<Region> fails { Error } {
+    let regions = Vec.new<Region>()
+    for line in text.lines() {
+        if line.is_empty() || line.ends_with(" [vsyscall]") { continue }
+        let parts = line.split(" ")
+        ensure(parts.len() >= 5 && parts[1].len() == 4, "invalid guest mapping")?
+        let pair = parts[0].split("-")
+        ensure(pair.len() == 2, "invalid mapping range")?
+        let mode = parts[1]
+        ensure(mode.byte(3) == 112 || mode.byte(3) == 115, "invalid mapping type")?
+        let flags = 0u32
+        if mode.byte(0) == 114 { flags = flags | 4 }
+        if mode.byte(1) == 119 { flags = flags | 2 }
+        if mode.byte(2) == 120 { flags = flags | 1 }
+        let r = Region { base: image_number(pair[0])?, end: image_number(pair[1])?, flags }
+        if mode.byte(3) == 115 {
+            let inode = number(parts[4])?
+            if shm_name(line).is_some() {
+                ensure(inode < SHM_SLOTS, "System V memory ID exceeds checkpoint limit")?
+                r.mapped_fd = -2 - inode.to_i32()
+            } else {
+                ensure(inode != 0, "shared mapping has no file identity")?
+                r.mapped_fd = -1
+            }
+            r.mapped_offset = image_number(parts[2])?
+        }
+        regions.push(r)
+    }
+    regions
+}
+
+// Region lists come from ordered maps. Before trusting an image, the
+// leader's image_size pass verifies every boundary, permission and size.
+// All of that leader's threads use the same validated address space.
+fn saved_region(regions: Vec<Region>, address: u64) -> Option<Region> {
+    let low = 0u64
+    let high = regions.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let r = regions[mid]
+        if address < r.base { high = mid }
+        else if address >= r.end { low = mid + 1 }
+        else { return .Some(r) }
+    }
+    .None
+}
+
+fn check_image_context(regions: Vec<Region>, regs: [u8]) fails { Error } {
+    ensure(regs.len() == REG_SIZE, "invalid checkpoint register size")?
+    let code = saved_region(regions, std.bytes.load_u64_le(regs, 128)) ?? { fail Error { message: "missing x86-64 instruction mapping" } }
+    let stack = saved_region(regions, std.bytes.load_u64_le(regs, 152)) ?? { fail Error { message: "missing x86-64 stack mapping" } }
+    ensure((code.mapped_fd == 0 || code.external) && (code.flags & 1) != 0 &&
+        (stack.mapped_fd == 0 || stack.external) && (stack.flags & 2) != 0 &&
+        std.bytes.load_u64_le(regs, 136) == 51 && std.bytes.load_u64_le(regs, 160) == 43,
+        "invalid x86-64 process context")?
+}
+
+fn image_size(regions: Vec<Region>, regs: [u8]) -> u64 fails { Error } {
+    ensure(!regions.is_empty() && regions.len() <= MAX_REGIONS, "invalid checkpoint segment count")?
+    let prev = 65536u64
+    let size = 0u64
+    for area in regions {
+        ensure(area.base >= prev && area.base < area.end && area.end <= 0x800000000000 &&
+            area.base % 4096 == 0 && area.end % 4096 == 0 && area.flags <= 7, "invalid or overlapping memory segments")?
+        size = size + (area.end - area.base)
+        ensure(size <= MAX_PAGES_BYTES, "process image exceeds 1 GiB")?
+        prev = area.end
+    }
+    check_image_context(regions, regs)?
+    size
+}
+
+// The native loader maps the first private segments and the temporary
+// entry. It needs no interpreter or relocations. The entry installs
+// any additional views using the validated files in the new guest.
+fn image_header(regions: Vec<Region>, entry: u64) -> std.bytes.Bytes {
+    let offset = ((64 + regions.len() * 56 + 4095) / 4096) * 4096
+    let b = std.bytes.Bytes.zeroed(offset)
+    b.put_u32_le(0, 0x464c457f)
+    b.put_u32_le(4, 0x10102)
+    b.put_u16_le(16, 2)
+    b.put_u16_le(18, 62)
+    b.put_u32_le(20, 1)
+    b.put_u64_le(24, entry)
+    b.put_u64_le(32, 64)
+    b.put_u16_le(52, 64)
+    b.put_u16_le(54, 56)
+    b.put_u16_le(56, regions.len().to_u16())
+    let pos = 64u64
+    for r in regions {
+        let size = r.end - r.base
+        b.put_u32_le(pos, 1)
+        b.put_u32_le(pos + 4, r.flags)
+        b.put_u64_le(pos + 8, offset)
+        b.put_u64_le(pos + 16, r.base)
+        b.put_u64_le(pos + 32, size)
+        b.put_u64_le(pos + 40, size)
+        b.put_u64_le(pos + 48, 4096)
+        pos = pos + 56
+        offset = offset + size
+    }
+    b
+}
+
+fn read_image(fd: i32, size: u64) -> std.bytes.Bytes needs { Linux } fails { Error, std.os.Errno } {
+    let b = std.bytes.Bytes.zeroed(size)
+    let pos = 0u64
+    while pos < size {
+        let n = Linux.read(fd, mut b.slice_mut(pos, size))?
+        ensure(n > 0, "truncated process checkpoint")?
+        pos = pos + n.to_u64()
+    }
+    b
+}
+
+fn validate_restore(o: Options, c: Config) fails { Error } {
+    ensure(!o.checkpoint.is_empty(), "--image-path is required")?
+    ensure(!c.hooks.any() && !c.process.terminal && !o.infrastructure && o.targets.is_empty() &&
+        o.sandbox.is_empty(), "restore requires a standalone process without hooks, console or inherited descriptors")?
+}
+
+struct Decoded {
+    wire: bool
+    metadata_bytes: u64
+    compressed: bool
+    image: ProcessImage
+    regs: std.bytes.Bytes
+    extended: std.bytes.Bytes
+    workers: Vec<CpuState>
+    size: u64
+    views: Vec<Region>
+}
+
+// New features take precedence over older ones. Capture and decoding use
+// the same rule so a lower version cannot silently drop a process owner.
+fn image_prefix(image: ProcessImage) -> str fails { Error } {
+    let last = last_task_id(image.task)?
+    let signals = validate_pending(image.task, image.process.user.uid)?
+    let intervals = interval_count(image.task)?
+    let posix = posix_count(image.task)?
+    let family = validate_semaphores(image.kernel.sems, image.task)?
+    validate_locks(image.task)?
+    if intervals > 0 || posix > 0 || !image.task.segments.is_empty() || !image.task.locks.is_empty() {
+        ensure(image.layout.is_some(), "missing memory layout for saved kernel state")?
+    }
+    validate_ring_indices(image.task)?
+    let waiting = pending_accepts(image.task)?
+    if waiting != 0 {
+        ensure(image.task.workers.is_empty() && image.task.forks.is_empty(), "invalid pending Unix socket owners")?
+    }
+    let controls = child_control_counts(image.task)?
+    if controls.0 != 0 || controls.1 != 0 {
+        ensure(image.layout.is_some(), "missing layout for child controls")?
+    }
+    let memberships = membership_count(image.task)?
+    validate_proc_positions(image.task)?
+    let controls_version = ""
+    let limits = (QueueLimits {}, SemLimits {})
+    if image.sysctls is .Some(values) && !values.is_empty() {
+        validate_sysctls(values)?
+        let _ = ping_group(values, image.process.user.gid)?
+        limits = ipc_limits(values)?
+        check_shm_limits(values, image.task.segments)?
+        check_mqueue_limits(values, image.task.mqueues)?
+        controls_version = if values.contains(SHM_CLEANUP) { "R139" } else { "R138" }
+    }
+    check_ipc_limits(image.kernel, limits.0, limits.1)?
+    let policies = family_numa_counts(image.task, image.kernel.numa_initial)?
+    let rings = validate_rings(image.kernel, image.task)?
+    if image.process.cpuAffinity.is_some() { validate_schedule(image.process)? }
+    ensure(image.kernel.linux32 || domain32_tasks(image.task) == 0, "unexpected LINUX32 state in native image")?
+    let root = root_image(image.kernel, image.task.entries)?
+    ensure(valid_thp(image.kernel.thp_disable), "invalid transparent huge page policy")?
+    let connections = tcp_pairs(image.task.entries)?
+    // Compile for validation only. Never load instructions or a filter
+    // directly from a saved image. The launch bundle supplies the policy.
+    if image.seccomp.is_some() { let _ = compile_profile(image.seccomp)? }
+    let devices = image_device_count(image.task)
+    let child_views = fork_view_count(image.task) + dropped_view_count(image.task)
+    if image.restore_spec is .Some(saved) {
+        validate_restore_spec(saved, image.process)?
+        if devices > 0 {
+            check_image_devices(image.task, saved)?
+            if child_views == 0 && !sandbox_route_image(image.task) { return "R169" }
+        }
+        if child_views == 0 && bound_devices(saved.devices) > 0 && !sandbox_route_image(image.task) { return "R168" }
+    }
+    ensure(devices == 0 || image.restore_spec.is_some(), "missing checkpoint device policy")?
+    if child_views != 0 { return "R173" }
+    if label_count(image.task) != 0 { return "R172" }
+    if advice_count(image.task) != 0 { return "R171" }
+    if sandbox_route_image(image.task) { return "R170" }
+    if saved_read_shots(image.task) > 0 { return "R167" }
+    if stream_peek_count(image.task) > 0 { return "R166" }
+    if image.restore_spec is .Some(saved) && saved.extended() { return "R165" }
+    if delayed_loopback(image.task) > 0 { return "R164" }
+    if image.peer_signals { return "R163" }
+    if image.seccomp.is_some() { return "R162" }
+    if loopback_bindings(image.task) > 0 { return "R161" }
+    if large_route_queue(image.task) { return "R160" }
+    if tcp_clamp_count(image.task) > 0 { return "R159" }
+    if tcp_inline_count(image.task) > 0 { return "R158" }
+    let unix = unix_queue_sizes(image.task.entries)?
+    if unix.largest > PAIR_BUFFER || unix.most > MAX_PACKETS { return "R157" }
+    let sizes = inet_queue_sizes(image.task.entries)
+    if sizes.largest_udp > PAIR_BUFFER || sizes.most_datagrams > MAX_PACKETS { return "R156" }
+    if sizes.largest_tcp > PAIR_BUFFER { return "R155" }
+    if pending_shutdowns(image.task.entries, connections) > 0 { return "R154" }
+    if image.kernel.thp_disable != 0 { return "R153" }
+    if pipe_modes(image.task.entries) != 0 { return "R152" }
+    if root { return "R151" }
+    if !image.task.mqueues.is_empty() { return "R150" }
+    if image.sysctls is .Some(values) {
+        for key in values.keys_view() { if ipc_control(key).is_some() { return "R149" } }
+        for key in values.keys_view() { if queue_or_sem_control(key) { return "R148" } }
+    }
+    if last > 256 || image.task.forks.len() >= 64 || image.task.workers.len() >= 128 { return "R147" }
+    if fork_reopened(image.task) > 0 || removed_protected(image, 4) > 0 { return "R146" }
+    if image.kernel.linux32 { return "R145" }
+    if image.process.cpuAffinity.is_some() { return "R144" }
+    if rings != 0 { return "R143" }
+    if policies.0 != 0 || policies.1 != 0 { return "R142" }
+    if extended_numa(image.kernel) { return "R141" }
+    if proc_directory_count(image.task.entries) > 0 { return "R140" }
+    if !controls_version.is_empty() { return controls_version }
+    if tcp_path_settings(image.task.entries) > 0 { return "R137" }
+    if init_pidfds(image.task.entries) > 0 { return "R136" }
+    if epoll_counts(image.task.entries)?.1 > 128 { return "R135" }
+    if credential_receivers(image.task.entries) > 0 { return "R134" }
+    if tcp_reno_count(image.task.entries) > 0 { return "R133" }
+    if tcp_ip_settings(image.task.entries) > 0 { return "R132" }
+    if image.task.entries.len() > 128 { return "R131" }
+    if last > 128 || image.task.forks.len() >= 32 || image.task.workers.len() >= 64 { return "R130" }
+    if tcp_handshake_settings(image.task.entries) > 0 { return "R129" }
+    if namespace_files(image.task.entries) > 0 { return "R128" }
+    if reused_endpoints(image.task.entries) > 0 { return "R127" }
+    if unix_option_count(image.task.entries) > 0 { return "R126" }
+    if tcp_timer_overrides(image.task) > 0 { return "R125" }
+    if inet_linger_count(image.task) > 0 { return "R124" }
+    if udp_path_settings(image.task.entries) > 0 { return "R123" }
+    if empty_inotify_count(image.task) > 0 { return "R122" }
+    if udp_original_settings(image.task.entries) > 0 { return "R121" }
+    if multicast_settings(image.task) > 0 { return "R120" }
+    if memberships > 0 { return "R119" }
+    if removed_protected(image, 0) > 0 { return "R118" }
+    if inet_low_water_marks(image.task) > 0 { return "R117" }
+    if tcp_input_hints(image.task) > 0 { return "R116" }
+    if tcp_output_settings(image.task) > 0 { return "R115" }
+    if fork_protections(image.task) > 0 { return "R114" }
+    if cbreak_pairs(image.task) > 0 { return "R113" }
+    if tcp_polls(image) > 0 { return "R112" }
+    if unix_shutdown_count(image.task.entries) > 0 { return "R111" }
+    if packet_shutdown(image.task.entries) > 0 { return "R110" }
+    if udp_closures(image.task.entries) > 0 { return "R109" }
+    if tcp_read_shutdown(image.task.entries) > 0 { return "R108" }
+    for ring in image.task.rings { if ring.paired { return "R107" } }
+    if timer_events(image.task)? > 0 { return "R106" }
+    if absolute_posix(image.task, true) > 0 { return "R105" }
+    for ring in image.task.rings { if ring.clone_disabled { return "R104" } }
+    if shared_tcp_clients(connections) > 0 { return "R103" }
+    if signals > 0 && extended_pending(image.task) { return "R102" }
+    if single_issuer_rings(image.task) > 0 { return "R101" }
+    if udp_error_settings(image.task.entries) > 0 { return "R100" }
+    if absolute_posix(image.task, false) > 0 { return "RB99" }
+    for f in image.task.entries {
+        if f.route is .Some(s) && s.options.connected { return "RB98" }
+    }
+    for f in image.task.entries {
+        if f.route is .Some(s) && s.options.strict { return "RB97" }
+    }
+    if replaced_watches(image.task) > 0 { return "RB96" }
+    if absolute_timers(image.task.entries) > 0 { return "RB95" }
+    if packet_settings(image.task.entries) > 0 { return "RB94" }
+    if tcp_waiting(image.task.entries) > 0 { return "RB93" }
+    for f in image.task.entries {
+        if f.route is .Some(s) && (s.options.pktinfo || s.options.broadcast_error || s.options.no_enobufs) {
+            return "RB92"
+        }
+    }
+    if saved_monitors(image.task) { return "RB91" }
+    if controls.0 != 0 || controls.1 != 0 { return "RB90" }
+    if fifo_count(image.task.entries)? > 0 { return "RB89" }
+    if temporary_watches(image.task) > 0 { return "RB88" }
+    if file_watch_count(image.task)? > 0 { return "RB87" }
+    if tuned_sockets(image.task) > 0 { return "RB86" }
+    if pty_pairs(image.task)? > 0 { return "RB85" }
+    for ring in image.task.rings {
+        if !ring.provided.is_empty() || !ring.user_buffers.is_empty() { return "RB84" }
+    }
+    if idle_inet(image.task) != 0 || self_udp(image.task) != 0 { "RB83" }
+    else if waiting != 0 { "RB82" }
+    else if bound_clients(image.task) != 0 { "RB81" }
+    else if !image.task.ring_indices.is_empty() { "RB80" }
+    else if netlink_count(image.task, 4).0 != 0 { "RB79" }
+    else if extended_unix_datagrams(image.task) { "RB78" }
+    else if unix_connections(image.task) > 0 { "RB77" }
+    else if !unix_nodes(image.task)?.is_empty() { "RB76" }
+    else if unix_count(image.task)?.0 != 0 { "RB75" }
+    else if saved_routes(image.task)?.0 != 0 { "RB74" }
+    else if posix > 0 { "RB73" }
+    else if memory_descriptions(image.task.entries) { "RB72" }
+    else if !image.task.locks.is_empty() { "RB71" }
+    else if family { "RB70" }
+    else if !image.task.segments.is_empty() { "RB69" }
+    else if intervals > 0 { "RB68" }
+    else if image.kernel.uts.is_some() { "RB67" }
+    else if signals > 0 { "RB66" }
+    else { "RB65" }
+}
+
+fn decode_image(input: i32) -> Decoded needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
+    let info = stat_words(input)?
+    ensure((info[3] & 0xf03f) == 0x8000 && (info[3] >> 32) == Linux.uid().to_u64(), "expected a private regular process image owned by caller")?
+    let header = read_image(input, 16)?
+    let signature = field_text(header, 0, 8)?
+    // Versions through RB64 lack resource limits and CPU masks. An older runtime
+    // must reject newer images instead of dropping the saved bounds.
+    let version = field_text(header, 0, 4)?
+    match version {
+        "RB64" | "RB65" | "RB66" | "RB67" | "RB68" | "RB69" | "RB70" | "RB71" |
+        "RB72" | "RB73" | "RB74" | "RB75" | "RB76" | "RB77" | "RB78" | "RB79" | "RB80" | "RB81" |
+        "RB82" | "RB83" | "RB84" | "RB85" | "RB86" | "RB87" | "RB88" | "RB89" | "RB90" | "RB91" |
+        "RB92" | "RB93" | "RB94" | "RB95" | "RB96" | "RB97" | "RB98" | "RB99" |
+        "R100" | "R101" | "R102" | "R103" | "R104" | "R105" | "R106" | "R107" | "R108" | "R109" |
+        "R110" | "R111" | "R112" | "R113" | "R114" | "R115" | "R116" | "R117" | "R118" | "R119" |
+        "R120" | "R121" | "R122" | "R123" | "R124" | "R125" | "R126" | "R127" | "R128" | "R129" |
+        "R130" | "R131" | "R132" | "R133" | "R134" | "R135" | "R136" | "R137" | "R138" | "R139" |
+        "R140" | "R141" | "R142" | "R143" | "R144" | "R145" | "R146" | "R147" | "R148" | "R149" |
+        "R150" | "R151" | "R152" | "R153" | "R154" | "R155" | "R156" | "R157" | "R158" | "R159" |
+        "R160" | "R161" | "R162" | "R163" | "R164" | "R165" | "R166" | "R167" | "R168" | "R169" | "R170" | "R171" | "R172" | "R173" => {},
+        _ => fail Error { message: "invalid process image prefix" },
+    }
+    ensure(signature.len() == 8, "truncated process image signature")?
+    let legacy = version == "RB64"
+    let magic = "RB65${signature[4..8]}"
+    let mixed = magic == FAMILY_IMAGE || magic == FAMILY_DEFLATE || magic == MIXED_IMAGE || magic == MIXED_DEFLATE
+    let forked = mixed || magic == FORK_IMAGE || magic == FORK_DEFLATE || magic == FORK_FLAGS_IMAGE ||
+        magic == FORK_FLAGS_DEFLATE || magic == FORK_FS_IMAGE || magic == FORK_FS_DEFLATE ||
+        magic == FORK_TREE_IMAGE || magic == FORK_TREE_DEFLATE ||
+        magic == FORK_FILES_IMAGE || magic == FORK_FILES_DEFLATE ||
+        magic == FORK_SIGNALS_IMAGE || magic == FORK_SIGNALS_DEFLATE ||
+        magic == FORK_GROUPS_IMAGE || magic == FORK_GROUPS_DEFLATE ||
+        magic == FORK_HEAP_IMAGE || magic == FORK_HEAP_DEFLATE ||
+        magic == FORK_MAP_IMAGE || magic == FORK_MAP_DEFLATE
+    let compressed = magic == FAMILY_DEFLATE || magic == MIXED_DEFLATE || magic == DEFLATE_IMAGE || magic == THREAD_DEFLATE || magic == FORK_DEFLATE ||
+        magic == FORK_FLAGS_DEFLATE || magic == FORK_FS_DEFLATE || magic == FORK_TREE_DEFLATE ||
+        magic == FORK_FILES_DEFLATE || magic == FORK_SIGNALS_DEFLATE || magic == FORK_GROUPS_DEFLATE ||
+        magic == FORK_HEAP_DEFLATE || magic == FORK_MAP_DEFLATE
+    let threaded = mixed || magic == THREAD_IMAGE || magic == THREAD_DEFLATE
+    ensure(forked || magic == process_magic(threaded, compressed), "invalid process image signature")?
+    let word = std.bytes.load_u64_le(header, 8)
+    let wire = (word & WIRE_LENGTH) != 0
+    let len = word & (WIRE_LENGTH - 1)
+    ensure(len > 0 && len <= MAX_META, "invalid process image header size")?
+    let meta = read_image(input, len)?
+    let image = if wire { decode_wire(meta)? } else {
+        std.json.decode<ProcessImage>(meta.to_str()?) ?? { fail Error { message: "invalid process image metadata" } }
+    }
+    validate_task_image(image.task)?
+    let prefix = image_prefix(image)?
+    ensure(version == prefix || (legacy && prefix == "RB65"), "invalid process image version")?
+    validate_uts_image(image)?
+    validate_limits(image.task.limits, !legacy)?
+    validate_affinity(image.task.affinity, !legacy)?
+    validate_native_schedule(image.task.native_schedule, !legacy)?
+    for worker in image.task.workers {
+        validate_affinity(worker.affinity, !legacy)?
+        validate_native_schedule(worker.native_schedule, !legacy)?
+    }
+    for child in image.task.forks {
+        validate_limits(child.limits, !legacy)?
+        validate_affinity(child.process.affinity, !legacy)?
+        validate_native_schedule(child.process.native_schedule, !legacy)?
+    }
+    validate_numa_image(image.kernel, image.regions)?
+    validate_aio_image(image.kernel.aio, image.layout, image.task.entries)?
+    ensure(image.xsize >= 512 && image.xsize <= MAX_XSTATE, "invalid x86-64 extended register size")?
+    let regs = read_image(input, REG_SIZE)?
+    let total_pages = image_size(image.regions, regs)?
+    validate_ring_buffers(image.task.rings, image.regions)?
+    ensure(threaded == !image.task.workers.is_empty() && image.task.workers.len() < THREAD_LIMIT &&
+        (!threaded || image.layout.is_some()), "invalid thread image format")?
+    ensure((if forked { magic == fork_magic(image.task, compressed) } else {
+            image.task.cloexec_changes.is_empty() && image.task.replacements.is_empty()
+        }) &&
+        forked == !image.task.forks.is_empty() && image.task.forks.len() < FORK_LIMIT &&
+        (!forked || image.layout.is_some()) && (forked || image.task.closes.is_empty()), "invalid fork image format")?
+    let extended = read_image(input, image.xsize)?
+    let workers = Vec.new<CpuState>()
+    for _ in 0..(image.task.workers.len() + image.task.forks.len()) {
+        let saved = read_image(input, REG_SIZE)?
+        workers.push(CpuState { regs: saved, extended: read_image(input, image.xsize)? })
+    }
+    if image.layout is .Some(m) { validate_layout(m, image.regions)? }
+    if forked {
+        let layout = image.layout ?? { fail Error { message: "missing fork process layout" } }
+        validate_forks(image.task, image.regions, layout, regs, workers, image.xsize)?
+    }
+    check_advice(image)?
+    validate_workers(image.task, image.regions, workers, image.xsize)?
+    validate_handlers(image.task, image.regions, std.bytes.load_u64_le(regs, 152))?
+    validate_thread(image.task.thread, image.regions)?
+    ensure(registrations(image.task).is_empty() || image.layout.is_some(),
+        "thread registrations require a process layout")?
+    let views = file_mappings(image)?
+    let data = total_pages - mapped_bytes(views)
+    let _ = stack_region(image.layout, image.regions)?
+    let base = 16 + len + (REG_SIZE + image.xsize) * (1 + workers.len())
+    let total = data + image_payload(image.task)?
+    if compressed {
+        let blocks = total / IMAGE_CHUNK + 2
+        ensure(info[6] > base && info[6] <= base + blocks * (2 * IMAGE_CHUNK + 4), "invalid compressed checkpoint size")?
+    } else { ensure(info[6] == base + total, "incorrect process image length")? }
+    Decoded { wire, metadata_bytes: len, image, regs, extended, workers, size: data, compressed, views }
+}
+
+fn statefile(o: Options) needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
+    ensure(o.args.len() == 1 && (!o.list_keys || o.metadata_key.is_empty()), "expected [--get KEY | --list] FILE")?
+    let input = open(o.args[0], NOFOLLOW | 0x800, 0)?
+    defer close(input)
+    let d = decode_image(input)?
+    if d.compressed {
+        let _ = read_blocks(input, -1, d.size, image_payload(d.image.task)?)?
+    }
+    let fields = Map.new<str, str>()
+    fields.insert("container", d.image.container.clone())
+    fields.insert("state_engine", if d.wire { "wire" } else { "graph" })
+    fields.insert("metadata_bytes", "${d.metadata_bytes}")
+    if d.image.restore_spec is .Some(saved) {
+        fields.insert("oci_version", saved.version.clone())
+        fields.insert("root_readonly", "${saved.readonly}")
+        fields.insert("mount_count", "${saved.mounts.len()}")
+        fields.insert("device_access", "${saved.device_access}")
+        fields.insert("device_binds", "${bound_devices(saved.devices)}")
+    }
+    fields.insert("oci_seccomp", "${d.image.seccomp.is_some()}")
+    if d.image.seccomp is .Some(p) { fields.insert("seccomp_rules", "${p.syscalls.len()}") }
+    fields.insert("signal_unkillable_policy", if d.image.peer_signals { "none" } else { "linux" })
+    fields.insert("created", "${d.image.created}")
+    fields.insert("cpu_features", d.image.cpu_features.clone())
+    fields.insert("architecture", "amd64")
+    fields.insert("memory_bytes", "${d.size}")
+    let reused = 0u64
+    for r in d.views { if r.external { reused = reused + (r.end - r.base) } }
+    fields.insert("reused_bytes", "$reused")
+    fields.insert("shared_bytes", "${mapped_bytes(d.views) - reused}")
+    fields.insert("shm_segments", "${d.image.task.segments.len()}")
+    fields.insert("shm_bytes", "${shm_bytes(d.image.task.segments)?}")
+    fields.insert("segments", "${d.image.regions.len()}")
+    let count = 3u64
+    for f in d.image.task.entries { if !f.transient { count = count + 1 } }
+    fields.insert("descriptors", "$count")
+    fields.insert("device_descriptors", "${image_device_count(d.image.task)}")
+    let settings = if d.image.sysctls is .Some(values) { values.len() } else { 0u64 }
+    let ipc = if d.image.sysctls is .Some(values) { ipc_control_count(values) } else { 0u64 }
+    fields.insert("network_sysctls", "${settings - ipc}")
+    fields.insert("ipc_sysctls", "$ipc")
+    fields.insert("posix_queues", "${d.image.task.mqueues.len()}")
+    fields.insert("resource_limits", "${d.image.task.limits.len() * (1 + d.image.task.forks.len())}")
+    let masks = if d.image.task.affinity.is_empty() { 0u64 } else { 1 + d.image.task.workers.len() + d.image.task.forks.len() }
+    fields.insert("affinity_masks", "$masks")
+    fields.insert("pending_signals", "${validate_pending(d.image.task, d.image.process.user.uid)?}")
+    fields.insert("interval_timers", "${interval_count(d.image.task)?}")
+    fields.insert("posix_timers", "${posix_count(d.image.task)?}")
+    fields.insert("absolute_posix_timers", "${absolute_posix(d.image.task, false)}")
+    fields.insert("absolute_signal_timers", "${absolute_posix(d.image.task, true)}")
+    fields.insert("pending_timer_signals", "${timer_events(d.image.task)?}")
+    for pair in [("route", 0u32), ("diag", 4u32), ("uevent", 15u32)] {
+        let stats = netlink_count(d.image.task, pair.1)
+        fields.insert("${pair.0}_sockets", "${stats.0}")
+        fields.insert("${pair.0}_packets", "${stats.1}")
+    }
+    let local = unix_count(d.image.task)?
+    fields.insert("unix_endpoints", "${local.0}")
+    fields.insert("unix_listeners", "${local.1}")
+    fields.insert("unix_shutdown", "${unix_shutdown_count(d.image.task.entries)}")
+    fields.insert("unix_options", "${unix_option_count(d.image.task.entries)}")
+    fields.insert("unix_pair_passcred", "${credential_receivers(d.image.task.entries)}")
+    fields.insert("unix_connections", "${unix_connections(d.image.task)}")
+    fields.insert("unix_clients", "${bound_clients(d.image.task)}")
+    fields.insert("unix_pending", "${pending_accepts(d.image.task)?}")
+    fields.insert("unix_paths", "${unix_nodes(d.image.task)?.len()}")
+    let adjustments = 0u64
+    for sem in d.image.kernel.sems { adjustments = adjustments + sem.undo.len() }
+    fields.insert("semaphore_adjustments", "$adjustments")
+    fields.insert("file_locks", "${d.image.task.locks.len()}")
+    let opens = 0u64
+    for f in d.image.task.entries { if f.reopen >= 0 { opens = opens + 1 } }
+    fields.insert("memfd_reopens", "$opens")
+    if d.image.kernel.uts is .Some(saved) { fields.insert("uts_tasks", "${saved.rights.len()}") }
+    fields.insert("descriptor_bytes", "${descriptor_bytes(d.image.task)?}")
+    let pending = 0u64
+    let polls = 0u64
+    for q in d.image.kernel.aio {
+        pending = pending + q.events.len()
+        polls = polls + q.polls.len()
+    }
+    fields.insert("aio_contexts", "${d.image.kernel.aio.len()}")
+    fields.insert("aio_events", "$pending")
+    fields.insert("aio_polls", "$polls")
+    fields.insert("io_rings", "${d.image.task.rings.len()}")
+    fields.insert("io_ring_indices", "${d.image.task.ring_indices.len()}")
+    fields.insert("io_single_issuer_rings", "${single_issuer_rings(d.image.task)}")
+    let fixed = 0u64
+    let ranges = 0u64
+    let detached = 0u64
+    let counters = 0u64
+    let provided = 0u64
+    let user_rings = 0u64
+    let groups = 0u64
+    let watches = 0u64
+    let timers = 0u64
+    for ring in d.image.task.rings {
+        provided = provided + provided_usage(ring.provided).1
+        user_rings = user_rings + ring.user_buffers.len()
+        groups = groups + ring.provided.len() + ring.user_buffers.len()
+        watches = watches + ring.polls.len()
+        timers = timers + ring.timers.len()
+        for poll in ring.polls { if poll.link.is_some() { timers = timers + 1 } }
+        for timer in ring.timers { if timer.link.is_some() { timers = timers + 1 } }
+        fixed = fixed + ring.fixed.len()
+        ranges = ranges + ring.buffers.len()
+        if ring.clone_disabled { detached = detached + 1 }
+        if ring.counter >= 0 { counters = counters + 1 }
+    }
+    fields.insert("io_eventfds", "$counters")
+    fields.insert("io_provided_buffers", "$provided")
+    fields.insert("io_buffer_rings", "$user_rings")
+    fields.insert("pty_pairs", "${pty_pairs(d.image.task)?}")
+    fields.insert("cbreak_pairs", "${cbreak_pairs(d.image.task)}")
+    fields.insert("fork_removed_guards", "${removed_protected(d.image, 0)}")
+    fields.insert("fork_removed_readonly", "${removed_protected(d.image, 4)}")
+    fields.insert("fork_reopened", "${fork_reopened(d.image.task)}")
+    fields.insert("memory_advice", "${advice_count(d.image.task)}")
+    fields.insert("named_mappings", "${label_count(d.image.task)}")
+    fields.insert("fork_protections", "${fork_protections(d.image.task)}")
+    fields.insert("fifos", "${fifo_count(d.image.task.entries)?}")
+    let controls = child_control_counts(d.image.task)?
+    fields.insert("subreapers", "${controls.0}")
+    fields.insert("parent_death_signals", "${controls.1}")
+    fields.insert("tuned_sockets", "${tuned_sockets(d.image.task)}")
+    fields.insert("tcp_output_settings", "${tcp_output_settings(d.image.task)}")
+    fields.insert("inet_low_water_marks", "${inet_low_water_marks(d.image.task)}")
+    fields.insert("multicast_memberships", "${membership_count(d.image.task)?}")
+    fields.insert("multicast_settings", "${multicast_settings(d.image.task)}")
+    fields.insert("tcp_input_hints", "${tcp_input_hints(d.image.task)}")
+    fields.insert("loopback_bindings", "${loopback_bindings(d.image.task)}")
+    fields.insert("stream_peek_offsets", "${stream_peek_count(d.image.task)}")
+    fields.insert("io_multishot_reads", "${saved_read_shots(d.image.task)}")
+    fields.insert("late_loopback_bindings", "${delayed_loopback(d.image.task)}")
+    fields.insert("tcp_oob_inline", "${tcp_inline_count(d.image.task)}")
+    fields.insert("tcp_window_clamps", "${tcp_clamp_count(d.image.task)}")
+    fields.insert("inotify_watches", "${file_watch_count(d.image.task)?}")
+    fields.insert("inotify_empty", "${empty_inotify_count(d.image.task)}")
+    fields.insert("inotify_inputs", "${temporary_watches(d.image.task)}")
+    fields.insert("io_buffer_groups", "$groups")
+    fields.insert("io_fixed_slots", "$fixed")
+    fields.insert("io_buffer_slots", "$ranges")
+    fields.insert("io_clone_disabled", "$detached")
+    fields.insert("io_polls", "$watches")
+    fields.insert("tcp_polls", "${tcp_polls(d.image)}")
+    fields.insert("io_timeouts", "$timers")
+    let connections = tcp_pairs(d.image.task.entries)?
+    fields.insert("tcp_connections", "${connections.len()}")
+    let local_queues = unix_queue_sizes(d.image.task.entries)?
+    fields.insert("unix_queue_bytes", "${local_queues.bytes}")
+    fields.insert("unix_largest_queue", "${local_queues.largest}")
+    fields.insert("unix_max_packets", "${local_queues.most}")
+    let queues = inet_queue_sizes(d.image.task.entries)
+    fields.insert("tcp_queue_bytes", "${queues.tcp}")
+    fields.insert("tcp_largest_queue", "${queues.largest_tcp}")
+    fields.insert("udp_queue_bytes", "${queues.udp}")
+    fields.insert("udp_largest_queue", "${queues.largest_udp}")
+    fields.insert("udp_max_datagrams", "${queues.most_datagrams}")
+    fields.insert("tcp_shared_clients", "${shared_tcp_clients(connections)}")
+    fields.insert("tcp_read_shutdown", "${tcp_read_shutdown(d.image.task.entries)}")
+    fields.insert("udp_shutdown", "${udp_closures(d.image.task.entries)}")
+    fields.insert("packet_shutdown", "${packet_shutdown(d.image.task.entries)}")
+    fields.insert("tcp_pending", "${tcp_waiting(d.image.task.entries)}")
+    fields.insert("tcp_pending_shutdown", "${pending_shutdowns(d.image.task.entries, connections)}")
+    fields.insert("udp_options", "${packet_settings(d.image.task.entries)}")
+    fields.insert("udp_error_options", "${udp_error_settings(d.image.task.entries)}")
+    fields.insert("udp_original_destinations", "${udp_original_settings(d.image.task.entries)}")
+    fields.insert("udp_path_options", "${udp_path_settings(d.image.task.entries)}")
+    fields.insert("inet_linger", "${inet_linger_count(d.image.task)}")
+    fields.insert("reuse_port", "${reused_endpoints(d.image.task.entries)}")
+    fields.insert("namespace_files", "${namespace_files(d.image.task.entries)}")
+    fields.insert("proc_directories", "${proc_directory_count(d.image.task.entries)}")
+    fields.insert("pipe_modes", "${pipe_modes(d.image.task.entries)}")
+    fields.insert("proc_roots", "${proc_roots(d.image.task.entries)}")
+    fields.insert("proc_stubs", "${d.image.kernel.stubs.len()}")
+    fields.insert("proc_listings", "${d.image.kernel.proc_listings}")
+    fields.insert("thp_disable", "${d.image.kernel.thp_disable}")
+    fields.insert("proc_positions", "${d.image.task.proc_positions.len()}")
+    fields.insert("tcp_timer_overrides", "${tcp_timer_overrides(d.image.task)}")
+    fields.insert("tcp_handshake_settings", "${tcp_handshake_settings(d.image.task.entries)}")
+    fields.insert("tcp_ip_settings", "${tcp_ip_settings(d.image.task.entries)}")
+    fields.insert("tcp_path_options", "${tcp_path_settings(d.image.task.entries)}")
+    fields.insert("tcp_reno", "${tcp_reno_count(d.image.task.entries)}")
+    fields.insert("absolute_timerfds", "${absolute_timers(d.image.task.entries)}")
+    fields.insert("fork_epoll_targets", "${replaced_watches(d.image.task)}")
+    let watches = epoll_counts(d.image.task.entries)?
+    fields.insert("epoll_watches", "${watches.0}")
+    fields.insert("epoll_max_watches", "${watches.1}")
+    fields.insert("idle_inet", "${idle_inet(d.image.task)}")
+    fields.insert("self_udp", "${self_udp(d.image.task)}")
+    let datagrams = 0u64
+    let local_packets = 0u64
+    for f in d.image.task.entries {
+        if f.unix.is_some() { local_packets = local_packets + f.datagrams.len() }
+        else { datagrams = datagrams + f.datagrams.len() }
+    }
+    fields.insert("udp_datagrams", "$datagrams")
+    fields.insert("unix_datagrams", "$local_packets")
+    let stacks = if d.image.task.signal_stack.is_some() { 1u64 } else { 0u64 }
+    let actions = d.image.task.handlers.len()
+    for child in d.image.task.forks {
+        if child.signals is .Some(value) {
+            actions = actions + value.handlers.len()
+            if value.stack.is_some() { stacks = stacks + 1 }
+        } else {
+            actions = actions + d.image.task.handlers.len()
+            if d.image.task.signal_stack.is_some() { stacks = stacks + 1 }
+        }
+    }
+    for w in d.image.task.workers { if w.signal_stack.is_some() { stacks = stacks + 1 } }
+    fields.insert("signal_stacks", "$stacks")
+    fields.insert("signal_handlers", "$actions")
+    let threaded = 0u64
+    for child in d.image.task.forks { if has_workers(d.image.task, child.process.tid) { threaded = threaded + 1 } }
+    fields.insert("threaded_descendants", "$threaded")
+    fields.insert("threads", "${1 + d.image.task.workers.len() + d.image.task.forks.len()}")
+    fields.insert("processes", "${1 + d.image.task.forks.len()}")
+    let gaps = last_task_id(d.image.task)? - 1 - d.image.task.workers.len() - d.image.task.forks.len()
+    fields.insert("id_gaps", "$gaps")
+    fields.insert("init_pidfds", "${init_pidfds(d.image.task.entries)}")
+    let jobs = job_counts(d.image.task.forks)?
+    fields.insert("sessions", "${jobs.0}")
+    fields.insert("process_groups", "${jobs.1}")
+    let heaps = 0u64
+    for child in d.image.task.forks { if child.heap_end != 0 { heaps = heaps + 1 } }
+    fields.insert("resized_heaps", "$heaps")
+    fields.insert("fork_mappings", "${fork_map_count(d.image.task.forks)?}")
+    fields.insert("fork_shared_views", "${fork_view_count(d.image.task)}")
+    fields.insert("fork_unmapped_views", "${dropped_view_count(d.image.task)}")
+    fields.insert("fork_bytes", "${fork_bytes(d.image.task.forks)?}")
+    fields.insert("numa_mode", "${d.image.kernel.numa_mode}")
+    fields.insert("session_keyrings", "${d.image.kernel.rings.len()}")
+    let sessions = validate_rings(d.image.kernel, d.image.task)?
+    if d.image.kernel.session_ring != 0 { sessions = sessions + 1 }
+    fields.insert("session_members", "$sessions")
+    if d.image.kernel.linux32 { fields.insert("linux32_tasks", "${domain32_tasks(d.image.task)}") }
+    fields.insert("numa_initial", "${d.image.kernel.numa_initial}")
+    let policies = family_numa_counts(d.image.task, d.image.kernel.numa_initial)?
+    fields.insert("numa_threads", "${policies.0}")
+    fields.insert("numa_ranges", "${d.image.kernel.bindings.len() + policies.1}")
+    fields.insert("compression", if d.compressed { "flate-best-speed" } else { "none" })
+    let result = if o.list_keys {
+        let keys = Vec.new<str>()
+        for key in fields.keys_view() { keys.push(key.clone()) }
+        keys.sort()
+        std.text.join(keys, "\n")
+    }
+        else if o.metadata_key.is_empty() { std.json.encode(fields) }
+        else { fields.lookup(o.metadata_key) ?? { fail Error { message: "unknown metadata key" } } }
+    let output = if o.file.is_empty() { 1 } else { open(o.file, NOFOLLOW | 0xc1, 384)? }
+    defer { if output != 1 { close(output) } }
+    write_all(output, "$result\n")?
+}
+
+fn load_resume(o: Options, c: Config) -> Resume needs { Linux, std.sys.Clock } fails { Error, std.os.Errno, std.Malformed } {
+    if o.command != "restore" { return Resume {} }
+    let input = open("${o.checkpoint}/state.img", NOFOLLOW | 0x800, 0)?
+    defer close(input)
+    let d = decode_image(input)?
+    let image = d.image
+    // Older images and guests launched without a profile can still
+    // acquire an OCI filter during restore. A recorded one must match.
+    if image.seccomp.is_some() {
+        ensure(std.json.encode(image.seccomp) == std.json.encode(c.linux.seccomp),
+            "OCI seccomp profile differs from checkpoint")?
+    }
+    ensure(image.peer_signals == o.peer_signals, "PID 1 signal policy differs from checkpoint")?
+    ensure(o.iouring || image.task.rings.is_empty(), "checkpoint requires --iouring")?
+    ensure(o.backend.traced() || image.task.ring_indices.is_empty(), "registered ring indices require --platform=ptrace")?
+    ensure(o.backend.traced() || single_issuer_rings(image.task) == 0, "single-issuer rings require --platform=ptrace")?
+    ensure(image.kernel.uts.is_some() == (o.backend.traced() && uts_requested(c.process)),
+        "checkpoint and launch UTS permissions differ, check --platform and capabilities")?
+    network_checkpoint(o).validate(image.task, network_mode(o))?
+    ensure(std.json.encode(unix_nodes(image.task)?) == std.json.encode(o.socket_nodes),
+        "Unix socket checkpoint needs the matching filesystem manifest")?
+    ensure(o.netlink_diag || netlink_count(image.task, 4).0 == 0, "diagnostic socket restore requires --netlink-diag")?
+    ensure(o.netlink_route || netlink_count(image.task, 0).0 == 0, "route socket restore requires --netlink-route")?
+    ensure(o.netlink_uevent || netlink_count(image.task, 15).0 == 0, "device monitor restore requires --netlink-uevent")?
+    let regs = d.regs
+    let data = d.size
+    check_restore_spec(o, image, c)?
+    if image.sysctls is .Some(values) { check_saved_sysctls(values, c.linux.sysctl)? }
+    else {
+        for key in c.linux.sysctl.keys_view() {
+            ensure(!queue_or_sem_control(key) && ipc_control(key).is_none(), "legacy image has no IPC limits")?
+        }
+    }
+    ensure(launch_policy(c.linux.memoryPolicy)? == image.kernel.numa_initial, "NUMA policy differs from checkpoint")?
+    ensure(domain32(c.linux) == image.kernel.linux32, "execution domain differs from checkpoint")?
+    ensure(cpu_features()? == image.cpu_features, "CPU features differ from checkpoint")?
+    if !image.attributes.is_empty() {
+        let found = false
+        for source in o.attribute_sources {
+            if image.attributes == source.plan.attributes { found = true }
+        }
+        ensure(found, "checkpoint requires its filesystem attribute image")?
+    }
+    let extended = d.extended
+    let fd = Linux.memfd(c"bvisor-resume", 3)?
+    errdefer close(fd)
+    let ops = descriptor_ops(image.task, c.linux.seccomp.is_none())
+    let plan = plan_mappings(image.regions, stack_region(image.layout, image.regions)?, image.task, ops.len())?
+    let setup = write_resume_entry(fd, image.regions, ops, image.layout, std.bytes.load_u64_le(regs, 128), plan)?
+    let length = image_payload(image.task)?
+    let buffers = if d.compressed { read_blocks(input, fd, data, length)? }
+    else {
+        copy_image_range(input, fd, data)?
+        read_image(input, length)?
+    }
+    let replay = LoadReplay {}
+    finish_resume_header(fd, setup, plan, image.layout, mut replay)?
+    let late = late_sparse_loads(mut plan, fd, image.layout, replay)?
+    if late.0 {
+        let base = write_resume_entry(fd, image.regions, ops, image.layout, std.bytes.load_u64_le(regs, 128), plan)?
+        ensure(base == setup && base != 0, "changed sparse mapping entry address")?
+    }
+    let private_pages = std.bytes.Bytes.new()
+    let shm_pages = std.bytes.Bytes.new()
+    if !image.task.forks.is_empty() || !image.task.segments.is_empty() {
+        let n = descriptor_bytes(image.task)?
+        let middle = n + shm_bytes(image.task.segments)?
+        shm_pages.push_bytes(buffers.view_range(n, middle))
+        private_pages.push_bytes(buffers.view_range(middle, length))
+        buffers.resize(n, 0)
+    }
+    let _ = Linux.fcntl(fd, 1033, 15)?
+    if o.disconnect_tcp {
+        disconnect_tcp(mut image.task, mut buffers)?
+        validate_task_image(image.task)?
+    }
+    Resume { fd, replay, late_replay: late.1, regs, extended, workers: d.workers, setup, stack: stack_region(image.layout, image.regions)?, plan, private_pages,
+        ops, buffers, shm_pages, task: .Some(image.task), kernel: .Some(image.kernel) }
+}
+
+fn checkpoint_client(o: Options, dir: str) needs { Linux, std.sys.Fs }
+    fails { Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    ensure(!o.checkpoint.is_empty(), "--image-path is required")?
+    if !std.sys.Fs.exists(o.checkpoint)? { std.sys.Fs.create_dir_mode(o.checkpoint, 448)? }
+    let file = "${o.checkpoint}/state.img"
+    let out = open(file, NOFOLLOW | 0xc1, 384)?
+    defer close(out)
+    errdefer discard_archives([file.clone()])
+    let fd = endpoint(dir, false)?
+    defer close(fd)
+    let req = Control { op: "checkpoint", strict_network: o.strict_network,
+        state_engine: o.state_engine.clone(), disconnect_tcp: o.disconnect_tcp, leave_running: o.leave_running, sparse: o.sparse, compressed: o.compressed, args: o.check_paths.clone() }
+    send_fds(fd, std.json.encode(req), [out])?
+    let layers = Vec.new<str>()
+    errdefer discard_archives(layers)
+    if !req.args.is_empty() {
+        layers = receive_mounts(fd, o.checkpoint)?
+        send(fd, "commit")?
+    }
+    let _ = response(fd)?
+}
+
+test "thread contexts require private executable and stack mappings within verified bounds" {
+    let maps = Vec.new<Region>()
+    for i in 0..1024 {
+        let base = 65536u64 + 8192 * i
+        maps.push(Region { base, end: base + 4096, flags: if i == 0 { 5 } else { 6 } })
+    }
+    for r in maps {
+        assert saved_region(maps, r.base - 1).is_none()
+        let first = saved_region(maps, r.base) ?? { fail Error { message: "lost mapping start" } }
+        let last = saved_region(maps, r.end - 1) ?? { fail Error { message: "lost mapping end" } }
+        assert first.base == r.base && last.base == r.base
+        assert saved_region(maps, r.end).is_none()
+    }
+    let regs = std.bytes.Bytes.zeroed(REG_SIZE)
+    regs.put_u64_le(128, maps[0].base)
+    regs.put_u64_le(136, 51)
+    regs.put_u64_le(152, maps[1023].end - 1)
+    regs.put_u64_le(160, 43)
+    assert image_size(maps, regs)? == 4194304
+    assert (try check_image_context(maps, regs.view_range(0, 160))).is_err()
+    maps[0].mapped_fd = 4
+    assert (try check_image_context(maps, regs)).is_err()
+    maps[0].external = true
+    check_image_context(maps, regs)?
+    maps[1023].mapped_fd = -2
+    assert (try check_image_context(maps, regs)).is_err()
+    maps[1023].mapped_fd = 0
+    for wrong in [maps[0].base, maps[400].end, maps[1023].end] {
+        regs.put_u64_le(152, wrong)
+        assert (try check_image_context(maps, regs)).is_err()
+    }
+}
+
+test "checkpoint mapping layout and range checks" {
+    let regions = parse_regions("400000-401000 r-xp 0000 00:00 0 /bin/test\n500000-502000 rw-p 0000 00:00 0 [stack]\n")?
+    let regs = std.bytes.Bytes.zeroed(REG_SIZE)
+    regs.put_u64_le(128, 0x400123)
+    regs.put_u64_le(136, 51)
+    regs.put_u64_le(152, 0x501000)
+    regs.put_u64_le(160, 43)
+    assert image_size(regions, regs)? == 12288
+    let elf = image_header(regions, 0x400123)
+    assert elf.len() == 4096 && std.bytes.load_u64_le(elf, 128) == 8192
+    regions[1].base = 0x400000
+    let bad = try image_size(regions, regs)
+    assert bad.is_err()
+    let shared = try parse_regions("400000-401000 rw-s 0000 00:00 0")
+    assert shared.is_err()
+}

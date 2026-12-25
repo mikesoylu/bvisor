@@ -1,0 +1,289 @@
+namespace bvisor
+
+// Socket settings describe future traffic. Each already queued packet
+// may have different values, including a zero IPv6 hop limit.
+@derive(std.Json, Copy)
+struct PacketTuning {
+    info: bool = false
+    original: bool = false
+    broadcast: bool = false
+    discovery: Option<u8> = .None
+    receive_hops: bool = false
+    receive_class: bool = false
+    // Dual-stack sockets expose both switches independently. Only the
+    // switches are saved. A pending error fails the readiness check.
+    receive_errors: bool = false
+    receive_errors6: bool = false
+    hops: Option<u8> = .None
+    traffic: u8 = 0
+}
+
+fn PacketTuning.reports(o: PacketTuning) -> bool {
+    o.info || o.original || o.receive_hops || o.receive_class
+}
+
+fn PacketTuning.active(o: PacketTuning) -> bool {
+    o.reports() || o.receive_errors || o.receive_errors6 || o.hops.is_some() || o.traffic != 0 ||
+        o.broadcast || o.discovery.is_some()
+}
+
+fn udp_path_settings(entries: Vec<FileImage>) -> u64 {
+    let count = 0u64
+    for f in entries {
+        if f.inet is .Some(net) && (net.packet.broadcast || net.packet.discovery.is_some()) { count = count + 1 }
+    }
+    count
+}
+
+fn udp_original_settings(entries: Vec<FileImage>) -> u64 {
+    let count = 0u64
+    for f in entries {
+        if f.inet is .Some(net) && net.packet.original { count = count + 1 }
+    }
+    count
+}
+
+fn udp_error_settings(entries: Vec<FileImage>) -> u64 {
+    let n = 0u64
+    for f in entries {
+        if f.inet is .Some(net) && (net.packet.receive_errors || net.packet.receive_errors6) { n = n + 1 }
+    }
+    n
+}
+
+fn packet_settings(entries: Vec<FileImage>) -> u64 {
+    let n = 0u64
+    for f in entries {
+        if f.inet is .Some(net) && net.packet.active() { n = n + 1 }
+    }
+    n
+}
+
+fn valid_packet_tuning(net: SavedInet) -> bool {
+    if net.tcp { return !net.packet.active() }
+    if net.packet.discovery is .Some(mode) && mode > 5 { return false }
+    if net.packet.receive_errors6 && !net.ipv6 { return false }
+    if net.packet.hops is .Some(h) { return net.ipv6 || h != 0 }
+    true
+}
+
+fn validate_packet_fields(net: SavedInet, msg: Datagram) fails { Error } {
+    ensure(!net.tcp && msg.hops.is_some() == net.packet.receive_hops &&
+        msg.traffic.is_some() == net.packet.receive_class, "missing or unexpected UDP packet metadata")?
+    if msg.hops is .Some(h) { ensure(net.ipv6 || h != 0, "invalid IPv4 TTL")? }
+}
+
+fn ip_byte(fd: i32, level: i32, key: i32) -> u8 needs { Linux } fails { Error, std.os.Errno } {
+    let values = socket_option(fd, level, key)?
+    ensure(values[4] == 4 && values[0] <= 255, "invalid IP option")?
+    values[0].to_u8()
+}
+
+fn path_discovery(fd: i32, reference: i32, v6: bool) -> Option<u8> needs { Linux } fails { Error, std.os.Errno } {
+    let level = if v6 { 41i32 } else { 0i32 }
+    let key = if v6 { 23i32 } else { 10i32 }
+    let discovery = ip_byte(fd, level, key)?
+    if discovery == ip_byte(reference, level, key)? { .None } else { .Some(discovery) }
+}
+
+fn capture_packet_tuning(fd: i32, reference: i32, v6: bool) -> PacketTuning needs { Linux } fails { Error, std.os.Errno } {
+    let level = if v6 { 41i32 } else { 0i32 }
+    let hop_key = if v6 { 16i32 } else { 2i32 }
+    let hops = ip_byte(fd, level, hop_key)?
+    PacketTuning {
+        broadcast: ip_byte(fd, 1, 6)? != 0,
+        discovery: path_discovery(fd, reference, v6)?,
+        info: ip_byte(fd, level, if v6 { 49 } else { 8 })? != 0,
+        original: ip_byte(fd, level, if v6 { 74 } else { 20 })? != 0,
+        receive_hops: ip_byte(fd, level, if v6 { 51 } else { 12 })? != 0,
+        receive_class: ip_byte(fd, level, if v6 { 66 } else { 13 })? != 0,
+        receive_errors: ip_byte(fd, 0, 11)? != 0,
+        receive_errors6: v6 && ip_byte(fd, 41, 25)? != 0,
+        traffic: ip_byte(fd, level, if v6 { 67 } else { 1 })?,
+        hops: if hops != ip_byte(reference, level, hop_key)? { .Some(hops) } else { .None },
+    }
+}
+
+fn set_ip_byte(fd: i32, level: i32, key: i32, value: u8) needs { Linux } fails { Error, std.os.Errno } {
+    let _ = Linux.set_sock_int(54, fd.to_i64(), level.to_i64(), key.to_i64(), [value.to_i32()], 4)?
+    ensure(ip_byte(fd, level, key)? == value, "IP option changed during restore")?
+}
+
+fn restore_packet_tuning(fd: i32, net: SavedInet) needs { Linux } fails { Error, std.os.Errno } {
+    let o = net.packet
+    if !o.active() { return }
+    let v6 = net.ipv6
+    let level = if v6 { 41i32 } else { 0i32 }
+    if o.info { set_ip_byte(fd, level, if v6 { 49 } else { 8 }, 1)? }
+    if o.original { set_ip_byte(fd, level, if v6 { 74 } else { 20 }, 1)? }
+    if o.broadcast { set_ip_byte(fd, 1, 6, 1)? }
+    if o.discovery is .Some(mode) { set_ip_byte(fd, level, if v6 { 23 } else { 10 }, mode)? }
+    if o.receive_hops { set_ip_byte(fd, level, if v6 { 51 } else { 12 }, 1)? }
+    if o.receive_class { set_ip_byte(fd, level, if v6 { 66 } else { 13 }, 1)? }
+    if o.receive_errors { set_ip_byte(fd, 0, 11, 1)? }
+    if o.receive_errors6 { set_ip_byte(fd, 41, 25, 1)? }
+    if o.traffic != 0 { set_ip_byte(fd, level, if v6 { 67 } else { 1 }, o.traffic)? }
+    if o.hops is .Some(h) { set_ip_byte(fd, level, if v6 { 16 } else { 2 }, h)? }
+}
+
+// IP_PKTINFO / IPV6_PKTINFO must describe the loopback device and
+// exactly the address that replay can reproduce. No address or interface
+// selector from the source or image will be passed to sendmsg.
+priv fn packet_loopback(body: [u8], v6: bool) -> bool {
+    if v6 {
+        return body.len() == 20 && std.bytes.load_u64_le(body, 0) == 0 &&
+            std.bytes.load_u64_be(body, 8) == 1 && std.bytes.load_u32_le(body, 16) == 1
+    }
+    body.len() == 12 && std.bytes.load_u32_le(body, 0) == 1 &&
+        std.bytes.load_u32_be(body, 4) == 0x7f000001 && std.bytes.load_u32_be(body, 8) == 0x7f000001
+}
+
+fn capture_packet_fields(net: SavedInet, mut msg: Datagram, data: [u8]) fails { Error } {
+    let at = 0u64
+    let info = false
+    let original = false
+    let v6 = net.ipv6
+    while at < data.len() {
+        ensure(data.len() - at >= 16, "short UDP control message")?
+        let len = std.bytes.load_u64_le(data, at)
+        let kind = std.bytes.load_u32_le(data, at + 12)
+        ensure(len > 16 && len <= data.len() - at &&
+            std.bytes.load_u32_le(data, at + 8) == (if v6 { 41 } else { 0 }), "invalid UDP control message")?
+        let body = data[at + 16..at + len]
+        if kind == (if v6 { 50 } else { 8 }) {
+            ensure(!info && packet_loopback(body, v6), "unreproducible UDP destination")?
+            info = true
+        } else if kind == (if v6 { 74 } else { 20 }) {
+            // Restore sends to exactly this address, even on wildcard
+            // bindings. No arbitrary destination can be saved or replayed.
+            let expected = forward_addr(net.port.to_u64(), v6)?
+            ensure(!original && body.len() == expected.len(), "invalid UDP original destination")?
+            for i in 0..body.len() {
+                ensure(body[i] == expected.byte(i), "unreproducible UDP original destination")?
+            }
+            original = true
+        } else if kind == (if v6 { 52 } else { 2 }) {
+            ensure(msg.hops.is_none() && body.len() == 4 && std.bytes.load_u32_le(body, 0) <= 255, "invalid UDP hop limit")?
+            msg.hops = .Some(body[0])
+        } else {
+            let valid = if v6 { kind == 67 && body.len() == 4 && std.bytes.load_u32_le(body, 0) <= 255 }
+                else { kind == 1 && body.len() == 1 }
+            ensure(msg.traffic.is_none() && valid, "unexpected UDP control data")?
+            msg.traffic = .Some(body[0])
+        }
+        at = at + ((len + 7) & 0xfffffffffffffff8)
+    }
+    ensure(at == data.len() && info == net.packet.info && original == net.packet.original,
+        "UDP packet information mismatch")?
+    validate_packet_fields(net, msg)?
+}
+
+priv fn packet_record(mut data: std.bytes.Bytes, v6: bool, kind: u32, value: u8) {
+    data.push_u64_le(20)
+    data.push_u32_le(if v6 { 41 } else { 0 })
+    data.push_u32_le(kind)
+    data.push_u32_le(value.to_u32())
+    data.push_u32_le(0)
+}
+
+// Reconstruct only the two fixed integer records. No raw ancillary
+// bytes, descriptors, pointers or protocol numbers come from the image.
+fn replay_packet(fd: i32, target: [u8], data: [u8], net: SavedInet, msg: Datagram)
+    needs { Linux } fails { Error, std.os.Errno } {
+    validate_packet_fields(net, msg)?
+    if msg.hops.is_none() && msg.traffic.is_none() { replay_datagram(fd, target, data)?; return }
+    let records = std.bytes.Bytes.new()
+    if msg.hops is .Some(h) { packet_record(mut records, net.ipv6, if net.ipv6 { 52 } else { 2 }, h) }
+    if msg.traffic is .Some(t) { packet_record(mut records, net.ipv6, if net.ipv6 { 67 } else { 1 }, t) }
+    let control = copy_in(records)?
+    defer Linux.free(control)
+    let address = copy_in(target)?
+    defer Linux.free(address)
+    let body = if data.is_empty() { 0u64 } else { copy_in(data)? }
+    defer Linux.free(body)
+    let io = iov(body, data.len())?
+    defer Linux.free(io)
+    let hdr = [address, target.len(), io, 1u64, control, records.len(), 0u64]
+    ensure(Linux.sendmsg(fd, hdr, 0x4040)?.to_u64() == data.len(), "short UDP metadata replay")?
+}
+
+test "path MTU discovery is an optional mode, including zero, on UDP sockets only" {
+    let net = SavedInet { tcp: false, wildcard: true, port: 2049, ipv6: false }
+    for mode in 0..7 {
+        net.packet.discovery = .Some(mode.to_u8())
+        assert net.packet.active() && !net.packet.reports()
+        assert valid_packet_tuning(net) == (mode <= 5)
+    }
+    net.packet = PacketTuning { broadcast: true }
+    assert net.packet.active() && valid_packet_tuning(net)
+    net.tcp = true
+    assert !valid_packet_tuning(net)
+}
+
+test "original destinations require the exact replay IP and port, once" {
+    for v6 in [false, true] {
+        let net = SavedInet { tcp: false, wildcard: true, port: 1729, ipv6: v6 }
+        net.packet.original = true
+        let data = std.bytes.Bytes.zeroed(if v6 { 48 } else { 32 })
+        data.put_u64_le(0, if v6 { 44 } else { 32 })
+        data.put_u32_le(8, if v6 { 41 } else { 0 })
+        data.put_u32_le(12, if v6 { 74 } else { 20 })
+        data.put_u16_le(16, if v6 { 10 } else { 2 })
+        data.put_u16_be(18, net.port)
+        data.put_u32_be(if v6 { 36 } else { 20 }, if v6 { 1 } else { 0x7f000001 })
+        let msg = Datagram { source: 8362, size: 0 }
+        capture_packet_fields(net, mut msg, data)?
+        for i in 0..std.bytes.load_u64_le(data, 0) {
+            let value = data.byte(i)
+            data.set(i, value ^ 1)
+            assert (try capture_packet_fields(net, mut msg, data)).is_err()
+            data.set(i, value)
+        }
+        assert (try capture_packet_fields(net, mut msg, [])).is_err()
+        let twice = data.clone()
+        twice.push_bytes(data)
+        assert (try capture_packet_fields(net, mut msg, twice)).is_err()
+        net.packet.original = false
+        assert (try capture_packet_fields(net, mut msg, data)).is_err()
+    }
+}
+
+test "saved UDP error switches are independent of ordinary packet control data" {
+    let net = SavedInet { tcp: false, wildcard: true, port: 903, ipv6: false }
+    net.packet.receive_errors = true
+    assert net.packet.active() && !net.packet.reports() && valid_packet_tuning(net)
+    net.packet.receive_errors6 = true
+    assert !valid_packet_tuning(net)
+    net.ipv6 = true
+    assert valid_packet_tuning(net)
+    net.tcp = true
+    assert !valid_packet_tuning(net)
+}
+
+test "saved UDP fields require exact aligned packet information" {
+    let net = SavedInet { tcp: false, wildcard: true, port: 903, ipv6: false }
+    net.packet = PacketTuning { info: true, receive_hops: true }
+    let buf = std.bytes.Bytes.zeroed(32)
+    buf.put_u64_le(0, 28)
+    buf.put_u32_le(12, 8)
+    buf.put_u32_le(16, 1)
+    buf.put_u32_be(20, 0x7f000001)
+    buf.put_u32_be(24, 0x7f000001)
+    packet_record(mut buf, false, 2, 7)
+    let msg = Datagram { source: 404, size: 17 }
+    capture_packet_fields(net, mut msg, buf)?
+    assert msg.hops == .Some(7) && msg.traffic.is_none()
+    for pos in [0u64, 8, 12, 16, 20, 24, 32, 40, 44, 49] {
+        let old = buf.byte(pos)
+        buf.set(pos, old ^ 4)
+        msg.hops = .None
+        assert (try capture_packet_fields(net, mut msg, buf)).is_err()
+        buf.set(pos, old)
+    }
+    msg.hops = .Some(0)
+    assert (try validate_packet_fields(net, msg)).is_err()
+    net.ipv6 = true
+    validate_packet_fields(net, msg)?
+    net.tcp = true
+    assert !valid_packet_tuning(net)
+}

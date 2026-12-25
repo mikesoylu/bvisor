@@ -1,0 +1,205 @@
+namespace bvisor
+
+// A missing PTE can still fault in real data for private file mappings,
+// including the ELF from an earlier restore. Only consider unnamed private
+// anonymous mappings and the kernel's anonymous heap and stack labels.
+fn private_anonymous(line: str) -> bool {
+    let fields = line.trim().split(" ")
+    if fields.len() < 5 || fields[1].len() != 4 || fields[1].byte(3) != 112 ||
+        fields[2] != "00000000" || fields[3] != "00:00" || fields[4] != "0" { return false }
+    for i in 5..fields.len() {
+        if fields[i].is_empty() { continue }
+        return i + 1 == fields.len() && (fields[i] == "[heap]" || fields[i] == "[stack]")
+    }
+    true
+}
+
+// A short pthread stack often has only a handful of touched pages.
+// At 64 KiB a dense scan costs at most one extra ioctl per area before
+// the ordinary chunk comparison, while empty ranges skip whole reads.
+const SCAN_MINIMUM: u64 = 65536
+
+// capture_inputs has already matched init's bytes against the pinned
+// read-only file. Each child's VMA must have the same inode, offset,
+// bounds and protection. Missing PTEs refault from that file. A present
+// or swapped page without PAGE_IS_FILE can hold a private copy, even on
+// a read-only VMA. If any such page exists, compare the whole region.
+fn inherited_input(files: Vec<i32>, area: Region) -> bool needs { Linux } {
+    if !area.external || area.mapped_fd < 3 || (area.flags != 4 && area.flags != 5) ||
+        files.len() < 2 || area.end <= area.base || area.end - area.base < SCAN_MINIMUM { return false }
+    let target = checked_alloc(24) ?? { return false }
+    defer Linux.free(target)
+    for i in 1..files.len() {
+        if files[i] < 0 { return false }
+        // Invert FILE (4), require it and any of PRESENT | SWAPPED (24).
+        // One match is enough. No writes, write protection or PFN lookup.
+        let q: [u64; 12] = [96, 0, area.base, area.end, 0, target, 1, 0, 4, 4, 24, 24]
+        let count = Linux.ioctl_words(files[i], 0xc0606610, mut q) ?? -1
+        if count != 0 || q[4] != area.end { return false }
+    }
+    true
+}
+
+// Every scan must cover the whole VMA. Returning None selects ordinary
+// /proc/pid/mem reads, while an empty result represents all zero pages.
+fn scan_ranges(area: Region, data: [u8]) -> Option<Vec<MemoryExtent>> {
+    let ranges = Vec.new<MemoryExtent>()
+    let prev = area.base
+    let pos = 0u64
+    while pos < data.len() {
+        if data.len() - pos < 24 { return .None }
+        let start = std.bytes.load_u64_le(data, pos)
+        let end = std.bytes.load_u64_le(data, pos + 8)
+        let flags = std.bytes.load_u64_le(data, pos + 16)
+        if start < prev || start >= end || end > area.end || (start | end) % 4096 != 0 ||
+            (flags != 8 && flags != 16) { return .None }
+        ranges.push(MemoryExtent { start, end })
+        prev = end
+        pos = pos + 24
+    }
+    .Some(ranges)
+}
+
+fn populated_ranges(fd: i32, area: Region, line: str) -> Option<Vec<MemoryExtent>> needs { Linux } {
+    if fd < 0 || area.end - area.base < SCAN_MINIMUM || area.mapped_fd != 0 || area.external ||
+        !private_anonymous(line) { return .None }
+    anonymous_ranges(fd, area)
+}
+
+// The caller verifies that every mapped byte is private anonymous
+// memory. The scan can cross holes and changes in page permissions.
+fn anonymous_ranges(fd: i32, area: Region) -> Option<Vec<MemoryExtent>> needs { Linux } {
+    if fd < 0 || area.end - area.base < SCAN_MINIMUM { return .None }
+    // Read-only PAGEMAP_SCAN on the stopped process. Include both present
+    // and swapped pages. No PFNs, write protection or dirty bit updates.
+    // A child can populate a different page in every gap between
+    // parent writes. Bound the result even for alternating pages.
+    let limit = std.num.min((area.end - area.base) / 4096, 2048)
+    let target = checked_alloc(limit * 24) ?? { return .None }
+    defer Linux.free(target)
+    let q: [u64; 12] = [96, 0, area.base, area.end, 0, target, limit, 0, 0, 0, 24, 24]
+    let n = Linux.ioctl_words(fd, 0xc0606610, mut q) ?? -1
+    if n < 0 || n > limit.to_i32() || q[4] != area.end { return .None }
+    let bytes = n.to_u64() * 24
+    let data = std.bytes.Bytes.zeroed(bytes)
+    if bytes > 0 { let _ = Linux.get(mut data.slice_mut(0, bytes), target, bytes) }
+    scan_ranges(area, data)
+}
+
+// A bit for each stopped member, with init in bit zero. The low
+// twelve bits of page-aligned boundaries are free for a task index.
+@derive(Copy)
+struct ForkSpan {
+    start: u64
+    end: u64
+    present: u64 = 0xffffffffffffffff
+    upper: u64 = 0xffffffffffffffff
+}
+
+fn ForkSpan.contains(span: ForkSpan, member: u64) -> bool {
+    let bits = if member < 64 { span.present } else { span.upper }
+    (bits & (1u64 << (member & 63))) != 0
+}
+
+
+priv fn partition_pages(mut events: Vec<u64>) -> Vec<ForkSpan> {
+    events.sort()
+    let result = Vec.new<ForkSpan>()
+    let mask = 0u64
+    let upper = 0u64
+    let at = 0u64
+    while at < events.len() {
+        let start = events[at] & 0xfffffffffffff000
+        // Adjacent present and swapped runs toggle twice at the same
+        // boundary and still represent one uninterrupted data range.
+        while at < events.len() && (events[at] & 0xfffffffffffff000) == start {
+            let id = events[at] & 4095
+            if id < 64 { mask = mask ^ (1u64 << id) }
+            else { upper = upper ^ (1u64 << (id & 63)) }
+            at = at + 1
+        }
+        if (mask == 0 && upper == 0) || at == events.len() { continue }
+        let end = events[at] & 0xfffffffffffff000
+        let n = result.len()
+        if n != 0 && result[n - 1].end == start && result[n - 1].present == mask && result[n - 1].upper == upper {
+            result[n - 1].end = end
+        } else { result.push(ForkSpan { start, end, present: mask, upper }) }
+    }
+    result
+}
+
+// All mapped pages must be anonymous. A missing or incomplete scan
+// of even one member falls back to full comparison of this region.
+// Dense parent mappings avoid the remaining scans and the sort.
+fn fork_ranges(files: Vec<i32>, area: Region, line: str) -> Option<Vec<ForkSpan>> needs { Linux } {
+    if files.is_empty() || files.len() > 128 || area.end - area.base < SCAN_MINIMUM ||
+        area.mapped_fd != 0 || area.external || !private_anonymous(line) { return .None }
+    let events = Vec.new<u64>()
+    for i in 0..files.len() {
+        let pages = anonymous_ranges(files[i], area) ?? { return .None }
+        if i == 0 && pages.len() == 1 && pages[0].start == area.base && pages[0].end == area.end { return .None }
+        for span in pages {
+            events.push(span.start | i)
+            events.push(span.end | i)
+        }
+    }
+    .Some(partition_pages(mut events))
+}
+
+test "sparse fork spans distinguish init, siblings, holes and adjacent runs" {
+    let events: Vec<u64> = [0x4001, 0x6001, 0x6001, 0x9001, 0x2000, 0x5000, 0x4002, 0x8002, 0xc01f, 0xd01f]
+    let spans = partition_pages(mut events)
+    assert spans.len() == 5
+    assert spans[0].start == 0x2000 && spans[0].end == 0x4000 && spans[0].present == 1
+    assert spans[1].start == 0x4000 && spans[1].end == 0x5000 && spans[1].present == 7
+    assert spans[2].start == 0x5000 && spans[2].end == 0x8000 && spans[2].present == 6
+    assert spans[3].start == 0x8000 && spans[3].end == 0x9000 && spans[3].present == 2
+    assert spans[4].start == 0xc000 && spans[4].end == 0xd000 && spans[4].present == 0x80000000
+    events.clear()
+    assert partition_pages(mut events).is_empty()
+}
+
+test "sparse fork spans keep the high half of the family independent" {
+    // Two high members begin together. A low member with the same
+    // position in the lower word must not affect either one's range.
+    let events: Vec<u64> = [0x1040, 0x4040, 0x107f, 0x707f, 0x203f, 0x303f, 0x4000, 0x5000]
+    let spans = partition_pages(mut events)
+    assert spans.len() == 5
+    assert !spans[0].contains(0) && spans[0].contains(64) && spans[0].contains(127)
+    assert spans[1].contains(63) && spans[1].contains(127) && !spans[2].contains(63)
+    assert spans[3].contains(0) && !spans[3].contains(64) && spans[3].contains(127)
+    assert spans[4].start == 0x5000 && spans[4].end == 0x7000 && spans[4].contains(127)
+    let full = ForkSpan { start: 0x1000, end: 0x5000 }
+    for i in 0..FORK_LIMIT { assert full.contains(i) }
+    assert FORK_LIMIT <= 128
+}
+
+test "sparse page scans exclude shared, file and special mappings" {
+    assert private_anonymous("10000-30000 rw-p 00000000 00:00 0 ")
+    assert private_anonymous("10000-30000 ---p 00000000 00:00 0    [heap]")
+    assert !private_anonymous("10000-30000 r--p 00000000 00:00 0   [vvar]")
+    assert !private_anonymous("10000-30000 rw-s 00000000 00:00 0 ")
+    assert !private_anonymous("10000-30000 rw-p 00000000 00:01 3    /memfd:test (deleted)")
+    assert !private_anonymous("10000-30000 rw-p 00000000 08:01 1    /mnt/x 00:00 0 ")
+}
+
+test "sparse page scans keep swapped pages and reject malformed ranges" {
+    let r = Region { base: 65536, end: 1048576, flags: 6 }
+    let data = std.bytes.Bytes.zeroed(48)
+    data.put_u64_le(0, 65536)
+    data.put_u64_le(8, 131072)
+    data.put_u64_le(16, 8)
+    data.put_u64_le(24, 262144)
+    data.put_u64_le(32, 1048576)
+    data.put_u64_le(40, 16)
+    let spans = scan_ranges(r, data) ?? []
+    assert spans.len() == 2 && spans[0].end == 131072 && spans[1].start == 262144
+    assert scan_ranges(r, data.view_range(0, 47)).is_none()
+    data.put_u64_le(24, 65536)
+    assert scan_ranges(r, data).is_none()
+    data.put_u64_le(24, 262145)
+    assert scan_ranges(r, data).is_none()
+    data.put_u64_le(24, 262144)
+    data.put_u64_le(40, 32)
+    assert scan_ranges(r, data).is_none()
+}

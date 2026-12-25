@@ -1,0 +1,110 @@
+namespace bvisor
+
+// The sealed restore program queues signals in the guest on their own
+// thread. The group and thread IDs come from the verified clone layout.
+// Only SI_QUEUE needs data, in a separate zero-filled siginfo_t record.
+const SIGNAL_ENTRY: u64 = 37
+const SIGNAL_INFO: u64 = 128
+
+@derive(Copy)
+struct SignalCall { nr: u32, group: u32, second: u32, third: u64 = 0, fourth: u64 = 0 }
+
+priv fn signal_call(e: PendingSignal, group: u32, tid: u32, data: u64) -> SignalCall {
+    if e.local {
+        if e.value.is_some() { return SignalCall { nr: 297, group, second: tid, third: e.number.to_u64(), fourth: data } }
+        return SignalCall { nr: 234, group, second: tid, third: e.number.to_u64() }
+    }
+    if e.value.is_some() { return SignalCall { nr: 129, group, second: e.number, third: data } }
+    SignalCall { nr: 62, group, second: e.number }
+}
+
+fn signal_bytes(events: Vec<PendingSignal>) -> u64 {
+    let n = 0u64
+    for e in events { if e.value.is_some() { n = n + SIGNAL_INFO } }
+    n
+}
+
+fn emit_signal_info(mut code: std.bytes.Bytes, events: Vec<PendingSignal>, group: u32) {
+    for e in events {
+        if e.value is .Some(value) {
+            let base = code.len()
+            code.push_u32_le(e.number)
+            code.push_u32_le(0)
+            code.push_u32_le(0xffffffff) // SI_QUEUE
+            code.push_u32_le(0)
+            code.push_u32_le(group)
+            code.push_u32_le(e.uid)
+            code.push_u64_le(value)
+            code.resize(base + SIGNAL_INFO, 0)
+        }
+    }
+}
+
+fn emit_pending(mut code: std.bytes.Bytes, events: Vec<PendingSignal>, group: u32, tid: u32, data: u64) {
+    let address = data
+    for e in events {
+        let op = signal_call(e, group, tid, address)
+        code.push_byte(0xbf); code.push_u32_le(op.group)
+        code.push_byte(0xbe); code.push_u32_le(op.second)
+        code.push_u16_le(0xba48); code.push_u64_le(op.third)
+        code.push_u16_le(0xba49); code.push_u64_le(op.fourth)
+        code.push_byte(0xb8); code.push_u32_le(op.nr)
+        code.push_u16_le(0x050f)
+        if e.value.is_some() { address = address + SIGNAL_INFO }
+    }
+}
+
+fn complete_pending(t: Task, start: u64, events: Vec<PendingSignal>, group: u32, data: u64)
+    -> u64 needs { Linux } fails { Error, std.os.Errno } {
+    if events.is_empty() { return start }
+    let tid = t.internal.to_u32()
+    let status = proc_numeric("/proc/${t.pid}/status")
+    ensure(job_id(status, "NSpid:")? == t.internal && job_id(status, "NStgid:")?.to_u32() == group,
+        "invalid pending signal owner")?
+    let blocked = [0u64]
+    let _ = Linux.trace_vec(101, 0x420a, t.pid.to_i64(), 8, mut blocked)?
+    let next = start
+    let address = data
+    for e in events {
+        ensure((blocked[0] & action_bit(e.number)) != 0 && (e.local || group == tid), "unsafe pending signal target")?
+        let op = signal_call(e, group, tid, address)
+        let regs = entry_stop(t)?
+        next = next + SIGNAL_ENTRY
+        ensure(std.bytes.load_u64_le(regs, 128) == next && std.bytes.load_u64_le(regs, 120) == op.nr.to_u64() &&
+            std.bytes.load_u64_le(regs, 112) == op.group.to_u64() && std.bytes.load_u64_le(regs, 104) == op.second.to_u64() &&
+            std.bytes.load_u64_le(regs, 96) == op.third && std.bytes.load_u64_le(regs, 56) == op.fourth,
+            "unexpected signal setup operation")?
+        let done = if t.peer_signals && group == 1 && tid == 1 && (op.nr == 62 || op.nr == 234) {
+            // Self-kill and tgkill to the main thread now use the
+            // listener. No guest instruction may run during staging.
+            continue_setup(t, next, op.nr, op.group.to_u64(), op.second.to_u64(), op.third, op.fourth)?
+            setup_stop(t)?
+        } else { entry_stop(t)? }
+        ensure(std.bytes.load_u64_le(done, 128) == next && std.bytes.load_u64_le(done, 80) == 0, "cannot queue saved signal")?
+        if e.value.is_some() { address = address + SIGNAL_INFO }
+    }
+    // A successful kill can still coalesce or discard a signal. Check
+    // the resulting kernel queues before any application code runs.
+    let actual = capture_pending(t.pid, group.to_i32(), group == tid, proc_numeric("/proc/${t.pid}/status"))?
+    ensure(std.json.encode(actual) == std.json.encode(events), "pending signal replay mismatch")?
+    next
+}
+
+test "signal setup computes fixed self-targets and separates data records" {
+    let events: Vec<PendingSignal> = [
+        PendingSignal { number: 10, local: true, uid: 42 },
+        PendingSignal { number: 34, local: true, uid: 42, value: .Some(123) },
+        PendingSignal { number: 12, local: false, uid: 42 },
+        PendingSignal { number: 64, local: false, uid: 42, value: .Some(456) },
+    ]
+    let buf = std.bytes.Bytes.new()
+    emit_pending(mut buf, events, 3, 3, 0x40000)
+    assert buf.len() == SIGNAL_ENTRY * 4
+    assert std.bytes.load_u64_le(buf, SIGNAL_ENTRY + 22) == 0x40000
+    assert std.bytes.load_u64_le(buf, SIGNAL_ENTRY * 3 + 12) == 0x40080
+    let offset = buf.len()
+    emit_signal_info(mut buf, events, 3)
+    assert buf.len() == offset + signal_bytes(events) && signal_bytes(events) == 256
+    assert std.bytes.load_u32_le(buf, offset + 16) == 3 && std.bytes.load_u32_le(buf, offset + 20) == 42
+    assert std.bytes.load_u64_le(buf, offset + 24) == 123 && std.bytes.load_u64_le(buf, offset + 152) == 456
+}

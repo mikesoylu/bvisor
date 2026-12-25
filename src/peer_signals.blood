@@ -1,0 +1,187 @@
+namespace bvisor
+
+// The controller always signals its own init through the pidfd acquired
+// at launch. With the explicit "none" policy the same pin also supports
+// peer signals aimed at the main thread of that single namespace init.
+fn peer_signal_filter(mut code: std.bytes.Bytes, nr: u32) {
+    let block = std.bytes.Bytes.new()
+    insn(mut block, 0x20, 0, 0, 16)
+    if nr == 234 {
+        insn(mut block, 0x15, 1, 0, 1)
+        ret(mut block, ALLOW)
+        insn(mut block, 0x20, 0, 0, 24)
+    }
+    rule(mut block, 1, NOTIFY)
+    ret(mut block, ALLOW)
+    guarded(mut code, nr, block)
+}
+
+// SECCOMP_USER_NOTIF_FLAG_CONTINUE wakes the thread before Linux
+// executes its syscall. A second thread can reach the listener first.
+// Keep the second notification live without sleeping in the dispatcher.
+// No request can extend its deadline by issuing another notification.
+const PEER_WINDOW: u64 = 50000000
+
+struct PeerWait { call: Request, until: u64 }
+
+priv fn defer_peer(mut k: Kernel, r: Request, until: u64) -> bool needs { Linux, std.sys.Clock } {
+    if until == 0 || k.peer_waiting.len() >= 32 || std.sys.Clock.now() >= until { return false }
+    if r.valid() { k.peer_waiting.push(PeerWait { call: r, until }) }
+    true
+}
+
+fn forget_peer_waits(mut waiting: Vec<PeerWait>, fd: i32) {
+    let i = waiting.len()
+    while i > 0 {
+        i = i - 1
+        if waiting[i].call.fd == fd { let _ = waiting.swap_remove(i) ?? { continue } }
+    }
+}
+
+fn service_peer_waits(mut k: Kernel, init: Task) needs { Linux, std.sys.Clock } {
+    let batch = std.mem.replace(mut k.peer_waiting, Vec.new<PeerWait>())
+    for wait in batch {
+        let r = wait.call
+        if !r.valid() { continue }
+        if r.nr == 14 { peer_signal_mask(mut k, init, r, wait.until) }
+        else { peer_init_signal(mut k, init, r, wait.until) }
+    }
+}
+
+fn peer_init_signal(mut k: Kernel, init: Task, r: Request, until: u64) needs { Linux, std.sys.Clock } {
+    // The supervisor is outside the sender's Landlock domain. Once a task
+    // on this listener attempts to restrict itself, leave signal permission
+    // and delivery to Linux, including notifications deferred before the call.
+    if k.restricted.contains(r.fd) { r.direct(); return }
+    let group = r.nr == 234
+    let sig = ((if group { r.c } else { r.b }) & 0xffffffff).to_i32()
+    // PID 1 in a nested exec namespace is a different task. Leave it,
+    // permission probes and calls with invalid arguments to Linux.
+    if (r.a & 0xffffffff) != 1 || (group && (r.b & 0xffffffff) != 1) ||
+        sig < 1 || sig > 64 || init.internal != 1 || request_target(r, 1) != init.pid.to_u32() {
+        r.direct()
+        return
+    }
+    // Preserve the actual sender, signal mask and disposition whenever
+    // the guest has a handler or is waiting for a blocked signal.
+    let state = if terminating_signal(sig) { disposition(init.pid, sig) } else { 0i32 }
+    let fatal = state == 1
+    let main_thread = init.pid.to_u32() == r.tid
+    // Only the live disposition can authorize termination. The previous
+    // request merely indicates that a mask change may still be running.
+    if state < 0 && !main_thread && (k.peer_release & action_bit(sig.to_u32())) != 0 &&
+        defer_peer(mut k, r, until) { return }
+    let stop = sig == 19
+    let resume = sig == 18 && default_disposition(init.pid, sig)
+    if !fatal && !stop && !resume && sig != 9 {
+        if r.continued() && terminating_signal(sig) {
+            k.peer_pending = k.peer_pending | action_bit(sig.to_u32())
+            if !main_thread { k.peer_send_until = std.sys.Clock.now() + PEER_WINDOW }
+        }
+        return
+    }
+    if !r.valid() { return }
+    let target = if fatal { 9i32 } else { sig }
+    if stop && request_group(r) == init.pid {
+        // A self-stop can interrupt its own notification and re-enter
+        // the call on SIGCONT. Commit before asking Linux to stop it.
+        if r.complete(0, 0) { let _ = Linux.signal_fd(424, init.pidfd.to_i64(), 19, 0, 0) ?? -1 }
+        return
+    }
+    try {
+        let _ = Linux.signal_fd(424, init.pidfd.to_i64(), target.to_i64(), 0, 0)?
+        if fatal { k.init_signal = sig }
+        r.respond(0, 0)
+    } catch {
+        std.os.Errno { code } => r.respond(0, code.to_u32()),
+    }
+}
+
+// A default-fatal signal can arrive in the short interval when libc
+// masks all signals across fork. Keep Linux's queue (including sender
+// information) intact for sigwait, signalfd and changes of disposition.
+// When PID 1 unmasks, only act on an observed signal still in its queue.
+priv fn pending_fatal(status: str, watched: u64, mask: u64, how: u32) -> i32 fails { Error } {
+    let local = image_number(descriptor_info(status, "SigPnd:")?)?
+    let shared = image_number(descriptor_info(status, "ShdPnd:")?)?
+    let pending = local | shared
+    let blocked = image_number(descriptor_info(status, "SigBlk:")?)?
+    let caught = image_number(descriptor_info(status, "SigCgt:")?)?
+    let ignored = image_number(descriptor_info(status, "SigIgn:")?)?
+    let release = if how == 1 { mask } else { ~mask }
+    let active = watched & blocked & release & ~(caught | ignored)
+    // A just-continued sender may not yet have entered the real syscall.
+    if active != 0 && (pending & active) == 0 { return -1 }
+    if active == 0 { return 0 }
+    for number in 1..32 {
+        if (active & pending & action_bit(number.to_u32())) != 0 && terminating_signal(number.to_i32()) {
+            return number.to_i32()
+        }
+    }
+    0
+}
+
+fn peer_signal_mask(mut k: Kernel, init: Task, r: Request, until: u64) needs { Linux, std.sys.Clock } {
+    if k.restricted.contains(r.fd) { r.direct(); return }
+    let how = (r.a & 0xffffffff).to_u32()
+    if r.tid != init.pid.to_u32() || r.d != 8 { r.direct(); return }
+    k.peer_release = 0
+    if how != 1 && how != 2 { r.direct(); return }
+    let bytes = r.input(r.b, 8) ?? { r.direct(); return }
+    let mask = std.bytes.load_u64_le(bytes, 0)
+    let release = if how == 1 { mask } else { ~mask }
+    let watched = k.peer_pending & release
+    if watched != 0 {
+        let status = proc_numeric("/proc/${init.pid}/status")
+        let sig = pending_fatal(status, watched, mask, how) ?? 0
+        if sig < 0 && defer_peer(mut k, r, until) { return }
+        if !r.valid() { return }
+        k.peer_pending = k.peer_pending & ~watched
+        if sig > 0 {
+            let _ = Linux.signal_fd(424, init.pidfd.to_i64(), 9, 0, 0) ?? { r.direct(); return }
+            k.init_signal = sig
+            r.respond(0, 0)
+            return
+        }
+    }
+    if r.continued() {
+        k.peer_release = release
+        k.peer_mask_until = std.sys.Clock.now() + PEER_WINDOW
+    }
+}
+
+test "unblocking selects only pending default fatal signals" {
+    let status = "SigPnd:\t0200\nShdPnd:\t4810\nSigBlk:\tffff\nSigCgt:\t0800\nSigIgn:\t0010\n"
+    assert pending_fatal(status, 0xffff, 0xffff, 2)? == 0
+    assert pending_fatal(status, 0xffff, 0x0200, 2)? == 15
+    assert pending_fatal(status, 0xffff, 0xffff, 1)? == 10
+    assert pending_fatal(status, 0xffff, 0x0810, 1)? == 0
+    assert pending_fatal(status, 0x0810, 0, 2)? == 0
+    assert pending_fatal(status, 0x4000, 0x1000, 1)? == 0
+    assert pending_fatal(status, 0x2000, 0x2000, 1)? == -1
+}
+
+test "peer signal notifications select PID one only for explicit unprotected init" {
+    let linux = workload_filter(FilterConfig {})
+    let peers = workload_filter(FilterConfig { peer_signals: true })
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 14)
+    for address in [0u64, 8u64, 0x100000000u64] {
+        data.put_u64_le(24, address)
+        assert evaluate(linux, data)? == ALLOW
+        assert evaluate(peers, data)? == if address == 0 { ALLOW } else { NOTIFY }
+    }
+    for nr in [62u32, 200u32, 234u32] {
+        data.put_u32_le(0, nr)
+        for pid in [0u64, 1u64, 2u64, 0xffffffffu64, 0x100000001u64] {
+            for tid in [0u64, 1u64, 2u64, 0x100000001u64] {
+                data.put_u64_le(16, pid)
+                data.put_u64_le(24, tid)
+                assert evaluate(linux, data)? == ALLOW
+                let target = (pid & 0xffffffff) == 1 && (nr != 234 || (tid & 0xffffffff) == 1)
+                assert evaluate(peers, data)? == if target { NOTIFY } else { ALLOW }
+            }
+        }
+    }
+}

@@ -1,0 +1,119 @@
+namespace bvisor
+
+// Validate guest-visible mount policy without storing host source
+// paths. Preserve order because nested and repeated mounts can obscure
+// earlier entries. The synthetic sysfs driver depends on a source tag.
+@derive(std.Json)
+struct RestoreMount {
+    destination: str
+    kind: str
+    options: Vec<str>
+    system_view: bool
+}
+
+@derive(std.Json)
+struct RestoreSpec {
+    version: str
+    readonly: bool
+    propagation: str
+    mounts: Vec<RestoreMount>
+    masked: Vec<str>
+    protected: Vec<str>
+    devices: Vec<GuestDevice>
+    device_access: u32
+}
+
+fn restore_spec(c: Config) -> RestoreSpec {
+    let mounts = Vec.new<RestoreMount>()
+    for m in c.mounts {
+        mounts.push(RestoreMount { destination: m.destination.clone(), kind: m.r#type.clone(),
+            options: m.options.clone(), system_view: m.system_view() })
+    }
+    RestoreSpec { version: c.ociVersion.clone(), readonly: c.root.readonly,
+        propagation: c.linux.rootfsPropagation.clone(), mounts, masked: c.linux.maskedPaths.clone(),
+        protected: c.linux.readonlyPaths.clone(), devices: c.linux.devices.clone(), device_access: c.linux.device_access }
+}
+
+fn RestoreSpec.extended(s: RestoreSpec) -> bool {
+    s.version != "1.2.1" || !s.readonly || s.propagation != "private" || !s.masked.is_empty() ||
+        !s.protected.is_empty() || !s.devices.is_empty() || s.device_access != 255
+}
+
+fn validate_restore_spec(s: RestoreSpec, p: Process) fails { Error } {
+    ensure(s.version.starts_with("1.") && !has_nul(s.version) && valid_device_access(s.device_access), "invalid checkpoint OCI spec")?
+    let c = Config { ociVersion: s.version.clone(), process: p.clone(), root: Root { path: "/", readonly: s.readonly },
+        linux: Platform { rootfsPropagation: s.propagation.clone(), device_access: s.device_access,
+            devices: s.devices.clone(), maskedPaths: s.masked.clone(), readonlyPaths: s.protected.clone() } }
+    validate_platform(c.linux)?
+    for saved in s.mounts {
+        // Only for the pure argument validator. Never open a source
+        // from the checkpoint or use this Config to mount anything.
+        let source = if saved.system_view { "bvisor-sysfs" } else { "/input" }
+        let m = Mount { destination: saved.destination.clone(), r#type: saved.kind.clone(),
+            options: saved.options.clone(), source }
+        ensure(m.system_view() == saved.system_view, "invalid checkpoint system mount")?
+        validate_mount(m)?
+        c.mounts.push(m)
+    }
+    validate_device_layout(c)?
+    validate_device_mount(c)?
+}
+
+priv fn same_command(original: Vec<str>, current: Vec<str>) -> bool {
+    if original.len() != current.len() || original.is_empty() { return false }
+    if original[0] != current[0] {
+        let a = original[0].split("/")
+        let b = current[0].split("/")
+        let name = a[a.len() - 1]
+        if name.is_empty() || name != b[b.len() - 1] { return false }
+    }
+    for i in 1..original.len() { if original[i] != current[i] { return false } }
+    true
+}
+
+// A restored address space retains argv and environ. The new bundle
+// supplies the reported spec environment and launch-time OOM adjustment.
+// Validation modes never relax the security policy or process ABI.
+fn check_restore_spec(o: Options, image: ProcessImage, c: Config)
+    needs { Linux, std.sys.Clock } fails { Error } {
+    let process = image.process.clone()
+    process.env = c.process.env.clone()
+    process.oomScoreAdj = c.process.oomScoreAdj
+    process.args = c.process.args.clone()
+    ensure(std.json.encode(process) == std.json.encode(c.process), "process configuration differs from checkpoint")?
+    let changed = !same_command(image.process.args, c.process.args)
+    if image.restore_spec is .Some(saved) {
+        let launch = restore_spec(c)
+        if launch.version != saved.version { changed = true }
+        launch.version = saved.version.clone()
+        ensure(std.json.encode(launch) == std.json.encode(saved), "filesystem or device policy differs from checkpoint")?
+    }
+    if !changed || o.restore_validation == "ignore" { return }
+    let message = "OCI version or process arguments differ from checkpoint"
+    ensure(o.restore_validation == "warning", message)?
+    // The values themselves may contain credentials.
+    cli_warning(o, message)
+}
+
+test "restore accepts relocated executables with exactly the original arguments" {
+    assert same_command(["server", "-a"], ["/bin/server", "-a"])
+    assert !same_command(["server"], ["/bin/server", "-a"])
+    assert !same_command(["/sbin/server", "x"], ["server", "y"])
+    assert !same_command(["server"], ["/bin/client"])
+    assert !same_command([], [])
+}
+
+test "checkpoint mount policy excludes host sources and distinguishes synthetic sysfs" {
+    let c = parse_config(spec(["/bin/sh"], "/"))?
+    c.mounts.push(Mount { r#type: "bind", destination: "/data", source: "/host/input", options: ["ro"] })
+    let saved = restore_spec(c)
+    validate_restore_spec(saved, c.process)?
+    assert !saved.extended()
+    assert !std.json.encode(saved).contains("/host/input")
+    c.mounts[5].source = "/other/input"
+    assert std.json.encode(saved) == std.json.encode(restore_spec(c))
+    c.mounts[3].source = "tmpfs"
+    assert std.json.encode(saved) != std.json.encode(restore_spec(c))
+    saved.masked.push("/")
+    assert (try validate_restore_spec(saved, c.process)).is_err()
+}
