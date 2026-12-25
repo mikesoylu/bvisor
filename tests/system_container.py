@@ -5,9 +5,11 @@ No host Docker socket, root or Internet access is required to run the tests.
 """
 
 import argparse
+import array
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
 import time
@@ -34,12 +36,34 @@ def check_identity(pid, name, guest_pid):
     for thread in (proc / "task").iterdir():
         try:
             fields = dict(line.split(":", 1) for line in (thread / "status").read_text().splitlines())
-        except ProcessLookupError:
-            continue
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             continue
         for key in ("CapBnd", "CapEff", "CapPrm", "CapInh", "CapAmb"):
             assert int(fields[key], 16) & ~0x2405FB == 0, (thread, key, fields[key])
+
+
+def check_helpers(pid):
+    # The helpers are siblings of PID 1. Read their real credentials
+    # from the host and make sure each has only its assigned rights.
+    parent = next(line.split()[1] for line in Path(f"/proc/{pid}/status").read_text().splitlines()
+                  if line.startswith("PPid:"))
+    expected = {"rb-route": 0x1000, "rb-sysctl": 0x201000,
+                "rb-fsctx": 0x200000, "rb-mntattr": 0x240000}
+    children = Path(f"/proc/{parent}/task/{parent}/children").read_text().split()
+    for child in children:
+        try:
+            lines = Path(f"/proc/{child}/status").read_text().splitlines()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        fields = dict(line.split(":", 1) for line in lines)
+        name = fields["Name"].strip()
+        if name in expected:
+            rights = expected.pop(name)
+            assert int(fields["CapEff"], 16) == int(fields["CapPrm"], 16) == rights
+            assert all(int(fields[key], 16) == 0 for key in ("CapInh", "CapAmb", "CapBnd"))
+            assert fields["NoNewPrivs"].strip() == "1" and fields["Seccomp"].strip() == "2"
+            assert set(map(int, fields["Uid"].split())) == {os.getuid()}
+    assert not expected, expected
 
 
 def wait_removed(leaf):
@@ -72,7 +96,7 @@ def exercise(binary, rootfs, base, online):
     log = base / "boot.log"
     try:
         with log.open("w") as output:
-            run(*system, "--strace", "--strace-syscalls=fsopen,fsconfig",
+            run(*system, "--strace", "--strace-syscalls=fsopen,fsconfig,mount_setattr",
                 "run", "--detach", "--bundle", bundle, name, stderr=output)
         shell('timeout 30 sh -c "until test -S /run/systemd/private; do sleep 0.1; done"')
         assert guest("systemctl", "is-system-running", "--wait") == "running"
@@ -100,20 +124,57 @@ def exercise(binary, rootfs, base, online):
             touch /etc/bvisor-private-change
         """)
         assert not (rootfs / "etc/bvisor-private-change").exists()
-        shell("""
-            mkdir /tmp/system-tmp
-            mount -t tmpfs -o nosuid,nodev,mode=0700,size=1m tmpfs /tmp/system-tmp
-            mountpoint /tmp/system-tmp
-            test "$(stat -c %a /tmp/system-tmp)" = 700
-            touch /tmp/system-tmp/inside
-            umount /tmp/system-tmp
-            test ! -e /tmp/system-tmp/inside
-        """)
+        # SCM_RIGHTS accounts queued descriptors across this host UID.
+        # Keep an unrelated transfer outstanding while the worker sends
+        # a mount context back to the supervisor.
+        sender, receiver = socket.socketpair()
+        with sender, receiver, open(os.devnull, "rb") as null:
+            rights = array.array("i", [null.fileno()] * 6)
+            sender.sendmsg([b"x"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)])
+            guest("perl", "-e", r"""
+                # Linux amd64, using Debian's perl-base for the raw syscall ABI.
+                use strict;
+                sub call {
+                    my ($nr, @args) = @_;
+                    my $ret = syscall($nr, @args);
+                    die "syscall $nr failed: $!\n" if $ret < 0;
+                    return $ret;
+                }
+                sub deny {
+                    my ($nr, @args) = @_;
+                    die "unexpected success for syscall $nr\n" if syscall($nr, @args) >= 0;
+                }
+                call(272, 0x20000); # private mount namespace
+                deny(430, "sysfs", 1);
+                my $fs = call(430, "tmpfs", 1);
+                deny(431, $fs, 5, "fd", 0, 1);
+                deny(431, $fs, 1, "size", "-1", 0);
+                call(431, $fs, 1, "mode", "0700", 0);
+                call(431, $fs, 1, "size", "128k", 0);
+                call(431, $fs, 6, 0, 0, 0);
+                my $tree = call(432, $fs, 1, 6);
+                my $path = "/tmp/mount-probe";
+                mkdir($path, 0700) or die $!;
+                call(429, $tree, "", -100, $path, 4);
+                open(my $f, ">", "$path/probe") or die $!;
+                close $f;
+                call(442, $tree, "", 0x9000, pack("Q<4", 8, 0, 0, 0), 32);
+                deny(442, $tree, "", 0x1000, pack("Q<4", 0, 8, 0, 0), 32);
+                deny(442, $tree, "", 0x1000, pack("Q<4", 0x100000, 0, 0, 0), 32);
+                call(442, -100, $path, 0x100, pack("Q<4", 1, 0, 0, 0), 32);
+                die "expected a read-only mount" if open($f, ">", "$path/block") || $! != 30;
+                call(166, $path, 2);
+                die "stale mount" if -f "$path/probe";
+                rmdir($path) or die $!;
+            """)
         trace = log.read_text()
-        assert "name=fsopen" in trace and "name=fsconfig" in trace, trace
+        for operation in ("fsopen", "fsconfig", "mount_setattr"):
+            assert f"name={operation}" in trace, trace
+        print("Private tmpfs, mount attributes and rejected configurations passed.")
         state = json.loads(run(*cmd, "state", name))
         pid = state["pid"]
         check_identity(pid, "systemd", 1)
+        check_helpers(pid)
         group = Path("/sys/fs/cgroup" + Path(f"/proc/{pid}/cgroup").read_text().strip().split("::")[1])
         assert group.parts[-2:] == ("system", "init.scope")
         leaf = group.parent.parent
@@ -124,6 +185,17 @@ def exercise(binary, rootfs, base, online):
         pids = (docker / "cgroup.procs").read_text().split()
         host_daemon = next(p for p in pids if Path(f"/proc/{p}/comm").read_text().strip() == "dockerd")
         check_identity(host_daemon, "dockerd", daemon_pid)
+        guest("perl", "-e", r"""
+            use strict;
+            my $header = pack("L<2", 0x20080522, 0);
+            for my $bit (12, 13, 27, 29, 31) {
+                my $set = pack("L<6", 1 << $bit, 1 << $bit, 0, 0, 0, 0);
+                die "capset $bit should fail with EPERM" if syscall(126, $header, $set) >= 0 || $! != 1;
+            }
+            open(my $fd, ">", "/proc/sys/net/ipv4/ip_forward") or die $!;
+            die $! if syscall(157, 24, 21, 0, 0, 0) < 0; # drop SYS_ADMIN from bounding set
+            die "stale write grant" if defined(syswrite($fd, "0")) || $! != 1;
+        """)
         shell("""
             test "$(cat /proc/sys/net/ipv4/ip_forward)" = 1
             # Dropping SYS_ADMIN must also disable virtual network controls.
