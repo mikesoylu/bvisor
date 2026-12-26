@@ -98,7 +98,7 @@ def check_helpers(pid):
                 "rb-mntattr": 0x240000, "rb-move": 0x240000,
                 "rb-umount": 0x240000, "rb-pivot": 0x240000, "rb-mntview": 0x240000}
     children = Path(f"/proc/{parent}/task/{parent}/children").read_text().split()
-    pivot = None
+    workers = {}
     for child in children:
         try:
             lines = Path(f"/proc/{child}/status").read_text().splitlines()
@@ -108,20 +108,20 @@ def check_helpers(pid):
         name = fields["Name"].strip()
         if name in expected:
             rights = expected.pop(name)
-            if name == "rb-pivot":
-                pivot = int(child)
+            if name in ("rb-pivot", "rb-umount"):
+                workers[name] = int(child)
             assert int(fields["CapEff"], 16) == int(fields["CapPrm"], 16) == rights
             assert all(int(fields[key], 16) == 0 for key in ("CapInh", "CapAmb", "CapBnd"))
             assert fields["NoNewPrivs"].strip() == "1" and fields["Seccomp"].strip() == "2"
             assert set(map(int, fields["Uid"].split())) == {os.getuid()}
     assert not expected, expected
-    return int(parent), pivot
+    return int(parent), workers
 
 
-def check_interrupted_pivot(cmd, name, log, parent, worker):
-    # Hold only this sandbox's pivot worker. A timer expires in the
-    # caller while its operation is pending. A restart would try to
-    # pivot a second time after the first request had changed root.
+def check_interrupted_mount(cmd, name, log, parent, worker_name, worker):
+    # Delay only this sandbox's worker. A timer expires while the
+    # operation is pending. Never replay a committed mount operation.
+    operation = "pivot_root" if worker_name == "rb-pivot" else "umount2"
     program = r"""
         use strict;
         use POSIX;
@@ -129,29 +129,38 @@ def check_interrupted_pivot(cmd, name, log, parent, worker):
             my ($nr, @args) = @_;
             die "call $nr: $!" if syscall($nr, @args) < 0;
         }
-        my $base = "/tmp/timed-pivot";
+        my $base = "/tmp/timed-$ARGV[0]";
         mkdir($base) or die $!;
         call(272, 0x20000);
         call(165, "tmpfs", $base, "tmpfs", 6, "size=32k");
         chdir($base) or die $!;
         mkdir("old") or die $!;
+        if ($ARGV[0] eq "umount2") {
+            call(155, ".", "old");
+            chdir("/old") or die "old: $!";
+        }
         my $seen = 0;
         my $action = POSIX::SigAction->new(sub { $seen++ }, POSIX::SigSet->new(), POSIX::SA_RESTART());
         POSIX::sigaction(POSIX::SIGALRM(), $action) or die $!;
         call(38, 0, pack("q4", 0, 0, 0, 45000), 0);
-        call(155, ".", "old");
-        die "pivot" unless $seen == 1 && ! -d "/etc" && -d "/old/etc";
+        if ($ARGV[0] eq "umount2") {
+            call(166, ".", 2);
+            die "detach" unless $seen == 1 && ! -d "/old/etc";
+        } else {
+            call(155, ".", "old");
+            die "pivot" unless $seen == 1 && ! -d "/etc" && -d "/old/etc";
+        }
     """
-    count = log.read_text().count("name=pivot_root")
+    count = log.read_text().count(f"name={operation}")
     fd = os.pidfd_open(worker)
     try:
         status = Path(f"/proc/{worker}/status").read_text().splitlines()
-        assert f"PPid:\t{parent}" in status and "Name:\trb-pivot" in status
+        assert f"PPid:\t{parent}" in status and f"Name:\t{worker_name}" in status
         signal.pidfd_send_signal(fd, signal.SIGSTOP)
         try:
-            proc = subprocess.Popen([*cmd, "exec", name, "perl", "-e", program], stdin=subprocess.DEVNULL)
+            proc = subprocess.Popen([*cmd, "exec", name, "perl", "-e", program, operation], stdin=subprocess.DEVNULL)
             for _ in range(500):
-                if log.read_text().count("name=pivot_root") > count or proc.poll() is not None:
+                if log.read_text().count(f"name={operation}") > count or proc.poll() is not None:
                     break
                 time.sleep(0.005)
             time.sleep(0.15)
@@ -165,7 +174,7 @@ def check_interrupted_pivot(cmd, name, log, parent, worker):
         if proc.poll() is None:
             proc.kill()
             proc.wait()
-    assert log.read_text().count("name=pivot_root") == count + 1
+    assert log.read_text().count(f"name={operation}") == count + 1
 
 
 def check_interactive_shell(guest, image):
@@ -356,7 +365,11 @@ def check_nested_devices(guest):
             die "write: $!" unless syswrite($dev, $reply) == length($reply);
             if ($op == 26) { open(my $ready, ">", "/ready") or die $!; close($ready) }
         }
-        die "lost device: $!";
+        die "unexpected FUSE disconnect: $!" unless $! == 19;
+        open(my $done, ">", "/detached") or die $!;
+        close($done);
+        # Keep PID 1 alive until the client finishes checking the result.
+        sleep 60;
     """
     for name, mode in (("fs1", "448"), ("fs2", "493")):
         guest("docker", "run", "-d", "--network=none", "--security-opt", "seccomp=unconfined",
@@ -425,6 +438,19 @@ def check_nested_devices(guest):
             die "wrong ring" unless syscall(250, 1, $label, 0, 0, 0) == int($ARGV[0]);
         """, serials[i], serials[1 - i])
     print("Private session keyrings and irreversible setup permission drops passed.")
+    guest("docker", "exec", "--user", "123:456", "fs1", "/bin/perl", "-e", r"""
+        my $target = "/tmp/view";
+        die "non-owner detach" unless syscall(166, $target, 2) < 0 && $! == 13;
+    """)
+    guest("docker", "exec", "fs1", "/bin/perl", "-e", r"""
+        my $wrong = "/tmp";
+        die "real unmount" unless syscall(166, $wrong, 2) < 0 && $! == 1;
+        my $target = "/tmp/view";
+        die "FUSE detach: $!" unless syscall(166, $target, 2) == 0;
+        die "repeated FUSE detach" unless syscall(166, $target, 2) < 0 && $! == 1;
+        for (1..100) { exit 0 if -e "/detached"; select(undef, undef, undef, 0.01) }
+        die "FUSE reader did not disconnect";
+    """)
     guest("docker", "rm", "-f", "fs1")
     assert guest("docker", "exec", "fs2", "/bin/busybox", "stat", "-c", "%a", "/tmp/view") == "755"
     guest("docker", "rm", "-f", "fs2")
@@ -1160,8 +1186,10 @@ def exercise(binary, rootfs, base, online):
         state = json.loads(run(*cmd, "state", name))
         pid = state["pid"]
         check_identity(pid, "systemd", 1)
-        parent, pivot = check_helpers(pid)
-        check_interrupted_pivot(cmd, name, log, parent, pivot)
+        parent, workers = check_helpers(pid)
+        for worker_name, worker in workers.items():
+            check_interrupted_mount(cmd, name, log, parent, worker_name, worker)
+        print("Interrupted pivot and lazy detach each committed once.")
         guest("perl", "-e", r"""
             use strict;
             my $admin = 1 << 21;
