@@ -453,7 +453,7 @@ priv fn simple_wait(s: Supervisor) -> bool {
     for q in s.kernel.aio { if !q.waiting.is_empty() || !q.polls.is_empty() { return false } }
     s.pending.is_empty() && s.exporter.fd < 0 && s.ports.bindings.is_empty() &&
         s.kernel.peer_waiting.is_empty() && s.kernel.pids.writers.is_empty() && s.kernel.fuse.peer < 0 && s.kernel.fuse.files.is_empty() &&
-        s.kernel.sems.sets.is_empty() && s.kernel.mount_handles.is_empty() &&
+        s.kernel.devices.parked.is_empty() && s.kernel.sems.sets.is_empty() && s.kernel.mount_handles.is_empty() &&
         s.kernel.routes.sockets.is_empty() && s.kernel.routes.waiting.is_empty() && s.kernel.routes.controls.is_empty() &&
         !s.tracer.more && s.tracer.reaped.is_empty()
 }
@@ -482,6 +482,7 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
     defer { finish_references(s.kernel.audit) }
     defer { release_trees(s.kernel.mount_handles) }
     defer { s.kernel.pids.flush(-2); s.kernel.pids.space.release(); s.kernel.pids.nested.release() }
+    defer { s.kernel.devices.release(s.kernel.fuse) }
     defer { s.kernel.shm.release(); s.kernel.system_ipc.release() }
     defer {
         s.kernel.mount_space.release()
@@ -492,8 +493,10 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
     defer { s.kernel.routes.actor.reset(); s.kernel.routes.space.release() }
     defer { s.kernel.system_names.release(); s.kernel.system_groups.release() }
     let fds = Vec.new<u64>()
+    let devices = Vec.new<(u64, u64)>()
     while true {
         fds.clear()
+        devices.clear()
         fds.push(watch(s.listener))
         for task in s.tasks { fds.push(watch(task.pidfd)) }
         let base = fds.len()
@@ -547,6 +550,10 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
         if s.tracer.signals >= 0 { fds.push(watch(s.tracer.signals)) }
         let fuse = fds.len()
         timeout = watch_guest_fuse(s.kernel.fuse, mut fds, timeout)
+        let parked = fds.len()
+        if !s.kernel.devices.parked.is_empty() {
+            timeout = watch_devices(s.kernel.devices, mut fds, mut devices, timeout)
+        }
         let routes = fds.len()
         if !s.kernel.routes.sockets.is_empty() || !s.kernel.routes.waiting.is_empty() || !s.kernel.routes.controls.is_empty() {
             timeout = watch_routes(s.kernel.routes, mut fds, timeout)
@@ -575,7 +582,10 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
         }
         expire_aio(mut s.kernel.aio)
         if !s.ports.bindings.is_empty() { s.ports.service(fds, ports) }
-        if fuse < routes { service_guest_fuse(mut s.kernel.fuse, fds, fuse) }
+        if fuse < parked && (s.kernel.fuse.peer >= 0 || !s.kernel.fuse.files.is_empty()) {
+            service_guest_fuse(mut s.kernel.fuse, fds, fuse)
+        }
+        if parked < routes { service_devices(mut s.kernel.devices, fds, devices) }
         if routes < trees { service_routes(mut s.kernel.routes, fds, routes) }
         if trees < count { reap_trees(mut s.kernel.mount_handles, fds, trees) }
         if !s.events.clients.is_empty() {
@@ -675,6 +685,7 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
                 forget_io_rings(mut s.kernel.io_rings, fd, s.kernel.completions)?
                 forget_routes(mut s.kernel.routes, fd)
                 forget_guest_fuse(mut s.kernel.fuse, fd)
+                forget_devices(mut s.kernel.devices, fd)
                 forget_peer_waits(mut s.kernel.peer_waiting, fd)
                 s.kernel.pids.flush(fd)
                 let _ = s.kernel.restricted.remove(fd)
@@ -867,7 +878,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     defer stop_broker(watchdog)
     let completions = start_completions(o.iouring)?
     defer stop_broker(completions)
-    let decoder = start_fuse_decoder(o.guest_fuse)?
+    let decoder = start_fuse_decoder(o.guest_fuse, o.system_guest)?
     defer stop_broker(decoder)
     kernel.completions = completions.channel
     kernel.launch = if o.backend.traced() { .Trace } else { .Observe }
@@ -944,7 +955,8 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     let inline_ids = o.backend is .Systrap && !o.shim_docker && !o.system_guest && !o.trace && o.coverage_fd < 0 &&
         o.startup_trace.is_none() && c.linux.seccomp.is_none() && Linux.prctl(21, 0, 0, 0, 0)? == 0
     let fuse_compat = o.guest_fuse && (o.fuse_compat || fuse_small_table(config.process, host_limits)?)
-    kernel.fuse = GuestFuse { enabled: o.guest_fuse, parser: decoder.channel, compat: fuse_compat,
+    kernel.fuse = GuestFuse { enabled: o.guest_fuse, parser: if o.system_guest { -1 } else { decoder.channel },
+        factory: if o.system_guest { decoder.channel } else { -1 }, compat: fuse_compat,
         uid: kernel.queues.uid, gid: kernel.queues.gid }
     let policy = FilterConfig { install_flags: filter.install_flags, images: kernel.image_device != 0,
         docker: o.shim_docker, system_guest: o.system_guest,

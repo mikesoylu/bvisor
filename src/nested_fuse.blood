@@ -1,0 +1,169 @@
+namespace bvisor
+
+// The supervisor is single threaded. Keep the selected device in the
+// ordinary dispatch slot. An idle namespace has no persistent state and
+// switching between two idle namespaces allocates nothing.
+struct FuseDomains {
+    current: u64 = 0
+    parked: Map<u64, GuestFuse> = Map.new<u64, GuestFuse>()
+}
+
+priv fn idle_device(d: GuestFuse) -> GuestFuse {
+    GuestFuse { enabled: d.enabled, factory: d.factory, compat: d.compat, uid: d.uid, gid: d.gid }
+}
+
+fn FuseDomains.select(mut domains: FuseDomains, mut d: GuestFuse, id: u64) {
+    if domains.current == id { return }
+    if d.parser >= 0 || domains.parked.contains(id) {
+        let next = domains.parked.remove(id) ?? idle_device(d)
+        let previous = std.mem.replace(mut d, next)
+        if previous.parser >= 0 { domains.parked.insert(domains.current, previous) }
+    }
+    domains.current = id
+}
+
+priv fn release_device(d: GuestFuse) needs { Linux } {
+    if d.peer >= 0 { let _ = Linux.shutdown(d.peer, 2) }
+    close(d.peer)
+    close(d.parser)
+    for file in d.files { close(file.peer) }
+}
+
+fn FuseDomains.retire(mut domains: FuseDomains, mut d: GuestFuse, id: u64) needs { Linux } {
+    if domains.current == id {
+        release_device(d)
+        d = idle_device(d)
+        // The controller may itself be parked. Do not select it until
+        // the next notification actually takes its device out of the map.
+    } else if domains.parked.remove(id) is .Some(device) { release_device(device) }
+}
+
+fn FuseDomains.release(domains: FuseDomains, d: GuestFuse) needs { Linux } {
+    if d.factory < 0 { return }
+    release_device(d)
+    for id in domains.parked.keys_view() {
+        if domains.parked.get_view(id) is .Some(device) { release_device(device) }
+    }
+}
+
+// Save the actual offsets. A ptrace exit can retire a device between the
+// poll and dispatch. No later device can assume the retired poll entries.
+fn watch_devices(domains: FuseDomains, mut fds: Vec<u64>, mut slots: Vec<(u64, u64)>, delay: i32)
+    -> i32 needs { std.sys.Clock } {
+    let timeout = delay
+    for id in domains.parked.keys_view() {
+        let .Some(d) = domains.parked.get_view(id) else { continue }
+        let start = fds.len()
+        timeout = watch_guest_fuse(d, mut fds, timeout)
+        if start < fds.len() { slots.push((id, start)) }
+    }
+    timeout
+}
+
+fn service_devices(mut domains: FuseDomains, fds: [u64], slots: Vec<(u64, u64)>) needs { Linux, std.sys.Clock } {
+    for entry in slots {
+        let .Some(d) = domains.parked.remove(entry.0) else { continue }
+        service_guest_fuse(mut d, fds, entry.1)
+        domains.parked.insert(entry.0, d)
+    }
+}
+
+fn forget_devices(mut domains: FuseDomains, fd: i32) needs { Linux } {
+    let keys = Vec.new<u64>()
+    for id in domains.parked.keys_view() { keys.push(id) }
+    for id in keys {
+        let .Some(d) = domains.parked.remove(id) else { continue }
+        forget_guest_fuse(mut d, fd)
+        domains.parked.insert(id, d)
+    }
+}
+
+// The factory is re-executed without supervisor memory. A child starts
+// with one private channel and stacks the regular decoder filter before
+// receiving any untrusted device. It can neither fork nor contact the
+// factory, and a malformed reply affects only this namespace.
+fn fuse_factory_loop() needs { Linux } fails { std.os.Errno } {
+    if Linux.signal(17, 1) == 0xffffffffffffffff { fail std.os.Errno { code: 5 } }
+    confine_worker(.FuseFactory)?
+    send(0, "+")?
+    while true {
+        let msg = receive_binary_fds(0, 1)?
+        defer close_all(msg.fds)
+        if msg.body.is_empty() { return }
+        if msg.body.view_of() != b"F" || msg.fds.len() != 1 || msg.fds[0] != 1 {
+            fail std.os.Errno { code: 22 }
+        }
+        let child = try { Linux.fork_peer(56, 17, 0, 0, 0, 0)?.to_i32() } catch {
+            std.os.Errno { code } => { context_reply(0 - code)?; continue },
+        }
+        if child == 0 {
+            try {
+                let _ = Linux.dup(1, 0)?
+                close(1)
+                let _ = Linux.prctl(1, 9, 0, 0, 0)?
+                serve_fuse_decoder()?
+            } catch { std.os.Errno { .. } => worker_exit(1) }
+            worker_exit(0)
+        }
+        context_reply(0)?
+    }
+}
+
+fn private_decoder(factory: i32) -> i32 needs { Linux } fails { std.os.Errno } {
+    let pair = socket_pair()?
+    errdefer close(pair.0)
+    defer close(pair.1)
+    let _ = Linux.fcntl(pair.0, 4, 0x800)?
+    send_binary_rights(factory, b"F", [pair.1])?
+    let _ = context_result(factory, false)?
+    let ack = std.bytes.Bytes.zeroed(1)
+    if !readable(pair.0, 1000) || Linux.recv(pair.0, mut ack.slice_mut(0, 1), 0x20)? != 1 || ack.byte(0) != 43 {
+        fail std.os.Errno { code: 5 }
+    }
+    pair.0
+}
+
+test "nested FUSE keeps mount names, cookies and decoders private across interleaved notifications" {
+    let domains = FuseDomains {}
+    let d = GuestFuse { enabled: true, factory: 8 }
+    domains.select(mut d, 31)
+    domains.select(mut d, 30)
+    assert domains.parked.is_empty() && d.parser == -1
+    d.parser = 9
+    d.cookie = 123
+    d.target = "/mnt"
+    domains.select(mut d, 31)
+    assert d.target.is_empty() && d.cookie == 0 && d.parser == -1 && d.factory == 8
+    d.parser = 10
+    d.cookie = 456
+    d.target = "/mnt"
+    domains.select(mut d, 0)
+    assert d.parser == -1 && d.target.is_empty() && domains.parked.len() == 2
+    domains.select(mut d, 30)
+    assert d.parser == 9 && d.target == "/mnt" && d.cookie == 123
+    domains.select(mut d, 31)
+    assert d.parser == 10 && d.target == "/mnt" && d.cookie == 456
+}
+
+test "only the clean FUSE factory may fork and assign a decoder channel" {
+    let factory = worker_policy(.FuseFactory)
+    let parser = worker_policy(.FuseDecoder)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [0u32, 1, 2, 16, 41, 42, 46, 53, 57, 59, 62, 101, 126, 165, 257, 272, 308, 310, 311, 317, 438] {
+        data.put_u32_le(0, nr)
+        assert evaluate(factory, data)? == EPERM
+    }
+    data.put_u32_le(0, 56)
+    for flags in [0u32, 17, 0x111, 0x411, 0x10000011] {
+        data.put_u32_le(16, flags)
+        assert (evaluate(factory, data)? == ALLOW) == (flags == 17)
+        assert evaluate(parser, data)? == EPERM
+    }
+    data.put_u32_le(0, 33)
+    for fd in 0..4 {
+        data.put_u32_le(16, fd.to_u32())
+        assert (evaluate(factory, data)? == ALLOW) == (fd == 1)
+        assert evaluate(parser, data)? == EPERM
+    }
+}

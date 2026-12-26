@@ -181,6 +181,52 @@ def check_interactive_shell(guest, image):
     assert "/dev/pts/" in result and "jobs-ok" in result and "can't" not in result, result
 
 
+def check_nested_devices(guest):
+    # Give both servers the exact same target. Docker's default filter
+    # denies mount before it reaches Blood, so this test uses the outer
+    # filter alone. Neither server has CAP_SYS_ADMIN.
+    server = r"""
+        alarm 60;
+        mkdir "/tmp";
+        my $target = "/tmp/view";
+        mkdir $target or die "mkdir: $!";
+        sysopen(my $dev, "/dev/fuse", 2) or die "open: $!";
+        my $opts = "fd=" . fileno($dev) . ",rootmode=40000,user_id=0,group_id=0";
+        my $kind = "fuse.test";
+        die "mount: $!" if syscall(165, 0, $target, $kind, 6, $opts) < 0;
+        while (sysread($dev, my $packet, 132096)) {
+            my ($len, $op, $id) = unpack("LLQ", $packet);
+            die "frame" unless $len == length($packet) && $id;
+            my $out;
+            if ($op == 26) {
+                die "incorrect pid" unless unpack("L", substr($packet, 32)) == 1;
+                $out = pack("LLLLSSLLSx34", 7, 31, 131072, 0x400021, 16, 12, 131072, 1, 32);
+            } elsif ($op == 3) {
+                $out = pack("x16QQx44LLx20", 1, 0, 040000 | $ARGV[0], 1);
+            } else { die "operation: $op" }
+            my $reply = pack("LlQ", length($out) + 16, 0, $id) . $out;
+            die "write: $!" unless syswrite($dev, $reply) == length($reply);
+            if ($op == 26) { open(my $ready, ">", "/ready") or die $!; close($ready) }
+        }
+        die "lost device: $!";
+    """
+    for name, mode in (("fs1", "448"), ("fs2", "493")):
+        guest("docker", "run", "-d", "--network=none", "--security-opt", "seccomp=unconfined",
+              "--name", name, "local:probe", "/bin/perl", "-e", server, mode)
+        try:
+            guest("docker", "exec", name, "/bin/sh", "-ec",
+                  "for i in 1 2 3 4 5; do test ! -f /ready || exit 0; /bin/busybox sleep 0.1; done; exit 1")
+        except subprocess.CalledProcessError:
+            guest("docker", "logs", name)
+            raise
+    for name, mode in (("fs1", "700"), ("fs2", "755"), ("fs1", "700")):
+        assert guest("docker", "exec", name, "/bin/busybox", "stat", "-c", "%a", "/tmp/view") == mode
+    guest("docker", "rm", "-f", "fs1")
+    assert guest("docker", "exec", "fs2", "/bin/busybox", "stat", "-c", "%a", "/tmp/view") == "755"
+    guest("docker", "rm", "-f", "fs2")
+    print("Concurrent private FUSE mounts and independent shutdown passed.")
+
+
 def check_peer_networks(guest):
     # Both peers have a live bridge endpoint. Check EACCES explicitly,
     # so an absent server, timeout or DNS failure cannot count as isolation.
@@ -1150,6 +1196,7 @@ def exercise(binary, rootfs, base, online):
             '
         """)
         check_peer_networks(guest)
+        check_nested_devices(guest)
         shell("""
             docker network rm extra
             docker run --rm --network none --user 123:456 local:probe /bin/sh -ec '
