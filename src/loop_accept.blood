@@ -23,7 +23,7 @@ priv fn accepted_stream(p: PendingStream, listener: UdpEndpoint, flags: u32) -> 
         let _ = Linux.set_sock_bytes(54, p.fd.to_i64(), 1, key.to_i64(), data, data.len().to_i64())?
     }
     if ip.setting(1, 10) != 0 { let _ = Linux.set_sock_int(54, p.fd.to_i64(), 1, 10, [1], 4)? }
-    LoopStream { ip, child: true, peer_cookie: p.sender }
+    LoopStream { ip, child: true, shared_port: listener.reuse_port, peer_cookie: p.sender }
 }
 
 priv fn LoopStreams.accept_one(mut t: LoopStreams, index: u64, fd: i32, r: Request)
@@ -34,7 +34,12 @@ priv fn LoopStreams.accept_one(mut t: LoopStreams, index: u64, fd: i32, r: Reque
     if t.sockets[index].pending.is_empty() { fail std.os.Errno { code: 11 } }
     let client = t.sockets[index].pending[0].fd
     let child = accepted_stream(t.sockets[index].pending[0], t.sockets[index].ip, flags)?
-    if t.by_cookie.lookup(child.peer_cookie) is .Some(peer) { child.received = t.sockets[peer].sent }
+    if t.by_cookie.lookup(child.peer_cookie) is .Some(peer) {
+        child.received = t.sockets[peer].sent
+        if t.sockets[index].controls.contains(7) || t.sockets[peer].controls.contains(8) {
+            stream_window(client, child.ip.sndbuf, t.sockets[peer].ip.rcvbuf)?
+        }
+    }
     if r.b != 0 {
         let name = r
         name.nr = 52
@@ -51,7 +56,7 @@ priv fn LoopStreams.accept_one(mut t: LoopStreams, index: u64, fd: i32, r: Reque
     // An accepted descriptor starts connected. Linux can move bytes
     // between the queues directly on ordinary low slots. All endpoint
     // controls remain mediated by cookie, including after a duplicate.
-    r.install_file(client, flags)?
+    child.slot = r.place_file(client, flags)?
     let _ = t.sockets[index].pending.remove(0) ?? { return }
     close(client)
     t.queued = t.queued - 1
@@ -74,7 +79,7 @@ fn UdpDomain.accept_stream(mut d: UdpDomain, index: u64, fd: i32, r: Request)
 }
 
 fn LoopStreams.watches(t: LoopStreams) -> bool {
-    t.watched != 0 || !t.waiting.is_empty()
+    t.watched != 0 || !t.waiting.is_empty() || !t.forwards.is_empty() || !t.readers.is_empty()
 }
 
 fn LoopStreams.watch(t: LoopStreams, mut fds: Vec<u64>, timeout: i32) -> i32 needs { std.sys.Clock } {
@@ -83,9 +88,15 @@ fn LoopStreams.watch(t: LoopStreams, mut fds: Vec<u64>, timeout: i32) -> i32 nee
         if s.relay.status >= 0 { fds.push(s.relay.status.to_u64() | (1u64 << 32)) }
         else if s.ip.writer >= 0 { fds.push(s.ip.writer.to_u64()) }
     }
-    if t.waiting.is_empty() { return timeout }
+    for f in t.forwards {
+        let pair = f.stream.watchers()
+        fds.push(pair.0)
+        fds.push(pair.1)
+    }
+    let delay = t.watch_readers(mut fds, timeout)
+    if t.waiting.is_empty() { return delay }
     let now = std.sys.Clock.now()
-    let limit = if timeout < 0 { 100i32 } else { std.num.min(timeout, 100i32) }
+    let limit = if delay < 0 { 100i32 } else { std.num.min(delay, 100i32) }
     for w in t.waiting {
         let index = t.by_cookie.lookup(w.cookie) ?? { return 0 }
         if !t.sockets[index].pending.is_empty() { return 0 }
@@ -112,6 +123,8 @@ fn LoopStreams.service(mut t: LoopStreams, fds: Vec<u64>, offset: u64) needs { L
     if !t.watches() { return }
     let index = t.sockets.len()
     let pos = offset + t.watched
+    if !t.readers.is_empty() { t.service_readers(fds, pos + 2*t.forwards.len()) }
+    if !t.forwards.is_empty() { t.service_forwards(fds, pos) }
     while index > 0 {
         index = index - 1
         if t.sockets[index].ip.writer < 0 { continue }
@@ -132,6 +145,7 @@ fn LoopStreams.service(mut t: LoopStreams, fds: Vec<u64>, offset: u64) needs { L
 }
 
 fn LoopStreams.forget(mut t: LoopStreams, fd: i32) needs { Linux } {
+    t.forget_readers(fd)
     for s in mut t.sockets {
         if s.relay.request is .Some(r) && r.fd == fd { s.relay.request = .None }
     }

@@ -146,6 +146,29 @@ def observe_guest():
     if isinstance(pidfd, int):
         seen["pidfd after reap"] = [bool(select.select([pidfd], [], [], 0)[0]), call(424, pidfd, 0, 0, 0)]
         os.close(pidfd)
+    # Keep the raw timer ID opaque. The libc ABI can also return a
+    # pointer, and runtimes need not choose the same starting ID.
+    event = (c.c_int * 16)()
+    event[3] = 1  # SIGEV_NONE
+    timer = c.c_int(-1)
+    old = (c.c_long * 4)()
+    spec = (c.c_long * 4)(0, 29, 60, 0)
+    created = call(222, 1, event, c.byref(timer))
+    seen["silent timer create"] = created
+    if not created:
+        seen["silent timer initial"] = call(224, timer, old) or old[:]
+        seen["silent timer arm"] = call(223, timer, 0, spec, old) or old[:]
+        seen["silent timer deadline"] = call(224, timer, old) or [
+            old[0], old[1], 45 <= old[2] <= 60, 0 <= old[3] < 10**9]
+        seen["silent timer overrun"] = call(225, timer)
+        seen["silent timer fault"] = call(224, timer, 0)
+        seen["silent timer disarm"] = call(223, timer, 0, (c.c_long * 4)(), 0)
+        seen["silent timer disarmed state"] = call(224, timer, old) or [
+            old[0], old[1], bool(old[2] or old[3])]
+        seen["silent timer rearm old value"] = call(223, timer, 0, spec, old) or [
+            old[0], old[1], bool(old[2] or old[3])]
+        seen["silent timer delete"] = call(226, timer)
+        seen["silent timer retired"] = [call(224, timer, old), call(225, timer), call(226, timer)]
     print(json.dumps(seen, sort_keys=True))
 
 

@@ -1,0 +1,88 @@
+namespace bvisor
+
+const TEMPORARY_FILE: u32 = 0x410000 // O_TMPFILE, including O_DIRECTORY
+const DIRECTORY_READ: u32 = 0x30000 // O_DIRECTORY | O_NOFOLLOW
+
+fn temporary_flags(flags: u64) -> bool {
+    let allowed = CHANGE_REOPEN | TEMPORARY_FILE | 0x20080
+    flags == (flags & allowed.to_u64()) && (flags & TEMPORARY_FILE.to_u64()) == TEMPORARY_FILE.to_u64() &&
+        ((flags & 3) == 1 || (flags & 3) == 2)
+}
+
+// These two operations require the directory itself. Reopening a proc
+// link cannot preserve O_NOFOLLOW. No user pathname is sent to the
+// worker after lookup. Both operations use its checked slot 2 and ".".
+fn directory_open(mut v: ApplicationVfs, domain: SyncDomain, r: Request, name: [u8],
+    bits: u32, mode: u32, resolve: u64) needs { Linux } fails { std.os.Errno } {
+    if !v.can_change() || (resolve & 32) != 0 { r.direct(); return }
+    if name.len() == 0 { fail std.os.Errno { code: 2 } }
+    let slot = if r.nr == 2 { CHANGE_CWD } else { r.a & 0xffffffff }
+    let pin = v.pin(r, name, slot, (bits & 0x20000) != 0, resolve)?
+    if pin < 0 { r.direct(); return }
+    defer close(pin)
+    let st = stat_words(pin)?
+    if (st[3] & 0xf000) != 0x4000 || (Linux.fcntl(pin, 3, 0)? & O_PATH) == 0 { r.direct(); return }
+    let magic = fs_type(pin)?
+    if kernel_filesystem(magic) { r.direct(); return }
+    let mask = 0u32
+    let temp = (bits & TEMPORARY_FILE) == TEMPORARY_FILE
+    if temp {
+        if !private_memory_file(domain, pin, st, magic) { r.direct(); return }
+        mask = v.masks.creation(r)?
+    }
+    let packet = change_packet(if temp { 257u32 } else { 2u32 }, mask, bits, mode, b"")
+    if !r.valid() { return }
+    let fd = try { application_exchange(v.worker, packet, [pin])? } catch {
+        // A lookup of "." can additionally require search permission.
+        // Preserve caller semantics for a readable, unsearchable directory.
+        std.os.Errno { code: 13 } if !temp => { r.direct(); return },
+        _ => ?,
+    }
+    let kept = false
+    defer { if !kept { close(fd) } }
+    let opened = stat_words(fd)?
+    let flags = Linux.fcntl(fd, 3, 0)?.to_u32()
+    let verify = 0x630c03u32
+    if st[0] != opened[0] || (flags & verify) != (bits & verify) {
+        fail std.os.Errno { code: 5 }
+    }
+    if temp {
+        if opened[2] != 0 || (opened[3] & 0xf000) != 0x8000 || opened[6] != 0 {
+            fail std.os.Errno { code: 5 }
+        }
+    } else if opened[1] != st[1] || (opened[3] & 0xf000) != 0x4000 {
+        fail std.os.Errno { code: 5 }
+    }
+    kept = v.tables.publish(r, fd, bits)?
+    if temp { v.changes = v.changes + 1 } else { v.opens = v.opens + 1 }
+    v.directory_opens = v.directory_opens + 1
+}
+
+fn worker_directory_open(op: u32, flags: u32, mask: u32, mode: u32) -> i32
+    needs { Linux } fails { std.os.Errno } {
+    let temp = op == 257
+    if temp {
+        if !temporary_flags(flags.to_u64()) { fail std.os.Errno { code: 22 } }
+    } else if op != 2 || mask != 0 || mode != 0 || !broker_flags(flags.to_u64()) ||
+        (flags & DIRECTORY_READ) != DIRECTORY_READ { fail std.os.Errno { code: 22 } }
+    if (stat_words(2)?[3] & 0xf000) != 0x4000 {
+        fail std.os.Errno { code: 20 }
+    }
+    let magic = fs_type(2)?
+    if kernel_filesystem(magic) || (temp && magic != 0x01021994) { fail std.os.Errno { code: 13 } }
+    let how = [flags.to_u64() | 0x80000, mode.to_u64(), 0xf]
+    Linux.anchored(437, 2, b".\0", how, 24)?.to_i32()
+}
+
+test "unnamed files require a writable temporary open without a supplied leaf" {
+    for flags in [0x410001u64, 0x410082, 0x490002, 0x430802] {
+        assert temporary_flags(flags)
+        let data = std.bytes.Bytes.zeroed(24)
+        data.put_u64_le(0, flags)
+        data.put_u64_le(8, 384)
+        assert application_write_how(data)
+    }
+    for flags in [0u64, 2, 0x10002, 0x400002, 0x410000, 0x410003, 0x410042, 0x610002, 0x100410002] {
+        assert !temporary_flags(flags)
+    }
+}

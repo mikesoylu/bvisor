@@ -1,0 +1,156 @@
+namespace bvisor
+
+// Keep the image independent of the local stream implementation. Peers
+// have to match by live socket cookie in addition to the portable TCP
+// tuple. A forwarding client or an unmatched external endpoint cannot
+// become a newly connected local peer when this image is restored.
+priv fn LoopStreams.saved_index(t: LoopStreams, inode: u64) -> u64 fails { Error } {
+    for i in 0..t.sockets.len() {
+        if t.sockets[i].ip.inode == inode { return i }
+    }
+    fail Error { message: "missing private TCP endpoint" }
+}
+
+fn validate_virtual_pairs(entries: Vec<FileImage>, pairs: Vec<TcpPair>, t: LoopStreams)
+    needs { Linux } fails { Error, std.os.Errno } {
+    for pair in pairs {
+        let c = t.saved_index(entries[pair.client].inode)?
+        let s = t.saved_index(entries[pair.server].inode)?
+        let source = t.sockets[c].ip.cookie
+        let peer = t.sockets[c].peer_cookie
+        if pair.waiting {
+            ensure(t.sockets[s].listening && t.sockets[s].pending.len() == 1,
+                "missing private TCP accept queue")?
+            let pending = t.sockets[s].pending[0]
+            ensure(pending.sender == source && route_cookie(pending.fd)? == peer &&
+                tcp_inq(pending.fd)? == 0, "TCP accept queue has data or changed peer")?
+        } else {
+            ensure(t.sockets[s].ip.cookie == peer && t.sockets[s].peer_cookie == source,
+                "private TCP peer changed")?
+        }
+    }
+}
+
+priv fn private_fin(local: u32, remote: u32, events: u64) -> u8 fails { Error } {
+    ensure((local & remote & 2) == 0, "both TCP peers sent a FIN")?
+    // The underlying stream propagates SHUT_RD to its peer's write
+    // side. TCP only propagates a FIN. Confirm the queue's exact state
+    // before projecting these bits to the portable TCP representation.
+    let read = (local & 1) != 0 || (remote & 2) != 0
+    let write = (local & 2) != 0 || (remote & 1) != 0
+    let expected = if !read { 0u64 } else if write { 0x2010u64 } else { 0x2000u64 }
+    ensure(events == expected, "TCP readiness changed or contains urgent data")?
+    if (remote & 2) != 0 { return 2 }
+    (if (local & 2) != 0 { 1u8 } else { 0u8 }) | (if (local & 1) != 0 { 4u8 } else { 0u8 })
+}
+
+priv fn saved_fin(s: LoopStream, t: LoopStreams, fd: i32) -> u8 needs { Linux } fails { Error, std.os.Errno } {
+    let remote = if t.by_cookie.lookup(s.peer_cookie) is .Some(other) { t.sockets[other].ip.closed } else { 0u32 }
+    let row = [fd.to_u64() | (0x2002u64 << 32)]
+    let _ = Linux.poll(mut row, 1, 0)?
+    private_fin(s.ip.closed, remote, row[0] >> 48)?
+}
+
+fn check_virtual_stream(t: LoopStreams, f: FileImage, fd: i32) needs { Linux } fails { Error, std.os.Errno } {
+    let index = t.by_cookie.lookup(route_cookie(fd)?) ?? { fail Error { message: "missing TCP stream" } }
+    let net = f.inet ?? { fail Error { message: "missing TCP connection" } }
+    ensure(t.sockets[index].ip.inode == f.inode && saved_fin(t.sockets[index], t, fd)? == net.fin,
+        "private TCP stream changed during checkpoint")?
+}
+
+priv fn saved_tcp_ip(ep: UdpEndpoint, v6: bool) -> TcpIp {
+    let level = if v6 { 41u32 } else { 0u32 }
+    let hops = ep.setting(level, if v6 { 16 } else { 2 })
+    let discovery = ep.setting(level, if v6 { 23 } else { 10 })
+    let defaults = if v6 { 64u32 } else { ep.default_ttl }
+    TcpIp {
+        hops: if hops == defaults { .None } else { .Some(hops.to_u8()) },
+        traffic: ep.setting(level, if v6 { 67 } else { 1 }).to_u8(),
+        info: ep.setting(level, if v6 { 49 } else { 8 }) != 0,
+        receive_hops: ep.setting(level, if v6 { 51 } else { 12 }) != 0,
+        receive_class: ep.setting(level, if v6 { 66 } else { 13 }) != 0,
+        discovery: if discovery == 1 { .None } else { .Some(discovery.to_u8()) },
+    }
+}
+
+priv fn saved_tcp_setting(s: LoopStream, t: LoopStreams, key: u32) -> u32 {
+    let value = s.option(key)
+    if t.defaults.lookup((6u64 << 32) | key.to_u64()) == .Some(value) { 0 } else { value }
+}
+
+priv fn saved_tcp_tuning(s: LoopStream, t: LoopStreams, fd: i32) -> InetTuning needs { Linux }
+    fails { Error, std.os.Errno } {
+    let lowat = socket_scalar(fd, 18)?
+    let linger = socket_linger(fd)?
+    let result = InetTuning {
+        receive_us: socket_time_us(fd, 20)?, send_us: socket_time_us(fd, 21)?,
+        receive_lowat: if lowat == 1 { 0 } else { lowat },
+        linger: linger.0, linger_seconds: linger.1, ip4: saved_tcp_ip(s.ip, false),
+        keep_idle: saved_tcp_setting(s, t, 4).to_u16(), keep_interval: saved_tcp_setting(s, t, 5).to_u16(),
+        keep_count: saved_tcp_setting(s, t, 6).to_u8(), syn_count: saved_tcp_setting(s, t, 7).to_u8(),
+        fin_seconds: saved_tcp_setting(s, t, 8).to_i32(), defer_seconds: s.option(9),
+        user_ms: s.option(18), window_clamp: s.option(10), cork: s.option(3) != 0,
+        inq: s.option(36) != 0, notsent_lowat: s.option(25), oob_inline: s.ip.setting(1, 10) != 0,
+        loopback_device: s.ip.setting(1, 25) != 0,
+    }
+    if s.ip.family == 10 { result.ip6 = saved_tcp_ip(s.ip, true) }
+    if s.ip.connected { result.peek_offset = socket_scalar(fd, 42)?.to_i32() }
+    else {
+        result.max_segment = (s.ip.options.lookup((6u64 << 32) | 2) ?? 0).to_u16()
+        result.delayed_acks = s.option(12) == 0
+    }
+    let algorithm = t.defaults.lookup((6u64 << 32) | 13) ?? TCP_RENO.to_u32()
+    if s.option(13) != algorithm {
+        ensure(s.option(13) == TCP_RENO.to_u32(), "TCP congestion control cannot be restored")?
+        result.reno = true
+    }
+    result
+}
+
+priv fn saved_private_tcp(s: LoopStream, t: LoopStreams, fd: i32) -> SavedInet needs { Linux }
+    fails { Error, std.os.Errno } {
+    let v6 = s.ip.family == 10
+    let local = if s.ip.connected { s.ip.source(s.ip.peer) } else { s.ip.local }
+    ensure(local.same_ip(udp_any(s.ip.family)) || local.saved_loopback(v6), "unsupported private TCP binding")?
+    ensure(!s.ip.connected || (s.ip.peer.port != 0 && s.ip.peer.saved_loopback(v6)), "unsupported private TCP peer")?
+    ensure(s.ip.error == 0 && s.relay.status < 0 && s.pending.len() <= 1 && s.ip.setting(1, 16) == 0 &&
+        s.ip.setting(0, 11) == 0 && s.ip.setting(41, 25) == 0, "unsupported private TCP state")?
+    let net = SavedInet {
+        ipv6: v6, tcp: true, wildcard: local.wild(), idle: !s.ip.connected && !s.listening,
+        pending: !s.pending.is_empty(), backlog: s.backlog.to_u32(), port: local.port,
+        peer_port: if s.ip.connected { s.ip.peer.port } else { 0 },
+        reuse: s.ip.reuse, reuse_port: s.ip.reuse_port, keepalive: socket_scalar(fd, 9)? != 0,
+        nodelay: s.option(1) != 0, v6only: s.ip.v6only, tuning: saved_tcp_tuning(s, t, fd)?,
+    }
+    if s.ip.connected { net.fin = saved_fin(s, t, fd)? }
+    if s.ip.connected || t.defaults.lookup((1u64 << 32) | 7) != .Some(s.ip.sndbuf) { net.sndbuf = s.ip.sndbuf }
+    if s.ip.connected || t.defaults.lookup((1u64 << 32) | 8) != .Some(s.ip.rcvbuf) { net.rcvbuf = s.ip.rcvbuf }
+    if net.pending && net.tuning.loopback_device {
+        net.late_loopback = (s.pending[0].options.lookup((1u64 << 32) | 25) ?? 0) == 0
+    }
+    validate_inet(net)?
+    net
+}
+
+fn capture_private_tcp(mut f: FileImage, fd: i32, d: UdpDomain) -> bool needs { Linux }
+    fails { Error, std.os.Errno } {
+    if d.tcp.sockets.is_empty() { return false }
+    let index = d.tcp.by_cookie.lookup(route_cookie(fd)?) ?? { return false }
+    ensure(d.streams_enabled() && d.link.fd < 0 && d.tcp.sockets[index].ip.inode == f.inode,
+        "TCP queue does not belong to an isolated loopback endpoint")?
+    f.kind = "inet"
+    if f.alias < 0 { f.inet = .Some(saved_private_tcp(d.tcp.sockets[index], d.tcp, fd)?) }
+    true
+}
+
+test "private TCP FIN capture distinguishes closure from the byte queue HUP bit" {
+    assert private_fin(0, 0, 0)? == 0
+    assert private_fin(1, 0, 0x2000)? == 4
+    assert private_fin(1, 1, 0x2010)? == 4
+    assert private_fin(0, 3, 0x2010)? == 2
+    assert private_fin(2, 0, 0)? == 1
+    assert private_fin(3, 0, 0x2010)? == 5
+    assert (try private_fin(0, 0, 2)).is_err()
+    assert (try private_fin(2, 2, 0x2010)).is_err()
+    assert (try private_fin(0, 1, 0x2000)).is_err()
+}

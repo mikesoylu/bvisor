@@ -20,6 +20,7 @@ import shim_cases
 import udp_relay
 import tcp_relay
 import application_tasks
+import application_timers
 
 
 BIN = str(Path(os.environ.get("RUNB", "./runb")).resolve())
@@ -5249,6 +5250,13 @@ os.write(1,b'intact\n')
             self.assertEqual(proc.stdout.readline(), expected)
 
     def test_checkpoint_udp_queues(self):
+        self.check_udp_queues(virtual=True)
+
+    def test_checkpoint_native_udp_queues(self):
+        self.cmd.extend(["--ignore-cgroups", "--iouring"])
+        self.check_udp_queues(virtual=False)
+
+    def check_udp_queues(self, *, virtual):
         proc = self.checkpoint_guest("""
 import socket, select
 sockets = []
@@ -5291,18 +5299,23 @@ os.write(1,b'datagrams\\n')
 """)
         target = self.dir / "datagrams"
         self.call("checkpoint", "--compression=flate-best-speed", "--leave-running", "--image-path", target, "source")
-        # The kernel can skip a previously peeked empty packet on a second
-        # peek. Do not publish a partial image or consume the source.
         second = self.dir / "peek"
-        self.call("checkpoint", "--image-path", second, "source", code=1)
-        self.assertFalse((second / "state.img").exists())
+        if virtual:
+            # Reading Blood's FIFO never marks an empty datagram as peeked.
+            self.call("checkpoint", "--leave-running", "--image-path", second, "source")
+            self.assertEqual(self.call("statefile", "--get=udp_datagrams", second / "state.img"), "14\n")
+        else:
+            # Linux can skip an empty record on a repeated peek. Reject a
+            # partial image without consuming anything from the live queue.
+            self.call("checkpoint", "--image-path", second, "source", code=1)
+            self.assertFalse((second / "state.img").exists())
         proc.stdin.write("r")
         proc.stdin.flush()
         self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
         self.assertEqual(proc.stdout.readline(), "datagrams\n")
         self.call("delete", "-f", "source")
-        for i in range(2):
-            self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target,
+        for i, saved in enumerate((target, second if virtual else target)):
+            self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", saved,
                                        f"replay{i}", stdin="r"), "datagrams\n")
         path = target / "state.img"
         self.assertEqual(self.call("statefile", "--get=tcp_connections", path).strip(), "0")
@@ -6415,7 +6428,8 @@ ep.register(fd,select.EPOLLIN)
 out=ct.create_string_buffer(16)
 timeout=(ct.c_long*2)(30,0)
 p=(ct.c_int*2)(fd,1)
-bits=ct.c_ulong(1<<fd)
+bits=(ct.c_ulong*(fd//64+1))()
+bits[fd//64]=1<<(fd%64)
 signal.pthread_sigmask(signal.SIG_SETMASK, [signal.SIGUSR2])
 mask=ct.c_ulong(1<<(signal.SIGUSR1-1))
 arg=(ct.c_ulong*2)(ct.addressof(mask),8)
@@ -6424,7 +6438,7 @@ result=libc.syscall({nr}, {args})
 assert result==1, (result,ct.get_errno())
 assert signal.pthread_sigmask(signal.SIG_BLOCK, [])=={{signal.SIGUSR2}}
 if {nr} in (23,270,271): assert 0<=timeout[0]<30
-if {nr} in (23,270): assert bits.value==1<<fd
+if {nr} in (23,270): assert sum(x<<(64*i) for i,x in enumerate(bits))==1<<fd
 if {nr} in (7,271): assert p[1]>>16==1
 data,peer=s.recvfrom(16)
 s.sendto(data+b'!',peer)
@@ -15543,8 +15557,13 @@ for a,b in pairs:
     if side: os.dup2(b.fileno(),a.fileno(),inheritable=False)
     b.close()
 # Both processes open an unrelated UDP socket, an alias and a route
-# socket at the same numbers after the fork.
+# socket at the same numbers after the fork. Virtual sockets are allocated
+# across the whole sandbox, so pin both watches to the same table slot.
 udp = s.socket(2,2)
+if udp.fileno() > 512:
+    os.dup2(udp.fileno(), 512, inheritable=False)
+    udp.close()
+    udp = s.socket(fileno=512)
 udp.bind(('127.0.0.1',0))
 udp.connect(udp.getsockname())
 alias = udp.dup()
@@ -16742,7 +16761,7 @@ os.write(1, b'reaped seven\\n')
         log = self.dir / "log"
         output = self.dir / "guest"
         source = r"""
-import os, socket
+import errno, os, socket
 def collect(conn):
     buf=bytearray()
     while part:=conn.recv(16384):
@@ -16761,6 +16780,13 @@ received = {}
 for _ in range(4):
     body,addr = udp.recvfrom(65536)
     assert addr[0] == '127.0.0.1'
+    if addr not in received:
+        # Each published client owns a private source port until
+        # expiry. A guest bind must never alias a live sender.
+        with socket.socket(type=socket.SOCK_DGRAM) as other:
+            try: other.bind(addr)
+            except OSError as e: assert e.errno == errno.EADDRINUSE
+            else: raise AssertionError("published client port was not reserved")
     received[addr] = received.get(addr,0) + 1
     udp.sendto(body[::-1], addr)
 assert sorted(received.values()) == [2,2]
@@ -16776,7 +16802,10 @@ udp.sendto(b"end", client)
 os.write(1,b'passed\n')
 """
         host = "127.0.0.1"
-        for binary in (False, True):
+        modes = [(False, False), (True, False)]
+        if os.access("/dev/net/tun", os.R_OK | os.W_OK):
+            modes.append((False, True))
+        for binary, external in modes:
             with socket.socket() as probe:
                 probe.bind((host, 0))
                 port = probe.getsockname()[1]
@@ -16794,6 +16823,7 @@ os.write(1,b'passed\n')
                     text = "".join(f'mounts {{target:"{p}" host_mount {{ host_path:"{p}" }} }}\n' for p in roots)
                     opts.write_text(text + f'''stdout_file: "{output}" stderr_file: "{log}"
                         networking_options {{
+                          enable_external_networking: {str(external).lower()}
                           port_mappings {{ sandbox_port:24301 host_port:{port} }}
                           port_mappings {{ sandbox_port:24301 host_port:{udp_port}
                                             port_mapping_type:PORT_MAPPING_TYPE_UDP }}
@@ -20567,6 +20597,35 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
     list(executor.map(worker, range(1, 9)))
 """)
 
+    def test_application_timers(self):
+        spec = self.configure("python3", "-ISB", "-c", application_timers.GUEST)
+        spec["linux"]["namespaces"].append({"type": "time"})
+        spec["linux"]["timeOffsets"] = {"monotonic": {"secs": 17, "nanosecs": 100000000},
+                                        "boottime": {"secs": -9, "nanosecs": 500000000}}
+        self.save(spec)
+        self.call("run", "-b", self.bundle, "timers")
+
+    @unittest.skipUnless(TRACED, "requires traced POSIX timer calls")
+    def test_timer_completions(self):
+        counts = []
+        for repeats in (0, 80):
+            path = self.dir / f"timers-{repeats}"
+            self.call("--final-metrics-log", path, "do", "python3", "-ISB", "-c",
+                      application_timers.COUNTER, str(repeats))
+            counts.append(next(int(row.split()[-1]) for row in path.read_text().splitlines()
+                               if row.startswith("bvisor_task_completions_total")))
+        # Both queries and timer_settime should complete inside Blood.
+        # Linux allocates the timer ID and removes the backing object.
+        self.assertGreaterEqual(counts[1] - counts[0], 235, counts)
+
+    def test_timer_policy(self):
+        spec = self.configure("python3", "-ISB", "-c", application_timers.POLICY)
+        spec["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[dict(
+            names=["timer_gettime", "timer_getoverrun", "timer_delete"],
+            action="SCMP_ACT_ERRNO", errnoRet=13)])
+        self.save(spec)
+        self.call("run", "-b", self.bundle, "timer-policy")
+
     def test_application_tasks(self):
         self.configure("python3", "-ISB", "-c", application_tasks.GUEST, "traced" if TRACED else "notify")
         self.call("run", "-b", self.bundle, "tasks")
@@ -20653,6 +20712,34 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
         self.save(cfg)
         self.assertEqual(self.call("run", "-b", self.bundle, "offset", stdin=program), "readiness passed\n")
 
+    def test_directory_open(self):
+        script = Path(__file__).with_name("directory_open.py").read_text()
+        for n, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"directory-handles{n}"
+                result = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=script)
+                self.assertEqual(result, "directory handles passed\n")
+                count = next(int(line.split()[-1]) for line in final.read_text().splitlines()
+                             if line.startswith("bvisor_vfs_directory_opens_total"))
+                if PROXY:
+                    self.assertEqual(count, 0)
+                else:
+                    self.assertGreaterEqual(count, 11)
+
+    def test_file_slot_flags(self):
+        script = Path(__file__).with_name("file_flags.py").read_text()
+        for n, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"slot-flags{n}"
+                result = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=script)
+                self.assertEqual(result, "file flags passed\n")
+                count = next(int(line.split()[-1]) for line in final.read_text().splitlines()
+                             if line.startswith("bvisor_vfs_slot_flags_total"))
+                if TRACED and not PROXY and n < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
+                    self.assertGreaterEqual(count, 12 * 2 * 2 * 4)
+                else:
+                    self.assertEqual(count, 0)
+
     def test_file_table(self):
         program = Path(__file__).with_name("file_table.py").read_text()
         for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
@@ -20688,6 +20775,37 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                     # a final seal on the task-created memory file.
                     tracked = TRACED and n < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024
                     self.assertGreaterEqual(count, 37 + int(tracked))
+
+    def test_file_cwd(self):
+        program = Path(__file__).with_name("file_cwd.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"cwd{i}"
+                result = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(result, "directory contexts passed\n")
+                hits = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                            if row.startswith("bvisor_vfs_cwd_hits_total"))
+                if TRACED and not PROXY:
+                    self.assertGreaterEqual(hits, 20)
+                else:
+                    self.assertEqual(hits, 0)
+
+    def test_file_vectors(self):
+        program = Path(__file__).with_name("file_vectors.py").read_text()
+        for i, flags in enumerate(([], ["--ignore-cgroups", "--fuse=false"], ["--ignore-cgroups", "--fuse=compat"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"vector{i}"
+                args = ["private"] if i > 0 and not PROXY else []
+                result = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", *args, stdin=program)
+                self.assertEqual(result, "current file vectors passed\n")
+                count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                             if row.startswith("bvisor_vfs_sequential_total"))
+                if PROXY:
+                    self.assertEqual(count, 0)
+                elif i > 0:
+                    self.assertGreaterEqual(count, 168 + (12 if TRACED else 0))
+                elif TRACED:
+                    self.assertGreaterEqual(count, 12)
 
     def test_file_position(self):
         program = Path(__file__).with_name("file_position.py").read_text()
@@ -22973,7 +23091,7 @@ os.execv(sys.executable, [sys.executable, '-ISB', '-c',
 
     def test_identity_calls(self):
         script = """
-import ctypes, os
+import ctypes, errno, os
 uid, gid = 1234, 2345
 os.setuid(uid)
 os.setgid(gid)
@@ -22981,9 +23099,25 @@ os.setreuid(-1, uid)
 os.setregid(gid, -1)
 os.setresuid(uid, -1, uid)
 os.setresgid(-1, gid, -1)
-c = ctypes.CDLL(None)
+c = ctypes.CDLL(None, use_errno=True)
 assert c.setfsuid(0) == c.setfsuid(-1) == uid
 assert c.setfsgid(0) == c.setfsgid(-1) == gid
+def groups():
+    with open("/proc/thread-self/status") as status:
+        raw = next(line for line in status if line.startswith("Groups:"))
+    expected = [int(value) for value in raw.split()[1:]]
+    assert os.getgroups() == expected
+    n = len(expected)
+    output = (ctypes.c_uint * (n + 1))()
+    output[n] = 0xFFFFFFFF
+    assert c.getgroups(0, None) == n
+    assert c.getgroups(n + 1, output) == n
+    assert list(output) == expected + [0xFFFFFFFF]
+    if n > 1:
+        assert c.getgroups(n - 1, output) == -1 and ctypes.get_errno() == errno.EINVAL
+    if n:
+        assert c.getgroups(n, None) == -1 and ctypes.get_errno() == errno.EFAULT
+groups()
 for func, args in [(os.setuid, (0,)), (os.setgid, (0,)), (os.setgroups, ([],)),
                    (os.setresuid, (-1, 0, -1)), (os.setresgid, (-1, -1, 0))]:
     try:
@@ -22993,6 +23127,12 @@ for func, args in [(os.setuid, (0,)), (os.setgid, (0,)), (os.setgroups, ([],)),
     else:
         raise AssertionError(func)
 assert os.getresuid() == (uid,)*3 and os.getresgid() == (gid,)*3
+groups()
+child = os.fork()
+if not child:
+    groups()
+    os._exit(0)
+assert os.waitpid(child, 0) == (child, 0)
 """
         cfg = self.configure("python3", "-c", script)
         cfg["process"]["user"] = {"uid": 1234, "gid": 2345}
@@ -23021,6 +23161,59 @@ for _ in range(96):
             counts[mode] = next(int(row.split()[-1]) for row in path.read_text().splitlines()
                                 if row.startswith("bvisor_credential_queries_total"))
         self.assertEqual(counts["good"] - counts["bad"], 96 * 3, counts)
+
+    def test_credential_policy(self):
+        # Add an argument predicate on an otherwise ignored register so
+        # both the allowed and denied cases execute in the same process.
+        config = self.configure("python3", "-ISB", "-c", r"""
+import ctypes, errno, mmap, sys
+lib = ctypes.CDLL(None, use_errno=True)
+uid, gid, allowed = map(int, sys.argv[1:])
+tag = ctypes.c_ulong(0x100000042)
+for _ in range(64):
+    for nr, value in ((102, uid), (104, gid), (107, uid), (108, gid)):
+        if allowed:
+            assert lib.syscall(nr, 0) == value
+        else:
+            assert lib.syscall(nr, tag) == -1 and ctypes.get_errno() == errno.EACCES
+assert lib.syscall(157, 27, 0, 0, 0, 0) == 3
+assert lib.syscall(157, 27, tag, 0, 0, 0) == -1 and ctypes.get_errno() == errno.EACCES
+assert lib.syscall(157, 7, 0, 0, 0, 0) == 0
+assert lib.syscall(157, 7, tag, 0, 0, 0) == -1 and ctypes.get_errno() == errno.EACCES
+assert lib.syscall(157, 8, 0, 0, 0, 0) == 0
+assert lib.syscall(157, 8, 1, 0, 0, 0) == -1 and ctypes.get_errno() == errno.EPERM
+assert lib.syscall(157, 8, 2, 0, 0, 0) == -1 and ctypes.get_errno() == errno.EINVAL
+assert lib.syscall(157, 8, tag, 0, 0, 0) == -1 and ctypes.get_errno() == errno.EACCES
+assert lib.syscall(157, 7, 0, 0, 0, 0) == 0
+page = mmap.PAGESIZE
+with mmap.mmap(-1, 2 * page, flags=mmap.MAP_PRIVATE) as memory:
+    base = ctypes.addressof(ctypes.c_char.from_buffer(memory))
+    assert lib.mprotect(ctypes.c_void_p(base + page), page, 0) == 0
+    for nr, value in ((118, uid), (120, gid)):
+        for start in (0, page - 12, page - 8):
+            memory[start:page] = b"\xff" * (page - start)
+            args = [ctypes.c_void_p(base + start + i * 4) for i in range(3)]
+            rc = lib.syscall(nr, *args)
+            count = min(3, (page - start) // 4)
+            assert (rc == 0 if count == 3 else rc == -1 and ctypes.get_errno() == errno.EFAULT)
+            assert memory[start:start + 4 * count] == value.to_bytes(4, "little") * count
+""", "0", "0", "0")
+        config["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=names, action="SCMP_ACT_ERRNO", errnoRet=13,
+                 args=[dict(index=index, op="SCMP_CMP_EQ", value=0x100000042)])
+            for index, names in enumerate((["getuid", "getgid", "geteuid", "getegid"], ["prctl"]))])
+        for uid, gid in ((0, 0), (123, 456)):
+            config["process"]["user"] = {"uid": uid, "gid": gid}
+            counts = []
+            for allowed in (0, 1):
+                name = f"cred-{uid}-{allowed}"
+                path = self.dir / f"{name}.log"
+                config["process"]["args"][-3:] = [str(uid), str(gid), str(allowed)]
+                self.save(config)
+                self.call("--final-metrics-log", path, "run", "-b", self.bundle, name)
+                counts.append(next(int(row.split()[-1]) for row in path.read_text().splitlines()
+                                   if row.startswith("bvisor_credential_queries_total")))
+            self.assertEqual(counts[1] - counts[0], 64 * 4, counts)
 
     def test_require_empty_groups(self):
         result = subprocess.run(self.cmd + ["--require-empty-groups", "do", "python3",
@@ -23393,6 +23586,16 @@ print(os.getpid())
     @unittest.skipUnless(os.access("/dev/net/tun", os.R_OK | os.W_OK), "requires TUN")
     def test_tcp_relay(self):
         tcp_relay.exercise(self)
+
+    @unittest.skipUnless(os.access("/dev/net/tun", os.R_OK | os.W_OK), "requires TUN")
+    def test_detached_relay(self):
+        tcp_relay.detached(self)
+
+    def test_tcp_readiness(self):
+        program = Path(__file__).with_name("socket_wait.py").read_text()
+        for flags in ([], ["--fuse=false"], ["--fuse=compat"]):
+            self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
+                             "TCP readiness passed\n")
 
     def test_tcp_loopback(self):
         program = Path(__file__).with_name("tcp_loopback.py").read_text()
@@ -25249,16 +25452,16 @@ for n in range(10000, 10300):
         self.assertEqual(len(lines), len(set(lines)))
         self.assertTrue(set(lines) <= set(positions.values()))
         # Check the live kernel filter, independently of noisy timing
-        # assertions. readv on an ordinary slot bypasses the default
-        # dispatcher even with a real guest mount. Positional transfers
-        # go through the file worker policy independently of FUSE.
+        # assertions. Ordinary positional and bounded vector transfers
+        # follow the file worker policy independently of FUSE. A vector
+        # outside the bound should still take the low-slot fast path.
         from fuse_overhead import MOUNT, UNMOUNT
         ordinary = """
 fd = os.memfd_create("ordinary")
 assert fd < 512
 assert os.pwrite(fd, b"abc", 0) == 3
 assert os.pread(fd, 3, 0) == b"abc"
-assert os.readv(fd, [bytearray(3)]) == 3
+assert os.readv(fd, [bytearray(1), bytearray(2)]) == 3
 # Exercise both ABIs regardless of the Python build's preadv2 support.
 data = ctypes.create_string_buffer(b"de")
 vec = (ctypes.c_ulong * 2)(ctypes.addressof(data), 2)
@@ -25273,9 +25476,14 @@ os.close(fd)
                       MOUNT + ordinary + UNMOUNT)
             hits = set(report.read_text().splitlines())
             self.assertIn(positions[numbers[165]], hits)
-            self.assertEqual(positions[numbers[19]] in hits, bool(flags), 19)
-            for nr in (17, 18, 295, 296, 327, 328):
+            for nr in (17, 18, 19, 295, 296, 327, 328):
                 self.assertEqual(positions[numbers[nr]] in hits, bool(flags) or not PROXY, nr)
+            bypass = self.dir / ("scalar-compat" if flags else "scalar-default")
+            single = ordinary.replace("[bytearray(1), bytearray(2)]", "[bytearray(3)]")
+            wide = single.replace("[bytearray(3)]", "[bytearray(1) for _ in range(65)]")
+            self.call(*flags, "--coverage-report", bypass, "do", "python3", "-ISB", "-c",
+                      MOUNT + single + wide + UNMOUNT)
+            self.assertEqual(positions[numbers[19]] in bypass.read_text().splitlines(), bool(flags), 19)
         self.call("--coverage-report", path, "do", "uname", code=1)
         self.assertEqual(lines, path.read_text().splitlines())
         self.call("--coverage-fd=1", "do", "uname", code=1)
@@ -26495,6 +26703,44 @@ while True:
         self.addCleanup(stop)
         return process
 
+    def test_forward_exit_drain(self):
+        self.configure("python3", "-ISB", "-c", """
+import os, socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen()
+with open("/tmp/ready", "w") as ready:
+    ready.write(str(s.getsockname()[1]))
+conn, _ = s.accept()
+conn.setsockopt(1, socket.SO_SNDBUF, 212992)
+conn.sendall(bytes(range(256)) * 2500)
+os._exit(0)
+""")
+        self.launch()
+        for _ in range(100):
+            remote = self.call("read", "test", "/tmp/ready", code=None)
+            if remote.isdecimal():
+                break
+            time.sleep(.01)
+        else:
+            self.fail("guest TCP service did not start")
+        # Backpressure the private forwarding queues while init exits.
+        path = self.dir / "delayed-reader"
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(path))
+            listener.listen()
+            listener.settimeout(5)
+            proc = self.forward_process("--stream", path, "test", remote)
+            with listener.accept()[0] as peer:
+                peer.shutdown(socket.SHUT_WR)
+                peer.settimeout(4)
+                time.sleep(.25)
+                with peer.makefile("rb") as src:
+                    body = src.read()
+                self.assertEqual(len(body), 640000)
+                self.assertEqual(body, bytes(range(256)) * 2500)
+            self.assertEqual(proc.wait(timeout=4), 0)
+
     def test_forward_multiplex(self):
         remote = self.forwarding_service()
         proc = self.forward_process("test", f"0:{remote}")
@@ -27145,7 +27391,10 @@ os.write(1,b'ok\n')
             self.assertNotIn("timed out", error.stderr)
             self.assertIn("missing-guest-io", error.stderr)
         self.assertIn("0\tread\tconditional", self.call("help", "syscalls"))
-        self.assertIn("0\tread\tLinux", self.call("--fuse=false", "help", "syscalls"))
+        # Virtual UDP dispatch also selects read on a high slot.
+        policy = self.call("--fuse=false", "help", "syscalls")
+        for nr, name in [(0, "read"), (44, "sendto"), (45, "recvfrom"), (293, "pipe2")]:
+            self.assertIn(f"{nr}\t{name}\tconditional", policy)
 
     def test_strace_log_size(self):
         self.configure("python3", "-ISB", "-c", r"""

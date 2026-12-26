@@ -7,8 +7,9 @@ namespace bvisor
 // still report the name directly in the calling thread.
 priv fn checked_directory_name(mut v: ApplicationVfs, r: Request)
     -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
-    let cwd = application_base(r, CHANGE_CWD)?
-    defer close(cwd)
+    let held = v.directory_base(r, CHANGE_CWD)?
+    defer held.release()
+    let cwd = held.fd
     let initial = stat_words(cwd)?
     if initial[2] == 0 { fail std.os.Errno { code: 2 } }
     let buffer = std.bytes.Bytes.zeroed(4096)
@@ -38,4 +39,86 @@ fn application_cwd(mut v: ApplicationVfs, r: Request, tasks: Vec<Task>, mut wind
     let err = window.output(tasks, r, r.a, name)
     r.respond(if err == 0 { name.len() } else { 0 }, err)
     v.lookups = v.lookups + 1
+}
+
+// Only init with no peers can reuse a cwd pin. Every possible chdir
+// invalidates before entering Linux. Fork, clone and exec jobs end
+// reuse, including CLONE_FS with a separate descriptor table.
+@derive(Copy)
+struct CurrentDirectory {
+    owner: i32 = 0
+    pin: i32 = -1
+    hits: u64 = 0
+}
+
+fn CurrentDirectory.discard(mut cwd: CurrentDirectory) needs { Linux } {
+    close(cwd.pin)
+    cwd.pin = -1
+    cwd.owner = 0
+}
+
+fn CurrentDirectory.observe(mut cwd: CurrentDirectory, r: Request, init: i32, single: bool)
+    needs { Linux } {
+    let eligible = single && r.tid.to_i32() == init && init > 0 && r.nr != 80 && r.nr != 81
+    if !eligible {
+        if cwd.owner > 0 { cwd.discard() }
+        return
+    }
+    cwd.owner = init
+}
+
+fn ApplicationVfs.directory_base(mut v: ApplicationVfs, r: Request, slot: u64)
+    -> FileBorrow needs { Linux } fails { std.os.Errno } {
+    if slot != CHANGE_CWD {
+        if v.tables.used > 0 && slot < FUSE_FIRST.to_u64() {
+            let q = r
+            q.a = slot
+            let fd = v.tables.verified_slot(q)?
+            if fd >= 0 { return FileBorrow { fd } }
+        }
+        return FileBorrow { fd: application_base(r, slot)?, temporary: true }
+    }
+    if v.cwd.owner == 0 || v.cwd.owner != r.tid.to_i32() {
+        return FileBorrow { fd: application_base(r, slot)?, temporary: true }
+    }
+    if v.cwd.pin < 0 {
+        v.cwd.pin = application_base(r, slot)?
+    } else {
+        if !r.valid() { fail std.os.Errno { code: 2 } }
+        v.cwd.hits = v.cwd.hits + 1
+    }
+    FileBorrow { fd: v.cwd.pin }
+}
+
+// Fchdir accepts O_PATH directory descriptors. Check shape on a pin,
+// leaving the actual search permission check and fs_struct change in
+// the calling task. A different slot on continuation needs that same
+// independent kernel check.
+fn application_fchdir(mut v: ApplicationVfs, r: Request, tasks: Vec<Task>)
+    needs { Linux } fails { std.os.Errno } {
+    let held = v.tables.borrow(tasks, r)?
+    let directory = (stat_words(held.fd) ?? { held.release(); r.direct(); return })[3] & 0xf000
+    held.release()
+    if directory != 0x4000 { fail std.os.Errno { code: 20 } }
+    r.direct()
+}
+
+test "only an unshared initial task can reuse a working directory" {
+    provide { Linux } {
+        let cwd = CurrentDirectory {}
+        let r = Request { fd: 0, id: 0, tid: 9, nr: 257, a: 0, b: 0, c: 0 }
+        for nr in [80u32, 81] {
+            r.nr = 257
+            cwd.observe(r, 9, true)
+            assert cwd.owner == 9
+            r.nr = nr
+            cwd.observe(r, 9, true)
+            assert cwd.owner == 0 && cwd.pin < 0
+        }
+        r.nr = 257
+        cwd.observe(r, 9, false)
+        assert cwd.owner == 0
+        cwd.observe(r, 8, true)
+        assert cwd.owner == 0
+    }
 }

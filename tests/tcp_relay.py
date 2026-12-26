@@ -136,3 +136,50 @@ def exercise(case):
                                    *command, stdin=GUEST)
                 server.result(timeout=5)
                 case.assertEqual(result, "external TCP passed\n")
+
+
+def detached(case):
+    """A detached task and a created task each use the same private relay."""
+    import json
+
+    guest = r"""
+import socket, sys
+tcp, udp = map(int, sys.argv[1:])
+with socket.socket() as stream, socket.socket(type=2) as packet:
+    for sock in (stream, packet):
+        sock.settimeout(3)
+        sock.bind(("192.0.2.2", 0))
+    stream.connect(("192.0.2.1", tcp))
+    stream.sendall(b"stream")
+    stream.shutdown(socket.SHUT_WR)
+    assert stream.recv(8) == b"ready"
+    assert stream.recv(1) == b""
+    packet.sendto(b"datagram", ("192.0.2.1", udp))
+    assert packet.recvfrom(16) == (b"reply", ("192.0.2.1", udp))
+"""
+    opts = ["--network=sandbox", "--host-loopback"]
+    config = case.configure("python3", "-ISB", "-c", guest, "0", "0")
+    for command in ("run", "create"):
+        with socket.socket() as server, socket.socket(type=socket.SOCK_DGRAM) as packet:
+            for sock in (server, packet):
+                sock.bind(("127.0.0.1", 0))
+                sock.settimeout(4)
+            server.listen(1)
+            config["process"]["args"][-2:] = [str(server.getsockname()[1]), str(packet.getsockname()[1])]
+            case.save(config)
+            name = "relay-" + command
+            if command == "create":
+                case.call(*opts, "create", "-b", case.bundle, name, background=True)
+                case.call("start", name)
+            else:
+                case.call(*opts, "run", "-d", "-b", case.bundle, name, background=True)
+            with server.accept()[0] as conn:
+                conn.settimeout(3)
+                assert conn.recv(6, socket.MSG_WAITALL) == b"stream"
+                assert conn.recv(1) == b""
+                conn.sendall(b"ready")
+            body, source = packet.recvfrom(16)
+            assert body == b"datagram" and source[0] == "127.0.0.1"
+            packet.sendto(b"reply", source)
+            case.assertEqual(json.loads(case.call("wait", name))["exitStatus"], 0)
+            case.call("delete", name)

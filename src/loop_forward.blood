@@ -1,0 +1,93 @@
+namespace bvisor
+
+// The port-forward client gets a fresh byte queue. The guest gets an
+// independent connected stream, never a socket whose peer belongs to
+// the control client. The nonblocking pump copies only payload bytes.
+// Its private channels are hidden from both guest diagnostics interfaces.
+struct LoopForward {
+    source: u16
+    hidden: [u64; 3]
+    stream: Forward
+}
+
+fn LoopStreams.service_forwards(mut t: LoopStreams, fds: Vec<u64>, start: u64) needs { Linux } {
+    let i = t.forwards.len()
+    while i > 0 {
+        i = i - 1
+        let up = ready(fds[start + 2*i])
+        let down = ready(fds[start + 2*i + 1])
+        if !up && !down { continue }
+        if t.forwards[i].stream.pump_stream(PumpReady { up, down }) ?? false { continue }
+        let finished = t.forwards.swap_remove(i) ?? { continue }
+        finished.stream.release()
+    }
+}
+
+// Reserve an ephemeral port while the external stream is alive. Also
+// skip the ordinary endpoint table and namespace-reserved ports.
+priv fn UdpDomain.forward_port(mut d: UdpDomain, seed: u64) -> u16 fails { std.os.Errno } {
+    if d.first == 0 || d.last < d.first { fail std.os.Errno { code: 99 } }
+    let count = d.last - d.first + 1
+    if d.tcp.next == 0 { d.tcp.next = seed % count }
+    for _ in 0..count {
+        let candidate = d.first + d.tcp.next
+        d.tcp.next = (d.tcp.next + 1) % count
+        let reserved = for p in d.reserved { if candidate >= p.0 && candidate <= p.1 { break true } } else { false }
+        if reserved { continue }
+        let port = candidate.to_u16()
+        let local = for s in d.tcp.sockets { if s.ip.local.port == port { break true } } else { false }
+        if local || d.tcp.mapped.contains(port) { continue }
+        let held = for f in d.tcp.forwards { if f.source == port { break true } } else { false }
+        if !held { return port }
+    }
+    fail std.os.Errno { code: 99 }
+}
+
+fn UdpDomain.forward_queue(mut d: UdpDomain, family: u32, port: u16) -> (i32, u16, u64) needs { Linux }
+    fails { std.os.Errno } {
+    if !d.streams_enabled() || (family != 2 && family != 10) || port == 0 { fail std.os.Errno { code: 22 } }
+    if d.tcp.sockets.len() + d.tcp.queued + 1 >= LOOP_STREAM_LIMIT { d.tcp.reap()? }
+    let low = if family == 2 { UDP_MAPPED | 0x7f000001 } else { 1u64 }
+    let dst = UdpAddress { low, port }
+    let listener = d.tcp.listener(dst) ?? { fail std.os.Errno { code: 111 } }
+    let inside: [i32; 2] = [-1, -1]
+    let _ = Linux.pair(1, 0x801 | CLOEXEC, 0, mut inside)?
+    errdefer { close(inside[0]); close(inside[1]) }
+    let sender = route_cookie(inside[0])?
+    let source = d.forward_port(sender)?
+    let inode = stat_words(inside[0])?[1]
+    d.tcp.enqueue_stream(listener, inside[1], sender, dst, UdpAddress { low, port: source })?
+    (inside[0], source, inode)
+}
+
+fn UdpDomain.forward_stream(mut d: UdpDomain, family: u32, port: u16) -> i32 needs { Linux }
+    fails { std.os.Errno } {
+    if d.tcp.forwards.len() >= 128 { fail std.os.Errno { code: 105 } }
+    let outside: [i32; 2] = [-1, -1]
+    let _ = Linux.pair(1, 0x801 | CLOEXEC, 0, mut outside)?
+    errdefer { close(outside[0]); close(outside[1]) }
+    let first = stat_words(outside[0])?[1]
+    let second = stat_words(outside[1])?[1]
+    let (remote, source, inode) = d.forward_queue(family, port)?
+    let hidden: [u64; 3] = [first, second, inode]
+    let stream = Forward { local: outside[0], control: -1, remote, deadline: 0 }
+    d.tcp.forwards.push(LoopForward { source, hidden, stream })
+    outside[1]
+}
+
+test "virtual port forwarding uses only free ephemeral slots and an exact loopback listener" {
+    let d = UdpDomain { enabled: true, first: 4000, last: 4002, reserved: [(4001, 4001)] }
+    d.tcp.enabled = true
+    let addr = UdpAddress { low: UDP_MAPPED | 0x7f000001, port: 4000 }
+    let socket = UdpEndpoint { cookie: 1, writer: -1, family: 2, uid: 0, inode: 11, local: addr }
+    d.tcp.insert(LoopStream { ip: socket, listening: true })
+    assert d.forward_port(0)? == 4002
+    d.tcp.forwards.push(LoopForward { source: 4002, hidden: [0, 0, 0],
+        stream: Forward { local: -1, control: -1, remote: -1, deadline: 0 } })
+    assert (try d.forward_port(0)).is_err()
+    provide { Linux } {
+        assert (try d.forward_stream(10, 4000)).is_err()
+        assert (try d.forward_stream(2, 4001)).is_err()
+        assert (try d.forward_stream(1, 4000)).is_err()
+    }
+}

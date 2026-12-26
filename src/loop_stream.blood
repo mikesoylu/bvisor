@@ -20,9 +20,11 @@ struct LoopStream {
     listening: bool = false
     backlog: u64 = 0
     child: bool = false
+    shared_port: bool = false
     connecting: bool = false
     relay: StreamControl = StreamControl {}
     peer_cookie: u64 = 0
+    slot: u32 = 0xffffffff
     sent: u64 = 0
     received: u64 = 0
     controls: Map<u32, std.bytes.Bytes> = Map.new<u32, std.bytes.Bytes>()
@@ -41,9 +43,15 @@ struct LoopStreams {
     sockets: Vec<LoopStream> = []
     by_cookie: Map<u64, u64> = Map.new<u64, u64>()
     waiting: Vec<LoopAccept> = []
+    forwards: Vec<LoopForward> = []
+    mapped: Map<u16, u64> = Map.new<u16, u64>()
     next: u64 = 0
     queued: u64 = 0
     watched: u64 = 0
+    readers: Vec<StreamWait> = []
+    resample: bool = false
+    thresholds: bool = false
+    read_closed: bool = false
     packets: u64 = 0
     link_tx: u64 = 0
     link_rx: u64 = 0
@@ -119,17 +127,23 @@ fn UdpDomain.open_stream(mut d: UdpDomain, r: Request) needs { Linux } fails { s
 
 priv fn LoopStreams.conflict(t: LoopStreams, index: u64, addr: UdpAddress, listener: bool) -> bool {
     let selected = t.sockets[index].ip
+    if t.mapped.contains(addr.port) { return true }
+    for f in t.forwards { if f.source == addr.port { return true } }
     for i in 0..t.sockets.len() {
         if index == i { continue }
         let other = t.sockets[i].ip
         if other.local.port != addr.port { continue }
+        // A connected client no longer owns both address families on
+        // its original wildcard. An accepted child can change its own
+        // SO_REUSEPORT without dissolving the parent listener's group.
+        let bound = if other.connected { other.source(other.peer) } else { other.local }
         if addr.wild() && !addr.ipv4() {
-            if selected.v6only && other.local.ipv4() { continue }
-        } else if other.local.wild() && !other.local.ipv4() {
+            if selected.v6only && bound.ipv4() { continue }
+        } else if bound.wild() && !bound.ipv4() {
             if other.v6only && addr.ipv4() { continue }
-        } else if addr.ipv4() != other.local.ipv4() ||
-            (!other.local.wild() && !addr.wild() && !other.local.same_ip(addr)) { continue }
-        if selected.reuse_port && other.reuse_port && selected.uid == other.uid { continue }
+        } else if addr.ipv4() != bound.ipv4() ||
+            (!bound.wild() && !addr.wild() && !bound.same_ip(addr)) { continue }
+        if selected.reuse_port && (other.reuse_port || t.sockets[i].shared_port) && selected.uid == other.uid { continue }
         if selected.reuse && other.reuse && !t.sockets[i].listening && (!listener || other.connected) { continue }
         return true
     }
@@ -149,8 +163,7 @@ fn UdpDomain.stream_port(mut d: UdpDomain, index: u64, address: UdpAddress, mode
             d.tcp.reap()?
             let moved = d.tcp.by_cookie.lookup(cookie) ?? { fail std.os.Errno { code: 9 } }
             if d.tcp.conflict(moved, addr, false) { fail std.os.Errno { code: 98 } }
-            d.tcp.sockets[moved].ip.local = addr
-            d.tcp.sockets[moved].ip.bound = explicit
+            d.tcp.sockets[moved].ip.bound_address(addr, mode)
             return
         }
     } else {
@@ -168,8 +181,7 @@ fn UdpDomain.stream_port(mut d: UdpDomain, index: u64, address: UdpAddress, mode
         }
         if addr.port == 0 { fail std.os.Errno { code: if explicit { 98 } else { 99 } } }
     }
-    d.tcp.sockets[index].ip.local = addr
-    d.tcp.sockets[index].ip.bound = explicit
+    d.tcp.sockets[index].ip.bound_address(addr, mode)
 }
 
 fn UdpDomain.stream_listen(mut d: UdpDomain, index: u64, fd: i32, backlog: u64) needs { Linux } fails { std.os.Errno } {
@@ -196,6 +208,33 @@ fn LoopStreams.listener(t: LoopStreams, dst: UdpAddress) -> Option<u64> {
         if best == t.sockets.len() || rank > score { best = i; score = rank }
     }
     if best == t.sockets.len() { .None } else { .Some(best) }
+}
+
+fn LoopStreams.enqueue_stream(mut t: LoopStreams, listener: u64, fd: i32, sender: u64,
+    address: UdpAddress, remote: UdpAddress) needs { Linux } fails { std.os.Errno } {
+    if t.sockets[listener].pending.len() > t.sockets[listener].backlog ||
+        t.sockets.len() + t.queued >= LOOP_STREAM_LIMIT { fail std.os.Errno { code: 105 } }
+    let p = PendingStream { address, remote, fd, sender, inode: stat_words(fd)?[1],
+        options: t.sockets[listener].ip.options.clone(), controls: t.sockets[listener].controls.clone() }
+    if t.sockets[listener].pending.is_empty() {
+        if Linux.send(t.sockets[listener].ip.writer, [1u8], 0x4040)? != 1 { fail std.os.Errno { code: 5 } }
+    }
+    t.sockets[listener].pending.push(move p)
+    t.queued = t.queued + 1
+    t.opens = t.opens + 1
+}
+
+// Explicit SO_REUSEADDR binds can share a source port only while the
+// destination differs. A dead generation must not reserve a tuple.
+priv fn LoopStreams.check_tuple(t: LoopStreams, src: UdpAddress, dst: UdpAddress) needs { Linux }
+    fails { std.os.Errno } {
+    let live = Set.new<u64>()
+    for s in t.sockets {
+        if !s.ip.connected || s.ip.local.port != src.port || s.ip.peer.port != dst.port { continue }
+        if !s.ip.peer.same_ip(dst) || !s.ip.source(dst).same_ip(src) { continue }
+        if live.is_empty() { live = local_socket_inodes()? }
+        if live.contains(s.ip.inode) { fail std.os.Errno { code: 99 } }
+    }
 }
 
 fn UdpDomain.stream_address(mut d: UdpDomain, index: u64, fd: i32, r: Request)
@@ -236,21 +275,16 @@ fn UdpDomain.stream_address(mut d: UdpDomain, index: u64, fd: i32, r: Request)
         }
         fail std.os.Errno { code: 111 }
     }
-    if d.tcp.sockets[listener].pending.len() > d.tcp.sockets[listener].backlog ||
-        d.tcp.sockets.len() + d.tcp.queued >= LOOP_STREAM_LIMIT { fail std.os.Errno { code: 105 } }
     let src = d.tcp.sockets[index].ip.source(dst)
-    let options = d.tcp.sockets[listener].ip.options.clone()
+    if d.tcp.sockets[index].ip.bound { d.tcp.check_tuple(src, dst)? }
     let peer_cookie = route_cookie(writer)?
-    let p = PendingStream { address: dst, remote: src, fd: writer, sender, inode: stat_words(writer)?[1],
-        options, controls: d.tcp.sockets[listener].controls.clone() }
-    if d.tcp.sockets[listener].pending.is_empty() {
-        if Linux.send(d.tcp.sockets[listener].ip.writer, [1u8], 0x4040)? != 1 { fail std.os.Errno { code: 5 } }
+    if d.tcp.sockets[index].controls.contains(7) || d.tcp.sockets[listener].controls.contains(8) {
+        stream_window(fd, d.tcp.sockets[index].ip.sndbuf, d.tcp.sockets[listener].ip.rcvbuf)?
     }
-    d.tcp.sockets[listener].pending.push(move p)
-    d.tcp.queued = d.tcp.queued + 1
+    d.tcp.enqueue_stream(listener, writer, sender, dst, src)?
     d.tcp.watched = d.tcp.watched - 1
-    d.tcp.opens = d.tcp.opens + 1
     d.tcp.sockets[index].peer_cookie = peer_cookie
+    d.tcp.sockets[index].slot = (r.a & 0xffffffff).to_u32()
     d.tcp.sockets[index].ip.writer = -1
     d.tcp.sockets[index].ip.peer = dst
     d.tcp.sockets[index].ip.connected = true

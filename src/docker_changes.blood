@@ -12,7 +12,7 @@ struct DockerAuthority {
     bound: u64 = 0
 }
 
-priv fn docker_authority(status: str) -> DockerAuthority fails { std.os.Errno } {
+fn docker_authority(status: str) -> DockerAuthority fails { std.os.Errno } {
     let now = DockerAuthority {
         effective: system_capabilities(status, "CapEff:") ?? { fail std.os.Errno { code: 13 } },
         permitted: system_capabilities(status, "CapPrm:") ?? { fail std.os.Errno { code: 13 } },
@@ -24,6 +24,24 @@ priv fn docker_authority(status: str) -> DockerAuthority fails { std.os.Errno } 
         fail std.os.Errno { code: 1 }
     }
     now
+}
+
+// Only a thread's own request or transition may populate its cache.
+// Peer capget must sample the target live: it can run between the
+// entry and exit stops of a task applying a credential change.
+fn TaskCredentials.authority(mut d: TaskCredentials, r: Request, platform: TrapPlatform) -> DockerAuthority
+    needs { Linux } fails { std.os.Errno } {
+    let tid = r.tid.to_i32()
+    if platform.traced() && d.authorities.lookup(tid) is .Some(caps) { return caps }
+    if !r.valid() { fail std.os.Errno { code: 3 } }
+    let status = guest_credential_status(r.tid)
+    let caps = docker_authority(status)?
+    if !r.valid() { fail std.os.Errno { code: 3 } }
+    if platform.traced() {
+        d.authorities.insert(tid, caps)
+        if !d.ids.contains(tid) { d.ids.insert(tid, primary_ids(status)?) }
+    }
+    caps
 }
 
 // CAP_SETPCAP is outside the Docker ceiling. A thread can retain
@@ -124,7 +142,7 @@ priv fn confirmed_ids(r: Request, prior: [u32; 4], after: [u32; 4], effective: u
 
 // A local result skips Linux completely. Only an admitted mutation
 // continues, and even that remains stopped until its result is checked.
-fn docker_change_entry(mut d: DockerCredentials, r: Request) -> (DockerAuthority, Option<u64>)
+fn docker_change_entry(mut d: TaskCredentials, r: Request) -> Option<u64>
     needs { Linux } fails { std.os.Errno } {
     let tid = r.tid.to_i32()
     let fs = r.nr == 122 || r.nr == 123
@@ -134,24 +152,25 @@ fn docker_change_entry(mut d: DockerCredentials, r: Request) -> (DockerAuthority
         if !fs { fail std.os.Errno { code: 22 } }
         if d.ids.lookup(tid) is .Some(ids) {
             let previous = if r.nr == 122 { ids.users[3] } else { ids.gids[3] }
-            return (DockerAuthority {}, .Some(previous.to_u64()))
+            return .Some(previous.to_u64())
         }
     }
     let status = guest_credential_status(r.tid)
     let before = docker_authority(status)?
     let ids = primary_ids(status)?
     d.ids.insert(tid, ids)
+    d.authorities.insert(tid, before)
     if !pointer {
         let current = if user_transition(r.nr) { ids.users } else { ids.gids }
         if !allowed_transition(r, current, before.effective) {
-            if fs { return (before, .Some(current[3].to_u64())) }
+            if fs { return .Some(current[3].to_u64()) }
             fail std.os.Errno { code: 1 }
         }
-        return (before, .None)
+        return .None
     }
     if r.nr == 126 {
         docker_capset(before, r, status)?
-        return (before, .None)
+        return .None
     }
     if r.nr != 116 || (before.effective & 64) == 0 { fail std.os.Errno { code: 1 } }
     let count = (r.a & 0xffffffff).to_u32()
@@ -160,15 +179,16 @@ fn docker_change_entry(mut d: DockerCredentials, r: Request) -> (DockerAuthority
         let data = stopped_bytes(r.tid.to_i32(), r.b, count.to_u64() * 4) ?? { fail std.os.Errno { code: 14 } }
         if !docker_group_ids(count, data) { fail std.os.Errno { code: 22 } }
     }
-    (before, .None)
+    .None
 }
 
-fn docker_change_valid(mut d: DockerCredentials, tid: i32, call: PendingTranslation, result: u64) -> bool needs { Linux } {
+fn docker_change_valid(mut d: TaskCredentials, tid: i32, call: PendingTranslation, result: u64) -> bool needs { Linux } {
     let prior = d.ids.lookup(tid) ?? { return false }
+    let before = d.authorities.lookup(tid) ?? { return false }
     let r = docker_change_request(tid, call.original)
     let status = guest_credential_status(tid.to_u32())
     let after = docker_authority(status) ?? { return false }
-    if !call.authority.admits(after) { return false }
+    if !before.admits(after) { return false }
     let seen = primary_ids(status) ?? { return false }
     if r.nr == 116 || r.nr == 126 {
         if result != 0 || seen.users != prior.users || seen.gids != prior.gids { return false }
@@ -177,14 +197,16 @@ fn docker_change_valid(mut d: DockerCredentials, tid: i32, call: PendingTranslat
             if !docker_group_ids((r.a & 0xffffffff).to_u32(), groups) { return false }
             d.set_groups(tid, move groups)
         }
+        d.authorities.insert(tid, after)
         return true
     }
     if user_transition(r.nr) {
-        if seen.gids != prior.gids || !confirmed_ids(r, prior.users, seen.users, call.authority.effective, result) { return false }
-    } else if seen.users != prior.users || !confirmed_ids(r, prior.gids, seen.gids, call.authority.effective, result) {
+        if seen.gids != prior.gids || !confirmed_ids(r, prior.users, seen.users, before.effective, result) { return false }
+    } else if seen.users != prior.users || !confirmed_ids(r, prior.gids, seen.gids, before.effective, result) {
         return false
     }
     d.ids.insert(tid, seen)
+    d.authorities.insert(tid, after)
     true
 }
 

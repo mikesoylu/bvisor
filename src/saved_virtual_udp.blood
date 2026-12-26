@@ -1,0 +1,181 @@
+namespace bvisor
+
+// A virtual UDP descriptor is just a readiness marker. Its private
+// peer, internal cookie and wake record have no counterpart in an image.
+// Use the same canonical loopback metadata and replay checks as the
+// native path, including a unique live source for every queued packet.
+fn UdpDomain.udp_inode(d: UdpDomain, inode: u64) -> bool {
+    for ep in d.endpoints { if ep.inode == inode { return true } }
+    false
+}
+
+fn UdpAddress.saved_loopback(a: UdpAddress, v6: bool) -> bool {
+    a.high == 0 && a.low == (if v6 { 1 } else { UDP_MAPPED | 0x7f000001 })
+}
+
+priv fn saved_packet_options(ep: UdpEndpoint, reference: i32) -> PacketTuning
+    needs { Linux } fails { Error, std.os.Errno } {
+    let v6 = ep.family == 10
+    let level = if v6 { 41u32 } else { 0u32 }
+    if v6 {
+        // The portable image stores only IP_RECVERR separately on dual
+        // stack sockets. Preserve other IPv4 settings only on AF_INET.
+        ensure(ep.setting(0, 1) == 0 && ep.setting(0, 2) == ep.default_ttl &&
+            ep.setting(0, 8) == 0 && ep.setting(0, 12) == 0 && ep.setting(0, 13) == 0,
+            "unsupported IPv4 option on dual stack UDP socket")?
+    }
+    let hop_key = if v6 { 16u32 } else { 2u32 }
+    let path_key = if v6 { 23u32 } else { 10u32 }
+    let hops = ep.setting(level, hop_key).to_u8()
+    let discovery = ep.setting(level, path_key).to_u8()
+    let initial_hops = ip_byte(reference, level.to_i32(), hop_key.to_i32())?
+    let initial_path = ip_byte(reference, level.to_i32(), path_key.to_i32())?
+    PacketTuning {
+        broadcast: ep.broadcast,
+        discovery: if discovery == initial_path { .None } else { .Some(discovery) },
+        info: ep.setting(level, if v6 { 49 } else { 8 }) != 0,
+        original: ep.setting(level, if v6 { 74 } else { 20 }) != 0,
+        receive_hops: ep.setting(level, if v6 { 51 } else { 12 }) != 0,
+        receive_class: ep.setting(level, if v6 { 66 } else { 13 }) != 0,
+        receive_errors: ep.setting(0, 11) != 0,
+        receive_errors6: v6 && ep.setting(41, 25) != 0,
+        traffic: ep.setting(level, if v6 { 67 } else { 1 }).to_u8(),
+        hops: if hops == initial_hops { .None } else { .Some(hops) },
+    }
+}
+
+priv fn saved_multicast_options(ep: UdpEndpoint) -> MulticastOptions {
+    let v6 = ep.family == 10
+    let level = if v6 { 41u32 } else { 0u32 }
+    MulticastOptions {
+        outgoing: ep.setting(level, if v6 { 17 } else { 32 }).to_u8(),
+        hops: ep.setting(level, if v6 { 18 } else { 33 }).to_u8(),
+        loopback: ep.setting(level, if v6 { 19 } else { 34 }) != 0,
+        all_groups: ep.setting(level, if v6 { 29 } else { 49 }) != 0,
+    }
+}
+
+priv fn saved_private_udp(ep: UdpEndpoint, fd: i32) -> SavedInet needs { Linux } fails { Error, std.os.Errno } {
+    let v6 = ep.family == 10
+    let local = if ep.connected { ep.source(ep.peer) } else { ep.local }
+    ensure(local.same_ip(udp_any(ep.family)) || local.saved_loopback(v6),
+        "only loopback and wildcard UDP bindings can be saved")?
+    ensure(!ep.connected || (ep.peer.port != 0 && ep.peer.saved_loopback(v6)), "unsupported UDP peer")?
+    ensure(ep.error == 0 && ep.errors.is_empty() && ep.drops == 0, "UDP error or incomplete receive queue")?
+    ensure(ep.setting(1, 16) == 0, "unsupported UDP credential setting")?
+    let reference = Linux.socket(ep.family.to_i32(), 2 | CLOEXEC, 0)?
+    defer close(reference)
+    let linger = socket_linger(fd)?
+    let tuning = InetTuning {
+        loopback_device: ep.setting(1, 25) != 0,
+        receive_us: socket_time_us(fd, 20)?, send_us: socket_time_us(fd, 21)?,
+        receive_lowat: changed_setting(fd, reference, 1, 18)?, linger: linger.0, linger_seconds: linger.1,
+    }
+    let net = SavedInet {
+        ipv6: v6, tcp: false, wildcard: local.wild(), idle: local.port == 0, port: local.port,
+        peer_port: if ep.connected { ep.peer.port } else { 0 },
+        reuse: ep.reuse, reuse_port: ep.reuse_port, keepalive: socket_scalar(fd, 9)? != 0, v6only: ep.v6only,
+        sndbuf: changed_setting(ep.writer, reference, 1, 7)?, rcvbuf: changed_setting(fd, reference, 1, 8)?,
+        tuning, multicast: saved_multicast_options(ep), packet: saved_packet_options(ep, reference)?,
+        udp_shutdown: ep.closed.to_u8(),
+        // Mark nonempty queues for the ordered packet pass. It computes
+        // the exact Linux receive charge before publishing an image.
+        udp_charge: if ep.queue.is_empty() { 0 } else { 1 },
+    }
+    for group in ep.groups {
+        ensure(group.ipv4() != v6, "unsupported multicast group family")?
+        net.memberships.push(MulticastGroup { high: group.high, low: if v6 { group.low } else { group.low & 0xffffffff } })
+    }
+    validate_inet(net)?
+    net
+}
+
+fn capture_private_udp(mut f: FileImage, fd: i32, d: UdpDomain) -> bool needs { Linux }
+    fails { Error, std.os.Errno } {
+    if d.endpoints.is_empty() { return false }
+    let index = d.index(route_cookie(fd)?) ?? { return false }
+    ensure(d.isolated() && d.link.fd < 0 && d.endpoints[index].inode == f.inode,
+        "UDP marker does not belong to an isolated loopback endpoint")?
+    f.kind = "inet"
+    if f.alias < 0 { f.inet = .Some(saved_private_udp(d.endpoints[index], fd)?) }
+    true
+}
+
+priv fn save_virtual_packet(net: SavedInet, packet: UdpPacket, mut f: FileImage, mut out: std.bytes.Bytes)
+    fails { Error } {
+    ensure(packet.src.port != 0 && packet.src.saved_loopback(net.ipv6) &&
+        packet.dst.port == net.port && packet.dst.saved_loopback(net.ipv6),
+        "non-loopback UDP datagram")?
+    let size = packet.payload.len()
+    ensure(f.datagrams.len() < SOCKET_QUEUE_MESSAGES && size <= SOCKET_QUEUE_LIMIT - f.bytes &&
+        size <= MAX_FD_BYTES - out.len(), "UDP queue too large")?
+    let message = Datagram {
+        source: packet.src.port, size: size.to_u32(),
+        hops: if net.packet.receive_hops { .Some(packet.hops) } else { .None },
+        traffic: if net.packet.receive_class { .Some(packet.class) } else { .None },
+    }
+    validate_packet_fields(net, message)?
+    out.push_bytes(packet.payload)
+    f.datagrams.push(message)
+    f.bytes = f.bytes + size
+}
+
+// Read both halves of the FIFO without peeking the marker, consuming
+// packets or changing queue order. A failed checkpoint and a repeated
+// --leave-running capture leave empty datagrams in exactly the same place.
+priv fn save_virtual_queue(net: SavedInet, queue: PendingQueue<UdpPacket>, mut f: FileImage, mut out: std.bytes.Bytes)
+    fails { Error } {
+    for i in 0..queue.ready.len() {
+        save_virtual_packet(net, queue.ready[queue.ready.len()-1-i], mut f, mut out)?
+    }
+    for packet in queue.backlog { save_virtual_packet(net, packet, mut f, mut out)? }
+}
+
+fn capture_private_datagrams(mut f: FileImage, fd: i32, d: UdpDomain, mut out: std.bytes.Bytes)
+    -> bool needs { Linux } fails { Error, std.os.Errno } {
+    if d.endpoints.is_empty() { return false }
+    let index = d.index(route_cookie(fd)?) ?? { return false }
+    let net = f.inet.clone() ?? { fail Error { message: "missing virtual UDP socket" } }
+    ensure(d.endpoints[index].inode == f.inode && !d.endpoints[index].queue.is_empty(),
+        "virtual UDP queue changed during checkpoint")?
+    let start = out.len()
+    save_virtual_queue(net, d.endpoints[index].queue, mut f, mut out)?
+    net.udp_charge = probe_udp_charge(net, f.datagrams, out.view_range(start, out.len()))?
+    ensure(net.udp_charge != 0, "incomplete UDP queue")?
+    f.inet = .Some(net)
+    true
+}
+
+test "virtual UDP checkpoint preserves both FIFO halves without marking empty datagrams" {
+    let net = SavedInet { ipv6: false, wildcard: false, port: 5000, tcp: false,
+        packet: PacketTuning { receive_class: true, receive_hops: true } }
+    let queue: PendingQueue<UdpPacket> = PendingQueue {}
+    let address = UdpAddress { low: UDP_MAPPED | 0x7f000001, port: net.port }
+    let p = UdpPacket { src: address, dst: address, hops: 0, class: 0, payload: std.bytes.Bytes.new() }
+    for n in 0..5 {
+        if n == 3 {
+            assert queue.ready.pop()?.hops == 1
+            assert queue.prepare()
+        }
+        let item = p.clone()
+        item.hops = n.to_u8() + 1
+        item.class = 5 - n.to_u8()
+        if n == 1 || n == 3 { item.payload.push_byte(n.to_u8()) }
+        queue.push(move item)
+    }
+    for _ in 0..2 {
+        let out = std.bytes.Bytes.new()
+        let f = FileImage { fd: 512, path: "", offset: 0, flags: 0, device: 0, inode: 1,
+            size: 0, seconds: 0, nanos: 0 }
+        save_virtual_queue(net, queue, mut f, mut out)?
+        assert f.bytes == 2 && out.view_of() == [1u8, 3] && f.datagrams.len() == 4
+        for i in 0..4 {
+            assert f.datagrams[i].hops == .Some(i.to_u8() + 2)
+            assert f.datagrams[i].traffic == .Some(4 - i.to_u8())
+            assert f.datagrams[i].size == (if i % 2 == 0 { 1 } else { 0 })
+        }
+        p.dst.low = UDP_MAPPED | 0x7f000002
+        assert (try save_virtual_packet(net, p, mut f, mut out)).is_err()
+        assert queue.ready.len() == 2 && queue.backlog.len() == 2
+    }
+}

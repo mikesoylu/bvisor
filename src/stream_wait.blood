@@ -1,0 +1,328 @@
+namespace bvisor
+
+// For a finite read-only wait, save the caller's copied interest set
+// and timeout. Keep no application fd, memory pin or epoll alias while
+// sleeping. Edge watches on the private epoll instance disappear when
+// the last description closes. Recheck cookies before each observation.
+@derive(Copy)
+struct StreamInterest {
+    number: u32
+    events: u32
+    data: u64 = 0
+    cookie: u64 = 0
+    mask: u32 = 0
+}
+
+struct StreamWait {
+    request: Request
+    closer: i32
+    deadline: u64
+    interests: Vec<StreamInterest> = []
+    registrations: str = ""
+    edge: i32 = -1
+    check: u64 = 0
+}
+
+priv fn stream_deadline(r: Request) -> u64 needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let now = std.sys.Clock.now()
+    if r.nr == 232 || r.nr == 281 || r.nr == 7 {
+        let ms = if r.nr == 7 { r.c } else { r.d }
+        if (ms & 0x80000000) != 0 { return 0 }
+        return now + (ms & 0xffffffff)*1000000
+    }
+    let ptr = if r.nr == 271 { r.c } else if r.nr == 441 { r.d } else { r.e }
+    if ptr == 0 { return 0 }
+    let timeout = r.input(ptr, 16)?
+    let sec = std.bytes.load_u64_le(timeout, 0)
+    let frac = std.bytes.load_u64_le(timeout, 8)
+    let unit = if r.nr == 23 { 1000u64 } else { 1u64 }
+    if sec > 0x7fffffffffffffff || frac >= 1000000000/unit { fail std.os.Errno { code: 22 } }
+    now + std.num.min(sec, 9223372035)*1000000000 + frac*unit
+}
+
+priv fn StreamWait.select_set(mut w: StreamWait) -> bool needs { Linux } fails { std.os.Errno } {
+    let r = w.request
+    let n = r.a & 0xffffffff
+    if n == 0 || n > 1024 || r.b == 0 { return false }
+    let width = ((n + 63) / 64) * 8
+    let clear = std.bytes.Bytes.zeroed(width)
+    for ptr in [r.c, r.d] {
+        if ptr != 0 && r.input(ptr, width)?.view_of() != clear.view_of() { return false }
+    }
+    let read = r.input(r.b, width)?
+    for i in 0..n {
+        if (read.byte(i/8) & (1u8 << (i%8).to_u8())) == 0 { continue }
+        if w.interests.len() >= UDP_POLL_FILES { return false }
+        w.interests.push(StreamInterest { number: i.to_u32(), events: 0x59 })
+    }
+    !w.interests.is_empty()
+}
+
+priv fn StreamWait.poll_set(mut w: StreamWait) -> bool needs { Linux } fails { std.os.Errno } {
+    let r = w.request
+    if r.b == 0 || r.b > UDP_POLL_FILES || (r.nr == 271 && r.d != 0) { return false }
+    let entries = r.input(r.a, r.b*8)?
+    for i in 0..r.b {
+        let number = std.bytes.load_u32_le(entries, 8*i)
+        let events = std.bytes.load_u16_le(entries, 8*i+4).to_u32()
+        if number > 0x7fffffff || (events & 0xdfa6) != 0 || (events & 0x2041) == 0 { return false }
+        w.interests.push(StreamInterest { number, events: events | 24 })
+    }
+    true
+}
+
+priv fn StreamWait.epoll_info(w: StreamWait) -> str needs { Linux } fails { Error, std.os.Errno } {
+    let ep = w.request.held_file()?
+    defer { if (socket_scalar(ep, 38) ?? 0) == 6 { release_tcp(w.closer, ep) } else { close(ep) } }
+    bounded_proc_lines("/proc/self/fdinfo/$ep", 8192)?
+}
+
+priv fn StreamWait.epoll_set(mut w: StreamWait) -> bool needs { Linux } fails { Error, std.os.Errno } {
+    let r = w.request
+    let n = r.c & 0xffffffff
+    if n == 0 || n > 178956970 || r.b == 0 || r.b > 0x7fffffffffff - n*12 { return false }
+    let seen = Set.new<i32>()
+    w.registrations = w.epoll_info()?
+    for line in w.registrations.lines() {
+        if !line.starts_with("tfd:") { continue }
+        let item = parse_interest(line)?
+        if !seen.insert(item.target) || seen.len() > UDP_POLL_FILES { return false }
+        // Do not consume an edge or remove a one-shot notification by
+        // observing the guest's ready list. Only level-triggered reads.
+        if (item.events & 0xffffdfa6) != 0 || (item.events & 0x2041) == 0 { return false }
+        w.interests.push(StreamInterest { number: item.target.to_u32(), events: item.events, data: item.data })
+    }
+    !w.interests.is_empty()
+}
+
+priv fn StreamWait.pin(w: StreamWait, item: StreamInterest, t: LoopStreams) -> (i32, u64)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let r = w.request
+    let lookup = r
+    lookup.a = item.number.to_u64()
+    let fd = lookup.held_file()?
+    errdefer { if (socket_scalar(fd, 38) ?? 0) == 6 { release_tcp(w.closer, fd) } else { close(fd) } }
+    let cookie = route_cookie(fd)?
+    let i = t.by_cookie.lookup(cookie) ?? { fail std.os.Errno { code: 9 } }
+    ensure((item.cookie == 0 || item.cookie == cookie) && t.sockets[i].ip.connected, "changed TCP endpoint")?
+    if !w.registrations.is_empty() {
+        let slot = [(r.a & 0xffffffff).to_u32(), item.number, 0u32]
+        if !r.valid() || Linux.compare_watch(312, r.tid.to_i64(), r.tid.to_i64(), 7, item.number.to_i64(), slot)? != 0 {
+            fail std.os.Errno { code: 9 }
+        }
+    }
+    (fd, i)
+}
+
+priv fn StreamWait.arm(w: StreamWait, t: LoopStreams) needs { Linux } fails { Error, std.os.Errno } {
+    let record = std.bytes.Bytes.zeroed(12)
+    let seen = Set.new<u64>()
+    for item in w.interests {
+        if !seen.insert(item.cookie) { continue }
+        let (fd, _) = w.pin(item, t)?
+        defer close(fd)
+        record.put_u32_le(0, POLL_EDGE | 0x2043)
+        let _ = Linux.epoll_update(w.edge, 1, fd, record)?
+    }
+}
+
+// Unix streams reflect a peer's read shutdown on the local writer.
+// Linux TCP only signals a FIN to the reader. Correct HUP on a verified
+// reciprocal pair while both endpoints are still open.
+priv fn threshold_mask(t: LoopStreams, i: u64, fd: i32, interests: u32, mut live: Set<u64>)
+    -> (u32, bool) needs { Linux } fails { std.os.Errno } {
+    let row = [fd.to_u64() | ((interests | 0x2002).to_u64() << 32)]
+    let _ = Linux.poll(mut row, 1, 0)?
+    let mask = (row[0] >> 48).to_u32()
+    let guarded = false
+    if t.read_closed && (mask & 0x2010) == 0x2010 && t.sockets[i].ip.closed != 3 &&
+        t.by_cookie.lookup(t.sockets[i].peer_cookie) is .Some(peer) {
+        let local = t.sockets[i].ip.closed
+        let remote = t.sockets[peer].ip.closed
+        if t.sockets[peer].peer_cookie == t.sockets[i].ip.cookie &&
+            (remote & 1) != 0 && ((local & 1) != 0 || (remote & 2) != 0) {
+            if live.is_empty() { live = local_socket_inodes()? }
+            if live.contains(t.sockets[peer].ip.inode) { mask = mask & 0xffffffef; guarded = true }
+        }
+    }
+    if t.thresholds && (interests & 65) != 0 && (mask & 0x203a) == 0 {
+        let threshold = socket_scalar(fd, 18)?
+        if threshold > 1 && tcp_inq(fd)? < threshold.to_u64() { return (0, true) }
+    }
+    (mask & interests, guarded)
+}
+
+priv fn StreamWait.sample(mut w: StreamWait, t: LoopStreams) -> (bool, u64) needs { Linux }
+    fails { Error, std.os.Errno } {
+    if w.edge >= 0 {
+        for _ in 0..w.interests.len() { if read_edge(w.edge)? == 0 { break } }
+        if !w.registrations.is_empty() && w.registrations != w.epoll_info()? { fail std.os.Errno { code: 4 } }
+    }
+    let active = false
+    let count = 0u64
+    let live = Set.new<u64>()
+    for j in 0..w.interests.len() {
+        let item = w.interests[j]
+        let (fd, i) = w.pin(item, t)?
+        defer close(fd)
+        let (mask, guarded) = threshold_mask(t, i, fd, item.events, mut live)?
+        if guarded { active = true }
+        if mask != 0 { count = count + 1 }
+        w.interests[j].cookie = t.sockets[i].ip.cookie
+        w.interests[j].mask = mask
+    }
+    (active, count)
+}
+
+priv fn StreamWait.remaining(w: StreamWait, now: u64, ptr: u64, mut pins: SubmissionPins) needs { Linux } {
+    if ptr == 0 { return }
+    let ns = w.deadline - std.num.min(w.deadline, now)
+    let data = std.bytes.Bytes.new()
+    data.push_u64_le(ns/1000000000)
+    data.push_u64_le((ns%1000000000)/(if w.request.nr == 23 { 1000u64 } else { 1u64 }))
+    let _ = pins.output(w.request, ptr, data)
+}
+
+priv fn StreamWait.deliver(w: StreamWait, count: u64, now: u64) needs { Linux } {
+    let r = w.request
+    if !r.valid() { return }
+    let pins = SubmissionPins {}
+    defer release_pins(pins)
+    if r.nr == 23 || r.nr == 270 {
+        let data = std.bytes.Bytes.zeroed((((r.a & 0xffffffff)+63)/64)*8)
+        for item in w.interests {
+            if item.mask == 0 { continue }
+            let offset = item.number.to_u64()/8
+            let bit = data.byte(offset) | (1u8 << (item.number%8).to_u8())
+            data.set(offset, bit)
+        }
+        let code = pins.output(r, r.b, data)
+        w.remaining(now, r.e, mut pins)
+        r.respond(count, code)
+    } else if r.nr == 7 || r.nr == 271 {
+        for i in 0..w.interests.len() {
+            let mask = w.interests[i].mask
+            let code = pins.output(r, r.a + i*8 + 6, [mask.to_u8(), (mask >> 8).to_u8()])
+            if code != 0 { r.respond(0, code); return }
+        }
+        if r.nr == 271 { w.remaining(now, r.c, mut pins) }
+        r.respond(count, 0)
+    } else if count == 0 { r.respond(0, 0) }
+    else {
+        let out = std.bytes.Bytes.new()
+        for item in w.interests {
+            if item.mask == 0 { continue }
+            out.push_u32_le(item.mask)
+            out.push_u64_le(item.data)
+            if out.len() == (r.c & 0xffffffff)*12 { break }
+        }
+        r.respond(out.len()/12, pins.output(r, r.b, out))
+    }
+}
+
+// Readiness transitions can race a newly armed edge. Consume the initial
+// wake and perform another complete sample after arming. A timeout or a
+// signal never restarts the wait using the user's mutable timeout buffer.
+fn threshold_wait(mut t: LoopStreams, r: Request, closer: i32) -> bool needs { Linux, std.sys.Clock }
+    fails { Error, std.os.Errno } {
+    if (!t.thresholds && !t.read_closed) || t.sockets.is_empty() { return false }
+    let end = stream_deadline(r)?
+    if end == 0 { return false }
+    let w = StreamWait { request: r, closer, deadline: end }
+    let supported = match r.nr {
+        23 | 270 => t.thresholds && w.select_set()?,
+        7 | 271 => w.poll_set()?,
+        232 | 281 | 441 => w.epoll_set()?,
+        _ => false,
+    }
+    if !supported { return false }
+    let (active, count) = w.sample(t)?
+    if !active { return false }
+    let now = std.sys.Clock.now()
+    if count != 0 || now >= end { w.deliver(count, now); return true }
+    let total = w.interests.len()
+    for p in t.readers { total = total + p.interests.len() }
+    if total > UDP_POLL_BUDGET || t.readers.len() >= UDP_POLL_FILES { r.respond(0, 11); return true }
+    let edge = Linux.epoll_new(CLOEXEC)?
+    errdefer close(edge)
+    w.edge = edge
+    w.arm(t)?
+    let (_, ready) = w.sample(t)?
+    let after = std.sys.Clock.now()
+    if ready != 0 || after >= end { close(edge); w.deliver(ready, after); return true }
+    w.check = after + 50000000
+    t.readers.push(move w)
+    true
+}
+
+fn stream_probe(mut t: LoopStreams, r: Request, closer: i32) needs { Linux, std.sys.Clock } {
+    if !(threshold_wait(mut t, r, closer) ?? false) { r.direct() }
+}
+
+fn LoopStreams.watch_readers(t: LoopStreams, mut fds: Vec<u64>, timeout: i32) -> i32 needs { std.sys.Clock } {
+    if t.readers.is_empty() { return timeout }
+    let limit = if t.resample { 0 } else { timeout }
+    let now = std.sys.Clock.now()
+    for w in t.readers {
+        fds.push(watch(w.edge))
+        limit = deadline_ms(std.num.min(w.deadline, w.check), now, limit)
+    }
+    limit
+}
+
+fn LoopStreams.service_readers(mut t: LoopStreams, fds: Vec<u64>, start: u64) needs { Linux, std.sys.Clock } {
+    if t.readers.is_empty() { return }
+    let now = std.sys.Clock.now()
+    let j = t.readers.len()
+    while j > 0 {
+        j = j - 1
+        if !t.resample && !ready(fds[start+j]) && now < t.readers[j].check && now < t.readers[j].deadline { continue }
+        let w = t.readers.swap_remove(j) ?? { continue }
+        if w.request.valid() {
+            try {
+                let (_, count) = w.sample(t)?
+                if count == 0 && now < w.deadline {
+                    w.check = now + 50000000
+                    t.readers.push(move w)
+                    continue
+                }
+                w.deliver(count, now)
+            } catch {
+                Error { .. } => w.request.respond(0, 9),
+                std.os.Errno { code } => w.request.respond(0, code.to_u32()),
+            }
+        }
+        close(w.edge)
+    }
+    t.resample = false
+}
+
+fn LoopStreams.forget_readers(mut t: LoopStreams, listener: i32) needs { Linux } {
+    let i = t.readers.len()
+    while i > 0 {
+        i = i - 1
+        if t.readers[i].request.fd != listener { continue }
+        let expired = t.readers.swap_remove(i) ?? { continue }
+        close(expired.edge)
+    }
+}
+
+test "a TCP threshold monitor cannot hold the last stream alias open" {
+    provide { Linux } {
+        let pair: [i32; 2] = [-1, -1]
+        let _ = Linux.pair(1, 0x801 | CLOEXEC, 0, mut pair)?
+        defer close(pair[1])
+        let alias = Linux.fcntl(pair[0], 1030, 3)?
+        let edge = Linux.epoll_new(CLOEXEC)?
+        defer close(edge)
+        let record = std.bytes.Bytes.zeroed(12)
+        record.put_u32_le(0, POLL_EDGE | 0x2043)
+        let _ = Linux.epoll_update(edge, 1, pair[0], record)?
+        close(pair[0])
+        let row = [pair[1].to_u64() | (0x2000u64 << 32)]
+        assert Linux.poll(mut row, 1, 0)? == 0
+        close(alias)
+        assert Linux.poll(mut row, 1, 0)? == 1 && (row[0] >> 48) == 0x2010
+        assert read_edge(edge)? == 0
+    }
+}

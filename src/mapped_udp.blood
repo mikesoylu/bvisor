@@ -1,0 +1,116 @@
+namespace bvisor
+
+// The only authority to reply is a live sender record established by
+// recvfrom on a launch-time loopback binding. Never interpret a guest
+// address or port as the destination of an outer-network send.
+struct LoopSender {
+    host: i32
+    client: std.bytes.Bytes
+    port: u16
+    service: u16
+    cookie: u64
+    expires: u64
+}
+
+fn UdpDomain.sweep_clients(mut d: UdpDomain, now: u64, expired: u64) {
+    let i = d.clients.len()
+    while i > 0 {
+        i = i - 1
+        if d.clients[i].expires > now && d.clients[i].cookie != expired { continue }
+        let _ = d.clients.swap_remove(i) ?? { continue }
+    }
+}
+
+priv fn UdpDomain.sender_port(mut d: UdpDomain) -> u16 fails { std.os.Errno } {
+    if d.first == 0 || d.last < d.first { fail std.os.Errno { code: 99 } }
+    let count = d.last - d.first + 1
+    for _ in 0..count {
+        let candidate = d.first + d.next
+        d.next = (d.next + 1) % count
+        let reserved = for p in d.reserved { if candidate >= p.0 && candidate <= p.1 { break true } } else { false }
+        if reserved { continue }
+        let port = candidate.to_u16()
+        let local = for ep in d.endpoints { if ep.local.port == port { break true } } else { false }
+        if local { continue }
+        let held = for peer in d.clients { if peer.port == port { break true } } else { false }
+        if !held { return port }
+    }
+    fail std.os.Errno { code: 99 }
+}
+
+fn UdpDomain.mapped_input(mut d: UdpDomain, binding: PortBinding, client: [u8], body: [u8], now: u64)
+    needs { Linux } fails { std.os.Errno } {
+    if d.endpoints.is_empty() || !binding.udp || binding.ingress || body.len() > 65507 ||
+        !mapped_client(client, 16) || !mapped_client(binding.target, 16) ||
+        std.bytes.load_u32_be(binding.target, 4) != 0x7f000001 { return }
+    let service = std.bytes.load_u16_be(binding.target, 2)
+    let index = for i in 0..d.clients.len() {
+        if d.clients[i].host == binding.fd && d.clients[i].service == service &&
+            Linux.compare(client, d.clients[i].client, 8) == 0 { break i }
+    } else { d.clients.len() }
+    if index >= 128 { return }
+    let port = if index == d.clients.len() { d.sender_port()? } else { d.clients[index].port }
+    let src = UdpAddress { low: UDP_MAPPED | 0x7f000001, port }
+    let dst = UdpAddress { low: UDP_MAPPED | 0x7f000001, port: service }
+    let receiver = d.unicast_receiver(src, dst) ?? { return }
+    let cookie = d.endpoints[receiver].cookie
+    let expires = now + 30000000000
+    if index == d.clients.len() {
+        let addr = std.bytes.Bytes.new()
+        addr.push_bytes(client)
+        d.clients.push(LoopSender { host: binding.fd, client: addr, port, service, cookie, expires })
+    } else {
+        d.clients[index].cookie = cookie
+        d.clients[index].expires = expires
+    }
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(body)
+    d.bytes = d.bytes + body.len() + 28
+    d.packets = d.packets + 1
+    d.endpoints[receiver].enqueue(UdpPacket { src, dst, hops: d.default_ttl.to_u8(), class: 0, payload }, false)
+}
+
+fn UdpDomain.mapped_reply(mut d: UdpDomain, cookie: u64, packet: UdpPacket) -> bool needs { Linux, std.sys.Clock } {
+    let ip = UdpAddress { low: UDP_MAPPED | 0x7f000001, port: 0 }
+    if !packet.src.same_ip(ip) || !packet.dst.same_ip(ip) { return false }
+    for peer in mut d.clients {
+        if peer.cookie != cookie || peer.port != packet.dst.port || peer.service != packet.src.port { continue }
+        let now = std.sys.Clock.now()
+        if now >= peer.expires { return false }
+        let _ = Linux.send_to(peer.host, packet.payload, 0x4040, peer.client, 16) ?? -1
+        peer.expires = now + 30000000000
+        d.bytes = d.bytes + packet.payload.len() + 28
+        d.packets = d.packets + 1
+        return true
+    }
+    false
+}
+
+test "published UDP replies require a live socket generation and the exact private tuple" {
+    provide { Linux, std.sys.Clock.Fixed } {
+        let d = UdpDomain { enabled: true, first: 4000, last: 4002, reserved: [(4001, 4001)] }
+        let local = UdpAddress { low: UDP_MAPPED | 0x7f000001, port: 4000 }
+        let peer = UdpAddress { low: UDP_MAPPED | 0x7f000001, port: 4002 }
+        d.endpoints.push(UdpEndpoint { cookie: 9, writer: -1, inode: 1, uid: 0,
+            family: 2, local, rcvbuf: 4096, notified: true })
+        let b = PortBinding { fd: -1, udp: true, target: loopback_addr(4000)? }
+        let client = loopback_addr(3001)?
+        let now = std.sys.Clock.now()
+        d.mapped_input(b, client, b"hi", now)?
+        d.mapped_input(b, client, b"", now)?
+        assert d.clients.len() == 1 && d.clients[0].port == 4002 && d.clients[0].cookie == 9
+        assert d.endpoints[0].queue.len() == 2
+        let packet = UdpPacket { src: local, dst: peer, hops: 64, class: 0, payload: std.bytes.Bytes.new() }
+        assert !d.mapped_reply(8, packet)
+        packet.src.port = 3000
+        assert !d.mapped_reply(9, packet)
+        packet.src = local
+        packet.dst.low = UDP_MAPPED | 0x7f000002
+        assert !d.mapped_reply(9, packet)
+        d.sweep_clients(now + 30000000000, 0)
+        assert d.clients.is_empty()
+        d.mapped_input(b, client, b"data", now)?
+        d.sweep_clients(0, 9)
+        assert d.clients.is_empty()
+    }
+}

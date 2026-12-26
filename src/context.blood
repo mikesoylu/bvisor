@@ -149,12 +149,12 @@ fn check_stopped(s: Supervisor, t: Task, request: Control, memory: i32, text: st
             "pending Unix connections require --platform=ptrace and no other tasks since launch")?
     }
     policy.validate(task, s.record.network)?
-    capture_udp_shutdown(mut task.entries, s.kernel.shutdowns)?
-    capture_memberships(mut task, t, owners, s.kernel.memberships)?
+    capture_udp_shutdown(mut task.entries, s.kernel.shutdowns, s.kernel.routes.udp)?
+    capture_memberships(mut task, t, owners, s.kernel.memberships, s.kernel.routes.udp)?
     capture_tcp_segments(mut task, t, owners, s.kernel.tcp_segments, detached)?
     capture_edge_state(mut task, t, owners)?
     if policy.disconnect { disconnect_streams(mut task, mut buffers, detached)? }
-    capture_packets(mut task, t, owners, mut buffers)?
+    capture_packets(mut task, t, owners, mut buffers, s.kernel.routes.udp)?
     capture_anonymous(mut task, s.kernel.anonymous, memory, text, mut regions, mut buffers)?
     capture_mappings(mut task, t, root, prefix, s.kernel.proxied, layers, text, mut regions, mut buffers)?
     // With raw images it is cheaper to copy the pages already resident
@@ -361,7 +361,7 @@ fn blocking_lock(call: u64, command: u32) -> bool {
 // PTRACE_INTERRUPT may catch a blocked call at Linux's internal
 // restart boundary. Resume at the original syscall instruction with
 // the same arguments in registers and the restored descriptor table.
-fn stopped_regs(t: Task, memory: i32, mut interrupted: Map<i32, std.bytes.Bytes>, mut pending: InterruptedFd) -> std.bytes.Bytes
+fn stopped_regs(t: Task, memory: i32, polls: Vec<UdpPoll>, mut interrupted: Map<i32, std.bytes.Bytes>, mut pending: InterruptedFd) -> std.bytes.Bytes
     needs { Linux } fails { Error, std.os.Errno } {
     let regs = std.bytes.Bytes.zeroed(REG_SIZE)
     let _ = Linux.trace_buf(101, 12, t.pid.to_i64(), 0, mut regs.slice_mut(0, REG_SIZE))?
@@ -379,7 +379,7 @@ fn stopped_regs(t: Task, memory: i32, mut interrupted: Map<i32, std.bytes.Bytes>
             }
             original = std.bytes.load_u64_le(previous, 120)
         }
-        if original == 7 || original == 35 || original == 230 || original == 202 {
+        if (original == 7 && result == 0xfffffffffffffdfc) || original == 35 || original == 230 || original == 202 {
             if std.bytes.load_u64_le(regs, 120) != 219 { interrupted.insert(t.pid, regs.clone()) }
         }
         if original == 35 || original == 230 {
@@ -393,8 +393,8 @@ fn stopped_regs(t: Task, memory: i32, mut interrupted: Map<i32, std.bytes.Bytes>
                 regs.put_u64_le(if clock { 96 } else { 112 }, remaining)
             } else { ensure(flags == 1, "unsupported clock sleep flags")? }
         } else if original == 7 {
-            ensure(std.bytes.load_u32_le(regs, 96) >= 0x80000000 && result == 0xfffffffffffffdfc,
-                "timed poll has no userspace remainder")?
+            let native = std.bytes.load_u32_le(regs, 96) >= 0x80000000 && result == 0xfffffffffffffdfc
+            ensure(native || queued_ip_poll(t, regs, polls), "timed poll has no userspace remainder")?
         } else if original == 23 || original == 270 || original == 271 || original == 34 || original == 130 {
             // select, pselect6 and ppoll write the remaining duration
             // back to the caller. pause and rt_sigsuspend have no timeout.
@@ -569,7 +569,8 @@ fn save_process(mut s: Supervisor, t: Task, output: i32, r: Control, workers: Ve
     // Record any interrupted wait before descriptor or filesystem
     // validation can fail. A retry may observe only restart_syscall.
     let pending_fd = InterruptedFd {}
-    let regs = stopped_regs(t, memory, mut s.interrupted, mut pending_fd)?
+    let polls = s.kernel.routes.udp.polls
+    let regs = stopped_regs(t, memory, polls, mut s.interrupted, mut pending_fd)?
     let frozen_at = interval_now()?
     let timer_clocks = RingTimes { mono: ring_clock_now(1)?, wall: ring_clock_now(0)?, boot: ring_clock_now(7)? }
     let text = stopped_maps(t, "maps", MAX_META)?
@@ -587,11 +588,11 @@ fn save_process(mut s: Supervisor, t: Task, output: i32, r: Control, workers: Ve
     let layout = capture_layout(t, text, regions)?
     // Register sets and per-task tables always use the same order.
     // Save nonleader threads first, then the descendant processes.
-    let contexts = capture_workers(mut task, s.tracer.siglog, workers, forks, memory, regions, mut s.interrupted)?
+    let contexts = capture_workers(mut task, s.tracer.siglog, workers, forks, memory, regions, polls, mut s.interrupted)?
     reap_numa(mut s.kernel.numa)
     if !forks.is_empty() {
         capture_forks(mut task, t, s.dir, forks, s.tracer.siglog, memory, text, layout, regions, regs,
-            extended.len(), s.kernel.numa, mut s.interrupted, mut buffers, mut contexts)?
+            extended.len(), s.kernel.numa, polls, mut s.interrupted, mut buffers, mut contexts)?
     }
     validate_workers(task, regions, contexts, extended.len())?
     capture_ring_indices(mut task, s.tracer.indices, s.kernel.io_rings, t, workers, forks)?
@@ -718,7 +719,7 @@ fn checkpoint_process(mut s: Supervisor, output: i32, client: i32, r: Control) n
     // An ordinary, untouched socket receive can restart at the syscall
     // instruction. The descriptor image validates the endpoint below.
     for w in s.kernel.routes.waiting {
-        ensure(w.endpoint.is_some() && w.progress == 0 && w.batch.done == 0,
+        ensure((w.endpoint.is_some() || w.udp) && w.progress == 0 && w.batch.done == 0,
             "cannot checkpoint a pending route receive or a partial socket read")?
     }
     ensure(s.kernel.attrs.used == 0 || !r.args.is_empty(), "extended attributes require a filesystem checkpoint")?

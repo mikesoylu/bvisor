@@ -76,6 +76,9 @@ def observe_guest():
     isolated("setresgid different", lambda: result(libc.setresgid(-1, 456 if os.getgid() == 0 else 0, -1)))
     isolated("setgroups one", lambda: result(libc.setgroups(1, (c.c_uint32 * 1)(456))))
     record("no new privileges", libc.prctl(39, 0, 0, 0, 0))
+    record("get keepcaps", libc.prctl(7, 0, 0, 0, 0))
+    isolated("clear keepcaps", lambda: result(libc.prctl(8, 0, 0, 0, 0)))
+    record("securebits", libc.prctl(27, 0, 0, 0, 0))
     header = (c.c_uint32 * 2)()
     record("capget version discovery", libc.syscall(125, header, None))
     results["capability version"] = header[0]

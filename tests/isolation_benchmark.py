@@ -17,6 +17,18 @@ clock = time.perf_counter_ns
 times = {}
 uid = os.getuid()
 lib = ctypes.CDLL(None, use_errno=True)
+for name, call in (
+    ('getuid', os.getuid),
+    ('getgid', os.getgid),
+    ('getresuid', os.getresuid),
+    ('getgroups, count', lambda: lib.getgroups(0, None)),
+):
+    expected = call()
+    assert expected != -1
+    start = clock()
+    for _ in range(2048):
+        assert call() == expected
+    times[name] = (clock() - start) / 2048
 for name, call, argument, result in (
     ('setuid, unchanged', lib.setuid, uid, 0),
     ('setuid, unmapped', lib.setuid, uid ^ 1, -1),

@@ -173,6 +173,25 @@ for family, host in ((2, "127.0.0.1"), (10, "::1")):
             os.close(rd)
             os.close(wr)
 
+    # Closing the last alias releases even a fully shut-down endpoint.
+    # A half-close must retain its port and report only the requested bits.
+    with select.epoll() as events, udp(family) as endpoint, udp(family) as competitor:
+        endpoint.bind((host, 0))
+        if family == 10:
+            assert endpoint.getsockopt(41, socket.IPV6_V6ONLY) == 1
+        address = endpoint.getsockname()
+        endpoint.connect(address)
+        with endpoint.dup() as alias:
+            endpoint.close()
+            events.register(alias, select.EPOLLRDHUP)
+            alias.shutdown(socket.SHUT_RD)
+            assert events.poll(0) == [(alias.fileno(), select.EPOLLRDHUP)]
+            alias.shutdown(socket.SHUT_WR)
+            assert events.poll(0) == [(alias.fileno(), select.EPOLLRDHUP | select.EPOLLHUP)]
+            alias.shutdown(socket.SHUT_RDWR)
+            rejected(lambda: competitor.bind(address), errno.EADDRINUSE)
+        competitor.bind(address)
+
     # Bursts of packets retain FIFO order and MSG_PEEK does not drain.
     with udp(family) as receiver, udp(family) as sender:
         receiver.bind((host, 0))

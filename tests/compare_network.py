@@ -51,6 +51,30 @@ def observe_guest(samples):
                 elapsed.append((time.perf_counter_ns() - start) / (loops * 1000))
         timings[f"{name} {size:5d} B"] = elapsed
 
+    def bench_epoll(sender, receiver):
+        if not samples:
+            return
+        # A small event loop with a real bounded write, an epoll wake
+        # and a read. Exercise both probe and blocking wait variants.
+        payload = bytes(range(128))
+        loops = 256
+        with select.epoll() as events:
+            events.register(receiver, select.EPOLLIN)
+            for timeout, label in ((-1, "TCP wait"), (0, "TCP probe")):
+                elapsed = []
+                for step in range(samples + 1):
+                    start = time.perf_counter_ns()
+                    for _ in range(loops):
+                        sender.sendall(payload)
+                        ready = events.poll(timeout, 1) or events.poll(1, 1)
+                        if ready != [(receiver.fileno(), select.EPOLLIN)]:
+                            raise ValueError("missing TCP readiness")
+                        if receiver.recv(len(payload), socket.MSG_WAITALL) != payload:
+                            raise ValueError("event-loop payload mismatch")
+                    if step:
+                        elapsed.append((time.perf_counter_ns() - start) / (loops * 1000))
+                timings[label] = elapsed
+
     def udp(name, family, ip):
         with socket.socket(family, socket.SOCK_DGRAM) as reader, \
                 socket.socket(family, socket.SOCK_DGRAM) as writer:
@@ -116,6 +140,7 @@ def observe_guest(samples):
                 if family == socket.AF_INET:
                     for size in (128, 4096, 32768):
                         bench("TCP", client, peer, size, True)
+                    bench_epoll(client, peer)
                 client.shutdown(socket.SHUT_WR)
                 peer.sendall(b"ok")
                 seen[name + " half-close"] = [peer.recv(1).hex(), client.recv(2, socket.MSG_WAITALL).decode()]

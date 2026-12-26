@@ -318,6 +318,14 @@ fn handle(mut s: Supervisor, fd: i32, r: Control, fds: Vec<i32>) -> bool
             }
             ensure(r.path.is_empty() || r.path == "ipv4" || r.path == "ipv6", "invalid forwarding family")?
             let family = if r.path == "ipv6" { 10i32 } else { 2i32 }
+            if s.kernel.routes.udp.streams_enabled() {
+                ensure(!r.path.is_empty() && r.offset > 0 && r.offset <= 65535, "invalid loopback forwarding port")?
+                let stream = s.kernel.routes.udp.forward_stream(family.to_u32(), r.offset.to_u16())?
+                defer close(stream)
+                result.output = "connected"
+                send_fds(fd, std.json.encode(result), [stream])?
+                return false
+            }
             let flags = if r.path.is_empty() { 1 | CLOEXEC } else { 0x801 | CLOEXEC }
             let sock = Linux.socket(family, flags, 0)?
             defer close(sock)
@@ -555,7 +563,7 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
         let ring_base = fds.len()
         timeout = watch_io_rings(s.kernel.io_rings, mut fds, timeout)?
         let ports = fds.len()
-        if !s.ports.bindings.is_empty() { timeout = s.ports.watch_ports(mut fds, timeout) }
+        if !s.ports.bindings.is_empty() { timeout = s.ports.watch_ports(mut fds, timeout, s.kernel.routes.udp) }
         let diagnostics = fds.len()
         if s.diagnostics.signals >= 0 { fds.push(watch(s.diagnostics.signals)) }
         let tracing = fds.len()
@@ -595,12 +603,13 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
             service_io_rings(mut s.kernel.io_rings, fds, ring_base, s.kernel.completions)?
         }
         expire_aio(mut s.kernel.aio)
-        if !s.ports.bindings.is_empty() { s.ports.service(fds, ports) }
         if fuse < parked && (s.kernel.fuse.peer >= 0 || !s.kernel.fuse.files.is_empty()) {
             service_guest_fuse(mut s.kernel.fuse, fds, fuse)
         }
         if parked < routes { service_devices(mut s.kernel.devices, fds, devices) }
         if routes < trees { service_routes(mut s.kernel.routes, fds, routes) }
+        // Consume the old wait list before enqueuing a virtual peer.
+        if !s.ports.bindings.is_empty() { s.ports.service(fds, ports, mut s.kernel.routes.udp) }
         if trees < count { reap_trees(mut s.kernel.mount_handles, fds, trees) }
         if !s.events.clients.is_empty() {
             service_observers(mut s.events, s.record.state.id, fds, event_base)
@@ -668,7 +677,7 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
                         close(s.final_metrics)
                     }
                     s.record.exitStatus = code.to_i32()
-                    if !s.ports.bindings.is_empty() { s.ports.finish() }
+                    s.ports.finish(mut s.kernel.routes.udp.tcp.forwards)
                     transition(mut s, "stopped")?
                     let raw = if s.saved { 0i32 }
                         else if s.kernel.init_signal != 0 && (status[0] & 127) == 9 { s.kernel.init_signal }
@@ -990,11 +999,12 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     // A private loopback domain can own its datagram port table.
     // Shared networks and external relays need a common transport.
     let virtual_udp = (kernel.private_tcp_options || udp_relay) && sandbox.is_empty() && !o.system_guest &&
-        !o.shim_cni && !o.iouring && o.execution.ports.is_empty() &&
-        !late_trace && resume.task.is_none()
+        !o.shim_cni && !o.iouring && resume.task.is_none()
     let small = (o.guest_fuse || virtual_udp) && fuse_small_table(config.process, host_limits)?
     let fuse_compat = o.guest_fuse && (o.fuse_compat || small)
-    let udp_compat = virtual_udp && (small || o.fuse_compat)
+    // sandboxexec reserves the conventional low numbers for its first
+    // application sockets. Check every slot when publishing ports.
+    let udp_compat = virtual_udp && (small || o.fuse_compat || !o.execution.ports.is_empty())
     // Landlock ABI 4 lets the workload add per-thread TCP port
     // restrictions. Keep sockets in the task from creation so even
     // pre-existing sockets obey a later restrict_self at bind/connect.

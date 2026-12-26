@@ -70,7 +70,7 @@ fn mapped_client(addr: [u8], len: u32) -> bool {
         std.bytes.load_u16_be(addr, 2) > 0 && addr[4] == 127
 }
 
-fn mapped_accept(binding: PortBinding, now: u64) -> Forward needs { Linux } fails { std.os.Errno, Error } {
+fn mapped_accept(binding: PortBinding, now: u64, mut d: UdpDomain) -> Forward needs { Linux } fails { std.os.Errno, Error } {
     let local = Linux.accept(binding.fd, 0, 0, CLOEXEC | 0x800)?
     errdefer close(local)
     let size = binding.target.len()
@@ -81,6 +81,13 @@ fn mapped_accept(binding: PortBinding, now: u64) -> Forward needs { Linux } fail
     if ipv6 { ensure(binding.ingress && pod_peer6(addr, len[0]), "expected an IPv6 CNI peer")? }
     else if binding.ingress { ensure(pod_peer(addr, len[0]), "expected a CNI peer")? }
     else { ensure(mapped_client(addr, len[0]), "expected a loopback peer")? }
+    if d.streams_enabled() {
+        ensure(!binding.ingress && !ipv6 && mapped_client(binding.target, 16) &&
+            std.bytes.load_u32_be(binding.target, 4) == 0x7f000001, "expected a loopback target")?
+        let (remote, source, inode) = d.forward_queue(2, std.bytes.load_u16_be(binding.target, 2))?
+        d.tcp.mapped.insert(source, inode)
+        return Forward { local, remote, mapped: source, control: -1, deadline: 0 }
+    }
     let remote = Linux.socket(if ipv6 { 10 } else { 2 }, 0x801 | CLOEXEC, 0)?
     errdefer close(remote)
     let deadline = try {
@@ -93,8 +100,9 @@ fn mapped_accept(binding: PortBinding, now: u64) -> Forward needs { Linux } fail
     Forward { local, remote, control: -1, deadline }
 }
 
-fn MappedPorts.watch_ports(p: MappedPorts, mut fds: Vec<u64>, timeout: i32) -> i32 needs { std.sys.Clock } {
+fn MappedPorts.watch_ports(p: MappedPorts, mut fds: Vec<u64>, timeout: i32, d: UdpDomain) -> i32 needs { std.sys.Clock } {
     let next = timeout
+    for peer in d.clients { next = deadline_timeout(peer.expires, next) }
     for b in p.bindings {
         fds.push(if b.udp || p.streams.len() < 64 { watch(b.fd) } else { 0xffffffff })
     }
@@ -114,7 +122,7 @@ fn MappedPorts.watch_ports(p: MappedPorts, mut fds: Vec<u64>, timeout: i32) -> i
 // Each loopback sender gets one connected socket in the private network.
 // The guest never supplies a host address. At capacity, new senders lose
 // packets. An idle tuple is discarded after 30 seconds.
-fn mapped_datagram(binding: PortBinding, mut senders: Vec<MappedSender>, mut packet: std.bytes.Bytes, now: u64)
+fn mapped_datagram(binding: PortBinding, mut senders: Vec<MappedSender>, mut packet: std.bytes.Bytes, now: u64, mut d: UdpDomain)
     needs { Linux } fails { std.os.Errno } {
     if packet.is_empty() { packet.resize(65536, 0) }
     let client = std.bytes.Bytes.zeroed(16)
@@ -122,6 +130,10 @@ fn mapped_datagram(binding: PortBinding, mut senders: Vec<MappedSender>, mut pac
     let n = Linux.receive_from(45, binding.fd.to_i64(), mut packet.slice_mut(0, 65536), 65536, 0x40,
         mut client.slice_mut(0, 16), mut size)?.to_u64()
     if !mapped_client(client, size[0]) { return }
+    if d.isolated() {
+        d.mapped_input(binding, client, packet.view_range(0, n), now)?
+        return
+    }
     let expires = now + 30000000000
     for peer in mut senders {
         if peer.host != binding.fd || Linux.compare(client, peer.client, 8) != 0 { continue }
@@ -149,8 +161,9 @@ fn relay_datagram(mut sender: MappedSender, mut packet: std.bytes.Bytes, now: u6
 
 // One bounded step per ready socket. Drain the previous poll set before
 // appending new peers, so descriptor reuse cannot redirect readiness.
-fn MappedPorts.service(mut p: MappedPorts, fds: Vec<u64>, base: u64) needs { Linux, std.sys.Clock } {
+fn MappedPorts.service(mut p: MappedPorts, fds: Vec<u64>, base: u64, mut d: UdpDomain) needs { Linux, std.sys.Clock } {
     let now = std.sys.Clock.now()
+    if !d.clients.is_empty() { d.sweep_clients(now, 0) }
     let tcp = base + p.bindings.len()
     let udp = tcp + 2*p.streams.len()
     let i = p.senders.len()
@@ -171,6 +184,7 @@ fn MappedPorts.service(mut p: MappedPorts, fds: Vec<u64>, base: u64) needs { Lin
         // The control-socket path in forward_step is never used.
         if !(forward_step(mut p.streams[i], [], up, down, now) ?? false) {
             let old = p.streams.swap_remove(i) ?? { continue }
+            if old.mapped != 0 { let _ = d.tcp.mapped.remove(old.mapped) }
             old.release()
         }
     }
@@ -178,9 +192,9 @@ fn MappedPorts.service(mut p: MappedPorts, fds: Vec<u64>, base: u64) needs { Lin
         if !ready(fds[base+index]) { continue }
         let b = p.bindings[index]
         if b.udp {
-            mapped_datagram(b, mut p.senders, mut p.packet, now) ?? { continue }
+            mapped_datagram(b, mut p.senders, mut p.packet, now, mut d) ?? { continue }
         } else if p.streams.len() < 64 {
-            let peer = mapped_accept(b, now) ?? { continue }
+            let peer = mapped_accept(b, now, mut d) ?? { continue }
             p.streams.push(peer)
         }
     }
@@ -189,7 +203,14 @@ fn MappedPorts.service(mut p: MappedPorts, fds: Vec<u64>, base: u64) needs { Lin
 // init may exit as soon as its last write completes. Give the already
 // connected peers a bounded chance to receive replies in kernel queues.
 // No new host traffic is accepted during this phase.
-fn MappedPorts.finish(mut p: MappedPorts) needs { Linux, std.sys.Clock } {
+fn MappedPorts.finish(mut p: MappedPorts, mut peers: Vec<LoopForward>) needs { Linux, std.sys.Clock } {
+    // A port-forward control client can still be applying backpressure
+    // when init exits. Drain the queued reply in the same bounded pass.
+    if p.bindings.is_empty() && peers.is_empty() { return }
+    while !peers.is_empty() {
+        let forward = peers.pop() ?? { break }
+        p.streams.push(forward.stream)
+    }
     let end = std.sys.Clock.now() + 1000000000
     for sender in mut p.senders {
         while readable(sender.remote, 0) && std.sys.Clock.now() < end {

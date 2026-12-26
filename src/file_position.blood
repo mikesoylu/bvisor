@@ -2,7 +2,8 @@ namespace bvisor
 
 // The worker can receive an 8 KiB write in one normal file request.
 // A read carries only a length and offset in that direction. Reuse
-// the checked AIO vector format and keep the shared offset untouched.
+// the checked AIO vector format. Successful sequential transfers use
+// one read or write on the pinned description to advance its offset.
 const POSITION_WRITE: u64 = 8192
 
 fn position_filter(mut b: std.bytes.Bytes) {
@@ -17,6 +18,20 @@ fn position_filter(mut b: std.bytes.Bytes) {
         insn(mut span, 0x20, 0, 0, 0)
         guarded(mut b, nr, span)
     }
+    for nr in [19u32, 20] {
+        let vectors = std.bytes.Bytes.new()
+        insn(mut vectors, 0x20, 0, 0, 16)
+        insn(mut vectors, 0x35, 0, 4, 3)
+        insn(mut vectors, 0x20, 0, 0, 32)
+        // A single buffer has the same data path as read or write.
+        // Reserve the scatter/gather service for actual vector I/O.
+        insn(mut vectors, 0x35, 0, 2, 2)
+        insn(mut vectors, 0x25, 1, 0, 64)
+        ret(mut vectors, NOTIFY)
+        // Keep the remaining FUSE, queue and socket filters in force.
+        insn(mut vectors, 0x20, 0, 0, 0)
+        guarded(mut b, nr, vectors)
+    }
     for nr in [295u32, 296, 327, 328] { rule(mut b, nr, NOTIFY) }
 }
 
@@ -24,15 +39,18 @@ priv fn positioned_request(r: Request) -> Option<FileOperation> {
     let op = match r.nr {
         17 => 0u16,
         18 => 1u16,
-        295 | 327 => 7u16,
-        296 | 328 => 8u16,
+        19 | 295 | 327 => 7u16,
+        20 | 296 | 328 => 8u16,
         _ => return .None,
     }
-    if r.d > 0x7fffffffffffffff || r.c == 0 ||
-        (op > 1 && (r.c > 64 || r.e != 0)) ||
+    let regular = r.nr == 19 || r.nr == 20
+    let current = regular || (r.nr >= 327 && r.d == 0xffffffffffffffff)
+    let offset = if current { 0u64 } else { r.d }
+    if offset > 0x7fffffffffffffff || r.c == 0 ||
+        (op > 1 && (r.c > 64 || (!regular && r.e != 0))) ||
         (r.nr >= 327 && r.flags6 != 0) ||
         (op == 0 && r.c > AIO_TRANSFER) || (op == 1 && r.c > POSITION_WRITE) { return .None }
-    .Some(FileOperation { target: (r.a & 0xffffffff).to_u32(), op, address: r.b, count: r.c, offset: r.d })
+    .Some(FileOperation { target: (r.a & 0xffffffff).to_u32(), op, address: r.b, count: r.c, offset, current })
 }
 
 // Page boundaries are possible short-read boundaries. Split before
@@ -51,9 +69,30 @@ priv fn position_outputs(parts: Vec<AioSlice>) -> Vec<AioSlice> {
     out
 }
 
-fn application_position(mut k: Kernel, r: Request, tasks: Vec<Task>) needs { Linux } fails { std.os.Errno } {
+// Reading advances the shared offset before copyout. Only do this
+// for one traced task writing into its own writable anonymous memory.
+// A file-backed VMA can fault past EOF even if its permissions match.
+// Any uncertainty keeps the entire operation in the caller.
+priv fn sequential_outputs(r: Request, t: AioTransfer) -> bool needs { Linux } {
+    if !r.valid() { return false }
+    let maps = open("/proc/${r.tid}/maps", CLOEXEC, 0) ?? { return false }
+    defer close(maps)
+    for part in t.buffers {
+        let start = part.address
+        if start == 0 || start >= 0x8000000000000000 || part.size > 0x8000000000000000 - start { return false }
+        let query: [u64; 13] = [104, 2, start, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        if (Linux.ioctl_words(maps, 0xc0686611, mut query) ?? -1) != 0 ||
+            query[3] > start || query[4] < start + part.size || (query[5] & 10) != 2 || query[8] != 0 { return false }
+    }
+    r.valid()
+}
+
+fn application_position(mut k: Kernel, r: Request, tasks: Vec<Task>, single: bool)
+    needs { Linux } fails { std.os.Errno } {
     let request = positioned_request(r) ?? { r.direct(); return }
     let write = request.op == 1 || request.op == 8
+    if request.current && !write && (!single || k.shared_vm || r.tid.to_i32() != k.init_pid ||
+        !output_access(tasks, r).use_vm) { r.direct(); return }
     if write && !shared_charge_domain(k.group) { r.direct(); return }
     let holder = k.vfs.tables.borrow(tasks, r)?
     defer holder.release()
@@ -71,7 +110,7 @@ fn application_position(mut k: Kernel, r: Request, tasks: Vec<Task>) needs { Lin
     let packet = std.bytes.Bytes.with_capacity(16 + (if write { t.size } else { 0u64 }))
     packet.push_u32_le(if write { 18u32 } else { 17u32 })
     packet.push_u32_le(t.size.to_u32())
-    packet.push_u64_le(t.offset)
+    packet.push_u64_le(if t.current { 0xffffffffffffffff } else { t.offset })
     if write {
         // Preserve SIGXFSZ, append and fault-driven partial writes in the
         // caller. No worker operation has occurred before this fallback.
@@ -88,6 +127,7 @@ fn application_position(mut k: Kernel, r: Request, tasks: Vec<Task>) needs { Lin
         if n > t.size { fail std.os.Errno { code: 5 } }
         n
     } else {
+        if t.current && !sequential_outputs(r, t) { r.direct(); return }
         let parts = position_outputs(t.buffers)
         let pins = SubmissionPins { access: output_access(tasks, r) }
         defer release_pins(pins)
@@ -100,7 +140,8 @@ fn application_position(mut k: Kernel, r: Request, tasks: Vec<Task>) needs { Lin
         }
     }
     k.vfs.descriptors = k.vfs.descriptors + 1
-    k.vfs.positioned = k.vfs.positioned + 1
+    if t.current { k.vfs.sequential = k.vfs.sequential + 1 }
+    else { k.vfs.positioned = k.vfs.positioned + 1 }
     r.respond(amount, 0)
 }
 
@@ -109,7 +150,8 @@ fn worker_position(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Linux 
     let nr = std.bytes.load_u32_le(data, 0)
     let size = std.bytes.load_u32_le(data, 4).to_u64()
     let off = std.bytes.load_u64_le(data, 8)
-    if size == 0 || size > AIO_TRANSFER || off > 0x7fffffffffffffff - size ||
+    let current = off == 0xffffffffffffffff
+    if size == 0 || size > AIO_TRANSFER || (!current && off > 0x7fffffffffffffff - size) ||
         (nr != 17 && nr != 18) || (nr == 17 && data.len() != 16) ||
         (nr == 18 && (data.len() != 16 + size || size > POSITION_WRITE)) {
         fail std.os.Errno { code: 22 }
@@ -119,24 +161,27 @@ fn worker_position(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Linux 
     }
     if nr == 18 {
         let out = std.bytes.Bytes.zeroed(8)
-        let n = Linux.pwrite(2, data[16..data.len()], off.to_i64())?
+        let n = if current { Linux.write(2, data[16..data.len()])? }
+            else { Linux.pwrite(2, data[16..data.len()], off.to_i64())? }
         out.put_u32_le(4, n.to_u32())
         return out
     }
     let out = std.bytes.Bytes.zeroed(4 + size)
-    let n = Linux.pread(2, mut out.slice_mut(4, 4 + size), off.to_i64())?.to_u64()
+    let n = if current { Linux.read(2, mut out.slice_mut(4, 4 + size))?.to_u64() }
+        else { Linux.pread(2, mut out.slice_mut(4, 4 + size), off.to_i64())?.to_u64() }
     out.resize(4 + n, 0)
     out
 }
 
 fn worker_position_filter(mut b: std.bytes.Bytes, docker: bool) {
-    for nr in [17u32, 18] {
-        if nr == 17 && !docker { continue }
+    for nr in [0u32, 1, 17, 18] {
+        let read = nr == 0 || nr == 17
+        if read && !docker { continue }
         let span = std.bytes.Bytes.new()
         require_scalar(mut span, 16, 2)
         require_scalar(mut span, 36, 0)
         insn(mut span, 0x20, 0, 0, 32)
-        insn(mut span, 0x25, 0, 1, if nr == 17 { AIO_TRANSFER.to_u32() } else { POSITION_WRITE.to_u32() })
+        insn(mut span, 0x25, 0, 1, if read { AIO_TRANSFER.to_u32() } else { POSITION_WRITE.to_u32() })
         ret(mut span, EPERM)
         ret(mut span, ALLOW)
         guarded(mut b, nr, span)
@@ -149,8 +194,9 @@ test "positioned I/O confines both the target slot and complete byte count" {
     let fixed = worker_policy(.FileChanges)
     let docker = worker_policy(.DockerFileAccess)
     let guest = workload_filter(FilterConfig { file_worker: true, guest_fuse: true })
-    for nr in [17u32, 18] {
-        let maximum = if nr == 17 { AIO_TRANSFER } else { POSITION_WRITE }
+    for nr in [0u32, 1, 17, 18] {
+        let read = nr == 0 || nr == 17
+        let maximum = if read { AIO_TRANSFER } else { POSITION_WRITE }
         data.put_u32_le(0, nr)
         for fd in [0u32, 1, 2, 3, FUSE_FIRST] {
             data.put_u32_le(16, fd)
@@ -158,11 +204,28 @@ test "positioned I/O confines both the target slot and complete byte count" {
                 data.put_u64_le(32, size)
                 let valid = fd == 2 && size <= maximum
                 assert (evaluate(docker, data)? == ALLOW) == valid
-                assert (evaluate(fixed, data)? == ALLOW) == (valid && nr == 18)
-                assert (evaluate(guest, data)? == NOTIFY) == (fd == FUSE_FIRST || size <= maximum)
+                assert (evaluate(fixed, data)? == ALLOW) == (valid && !read)
+                assert (evaluate(guest, data)? == NOTIFY) == (fd == FUSE_FIRST || (nr >= 17 && size <= maximum))
             }
         }
     }
     let out = position_outputs([AioSlice { address: 4092, size: 4101 }])
     assert out.len() == 3 && out[0].size == 4 && out[1].size == 4096 && out[2].size == 1
+}
+
+test "ordinary vector dispatch preserves stdio, wide and virtual table paths" {
+    let policy = workload_filter(FilterConfig { file_worker: true, guest_fuse: true })
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [19u32, 20] {
+        data.put_u32_le(0, nr)
+        for fd in [0u32, 1, 2, 3, FUSE_FIRST - 1, FUSE_FIRST] {
+            data.put_u32_le(16, fd)
+            for count in [0u32, 1, 2, 64, 65, 1024] {
+                data.put_u32_le(32, count)
+                let selected = virtual_slot(fd) || (fd >= 3 && count >= 2 && count <= 64)
+                assert evaluate(policy, data)? == (if selected { NOTIFY } else { ALLOW })
+            }
+        }
+    }
 }

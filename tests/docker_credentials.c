@@ -66,9 +66,27 @@ static void thread_ids(uid_t saved, gid_t saved_group) {
     CHECK(getuid() == 123 && geteuid() == 123 && getgid() == 456 && getegid() == 456);
     CHECK(getresuid(&r, &e, &s) == 0 && r == 123 && e == 123 && s == saved);
     CHECK(getresgid(&gr, &ge, &gs) == 0 && gr == 456 && ge == 456 && gs == saved_group);
+    uid_t users[3], last;
+    CHECK(getresuid(users, users + 1, users + 2) == 0);
+    CHECK(users[0] == 123 && users[1] == 123 && users[2] == saved);
+    CHECK(getresuid(&last, &last, &last) == 0 && last == saved);
     CHECK(getgroups(0, NULL) == 3 && getgroups(3, groups) == 3);
     CHECK(groups[0] == 9 && groups[1] == 22 && groups[2] == 22);
     CHECK(getgroups(2, groups) == -1 && errno == EINVAL);
+    // A full UID drop clears capabilities but preserves the immutable
+    // bound and securebits. Before exec, capget(getpid) must still read
+    // the unmodified leader's capabilities rather than this thread's.
+    CHECK(prctl(PR_GET_SECUREBITS, 0, 0, 0, 0) == 2);
+    CHECK(prctl(PR_CAPBSET_READ, CAP_SETUID, 0, 0, 0) == 1);
+    struct __user_cap_header_struct header = { .version = _LINUX_CAPABILITY_VERSION_3 };
+    struct __user_cap_data_struct caps[2];
+    CHECK(syscall(SYS_capget, &header, caps) == 0);
+    CHECK(!caps[0].effective && !caps[0].permitted);
+    header.pid = getpid();
+    CHECK(syscall(SYS_capget, &header, caps) == 0);
+    CHECK(!!(caps[0].effective & (1u << CAP_SETUID)) == (saved == 124));
+    header.pid = 0;
+    CHECK(syscall(SYS_capget, &header, caps) == 0 && !caps[0].effective);
     char status[8192], field[64];
     int fd = open("/proc/thread-self/status", O_RDONLY | O_CLOEXEC);
     CHECK(fd >= 0);
@@ -336,6 +354,10 @@ static void test_queue_signals(void) {
 // Credentials are per-thread. Exercise mapped changes on a child and
 // ensure a permanent drop cannot be reversed through another setter.
 static void test_transitions(void) {
+    CHECK(prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) == 0);
+    CHECK(prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0) == 0);
+    CHECK(prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) == -1 && errno == EPERM);
+    CHECK(prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) == 0);
     CHECK(prctl(PR_CAPBSET_READ, CAP_SETUID, 0, 0, 0) == 1);
     CHECK(prctl(PR_CAPBSET_READ, CAP_SYS_ADMIN, 0, 0, 0) == 0);
     CHECK(prctl(PR_CAPBSET_READ, 1UL << 32, 0, 0, 0) == -1 && errno == EINVAL);
@@ -593,11 +615,14 @@ int main(int argc, char **argv) {
     }
     if (argc == 2) {
         identity(123, 123, 456, 456);
+        CHECK(prctl(PR_GET_SECUREBITS, 0, 0, 0, 0) == 3);
+        CHECK(prctl(PR_CAPBSET_READ, CAP_SETUID, 0, 0, 0) == 0);
         test_timers();
         test_queues(0);
         return 0;
     }
     identity(0, 0, 0, 0);
+    CHECK(prctl(PR_GET_SECUREBITS, 0, 0, 0, 0) == 2);
     test_timers();
     test_thread_credentials();
     test_files();

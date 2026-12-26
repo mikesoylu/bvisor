@@ -33,29 +33,34 @@ fn forward_addr(port: u64, ipv6: bool) -> std.bytes.Bytes fails { Error } {
 
 // Pin the original state directory across accepts. Reusing a container
 // name must never direct an existing listener at the replacement guest.
-fn forward_request(dir: i32, kind: str) -> i32 needs { Linux } fails { std.os.Errno } {
+fn forward_request(dir: i32, kind: str, port: u64) -> i32 needs { Linux } fails { std.os.Errno } {
     let fd = control_endpoint(dir, .NonblockingClient)?
     errdefer close(fd)
-    send(fd, std.json.encode(Control { op: "port-forward", path: kind.clone() }))?
+    send_forward_request(fd, kind, port)?
     fd
 }
 
-fn forward_response(fd: i32) -> i32 needs { Linux }
+fn send_forward_request(fd: i32, kind: str, port: u64) needs { Linux } fails { std.os.Errno } {
+    send(fd, std.json.encode(Control { op: "port-forward", path: kind.clone(), offset: port }))?
+}
+
+fn forward_response(fd: i32) -> (i32, bool) needs { Linux }
     fails { Error, std.os.Errno, std.json.Bad, std.Malformed } {
     let msg = receive_fds(fd, 4096)?
     errdefer close_all(msg.fds)
     let result = std.json.decode<Response>(msg.body)?
     ensure(result.error.is_empty(), result.error)?
     ensure(msg.fds.len() == 1, "missing port-forward descriptor")?
-    msg.fds[0]
+    ensure(result.output.is_empty() || result.output == "connected", "unknown forwarding mode")?
+    (msg.fds[0], result.output == "connected")
 }
 
 fn forward_watcher(dir: i32) -> i32 needs { Linux }
     fails { Error, std.os.Errno, std.json.Bad, std.Malformed } {
-    let fd = forward_request(dir, "watch")?
+    let fd = forward_request(dir, "watch", 0)?
     defer close(fd)
     ensure(readable(fd, 5000), "timeout waiting for container")?
-    forward_response(fd)?
+    forward_response(fd)?.0
 }
 
 // Each direction owns at most one outstanding chunk. Stop reading until
@@ -100,6 +105,7 @@ struct Forward {
     control: i32
     remote: i32 = -1
     deadline: u64
+    mapped: u16 = 0
     up: Pipe = Pipe {}
     down: Pipe = Pipe {}
 }
@@ -124,9 +130,11 @@ priv fn forward_step(mut f: Forward, addr: [u8], up: bool, down: bool, now: u64)
         ensure(now < f.deadline, "guest connection timed out")?
         if !up { return true }
         if f.control >= 0 {
-            f.remote = forward_response(f.control)?
+            let (remote, connected) = forward_response(f.control)?
+            f.remote = remote
             close(f.control)
             f.control = -1
+            if connected { f.deadline = 0; return true }
             try {
                 let _ = Linux.connect(f.remote, addr, addr.len().to_u32())?
             } catch {
@@ -142,14 +150,24 @@ priv fn forward_step(mut f: Forward, addr: [u8], up: bool, down: bool, now: u64)
         f.deadline = 0
         return true
     }
-    if up { pump(mut f.up, f.local, f.remote)? }
-    if down { pump(mut f.down, f.remote, f.local)? }
+    f.pump_stream(PumpReady { up, down })?
+}
+
+@derive(Copy)
+struct PumpReady {
+    up: bool
+    down: bool
+}
+
+fn Forward.pump_stream(mut f: Forward, events: PumpReady) -> bool needs { Linux } fails { std.os.Errno } {
+    if events.up { pump(mut f.up, f.local, f.remote)? }
+    if events.down { pump(mut f.down, f.remote, f.local)? }
     !f.up.done || !f.down.done
 }
 
-fn start_forward(dir: i32, local: i32, family: str) -> Forward needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+fn start_forward(dir: i32, local: i32, family: str, port: u64) -> Forward needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     errdefer close(local)
-    Forward { local, control: forward_request(dir, family)?, deadline: std.sys.Clock.now() + 15000000000 }
+    Forward { local, control: forward_request(dir, family, port)?, deadline: std.sys.Clock.now() + 15000000000 }
 }
 
 fn close_forwards(peers: Vec<Forward>) needs { Linux } {
@@ -160,7 +178,8 @@ fn forward(dir: str, spec: str, stream: str, ipv6: bool) needs { Linux, std.sys.
     fails { Error, std.os.Errno, std.json.Bad, std.Malformed } {
     let ports = spec.split(":")
     ensure(ports.len() <= 2, "expected [LOCAL:]REMOTE")?
-    let addr = forward_addr(number(ports[ports.len() - 1])?, ipv6)?
+    let remote_port = number(ports[ports.len() - 1])?
+    let addr = forward_addr(remote_port, ipv6)?
     let family = if ipv6 { "ipv6" } else { "ipv4" }
     let root = open(dir, DIRECTORY | NOFOLLOW, 0)?
     defer close(root)
@@ -188,7 +207,7 @@ fn forward(dir: str, spec: str, stream: str, ipv6: bool) needs { Linux, std.sys.
         sock
     } else {
         ensure(ports.len() == 1, "--stream requires a single remote port")?
-        peers.push(start_forward(root, dial_control(stream)?, family)?)
+        peers.push(start_forward(root, dial_control(stream)?, family, remote_port)?)
         -1i32
     }
     defer close(listener)
@@ -241,7 +260,7 @@ fn forward(dir: str, spec: str, stream: str, ipv6: bool) needs { Linux, std.sys.
         } else if ready(poll[1]) {
             // Reserve a control connection before consuming an accept.
             // AF_UNIX reports EAGAIN when other controllers fill the queue.
-            let control = try { forward_request(root, family)? } catch {
+            let control = try { control_endpoint(root, .NonblockingClient)? } catch {
                 std.os.Errno { code: 11 } => { retry = now + 10000000; continue },
                 _ => ?,
             }
@@ -249,6 +268,11 @@ fn forward(dir: str, spec: str, stream: str, ipv6: bool) needs { Linux, std.sys.
             let local = try { Linux.accept(listener, 0, 0, CLOEXEC | 0x800)? } catch {
                 std.os.Errno { code: 11 } | std.os.Errno { code: 103 } => { close(control); continue },
                 _ => ?,
+            }
+            // Only enqueue a virtual guest connection after accepting
+            // the caller. A stale listener wake must not create a peer.
+            try { send_forward_request(control, family, remote_port)? } catch {
+                std.os.Errno { .. } => { close(local); close(control); continue },
             }
             peers.push(Forward { local, control, deadline: now + 15000000000 })
         }

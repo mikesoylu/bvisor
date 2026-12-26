@@ -1,0 +1,65 @@
+namespace bvisor
+
+// The only application-visible data on this queue is a single empty
+// readiness record or EOF. The supervisor never reads the private end.
+// Keep its unused receive direction at the minimum, while allowing
+// independent shutdown bits so epoll can distinguish RDHUP from HUP.
+fn udp_marker(flags: i32) -> (i32, i32) needs { Linux } fails { std.os.Errno } {
+    let pair: [i32; 2] = [-1, -1]
+    let _ = Linux.pair(1, 5 | CLOEXEC | flags, 0, mut pair)?
+    errdefer { close(pair[0]); close(pair[1]) }
+    let _ = Linux.set_sock_int(54, pair[0].to_i64(), 1, 7, [1], 4)?
+    (pair[0], pair[1])
+}
+
+fn UdpEndpoint.shutdown_marker(mut ep: UdpEndpoint, next: u32) needs { Linux } fails { std.os.Errno } {
+    if ep.closed == next { return }
+    if next == 3 {
+        // A full shutdown leaves POLLHUP set on the private end.
+        // Observe edges instead of levels. The calling thread's pinned
+        // descriptor keeps the last close distinct from this initial HUP.
+        let edge = Linux.epoll_new(CLOEXEC)?
+        errdefer close(edge)
+        let record = std.bytes.Bytes.zeroed(12)
+        record.put_u32_le(0, POLL_EDGE)
+        let _ = Linux.epoll_update(edge, 1, ep.writer, record)?
+        let _ = Linux.checked_shutdown(ep.writer, 2)?
+        let _ = read_edge(edge)?
+        ep.hangup = edge
+    } else {
+        let _ = Linux.checked_shutdown(ep.writer, if next == 1 { 1 } else { 0 })?
+    }
+    if (next & 1) != 0 { ep.notified = true }
+    ep.closed = next
+}
+
+fn UdpEndpoint.last_close(ep: UdpEndpoint, events: u64) -> bool needs { Linux } {
+    if events == 0 { return false }
+    if ep.hangup < 0 { return (events & 16) != 0 }
+    let mask = read_edge(ep.hangup) ?? { return false }
+    if (mask & 16) == 0 { return false }
+    // A repeated wake must never detach a still-live alias.
+    let live = local_socket_inodes() ?? { return false }
+    !live.contains(ep.inode)
+}
+
+test "a full UDP shutdown reports RDHUP and releases only after the last alias" {
+    provide { Linux } {
+        let pair = udp_marker(0x800)?
+        defer close(pair.1)
+        let alias = Linux.fcntl(pair.0, 1030, 3)?
+        let ep = UdpEndpoint { cookie: 1, writer: pair.1, inode: stat_words(pair.0)?[1], uid: 0,
+            family: 2, local: udp_any(2) }
+        ep.shutdown_marker(1)?
+        let poll = [pair.0.to_u64() | (0x2000u64 << 32)]
+        assert Linux.poll(mut poll, 1, 0)? == 1 && poll[0] >> 48 == 0x2000
+        ep.shutdown_marker(3)?
+        defer close(ep.hangup)
+        ep.shutdown_marker(3)?
+        assert Linux.poll(mut poll, 1, 0)? == 1 && poll[0] >> 48 == 0x2010
+        close(pair.0)
+        assert !readable(ep.hangup, 0)
+        close(alias)
+        assert readable(ep.hangup, 100) && ep.last_close(1)
+    }
+}
