@@ -10,6 +10,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/fsuid.h>
 #include <sys/mman.h>
@@ -22,6 +23,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
@@ -521,6 +523,73 @@ static void test_queue_signals(void) {
     CHECK(mq_close(queue) == 0);
 }
 
+static void empty_caps(int keep) {
+    CHECK(prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) == keep);
+    CHECK(prctl(PR_GET_SECUREBITS, 0, 0, 0, 0) == (keep ? 19 : 3));
+    CHECK(prctl(PR_CAPBSET_READ, CAP_SETUID, 0, 0, 0) == 0);
+    struct __user_cap_header_struct hdr = { .version = _LINUX_CAPABILITY_VERSION_3 };
+    struct __user_cap_data_struct data[2];
+    CHECK(syscall(SYS_capget, &hdr, data) == 0);
+    for (int i = 0; i < 2; ++i) {
+        CHECK(!data[i].effective && !data[i].permitted && !data[i].inheritable);
+    }
+}
+
+static void *clear_keep_caps(void *arg) {
+    empty_caps(1);
+    uid_t users[3];
+    gid_t groups[3];
+    CHECK(getresuid(users, users + 1, users + 2) == 0);
+    CHECK(getresgid(groups, groups + 1, groups + 2) == 0);
+    for (int i = 0; i < 3; ++i) {
+        CHECK(users[i] == getuid() && groups[i] == getgid());
+    }
+    users[0] = users[2] = (uid_t)-1;
+    CHECK(syscall(SYS_getresuid, users, NULL, users + 2) == -1 && errno == EFAULT);
+    CHECK(users[0] == getuid() && users[2] == (uid_t)-1);
+    CHECK(syscall(SYS_getresuid, users, users, users) == 0 && users[0] == getuid());
+    int count = getgroups(0, NULL);
+    CHECK(count >= 0 && count <= 65536);
+    gid_t *extra = calloc(count + 1, sizeof(*extra));
+    CHECK(extra && getgroups(count + 1, extra) == count);
+    free(extra);
+    struct __user_cap_header_struct hdr = {0};
+    struct __user_cap_data_struct data[2];
+    CHECK(syscall(SYS_capget, &hdr, NULL) == 0 && hdr.version == _LINUX_CAPABILITY_VERSION_3);
+    hdr.pid = getpid();
+    CHECK(syscall(SYS_capget, &hdr, data) == 0 && !data[0].effective && !data[1].effective);
+    hdr.pid = -1;
+    CHECK(syscall(SYS_capget, &hdr, data) == -1 && errno == EINVAL);
+    CHECK(syscall(SYS_capget, NULL, data) == -1 && errno == EFAULT);
+    CHECK(prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0) == 0);
+    empty_caps(0);
+    return arg;
+}
+
+static void test_keep_caps(void) {
+    empty_caps(0);
+    CHECK(prctl(PR_SET_KEEPCAPS, 2, 0, 0, 0) == -1 && errno == EINVAL);
+    CHECK(prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) == 0);
+    CHECK(prctl(PR_SET_SECUREBITS, 0, 0, 0, 0) == -1 && errno == EPERM);
+    empty_caps(1);
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, clear_keep_caps, NULL) == 0);
+    CHECK(pthread_join(thread, NULL) == 0);
+    empty_caps(1);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        empty_caps(1);
+        execl("/bin/credentials", "credentials", "empty-after-exec", (char *)NULL);
+        _exit(1);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    empty_caps(1);
+    CHECK(prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0) == 0);
+    empty_caps(0);
+}
+
 // Credentials are per-thread. Exercise mapped changes on a child and
 // ensure a permanent drop cannot be reversed through another setter.
 static void test_transitions(void) {
@@ -870,6 +939,59 @@ static void check_death_signal(int expected) {
     CHECK(current == expected);
 }
 
+// The worker is the child's parent thread. The process leader
+// survives to reap the child and check the signal sender's PID.
+struct parent_worker {
+    pid_t child;
+    int ready[2];
+};
+
+static void *parent_thread(void *arg) {
+    struct parent_worker *state = arg;
+    pid_t parent = getpid();
+    state->child = fork();
+    CHECK(state->child >= 0);
+    if (state->child) {
+        char byte;
+        CHECK(read(state->ready[0], &byte, 1) == 1 && byte == 'x');
+        return NULL;
+    }
+    check_death_signal(0);
+    CHECK(prctl(PR_SET_PDEATHSIG, SIGUSR1, 0, 0, 0) == 0);
+    check_death_signal(SIGUSR1);
+    CHECK(prctl(PR_SET_PDEATHSIG, 65, 0, 0, 0) == -1 && errno == EINVAL);
+    check_death_signal(SIGUSR1);
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR1);
+    CHECK(write(state->ready[1], "x", 1) == 1);
+    struct timespec limit = {.tv_sec = 4};
+    siginfo_t info = {0};
+    CHECK(sigtimedwait(&mask, &info, &limit) == SIGUSR1);
+    CHECK(info.si_pid == parent && info.si_uid == getuid() && getppid() == parent);
+    check_death_signal(SIGUSR1);
+    CHECK(prctl(PR_SET_PDEATHSIG, 0, 0, 0, 0) == 0);
+    check_death_signal(0);
+    _exit(0);
+}
+
+static void test_parent_thread(void) {
+    sigset_t mask, old;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR1);
+    CHECK(sigprocmask(SIG_BLOCK, &mask, &old) == 0);
+    struct parent_worker state = {0};
+    CHECK(pipe(state.ready) == 0);
+    pthread_t worker;
+    CHECK(pthread_create(&worker, NULL, parent_thread, &state) == 0);
+    CHECK(pthread_join(worker, NULL) == 0);
+    int status;
+    CHECK(waitpid(state.child, &status, 0) == state.child && status == 0);
+    close(state.ready[0]);
+    close(state.ready[1]);
+    CHECK(sigprocmask(SIG_SETMASK, &old, NULL) == 0);
+}
+
 static void test_timers(void) {
     struct sigevent silent = {.sigev_notify = SIGEV_NONE};
     struct itimerspec value = {.it_interval.tv_nsec = 51, .it_value.tv_sec = 60};
@@ -880,6 +1002,11 @@ static void test_timers(void) {
     CHECK(old.it_value.tv_sec == 0 && old.it_value.tv_nsec == 0);
     CHECK(syscall(SYS_timer_gettime, timer, &old) == 0);
     CHECK(old.it_value.tv_sec > 0 && old.it_value.tv_sec <= 60 && old.it_interval.tv_nsec == 51);
+    CHECK(syscall(SYS_timer_settime, timer, 0, &(struct itimerspec){0}, NULL) == 0);
+    CHECK(syscall(SYS_timer_gettime, timer, &old) == 0);
+    CHECK(old.it_value.tv_sec > 0 && old.it_value.tv_sec <= 60 && old.it_interval.tv_nsec == 0);
+    CHECK(syscall(SYS_timer_settime, timer, 0, &value, &old) == 0);
+    CHECK(old.it_value.tv_sec > 0 && old.it_value.tv_sec <= 60 && old.it_interval.tv_nsec == 0);
     CHECK(syscall(SYS_timer_getoverrun, timer) == 0);
     CHECK(syscall(SYS_timer_delete, timer) == 0);
     CHECK(syscall(SYS_timer_gettime, timer, &old) == -1 && errno == EINVAL);
@@ -961,9 +1088,111 @@ static void *init_parent_worker(void *unused) {
     return NULL;
 }
 
+// A group still accepts signals after its leader exits. A member's
+// own PID is not the process group while it belongs to that job.
+static void test_signal_job(void) {
+    sigset_t set, old;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    sigaddset(&set, SIGUSR2);
+    CHECK(sigprocmask(SIG_BLOCK, &set, &old) == 0);
+    pid_t parent = getpid();
+    uid_t uid = getuid();
+    pid_t job[2];
+    for (int i = 0; i < 2; ++i) {
+        job[i] = fork();
+        CHECK(job[i] >= 0);
+        if (job[i] == 0) {
+            for (int n = 0; n <= i; ++n) {
+                siginfo_t info = {0};
+                struct timespec limit = {.tv_sec = 4};
+                int wanted = n == 0 ? SIGUSR1 : SIGUSR2;
+                sigset_t one;
+                sigemptyset(&one);
+                sigaddset(&one, wanted);
+                CHECK(sigtimedwait(&one, &info, &limit) == wanted);
+                CHECK(info.si_pid == parent && info.si_uid == uid);
+            }
+            _exit(0);
+        }
+        CHECK(job[i] > 1 && setpgid(job[i], job[0]) == 0);
+    }
+    CHECK(kill(-job[1], 0) == -1 && errno == ESRCH);
+    for (int i = 0; i < 2; ++i) {
+        CHECK(kill(-job[0], i == 0 ? SIGUSR1 : SIGUSR2) == 0);
+        int status;
+        CHECK(waitpid(job[i], &status, 0) == job[i] && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    CHECK(kill(-job[0], 0) == -1 && errno == ESRCH);
+    CHECK(sigprocmask(SIG_SETMASK, &old, NULL) == 0);
+}
+
+// The sender's effective UID can match only the receiver's saved UID.
+// Once the receiver drops that saved ID, every positive selector must
+// observe the new credentials. SIGCONT still uses the shared session.
+static void test_saved_signal_id(void) {
+    pid_t sender = fork();
+    CHECK(sender >= 0);
+    int status;
+    if (sender) {
+        CHECK(waitpid(sender, &status, 0) == sender && status == 0);
+        return;
+    }
+    sender = getpid();
+    int ready[2], release[2];
+    CHECK(pipe(ready) == 0 && pipe(release) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    char token;
+    if (!child) {
+        close(ready[0]);
+        close(release[1]);
+        sigset_t mask;
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGUSR1);
+        CHECK(sigprocmask(SIG_BLOCK, &mask, NULL) == 0);
+        CHECK(setresuid(124, 124, 123) == 0);
+        CHECK(write(ready[1], "a", 1) == 1);
+        siginfo_t event = {0};
+        struct timespec timeout = {.tv_sec = 5};
+        CHECK(sigtimedwait(&mask, &event, &timeout) == SIGUSR1);
+        CHECK(event.si_pid == sender && event.si_uid == 125);
+        CHECK(setresuid(-1, -1, 124) == 0);
+        CHECK(write(ready[1], "b", 1) == 1);
+        CHECK(read(release[0], &token, 1) == 1 && token == 'c');
+        _exit(0);
+    }
+    close(ready[1]);
+    close(release[0]);
+    CHECK(read(ready[0], &token, 1) == 1 && token == 'a');
+    int fd = syscall(SYS_pidfd_open, child, 0);
+    CHECK(fd >= 0);
+    struct __user_cap_header_struct header = { .version = _LINUX_CAPABILITY_VERSION_3 };
+    struct __user_cap_data_struct caps[2];
+    CHECK(syscall(SYS_capget, &header, caps) == 0);
+    if (caps[0].effective & (1U << CAP_KILL)) {
+        CHECK(kill(child, 0) == 0);
+    } else {
+        CHECK(kill(child, 0) == -1 && errno == EPERM);
+    }
+    CHECK(setresuid(125, 123, 125) == 0);
+    CHECK(syscall(SYS_tgkill, child, child, 0) == 0);
+    CHECK(syscall(SYS_pidfd_send_signal, fd, 0, NULL, 0) == 0);
+    CHECK(kill(child, SIGUSR1) == 0);
+    CHECK(read(ready[0], &token, 1) == 1 && token == 'b');
+    CHECK(kill(child, 0) == -1 && errno == EPERM);
+    CHECK(syscall(SYS_tgkill, child, child, 0) == -1 && errno == EPERM);
+    CHECK(syscall(SYS_pidfd_send_signal, fd, 0, NULL, 0) == -1 && errno == EPERM);
+    CHECK(kill(child, SIGCONT) == 0);
+    CHECK(write(release[1], "c", 1) == 1);
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    _exit(0);
+}
+
 // A sender's real UID is visible to the recipient even when the
 // effective UID authorizes the send. Dropping all three IDs revokes it.
 static void test_signals(void) {
+    test_saved_signal_id();
     CHECK(prctl(PR_SET_PDEATHSIG, SIGUSR1, 0, 0, 0) == 0);
     pthread_t worker;
     CHECK(pthread_create(&worker, NULL, init_parent_worker, NULL) == 0);
@@ -1037,8 +1266,60 @@ static void check_unix_sender(int fd, pid_t expected) {
     CHECK(credentials.pid == expected);
 }
 
+static void test_completion_sender(void) {
+    int pair[2], on = 1;
+    CHECK(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair) == 0);
+    CHECK(setsockopt(pair[1], SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) == 0);
+    struct iovec part = { .iov_base = "theirs", .iov_len = 6 };
+    struct msghdr msg = { .msg_iov = &part, .msg_iovlen = 1 };
+    for (int i = 0; i < 2; ++i) {
+        CHECK(sendmsg(pair[0], &msg, 0) == 6);
+        check_unix_sender(pair[1], 0);
+    }
+    CHECK(close(pair[0]) == 0 && close(pair[1]) == 0);
+}
+
+static void test_unix_wait(int kind) {
+    int pair[2], size = 4096, on = 1;
+    CHECK(socketpair(AF_UNIX, kind | SOCK_CLOEXEC, 0, pair) == 0);
+    CHECK(setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) == 0);
+    CHECK(setsockopt(pair[1], SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) == 0);
+    struct timeval timeout = { .tv_sec = 3 };
+    CHECK(setsockopt(pair[0], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0);
+    char bytes[8192] = {0};
+    size_t sent = 0;
+    while (sent < 1024 * 1024) {
+        ssize_t count = send(pair[0], bytes, 1024, MSG_DONTWAIT);
+        if (count == -1 && errno == EAGAIN) break;
+        CHECK(count > 0);
+        sent += count;
+    }
+    CHECK(sent && sent < 1024 * 1024);
+    struct iovec part = { .iov_base = "theirs", .iov_len = 6 };
+    struct mmsghdr item = { .msg_hdr = { .msg_iov = &part, .msg_iovlen = 1 } };
+    CHECK(sendmmsg(pair[0], &item, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        usleep(100000);
+        while (sent) {
+            ssize_t n = recv(pair[1], bytes, sent < sizeof(bytes) ? sent : sizeof(bytes), 0);
+            CHECK(n > 0);
+            sent -= n;
+        }
+        _exit(0);
+    }
+    CHECK(sendmmsg(pair[0], &item, 1, 0) == 1 && item.msg_len == 6);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    check_unix_sender(pair[1], 0);
+    CHECK(close(pair[0]) == 0 && close(pair[1]) == 0);
+}
+
 static void test_unix_payload(void) {
     CHECK(getuid() == 123 && getgid() == 456);
+    test_unix_wait(SOCK_STREAM);
+    test_unix_wait(SOCK_SEQPACKET);
     int kinds[] = {SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET};
     for (unsigned i = 0; i < sizeof(kinds)/sizeof(kinds[0]); ++i) {
         int pair[2], on = 1;
@@ -1057,6 +1338,14 @@ static void test_unix_payload(void) {
         // The ordinary direct syscall still reports the guest PID.
         CHECK(sendto(pair[0], "theirs", 6, 0, NULL, 0) == 6);
         check_unix_sender(pair[1], getpid());
+        struct iovec many[1025] = {0};
+        many[0] = parts[0];
+        many[1023] = parts[2];
+        struct msghdr wide = { .msg_iov = many, .msg_iovlen = 1024 };
+        CHECK(sendmsg(pair[0], &wide, 0) == 6);
+        check_unix_sender(pair[1], 0);
+        wide.msg_iovlen = 1025;
+        CHECK(sendmsg(pair[0], &wide, 0) == -1 && errno == EMSGSIZE);
         CHECK(sendmsg(pair[0], &msg, MSG_OOB) == -1 && errno == EOPNOTSUPP);
         struct sockaddr name = { .sa_family = AF_UNIX };
         msg.msg_name = &name;
@@ -1081,12 +1370,61 @@ static void test_unix_payload(void) {
         CHECK(sendmsg(pair[0], &msg, 0) == -1 && errno == EPERM);
         msg.msg_control = NULL;
         msg.msg_controllen = 0;
-        parts[2].iov_len = 65533;
-        CHECK(sendmsg(pair[0], &msg, 0) == -1 && errno == EMSGSIZE);
+        parts[2] = (struct iovec){ .iov_base = NULL, .iov_len = 1 };
+        CHECK(sendmsg(pair[0], &msg, 0) == -1 && errno == EFAULT);
+        static char more[65533], received[65535];
+        memset(more, 'x', sizeof(more));
+        parts[2] = (struct iovec){ .iov_base = more, .iov_len = sizeof(more) };
+        if (kinds[i] == SOCK_STREAM) {
+            struct mmsghdr large[2] = { { .msg_hdr = msg }, { .msg_hdr = msg, .msg_len = 99 } };
+            CHECK(sendmmsg(pair[0], large, 2, MSG_DONTWAIT) == 1);
+            CHECK(large[0].msg_len == sizeof(received) && large[1].msg_len == 99);
+            CHECK(recv(pair[1], received, sizeof(received), MSG_WAITALL) == sizeof(received));
+            CHECK(!memcmp(received, "the", 3) && !memcmp(received + 3, more, sizeof(received) - 3));
+        } else {
+            CHECK(sendmsg(pair[0], &msg, 0) == -1 && errno == EMSGSIZE);
+        }
         char empty;
         CHECK(recv(pair[1], &empty, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
         CHECK(close(pair[0]) == 0 && close(pair[1]) == 0);
     }
+}
+
+// Send through the same descriptor before and after changes to the
+// primary IDs and group list. No callback may keep a previous identity.
+static void test_unix_transitions(void) {
+    test_completion_sender();
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        int pair[2], on = 1;
+        CHECK(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair) == 0);
+        CHECK(setsockopt(pair[1], SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) == 0);
+        struct iovec part = { .iov_base = "theirs", .iov_len = 6 };
+        struct msghdr msg = { .msg_iov = &part, .msg_iovlen = 1 };
+        CHECK(setresgid(456, 456, 456) == 0);
+        CHECK(sendmsg(pair[0], &msg, 0) == 6);
+        check_unix_sender(pair[1], 0);
+        CHECK(setegid(457) == 0);
+        CHECK(sendmsg(pair[0], &msg, 0) == -1 && errno == EPERM);
+        CHECK(setegid(456) == 0);
+        gid_t groups[2048];
+        for (unsigned i = 0; i < 2048; ++i) groups[i] = 1000 + i;
+        CHECK(setgroups(2048, groups) == 0);
+        CHECK(sendmsg(pair[0], &msg, 0) == 6);
+        check_unix_sender(pair[1], 0);
+        CHECK(setresgid(457, 457, 457) == 0);
+        CHECK(sendmsg(pair[0], &msg, 0) == 6);
+        check_unix_sender(pair[1], 0);
+        CHECK(setresuid(123, 123, 123) == 0);
+        for (int i = 0; i < 8; ++i) {
+            CHECK(sendmsg(pair[0], &msg, 0) == 6);
+            check_unix_sender(pair[1], 0);
+        }
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
 }
 
 // A non-root docker exec owns its proc memory file even on the notify
@@ -1183,6 +1521,7 @@ static void test_fixed_groups(int count) {
     CHECK(found && fclose(status) == 0);
     CHECK(setgroups(0, NULL) == -1 && errno == EPERM);
     test_peer_credentials();
+    test_completion_sender();
     int fd = open("/permit", O_RDONLY);
     CHECK(fd >= 0 && close(fd) == 0);
     CHECK(open("/deny", O_RDONLY) == -1 && errno == EACCES);
@@ -1199,8 +1538,12 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "pointer-changes") == 0) {
+        // The notification-only backend cannot prove a bit's lifetime.
+        CHECK(prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) == -1 && errno == EPERM);
+        CHECK(prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) == 0);
         if (geteuid() == 0) {
             unchanged_credentials(0, 0);
+            test_unix_transitions();
             test_ipc_membership();
             test_shm_transfer();
             test_cap_transitions();
@@ -1227,6 +1570,15 @@ int main(int argc, char **argv) {
         test_shm_pids();
         test_ipc_output();
         puts("Docker pointer credential checks passed");
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "empty-after-exec") == 0) {
+        empty_caps(0);
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "empty-capabilities") == 0) {
+        CHECK(getuid() == 0);
+        test_keep_caps();
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "after-thread-exec") == 0) {
@@ -1264,9 +1616,12 @@ int main(int argc, char **argv) {
         check_death_signal(0);
         unchanged_credentials(123, 456);
         CHECK(prctl(PR_GET_SECUREBITS, 0, 0, 0, 0) == 3);
+        test_keep_caps();
         CHECK(prctl(PR_CAPBSET_READ, CAP_SETUID, 0, 0, 0) == 0);
         test_virtual_files();
         test_timers();
+        test_parent_thread();
+        test_signal_job();
         test_wait_uid();
         test_peer_credentials();
         test_shm_pids();
@@ -1277,8 +1632,11 @@ int main(int argc, char **argv) {
     identity(0, 0, 0, 0);
     CHECK(prctl(PR_GET_SECUREBITS, 0, 0, 0, 0) == 2);
     unchanged_credentials(0, 0);
+    test_unix_transitions();
     test_virtual_files();
     test_timers();
+    test_parent_thread();
+    test_signal_job();
     test_wait_uid();
     test_peer_credentials();
     test_shm_pids();

@@ -38,11 +38,15 @@ test "file copies require two verified memory descriptions on one mount" {
 // Take both references before reading user offsets. The pins name exact
 // open descriptions, not paths or descriptor numbers in the supervisor.
 // Use one bounded operation for shared offsets, seals and partial copies.
-fn application_copy(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitMemory)
-    needs { Linux } fails { std.os.Errno } {
+fn file_copy(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitMemory)
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
     if r.flags6 != 0 { fail std.os.Errno { code: 1 } }
     if r.e > COPY_LIMIT || !shared_charge_domain(k.group) ||
-        (io_file_limit(r) ?? 0) != COPY_CURRENT { r.direct(); return }
+        (io_file_limit(r) ?? 0) != COPY_CURRENT { return .None }
+    if !r.at_transfer_stop() {
+        k.vfs.position_caller = k.vfs.position_caller + 1
+        return .None
+    }
     let input = k.vfs.tables.borrow(tasks, r)?
     defer input.release()
     let target = r
@@ -56,12 +60,12 @@ fn application_copy(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: Ini
     let dest = stat_words(output.fd)?
     let first_file = k.vfs.private_data(k.filesystems, r, input.fd, source, false)
     let last_file = k.vfs.private_data(k.filesystems, r, output.fd, dest, true)
-    if !same_data_mount(first_file, last_file) || !k.vfs.file_actor(r)? { r.direct(); return }
+    if !same_data_mount(first_file, last_file) || !k.vfs.file_actor(r)? { return .None }
     // Let the caller resolve exceptional addresses and offsets before
     // committing any operation. No guest pointer crosses the channel.
-    let a = copy_offset(r, r.b) ?? { r.direct(); return }
-    let b = copy_offset(r, r.d) ?? { r.direct(); return }
-    if !r.valid() { return }
+    let a = copy_offset(r, r.b) ?? { return .None }
+    let b = copy_offset(r, r.d) ?? { return .None }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
     let n = transfer_files(k.vfs.worker, input.fd, output.fd, a, b, r.e)?
     if n > 0 {
         // Update in argument order even if one store faults or the two
@@ -71,6 +75,12 @@ fn application_copy(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: Ini
         if first != 0 || second != 0 { fail std.os.Errno { code: 14 } }
     }
     k.vfs.copies = k.vfs.copies + 1
+    .Some(n)
+}
+
+fn application_copy(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitMemory)
+    needs { Linux } fails { std.os.Errno } {
+    let .Some(n) = file_copy(mut k, r, tasks, mut window)? else { r.direct(); return }
     r.respond(n, 0)
 }
 
@@ -127,7 +137,7 @@ priv fn send_to_pipe(worker: i32, input: i32, output: i32, start: u64, count: u6
     .Some(n.to_u64())
 }
 
-priv fn file_send_result(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitMemory)
+fn file_send_result(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitMemory)
     -> Option<(u64, u32)> needs { Linux } {
     if r.d == 0 || r.d > COPY_LIMIT || (r.a & 0xffffffff) == (r.b & 0xffffffff) { return .None }
     let source = r
@@ -136,6 +146,10 @@ priv fn file_send_result(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window
     defer left.held.release()
     let right = send_operand(mut k, tasks, r, true) ?? { return .None }
     defer right.held.release()
+    if !r.at_transfer_stop() {
+        k.vfs.position_caller = k.vfs.position_caller + 1
+        return .None
+    }
     let input = left.held.fd
     let output = right.held.fd
     if !right.pipe && (!same_data_mount(left.origin, right.origin) || (left.device == right.device && left.inode == right.inode) ||
@@ -178,13 +192,13 @@ fn application_sendfile(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window:
 
 // Larger requests still pass through the existing
 // network and FUSE rules. The worker gains no sendfile permission.
-fn file_send_filter(mut b: std.bytes.Bytes, shared: bool) {
+fn file_send_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
     let op = std.bytes.Bytes.new()
     insn(mut op, 0x20, 0, 0, 44)
     insn(mut op, 0x15, 0, 3, 0)
     insn(mut op, 0x20, 0, 0, 40)
-    insn(mut op, 0x25, 1, 0, if shared { COPY_LIMIT.to_u32() } else { PIPE_TRANSFER })
-    ret(mut op, NOTIFY)
+    insn(mut op, 0x25, 1, 0, if config.file_sends { COPY_LIMIT.to_u32() } else { PIPE_TRANSFER })
+    ret(mut op, file_pair_action(config, 40))
     insn(mut op, 0x20, 0, 0, 0)
     guarded(mut b, 40, op)
 }
@@ -277,10 +291,11 @@ test "bounded file sends support all slots with or without retained tables" {
                 data.put_u64_le(40, size)
                 let file = size <= COPY_LIMIT
                 let socket = virtual_slot(input) || virtual_slot(output)
-                assert evaluate(normal, data)? == (if file { NOTIFY } else { ALLOW })
+                let action = if file { TRACE_SCALAR | 40 } else { ALLOW }
+                assert evaluate(normal, data)? == action
                 assert evaluate(temporary, data)? == (if file { NOTIFY } else { ALLOW })
-                assert evaluate(sockets, data)? == (if file || socket { NOTIFY } else { ALLOW })
-                assert evaluate(separate, data)? == (if size <= PIPE_TRANSFER.to_u64() { NOTIFY } else { ALLOW })
+                assert evaluate(sockets, data)? == (if socket { NOTIFY } else { action })
+                assert evaluate(separate, data)? == (if size <= PIPE_TRANSFER.to_u64() { TRACE_SCALAR | 40 } else { ALLOW })
             }
         }
     }

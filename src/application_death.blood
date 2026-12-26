@@ -1,0 +1,133 @@
+namespace bvisor
+
+// A direct launcher and its threads can change only the visible
+// parent-death signal. The native SIGKILL remains in force. Only a
+// task born inside the workload may ask Linux to change this setting.
+@derive(Copy)
+enum ParentTarget { Protected, Launcher(u64), Descendant }
+
+@derive(Copy)
+struct ParentChange {
+    serial: u64
+    group: u64
+    signal: u32
+}
+
+priv fn TaskIdentities.parent_target(table: TaskIdentities, tasks: Vec<Task>, tid: i32, group: i32) -> ParentTarget {
+    if group <= 0 || tasks.is_empty() { return .Protected }
+    let caller = table.births.lookup(tid) ?? { return .Protected }
+    let leader = table.births.lookup(group) ?? { return .Protected }
+    if leader.serial != leader.group || caller.group != leader.group { return .Protected }
+    for i in 0..tasks.len() {
+        let task = tasks[i]
+        if task.pid == group {
+            if task.pidfd < 0 || task.notify < 0 || task.runner <= 0 { return .Protected }
+            return .Launcher(i)
+        }
+        if task.runner == group { return .Protected }
+    }
+    if leader.creator == 0 || !(leader.wait_class is .Process || leader.wait_class is .Alternate) {
+        return .Protected
+    }
+    .Descendant
+}
+
+fn TaskIdentities.setting_control(table: TaskIdentities, tid: i32) -> u32 {
+    if !table.parents.is_empty() && table.parents.contains(tid) { return 1 }
+    if table.setting_reaper(tid) { 36 } else { 0 }
+}
+
+// Check the stopped task's actual group, not a PID supplied by the
+// application. The pinned runner may be the private namespace reaper.
+// It must still belong to the launch selected by the workload TGID.
+fn TaskIdentities.parent_control(mut table: TaskIdentities, tasks: Vec<Task>, r: Request)
+    -> bool needs { Linux } fails { std.os.Errno } {
+    if r.b > 64 { fail std.os.Errno { code: 22 } }
+    let tid = r.tid.to_i32()
+    let group = request_group(r)
+    match table.parent_target(tasks, tid, group) {
+        .Protected => fail std.os.Errno { code: 1 },
+        .Launcher(index) => {
+            let task = tasks[index]
+            if (host_pidfd(task.pidfd) ?? 0) != task.runner || readable(task.pidfd, 0) {
+                fail std.os.Errno { code: 1 }
+            }
+            table.note_init_death(tid, r.b.to_u32())
+            true
+        },
+        .Descendant => {
+            let caller = table.births.lookup(tid) ?? { fail std.os.Errno { code: 1 } }
+            table.parents.insert(tid, ParentChange { serial: caller.serial, group: caller.group,
+                signal: r.b.to_u32() })
+            false
+        },
+    }
+}
+
+// The value belongs to this thread, including when its parent exits
+// during the syscall. Linux handles the actual adoption and signal.
+// A failed syscall leaves the old setting intact.
+fn TaskIdentities.finish_parent(mut table: TaskIdentities, tid: i32, argument: u64, accepted: bool) fails { Error } {
+    let change = table.parents.remove(tid) ?? { fail Error { message: "missing parent signal setter" } }
+    let task = table.births.lookup(tid) ?? { fail Error { message: "missing parent signal owner" } }
+    ensure(task.serial == change.serial && task.group == change.group && change.signal.to_u64() == argument,
+        "inconsistent parent signal setter")?
+    if accepted { table.note_death(tid, .Some(change.signal)) }
+}
+
+fn TaskIdentities.capture_death(table: TaskIdentities, tid: i32) -> Option<u32> fails { Error } {
+    ensure(table.setting_control(tid) != 1, "parent signal setter in progress")?
+    table.death_signal(tid)
+}
+
+test "parent signals require a known group and never reach a launch or namespace runner" {
+    let table = TaskIdentities {}
+    let tasks: Vec<Task> = [Task { pid: 10, runner: 10, pidfd: 3, gate: 4, notify: 5 },
+        Task { pid: 19, runner: 18, pidfd: 6, gate: 7, notify: 8 }]
+    table.new_group(10, fresh_group())
+    table.new_group(19, fresh_group())
+    table.born(10, 11, .Worker)
+    table.born(10, 12, .Process)
+    table.born(12, 13, .Worker)
+    table.born(10, 18, .Process)
+    table.born(19, 20, .Worker)
+    assert table.parent_target(tasks, 10, 10) is .Launcher(index) && index == 0
+    assert table.parent_target(tasks, 11, 10) is .Launcher(peer) && peer == 0
+    assert table.parent_target(tasks, 20, 19) is .Launcher(exec_index) && exec_index == 1
+    assert table.parent_target(tasks, 12, 12) is .Descendant
+    assert table.parent_target(tasks, 13, 12) is .Descendant
+    assert table.parent_target(tasks, 18, 18) is .Protected
+    assert table.parent_target(tasks, 12, 19) is .Protected
+    assert table.parent_target(tasks, 98, 98) is .Protected
+    assert table.parent_target(tasks, 10, 0) is .Protected
+    assert table.parent_target([], 12, 12) is .Protected
+    table.new_group(12, fresh_group())
+    assert table.parent_target(tasks, 13, 12) is .Protected
+    assert table.parent_target(tasks, 12, 12) is .Protected
+    tasks[1].notify = -1
+    assert table.parent_target(tasks, 19, 19) is .Protected
+}
+
+test "parent signal changes commit only on a successful exit in the requesting thread" {
+    let table = TaskIdentities {}
+    table.new_group(10, fresh_group())
+    table.born(10, 12, .Process)
+    table.born(12, 13, .Worker)
+    let worker = table.births.lookup(13) ?? { assert false; return }
+    let change = ParentChange { serial: worker.serial, group: worker.group, signal: 12 }
+    table.parents.insert(13, change)
+    assert table.setting_control(13) == 1 && table.setting_control(12) == 0
+    assert (try table.capture_death(13)).is_err()
+    table.finish_parent(13, 12, false)?
+    assert table.capture_death(13)? == .Some(0)
+    table.parents.insert(13, change)
+    table.finish_parent(13, 12, true)?
+    assert table.capture_death(13)? == .Some(12) && table.capture_death(12)? == .Some(0)
+    table.parents.insert(13, change)
+    table.forget(13)
+    assert table.setting_control(13) == 0
+    table.born(12, 13, .Worker)
+    table.parents.insert(13, change)
+    assert (try table.finish_parent(13, 12, true)).is_err()
+    assert table.capture_death(13)? == .Some(0)
+}

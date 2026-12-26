@@ -10,7 +10,9 @@ fn descriptor_call(nr: u32) -> bool {
 }
 
 fn application_descriptor_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
-    for nr in [5u32, 8, 26, 27, 32, 78, 137, 138, 187, 217, 221] { rule(mut b, nr, NOTIFY) }
+    let seek = transfer_action(mut b, config, 8)
+    rule(mut b, 8, seek)
+    for nr in [5u32, 26, 27, 32, 78, 137, 138, 187, 217, 221] { rule(mut b, nr, NOTIFY) }
     // A proxy task can close both aliases and try to reacquire a lock
     // before ADDFD returns to the supervisor. Serialize flock with the
     // release of that temporary pin, even without a file worker.
@@ -40,7 +42,7 @@ fn application_descriptor_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
         rule(mut b, 80, NOTIFY)
         rule(mut b, 81, NOTIFY)
     }
-    stream_file_filter(mut b, config.file_worker)
+    stream_file_filter(mut b, config)
     if config.file_worker { memory_file_filter(mut b, config.file_tables()) }
     let block = std.bytes.Bytes.new()
     insn(mut block, 0x20, 0, 0, 24)
@@ -85,6 +87,8 @@ fn application_descriptor_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
 // through copyout or atomic installation, never just its inode. A recreated
 // file, reused number or even another open of the same inode is distinct.
 fn application_file(tasks: Vec<Task>, r: Request) -> i32 needs { Linux } fails { std.os.Errno } {
+    let pin = r.transfer_pin()
+    if pin >= 0 { return r.duplicate_entry(pin.to_i64())? }
     let owner = output_access(tasks, r).pidfd
     if owner >= 0 { return r.duplicate_entry(owner.to_i64())? }
     if !r.valid() { fail std.os.Errno { code: 3 } }
@@ -152,11 +156,19 @@ fn application_descriptor(mut v: ApplicationVfs, udp: UdpDomain, tasks: Vec<Task
         let flags = fork_flags(proc_numeric("/proc/${r.tid}/fdinfo/$slot")) ?? { r.direct(); return }
         let bit = ((flags >> 19) & 1).to_u32()
         if v.queue_cloexec && bit != 0 && ambiguous_cloexec(tasks, r) { r.direct(); return }
-        if v.tables.exclusive.contains(r.tid.to_i32()) && v.tables.verified_slot(r)? >= 0 {
-            v.tables.set_flag(r.tid.to_i32(), slot.to_u32(), .Some(bit))
+        if v.tables.exclusive.contains(r.tid.to_i32()) {
+            if v.tables.verified_slot(r)? >= 0 { v.tables.set_flag(r.tid.to_i32(), slot.to_u32(), .Some(bit)) }
+            else { v.tables.remember_pipe(r, flags) }
         }
         r.respond(bit.to_u64(), 0)
         v.descriptors = v.descriptors + 1
+        return
+    }
+    // A notification can safely query an offset. Leave changes in
+    // the issuing thread unless the tracer holds the actual call.
+    if r.nr == 8 && (r.b != 0 || (r.c & 0xffffffff) != 1) {
+        v.position_caller = v.position_caller + 1
+        r.direct()
         return
     }
     // Return from the helper before replying. After a successful query
@@ -169,8 +181,26 @@ fn application_descriptor(mut v: ApplicationVfs, udp: UdpDomain, tasks: Vec<Task
     v.descriptors = v.descriptors + 1
 }
 
+fn stopped_seek(mut k: Kernel, tasks: Vec<Task>, r: Request, mut window: InitMemory)
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    if !r.at_transfer_stop() || r.nr != 8 { fail std.os.Errno { code: 22 } }
+    let result = ordinary_slot_reply(mut k.vfs.tables, k.routes.udp, tasks, r, mut window, 0)?
+    if result.is_some() {
+        k.vfs.descriptors = k.vfs.descriptors + 1
+        k.vfs.seeks = k.vfs.seeks + 1
+    }
+    result
+}
+
 priv fn ordinary_slot_reply(mut tables: FileTables, udp: UdpDomain, tasks: Vec<Task>, r: Request,
     mut window: InitMemory, command: u32) -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    if r.nr == 5 && !tables.pipe_marks.is_empty() {
+        if tables.pipe_attributes(r)? is .Some(data) {
+            let code = window.output(tasks, r, r.b, data)
+            if code != 0 { fail std.os.Errno { code: code.to_i32() } }
+            return .Some(0)
+        }
+    }
     let handle = tables.borrow(tasks, r)?
     defer handle.release()
     let file = handle.fd

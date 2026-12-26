@@ -61,7 +61,7 @@ fn transition(mut s: Supervisor, status: str) needs { std.sys.Fs } fails { std.s
 }
 
 fn thaw(mut s: Supervisor) needs { Linux, std.sys.Clock } fails { std.os.Errno, Error } {
-    if s.tracer.pausing { trace_thaw(mut s.tracer, mut s.kernel, s.tasks[0].pidfd) }
+    if s.tracer.pausing { trace_thaw(mut s.tracer, mut s.kernel, s.tasks) }
     else if s.group.is_empty() { signal_members(s.dir, s.tasks, 18, 0, 0, true)? }
     else { write_file("${s.group}/cgroup.freeze", "0")? }
 }
@@ -74,7 +74,7 @@ fn freeze(mut s: Supervisor) needs { Linux, std.sys.Clock, std.sys.Fs }
     if tracing {
         try { trace_pause(mut s.tracer, s.tasks)? } catch {
             std.os.Errno { code } => {
-                trace_thaw(mut s.tracer, mut s.kernel, s.tasks[0].pidfd)
+                trace_thaw(mut s.tracer, mut s.kernel, s.tasks)
                 fail std.os.Errno { code }
             },
         }
@@ -462,7 +462,7 @@ fn complete_wait(mut waiters: Vec<(i32, i32)>, key: i32, result: Response) needs
 
 // A syscall may create work for the next poll. Outstanding timers need
 // service even when the same listener is continuously readable.
-priv fn simple_wait(s: Supervisor) -> bool {
+priv fn simple_wait(s: Supervisor, fds: Vec<u64>, routes: u64) -> bool {
     // A queue whose requests completed inline contributes neither
     // poll descriptors nor deadlines. Check again after each syscall:
     // one submission can arm another ring or wake a waiting thread.
@@ -472,21 +472,22 @@ priv fn simple_wait(s: Supervisor) -> bool {
         s.kernel.peer_waiting.is_empty() && s.kernel.pids.writers.is_empty() && s.kernel.fuse.peer < 0 && s.kernel.fuse.files.is_empty() &&
         s.kernel.devices.parked.is_empty() && s.kernel.sems.sets.is_empty() && s.kernel.posix.waiting.is_empty() &&
         s.kernel.mount_handles.is_empty() &&
-        s.kernel.routes.bridge.pending.is_empty() && !s.kernel.routes.udp.tcp.watches() && s.kernel.routes.udp.endpoints.is_empty() && s.kernel.routes.sockets.is_empty() &&
+        s.kernel.routes.bridge.pending.is_empty() && s.kernel.routes.sockets.is_empty() &&
         s.kernel.routes.waiting.is_empty() && s.kernel.routes.controls.is_empty() &&
+        s.kernel.routes.udp.idle_markers(fds, routes) &&
         !s.tracer.more && s.tracer.reaped.is_empty()
 }
 
 // Reuse the descriptor list across consecutive notifications and
 // register stops. Each iteration still polls control, lifecycle and
 // worker channels. Multiple events use the full dispatcher.
-priv fn poll_supervisor(mut s: Supervisor, mut fds: Vec<u64>, base: u64, tracing: u64, timeout: i32)
+priv fn poll_supervisor(mut s: Supervisor, mut fds: Vec<u64>, base: u64, tracing: u64, routes: u64, timeout: i32)
     -> bool needs { Linux, std.sys.Clock, std.sys.Fs } fails { std.os.Errno } {
     let count = fds.len()
     let delay = timeout
     while true {
         let n = Linux.poll(mut fds, count, delay)?
-        if n != 1 || s.listeners.is_empty() || !simple_wait(s) { return true }
+        if n != 1 || s.listeners.is_empty() || !simple_wait(s, fds, routes) { return true }
         s.kernel.tasks = s.tasks.len()
         if (fds[base] >> 48) == 1 {
             service_call(mut s.kernel, s.listeners[0], s.tasks, mut s.tracer)
@@ -495,7 +496,7 @@ priv fn poll_supervisor(mut s: Supervisor, mut fds: Vec<u64>, base: u64, tracing
         } else { return true }
         // Reaping, new deadlines or a full trace batch require a fresh
         // poll set, including a zero timeout for deferred trace work.
-        if !simple_wait(s) { return false }
+        if !simple_wait(s, fds, routes) { return false }
         delay = load_timeout(mut s.kernel)
     }
     false
@@ -600,7 +601,7 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
         let count = fds.len()
         if (!s.kernel.peer_waiting.is_empty() || !s.kernel.pids.writers.is_empty()) && timeout > 1 { timeout = 1 }
         if s.tracer.more || !s.tracer.reaped.is_empty() { timeout = 0 }
-        try { if !poll_supervisor(mut s, mut fds, base, tracing, timeout)? { continue } } catch {
+        try { if !poll_supervisor(mut s, mut fds, base, tracing, routes, timeout)? { continue } } catch {
             std.os.Errno { code: 4 } => continue,
             _ => ?,
         }
@@ -623,7 +624,9 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
             service_guest_fuse(mut s.kernel.fuse, fds, fuse)
         }
         if parked < routes { service_devices(mut s.kernel.devices, fds, devices) }
-        if routes < trees { service_routes(mut s.kernel.routes, fds, routes) }
+        if routes < trees {
+            service_routes(mut s.kernel.routes, fds, routes, mut s.tracer, s.tasks, s.kernel.completions)
+        }
         // Consume the old wait list before enqueuing a virtual peer.
         if !s.ports.bindings.is_empty() { s.ports.service(fds, ports, mut s.kernel.routes.udp) }
         if trees < count { reap_trees(mut s.kernel.mount_handles, fds, trees) }

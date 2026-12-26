@@ -1,0 +1,170 @@
+namespace bvisor
+
+// Only connected stream and sequenced-packet writes can wait. A
+// datagram alias can reconnect while the first call is asleep.
+fn unix_stream_packet(packet: [u8]) -> bool {
+    packet.len() >= 5 && packet.len() <= MESSAGE_PAYLOAD + 5 &&
+        std.bytes.load_u32_le(packet, 1) == 0 &&
+        (packet[0] == 77 || unix_message_header(packet))
+}
+
+// The generic completion worker accepts only a single, complete
+// SCM_RIGHTS record. The Docker payload worker never receives grants.
+fn unix_wait_packet(packet: [u8], grants: u64) -> bool {
+    if grants == 0 { return unix_stream_packet(packet) }
+    grants <= MESSAGE_GRANTS && packet.len() >= 5 && packet.len() <= MESSAGE_PAYLOAD + 5 &&
+        packet[0] == 77 && packet[1] == 0 && packet[2] == 1 && packet[3] == 0 &&
+        packet[4].to_u64() == grants
+}
+
+priv fn grant_room(d: RouteDomain, count: u64) -> bool {
+    let held = count
+    for w in d.waiting { held = held + w.unix_grants.len() }
+    held <= MESSAGE_GRANTS
+}
+
+fn park_unix_write(mut d: RouteDomain, r: Request, fd: i32, cookie: u64, move packet: std.bytes.Bytes,
+    mut grants: Vec<i32>)
+    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if (r.nr != 46 && r.nr != 307) || !unix_wait_packet(packet, grants.len()) || cookie == 0 {
+        fail std.os.Errno { code: 22 }
+    }
+    let kind = socket_scalar(fd, 3)?
+    if d.waiting.len() >= STREAM_WRITERS || (Linux.fcntl(fd, 3, 0)? & 0x800) != 0 ||
+        (kind != 1 && kind != 5) || (kind == 1 && packet.len() == 5) ||
+        socket_scalar(fd, 39)? != 1 || socket_scalar(fd, 38)? != 0 {
+        fail std.os.Errno { code: 11 }
+    }
+    if !grants.is_empty() {
+        // Limit all outstanding transfers together. Terminal FUSE
+        // endpoints can change state and must never be replayed.
+        if !grant_room(d, grants.len()) { fail std.os.Errno { code: 11 } }
+        for grant in grants {
+            if !stable_message_file(stat_words(grant)?) { fail std.os.Errno { code: 11 } }
+        }
+    }
+    let deadline = socket_deadline(fd, 21)?
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    d.waiting.push(RouteWait { request: r, batch: RouteBatch {}, reader: fd, deadline,
+        io: RouteIO { flags: 0 }, cookie, sending: .Some(move packet), unix_kind: kind,
+        unix_grants: std.mem.replace(mut grants, Vec.new<i32>()), write_check: std.sys.Clock.now() + 100000000 })
+}
+
+// Keep only the pins and the bytes captured at entry. A different
+// caller can replace the active actor while this send is asleep. Recheck
+// its identity and label, and reject any change of transport.
+priv fn retry_unix_write(mut actor: DockerAddresses, mut tracer: CloneTracer, tasks: Vec<Task>, completion: i32,
+    w: RouteWait, packet: std.bytes.Bytes) -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    let r = w.request
+    if !unix_wait_packet(packet, w.unix_grants.len()) || route_cookie(w.reader)? != w.cookie ||
+        !private_socket_namespace(w.reader)? { fail std.os.Errno { code: 1 } }
+    let channel = actor.unix_writer(r, w.reader, mut tracer, .None)?
+    if (channel >= 0) != (packet.byte(0) == UNIX_MESSAGE) || (channel < 0 && completion < 0) {
+        fail std.os.Errno { code: 1 }
+    }
+    let writer = MessageWriter { completion, family: 1, unix: channel }
+    defer { if writer.failed { actor.reset() } }
+    let fds: Vec<i32> = [w.reader]
+    for grant in w.unix_grants { fds.push(grant) }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let n = writer.exchange(packet, fds)?.to_u64()
+    // Only a confirmed EAGAIN from the destination permits a retry.
+    // A transport failure may occur after the actor has sent the bytes.
+    if n == 0xfffffff5 { return .None }
+    if n >= 0xfffff001 { fail std.os.Errno { code: (0x100000000 - n).to_i32() } }
+    if n > packet.len() - 5 || (w.unix_kind == 5 && n != packet.len() - 5) { fail std.os.Errno { code: 5 } }
+    if r.nr == 46 { return .Some(n) }
+    // A batch that waited on its first entry reports that entry only.
+    // No header is read again. Later entries remain untouched.
+    let size = std.bytes.Bytes.new()
+    size.push_u32_le(n.to_u32())
+    let code = r.ipc_output(tasks, r.b + 56, size)
+    if code != 0 { fail std.os.Errno { code: code.to_i32() } }
+    .Some(1)
+}
+
+fn finish_unix_write(mut actor: DockerAddresses, mut tracer: CloneTracer, tasks: Vec<Task>, completion: i32,
+    mut w: RouteWait, available: bool, now: u64) -> bool needs { Linux } {
+    if !w.request.valid() { return true }
+    // SHUT_WR need not raise POLLOUT on a full socket.
+    if !available && now < w.write_check && (w.deadline == 0 || now < w.deadline) { return false }
+    w.write_check = now + 100000000
+    let .Some(packet) = w.sending else { w.request.respond(0, 5); return true }
+    let result = try { retry_unix_write(mut actor, mut tracer, tasks, completion, w, packet)? } catch {
+        std.os.Errno { code } => { w.request.respond(0, code.to_u32()); return true },
+    }
+    let .Some(n) = result else {
+        // Another writer may repeatedly consume the observed room.
+        // Delay the next poll by one millisecond after a false wake.
+        if available {
+            w.unix_retry = now + 1000000
+            w.write_check = w.unix_retry
+        }
+        if w.deadline == 0 || now < w.deadline { return false }
+        w.request.respond(0, 11)
+        return true
+    }
+    w.request.respond(n, 0)
+    true
+}
+
+test "Unix stream waits keep only connected payloads without rights" {
+    let data = std.bytes.Bytes.zeroed(4)
+    data.set(0, 77)
+    assert !unix_stream_packet(data)
+    data.push_byte(0) // A zero-length sequenced packet still consumes one record.
+    for tag in [77u8, UNIX_MESSAGE] {
+        data.set(0, tag)
+        assert unix_stream_packet(data)
+        for i in 1..5 {
+            data.set(i, 1)
+            assert !unix_stream_packet(data)
+            data.set(i, 0)
+        }
+    }
+    data.set(0, BRIDGE_STREAM)
+    assert !unix_stream_packet(data)
+    data.resize(UNIX_PACKET + 1, 0)
+    data.set(0, UNIX_MESSAGE)
+    assert !unix_stream_packet(data)
+    data.set(0, 77)
+    assert unix_stream_packet(data)
+    data.resize(MESSAGE_PAYLOAD + 6, 0)
+    assert !unix_stream_packet(data)
+}
+
+test "parked Unix rights require the completion worker and the exact original count" {
+    let data = std.bytes.Bytes.zeroed(6)
+    data.set(0, 77)
+    data.set(2, 1)
+    for count in 1..(MESSAGE_GRANTS + 1) {
+        data.set(4, count.to_u8())
+        assert unix_wait_packet(data, count)
+        assert !unix_wait_packet(data, count - 1)
+        assert !unix_wait_packet(data, count + 1)
+        assert !unix_stream_packet(data)
+    }
+    data.set(4, 17)
+    assert !unix_wait_packet(data, 17)
+    data.set(4, 1)
+    for i in 0..4 {
+        let original = data.byte(i)
+        data.set(i, UNIX_MESSAGE)
+        assert !unix_wait_packet(data, 1)
+        data.set(i, original)
+    }
+}
+
+test "outstanding Unix transfers share one grant budget" {
+    let d = RouteDomain {}
+    let r = Request { fd: 1, tid: 2, id: 3, nr: 46, a: 4, b: 5, c: 0 }
+    assert grant_room(d, MESSAGE_GRANTS)
+    for i in 0..MESSAGE_GRANTS {
+        d.waiting.push(RouteWait { request: r, io: RouteIO { flags: 0 }, batch: RouteBatch {},
+            cookie: 1, reader: -1, deadline: 0, unix_kind: 1, unix_grants: [-1] })
+        assert grant_room(d, MESSAGE_GRANTS - i - 1)
+        assert !grant_room(d, MESSAGE_GRANTS - i)
+    }
+    let _ = d.waiting.pop()?
+    assert grant_room(d, 1)
+}

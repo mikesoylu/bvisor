@@ -27,6 +27,27 @@ priv fn signal_group(selector: u32, sig: u32, current: Option<u64>, only_init: b
     }
 }
 
+// The init process can once again be alone after all its direct
+// children were collected. With an intact family, reject a missing
+// process group only after checking the caller's own group as well
+// as every child's current membership. A group need not have a live
+// leader. Linux checks credentials and delivers every actual send.
+priv fn application_group_signal(table: TaskIdentities, tid: i32, selector: u32, sig: u32, only_init: bool)
+    needs { Linux } fails { std.os.Errno } {
+    let alone = only_init || table.family_empty(tid)
+    let job = if selector == 0 || (alone && selector != 0xffffffff) {
+        table.pgid(tid)
+    } else { Option<u64>.None }
+    signal_group(selector, sig, job, alone)?
+    if alone || selector == 0 || selector == 0xffffffff || table.family.parent != tid { return }
+    let target = 0x100000000 - selector.to_u64()
+    let own = table.membership(tid) ?? { return }
+    if own.pgid == 0 || own.pgid == target { return }
+    if table.family_targets(tid, target) == .Some(0) && table.direct_alive() {
+        fail std.os.Errno { code: 3 }
+    }
+}
+
 test "signal selection recognizes hidden groups and allows leaderless jobs" {
     signal_group(0, 0, .Some(1), true)?
     signal_group(0xfffffffe, 10, .Some(2), true)?
@@ -192,13 +213,42 @@ test "signal mask operations keep SIGSTOP and SIGKILL deliverable" {
     assert (try pending_mask("SigPnd:\t0\nShdPnd:\t1\n")).is_err()
 }
 
-// Docker tasks may change IDs and capabilities after fork. Read each
-// thread's credentials for the operation that uses them. Ordinary
+// Linux compares the sender's real and effective IDs with the
+// receiver's real and saved IDs. Neither filesystem ID participates.
+priv fn signal_ids(from: [u32; 4], to: [u32; 4]) -> bool {
+    from[0] == to[0] || from[0] == to[2] || from[1] == to[0] || from[1] == to[2]
+}
+
+// One tracer owns task births, credential snapshots and pending
+// operations. A scalar ID change keeps its previous IDs for exit
+// validation in calls. A pointer-based change can also have staged
+// data. Never consult either task's snapshots in those windows.
+priv fn verified_signal_ids(table: TaskIdentities, d: TaskCredentials, calls: Map<i32, PendingTranslation>,
+    tid: i32, host: i32, sig: u32) -> bool {
+    if sig == 18 || !table.births.contains(tid) || !table.births.contains(host) { return false }
+    if calls.contains(tid) || calls.contains(host) || d.changes.pending.contains(tid) ||
+        d.changes.pending.contains(host) { return false }
+    let sender = d.ids.lookup(tid) ?? { return false }
+    let receiver = d.ids.lookup(host) ?? { return false }
+    if signal_ids(sender.users, receiver.users) { return true }
+    let caps = d.authorities.lookup(tid) ?? { return false }
+    (caps.effective & 0x20) != 0
+}
+
+// A positive match can skip the preliminary procfs reads. It never
+// authorizes supervisor delivery. The original sender still performs
+// the send with Linux's live target, capability and LSM checks.
+priv fn checked_signal(table: TaskIdentities, d: TaskCredentials, calls: Map<i32, PendingTranslation>,
+    tid: i32, host: i32, sig: u32) needs { Linux } fails { std.os.Errno } {
+    if !verified_signal_ids(table, d, calls, tid, host, sig) { signal_permission(tid, host, sig)? }
+}
+
+// Inconclusive snapshots and SIGCONT need live checks. Ordinary
 // single-ID applications cannot acquire a different UID.
 priv fn signal_authorized(sender: str, receiver: str, sig: u32) -> bool fails { std.os.Errno } {
     let from = credential_ids(sender, "Uid:")?
     let to = credential_ids(receiver, "Uid:")?
-    if from[0] == to[0] || from[0] == to[2] || from[1] == to[0] || from[1] == to[2] { return true }
+    if signal_ids(from, to) { return true }
     let caller = descriptor_info(sender, "Tgid:") ?? { fail std.os.Errno { code: 3 } }
     let group = descriptor_info(receiver, "Tgid:") ?? { fail std.os.Errno { code: 3 } }
     if caller == group { return true }
@@ -227,7 +277,8 @@ priv fn signal_permission(tid: i32, host: i32, sig: u32) needs { Linux } fails {
 // their leader. Those require its own lookup. The original sender
 // always repeats the permission and visibility checks against the FD
 // it acquires, including on concurrent descriptor replacement.
-priv fn signal_handle(r: Request, docker: bool) needs { Linux } fails { std.os.Errno } {
+priv fn signal_handle(table: TaskIdentities, d: TaskCredentials, calls: Map<i32, PendingTranslation>,
+    r: Request, docker: bool) needs { Linux } fails { std.os.Errno } {
     let tid = r.tid.to_i32()
     let sig = (r.b & 0xffffffff).to_u32()
     let flags = (r.d & 0xffffffff).to_u32()
@@ -248,7 +299,7 @@ priv fn signal_handle(r: Request, docker: bool) needs { Linux } fails { std.os.E
     if (Linux.ioctl_arg(ns, 0x8004b708, who) ?? 0) <= 0 { fail std.os.Errno { code: 22 } }
     if self_only && who != tid { fail std.os.Errno { code: 1 } }
     if sig > 64 { fail std.os.Errno { code: 22 } }
-    if docker { signal_permission(tid, who, sig)? }
+    if docker { checked_signal(table, d, calls, tid, who, sig)? }
     if (host_pidfd(fd) ?? 0) != who { fail std.os.Errno { code: 3 } }
 }
 
@@ -273,4 +324,44 @@ test "pending masks can include only the requested bytes" {
             assert pending_bytes(1u64 << bit, n) == (bit < n * 8)
         }
     }
+}
+
+test "signal preflight uses only current real, effective and saved IDs or effective CAP_KILL" {
+    let table = TaskIdentities {}
+    let records = TaskCredentials {}
+    let pending = Map.new<i32, PendingTranslation>()
+    table.new_group(50, fresh_group())
+    table.born(50, 51, .Process)
+    let from = PrimaryIds { users: [123, 124, 125, 126], gids: [0, 0, 0, 0] }
+    let to = PrimaryIds { users: [127, 124, 125, 126], gids: [0, 0, 0, 0] }
+    records.ids.insert(50, from)
+    records.ids.insert(51, to)
+    records.authorities.insert(50, DockerAuthority { permitted: 32 })
+    assert !verified_signal_ids(table, records, pending, 50, 51, 0)
+    records.authorities.insert(50, DockerAuthority { permitted: 32, effective: 32 })
+    assert verified_signal_ids(table, records, pending, 50, 51, 0)
+    assert !verified_signal_ids(table, records, pending, 50, 51, 18)
+    let _ = records.authorities.remove(50)
+    for sender in [123u32, 124] {
+        for index in [0u64, 2] {
+            let target = to
+            target.users[index] = sender
+            records.ids.insert(51, target)
+            assert verified_signal_ids(table, records, pending, 50, 51, 10)
+        }
+    }
+    for tid in [50i32, 51] {
+        pending.insert(tid, PendingTranslation { original: std.bytes.Bytes.new(), tid_output: 0 })
+        assert !verified_signal_ids(table, records, pending, 50, 51, 10)
+        let _ = pending.remove(tid)
+        records.changes.pending.insert(tid, CredentialChange { caps: DockerAuthority {} })
+        assert !verified_signal_ids(table, records, pending, 50, 51, 10)
+        let _ = records.changes.pending.remove(tid)
+    }
+    assert verified_signal_ids(table, records, pending, 50, 51, 10)
+    table.forget(51)
+    assert !verified_signal_ids(table, records, pending, 50, 51, 10)
+    records.forget(51)
+    table.born(50, 51, .Process)
+    assert !verified_signal_ids(table, records, pending, 50, 51, 10)
 }

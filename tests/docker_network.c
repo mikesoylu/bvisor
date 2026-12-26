@@ -11,6 +11,7 @@
 #include <signal.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -184,6 +185,222 @@ static void named_packets(int sender, int reader, const struct sockaddr *target,
     assert(recv(reader, data, sizeof(data), MSG_DONTWAIT) == -1 && errno == EAGAIN);
 }
 
+/* The guest's TCP write can still raise SIGPIPE unless explicitly
+ * suppressed. Keep the source address absent for connected sends. */
+static void connected_scalar(int sender, int reader, int kind) {
+    unsigned char payload[4097], data[4098];
+    for (size_t i = 0; i < sizeof(payload); ++i) payload[i] = (unsigned char)(i * 7 + 17);
+    int old = fcntl(reader, F_GETFL);
+    assert(old >= 0 && !(old & O_NONBLOCK));
+    struct pollfd ready = {.fd=reader, .events=POLLIN};
+    for (int i = 0; i < 4; ++i) {
+        int mode = (i & 1) ? MSG_DONTWAIT : 0;
+        size_t size = i < 2 ? 73 : sizeof(payload);
+        if (i == 2) assert(!fcntl(reader, F_SETFL, old | O_NONBLOCK));
+        assert(recv(reader, data, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+        int flags = kind == SOCK_STREAM ? mode | MSG_NOSIGNAL : mode;
+        assert(send(sender, payload, size, flags) == (ssize_t)size);
+        assert(poll(&ready, 1, 2000) == 1 && ready.revents & POLLIN);
+        size_t limit = size - (kind == SOCK_DGRAM && !i);
+        memset(data, 0xfd, sizeof(data));
+        assert(recv(reader, data, limit, mode) == (ssize_t)limit);
+        assert(!memcmp(data, payload, limit) && data[limit] == 0xfd);
+        assert(recv(reader, data, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    }
+    assert(!fcntl(reader, F_SETFL, old));
+    struct timeval timeout = {.tv_usec=25000};
+    assert(!setsockopt(reader, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+    assert(recv(reader, data, 1, 0) == -1 && errno == EAGAIN);
+    timeout.tv_usec = 0;
+    assert(!setsockopt(reader, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+    void *page = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(page != MAP_FAILED);
+    assert(send(sender, page, 1, MSG_NOSIGNAL) == -1 && errno == EFAULT);
+    assert(recv(reader, data, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    if (kind == SOCK_STREAM) {
+        assert(send(sender, payload, 1, 0) == 1);
+        assert(poll(&ready, 1, 2000) == 1 && ready.revents & POLLIN);
+        assert(recv(reader, page, 1, MSG_DONTWAIT) == -1 && errno == EFAULT);
+        assert(recv(reader, data, 1, MSG_DONTWAIT) == 1 && data[0] == payload[0]);
+    }
+    assert(!munmap(page, 4096));
+}
+
+/* The sender transmits a bounded stream prefix. A larger number of
+ * guest bytes can remain even when the whole copied prefix fit. */
+static void stream_prefix(int sender, int receiver) {
+    unsigned char payload[90000], result[65535];
+    for (size_t i = 0; i < sizeof(payload); ++i) payload[i] = (unsigned char)(29*i + 13);
+    struct iovec vectors[] = {{payload, 64001}, {payload+64001, sizeof(payload)-64001}};
+    struct mmsghdr batch[2] = {
+        {.msg_hdr={.msg_iov=vectors, .msg_iovlen=2}},
+        {.msg_hdr={.msg_iov=vectors, .msg_iovlen=1}, .msg_len=0xbad},
+    };
+    assert(sendmmsg(sender, batch, 2, MSG_NOSIGNAL) == 1);
+    unsigned int n = batch[0].msg_len;
+    assert(n > 0 && n <= sizeof(result) && batch[1].msg_len == 0xbad);
+    assert(recv(receiver, result, n, MSG_WAITALL) == n && !memcmp(payload, result, n));
+    assert(recv(receiver, result, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    vectors[0].iov_len = sizeof(payload);
+    batch[0].msg_hdr.msg_iovlen = 1;
+    ssize_t sent = sendmsg(sender, &batch[0].msg_hdr, MSG_NOSIGNAL | MSG_DONTWAIT);
+    assert(sent > 0 && sent <= (ssize_t)sizeof(result));
+    assert(recv(receiver, result, sent, MSG_WAITALL) == sent && !memcmp(payload, result, sent));
+    void *bad = mmap(NULL, 4096, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    assert(bad != MAP_FAILED);
+    vectors[1] = (struct iovec){bad, 1};
+    vectors[0].iov_len = 65535;
+    batch[0].msg_hdr.msg_iovlen = 2;
+    /* Faults beyond the first prefix are deferred to a later send. */
+    sent = sendmsg(sender, &batch[0].msg_hdr, MSG_NOSIGNAL);
+    assert(sent > 0 && sent <= (ssize_t)sizeof(result));
+    assert(recv(receiver, result, sent, MSG_WAITALL) == sent && !memcmp(payload, result, sent));
+    /* A fault inside the prefix must not submit a truncated packet. */
+    vectors[0].iov_len = 12;
+    assert(sendmsg(sender, &batch[0].msg_hdr, MSG_NOSIGNAL) == -1 && errno == EFAULT);
+    assert(!munmap(bad, 4096));
+    assert(recv(receiver, result, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+}
+
+/* Both the first and later headers in mmsg calls can describe a full
+ * iovec table. An oversized list must not consume a pending packet. */
+static void wide_messages(int sender, int receiver, int kind) {
+    struct iovec src[1025] = {0}, dst[1025] = {0};
+    unsigned char a[1024], b[2048];
+    for (int i = 0; i < 1024; ++i) {
+        a[i] = (i * 31 + 71) & 255;
+        src[i] = (struct iovec){a+i, 1};
+        dst[i] = (struct iovec){b+2*i, 1};
+    }
+    struct msghdr msg = {.msg_iov = src, .msg_iovlen = 1025};
+    assert(sendmsg(sender, &msg, MSG_NOSIGNAL) == -1 && errno == EMSGSIZE);
+    msg.msg_iovlen = 1024;
+    assert(sendmsg(sender, &msg, MSG_NOSIGNAL) == 1024);
+    msg.msg_iov = dst;
+    msg.msg_iovlen = 1025;
+    assert(recvmsg(receiver, &msg, 0) == -1 && errno == EMSGSIZE);
+    msg.msg_iovlen = 1024;
+    memset(b, 0x35, sizeof(b));
+    assert(recvmsg(receiver, &msg, MSG_WAITALL) == 1024);
+    for (int i = 0; i < 1024; ++i) assert(b[2*i] == a[i] && b[2*i+1] == 0x35);
+    if (kind != SOCK_DGRAM) return;
+    struct mmsghdr out[2] = {
+        {.msg_hdr={.msg_iov=src, .msg_iovlen=65}},
+        {.msg_hdr={.msg_iov=src, .msg_iovlen=1024}},
+    };
+    struct mmsghdr in[2] = {
+        {.msg_hdr={.msg_iov=dst, .msg_iovlen=65}},
+        {.msg_hdr={.msg_iov=dst, .msg_iovlen=1024}},
+    };
+    memset(b, 0x46, sizeof(b));
+    assert(sendmmsg(sender, out, 2, 0) == 2);
+    assert(out[0].msg_len == 65 && out[1].msg_len == 1024);
+    assert(recvmmsg(receiver, in, 2, 0, NULL) == 2);
+    assert(in[0].msg_len == 65 && in[1].msg_len == 1024);
+    for (int i = 0; i < 1024; ++i) assert(b[2*i] == a[i] && b[2*i+1] == 0x46);
+    out[1].msg_hdr.msg_iovlen = 1025;
+    out[1].msg_len = 0x111;
+    assert(sendmmsg(sender, out, 2, 0) == 1);
+    assert(out[0].msg_len == 65 && out[1].msg_len == 0x111);
+    assert(recv(receiver, b, 1, MSG_TRUNC) == 65);
+    assert(recv(receiver, b, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+}
+
+/* Verify full-size descriptor tables, sparse output order and the
+ * one-datagram boundary while preserving the caller's sentinel bytes. */
+static void wide_vectors(int sender, int receiver, int type) {
+    struct iovec src[1025], dst[1025];
+    unsigned char payload[65420], out[2048], byte;
+    for (int i = 0; i < 1024; ++i) {
+        payload[i] = (i * 73 + 1) & 255;
+        src[i] = (struct iovec){payload + i, 1};
+        dst[i] = (struct iovec){out + 2046 - 2*i, 1};
+    }
+    assert(writev(sender, src, 1025) == -1 && errno == EINVAL);
+    assert(readv(receiver, dst, 1025) == -1 && errno == EINVAL);
+    int widths[] = {1, 65, 1024};
+    for (unsigned int j = 0; j < sizeof(widths)/sizeof(*widths); ++j) {
+        int n = widths[j];
+        memset(out, 0xA5, sizeof(out));
+        assert(writev(sender, src, n) == n);
+        assert(readv(receiver, dst, n) == n);
+        for (int i = 0; i < 1024; ++i) {
+            assert(out[2046 - 2*i] == (i < n ? payload[i] : 0xA5));
+            assert(out[2047 - 2*i] == 0xA5);
+        }
+    }
+    if (type != SOCK_DGRAM) return;
+    src[1023].iov_base = NULL;
+    assert(writev(sender, src, 1024) == -1 && errno == EFAULT);
+    assert(recv(receiver, &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    memset(payload + 1024, 0x36, sizeof(payload) - 1024);
+    src[1023] = (struct iovec){payload + 1023, sizeof(payload) - 1023};
+    assert(writev(sender, src, 1024) == sizeof(payload));
+    memset(out, 0xA5, sizeof(out));
+    assert(readv(receiver, dst, 1024) == 1024);
+    for (int i = 0; i < 1024; ++i) {
+        assert(out[2046 - 2*i] == payload[i]);
+        assert(out[2047 - 2*i] == 0xA5);
+    }
+    assert(recv(receiver, &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    /* A final read-only VMA cannot be written by the supervisor. A
+     * failed native copy may still consume this one datagram. */
+    void *page = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(page != MAP_FAILED);
+    dst[64].iov_base = page;
+    assert(writev(sender, src, 65) == 65);
+    assert(readv(receiver, dst, 65) == -1 && errno == EFAULT);
+    assert(!*(const unsigned char *)page);
+    assert(recv(receiver, &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    assert(!munmap(page, 4096));
+}
+
+static int queued_bytes(int fd) {
+    int n = -1;
+    assert(!ioctl(fd, FIONREAD, &n));
+    return n;
+}
+
+/* A scalar read with count zero leaves the entire UDP datagram queued.
+ * A successful UDP write with count zero still sends an empty packet. */
+static void socket_readwrite(int writer, int reader, int type) {
+    unsigned char tx[65535], rx[65536];
+    for (size_t i = 0; i < sizeof(tx); ++i) tx[i] = (unsigned char)(i + 1);
+    struct pollfd ready = {.fd = reader, .events = POLLIN};
+    int old = fcntl(reader, F_GETFL);
+    assert(old >= 0 && !fcntl(reader, F_SETFL, old | O_NONBLOCK));
+    assert(read(reader, rx, 1) == -1 && errno == EAGAIN);
+    assert(write(writer, tx, 37) == 37);
+    assert(poll(&ready, 1, 2000) == 1 && ready.revents & POLLIN);
+    assert(!read(reader, rx, 0));
+    assert(read(reader, rx, 37) == 37 && !memcmp(rx, tx, 37));
+    assert(!fcntl(reader, F_SETFL, old));
+    assert(write(writer, tx, 61) == 61);
+    assert(poll(&ready, 1, 2000) == 1 && ready.revents & POLLIN);
+    assert(read(reader, rx, sizeof(rx)) == 61 && !memcmp(rx, tx, 61));
+    if (type != SOCK_DGRAM) return;
+    assert(!write(writer, tx, 0));
+    assert(poll(&ready, 1, 2000) == 1 && ready.revents & POLLIN);
+    assert(!read(reader, rx, 1));
+    assert(write(writer, tx, sizeof(tx)) == -1 && errno == EMSGSIZE);
+    size_t lengths[] = {8193, 16384, 65507};
+    for (size_t i = 0; i < sizeof(lengths)/sizeof(lengths[0]); ++i) {
+        size_t length = lengths[i];
+        size_t limit = i == 0 ? length-1 : length;
+        assert(write(writer, tx, length) == (ssize_t)length);
+        assert(poll(&ready, 1, 2000) == 1 && ready.revents & POLLIN);
+        memset(rx, 0, sizeof(rx));
+        assert(read(reader, rx, limit) == (ssize_t)limit);
+        assert(!memcmp(tx, rx, limit) && !rx[limit]);
+        assert(recv(reader, rx, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    }
+    void *bad = mmap(NULL, 4096, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    assert(bad != MAP_FAILED);
+    assert(write(writer, bad, 1) == -1 && errno == EFAULT);
+    assert(!munmap(bad, 4096));
+    assert(recv(reader, rx, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+}
+
 /* The first and last bytes of this scatter lie outside the payload.
  * Aliases share O_NONBLOCK, even if a different fd set it. */
 static void socket_vectors(int sender, int receiver, int type) {
@@ -196,6 +413,7 @@ static void socket_vectors(int sender, int receiver, int type) {
     char data[9] = "--------";
     struct iovec in[] = {{data + 1, 3}, {NULL, 0}, {data + 4, 3}};
     struct iovec out[] = {{"ab", 2}, {"cde", 3}, {"f", 1}};
+    assert(queued_bytes(receiver) == 0);
     assert(readv(reader, in, 3) == -1 && errno == EAGAIN);
     assert(writev(writer, out, 3) == 6);
     struct pollfd wait = {.fd=reader, .events=POLLIN};
@@ -203,7 +421,10 @@ static void socket_vectors(int sender, int receiver, int type) {
     char prefix[3];
     assert(recv(reader, prefix, sizeof(prefix), MSG_PEEK | MSG_DONTWAIT) == 3);
     assert(!memcmp(prefix, "abc", 3));
+    assert(ioctl(reader, FIONREAD, NULL) == -1 && errno == EFAULT);
+    assert(queued_bytes(reader) == 6);
     assert(readv(reader, in, 3) == 6);
+    assert(queued_bytes(receiver) == 0);
     assert(!memcmp(data, "-abcdef-", 8));
     assert(readv(receiver, in, 3) == -1 && errno == EAGAIN);
     if (type == SOCK_DGRAM) {
@@ -221,6 +442,11 @@ static void socket_vectors(int sender, int receiver, int type) {
     }
     assert(!fcntl(reader, F_SETFL, rf) && !fcntl(writer, F_SETFL, wf));
     assert(!((rf | wf) & O_NONBLOCK));
+    wide_vectors(writer, reader, type);
+    wide_messages(writer, reader, type);
+    socket_readwrite(writer, reader, type);
+    connected_scalar(writer, reader, type);
+    if (type == SOCK_STREAM) stream_prefix(writer, reader);
     if (type == SOCK_DGRAM) {
         /* Ready blocking vectors must deliver one packet on a connected
          * alias. A bad final fragment cannot deliver a partial packet. */
@@ -308,6 +534,7 @@ static void local_exchange(int family, int type) {
     if (type == SOCK_DGRAM) {
         struct iovec parts[] = {{"drop", 4}, {"!", 1}};
         assert(writev(client, parts, 2) == -1 && errno == EPIPE);
+        assert(write(client, "!", 1) == -1 && errno == EPIPE);
         assert(recv(srv, data, sizeof(data), MSG_DONTWAIT) == -1 && errno == EAGAIN);
         struct sockaddr reset = {.sa_family = AF_UNSPEC};
         assert(connect(client, &reset, sizeof(reset)) == 0);
@@ -577,9 +804,12 @@ static void stream_messages(void) {
     assert(!sigaction(SIGPIPE, &action, &old));
     assert(sendmsg(client, &message, MSG_NOSIGNAL) == -1 && errno == EPIPE);
     assert(sendmmsg(client, pair, 2, MSG_NOSIGNAL) == -1 && errno == EPIPE);
+    assert(send(client, "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE);
     assert(!pipe_signals);
     assert(send(client, "x", 1, 0) == -1 && errno == EPIPE);
     assert(pipe_signals == 1);
+    assert(write(client, "x", 1) == -1 && errno == EPIPE);
+    assert(pipe_signals == 2);
     assert(!sigaction(SIGPIPE, &old, NULL));
     close(client);
     close(peer);

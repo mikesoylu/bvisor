@@ -961,7 +961,7 @@ def collect(flags, status, peek=True, nohang=False):
 
 for number, flags in enumerate((0, os.O_NONBLOCK, 128, 128 | os.O_NONBLOCK)):
     collect(flags, 20 + number, peek=number != 0)
-# waitid reports zero both on collection and an empty WNOHANG poll.
+# The retained exit disambiguates this poll from an empty one.
 collect(0, 31, nohang=True)
 # An unrelated worker prevents claiming a private descriptor table.
 ready = threading.Event()
@@ -1062,6 +1062,214 @@ for turn in range(turns):
     event = os.waitid(which, 0, os.WEXITED)
     assert event.si_pid == pid and event.si_status == 44
     empty()
+"""
+
+
+POLL_CHILDREN = POOL_REAPS.split("def empty():")[0] + r"""
+import threading
+
+poll = os.WEXITED | os.WNOHANG
+
+
+def exited(entry, status):
+    pid = release(entry)
+    event = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+    assert (event.si_pid, event.si_status) == (pid, status)
+    return pid
+
+
+def absent(which, value):
+    try:
+        os.waitid(which, value, poll)
+    except ChildProcessError:
+        return
+    raise AssertionError((which, value, "found an unexpected child"))
+
+
+def collect(which, value, pid, status):
+    event = os.waitid(which, value, poll)
+    assert (event.si_pid, event.si_uid, event.si_code, event.si_status) == (
+        pid, os.getuid(), os.CLD_EXITED, status)
+    absent(which, value)
+
+
+"""
+
+
+POLL_REAPS = POLL_CHILDREN + r"""
+if turns:
+    for turn in range(turns):
+        for which, explicit in ((os.P_PID, False), (os.P_PIDFD, False),
+                                (os.P_ALL, False), (os.P_PGID, True), (os.P_PGID, False)):
+            entry = spawn(32 + turn, 0 if explicit else None)
+            pid = entry[0]
+            target = pid if which == os.P_PID or explicit else 0
+            if which == os.P_PIDFD:
+                target = os.pidfd_open(pid, os.O_NONBLOCK if turn & 1 else 0)
+            assert os.waitid(which, target, poll) is None
+            exited(entry, 32 + turn)
+            if explicit:
+                absent(os.P_PGID, 0)
+            collect(which, target, pid, 32 + turn)
+            if which == os.P_PIDFD:
+                os.close(target)
+
+        # Explicit selectors distinguish two already released children.
+        first, second = spawn(71), spawn(72)
+        handle = os.pidfd_open(first[0])
+        exited(first, 71)
+        exited(second, 72)
+        collect(os.P_PID, second[0], second[0], 72)
+        collect(os.P_PIDFD, handle, first[0], 71)
+        os.close(handle)
+        absent(os.P_ALL, 0)
+else:
+    # A poll of all children could select either of these two exits.
+    first, second = spawn(53), spawn(54)
+    pending = {exited(first, 53): 53, exited(second, 54): 54}
+    for _ in range(2):
+        event = os.waitid(os.P_ALL, 0, poll)
+        assert event.si_status == pending.pop(event.si_pid)
+    absent(os.P_ALL, 0)
+    pid = exited(spawn(55), 55)
+    assert os.waitid(os.P_PID, pid, poll | os.WSTOPPED).si_status == 55
+    absent(os.P_PID, pid)
+
+    # Real resource counters and invalid copy destinations stay native.
+    status, usage = c.create_string_buffer(128), c.create_string_buffer(144)
+    pid = exited(spawn(56), 56)
+    assert lib.syscall(247, os.P_PID, pid, status, poll, usage) == 0
+    assert int.from_bytes(status.raw[16:20], "little") == pid
+    assert int.from_bytes(status.raw[24:28], "little") == 56
+    absent(os.P_PID, pid)
+    pid = exited(spawn(57), 57)
+    assert lib.syscall(247, os.P_PID, pid, 1, poll, 0) == -1 and c.get_errno() == errno.EFAULT
+    absent(os.P_PID, pid)
+
+    # Even a passive sibling invalidates the single-waiter proof.
+    entry = spawn(58)
+    fd = os.pidfd_open(entry[0])
+    done = threading.Event()
+    sibling = threading.Thread(target=done.wait, args=(3,))
+    sibling.start()
+    try:
+        collect(os.P_PIDFD, fd, exited(entry, 58), 58)
+    finally:
+        done.set()
+        sibling.join()
+        os.close(fd)
+    pid = exited(spawn(59), 59)
+    collect(os.P_PID, pid, pid, 59)
+"""
+
+
+PEEKED_REAPS = POLL_CHILDREN + r"""
+for turn in range(3):
+    first, second = spawn(42), spawn(44)
+    a, b = first[0], second[0]
+    fd = os.pidfd_open(a)
+    exited(first, 42)
+    exited(second, 44)
+    # The remembered observation belongs to b. The private pidfd
+    # names a, so selection must use its own terminal status.
+    collect(os.P_PIDFD, fd, a, 42)
+    os.close(fd)
+    assert os.waitid(os.P_PID, b, os.WEXITED | os.WNOWAIT).si_status == 44
+    assert os.waitid(os.P_PID, b, os.WEXITED | os.WNOWAIT).si_status == 44
+    collect(os.P_PGID, 0, b, 44)
+entry = spawn(61)
+pid = exited(entry, 61)
+
+# An invalid destination can still consume the only event.
+assert lib.syscall(247, os.P_PID, pid, 1, poll, 0) == -1 and c.get_errno() == errno.EFAULT
+absent(os.P_PID, pid)
+"""
+
+
+RELEASED_MIXED = POLL_CHILDREN + r"""
+# A completed stop and a pending continuation can coexist with
+# the final exit. Linux returns the terminal status first.
+mixed = os.WSTOPPED | os.WCONTINUED
+polling = os.WNOHANG
+for turn in range(turns):
+    for mode in ("pid", "fd", "all", "job", "own", "waitpid", "waitany", "waitjob"):
+        group = 0 if mode in ("job", "waitjob") else None
+        code = 61 + turn
+        entry = spawn(code, group)
+        pid = entry[0]
+        handle = os.pidfd_open(pid, 0) if mode == "fd" else None
+        os.kill(pid, signal.SIGSTOP)
+        event = os.waitid(os.P_PID, pid, os.WSTOPPED | os.WNOWAIT)
+        assert (event.si_pid, event.si_code) == (pid, os.CLD_STOPPED)
+        os.kill(pid, signal.SIGCONT)
+        if turn & 1:
+            assert os.waitid(os.P_PID, pid, os.WCONTINUED).si_code == os.CLD_CONTINUED
+        exited(entry, code)
+        flags = mixed | (polling if turn & 2 else 0)
+        if mode.startswith("wait"):
+            target = dict(waitpid=pid, waitany=-1, waitjob=-pid)[mode]
+            assert os.waitpid(target, flags) == (pid, code << 8)
+        else:
+            which, target = dict(pid=(os.P_PID, pid), fd=(os.P_PIDFD, handle),
+                                 all=(os.P_ALL, 0), job=(os.P_PGID, pid),
+                                 own=(os.P_PGID, 0))[mode]
+            status = os.waitid(which, target, flags | os.WEXITED)
+            assert (status.si_pid, status.si_code, status.si_status) == (pid, os.CLD_EXITED, code)
+        if handle is not None:
+            os.close(handle)
+        absent(os.P_ALL, 0)
+
+if not turns:
+    # A live job has no such guarantee. A consumed stop cannot
+    # account for a later exit of the same generation.
+    entry = spawn(57)
+    pid = entry[0]
+    os.kill(pid, signal.SIGSTOP)
+    info = os.waitid(os.P_ALL, 0, os.WEXITED | mixed)
+    assert (info.si_pid, info.si_code) == (pid, os.CLD_STOPPED)
+    os.kill(pid, signal.SIGCONT)
+    info = os.waitid(os.P_PID, pid, os.WEXITED | mixed)
+    assert (info.si_pid, info.si_code) == (pid, os.CLD_CONTINUED)
+    assert os.waitid(os.P_PID, pid, os.WEXITED | mixed | polling) is None
+    exited(entry, 57)
+    # Failed status copies may occur after Linux has reaped a child.
+    assert lib.syscall(247, os.P_PID, pid, 1, os.WEXITED | mixed, 0) == -1
+    assert c.get_errno() == errno.EFAULT
+    absent(os.P_PID, pid)
+"""
+
+
+RELEASED_GROUPS = POLL_CHILDREN + r"""
+own = os.getpgrp()
+assert own > 0
+if turns:
+    for turn in range(turns):
+        # Reap four distinct jobs while another process group stays
+        # live. Both syscall variants return zero on success.
+        hold = spawn(72, 0)
+        for i, (group, flags) in enumerate(((None, poll), (0, poll),
+                                            (None, os.WEXITED), (0, os.WEXITED))):
+            entry = spawn(40 + i, group)
+            target = 0 if group is None else entry[0]
+            assert os.waitid(os.P_PGID, target, poll) is None
+            pid = exited(entry, 40 + i)
+            event = os.waitid(os.P_PGID, target, flags)
+            assert (event.si_pid, event.si_status) == (pid, 40 + i)
+            absent(os.P_PGID, target)
+        collect(os.P_ALL, 0, exited(hold, 72), 72)
+else:
+    # Move the live sibling into the selected job before the other
+    # child exits. The status is real but membership cannot identify
+    # a unique collection. Decline the receipt for both polls.
+    lead = spawn(51, 0)
+    peer = spawn(52)
+    os.setpgid(peer[0], lead[0])
+    pid = exited(lead, 51)
+    first = os.waitid(os.P_PGID, lead[0], poll)
+    assert (first.si_pid, first.si_status) == (pid, 51)
+    assert os.waitid(os.P_PGID, lead[0], poll) is None
+    other = exited(peer, 52)
+    collect(os.P_ALL, 0, other, 52)
 """
 
 
@@ -1166,6 +1374,8 @@ observed, status = os.waitpid(-1, mixed | os.WNOHANG)
 assert observed == pid and os.WIFCONTINUED(status)
 assert os.waitpid(-1, mixed | os.WNOHANG) == (0, 0)
 release(c)
+# The event has to be released before the mixed wait to qualify.
+assert os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT).si_status == 31
 assert os.waitpid(-1, mixed) == (pid, 31 << 8)
 """
 

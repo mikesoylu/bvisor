@@ -1,0 +1,145 @@
+namespace bvisor
+
+// A real notification always arrives on a nonnegative supervisor fd.
+// -1 is reserved for other synthetic requests. For a synchronous file
+// stop reuse the unused notification fields to keep Request at 64 bytes.
+// -2 represents a missing listener, -3 represents listener zero, etc.
+// The ticket binds this operation to the stopped TID and its pidfd.
+fn Request.at_transfer_stop(r: Request) -> bool { r.fd < -1 }
+
+fn Request.file_listener(r: Request) -> i32 {
+    if r.at_transfer_stop() { -3 - r.fd } else { r.fd }
+}
+
+fn Request.transfer_pin(r: Request) -> i32 {
+    if !r.at_transfer_stop() { return -1 }
+    ((r.id & 0xffffffff).to_i64() - 1).to_i32()
+}
+
+fn Request.live_transfer(r: Request) -> bool needs { Linux } {
+    if !r.at_transfer_stop() || r.tid == 0 || (r.id >> 32) != r.tid.to_u64() ||
+        !transfer_call(r.nr) || !transfer_slot(r.nr, r.a) { return false }
+    // The supervisor is the sole reaper of direct task leaders.
+    // Every other stop holds a private, thread-specific pidfd.
+    if (r.id & 0xffffffff) == 0 { return r.file_listener() >= 0 }
+    if (r.id & 0xffffffff) > 0x80000000 { return false }
+    let fds = [watch(r.transfer_pin())]
+    (Linux.poll(mut fds, 1, 0) ?? -1) == 0
+}
+
+// A notification can be cancelled by SIGCHLD after the file offset
+// has advanced. Complete ordinary transfers inside the original stop.
+// The sole tracer cannot reap or resume this thread during that call.
+fn transfer_call(nr: u32) -> bool {
+    match nr {
+        0 | 1 | 8 | 18 | 19 | 20 | 40 | 275 | 276 | 296 | 326 | 327 | 328 => true,
+        _ => false,
+    }
+}
+
+// Paired descriptions are checked independently. The socket filter
+// precedes the file filter and intercepts either operand when needed.
+// tee and copy_file_range cannot operate on network endpoints.
+priv fn transfer_slot(nr: u32, slot: u64) -> bool {
+    nr == 40 || nr == 275 || nr == 276 || nr == 326 || !virtual_slot((slot & 0xffffffff).to_u32())
+}
+
+priv fn stopped_transfer(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Task>, r: Request)
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    // A descendant may have a different filesystem policy. Never
+    // assume it belongs to the main listener based on its numeric ID.
+    let listener = r.file_listener()
+    if !kernel.vfs.can_change() || (listener < 0 && !kernel.restricted.is_empty()) ||
+        kernel.restricted.contains(listener) { return .None }
+    if r.nr == 8 { return stopped_seek(mut kernel, tasks, r, mut tracer.window)? }
+    if r.nr == 275 || r.nr == 276 {
+        return pipe_copy(mut kernel, tasks, r, mut tracer.window)?
+    }
+    if r.nr == 326 { return file_copy(mut kernel, r, tasks, mut tracer.window)? }
+    if r.nr == 40 {
+        let .Some(result) = file_send_result(mut kernel, r, tasks, mut tracer.window) else { return .None }
+        if result.1 != 0 { fail std.os.Errno { code: result.1.to_i32() } }
+        return .Some(result.0)
+    }
+    if !kernel.posix.notices.is_empty() {
+        if queue_transfer(kernel.posix, r, tasks)? is .Some(count) { return .Some(count) }
+    }
+    private_transfer(mut kernel, r, tasks, tracer.spaces, mut tracer.window)?
+}
+
+// Never pass this request to a wait queue or a notification reply.
+// Unsupported operations keep their original registers and execute
+// with the caller's own credentials, blocking and signal semantics.
+fn transfer_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Task>, tid: i32,
+    info: [u64], move frame: std.bytes.Bytes) needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    ensure(tid > 0 && info.len() == 11 && info[3] <= 328 && transfer_call(info[3].to_u32()) &&
+        transfer_slot(info[3].to_u32(), info[4]), "unexpected file transfer stop")?
+    let listener = -1i32
+    let direct = false
+    for task in tasks {
+        if task.pid == tid {
+            listener = task.notify
+            direct = task.runner == tid && task.pidfd >= 0 && listener >= 0
+            break
+        }
+    }
+    // A concurrent exec can retire a nonleader. Pin that exact thread
+    // before any lookup and recheck the stop after obtaining the pin.
+    let pin = if direct { -1i32 } else { (Linux.pidfd(434, tid.to_i64(), 128) ?? -1).to_i32() }
+    defer { if pin >= 0 { close(pin) } }
+    let regs = frame
+    if !direct {
+        if pin < 0 { let _ = Linux.trace(101, 7, tid.to_i64(), 0, 0)?; return }
+        task_frame(tid, info[3], mut regs)?
+    }
+    ensure(listener >= -1 && listener <= 0x7ffffffd, "invalid file listener")?
+    let ticket = (tid.to_u64() << 32) | (pin.to_i64() + 1).to_u64()
+    let r = Request { fd: -3 - listener, id: ticket, tid: tid.to_u32(),
+        nr: info[3].to_u32(), a: info[4], b: info[5], c: info[6], d: info[7], e: info[8],
+        flags6: (info[9] & 0xffffffff).to_u32() }
+    let exec = listener >= 0 && !tasks.is_empty() && listener != tasks[0].notify
+    observe_call(mut kernel, r, exec)
+    let result = try { stopped_transfer(mut tracer, mut kernel, tasks, r)? } catch {
+        std.os.Errno { code } => Option<u64>.Some(0xffffffffffffffff - code.to_u64() + 1),
+    }
+    if result is .Some(value) {
+        task_frame(tid, info[3], mut regs)?
+        regs.put_u64_le(120, 0xffffffffffffffff)
+        regs.put_u64_le(80, value)
+        platform_set(tid, mut regs)?
+    }
+    let _ = Linux.trace(101, 7, tid.to_i64(), 0, 0)?
+}
+
+test "the synchronous transfer lifetime is specific to a call and stopped thread" {
+    provide { Linux } {
+        let r = Request { fd: -2, id: 11u64 << 32, tid: 11, nr: 19, a: 3, b: 4096, c: 1 }
+        assert !r.valid() && r.file_listener() == -1
+        r.fd = -12
+        assert r.valid() && r.file_listener() == 9 && r.transfer_pin() == -1
+        r.tid = 12
+        assert !r.valid()
+        r.tid = 11
+        r.a = FUSE_FIRST.to_u64()
+        assert !r.valid()
+        r.a = 3
+        for nr in [8u32, 18, 19, 20, 296, 327, 328] {
+            r.nr = nr
+            assert r.valid()
+            r.a = FUSE_FIRST.to_u64()
+            assert !r.valid()
+            r.a = 3
+        }
+        r.nr = 257
+        assert !r.valid()
+        r.nr = 0
+        r.id = 8
+        assert !r.valid()
+        r.id = 0
+        r.fd = -1
+        assert !r.at_transfer_stop() && !r.valid()
+        r.fd = 9
+        r.id = 11u64 << 32
+        assert !r.at_transfer_stop() && r.file_listener() == 9
+    }
+}

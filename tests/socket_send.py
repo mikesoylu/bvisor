@@ -1,4 +1,4 @@
-"""Blocking sendmsg, cancellation and snapshot lifetime on private TCP."""
+"""Blocking sendmsg, cancellation and snapshot lifetime on private streams."""
 import ctypes as c
 import errno
 import os
@@ -69,7 +69,12 @@ def batch(tx, rx):
     thread = threading.Thread(target=later)
     thread.start()
     try:
-        assert libc.sendmmsg(tx.fileno(), messages, 2, FLAGS) == 2, c.get_errno()
+        count = libc.sendmmsg(tx.fileno(), messages, 2, FLAGS)
+        if count == 1 and tx.family == socket.AF_UNIX:
+            assert struct.unpack_from("I", messages, 120) == (0,)
+            assert libc.sendmmsg(tx.fileno(), c.byref(messages, 64), 1, FLAGS) == 1
+        else:
+            assert count == 2, c.get_errno()
     finally:
         thread.join()
     for offset in (56, 120):
@@ -158,6 +163,44 @@ def exercise(tx, rx):
     assert not select.select([rx], [], [], .02)[0]
 
 
+def sequenced():
+    # A zero-length record still needs queue space and carries credentials.
+    left, right = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    with left, right:
+        left.setsockopt(1, socket.SO_SNDBUF, 4096)
+        right.setsockopt(1, socket.SO_PASSCRED, 1)
+        left.setsockopt(1, socket.SO_SNDTIMEO, struct.pack('ll', 2, 0))
+        for payload in (b'', b'message'):
+            filler = b'f' * 1024
+            for count in range(64):
+                try:
+                    assert left.send(filler, NOW) == len(filler)
+                except BlockingIOError:
+                    break
+            else:
+                raise AssertionError('queue did not fill')
+            assert count
+            blocked(left, NOW)
+
+            def release():
+                time.sleep(.08)
+                for _ in range(count):
+                    assert right.recv(len(filler), socket.MSG_DONTWAIT) == filler
+
+            thread = threading.Thread(target=release)
+            thread.start()
+            try:
+                assert left.sendmsg([payload], [], FLAGS) == len(payload)
+            finally:
+                thread.join()
+            data, info, flags, _ = right.recvmsg(64, socket.CMSG_SPACE(12), socket.MSG_DONTWAIT)
+            assert data == payload and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+            expected = 0 if os.uname().release.endswith('-bvisor') else os.getpid()
+            cred = struct.pack('iII', expected, os.getuid(), os.getgid())
+            assert info == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, cred)], info
+            assert not select.select([right], [], [], .02)[0]
+
+
 if 'barrier' in globals():
     # No image can safely replay a pending write using a new copy of
     # the caller's header. Interrupt it after the failed checkpoint.
@@ -180,6 +223,15 @@ if 'barrier' in globals():
             drain(server, sent)
             assert not select.select([server], [], [], .03)[0]
             os.write(1, b'canceled\n')
+elif 'unix_stream' in globals():
+    left, right = socket.socketpair()
+    with left, right:
+        exercise(left, right)
+        exercise(right, left)
+        batch(left, right)
+        shutdown(right, left)
+    sequenced()
+    print('Unix send waits passed')
 else:
     for family, host in ((2, '127.0.0.1'), (10, '::1')):
         with socket.socket(family) as listener, socket.socket(family) as client:

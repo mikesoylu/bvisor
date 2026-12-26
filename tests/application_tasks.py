@@ -163,6 +163,96 @@ raise AssertionError("unhandled signal did not terminate init")
 """
 
 
+SUBREAPER = r"""
+import ctypes as c, errno, os, sys, threading
+lib = c.CDLL(None, use_errno=True)
+
+
+def reap_as(value):
+    assert lib.prctl(36, c.c_ulong(value), 0, 0, 0) == 0
+
+
+def reaping():
+    state = c.c_int(-1)
+    assert lib.prctl(37, c.byref(state), 0, 0, 0) == 0
+    assert state.value in (0, 1)
+    return state.value
+"""
+
+
+SUBREAPER_THREADS = SUBREAPER + r"""
+turns = int(sys.argv[1])
+assert reaping() == 0
+ready, done = threading.Event(), threading.Event()
+
+
+def setter():
+    # The second prctl argument is unsigned long, not a 32-bit int.
+    reap_as(1 << 32)
+    assert reaping() == 1
+    ready.set()
+    assert done.wait(5)
+
+
+worker = threading.Thread(target=setter)
+worker.start()
+assert ready.wait(5)
+for _ in range(turns):
+    assert reaping() == 1
+done.set()
+worker.join()
+assert reaping() == 1
+
+# Two conflicting setters may commit in either order. A later,
+# isolated setter restores a reliable group-wide result.
+gate = threading.Barrier(3)
+seen = []
+
+
+def toggle(value):
+    for _ in range(6):
+        gate.wait(5)
+        reap_as(value)
+        gate.wait(5)
+    seen.append(value)
+
+
+workers = [threading.Thread(target=toggle, args=(n,)) for n in (0, 1)]
+for thread in workers:
+    thread.start()
+for _ in range(6):
+    gate.wait(5)
+    assert reaping() in (0, 1)
+    gate.wait(5)
+for thread in workers:
+    thread.join()
+assert sorted(seen) == [0, 1]
+reap_as(1)
+for _ in range(turns):
+    assert reaping() == 1
+child = os.fork()
+if not child:
+    os._exit(reaping())
+assert os.waitpid(child, 0) == (child, 0)
+assert reaping() == 1
+reap_as(0)
+assert reaping() == 0
+"""
+
+
+SUBREAPER_CHECKPOINT = SUBREAPER + r"""
+worker = threading.Thread(target=reap_as, args=(1,))
+worker.start()
+worker.join()
+assert reaping() == 1
+barrier()
+assert reaping() == 1
+reap_as(0)
+assert reaping() == 0
+os.write(1, b"restored subreaper\n")
+"""
+
+
 GUEST = r"""
 import ctypes as c, errno, fcntl, mmap, os, resource, select, signal as s, sys, threading, time
 

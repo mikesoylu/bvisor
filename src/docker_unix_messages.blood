@@ -4,8 +4,30 @@ namespace bvisor
 // in the caller's user and network namespaces, outside its PID namespace.
 // SO_PASSCRED receives the actual UID and GID and no visible sender PID.
 const UNIX_ACTOR: u32 = 2
-const UNIX_MESSAGE: u8 = 85
+const UNIX_MESSAGE: u8 = 88
 const UNIX_PACKET: u64 = 5 + 65535
+
+// Standalone init and its descendants share one UID/GID mapping. The
+// launcher disables setgroups before writing that map and both the
+// completion worker and the workload inherit the same memberships.
+// An exec job has its own listener and must pass the live check.
+@derive(Copy)
+struct FixedUnixSender {
+    owner: i32
+    listener: i32
+    uid: u32
+    gid: u32
+}
+
+fn fixed_unix_sender(k: Kernel, tasks: Vec<Task>, r: Request) -> Option<FixedUnixSender> {
+    if k.docker || k.system_guest || k.queues.shared || r.nr == 44 { return .None }
+    let .Init(owner) = init_group_source(tasks, k.init_pid, r.fd) else { return .None }
+    .Some(FixedUnixSender { owner, listener: r.fd, uid: k.queues.uid, gid: k.queues.gid })
+}
+
+priv fn FixedUnixSender.matches(a: FixedUnixSender, b: FixedUnixSender) -> bool {
+    a.owner == b.owner && a.listener == b.listener && a.uid == b.uid && a.gid == b.gid
+}
 
 // Wait for engine setup before choosing the shared factory's permanent
 // scope. On a network without an external interface, remove even the
@@ -41,14 +63,12 @@ fn validate_unix_identity(data: [u8]) fails { std.os.Errno } {
     validate_actor_groups(std.bytes.load_u32_le(data, 20), data[NET_SOCKET_HEADER..data.len()])?
 }
 
-priv fn unix_identity(actor: FuseActor) -> std.bytes.Bytes fails { std.os.Errno } {
+priv fn unix_identity(uid: u32, gid: u32, groups: [u8]) -> std.bytes.Bytes fails { std.os.Errno } {
     let data = std.bytes.Bytes.zeroed(NET_SOCKET_HEADER)
-    data.put_u32_le(0, actor.uid)
+    data.put_u32_le(0, uid)
     data.put_u32_le(8, UNIX_ACTOR)
-    data.put_u32_le(12, actor.uid)
-    data.put_u32_le(16, actor.gid)
-    let groups = std.bytes.Bytes.new()
-    for id in actor.groups { groups.push_u32_le(id) }
+    data.put_u32_le(12, uid)
+    data.put_u32_le(16, gid)
     append_docker_groups(mut data, groups)?
     validate_unix_identity(data)?
     data
@@ -62,15 +82,76 @@ priv fn unix_pin(fd: i32, net: u64) needs { Linux } fails { std.os.Errno } {
     }
 }
 
-// Only the supervisor can choose an identity. A changed UID, GID,
-// group set or AppArmor profile can never reuse an old sender.
-fn DockerAddresses.unix_writer(mut d: DockerAddresses, r: Request, fd: i32, actor: FuseActor)
-    -> i32 needs { Linux } fails { std.os.Errno } {
+priv fn DockerAddresses.check_unix_sender(d: DockerAddresses, r: Request, fd: i32)
+    needs { Linux } fails { std.os.Errno } {
     if d.factory < 0 || d.label == 0 || !r.valid() { fail std.os.Errno { code: 1 } }
     let profile = docker_worker_label("/proc/${r.tid}/attr/apparmor/current") ?? 0
     if profile != d.label { fail std.os.Errno { code: 1 } }
     unix_pin(fd, network_cookie(d.factory)?)?
-    let identity = unix_identity(actor)?
+}
+
+priv fn uniform_sender(ids: PrimaryIds) -> bool {
+    for i in 1..4 {
+        if ids.users[i] != ids.users[0] || ids.gids[i] != ids.gids[0] { return false }
+    }
+    true
+}
+
+priv fn DockerAddresses.same_sender(d: DockerAddresses, ids: PrimaryIds, version: u64) -> bool {
+    d.channel >= 0 && d.unix_groups == .Some(version) && d.identity.len() >= NET_SOCKET_HEADER &&
+        std.bytes.load_u32_le(d.identity, 0) == ids.users[0] && std.bytes.load_u32_le(d.identity, 16) == ids.gids[0]
+}
+
+// A traced Docker task can reuse its confirmed primary IDs and the same
+// immutable group list as getgroups. The profile and pin are still checked
+// for every call. A cache miss never selects the worker from an older call.
+fn DockerAddresses.unix_writer(mut d: DockerAddresses, r: Request, fd: i32, mut tracer: CloneTracer,
+    fixed: Option<FixedUnixSender>)
+    -> i32 needs { Linux } fails { std.os.Errno } {
+    if d.factory < 0 && fixed is .Some(source) && d.fixed_sender is .Some(cached) && cached.matches(source) {
+        return -1
+    }
+    let tid = r.tid.to_i32()
+    let tracked = d.factory >= 0 && tracer.signals >= 0 && tracer.backend.traced()
+    if tracked && tracer.credentials.ids.lookup(tid) is .Some(ids) {
+        if !uniform_sender(ids) { fail std.os.Errno { code: 1 } }
+        if ids.users[0] == Linux.uid() && ids.gids[0] == Linux.gid() { return -1 }
+        if tracer.credentials.versions.lookup(tid) is .Some(key) {
+            d.check_unix_sender(r, fd)?
+            if d.same_sender(ids, key) { return d.channel }
+            if tracer.credentials.groups.get_view(key) is .Some(list) {
+                let identity = unix_identity(ids.users[0], ids.gids[0], list.bytes)?
+                return d.install_unix_sender(r, move identity, .Some(key))?
+            }
+        }
+    }
+    // A new listener or an untracked task needs a fresh status sample.
+    // Validate all four UID/GID fields before caching a fixed identity.
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let status = guest_credential_status(r.tid)
+    let actor = fuse_actor_from(status) ?? { fail std.os.Errno { code: 1 } }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    if tracked { tracer.credentials.ids.insert(tid, primary_ids(status)?) }
+    if actor.uid == Linux.uid() && actor.gid == Linux.gid() {
+        if d.factory < 0 && fixed is .Some(source) && actor.uid == source.uid && actor.gid == source.gid {
+            d.fixed_sender = fixed
+        }
+        return -1
+    }
+    d.check_unix_sender(r, fd)?
+    let groups = std.bytes.Bytes.with_capacity(actor.groups.len() * 4)
+    for id in actor.groups { groups.push_u32_le(id) }
+    let identity = unix_identity(actor.uid, actor.gid, groups)?
+    let version: Option<u64> = .None
+    if tracked {
+        tracer.credentials.set_groups(tid, move groups)
+        version = tracer.credentials.versions.lookup(tid)
+    }
+    d.install_unix_sender(r, move identity, version)?
+}
+
+priv fn DockerAddresses.install_unix_sender(mut d: DockerAddresses, r: Request, move identity: std.bytes.Bytes,
+    version: Option<u64>) -> i32 needs { Linux } fails { std.os.Errno } {
     if !r.valid() { fail std.os.Errno { code: 2 } }
     if d.identity.len() != identity.len() || Linux.compare(d.identity, identity, identity.len()) != 0 {
         d.reset()
@@ -83,6 +164,7 @@ fn DockerAddresses.unix_writer(mut d: DockerAddresses, r: Request, fd: i32, acto
         d.inodes = [port.local, port.peer]
         let _ = descriptor_result(d.channel, 0)?
     }
+    d.unix_groups = version
     if !r.valid() { fail std.os.Errno { code: 2 } }
     d.channel
 }
@@ -114,9 +196,41 @@ fn unix_payload_actor() needs { Linux } fails { std.os.Errno } {
     }
 }
 
+test "fixed Unix identity stays within one private init listener" {
+    let k = Kernel { hostname: "", domain: "", boot_id: "", boot: 0, uts: std.bytes.Bytes.new(), init_pid: 30 }
+    let init = Task { pid: 30, runner: 30, pidfd: 3, notify: 4, gate: -1 }
+    let job = Task { pid: 40, runner: 40, pidfd: 5, notify: 6, gate: -1 }
+    let tasks: Vec<Task> = [init, job]
+    let r = Request { tid: 30, fd: 4, id: 1, nr: 46, a: 0, b: 0, c: 0 }
+    let .Some(cached) = fixed_unix_sender(k, tasks, r) else { assert false; return }
+    r.tid = 31
+    r.nr = 307
+    let .Some(child) = fixed_unix_sender(k, tasks, r) else { assert false; return }
+    assert cached.matches(child)
+    k.queues.uid = 123
+    let .Some(changed) = fixed_unix_sender(k, tasks, r) else { assert false; return }
+    assert !cached.matches(changed)
+    r.fd = 6
+    assert fixed_unix_sender(k, tasks, r).is_none()
+    r.fd = 4
+    k.init_pid = 40
+    assert fixed_unix_sender(k, tasks, r).is_none()
+    k.init_pid = 30
+    k.docker = true
+    assert fixed_unix_sender(k, tasks, r).is_none()
+    k.docker = false
+    k.system_guest = true
+    assert fixed_unix_sender(k, tasks, r).is_none()
+    k.system_guest = false
+    k.queues.shared = true
+    assert fixed_unix_sender(k, tasks, r).is_none()
+}
+
 test "Docker Unix sender binds all IDs and refuses a capability or foreign mode" {
-    let actor = FuseActor { uid: 123, gid: 456, groups: [9, 11] }
-    let data = unix_identity(actor)?
+    let groups = std.bytes.Bytes.new()
+    groups.push_u32_le(9)
+    groups.push_u32_le(11)
+    let data = unix_identity(123, 456, groups)?
     assert data.len() == NET_SOCKET_HEADER + 8
     assert std.bytes.load_u32_le(data, 16) == 456
     assert std.bytes.load_u32_le(data, NET_SOCKET_HEADER + 4) == 11
@@ -128,6 +242,29 @@ test "Docker Unix sender binds all IDs and refuses a capability or foreign mode"
         data.put_u32_le(at, previous)
     }
     validate_unix_identity(data)?
+}
+
+test "Unix sender reuse requires matching caller IDs and a live immutable group list" {
+    let sender = DockerAddresses { channel: 9, unix_groups: .Some(7u64), identity: unix_identity(123, 456, b"")? }
+    let ids = PrimaryIds { users: [123, 123, 123, 123], gids: [456, 456, 456, 456] }
+    assert uniform_sender(ids) && sender.same_sender(ids, 7)
+    assert !sender.same_sender(ids, 8)
+    for i in 0..4 {
+        ids.users[i] = 0
+        assert !uniform_sender(ids)
+        ids.users[i] = 123
+        ids.gids[i] = 0
+        assert !uniform_sender(ids)
+        ids.gids[i] = 456
+    }
+    ids.users = [2, 2, 2, 2]
+    assert !sender.same_sender(ids, 7)
+    ids.users = [123, 123, 123, 123]
+    ids.gids = [2, 2, 2, 2]
+    assert !sender.same_sender(ids, 7)
+    ids.gids = [456, 456, 456, 456]
+    sender.unix_groups = .None
+    assert !sender.same_sender(ids, 7)
 }
 
 test "Docker Unix actor accepts only its own connected payload format in the current network" {
@@ -149,7 +286,7 @@ test "Docker Unix actor accepts only its own connected payload format in the cur
             defer close(fd)
             assert (try unix_payload_output(fd, packet, net)).is_err()
         }
-        for tag in [77u8, BRIDGE_STREAM] {
+        for tag in [77u8, BRIDGE_STREAM, 85u8] {
             packet.set(0, tag)
             assert !unix_message_header(packet)
         }

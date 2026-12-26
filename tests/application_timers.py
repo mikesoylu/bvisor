@@ -91,6 +91,41 @@ for clock in (0, 1, 7, 11):
     assert state(timer) == (0, 0)
     call(223, timer, 0, setting(0, period), 0)
     assert state(timer) == (0, 0)
+    # A disarm clears the interval and leaves the last calculated
+    # expiry counting down. Sampling an expired periodic timer moves
+    # it to the next boundary even if the final status copy fails.
+    for action in ("unsampled", "overrun", "get", "alias", "bad_get", "bad_old"):
+        deadline = time.clock_gettime_ns(clock) - 2*period - ns
+        call(223, timer, 1, setting(deadline, period), 0)
+        zero = setting(0, period)
+        if action == "get":
+            left, interval = state(timer)
+            assert 0 < left <= period and interval == period
+        if action == "overrun":
+            call(225, timer)
+        if action == "bad_get":
+            call(224, timer, 0, error=errno.EFAULT)
+        if action == "alias":
+            call(223, timer, 0, zero, zero)
+            left, interval = value(zero)
+            assert 0 < left <= period and interval == period
+        elif action == "bad_old":
+            call(223, timer, 0, zero, 1, error=errno.EFAULT)
+        else:
+            call(223, timer, 0, zero, 0)
+        left, interval = state(timer)
+        assert interval == 0
+        if action in ("unsampled", "overrun"):
+            assert left == 0, (action, left)
+        else:
+            assert 5*ns < left <= period, (action, left)
+        call(223, timer, 0, setting(0), old)
+        saved, interval = value(old)
+        assert interval == 0 and 0 <= saved <= left
+        call(223, timer, 0, setting(30*ns), old)
+        rearmed, interval = value(old)
+        assert interval == 0 and 0 <= rearmed <= saved
+        assert bool(rearmed) == bool(left)
     call(226, timer)
     deleted(timer)
 
@@ -240,8 +275,8 @@ for _ in range(int(sys.argv[1])):
     assert lib.syscall(225, timer) == 0
 assert lib.syscall(223, timer, 0, new, 0) == 0
 assert lib.syscall(223, timer, 0, (c.c_long * 4)(), 0) == 0
-assert lib.syscall(224, timer, before) == 0 and before[:] == [0] * 4
-assert lib.syscall(223, timer, 0, new, before) == 0 and before[:] == [0] * 4
+assert lib.syscall(224, timer, before) == 0 and before[:2] == [0, 0] and 80 < before[2] <= 100
+assert lib.syscall(223, timer, 0, new, before) == 0 and before[:2] == [0, 0] and 80 < before[2] <= 100
 assert lib.syscall(226, timer) == 0
 """
 
@@ -277,11 +312,14 @@ def check(timer, seconds):
     spec = Spec()
     assert lib.syscall(223, timer, 0, Spec(), spec) == 0
     assert spec[0:2] == [7, 19] and seconds-15 <= spec[2] <= seconds, spec[:]
-    assert lib.syscall(224, timer, spec) == 0 and spec[:] == [0] * 4
+    assert lib.syscall(224, timer, spec) == 0
+    assert spec[:2] == [0, 0] and seconds-15 <= spec[2] <= seconds, spec[:]
     assert lib.syscall(225, timer) == 0
     assert lib.syscall(226, timer) == 0
 
 parent = arm(90)
+stopped = arm(180)
+assert lib.syscall(223, stopped, 0, Spec(), 0) == 0
 child = os.fork()
 if not child:
     mine = arm(60)
@@ -292,6 +330,12 @@ if not child:
     os._exit(23)
 assert os.waitpid(child, 0) == (child, 23 << 8)
 check(parent, 90)
+before = Spec()
+assert lib.syscall(224, stopped, before) == 0
+assert before[:2] == [0, 0] and 165 <= before[2] <= 180, before[:]
+assert lib.syscall(223, stopped, 0, Spec(0, 0, 90, 0), before) == 0
+assert before[:2] == [0, 0] and 165 <= before[2] <= 180, before[:]
+assert lib.syscall(226, stopped) == 0
 check(arm(100), 100)
 os.write(1, b"restored timer groups\n")
 """

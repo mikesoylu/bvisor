@@ -81,3 +81,70 @@ thread.join()
 assert seen == [signal.SIGUSR2] and death() == signal.SIGUSR1
 os.write(1, b"restored parent controls\n")
 """
+
+DESCENDANT = CONTROL + r"""
+# The creating thread can die while its process and the child both
+# remain alive. Deliver exactly one signal from the parent's group.
+parent = os.getpid()
+ready, notify = os.pipe()
+children = []
+old = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1, signal.SIGUSR2])
+def sender():
+    child = os.fork()
+    if child:
+        children.append(child)
+        assert os.read(ready, 1) == b"r"
+        return
+    assert death() == 0
+    choose(signal.SIGUSR1)
+    assert lib.prctl(1, 65, 0, 0, 0) == -1 and c.get_errno() == errno.EINVAL
+    assert death() == signal.SIGUSR1
+    os.write(notify, b"r")
+    event = signal.sigtimedwait([signal.SIGUSR1], 3)
+    assert event is not None and event.si_signo == signal.SIGUSR1
+    assert (event.si_pid, event.si_uid) == (parent, os.getuid()), event
+    assert os.getppid() == parent and death() == signal.SIGUSR1
+    assert signal.sigtimedwait([signal.SIGUSR1], 0) is None
+    choose(0)
+    os._exit(0)
+worker = threading.Thread(target=sender)
+worker.start()
+worker.join()
+assert len(children) == 1
+assert os.waitpid(children[0], 0) == (children[0], 0)
+os.close(ready)
+os.close(notify)
+signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+# A nonleader exec preserves the execing thread's own registration.
+child = os.fork()
+if child:
+    assert os.waitpid(child, 0) == (child, 0)
+else:
+    choose(signal.SIGUSR1)
+    def replace():
+        assert death() == 0
+        choose(signal.SIGUSR2)
+        os.execl(sys.executable, sys.executable, "-ISB", "-c", sys.argv[1])
+    worker = threading.Thread(target=replace)
+    worker.start()
+    worker.join()
+    os._exit(1)
+"""
+
+DESCENDANT_EXEC = CONTROL + r"""
+assert death() == signal.SIGUSR2
+choose(0)
+choose(signal.SIGUSR1)
+"""
+
+DESCENDANT_DENIED = CONTROL + r"""
+child = os.fork()
+if not child:
+    choose(signal.SIGUSR1)
+    assert lib.prctl(1, signal.SIGUSR2, 0, 0, 0) == -1 and c.get_errno() == errno.EACCES
+    assert death() == signal.SIGUSR1
+    choose(0)
+    os._exit(0)
+assert os.waitpid(child, 0) == (child, 0)
+"""

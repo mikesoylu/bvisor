@@ -62,6 +62,52 @@ def exercise(family, host, level, option, connected, extended):
             os.close(writer)
 
 
+def single_owner():
+    # No child or other thread has existed yet. Event counters and
+    # data remain real wakeups. A previous local refusal and its error
+    # queue must still preempt the fast path, even after SO_ERROR.
+    with socket.socket(2, 2) as client, socket.socket(2, 2) as sink, select.epoll() as ep:
+        sink.bind(('127.0.0.1', 0))
+        client.connect(sink.getsockname())
+        client.setsockopt(0, 11, 1)
+        counter = os.eventfd(1)
+        try:
+            poll = select.poll()
+            for watched in (counter, client):
+                ep.register(watched, select.EPOLLIN)
+                poll.register(watched, select.POLLIN)
+            assert ep.poll(1) == [(counter, select.EPOLLIN)]
+            assert poll.poll(1000) == [(counter, select.POLLIN)]
+            assert os.eventfd_read(counter) == 1
+            assert sink.sendto(b'a', client.getsockname()) == 1
+            assert ep.poll(1) == [(client.fileno(), select.EPOLLIN)]
+            assert client.recv(1) == b'a'
+            sink.close()
+            assert client.send(b'x') == 1
+            err = [(client.fileno(), select.POLLERR)]
+            assert ep.poll(1) == err
+            assert poll.poll(1000) == err
+            assert client.getsockopt(1, socket.SO_ERROR) == errno.ECONNREFUSED
+            assert ep.poll(1) == err
+            assert poll.poll(1000) == err
+            assert client.recvmsg(4, 128, socket.MSG_ERRQUEUE)[0] == b'x'
+            assert not ep.poll(0)
+            # An inherited sender can cause an error after the parent
+            # starts waiting. Cloning must revoke single-owner status.
+            child = os.fork()
+            if child == 0:
+                time.sleep(.05)
+                os._exit(0 if client.send(b'y') == 1 else 2)
+            try:
+                assert ep.poll(1) == err
+                assert client.recvmsg(4, 128, socket.MSG_ERRQUEUE)[0] == b'y'
+            finally:
+                assert os.waitpid(child, 0) == (child, 0)
+        finally:
+            os.close(counter)
+
+
+single_owner()
 for params in ((socket.AF_INET, '127.0.0.1', 0, 11), (socket.AF_INET6, '::1', 41, 25)):
     for modes in ((True, True), (True, False), (False, True)):
         exercise(*params, *modes)

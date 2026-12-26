@@ -34,6 +34,24 @@ def observe_guest(samples, include_differences=False):
         return [s.getsockopt(socket.SOL_SOCKET, key)
                 for key in (socket.SO_DOMAIN, socket.SO_TYPE, socket.SO_PROTOCOL)]
 
+    def unread(sock):
+        size = ctypes.c_int()
+        lib = ctypes.CDLL(None, use_errno=True)
+        if lib.ioctl(sock.fileno(), 0x541B, ctypes.byref(size)) < 0:
+            code = ctypes.get_errno()
+            return errno.errorcode.get(code, str(code))
+        return size.value
+
+    def wide_messages(name, sender, receiver, flags):
+        source = [bytes([i % 251]) for i in range(1024)]
+        target = bytearray([254]) * 2048
+        outputs = [memoryview(target)[i:i+1] for i in range(2046, -1, -2)]
+        sent = sender.sendmsg(source)
+        read = receiver.recvmsg_into(outputs, 0, flags)[0]
+        seen[name + " full message vectors"] = (sent, read, target[::2][::-1] == b"".join(source),
+                                                all(value == 254 for value in target[1::2]))
+        observe(name + " oversized vector list", lambda: sender.sendmsg([b""] * 1025))
+
     def bench(name, sender, receiver, size, stream):
         if not samples:
             return
@@ -175,12 +193,16 @@ def observe_guest(samples, include_differences=False):
                                        and reader.getpeername() == src and src[0] == ip and src[1] != 0)
             seen[name + " writev"] = os.writev(writer.fileno(), [b"first", b"-second"])
             with reader.dup() as other:
+                if not select.select([other], [], [], 1)[0]:
+                    raise ValueError("missing UDP payload")
+                seen[name + " first datagram size"] = unread(other)
                 seen[name + " peek"] = other.recvfrom(3, socket.MSG_PEEK) == (b"fir", src)
                 data, extra, flags, address = reader.recvmsg(5)
                 seen[name + " truncation"] = [data.decode(), extra, flags, address == src]
             vectors = [bytes([i]) * (i % 7) for i in range(100)]
             seen[name + " vector count"] = writer.sendmsg(vectors)
             seen[name + " vector order"] = reader.recv(4096) == b"".join(vectors)
+            wide_messages(name, writer, reader, 0)
             observe(name + " datagram size", lambda: writer.sendmsg([bytes(60000), bytes(6000)]))
             writer.send(b"")
             seen[name + " empty datagram"] = reader.recv(1).hex()
@@ -280,6 +302,7 @@ def observe_guest(samples, include_differences=False):
                 client.sendall(b"abcdefgh")
                 if not select.select([peer], [], [], 1)[0]:
                     raise ValueError("missing TCP payload")
+                seen[name + " unread stream bytes"] = unread(peer)
                 data = bytearray(b"--------")
                 observe(name + " truncate peek", lambda: peer.recv_into(
                     data, 4, socket.MSG_TRUNC | socket.MSG_PEEK | socket.MSG_DONTWAIT))
@@ -311,6 +334,8 @@ def observe_guest(samples, include_differences=False):
             listener.setsockopt(socket.SOL_SOCKET, 29, 1)
             seen[name + " timestamp option"] = listener.getsockopt(socket.SOL_SOCKET, 29)
             listener.listen(2)
+            seen[name + " unread before connect"] = unread(client)
+            seen[name + " unread listener"] = unread(listener)
             observe(name + " socket", lambda: options(listener))
             observe(name + " listening", lambda: listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
             with socket.socket(family) as conflict:
@@ -340,6 +365,7 @@ def observe_guest(samples, include_differences=False):
                 seen[name + " writev"] = os.writev(client.fileno(), vector)
                 body = b"".join(vector)
                 seen[name + " vector order"] = peer.recv(len(body), socket.MSG_WAITALL) == body
+                wide_messages(name, client, peer, socket.MSG_WAITALL)
                 seen[name + " sendmsg"] = client.sendmsg([b"one", b"two"])
                 seen[name + " peek"] = peer.recv(3, socket.MSG_PEEK | socket.MSG_WAITALL).decode()
                 seen[name + " waitall"] = peer.recv(6, socket.MSG_WAITALL).decode()

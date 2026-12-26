@@ -18566,6 +18566,16 @@ pr(7)
             self.save(cfg)
             self.assertEqual(self.call("run", "-b", self.bundle, f"keep-{uid}"), "keepcaps passed\n")
 
+    def test_exec_keep_caps(self):
+        script = Path(__file__).with_name("keep_caps.py").read_text()
+        mode = "traced" if TRACED else "notify"
+        self.configure("sleep", "30")
+        self.launch()
+        for opts in ([], ["--new-pidns"]):
+            with self.subTest(opts=opts):
+                result = self.call("exec", *opts, "test", "python3", "-ISB", "-c", script, mode)
+                self.assertEqual(result, "keepcaps passed\n")
+
     @unittest.skipUnless(TRACED, "requires tracked application controls")
     def test_checkpoint_keep_caps(self):
         script = Path(__file__).with_name("keep_caps.py").read_text()
@@ -18591,6 +18601,24 @@ pr(7)
         self.assertNotEqual(result.returncode, 0, result)
         path.write_bytes(b"R176" + raw[4:])
         self.call("statefile", path, code=1)
+
+    def test_descendant_parent_signal(self):
+        script = ("python3", "-ISB", "-c", application_parent.DESCENDANT, application_parent.DESCENDANT_EXEC)
+        self.call("do", *script)
+        self.configure("sleep", "30")
+        self.launch()
+        for opts in ([], ["--new-pidns"]):
+            with self.subTest(opts=opts):
+                self.call("exec", *opts, "test", *script)
+
+    def test_descendant_parent_policy(self):
+        cfg = self.configure("python3", "-ISB", "-c", application_parent.DESCENDANT_DENIED)
+        cfg["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[dict(
+            names=["prctl"], action="SCMP_ACT_ERRNO", errnoRet=13,
+            args=[dict(index=0, op="SCMP_CMP_EQ", value=1),
+                  dict(index=1, op="SCMP_CMP_EQ", value=int(signal.SIGUSR2))])])
+        self.save(cfg)
+        self.call("run", "-b", self.bundle, "protected")
 
     def test_parent_death_signal(self):
         protected = """
@@ -18722,6 +18750,37 @@ assert death() == signal.SIGKILL
             header = json.dumps(altered).encode()
             path.write_bytes(raw[:8] + len(header).to_bytes(8, "little") + header + raw[end:])
             self.call("statefile", path, code=1)
+
+    def test_subreaper_threads(self):
+        counts = []
+        for repeats in (0, 48):
+            path = self.dir / f"subreaper-{repeats}"
+            self.call("--final-metrics-log", path, "do", "python3", "-ISB", "-c",
+                      application_tasks.SUBREAPER_THREADS, str(repeats))
+            counts.append(next(int(row.split()[-1]) for row in path.read_text().splitlines()
+                               if row.startswith("bvisor_task_completions_total")))
+        if TRACED:
+            # Queries during a live worker's setting and after serialization.
+            self.assertGreaterEqual(counts[1] - counts[0], 2 * 48 - 10, counts)
+        cfg = self.configure("python3", "-ISB", "-c", application_tasks.SUBREAPER + """
+assert lib.prctl(36, 1, 0, 0, 0) == -1 and c.get_errno() == errno.EACCES
+assert reaping() == 0
+""")
+        cfg["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[dict(
+            names=["prctl"], action="SCMP_ACT_ERRNO", errnoRet=13,
+            args=[dict(index=0, op="SCMP_CMP_EQ", value=36)])])
+        self.save(cfg)
+        self.call("run", "-b", self.bundle, "reaper")
+
+    def test_checkpoint_thread_subreaper(self):
+        self.checkpoint_guest(application_tasks.SUBREAPER_CHECKPOINT)
+        self.await_syscall("source", "0")
+        target = self.dir / "thread-subreaper"
+        self.call("checkpoint", "--image-path", target, "source")
+        self.call("delete", "-f", "source")
+        self.assertEqual(self.call("statefile", "--get=subreapers", target / "state.img"), "1\n")
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target, "back",
+                                   stdin="r"), "restored subreaper\n")
 
     def test_self_process_controls(self):
         script = """
@@ -21530,6 +21589,24 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
     def test_thread_signal_targets(self):
         self.call("do", "python3", "-ISB", "-c", application_delivery.THREAD_TARGETS)
 
+    def test_child_pipe_copies(self):
+        for flags in ([], ["--fuse=compat"]):
+            with self.subTest(flags=flags):
+                self.call("--ignore-cgroups", *flags, "do", "python3", "-ISB", "-c",
+                          application_delivery.CHILD_PIPE_COPIES, "36")
+
+    def test_child_pipe_exit(self):
+        variants = [([], "low"), (["--fuse=compat"], "low")]
+        if resource.getrlimit(resource.RLIMIT_NOFILE)[0] > 521:
+            variants.append(([], "high"))
+        for flags, slots in variants:
+            with self.subTest(flags=flags, slots=slots):
+                self.call("--ignore-cgroups", *flags, "do", "python3", "-ISB", "-c",
+                          application_delivery.CHILD_PIPE_EXIT, "36", slots)
+
+    def test_process_signal_groups(self):
+        self.call("do", "python3", "-ISB", "-c", application_delivery.GROUP_TARGETS)
+
     def test_thread_signal_pool(self):
         args = ["python3", "-ISB", "-c", application_delivery.THREAD_POOL]
         self.assertEqual(self.call("do", *args, "ordinary"), "received\n")
@@ -21745,7 +21822,19 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
             rows = path.read_text().splitlines()
             count = next(int(row.split()[-1]) for row in rows
                          if row.startswith("bvisor_child_wait_receipts_total"))
-            self.assertEqual(count, 4 + split if TRACED else 0)
+            self.assertEqual(count, 5 + split if TRACED else 0)
+
+    def test_nonblocking_waitid_receipts(self):
+        for turns in (0, 3):
+            path = self.dir / f"poll-waitid-{turns}"
+            self.call("--final-metrics-log", path, "do", "python3", "-ISB", "-c",
+                      application_waits.POLL_REAPS, str(turns), "0")
+            rows = path.read_text().splitlines()
+            receipts = next(int(row.split()[-1]) for row in rows
+                            if row.startswith("bvisor_child_wait_receipts_total"))
+            # The zero-turn case includes one eligible mixed PID poll.
+            expected = 7 * turns if turns else 1
+            self.assertEqual(receipts, expected if TRACED else 0)
 
     def test_child_pool_receipts(self):
         counts = []
@@ -21789,7 +21878,7 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
                                if row.startswith("bvisor_task_completions_total")))
             receipts = next(int(row.split()[-1]) for row in rows
                             if row.startswith("bvisor_child_wait_receipts_total"))
-            self.assertEqual(receipts, 2 if TRACED else 0)
+            self.assertEqual(receipts, 3 if TRACED else 0)
         if TRACED:
             # Two event sets, each with four wait4 and sixteen waitid calls.
             self.assertAlmostEqual(counts[1] - counts[0], 12 * 40, delta=6, msg=counts)
@@ -21818,6 +21907,34 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
                 receipts = next(int(row.split()[-1]) for row in path.read_text().splitlines()
                                 if row.startswith("bvisor_child_wait_receipts_total"))
                 self.assertEqual(receipts, 0)
+
+    def test_peeked_reaps(self):
+        path = self.dir / "peeked-reaps"
+        self.call("--final-metrics-log", path, "do", "python3", "-ISB", "-c",
+                  application_waits.PEEKED_REAPS, "0", "0")
+        receipts = next(int(row.split()[-1]) for row in path.read_text().splitlines()
+                        if row.startswith("bvisor_child_wait_receipts_total"))
+        self.assertEqual(receipts, 6 if TRACED else 0)
+
+    def test_released_mixed_receipts(self):
+        for turns in (0, 4):
+            path = self.dir / f"released-mixed-{turns}"
+            self.call("--final-metrics-log", path, "do", "python3", "-ISB", "-c",
+                      application_waits.RELEASED_MIXED, str(turns), "0")
+            rows = path.read_text().splitlines()
+            receipts = next(int(row.split()[-1]) for row in rows
+                            if row.startswith("bvisor_child_wait_receipts_total"))
+            self.assertEqual(receipts, 8 * turns if TRACED else 0)
+
+    def test_released_group_receipts(self):
+        for turns in (0, 3):
+            path = self.dir / f"released-group-{turns}"
+            self.call("--final-metrics-log", path, "do", "python3", "-ISB", "-c",
+                      application_waits.RELEASED_GROUPS, str(turns), "0")
+            rows = path.read_text().splitlines()
+            receipts = next(int(row.split()[-1]) for row in rows
+                            if row.startswith("bvisor_child_wait_receipts_total"))
+            self.assertEqual(receipts, 5 * turns if TRACED else 0)
 
     def test_group_pool_selection(self):
         counts = []
@@ -22208,6 +22325,22 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 tracked = TRACED and n < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024
                 self.assertGreaterEqual(count, 37 + int(tracked))
 
+    def test_proc_self_at(self):
+        program = Path(__file__).with_name("proc_self_at.py").read_text()
+        for n, flags in enumerate(([], ["--fuse=compat"], ["--fuse=false"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"self-at-{n}"
+                result = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(result, "relative process links passed\n")
+                hits = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                            if row.startswith("bvisor_vfs_self_names_total"))
+                self.assertGreaterEqual(hits, 8 * 4 * 2)
+        self.configure("/bin/sleep", "30")
+        self.launch()
+        for flags in ([], ["--new-pidns"]):
+            self.assertEqual(self.call("exec", *flags, "test", "python3", "-ISB", "-c", program),
+                             "relative process links passed\n")
+
     def test_proc_self_names(self):
         program = Path(__file__).with_name("proc_self_names.py").read_text()
         for n, flags in enumerate(([], ["--fuse=compat"], ["--fuse=false"])):
@@ -22284,22 +22417,28 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                           if row.startswith("bvisor_vfs_")}
                 self.assertGreaterEqual(totals["bvisor_vfs_watch_operations_total"], 8 * 6)
                 self.assertGreaterEqual(totals["bvisor_vfs_changes_total"], 8 * (4 if i else 2))
-                self.assertGreaterEqual(totals["bvisor_vfs_file_splices_total"], 8 * (3 if i else 2))
-                if i:
-                    self.assertGreaterEqual(totals["bvisor_vfs_copies_total"], 16)
+                if self.transfer_stops(flags):
+                    self.assertGreaterEqual(totals["bvisor_vfs_file_splices_total"], 8 * (3 if i else 2))
+                    if i:
+                        self.assertGreaterEqual(totals["bvisor_vfs_copies_total"], 16)
+                else:
+                    self.assertEqual(totals["bvisor_vfs_file_splices_total"], 0)
+                    self.assertGreaterEqual(totals["bvisor_vfs_position_caller_total"], 8 * (3 if i else 2))
                 self.assertEqual(lower.read_bytes(), b"original")
                 self.assertFalse((bundle / "rootfs" / "created").exists())
                 if not PROXY:
                     self.assertEqual((volume / "held").read_bytes(), b"x" * 8192 + b"yend")
                 count = next(int(row.split()[-1]) for row in report.read_text().splitlines()
                              if row.startswith("bvisor_vfs_upper_transfers_total"))
-                # Only the two writable overlay descriptions count.
-                # The old read-only open and the bind must stay separate.
-                reads = 23 + (16 if TRACED else 0)
+                # The two writable opens, their replacements and the
+                # controls file qualify. The old read-only description
+                # and the bind must stay separate.
+                reads = 23 + (16 + 8 if self.transfer_stops(flags) else 0)
+                writes = 38 + 2 + 8 if self.transfer_stops(flags) else 0
                 if i:
-                    self.assertEqual(count, reads + 38)
+                    self.assertEqual(count, reads + writes)
                 else:
-                    self.assertIn(count, (reads, reads + 38))
+                    self.assertIn(count, (reads, reads + writes))
 
     def test_file_overlay_paths(self):
         from compare import fixture
@@ -22407,13 +22546,19 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 totals = {row.partition("{")[0]: int(row.split()[-1]) for row in final.read_text().splitlines()
                           if row.startswith("bvisor_vfs_")}
                 # Two successful file-to-pipe sends plus EOF per source.
-                self.assertGreaterEqual(totals["bvisor_vfs_file_splices_total"], 6)
                 count = totals["bvisor_vfs_copies_total"]
-                if n:
-                    # Four original sends plus the received pair and
-                    # each available high pair, for both backing types.
-                    limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
-                    self.assertEqual(count, 2 * (5 + (limit > 521) + (limit > 1025)))
+                if self.transfer_stops(flags):
+                    self.assertGreaterEqual(totals["bvisor_vfs_file_splices_total"], 6)
+                    if n:
+                        # The socket filter observes either operand in
+                        # the virtual range. Slot 1024 is outside it.
+                        limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+                        self.assertEqual(count, 2 * (5 + (limit > 1025)))
+                        if limit > 521:
+                            self.assertGreaterEqual(totals["bvisor_vfs_position_caller_total"], 2)
+                else:
+                    self.assertEqual((count, totals["bvisor_vfs_file_splices_total"]), (0, 0))
+                    self.assertGreaterEqual(totals["bvisor_vfs_position_caller_total"], 6)
 
     def test_file_copy(self):
         program = Path(__file__).with_name("file_copy.py").read_text()
@@ -22427,7 +22572,10 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
                              if row.startswith("bvisor_vfs_copies_total"))
                 if n:
-                    self.assertEqual(count, 22)
+                    # copy_file_range never needs a socket listener.
+                    self.assertEqual(count, 22 if TRACED else 0)
+                    if not TRACED:
+                        self.assertGreaterEqual(self.file_metrics(final)["position_caller_total"], 22)
 
     def test_file_residency(self):
         program = Path(__file__).with_name("file_residency.py").read_text()
@@ -22450,6 +22598,43 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 # recognize the shmem superblock of their created file.
                 self.assertGreaterEqual(count, 92)
 
+    def test_file_pipe_flags(self):
+        program = Path(__file__).with_name("file_pipe_flags.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"pipe-flags{i}"
+                out = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "pipe flags passed\n")
+                counts = {row.partition("{")[0]: int(row.split()[-1]) for row in report.read_text().splitlines()
+                          if row.startswith("bvisor_vfs_")}
+                for name, minimum in (("pairs", 6), ("stats", 6 * 2 * 4), ("flags", 2 * 4 * 2 * 6)):
+                    count = counts[f"bvisor_vfs_pipe_{name}_total"]
+                    if TRACED and i < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
+                        self.assertGreaterEqual(count, minimum, name)
+                    else:
+                        self.assertEqual(count, 0, name)
+
+    @staticmethod
+    def transfer_stops(flags):
+        return TRACED and "--fuse=compat" not in flags and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024
+
+    @staticmethod
+    def file_metrics(path):
+        return {line.partition("{")[0][len("bvisor_vfs_"):]: int(line.split()[-1])
+                for line in path.read_text().splitlines() if line.startswith("bvisor_vfs_")}
+
+    def check_pipe_transfers(self, totals, flags, *, reads=0, writes=0):
+        # Only an ordinary register stop keeps a completed transfer
+        # atomic with respect to signal delivery. Virtual ranges,
+        # compatibility dispatch and untraced writes use the caller.
+        if self.transfer_stops(flags):
+            self.assertGreaterEqual(totals["bvisor_vfs_pipe_reads_total"], reads)
+            self.assertGreaterEqual(totals["bvisor_vfs_pipe_writes_total"], writes)
+        else:
+            self.assertEqual(totals["bvisor_vfs_pipe_reads_total"], 0)
+            self.assertEqual(totals["bvisor_vfs_pipe_writes_total"], 0)
+            self.assertGreaterEqual(totals["bvisor_vfs_pipe_caller_total"], writes + (reads if TRACED else 0))
+
     def test_file_pipe_writes(self):
         program = Path(__file__).with_name("file_pipe_writes.py").read_text()
         for i, flags in enumerate(([], ["--ignore-cgroups"], ["--ignore-cgroups", "--fuse=false"],
@@ -22458,12 +22643,12 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 report = self.dir / f"pipe-writes{i}"
                 out = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=program)
                 self.assertEqual(out, "pipe writes passed\n")
-                count = next(int(row.split()[-1]) for row in report.read_text().splitlines()
-                             if row.startswith("bvisor_vfs_pipe_writes_total"))
+                totals = {row.partition("{")[0]: int(row.split()[-1]) for row in report.read_text().splitlines()
+                          if row.startswith("bvisor_vfs_")}
                 if i:
                     # Two modes, five sizes, eight writes per size and
                     # one pwritev2 at the shared stream position.
-                    self.assertGreaterEqual(count, 81)
+                    self.check_pipe_transfers(totals, flags, writes=81)
 
     def test_file_pipe_reads(self):
         program = Path(__file__).with_name("file_pipe_reads.py").read_text()
@@ -22472,12 +22657,9 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 report = self.dir / f"pipe-reads{i}"
                 result = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=program)
                 self.assertEqual(result, "pipe reads passed\n")
-                reads = next(int(row.split()[-1]) for row in report.read_text().splitlines()
-                             if row.startswith("bvisor_vfs_pipe_reads_total"))
-                if TRACED:
-                    self.assertGreaterEqual(reads, 80)
-                else:
-                    self.assertEqual(reads, 0)
+                totals = {row.partition("{")[0]: int(row.split()[-1]) for row in report.read_text().splitlines()
+                          if row.startswith("bvisor_vfs_")}
+                self.check_pipe_transfers(totals, flags, reads=80)
 
     def test_file_readonly(self):
         program = Path(__file__).with_name("file_readonly.py").read_text()
@@ -22496,7 +22678,7 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                           if row.startswith("bvisor_vfs_")}
                 # 12 positioned calls fit the limit, six current-offset
                 # calls require a solitary address space.
-                n = 12 + (6 if TRACED else 0)
+                n = 12 + (6 if self.transfer_stops(flags) else 0)
                 self.assertGreaterEqual(counts["bvisor_vfs_readonly_reads_total"], n * int(files))
                 self.assertGreaterEqual(counts["bvisor_vfs_cached_reads_total"], n * int(disk))
                 self.assertEqual((source / "data").read_bytes(), data)
@@ -22505,8 +22687,11 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
         program = Path(__file__).with_name("file_spaces.py").read_text()
 
         def counts(rows):
-            keys = ("bvisor_vfs_sequential_total", "bvisor_vfs_mapping_syncs_total")
-            return [next(int(row.split()[-1]) for row in rows.splitlines() if row.startswith(k)) for k in keys]
+            totals = {row.partition("{")[0]: int(row.split()[-1]) for row in rows.splitlines()
+                      if row.startswith("bvisor_vfs_")}
+            # Exclude current-offset scalar transfers during program startup.
+            vectors = totals["bvisor_vfs_sequential_total"] - totals["bvisor_vfs_scalar_files_total"]
+            return [vectors, totals["bvisor_vfs_mapping_syncs_total"]]
 
         # The four independent batches include the forked child. Neither
         # the thread nor the non-thread CLONE_VM batch should count.
@@ -22523,6 +22708,27 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
         final = counts(self.call("export-metrics", "test"))
         self.assertEqual([b - a for a, b in zip(initial, final)], expected)
 
+    def test_file_interrupts(self):
+        program = Path(__file__).with_name("file_interrupts.py").read_text()
+        modes = [([], "low"), (["--fuse=compat"], "low")]
+        if resource.getrlimit(resource.RLIMIT_NOFILE)[0] > 520:
+            modes.append(([], "high"))
+        for i, (flags, slots) in enumerate(modes):
+            with self.subTest(flags=flags, slots=slots):
+                final = self.dir / f"interrupts{i}"
+                calls = 256
+                output = self.call(*flags, "--ignore-cgroups", "--final-metrics-log", final,
+                                   "do", "python3", "-ISB", "-", str(calls), slots, stdin=program)
+                self.assertEqual(output, "interrupted transfers passed\n")
+                totals = self.file_metrics(final)
+                if slots == "low" and self.transfer_stops(flags):
+                    self.assertGreaterEqual(totals["seeks_total"], calls)
+                    self.assertGreaterEqual(totals["sequential_total"], calls * 4)
+                    self.assertGreaterEqual(totals["positioned_total"], calls * 2)
+                    self.assertGreaterEqual(totals["copies_total"], calls * 2)
+                else:
+                    self.assertGreaterEqual(totals["position_caller_total"], calls * 5)
+
     def test_file_scalar(self):
         program = Path(__file__).with_name("file_scalar.py").read_text()
         for n, flags in enumerate(([], ["--fuse=compat"], ["--fuse=false"])):
@@ -22531,12 +22737,33 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 result = self.call("--ignore-cgroups", *flags, "--final-metrics-log", final,
                                    "do", "python3", "-ISB", "-", stdin=program)
                 self.assertEqual(result, "scalar offsets passed\n")
-                count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
-                             if row.startswith("bvisor_vfs_sequential_total"))
-                if n < 2:
-                    # Nine writes through each alias. Only a solitary
-                    # traced task can also transfer current-offset reads.
-                    self.assertGreaterEqual(count, 18 + (6 if TRACED else 0))
+                totals = self.file_metrics(final)
+                # Slot 520 needs interruptible device and socket handling.
+                # These two ordinary files must retain caller semantics.
+                self.assertGreaterEqual(totals["position_caller_total"], 18)
+                if not self.transfer_stops(flags):
+                    self.assertEqual(totals["sequential_total"], 0)
+
+    def test_file_scalar_low(self):
+        program = Path(__file__).with_name("file_scalar.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"scalar-low-{i}"
+                out = self.call("--ignore-cgroups", *flags, "--final-metrics-log", final,
+                                "do", "python3", "-ISB", "-", "low", stdin=program)
+                self.assertEqual(out, "scalar offsets passed\n")
+                totals = {row.partition("{")[0]: int(row.split()[-1]) for row in final.read_text().splitlines()
+                          if row.startswith("bvisor_vfs_")}
+                # Each of the two files has eight full writes and one
+                # append. Traced tasks can also complete three reads.
+                if self.transfer_stops(flags):
+                    self.assertGreaterEqual(totals["bvisor_vfs_scalar_files_total"], 24)
+                    self.assertGreaterEqual(totals["bvisor_vfs_seeks_total"], 18)
+                else:
+                    self.assertEqual(totals["bvisor_vfs_scalar_files_total"], 0)
+                    self.assertEqual(totals["bvisor_vfs_seeks_total"], 0)
+                    self.assertGreaterEqual(totals["bvisor_vfs_position_caller_total"], 18)
+                self.check_pipe_transfers(totals, flags, reads=2, writes=1)
 
     def test_file_wide(self):
         program = Path(__file__).with_name("file_wide.py").read_text()
@@ -22550,11 +22777,14 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                           if row.startswith("bvisor_vfs_")}
                 # Eight widths, one read and one write at each position,
                 # plus the overlap, short, zero-length and partial cases.
-                self.assertGreaterEqual(counts["bvisor_vfs_positioned_total"], 21)
-                self.assertGreaterEqual(counts["bvisor_vfs_sequential_total"], 16 if TRACED else 8)
-                self.assertGreaterEqual(counts["bvisor_vfs_pipe_writes_total"], 1)
-                if TRACED:
-                    self.assertGreaterEqual(counts["bvisor_vfs_pipe_reads_total"], 1)
+                if self.transfer_stops(flags):
+                    self.assertGreaterEqual(counts["bvisor_vfs_positioned_total"], 21)
+                    self.assertGreaterEqual(counts["bvisor_vfs_sequential_total"], 16)
+                else:
+                    self.assertGreaterEqual(counts["bvisor_vfs_positioned_total"], 12)
+                    self.assertEqual(counts["bvisor_vfs_sequential_total"], 0)
+                    self.assertGreaterEqual(counts["bvisor_vfs_position_caller_total"], 16)
+                self.check_pipe_transfers(counts, flags, reads=1, writes=1)
 
     def test_file_vectors(self):
         program = Path(__file__).with_name("file_vectors.py").read_text()
@@ -22566,10 +22796,12 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 self.assertEqual(result, "current file vectors passed\n")
                 count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
                              if row.startswith("bvisor_vfs_sequential_total"))
-                if i > 0:
-                    self.assertGreaterEqual(count, 168 + (12 if TRACED else 0))
-                elif TRACED:
-                    self.assertGreaterEqual(count, 12)
+                if self.transfer_stops(flags):
+                    self.assertGreaterEqual(count, 180 if i else 12)
+                else:
+                    self.assertEqual(count, 0)
+                    if i:
+                        self.assertGreaterEqual(self.file_metrics(final)["position_caller_total"], 168)
 
     def test_file_sync(self):
         program = Path(__file__).with_name("file_sync.py").read_text()
@@ -22596,8 +22828,13 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                           if row.startswith("bvisor_vfs_")}
                 # Per file, two explicit-offset writes, two preads, and
                 # 64 concurrent writes. The -1 writes advance the shared offset.
-                self.assertGreaterEqual(counts["bvisor_vfs_positioned_total"], 136)
-                self.assertGreaterEqual(counts["bvisor_vfs_sequential_total"], 4)
+                if self.transfer_stops(flags):
+                    self.assertGreaterEqual(counts["bvisor_vfs_positioned_total"], 136)
+                    self.assertGreaterEqual(counts["bvisor_vfs_sequential_total"], 4)
+                else:
+                    self.assertGreaterEqual(counts["bvisor_vfs_positioned_total"], 4)
+                    self.assertEqual(counts["bvisor_vfs_sequential_total"], 0)
+                    self.assertGreaterEqual(counts["bvisor_vfs_position_caller_total"], 136)
 
     def test_file_bulk(self):
         program = Path(__file__).with_name("file_bulk.py").read_text()
@@ -22611,9 +22848,13 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 # Three sizes within the cap. Two read variants, a
                 # short read and a partial fault, plus two write variants
                 # where the supervisor shares the memory charge.
-                self.assertGreaterEqual(totals["bvisor_vfs_positioned_total"], 14 if n else 8)
-                if n:
-                    self.assertGreaterEqual(totals["bvisor_vfs_sequential_total"], 6 if TRACED else 3)
+                writes = n and self.transfer_stops(flags)
+                self.assertGreaterEqual(totals["bvisor_vfs_positioned_total"], 14 if writes else 8)
+                if writes:
+                    self.assertGreaterEqual(totals["bvisor_vfs_sequential_total"], 6)
+                elif n:
+                    self.assertEqual(totals["bvisor_vfs_sequential_total"], 0)
+                    self.assertGreaterEqual(totals["bvisor_vfs_position_caller_total"], 9)
 
     def test_file_large_writes(self):
         program = Path(__file__).with_name("file_large_writes.py").read_text()
@@ -22627,8 +22868,13 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                               if row.startswith("bvisor_vfs_")}
                     # Per file, 7 positioned writes and 10 reads within
                     # 64 KiB, plus three ordinary writes through writev.
-                    self.assertGreaterEqual(totals["bvisor_vfs_positioned_total"], 34 if TRACED else 30)
-                    self.assertGreaterEqual(totals["bvisor_vfs_sequential_total"], 6)
+                    if self.transfer_stops(flags):
+                        self.assertGreaterEqual(totals["bvisor_vfs_positioned_total"], 34)
+                        self.assertGreaterEqual(totals["bvisor_vfs_sequential_total"], 6)
+                    else:
+                        self.assertGreaterEqual(totals["bvisor_vfs_positioned_total"], 20)
+                        self.assertEqual(totals["bvisor_vfs_sequential_total"], 0)
+                        self.assertGreaterEqual(totals["bvisor_vfs_position_caller_total"], 20)
 
     def test_file_position(self):
         program = Path(__file__).with_name("file_position.py").read_text()
@@ -22641,7 +22887,7 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                              if row.startswith("bvisor_vfs_positioned_total"))
                 # Synchronization hints are complete on private shmem.
                 # A shared charge domain can also accept writes.
-                self.assertGreaterEqual(count, 46 if n == 3 else 30)
+                self.assertGreaterEqual(count, 46 if n == 3 and self.transfer_stops(flags) else 30)
 
     def test_file_available(self):
         source = self.dir / "input"
@@ -22669,7 +22915,11 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                              if row.startswith("bvisor_vfs_file_splices_total"))
                 # Both directions require a shared charging domain for
                 # the full count. File-to-pipe alone covers two inputs.
-                self.assertGreaterEqual(count, 128 if i > 0 else 64)
+                if self.transfer_stops(flags):
+                    self.assertGreaterEqual(count, 128 if i > 0 else 64)
+                else:
+                    self.assertEqual(count, 0)
+                    self.assertGreaterEqual(self.file_metrics(report)["position_caller_total"], 128 if i else 64)
 
     def test_file_fifo(self):
         program = Path(__file__).with_name("file_fifo.py").read_text()
@@ -22683,8 +22933,19 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 # Each pair completes 16 tee/splice copies plus EOF.
                 # File destinations can require separate memory charging.
                 files = 8 if i == 0 else 12
-                self.assertGreaterEqual(counts["bvisor_vfs_file_splices_total"], files)
-                self.assertGreaterEqual(counts["bvisor_vfs_pipe_transfers_total"], 4 * 17 + files)
+                if self.transfer_stops(flags):
+                    self.assertGreaterEqual(counts["bvisor_vfs_file_splices_total"], files)
+                else:
+                    self.assertEqual(counts["bvisor_vfs_file_splices_total"], 0)
+                    self.assertGreaterEqual(counts["bvisor_vfs_position_caller_total"], files)
+                    files = 0
+                # A notification cannot commit consumption and reply
+                # atomically. tee can stop on every slot. splice needs
+                # socket dispatch on compatibility listeners.
+                pairs = 0 if not TRACED else (8 if i == 2 else 17)
+                self.assertGreaterEqual(counts["bvisor_vfs_pipe_transfers_total"], 4 * pairs + files)
+                if pairs != 17:
+                    self.assertGreaterEqual(counts["bvisor_vfs_pipe_caller_total"], 4 * (17 - pairs))
 
     def test_file_pipes(self):
         program = Path(__file__).with_name("file_pipes.py").read_text()
@@ -22693,11 +22954,15 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 final = self.dir / f"pairs{n}"
                 out = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=program)
                 self.assertEqual(out, "pipe pairs passed\n")
-                count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
-                             if row.startswith("bvisor_vfs_pipe_transfers_total"))
-                # Four pairs complete 16 copies and EOF. Each operation
-                # also performs a partial copy. The blocking call may race.
-                self.assertGreaterEqual(count, 70)
+                counts = {row.partition("{")[0]: int(row.split()[-1]) for row in final.read_text().splitlines()
+                          if row.startswith("bvisor_vfs_pipe_")}
+                # Each syscall completes two sets of 16 copies and EOF
+                # plus one partial copy. The blocking call may race.
+                mediated = 0 if not TRACED else (35 if n == 2 else 70)
+                self.assertGreaterEqual(counts["bvisor_vfs_pipe_transfers_total"], mediated)
+                self.assertGreaterEqual(counts["bvisor_vfs_pipe_caller_total"], 70 - mediated)
+                if not TRACED:
+                    self.assertEqual(counts["bvisor_vfs_pipe_transfers_total"], 0)
 
     def test_file_streams(self):
         program = Path(__file__).with_name("file_streams.py").read_text()
@@ -25218,12 +25483,20 @@ except PermissionError:
         overflow = int(Path("/proc/sys/kernel/overflowgid").read_text())
         inherited = [456 if g == os.getgid() else overflow for g in os.getgroups()]
         program = """
-import os
+import os, socket, struct
 assert os.getuid() == 123 and os.getgid() == 456
 groups = os.getgroups()
 with open('/proc/self/status') as status:
     line = next(line for line in status if line.startswith('Groups:'))
 assert list(map(int, line.split()[1:])) == groups
+a, b = socket.socketpair(type=socket.SOCK_DGRAM)
+with a, b:
+    b.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    for _ in range(2):
+        assert a.sendmsg([b'one', b'two']) == 6
+        data, controls, _, _ = b.recvmsg(6, socket.CMSG_SPACE(12))
+        assert data == b'onetwo'
+        assert controls == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, struct.pack("iII", 0, 123, 456))]
 print(groups)
 """
         config = self.configure("sleep", "60")
@@ -25626,6 +25899,47 @@ print(os.getpid())
             self.assertEqual(self.call("--network=sandbox", *flags, "do", "python3", "-ISB", "-", mode, stdin=program),
                              "ICMP echo passed\n")
 
+    def test_stream_vectors(self):
+        program = Path(__file__).with_name("stream_vectors.py").read_text()
+        for n, flags in enumerate(([], ["--fuse=compat"], ["--network=sandbox"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"stream-vectors{n}"
+                result = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(result, "TCP vector reads passed\n")
+                count = next(int(line.split()[-1]) for line in final.read_text().splitlines()
+                             if line.startswith("bvisor_tcp_vector_reads_total"))
+                scalars = next(int(line.split()[-1]) for line in final.read_text().splitlines()
+                               if line.startswith("bvisor_tcp_scalar_reads_total"))
+                if TRACED and "--fuse=compat" not in flags and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
+                    self.assertGreaterEqual(count, 24)
+                    self.assertGreaterEqual(scalars, 24)
+                else:
+                    self.assertEqual((count, scalars), (0, 0))
+
+    def test_stream_writes(self):
+        program = Path(__file__).with_name("stream_writes.py").read_text()
+        for n, flags in enumerate(([], ["--fuse=compat"], ["--ignore-cgroups", "--network=sandbox"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"stream-writes{n}"
+                result = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(result, "TCP alias writes passed\n")
+                totals = {row.partition("{")[0]: int(row.split()[-1]) for row in final.read_text().splitlines()
+                          if row.startswith("bvisor_tcp_")}
+                scalar = totals["bvisor_tcp_scalar_writes_total"]
+                vector = totals["bvisor_tcp_vector_writes_total"]
+                if TRACED and "--fuse=compat" not in flags and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
+                    self.assertGreaterEqual(vector, 24)
+                    if "--ignore-cgroups" in flags:
+                        self.assertGreaterEqual(scalar, 24)
+                else:
+                    self.assertEqual((scalar, vector), (0, 0))
+
+    def test_socket_unread(self):
+        program = Path(__file__).with_name("socket_unread.py").read_text()
+        for flags in ([], ["--fuse=compat"], ["--network=sandbox"], ["--ignore-cgroups", "--iouring"]):
+            self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
+                             "IP queue lengths passed\n")
+
     def test_tcp_read_threshold(self):
         program = Path(__file__).with_name("socket_lowat.py").read_text()
         for flags in ([], ["--fuse=compat"], ["--network=sandbox"], ["--ignore-cgroups", "--iouring"]):
@@ -25661,6 +25975,27 @@ print(os.getpid())
         for flags in ([], ["--fuse=false"], ["--fuse=compat"]):
             self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
                              "TCP readiness passed\n")
+
+    def test_unix_vectors(self):
+        program = Path(__file__).with_name("unix_vectors.py").read_text()
+        for flags in ([], ["--network=sandbox"]):
+            self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
+                             "Unix vector checks passed\n")
+
+    def test_unix_descriptor_waits(self):
+        program = Path(__file__).with_name("unix_rights.py").read_text()
+        for flags in ([], ["--fuse=compat"]):
+            log = self.dir / ("rights" + str(len(flags)) + ".jsonl")
+            self.assertEqual(self.call("--panic-log", log, "--ref-leak-mode=log-traces", *flags, "do",
+                                       "python3", "-ISB", "-", stdin=program), "Unix descriptor waits passed\n")
+            report, = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual((report["event"], report["skipped"], report["suspected"]), ("ref-check", 0, 0))
+
+    def test_unix_send_waits(self):
+        program = "unix_stream = True\n" + Path(__file__).with_name("socket_send.py").read_text()
+        for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
+            self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
+                             "Unix send waits passed\n")
 
     def test_tcp_send_waits(self):
         program = Path(__file__).with_name("socket_send.py").read_text()
@@ -25717,6 +26052,13 @@ print(os.getpid())
         config["process"]["rlimits"] = [{"type": "RLIMIT_NOFILE", "soft": 128, "hard": 128}]
         self.save(config)
         self.assertEqual(self.call("run", "-b", self.bundle, "low", stdin=program), "UDP loopback passed\n")
+
+    def test_ip_message_vectors(self):
+        program = Path(__file__).with_name("message_vectors.py").read_text()
+        for mode in ("none", "host"):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.call(f"--network={mode}", "do", "python3", "-ISB", "-", stdin=program),
+                                 "IP message vectors passed\n")
 
     def test_guest_endpoints(self):
         program = Path(__file__).with_name("guest_endpoints.py").read_text()
@@ -29720,7 +30062,10 @@ assert os.write(right, b'valid') == 5
             debug = self.dir / ("io" + str(len(opts)))
             trace = [*opts, "--debug-log", debug, "--debug-log-format=json", "--strace",
                      "--strace-syscalls=read,write,pread64,pwrite64", "--strace-log-size=6"]
-            self.assertIn("0\tread\tsupervisor", self.call(*trace, "help", "syscalls"))
+            # Traced backends can serve low-slot reads at a register stop.
+            # Both paths must still emit the same syscall trace below.
+            action = "conditional" if TRACED else "supervisor"
+            self.assertIn(f"0\tread\t{action}\n", self.call(*trace, "help", "syscalls"))
             result = self.call(*trace, "do", "python3", "-ISB", "-c", r"""
 import os
 fd = os.memfd_create("io")

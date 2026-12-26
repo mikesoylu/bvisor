@@ -1,0 +1,122 @@
+namespace bvisor
+
+// A subreaper is a property of the whole thread group. Linux must
+// still perform adoption and wakeups. Publish the new value in Blood
+// only on a matching successful syscall exit. No guest pointer or
+// pre-commit notification determines the committed setting.
+@derive(Copy)
+struct ReaperSetting {
+    group: u64
+    serial: u64
+    desired: bool
+    prior: Option<bool>
+    uncertain: bool
+}
+
+fn TaskIdentities.setting_reaper(table: TaskIdentities, tid: i32) -> bool {
+    !table.reapers.is_empty() && table.reapers.contains(tid)
+}
+
+fn TaskIdentities.begin_reaper(mut table: TaskIdentities, tid: i32, desired: bool) {
+    let owner = table.births.lookup(tid) ?? { return }
+    let state = table.groups.lookup(owner.group) ?? { return }
+    let setting = ReaperSetting { group: owner.group, serial: owner.serial, desired,
+        prior: state.subreaper, uncertain: state.reaper_uncertain }
+    state.reaper_uncertain = state.reaper_pending != 0
+    state.reaper_pending = state.reaper_pending + 1
+    state.subreaper = .None
+    table.groups.insert(owner.group, state)
+    table.reapers.insert(tid, setting)
+}
+
+// Concurrent setters can reach their exit stops in a different order
+// from their commits. Keep queries native until a later isolated
+// setter succeeds. A failed isolated syscall restores the prior value.
+fn TaskIdentities.finish_reaper(mut table: TaskIdentities, tid: i32, accepted: Option<bool>) {
+    if table.reapers.is_empty() { return }
+    let setting = table.reapers.remove(tid) ?? { return }
+    let state = table.groups.lookup(setting.group) ?? { return }
+    if state.reaper_pending != 0 { state.reaper_pending = state.reaper_pending - 1 }
+    let matched = table.births.lookup(tid) is .Some(owner) &&
+        owner.group == setting.group && owner.serial == setting.serial
+    if !matched || accepted.is_none() {
+        state.reaper_uncertain = true
+    } else if !state.reaper_uncertain && state.reaper_pending == 0 {
+        if accepted == .Some(true) { state.subreaper = .Some(setting.desired) }
+        else {
+            state.subreaper = setting.prior
+            state.reaper_uncertain = setting.uncertain
+        }
+    }
+    table.groups.insert(setting.group, state)
+}
+
+// At capture all threads are stopped. A group with ambiguous control
+// state cannot be reconstructed from the old listener log. A later
+// serialized PR_SET_CHILD_SUBREAPER restores an exact value.
+fn TaskIdentities.capture_reaper(table: TaskIdentities, tid: i32, mut controls: ChildControls) fails { Error } {
+    let state = table.group_state(tid) ?? { return }
+    ensure(state.reaper_pending == 0 && !state.reaper_uncertain,
+        "set PR_SET_CHILD_SUBREAPER from one thread before checkpoint")?
+    if state.subreaper is .Some(value) { controls.subreaper = value }
+}
+
+test "subreaper commits are shared across workers and survive only the same process exec" {
+    let table = TaskIdentities {}
+    table.new_group(40, fresh_group())
+    table.born(40, 41, .Worker)
+    let r = Request { fd: -1, id: 0, tid: 40, nr: 157, a: 37, b: 0, c: 0 }
+    let controls = ChildControls { parent_signal: 12 }
+    table.begin_reaper(41, true)
+    assert table.setting_reaper(41) && !table.setting_reaper(40)
+    assert child_setting(table, r, true).is_none()
+    assert (try table.capture_reaper(40, mut controls)).is_err()
+    table.finish_reaper(41, .Some(true))
+    assert !table.setting_reaper(41) && child_setting(table, r, true) == .Some(1)
+    table.begin_reaper(40, false)
+    table.finish_reaper(40, .Some(false))
+    table.capture_reaper(40, mut controls)?
+    assert controls.subreaper && controls.parent_signal == 12
+    table.born(41, 42, .Process)
+    table.capture_reaper(42, mut controls)?
+    assert !controls.subreaper && controls.parent_signal == 12
+    let state = table.group_state(41) ?? { assert false; return }
+    table.forget(41)
+    table.forget(40)
+    table.executed(40, state, .None)
+    assert child_setting(table, r, true) == .Some(1)
+}
+
+test "overlapping subreaper setters cannot predict commit order or leak across TID reuse" {
+    for drops in [false, true] {
+        let table = TaskIdentities {}
+        table.new_group(40, fresh_group())
+        table.born(40, 41, .Worker)
+        let r = Request { fd: -1, id: 0, tid: 40, nr: 157, a: 37, b: 0, c: 0 }
+        let controls = ChildControls {}
+        table.begin_reaper(41, true)
+        if drops {
+            table.forget(41)
+            table.born(40, 41, .Worker)
+            assert !table.setting_reaper(41)
+        } else {
+            table.begin_reaper(40, false)
+            table.finish_reaper(40, .Some(true))
+        }
+        table.finish_reaper(41, .Some(true))
+        assert child_setting(table, r, true).is_none()
+        assert (try table.capture_reaper(40, mut controls)).is_err()
+        let state = table.group_state(40) ?? { assert false; return }
+        table.forget(41)
+        table.forget(40)
+        table.executed(40, state, .None)
+        assert (try table.capture_reaper(40, mut controls)).is_err()
+        table.begin_reaper(40, false)
+        table.finish_reaper(40, .Some(false))
+        assert (try table.capture_reaper(40, mut controls)).is_err()
+        table.begin_reaper(40, true)
+        table.finish_reaper(40, .Some(true))
+        table.capture_reaper(40, mut controls)?
+        assert controls.subreaper
+    }
+}

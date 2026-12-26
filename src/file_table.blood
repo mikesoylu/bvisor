@@ -19,7 +19,16 @@ struct FileTable {
 @derive(Copy)
 struct StdioReplacement { tid: i32 = 0, source: u32 = 0, target: u32 = 0 }
 
+// A path-only reference keeps the pipe inode allocated without
+// keeping a reader or writer open. It is never a data description.
+@derive(Copy)
+struct PipeIdentity { mount: u64, inode: u64 }
+
 struct FileTables {
+    pipe_marks: Map<i32, PipeIdentity> = Map.new<i32, PipeIdentity>()
+    pipe_flags: u64 = 0
+    pipe_pairs: u64 = 0
+    pipe_stats: u64 = 0
     stdio: StdioReplacement = StdioReplacement {}
     limit: u64 = 0
     serial: u64 = 0
@@ -67,6 +76,7 @@ priv fn FileTables.drop_pin(mut t: FileTables, pin: i32) needs { Linux } {
     t.used = t.used - 1
     if n == 1 {
         let _ = t.shmem.remove(pin)
+        let _ = t.pipe_marks.remove(pin)
         close(pin)
     } else { t.refs.insert(pin, n - 1) }
 }
@@ -127,6 +137,7 @@ priv fn FileTables.entry(t: FileTables, tid: i32, slot: u32) -> Option<FileSlot>
 
 priv fn FileTables.pin(t: FileTables, tid: i32, slot: u32) -> i32 {
     let .Some(entry) = t.entry(tid, slot) else { return -1 }
+    if !t.pipe_marks.is_empty() && t.pipe_marks.contains(entry.pin) { return -1 }
     entry.pin
 }
 
@@ -199,7 +210,7 @@ fn FileTables.note_root(mut t: FileTables, listener: i32, fd: i32) needs { Linux
 fn FileTables.private_path(t: FileTables, r: Request, file: i32, device: u64, magic: u64) -> bool needs { Linux } {
     if magic == 0x01021994 { return t.private_tmpfs.contains(device) }
     if magic != 0x794c7630 { return false }
-    let expected = t.overlay_ids.lookup(r.fd) ?? { return false }
+    let expected = t.overlay_ids.lookup(r.file_listener()) ?? { return false }
     let actual = mount_key(file) ?? { return false }
     actual.id == expected
 }
@@ -241,6 +252,99 @@ priv fn FileTables.importable_file(mut t: FileTables, r: Request, file: i32) -> 
     true
 }
 
+// Learn the flag from the actual fdinfo record of a private table.
+// Use a separate O_PATH reference so neither the last reader nor
+// the last writer can be prolonged. No pipe slot is imported by a
+// data operation or promoted to an ordinary retained description.
+fn FileTables.remember_pipe(mut t: FileTables, r: Request, flags: u64) needs { Linux } {
+    let slot = (r.a & 0xffffffff).to_u32()
+    let tid = r.tid.to_i32()
+    if t.refs.len() >= t.limit || t.used >= FILE_SLOTS || slot > 0x7fffffff ||
+        (flags & 0x200000) != 0 || !t.exclusive.contains(tid) || !r.valid() { return }
+    let (fd, id) = pipe_reference(tid, slot) ?? { return }
+    if !r.valid() { close(fd); return }
+    t.pipe_marks.insert(fd, id)
+    t.record(tid, slot, fd, .Some(((flags >> 19) & 1).to_u32()))
+}
+
+priv fn pipe_reference(tid: i32, slot: u32) -> (i32, PipeIdentity)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let fd = open("/proc/$tid/fd/$slot", O_PATH | CLOEXEC, 0)?
+    errdefer close(fd)
+    let st = stat_words(fd)?
+    ensure((st[3] & 0xf000) == 0x1000 && fs_type(fd)? == 0x50495045, "expected an anonymous pipe")?
+    let mount = mount_key(fd)?
+    (fd, PipeIdentity { mount: mount.id, inode: st[1] })
+}
+
+// Called at the verified exit stop of a successful pipe or pipe2.
+// Even a private file table can point its result at shared memory.
+// Treat both integers as hints. Check the slots, direction and flags
+// against the stopped task before publishing a single reference.
+fn FileTables.created_pipe(mut t: FileTables, tid: i32, address: u64, options: u32) needs { Linux } {
+    if !t.exclusive.contains(tid) || t.refs.len() >= t.limit || t.used + 2 > FILE_SLOTS { return }
+    let .Some(pair) = stopped_bytes(tid, address, 8) else { return }
+    let read = std.bytes.load_u32_le(pair, 0)
+    let write = std.bytes.load_u32_le(pair, 4)
+    if read == write || read > 0x7fffffff || write > 0x7fffffff { return }
+    let (fd, id) = pipe_reference(tid, read) ?? { return }
+    let kept = false
+    defer { if !kept { close(fd) } }
+    if !(same_pipe_slot(id, tid, write) ?? false) { return }
+    let first = fork_flags(proc_numeric("/proc/$tid/fdinfo/$read")) ?? { return }
+    let second = fork_flags(proc_numeric("/proc/$tid/fdinfo/$write")) ?? { return }
+    if !pipe_pair_flags(first, second, options) { return }
+    let bit = (options >> 19) & 1
+    t.pipe_marks.insert(fd, id)
+    t.record(tid, read, fd, .Some(bit))
+    t.record(tid, write, fd, .Some(bit))
+    t.pipe_pairs = t.pipe_pairs + 1
+    kept = true
+}
+
+priv fn pipe_pair_flags(first: u64, second: u64, options: u32) -> bool {
+    // Packet mode belongs to the writing end. O_PATH and unrelated
+    // status bits are never part of a freshly returned endpoint.
+    (options & ~PIPE_OPTIONS) == 0 && first == (options & ~0x4000u32).to_u64() &&
+        second == (options | 1).to_u64()
+}
+
+// The path pin excludes inode reuse. A slot-specific flag is valid
+// only while traced table updates account for every close, replacement
+// and setter. The inode is never authority to read, write or duplicate.
+priv fn same_pipe_slot(id: PipeIdentity, tid: i32, slot: u32) -> bool needs { Linux } fails { std.os.Errno } {
+    let data = std.bytes.Bytes.zeroed(256)
+    let _ = provide { std.mem.Arena } {
+        Linux.statx(332, -100, cstr("/proc/$tid/fd/$slot")?, 0x4000, 0x4101, mut data.slice_mut(0, 256))?
+    }
+    (std.bytes.load_u32_le(data, 0) & 0x4101) == 0x4101 &&
+        (std.bytes.load_u16_le(data, 28) & 0xf000) == 0x1000 &&
+        std.bytes.load_u64_le(data, 32) == id.inode && std.bytes.load_u64_le(data, 144) == id.mount
+}
+
+priv fn FileTables.live_pipe_mark(mut t: FileTables, r: Request, id: PipeIdentity)
+    -> bool needs { Linux } fails { std.os.Errno } {
+    let slot = (r.a & 0xffffffff).to_u32()
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let live = same_pipe_slot(id, r.tid.to_i32(), slot) ?? false
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    if !live { t.remove_slots(r.tid.to_i32(), slot, slot) }
+    live
+}
+
+// A path-only pin can return the inode attributes of either endpoint.
+// It must never be returned as an open file description.
+fn FileTables.pipe_attributes(mut t: FileTables, r: Request) -> Option<std.bytes.Bytes>
+    needs { Linux } fails { std.os.Errno } {
+    if r.nr != 5 || t.pipe_marks.is_empty() { return .None }
+    let .Some(entry) = t.entry(r.tid.to_i32(), (r.a & 0xffffffff).to_u32()) else { return .None }
+    let .Some(id) = t.pipe_marks.lookup(entry.pin) else { return .None }
+    if !t.live_pipe_mark(r, id)? { return .None }
+    let data = attribute_bytes(entry.pin)?
+    t.pipe_stats = t.pipe_stats + 1
+    .Some(data)
+}
+
 // A traced task with a private table cannot race another slot setter.
 // If that proof no longer holds, read the task's actual descriptor
 // state instead. A pin's own FD_CLOEXEC is unrelated to its guest slot.
@@ -249,14 +353,23 @@ fn FileTables.cached_flag(mut t: FileTables, r: Request) -> Option<u32> needs { 
     if t.used == 0 || !t.exclusive.contains(r.tid.to_i32()) { return .None }
     let .Some(item) = t.entry(r.tid.to_i32(), slot) else { return .None }
     let .Some(bit) = item.cloexec else { return .None }
-    if t.verified_slot(r)? < 0 { return .None }
+    if t.pipe_marks.lookup(item.pin) is .Some(id) {
+        if !t.live_pipe_mark(r, id)? { return .None }
+        t.pipe_flags = t.pipe_flags + 1
+    } else if t.verified_slot(r)? < 0 { return .None }
     t.flag_hits = t.flag_hits + 1
     .Some(bit)
 }
 
 fn FileTables.same_flag(mut t: FileTables, tid: i32, slot: u32, bit: u32, ioctl: bool) -> bool needs { Linux } {
     let .Some(item) = t.entry(tid, slot) else { return false }
-    if item.cloexec != .Some(bit) || !same_stopped_file(tid, slot, item.pin) { return false }
+    if item.cloexec != .Some(bit) { return false }
+    if t.pipe_marks.lookup(item.pin) is .Some(id) {
+        // An ioctl on an O_PATH descriptor can fail even if the
+        // requested bit would stay the same. Keep that check in Linux.
+        if ioctl || !(same_pipe_slot(id, tid, slot) ?? false) { return false }
+        t.pipe_flags = t.pipe_flags + 1
+    } else if !same_stopped_file(tid, slot, item.pin) { return false }
     // O_PATH supports F_SETFD, but even a redundant FIOCLEX or
     // FIONCLEX must still reach the caller's EBADF path.
     if ioctl && ((Linux.fcntl(item.pin, 3, 0) ?? O_PATH) & O_PATH) != 0 { return false }
@@ -335,6 +448,10 @@ fn FileTables.born(mut t: FileTables, parent: i32, child: i32, share: bool) need
 // As with a normal borrow, the number and inode alone are insufficient.
 priv fn same_stopped_file(tid: i32, slot: u32, pin: i32) -> bool needs { Linux } {
     (Linux.compare_files(312, Linux.pid().to_i64(), tid.to_i64(), 0, pin.to_i64(), slot.to_i64()) ?? -1) == 0
+}
+
+fn FileTables.tracked_flag(t: FileTables, tid: i32, slot: u32) -> bool {
+    t.used != 0 && t.entry(tid, slot).is_some()
 }
 
 fn FileTables.tracked(t: FileTables, tid: i32, slot: u32) -> bool {
@@ -549,6 +666,37 @@ test "tracked closes preserve FUSE dispatch and seal filter installation" {
             data.put_u64_le(16, 0x100000001)
             assert evaluate(late, data)? == (if oci { ALLOW } else { EPERM })
         }
+    }
+}
+
+test "anonymous pipe records require both directions and the actual descriptor bits" {
+    for flags in [0u32, 0x80000, 0x800, 0x4000, PIPE_OPTIONS] {
+        let first = (flags & ~0x4000u32).to_u64()
+        let second = flags.to_u64() | 1
+        assert pipe_pair_flags(first, second, flags)
+        assert !pipe_pair_flags(first | 0x200000, second, flags)
+        assert !pipe_pair_flags(second, first, flags)
+        assert !pipe_pair_flags(first ^ 0x80000, second, flags)
+        assert !pipe_pair_flags(first, second ^ 0x80000, flags)
+        assert !pipe_pair_flags(first, second, flags | 0x80)
+    }
+}
+
+test "path-only pipe identities never supply a data or duplication handle" {
+    provide { Linux } {
+        let t = FileTables { limit: 1 }
+        defer t.release()
+        let fd = open("/dev/null", O_PATH | CLOEXEC, 0)?
+        t.pipe_marks.insert(fd, PipeIdentity { mount: 1, inode: 2 })
+        t.record(12, 4, fd, .Some(1))
+        let _ = t.exclusive.insert(12)
+        t.born(12, 13, false)
+        assert t.tracked_flag(12, 4) && !t.tracked(12, 4)
+        assert t.tracked_flag(13, 4) && t.pin(13, 4) < 0
+        t.remove_slots(12, 4, 4)
+        assert t.pipe_marks.contains(fd) && t.used == 1
+        t.remove_slots(13, 4, 4)
+        assert t.pipe_marks.is_empty() && t.refs.is_empty() && t.used == 0
     }
 }
 

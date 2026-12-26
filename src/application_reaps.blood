@@ -2,8 +2,8 @@ namespace bvisor
 
 // A consuming wait runs on the original thread. For one positive
 // PID, exit-only wait4 returns that PID upon collection and zero on
-// an empty WNOHANG poll. Only a blocking waitid has an unambiguous
-// success register. A shared descriptor table can replace a pidfd
+// an empty WNOHANG poll. A nonblocking waitid must prove an exit
+// before collection. A shared descriptor table can replace a pidfd
 // before Linux obtains it. Track that selector only on private tables.
 @derive(Copy)
 struct ReapAttempt {
@@ -19,7 +19,7 @@ struct ReapAttempt {
 }
 
 // wait4 returns a positive PID for either an exit or a job event.
-// waitid has an unambiguous result only for a blocking collection.
+// Without a separate proof, waitid also needs a blocking collection.
 // A mixed request additionally needs uninterrupted evidence across
 // the syscall that the selected child never stopped.
 priv fn collecting_exit(r: Request) -> bool {
@@ -39,6 +39,184 @@ fn TaskIdentities.begin_reap(mut table: TaskIdentities, r: Request, selected: u3
 fn TaskIdentities.pidfd_reap(mut table: TaskIdentities, r: Request, host: i32, exclusive: bool) {
     if !exclusive || host <= 0 || r.nr != 247 || (r.a & 0xffffffff) != 3 || !collecting_exit(r) { return }
     table.watch_reap(r, 0, host)
+}
+
+// For P_PGID, a single released child can be identified even when
+// the parent has other jobs. Require every sibling to have an intact
+// birth record and a known, distinct group. The caller separately
+// verifies the released child's live group and waitability. A group
+// transition before completion invalidates the pending receipt.
+priv fn TaskIdentities.other_jobs(table: TaskIdentities, r: Request, host: i32) -> bool {
+    let tid = r.tid.to_i32()
+    let wanted = r.b & 0xffffffff
+    if wanted == 0 {
+        let owner = table.membership(tid) ?? { return false }
+        wanted = owner.pgid
+    }
+    if wanted == 0 { return false }
+    for item in table.family.children {
+        if item.host == host { continue }
+        let sibling = table.births.lookup(item.host) ?? { return false }
+        if sibling.serial != item.generation || sibling.group != sibling.serial ||
+            sibling.creator != table.family.owner || sibling.creator_tid != tid ||
+            !(sibling.wait_class is .Process) { return false }
+        let job = table.membership(item.host) ?? { return false }
+        if job.pgid == 0 || job.pgid == wanted { return false }
+    }
+    true
+}
+
+// A zero return from waitid with WNOHANG can mean no event. Only a
+// complete history of direct children of a single-thread caller lets
+// us rule out another waiter. Job selectors also need a unique target.
+priv fn TaskIdentities.poll_candidate(table: TaskIdentities, r: Request, host: i32) -> bool {
+    if r.nr != 247 || r.e != 0 { return false }
+    let flags = r.d & 0xffffffff
+    let multi_job = (r.a & 0xffffffff) == 2 && table.family.children.len() > 1
+    if flags != 5 && !(flags == 4 && multi_job) { return false }
+    let tid = r.tid.to_i32()
+    if table.family.parent != tid || table.births.contains(host) { return false }
+    let selector = r.a & 0xffffffff
+    if selector > 3 || (selector == 0 && table.family.children.len() != 1) { return false }
+    let record = table.exits.lookup(host) ?? { return false }
+    let caller = table.births.lookup(tid) ?? { return false }
+    if caller.serial != table.family.owner || caller.group != caller.serial ||
+        record.creator != caller.serial || record.parent_group != caller.group { return false }
+    let group = table.groups.lookup(caller.group) ?? { return false }
+    if group.threaded || group.users != 1 || group.pending_reaps != 0 || !table.jobs.pending.is_empty() { return false }
+    for item in table.family.children {
+        if item.host == host && item.generation == record.generation {
+            return !multi_job || table.other_jobs(r, host)
+        }
+    }
+    false
+}
+
+// A direct parent often peeks at an exited child before collecting
+// it. Retain the exact pidfd used for the observation in the existing
+// one-child slot. Keep only the selector and generations. Every
+// status, including a second observation, still uses the live checks.
+fn TaskIdentities.peek_child(mut table: TaskIdentities, r: Request, host: i32) -> Option<WaitEvent>
+    needs { Linux } {
+    if r.nr != 247 || (r.a & 0xffffffff) != 1 || (r.d & 0xfffffffe) != 0x01000004 || r.e != 0 {
+        return retained_exit(table, r, host, -1)
+    }
+    let poll = r
+    poll.d = 5
+    if !table.poll_candidate(poll, host) { return retained_exit(table, r, host, -1) }
+    let record = table.exits.lookup(host) ?? { return .None }
+    let pin = Linux.pidfd(434, host.to_i64(), 0) ?? { return .None }
+    let fd = pin.to_i32()
+    let event = retained_exit(table, r, host, fd) ?? { close(fd); return .None }
+    table.release_child_poll()
+    table.child_pidfd = fd
+    table.child_poll = ChildPoll { waiter: r.tid.to_i32(), child: host, visible: event.pid,
+        parent_serial: table.family.owner, child_serial: record.generation, released: true }
+    .Some(event)
+}
+
+// Only a subsequent consuming wait may use this observation, after
+// poll_candidate and current group selection have checked the whole
+// family. Reaping adds POLLHUP to POLLIN. A missing generation,
+// mismatched request, hangup or error requires a fresh observation.
+priv fn TaskIdentities.held_exit(table: TaskIdentities, r: Request, host: i32) -> Option<u32> needs { Linux } {
+    if !table.child_poll.released || table.child_pidfd < 0 { return .None }
+    let prior = table.child_poll
+    if prior.waiter != r.tid.to_i32() || prior.child != host || prior.parent_serial != table.family.owner ||
+        prior.visible == 0 || ((r.a & 0xffffffff) == 1 && (r.b & 0xffffffff) != prior.visible.to_u64()) { return .None }
+    let exit = table.exits.lookup(host) ?? { return .None }
+    if exit.generation != prior.child_serial { return .None }
+    let state = [watch(table.child_pidfd)]
+    if (Linux.poll(mut state, 1, 0) ?? -1) != 1 || (state[0] >> 48) != 1 { return .None }
+    .Some(prior.visible)
+}
+
+// The stopped caller cannot reap between this non-consuming check
+// and its own wait. A PID or a private pidfd names the exact child.
+// Require a live, released zombie with matching ancestry, namespace,
+// exit class and status. Linux still performs all status copies and
+// reaping. No output buffer is ever read back to infer collection.
+priv fn TaskIdentities.released_poll(table: TaskIdentities, r: Request, host: i32, borrowed: i32) -> Option<u32> needs { Linux } {
+    if !table.poll_candidate(r, host) { return .None }
+    let selector = r.a & 0xffffffff
+    if (selector == 3) != (borrowed >= 0) { return .None }
+    if selector == 2 {
+        let requested = r.b & 0xffffffff
+        let wanted = if requested == 0 { table.pgid(r.tid.to_i32()) ?? { return .None } } else { requested }
+        let actual = table.pgid(host) ?? { return .None }
+        if wanted == 0 || actual != wanted { return .None }
+    }
+    if table.held_exit(r, host) is .Some(pid) { return .Some(pid) }
+    let peek = r
+    peek.d = peek.d | 0x01000000
+    let event = retained_exit(table, peek, host, borrowed) ?? { return .None }
+    .Some(event.pid)
+}
+
+// A mixed wait can consume an exit even when a previous stop or
+// continuation was never collected. Require a single released
+// terminal status before entering Linux. Normalize the selector to
+// an internal waitid poll solely for this observation. Keep all
+// original registers for the caller's actual wait.
+priv fn released_selector(r: Request) -> Option<Request> {
+    let probe = r
+    if r.nr == 61 {
+        if r.d != 0 || (r.c & 0xfffffff4) != 0 || (r.c & 10) == 0 { return .None }
+        let selected = r.a & 0xffffffff
+        if selected == 0x80000000 { return .None }
+        probe.nr = 247
+        if selected != 0 && selected <= 0x7fffffff {
+            probe.a = 1
+            probe.b = selected
+        } else if wait_job(r) is .Some(job) {
+            probe.a = 2
+            probe.b = job.to_u64()
+        } else {
+            probe.a = 0
+            probe.b = 0
+        }
+        probe.c = 0
+        probe.e = 0
+    } else {
+        if r.nr != 247 || r.e != 0 || (r.d & 0xfffffff4) != 4 || (r.d & 10) == 0 { return .None }
+    }
+    probe.d = 5
+    .Some(probe)
+}
+
+// A previously observed stop disqualifies the normal mixed-wait
+// receipt. Once Linux has released an untraced zombie, an eligible
+// exit takes precedence over a pending continuation. Its sole parent
+// is stopped here and cannot have another waiter. Never apply that
+// rule to a running child or infer an exit from a status buffer.
+priv fn TaskIdentities.released_mixed(mut table: TaskIdentities, r: Request, host: i32, borrowed: i32)
+    -> bool needs { Linux } {
+    let record = table.exits.lookup(host) ?? { return false }
+    if record.stop_free && (r.nr == 61 || (r.d & 1) == 0) { return false }
+    let probe = released_selector(r) ?? { return false }
+    let job = (probe.a & 1) == 0
+    if job && table.family.children.len() != 1 { return false }
+    let pid = table.released_poll(probe, host, borrowed) ?? { return false }
+    if r.nr == 61 && job {
+        let visible = table.family.children[0].visible
+        if visible == 0 {
+            if !table.family.mark_visible(0, pid) { return false }
+        } else if visible != pid { return false }
+    }
+    // Only the receipt is exit-only. The original mixed syscall
+    // runs unchanged and still has to return the expected result.
+    let receipt = r
+    if r.nr == 61 { receipt.c = receipt.c & 1 }
+    else { receipt.d = receipt.d & 5 }
+    table.watch_reap(receipt, pid, host)
+    table.reaping(r.tid.to_i32()) == r.nr.to_u64()
+}
+
+fn TaskIdentities.poll_reap(mut table: TaskIdentities, r: Request, host: i32, borrowed: i32) -> bool needs { Linux } {
+    if r.nr == 61 || (r.d & 10) != 0 { return table.released_mixed(r, host, borrowed) }
+    let pid = table.released_poll(r, host, borrowed) ?? { return false }
+    table.watch_reap(r, pid, host)
+    table.reaping(r.tid.to_i32()) == 247
 }
 
 fn TaskIdentities.watch_reap(mut table: TaskIdentities, r: Request, selected: u32, host: i32) {
@@ -252,5 +430,159 @@ test "mixed receipts need a stop-free lifetime up to the actual exit" {
                 assert table.exits.contains(71) != collected
             }
         }
+    }
+}
+
+test "waitid polls require an intact direct family with no competing collector" {
+    let r = Request { fd: -1, id: 0, tid: 100, nr: 247, a: 1, b: 2, c: 0, d: 5 }
+    for route in 0..10 {
+        let table = family_fixture()
+        assert !table.poll_candidate(r, 101)
+        table.record_exit(101, 0)
+        assert !table.poll_candidate(r, 101)
+        table.forget(101)
+        assert table.poll_candidate(r, 101)
+        if route == 0 { table.family.children[0].generation = 0 }
+        if route == 1 { table.family.owner = 0 }
+        if route == 2 { table.family.parent = 0 }
+        if route == 3 { table.begin_job(100, 100, .None, 0) }
+        if route == 4 { table.born(100, 102, .Worker) }
+        if route == 5 {
+            let other = r
+            other.d = 4
+            table.begin_reap(other, 2, 101)
+        }
+        if route == 6 { table.executed(100, fresh_group(), .None) }
+        if route == 7 { table.born(100, 101, .Process) }
+        if route == 8 || route == 9 {
+            let record = table.exits.lookup(101) ?? { assert false; return }
+            if route == 8 { record.creator = 0 }
+            else { record.parent_group = 0 }
+            table.exits.insert(101, record)
+        }
+        assert !table.poll_candidate(r, 101)
+    }
+    let table = family_fixture()
+    table.record_exit(101, 0)
+    table.forget(101)
+    for flags in [1u64, 4, 7, 13, 0x01000005, 0x20000005, 0x40000005, 0x80000005] {
+        r.d = flags
+        assert !table.poll_candidate(r, 101)
+    }
+    r.d = 5
+    r.e = 42
+    assert !table.poll_candidate(r, 101)
+    r.e = 0
+    for selector in 0..4 {
+        r.a = selector
+        assert table.poll_candidate(r, 101)
+    }
+    table.born(100, 102, .Process)
+    for selector in 0..4 {
+        r.a = selector
+        assert table.poll_candidate(r, 101) == ((selector & 1) == 1)
+    }
+}
+
+test "group wait can identify one released child among other live jobs" {
+    for change in 0..7 {
+        let table = family_fixture()
+        let r = Request { fd: -1, id: 0, tid: 100, nr: 247, a: 2, b: 0, c: 0, d: 5 }
+        let current = TaskJob { sid: 1, pgid: 7 }
+        let other = TaskJob { sid: 1, pgid: 8 }
+        table.remember_job(100, current)
+        table.born(100, 102, .Process)
+        table.born(100, 103, .Process)
+        table.remember_job(102, other)
+        table.remember_job(103, other)
+        table.record_exit(101, 0)
+        table.forget(101)
+        assert table.poll_candidate(r, 101)
+        r.d = 4
+        assert table.poll_candidate(r, 101)
+        r.b = 8
+        assert !table.poll_candidate(r, 101)
+        r.b = 7
+        assert table.poll_candidate(r, 101)
+        if change == 0 { table.remember_job(102, current) }
+        if change == 1 { table.forget(103) }
+        if change == 2 { table.begin_job(103, 103, .Some(current), 0) }
+        if change == 3 { table.family.children[1].generation = 0 }
+        if change == 4 { table.remember_job(103, TaskJob { sid: 1, pgid: 0 }) }
+        if change == 5 { table.born(103, 104, .Process) }
+        if change == 6 {
+            table.watch_reap(r, 2, 101)
+            table.begin_job(102, 102, .Some(current), 0)
+            table.finish_job(102, 0)
+            assert !table.finish_reap(100, 0)
+            assert table.exits.contains(101)
+        }
+        assert !table.poll_candidate(r, 101)
+    }
+}
+
+test "released mixed waits normalize only supported job and task selectors" {
+    let r = Request { fd: -1, id: 0, tid: 100, nr: 61, a: 2, b: 555, c: 11 }
+    for (selected, which, target) in [(2u64, 1u64, 2u64), (0, 2, 0), (0xfffffff9, 2, 7), (0xffffffff, 0, 0)] {
+        r.a = selected
+        let probe = released_selector(r) ?? { assert false; return }
+        assert probe.nr == 247 && probe.a == which && probe.b == target && probe.d == 5 && probe.e == 0
+        assert r.nr == 61 && r.a == selected && r.b == 555 && r.c == 11
+    }
+    r.a = 0x80000000
+    assert released_selector(r).is_none()
+    r.a = 2
+    for flags in [0u64, 1, 4, 0x8000000b] {
+        r.c = flags
+        assert released_selector(r).is_none()
+    }
+    r.c = 3
+    r.d = 4
+    assert released_selector(r).is_none()
+    r.nr = 247
+    for flags in [4u64, 5, 10, 11, 0x0100000f, 0x20000007] {
+        r.d = flags
+        assert released_selector(r).is_none()
+    }
+    for flags in [6u64, 7, 12, 13, 14, 15] {
+        r.d = flags
+        let probe = released_selector(r) ?? { assert false; return }
+        assert probe.d == 5 && r.d == flags
+    }
+    r.e = 1
+    assert released_selector(r).is_none()
+}
+
+test "a peeked child keeps only its selected generation and expires on hangup" {
+    provide { Linux } {
+        let table = family_fixture()
+        let r = Request { fd: -1, id: 0, tid: 100, nr: 247, a: 1, b: 2, c: 0, d: 5 }
+        table.record_exit(101, 0)
+        table.forget(101)
+        let record = table.exits.lookup(101) ?? { assert false; return }
+        let channel = [0i32, 0]
+        let _ = Linux.pipe(mut channel, CLOEXEC)?
+        table.child_pidfd = channel[0]
+        table.child_poll = ChildPoll { waiter: 100, child: 101, visible: 2, parent_serial: table.family.owner,
+            child_serial: record.generation, released: true }
+        assert table.poll_candidate(r, 101) && table.held_exit(r, 101).is_none()
+        let _ = Linux.write(channel[1], b"x")?
+        assert table.repeated_poll(100, 2).is_none() && table.held_exit(r, 101) == .Some(2)
+        assert table.held_exit(r, 102).is_none()
+        r.b = 4
+        assert table.held_exit(r, 101).is_none()
+        r.a = 0
+        assert table.held_exit(r, 101) == .Some(2)
+        table.child_poll.child_serial = 0
+        assert table.held_exit(r, 101).is_none()
+        table.child_poll.child_serial = record.generation
+        table.child_poll.parent_serial = 0
+        assert table.held_exit(r, 101).is_none()
+        table.child_poll.parent_serial = table.family.owner
+        close(channel[1])
+        assert table.held_exit(r, 101).is_none()
+        table.forget_child_poll(100)
+        assert table.child_pidfd < 0 && !table.child_poll.released
+        assert (Linux.fcntl(channel[0], 1, 0) ?? -1) == -1
     }
 }

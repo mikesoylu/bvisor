@@ -231,6 +231,161 @@ os.write(1, b"worker received\n")
 """
 
 
+CHILD_PIPE_COPIES = r"""
+import ctypes, os, signal, sys
+lib = ctypes.CDLL(None, use_errno=True)
+signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGCHLD])
+
+# Copy exactly once as a writer exits. A lost completion can turn a
+# successful splice into EOF or tee the same input a second time.
+for duplicate in (False, True):
+    for step in range(int(sys.argv[1])):
+        source, tx = os.pipe()
+        sink, out = os.pipe()
+        pid = os.fork()
+        if not pid:
+            assert os.write(tx, b"x") == 1
+            os._exit(0)
+        os.close(tx)
+        if duplicate:
+            n = lib.tee(source, out, 64, 0)
+        else:
+            n = os.splice(source, out, 64)
+        assert os.waitpid(pid, 0) == (pid, 0)
+        os.close(out)
+        data = os.read(sink, 64)
+        assert n == 1 and data == b"x", (duplicate, step, n, data)
+        assert os.read(sink, 1) == b""
+        assert os.read(source, 64) == (b"x" if duplicate else b"")
+        os.close(source)
+        os.close(sink)
+"""
+
+
+CHILD_PIPE_EXIT = r"""
+import ctypes as c, os, signal, sys
+lib = c.CDLL(None, use_errno=True)
+signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGCHLD])
+
+
+def current(nr, fd, byte):
+    # Skip an empty vector and transfer exactly one byte at the
+    # current position with preadv2 or pwritev2.
+    vectors = (c.c_ulong * 4)(0, 0, c.addressof(byte), 1)
+    return lib.syscall(nr, fd, vectors, 2, c.c_long(-1), 0, 0)
+
+
+def send(mode, fd):
+    if mode == "scalar":
+        return os.write(fd, b"x")
+    if mode == "vector":
+        return os.writev(fd, [b"", b"x"])
+    return current(328, fd, c.c_char(b"x"))
+
+
+def receive(mode, fd):
+    if mode == "scalar":
+        return os.read(fd, 1)
+    if mode == "vector":
+        byte = bytearray(1)
+        count = os.readv(fd, [bytearray(), byte])
+        return bytes(byte[:count])
+    byte = c.c_char()
+    count = current(327, fd, byte)
+    assert count in (0, 1), c.get_errno()
+    return byte.value if count else b""
+
+
+# SIGCHLD can arrive between a successful pipe transfer and the
+# return to the guest. Reads must keep the byte. Writes must not
+# be replayed if the kernel restarts an interrupted syscall.
+for mode in ("scalar", "vector", "current"):
+    for receiving in (True, False):
+        for step in range(int(sys.argv[1])):
+            rx, tx = os.pipe()
+            if sys.argv[2:] == ["high"]:
+                os.dup2(rx, 520)
+                os.dup2(tx, 521)
+                os.close(rx)
+                os.close(tx)
+                rx, tx = 520, 521
+            pid = os.fork()
+            if not pid:
+                if receiving:
+                    assert send(mode, tx) == 1
+                os._exit(0)
+            if not receiving:
+                assert send(mode, tx) == 1
+            os.close(tx)
+            if receiving:
+                data = receive(mode, rx)
+            assert os.waitpid(pid, 0) == (pid, 0)
+            if not receiving:
+                data = os.read(rx, 64)
+            assert data == b"x", (mode, receiving, step, data)
+            assert os.read(rx, 1) == b""
+            os.close(rx)
+"""
+
+
+GROUP_TARGETS = r"""
+import ctypes as c, errno, os, signal
+lib = c.CDLL(None, use_errno=True)
+caller, uid = os.getpid(), os.getuid()
+current = os.getpgrp()
+assert current > 0
+signals = (signal.SIGUSR1, signal.SIGUSR2)
+signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+
+
+def member(group, expected):
+    read, send = os.pipe()
+    pid = os.fork()
+    if not pid:
+        if group is not None:
+            os.setpgid(0, group)
+        os.write(send, b"r")
+        for sig in expected:
+            info = signal.sigtimedwait(signals, 3)
+            assert info and (info.si_signo, info.si_pid, info.si_uid) == (sig, caller, uid), info
+            os.write(send, b"s")
+        os._exit(0)
+    os.close(send)
+    assert os.read(read, 1) == b"r"
+    return pid, read
+
+
+def absent(group):
+    assert group > 1 and group != current
+    for signo in (0, 65):
+        assert lib.syscall(62, -group, signo) == -1 and c.get_errno() == errno.ESRCH
+
+
+lead, first = member(0, signals[:1])
+peer, second = member(lead, signals)
+other, third = member(None, signals[1:])
+absent(peer)
+absent(other)
+os.kill(-lead, signals[0])
+assert os.read(first, 1) == os.read(second, 1) == b"s"
+assert os.waitpid(lead, 0) == (lead, 0)
+# The original leader has disappeared, but its group still exists.
+os.kill(-lead, 0)
+os.kill(-lead, signals[1])
+assert os.read(second, 1) == b"s"
+assert os.waitpid(peer, 0) == (peer, 0)
+absent(lead)
+os.setpgid(other, 0)
+os.kill(-other, signals[1])
+assert os.read(third, 1) == b"s"
+assert os.waitpid(other, 0) == (other, 0)
+absent(other)
+assert not signal.sigpending().intersection(signals)
+"""
+
+
 THREAD_POOL = r"""
 import ctypes as c, errno, os, signal, sys, threading, time
 lib = c.CDLL(None, use_errno=True)
@@ -254,7 +409,10 @@ def expect_gone(tid):
 def wave(base):
     gate = threading.Event()
     done = []
+    registered = threading.Barrier(7)
     def receive(slot):
+        assert lib.syscall(186) == threading.get_native_id()
+        registered.wait(3)
         assert gate.wait(3)
         bits = c.c_ulong(1 << (sig - 1))
         info = (c.c_int * 32)()
@@ -267,8 +425,7 @@ def wave(base):
     for worker in pool:
         worker.start()
     tids = [worker.native_id for worker in pool]
-    for tid in tids:
-        assert lib.syscall(234, pid, tid, 0) == 0
+    registered.wait(3)
     def send(seq):
         assert os.getpid() == pid
         for slot, tid in enumerate(tids):
@@ -277,7 +434,10 @@ def wave(base):
             expect_error(errno.EPERM, 297, pid, tid, sig, info)
             info[2] = -1
             assert lib.syscall(297, pid, tid, sig, info) == 0
+    # The first valid send carries a queued payload, without a signal-zero warmup.
     send(0)
+    for tid in tids:
+        assert lib.syscall(234, pid, tid, 0) == 0
     sibling = threading.Thread(target=send, args=(1,))
     sibling.start()
     sibling.join()

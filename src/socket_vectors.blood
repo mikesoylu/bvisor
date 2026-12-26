@@ -1,0 +1,161 @@
+namespace bvisor
+
+// A blocking call must already be ready on this open description.
+// Leave timeout, signal and restart handling in the original task if
+// the queue is empty, below SO_RCVLOWAT or under backpressure.
+fn ip_vector_ready(fd: i32, nr: u32) -> bool needs { Linux } fails { std.os.Errno } {
+    let interest = if nr == 1 || nr == 20 { 4u64 } else { 1u64 }
+    let row = [fd.to_u64() | (interest << 32)]
+    Linux.poll(mut row, 1, 0)? == 1 && (row[0] >> 48) == interest
+}
+
+// Input vectors are copied while the caller is alone in its
+// address space. Only consume bytes after all output ranges and the
+// open description are verified. A competing reader can still win
+// after polling. A successful receive is final, even on a short copy.
+fn read_ip_vector(fd: i32, r: Request, t: AioTransfer, blocking: bool, tasks: Vec<Task>,
+    mut window: InitMemory) -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    // The receive consumes the pinned queue. A cancellation must
+    // never cause the caller to retry it after that point.
+    if !r.at_transfer_stop() { return .None }
+    let pins = SubmissionPins { access: output_access(tasks, r) }
+    defer release_pins(pins)
+    if !sequential_outputs(r, t, mut pins, mut window, tasks[0].notify == r.file_listener()) { return .None }
+    if pins.access.use_vm && t.buffers.len() == 1 {
+        return leader_ip_read(mut pins, fd, r, t, blocking)?
+    }
+    let data = std.bytes.Bytes.zeroed(t.size)
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let n = try { Linux.recv(fd, mut data.slice_mut(0, t.size), 0x40)?.to_u64() } catch {
+        // Another reader may win the race after the readiness check.
+        // Never resume the native operation after consuming bytes.
+        std.os.Errno { code: 11 } if blocking => return .None,
+        _ => ?,
+    }
+    if n > t.size { fail std.os.Errno { code: 5 } }
+    let amount = copy_read(mut pins, r, data.view_range(0, n), position_outputs(t.buffers))?
+    .Some(amount)
+}
+
+// Private TCP uses a Unix byte queue. Its POLLIN can precede the
+// requested TCP low water mark. A blocking read in that case keeps
+// Linux's deadline, signal and prefix semantics in the calling task.
+fn LoopStreams.read_vector(mut t: LoopStreams, fd: i32, r: Request, request: FileOperation,
+    tasks: Vec<Task>, mut window: InitMemory) -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    if !request.current || request.count == 0 { return .None }
+    if r.nr == 0 {
+        if request.op != 0 || request.count > AIO_TRANSFER { return .None }
+    } else if r.nr != 19 || request.op != 7 || request.count > FILE_IOV_MAX { return .None }
+    let flags = Linux.fcntl(fd, 3, 0)?
+    if (flags & O_PATH) != 0 { return .None }
+    let blocking = (flags & 0x800) == 0
+    if blocking && ((t.thresholds && socket_scalar(fd, 18)? > 1) || !ip_vector_ready(fd, r.nr)?) { return .None }
+    let input = synchronous_transfer(r, request, false) ?? { return .None }
+    if input.size == 0 { return .None }
+    let amount = read_ip_vector(fd, r, input, blocking, tasks, mut window)? ?? { return .None }
+    if r.nr == 0 { t.scalar_reads = t.scalar_reads + 1 }
+    else { t.vector_reads = t.vector_reads + 1 }
+    .Some(amount)
+}
+
+// Complete eligible byte writes using one bounded private snapshot.
+// A short or faulty snapshot leaves the queue untouched and keeps
+// Linux's native first-fault and SIGPIPE ordering in the calling task.
+priv fn write_ip_vector(fd: i32, r: Request, request: FileOperation)
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    if !r.at_transfer_stop() || !request.current { return .None }
+    if r.nr == 1 {
+        if request.op != 1 || request.count > AIO_TRANSFER { return .None }
+    } else if r.nr != 20 || request.op != 8 || request.count > FILE_IOV_MAX { return .None }
+    let t = synchronous_transfer(r, request, false) ?? { return .None }
+    if !t.write || t.size == 0 { return .None }
+    let buffer = file_write_snapshot(r, t) ?? { return .None }
+    defer Linux.free(buffer)
+    let io = iov(buffer, t.size)?
+    defer Linux.free(io)
+    let hdr: [u64; 7] = [0, 0, io, 1, 0, 0, 0]
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let n = try { Linux.sendmsg(fd, hdr, 0x4040)?.to_u64() } catch {
+        // No prefix was accepted. Let the caller block or receive
+        // SIGPIPE with its own mask and signal disposition.
+        std.os.Errno { code: 11 } | std.os.Errno { code: 32 } => return .None,
+        _ => ?,
+    }
+    if n > t.size { fail std.os.Errno { code: 5 } }
+    .Some(n)
+}
+
+// A low-numbered alias can be replaced by an unrelated socket.
+// Resolve it with the original file-table pin, not the remembered fd.
+fn local_vector(mut d: UdpDomain, fd: i32, r: Request, request: FileOperation, tasks: Vec<Task>,
+    mut window: InitMemory) -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    if !r.at_transfer_stop() || !d.isolated() || !request.current { return .None }
+    let cookie = route_cookie(fd) ?? { return .None }
+    let i = d.tcp.by_cookie.lookup(cookie) ?? { return .None }
+    if !d.tcp.sockets[i].ip.connected { return .None }
+    if r.nr == 1 || r.nr == 20 {
+        let n = write_ip_vector(fd, r, request)? ?? { return .None }
+        d.stream_sent(i, n)
+        if r.nr == 20 { d.tcp.vector_writes = d.tcp.vector_writes + 1 }
+        else { d.tcp.scalar_writes = d.tcp.scalar_writes + 1 }
+        return .Some(n)
+    }
+    d.tcp.read_vector(fd, r, request, tasks, mut window)?
+}
+
+// After the VMA check, one contiguous destination in a pinned
+// leader can receive directly from private storage. Split the output
+// at page boundaries so a short write never replays a copied prefix.
+priv fn ip_read_targets(start: u64, size: u64) -> ReadDestinations fails { std.os.Errno } {
+    if start == 0 || start >= 0x8000000000000000 || size == 0 || size > AIO_TRANSFER ||
+        size > 0x8000000000000000 - start { fail std.os.Errno { code: 14 } }
+    let out = ReadDestinations { remote: Vec.with_capacity<u64>(2 * (1 + ((start & 4095) + size - 1) / 4096)) }
+    while out.total < size {
+        let address = start + out.total
+        let n = std.num.min(size - out.total, 4096 - (address & 4095))
+        if !out.add(AioSlice { address, size: n }) { fail std.os.Errno { code: 14 } }
+    }
+    out
+}
+
+// MSG_DONTWAIT and a private iovec only. No control data or peer
+// address can be copied out. Keep the payload until copyout finishes,
+// even if a host restriction requires the checked procfs path.
+priv fn leader_ip_read(mut pins: SubmissionPins, fd: i32, r: Request, t: AioTransfer, blocking: bool)
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    if t.size == 0 || t.size > AIO_TRANSFER || t.buffers.len() != 1 ||
+        t.buffers[0].size != t.size || !pins.access.use_vm { return .None }
+    let scratch = checked_alloc(t.size + 16)?
+    defer Linux.free(scratch)
+    let _ = Linux.put_words(scratch, [scratch + 16, t.size], 16)
+    let _ = Linux.fill(scratch + 16, 0, t.size)
+    let hdr: [u64; 7] = [0, 0, scratch, 1, 0, 0, 0]
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let n = try { Linux.recvmsg(fd, mut hdr, 64)?.to_u64() } catch {
+        std.os.Errno { code: 11 } if blocking => return .None,
+        _ => ?,
+    }
+    if n == 0 { return .Some(0) }
+    if n > t.size { fail std.os.Errno { code: 5 } }
+    let dest = ip_read_targets(t.buffers[0].address, n)?
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let moved = Linux.write_init(r.tid.to_i32(), [scratch + 16, n], 1, dest.remote, dest.remote.len() / 2, 0) ?? 0
+    if moved > 0 {
+        if moved.to_u64() > n { fail std.os.Errno { code: 5 } }
+        return .Some(moved.to_u64())
+    }
+    let copy = std.bytes.Bytes.zeroed(n)
+    let _ = Linux.get(mut copy.slice_mut(0, n), scratch + 16, n)
+    .Some(copy_read(mut pins, r, copy, position_outputs(t.buffers))?)
+}
+
+test "an unaligned full IP read uses at most seventeen output pages" {
+    let pages = ip_read_targets(8191, AIO_TRANSFER)?
+    assert pages.total == AIO_TRANSFER && pages.remote.len() == 34
+    assert pages.remote[0] == 8191 && pages.remote[1] == 1 && pages.remote[33] == 4095
+    let one = ip_read_targets(8192, 6)?
+    assert one.total == 6 && one.remote.len() == 2 && one.remote[1] == 6
+    for (address, size) in [(0u64, 1u64), (8192, 0), (4096, 65537), (0x7fffffffffffffff, 2)] {
+        assert (try ip_read_targets(address, size)).is_err()
+    }
+}

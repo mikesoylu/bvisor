@@ -35,6 +35,8 @@ struct TaskIdentities {
     signal_routes: Map<u64, SignalPeer> = Map.new<u64, SignalPeer>()
     reaps: Map<i32, ReapAttempt> = Map.new<i32, ReapAttempt>()
     waits: Map<i32, SignalWait> = Map.new<i32, SignalWait>()
+    reapers: Map<i32, ReaperSetting> = Map.new<i32, ReaperSetting>()
+    parents: Map<i32, ParentChange> = Map.new<i32, ParentChange>()
     listening: Map<i32, u32> = Map.new<i32, u32>()
     exits: Map<i32, ChildExit> = Map.new<i32, ChildExit>()
     timers: TaskTimers = TaskTimers {}
@@ -214,7 +216,7 @@ fn application_task_request(mut table: TaskIdentities, mut completed: u64, r: Re
             } else {
                 let ids = task_numbers(tid)?
                 if !r.complete((if r.nr == 39 { ids.pid } else { ids.tid }).to_u64(), 0) { return true }
-                table.members.insert(tid, ids)
+                table.bind_numbers(tid, ids)
             }
         } else if r.nr == 110 {
             if !table.answer_parent(r)? { return true }
@@ -262,13 +264,14 @@ priv fn job_query(mut table: TaskIdentities, r: Request) -> Option<u64> needs { 
     .Some(if r.nr == 124 { job.sid } else { job.pgid })
 }
 
-priv fn application_target(mut table: TaskIdentities, r: Request, docker: bool, only_init: bool)
+priv fn application_target(mut table: TaskIdentities, d: TaskCredentials, calls: Map<i32, PendingTranslation>,
+    r: Request, docker: bool, only_init: bool)
     needs { Linux } fails { std.os.Errno } {
     let tid = r.tid.to_i32()
     let nr = r.nr
     let a = (r.a & 0xffffffff).to_u32()
     let b = (r.b & 0xffffffff).to_u32()
-    if nr == 424 { signal_handle(r, docker)?; return }
+    if nr == 424 { signal_handle(table, d, calls, r, docker)?; return }
     let pair = nr == 234 || nr == 297
     let sig = if pair { (r.c & 0xffffffff).to_u32() } else { b }
     let self_only = (nr == 129 || nr == 297) && queued_sender_only(tid, if pair { r.d } else { r.c }, .None)?
@@ -276,10 +279,7 @@ priv fn application_target(mut table: TaskIdentities, r: Request, docker: bool, 
         if a == 0 || a > 0x7fffffff || (pair && (b == 0 || b > 0x7fffffff)) { fail std.os.Errno { code: 22 } }
     }
     if nr == 62 && (a == 0 || a > 0x7fffffff) {
-        let job = if a == 0 || (only_init && a != 0xffffffff) {
-            table.pgid(tid)
-        } else { Option<u64>.None }
-        signal_group(a, sig, job, only_init)?
+        application_group_signal(table, tid, a, sig, only_init)?
         return
     }
     let target = if pair { b } else { a }
@@ -302,7 +302,7 @@ priv fn application_target(mut table: TaskIdentities, r: Request, docker: bool, 
     let host = task_target(ns, target)?
     if pair && (Linux.ioctl_arg(ns, 0x8004b709, host) ?? 0) != a.to_i32() { fail std.os.Errno { code: 3 } }
     if sig > 64 { fail std.os.Errno { code: 22 } }
-    if docker { signal_permission(tid, host, sig)? }
+    if docker { checked_signal(table, d, calls, tid, host, sig)? }
     if pair { table.note_peer(tid, a, target, host) }
 }
 
@@ -310,8 +310,8 @@ priv fn application_target(mut table: TaskIdentities, r: Request, docker: bool, 
 // tgkill requires a matching thread group. The final delivery remains
 // in the calling thread to preserve its real credentials, LSM checks,
 // si_pid, masks, PID 1 rules and queued signal payloads.
-fn application_task_stop(mut table: TaskIdentities, only_init: bool, mut k: Kernel,
-    tid: i32, info: [u64], mut regs: std.bytes.Bytes)
+fn application_task_stop(mut table: TaskIdentities, d: TaskCredentials, calls: Map<i32, PendingTranslation>,
+    only_init: bool, tasks: Vec<Task>, mut k: Kernel, tid: i32, info: [u64], mut regs: std.bytes.Bytes)
     needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
     let nr = info[3].to_u32()
     let r = Request { fd: -1, id: 0, tid: tid.to_u32(), nr, a: info[4], b: info[5], c: info[6], d: info[7],
@@ -356,12 +356,19 @@ fn application_task_stop(mut table: TaskIdentities, only_init: bool, mut k: Kern
         else if nr == 148 {
             if !application_quantum(table, r)? { return }
         }
+        else if nr == 157 && a == 1 {
+            if !table.parent_control(tasks, r)? { return }
+        }
+        else if nr == 157 && a == 36 { table.begin_reaper(tid, r.b != 0); return }
         else if nr == 157 { answer = application_control(table, k, r)? ?? { return } }
         else if nr == 158 { application_tls_base(r, regs)? }
         else if nr == 203 || nr == 204 { answer = application_affinity(table, k.cpu, r)? ?? { return } }
         else if nr == 224 {
             let timer = timer_query(table, r)? ?? { return }
-            stopped_output(tid, r.b, timer_status(timer, k.offsets)?)?
+            let previous = timer.arm.value
+            let status = timer_status(mut timer, k.offsets)?
+            table.sampled_timer(tid, previous, timer)
+            stopped_output(tid, r.b, status)?
         }
         else if nr == 226 { retire_posix(mut table, r)?; return }
         else if nr == 228 || nr == 229 || nr == 230 {
@@ -378,7 +385,7 @@ fn application_task_stop(mut table: TaskIdentities, only_init: bool, mut k: Kern
             answer = application_transfer(table, r, info[9])? ?? { return }
         }
         else {
-            application_target(mut table, r, k.docker, only_init)?
+            application_target(mut table, d, calls, r, k.docker, only_init)?
             return
         }
     } catch { std.os.Errno { code } => {

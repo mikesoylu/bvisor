@@ -110,7 +110,11 @@ priv fn backing_timer(tid: i32, id: u64) -> TaskTimer needs { Linux } {
     entry ?? TaskTimer { id, kind: .Deleted }
 }
 
-priv fn time_left(arm: TimerArm, clock: u32, offsets: RingOffsets, now: u64) -> u64 {
+// Silent periodic timers advance to the next expiry only when Linux
+// would sample the remaining time. Keep that expiry in the original
+// clock domain. Disarming later clears the interval while the last
+// sampled deadline continues counting down, without any callback.
+priv fn time_left(mut arm: TimerArm, clock: u32, offsets: RingOffsets, now: u64) -> u64 {
     if arm.value == 0 { return 0 }
     let start = if clock == 7 { arm.boot } else { arm.mono }
     let deadline = if !arm.absolute { std.num.min(RING_MAX_NS, start + arm.value) }
@@ -118,7 +122,12 @@ priv fn time_left(arm: TimerArm, clock: u32, offsets: RingOffsets, now: u64) -> 
         else { offsets.host(clock, arm.value) }
     if now < deadline { return deadline - now }
     if arm.period == 0 { return 0 }
-    arm.period - ((now - deadline) % arm.period)
+    let remaining = arm.period - ((now - deadline) % arm.period)
+    let next = std.num.min(RING_MAX_NS, now + remaining)
+    arm.value = if !arm.absolute { next - start }
+        else if clock == 11 { next }
+        else { guest_timer_clock(clock.to_i32(), next, offsets) ?? RING_MAX_NS }
+    next - now
 }
 
 // CLOCK_TAI is a fixed clock already permitted for ordinary timer
@@ -131,11 +140,11 @@ priv fn posix_clock_now(clock: u32) -> u64 needs { Linux } fails { std.os.Errno 
     timer_ns(stamp[0], stamp[1]) ?? RING_MAX_NS
 }
 
-priv fn timer_status(timer: TaskTimer, offsets: RingOffsets) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+fn timer_status(mut timer: TaskTimer, offsets: RingOffsets) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
     let spec = std.bytes.Bytes.zeroed(32)
     if timer.arm.value == 0 { return spec }
     let clock = ring_clock(timer.clock, timer.arm.absolute)
-    let remaining = time_left(timer.arm, clock, offsets, posix_clock_now(clock)?)
+    let remaining = time_left(mut timer.arm, clock, offsets, posix_clock_now(clock)?)
     spec.put_u64_le(0, timer.arm.period / 1000000000)
     spec.put_u64_le(8, timer.arm.period % 1000000000)
     spec.put_u64_le(16, remaining / 1000000000)
@@ -198,9 +207,10 @@ fn application_posix(mut table: TaskIdentities, mut k: Kernel, r: Request) -> bo
         // Snapshot the input before copying the old value, since both
         // pointers may alias. Linux installs the new setting even if
         // copying the old one subsequently returns EFAULT.
-        let code = if r.d == 0 { 0u32 } else { r.copy_out(r.d, timer_status(timer, k.offsets)?) }
+        let code = if r.d == 0 { 0u32 } else { r.copy_out(r.d, timer_status(mut timer, k.offsets)?) }
         if !r.complete(0, code) { return true }
-        timer.arm = arm
+        if arm.value == 0 { timer.arm.period = 0 }
+        else { timer.arm = arm }
         table.timers.put(group, timer)
         if code == 0 { k.task_completions = k.task_completions + 1 }
     } catch { std.os.Errno { code } => r.respond(0, code.to_u32()) }
@@ -222,13 +232,26 @@ fn timer_query(table: TaskIdentities, r: Request) -> Option<TaskTimer>
     .Some(timer)
 }
 
-fn serve_timer_query(table: TaskIdentities, mut k: Kernel, mut window: InitMemory, tasks: Vec<Task>, r: Request)
+// Reading a silent periodic timer can advance its deadline even
+// when copying the result faults. Keep the update only for a stopped
+// thread or an accepted notification. No other clock read mutates
+// the table, including timer_getoverrun.
+fn TaskIdentities.sampled_timer(mut table: TaskIdentities, tid: i32, previous: u64, timer: TaskTimer) {
+    if previous == timer.arm.value || !(timer.kind is .Silent) { return }
+    let owner = timer_owner(table, tid) ?? { return }
+    table.timers.put(owner, timer)
+}
+
+fn serve_timer_query(mut table: TaskIdentities, mut k: Kernel, mut window: InitMemory, tasks: Vec<Task>, r: Request)
     needs { Linux } {
     if !r.valid() { return }
     try {
         let timer = timer_query(table, r)? ?? { r.direct(); return }
-        let code = if r.nr == 224 { window.output(tasks, r, r.b, timer_status(timer, k.offsets)?) } else { 0u32 }
-        if r.complete(0, code) && code == 0 { k.task_completions = k.task_completions + 1 }
+        let previous = timer.arm.value
+        let code = if r.nr == 224 { window.output(tasks, r, r.b, timer_status(mut timer, k.offsets)?) } else { 0u32 }
+        if !r.complete(0, code) { return }
+        table.sampled_timer(r.tid.to_i32(), previous, timer)
+        if code == 0 { k.task_completions = k.task_completions + 1 }
     } catch { std.os.Errno { code } => r.respond(0, code.to_u32()) }
 }
 
@@ -262,16 +285,17 @@ test "timer metadata distinguishes silent clocks and unsupported records" {
 test "silent timer deadlines preserve absolute phase and relative clock choice" {
     let arm = TimerArm { value: 100, mono: 13, boot: 35 }
     let offsets = RingOffsets { boot: TimeOffset { nanosecs: 5 } }
-    assert time_left(arm, 1, offsets, 110) == 3
-    assert time_left(arm, 7, offsets, 110) == 25
-    assert time_left(arm, 1, offsets, 113) == 0
+    assert time_left(mut arm, 1, offsets, 110) == 3
+    assert time_left(mut arm, 7, offsets, 110) == 25
+    assert time_left(mut arm, 1, offsets, 113) == 0
     arm.absolute = true
     arm.period = 20
-    assert time_left(arm, 7, offsets, 95) == 20
-    assert time_left(arm, 7, offsets, 122) == 13
-    assert time_left(arm, 0, offsets, 122) == 18
-    assert time_left(arm, 11, RingOffsets { mono: TimeOffset { secs: 10 } }, 122) == 18
-    assert time_left(TimerArm {}, 1, offsets, 13) == 0
+    assert time_left(mut arm, 7, offsets, 95) == 20
+    assert time_left(mut arm, 7, offsets, 122) == 13
+    assert time_left(mut arm, 0, offsets, 122) == 18
+    assert time_left(mut arm, 11, RingOffsets { mono: TimeOffset { secs: 10 } }, 122) == 18
+    let empty = TimerArm {}
+    assert time_left(mut empty, 1, offsets, 13) == 0
 }
 
 test "timer ownership follows thread group generations and ends at exec" {
@@ -371,4 +395,22 @@ test "replayed timer queries require a matching arm and known expiration behavio
         let native = table.timers.get(group, id) ?? { assert false; return }
         assert native.kind is .Native
     }
+}
+
+test "silent disarm retains only the last sampled expiry" {
+    let relative = TimerArm { value: 25, mono: 10, period: 7 }
+    assert time_left(mut relative, 1, RingOffsets {}, 42) == 7
+    assert relative.value == 39
+    relative.period = 0
+    assert time_left(mut relative, 1, RingOffsets {}, 43) == 6
+    assert time_left(mut relative, 1, RingOffsets {}, 49) == 0
+    let offsets = RingOffsets { boot: TimeOffset { secs: -1, nanosecs: 999999993 } }
+    let shifted = TimerArm { absolute: true, value: 100, period: 10 }
+    assert time_left(mut shifted, 7, offsets, 122) == 5
+    assert shifted.value == 120
+    shifted.period = 0
+    assert time_left(mut shifted, 7, offsets, 125) == 2
+    let far = TimerArm { absolute: true, value: 1, period: RING_MAX_NS }
+    assert time_left(mut far, 0, RingOffsets {}, 10) == RING_MAX_NS - 10
+    assert far.value == RING_MAX_NS
 }

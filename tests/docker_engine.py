@@ -286,6 +286,7 @@ CHECKS = r"""
     fi
     guest /bin/credentials
     timeout 45 docker run --rm --network=none --user 123:456 local/busybox:demo /bin/credentials identity
+    timeout 45 docker run --rm --network=none --cap-drop=ALL local/busybox:demo /bin/credentials empty-capabilities
     guest /bin/credentials notify
     guest /bin/credentials metadata
     # The permission checks alone would also pass on a native fallback.
@@ -350,9 +351,13 @@ CHECKS = r"""
             # IPv4 alone exercises eight reads and five writes per identity.
             # Even an IPv6-enabled namespace cannot hit these minima using
             # only nonblocking operations.
-            /^bvisor_bridge_vector_reads_total[{]/ && $NF >= 13 { reads=1 }
-            /^bvisor_bridge_vector_writes_total[{]/ && $NF >= 9 { writes=1 }
-            END { exit !(adopted && queries && connected && reads && writes) }
+            /^bvisor_bridge_vector_reads_total[{]/ && $NF >= 27 { reads=1 }
+            /^bvisor_bridge_vector_writes_total[{]/ && $NF >= 17 { writes=1 }
+            /^bvisor_bridge_unread_total[{]/ && $NF >= 12 { unread=1 }
+            # Three of the five UDP writes exceed the filesystem worker limit.
+            /^bvisor_bridge_scalar_reads_total[{]/ && $NF >= 16 { scalar_in=1 }
+            /^bvisor_bridge_scalar_writes_total[{]/ && $NF >= 10 { scalar_out=1 }
+            END { exit !(adopted && queries && connected && reads && writes && unread && scalar_in && scalar_out) }
         ' /tmp/net-metrics || { cat /tmp/net-metrics; exit 1; }
         docker rm -f "$net_task"
         echo "Docker IP identity changes passed"

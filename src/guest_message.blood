@@ -7,14 +7,18 @@ const MESSAGE_PAYLOAD: u64 = 131088
 const MESSAGE_PACKET: u64 = 131161
 const MESSAGE_GRANTS: u64 = 16
 
-priv fn message_file(d: GuestFuse, fd: i32) -> bool needs { Linux } fails { std.os.Errno } {
-    let info = stat_words(fd)?
+fn stable_message_file(info: [u64]) -> bool {
     let kind = info[3] & 0xf000
     // JuiceFS sends /dev/null as a placeholder before the first mount.
-    if kind == 0x8000 || kind == 0x1000 || standard_device(info, 0) { return true }
+    kind == 0x8000 || kind == 0x1000 || standard_device(info, 0)
+}
+
+priv fn message_file(d: GuestFuse, fd: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    let info = stat_words(fd)?
+    if stable_message_file(info) { return true }
     // The virtual device and compatibility handles are terminal
     // endpoints. Their opposite ends belong only to the runtime.
-    if kind != 0xc000 || !d.enabled { return false }
+    if (info[3] & 0xf000) != 0xc000 || !d.enabled { return false }
     let cookie = route_cookie(fd)?
     if cookie == 0 { return false }
     // A mount helper can return the disconnected device at teardown.
@@ -60,17 +64,17 @@ fn message_control(data: [u8], family: u32) -> (u8, u64) fails { std.os.Errno } 
     fail std.os.Errno { code: 1 }
 }
 
-priv fn snapshot_message(d: GuestFuse, r: Request, writer: MessageWriter, mut fds: Vec<i32>)
+priv fn snapshot_message(d: GuestFuse, r: Request, mut writer: MessageWriter, mut fds: Vec<i32>)
     -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
     let family = writer.family
-    let io = snapshot_io(r, r.flags6.to_u64())?
+    let io = snapshot_vectors(r, r.flags6.to_u64(), if family == 1 { FILE_IOV_MAX } else { ip_iov_limit(family) })?
     if (io.flags & 0xffffbfbf) != 0 { fail std.os.Errno { code: 95 } }
     if writer.unix >= 0 {
         if io.name != 0 || io.capacity != 0 { fail std.os.Errno { code: 95 } }
         if io.control_size != 0 || io.control != 0 { fail std.os.Errno { code: 1 } }
         let packet = std.bytes.Bytes.zeroed(5)
         packet.set(0, UNIX_MESSAGE)
-        packet.push_bytes(ip_payload(r, io.buffers, UNIX_PACKET - 5, false)?)
+        unix_payload(r, io, fds[0], mut writer, mut packet)?
         return packet
     }
     if writer.datagram >= 0 && gather_named_datagram(r, io)? is .Some(g) {
@@ -105,6 +109,10 @@ priv fn snapshot_message(d: GuestFuse, r: Request, writer: MessageWriter, mut fd
             packet.push_bytes(data.view_range(16, n))
         }
     }
+    if family == 1 {
+        unix_payload(r, io, fds[0], mut writer, mut packet)?
+        return packet
+    }
     if writer.datagram >= 0 && io.control_size == 0 {
         // Gather vectors with one bounded process_vm_readv. The full
         // datagram must fit and a short copy can never be transmitted.
@@ -112,10 +120,12 @@ priv fn snapshot_message(d: GuestFuse, r: Request, writer: MessageWriter, mut fd
         return packet
     }
     if writer.stream >= 0 && packet.len() == 5 && io.control_size == 0 {
-        // Reuse the actor's existing per-call bound. A larger message
-        // still fits the original bounded completion protocol.
-        let data = ip_payload(r, io.buffers, MESSAGE_PAYLOAD, false)?
-        if data.len() <= 65535 { packet.set(0, BRIDGE_STREAM) }
+        // The connected sender sees one immutable stream prefix.
+        // A full actor write can still end in the middle of an
+        // iovec. Stop this batch without touching the next header.
+        let data = ip_payload(r, io.buffers, 65535, true)?
+        writer.partial = data.len() == 65535 && stream_remaining(io, data.len())
+        packet.set(0, BRIDGE_STREAM)
         packet.push_bytes(data)
         return packet
     }
@@ -131,6 +141,7 @@ priv fn snapshot_message(d: GuestFuse, r: Request, writer: MessageWriter, mut fd
 
 struct MessageWriter {
     blocked: Option<std.bytes.Bytes> = .None
+    grants: Vec<i32> = []
     completion: i32
     family: u32
     datagram: i32 = -1
@@ -173,8 +184,8 @@ fn MessageWriter.exchange(mut w: MessageWriter, packet: std.bytes.Bytes, fds: Ve
 priv fn send_snapshot(d: GuestFuse, mut writer: MessageWriter, fd: i32, r: Request, mut contents: QueueStore)
     -> u64 needs { Linux } fails { std.os.Errno } {
     let fds: Vec<i32> = [fd]
-    defer { for i in 1..fds.len() { close(fds[i]) } }
-    let packet = snapshot_message(d, r, writer, mut fds)?
+    defer { if fds.len() > 1 { for i in 1..fds.len() { close(fds[i]) } } }
+    let packet = snapshot_message(d, r, mut writer, mut fds)?
     // Retire exactly the pinned queue in each outbound SCM_RIGHTS
     // record before the worker can publish it. The backing retains
     // every message, including if the send result is indeterminate.
@@ -186,6 +197,17 @@ priv fn send_snapshot(d: GuestFuse, mut writer: MessageWriter, fd: i32, r: Reque
     }
     if !r.valid() { fail std.os.Errno { code: 2 } }
     let code = writer.exchange(packet, fds)?.to_u64()
+    if code == 0xfffffff5 && writer.family == 1 && r.nr == 46 && (r.c & 64) == 0 &&
+        unix_wait_packet(packet, fds.len() - 1) {
+        // The original numbers are no longer authoritative. Move the
+        // validated pins to the writer until it parks or returns.
+        if fds.len() > 1 {
+            for i in 1..fds.len() { writer.grants.push(fds[i]) }
+            fds.clear()
+        }
+        writer.blocked = .Some(move packet)
+        fail std.os.Errno { code: 11 }
+    }
     if code == 0xfffffff5 && writer.stream >= 0 && packet.byte(0) == BRIDGE_STREAM &&
         packet.len() > 5 && (r.c & 64) == 0 {
         writer.blocked = .Some(move packet)
@@ -196,25 +218,22 @@ priv fn send_snapshot(d: GuestFuse, mut writer: MessageWriter, fd: i32, r: Reque
     // captured address and control lengths for either worker.
     let header = 5 + packet.byte(1).to_u64() + packet.byte(3).to_u64()
     if header > packet.len() || code > packet.len() - header { fail std.os.Errno { code: 5 } }
-    writer.partial = code < packet.len() - header
+    writer.partial = writer.partial || code < packet.len() - header
     code
 }
 
 fn send_messages(d: GuestFuse, mut writer: MessageWriter, fd: i32, cookie: u64, r: Request, mut contents: QueueStore,
-    mut sender: DockerAddresses, access: InlineAccess)
+    mut sender: DockerAddresses, access: InlineAccess, mut tracer: CloneTracer, fixed: Option<FixedUnixSender>)
     -> u64 needs { Linux } fails { std.os.Errno } {
     let family = writer.family
     if family == 1 {
         // Unix receivers can request credentials. Never substitute a
         // different UID or GID, including after Docker changes user.
-        let actor = fuse_actor_from(guest_credential_status(r.tid)) ?? { fail std.os.Errno { code: 1 } }
         if !private_socket_namespace(fd)? { fail std.os.Errno { code: 1 } }
         if cookie == 0 || cookie == d.cookie || cookie == d.detached || fuse_file_index(d, cookie).is_some() {
             fail std.os.Errno { code: 1 }
         }
-        if actor.uid != Linux.uid() || actor.gid != Linux.gid() {
-            writer.unix = sender.unix_writer(r, fd, actor)?
-        }
+        writer.unix = sender.unix_writer(r, fd, mut tracer, fixed)?
     } else if family != 2 && family != 10 { fail std.os.Errno { code: 97 } }
     if r.nr == 44 && r.c > AIO_TRANSFER { fail std.os.Errno { code: 90 } }
     if r.nr == 44 || r.nr == 46 { return send_snapshot(d, mut writer, fd, r, mut contents)? }

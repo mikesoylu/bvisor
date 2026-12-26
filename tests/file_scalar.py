@@ -6,8 +6,11 @@ import mmap
 import os
 import resource
 import socket
+import sys
 
-slot = 520 if resource.getrlimit(resource.RLIMIT_NOFILE)[0] > 520 else 20
+slot = 20
+if "low" not in sys.argv[1:] and resource.getrlimit(resource.RLIMIT_NOFILE)[0] > 520:
+    slot = 520
 lib = ctypes.CDLL(None, use_errno=True)
 lib.syscall.restype = ctypes.c_long
 for fd in (os.memfd_create("offsets", os.MFD_ALLOW_SEALING),
