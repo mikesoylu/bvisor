@@ -47,7 +47,7 @@ runb run --bundle ./my-oci-bundle demo
 
 ## Run Docker inside bVisor
 
-[Boot systemd and Docker](SYSTEM_CONTAINERS.md) as a regular user with a dedicated Linux rootfs and subordinate IDs. Each nested Docker workload gets its own [namespaces](SECURITY.md#rootless-system-containers).
+[Boot systemd and Docker](SYSTEM_CONTAINERS.md) as a regular user with a dedicated Linux rootfs and subordinate IDs. Each nested Docker workload gets its own [namespaces and resource limits](SECURITY.md#rootless-system-containers). Keep control of the Docker API and give each tenant separate storage.
 
 ## Use with Docker
 

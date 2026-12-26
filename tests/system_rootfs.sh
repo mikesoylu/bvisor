@@ -24,6 +24,6 @@ docker export "$id" |
     unshare --map-root-user --map-auto --mount --fork tar --numeric-owner -xpf - -C "$root"
 
 # The sandbox relay handles outbound connections without netfilter.
-printf '%s\n' '{"iptables":false,"ip6tables":false,"storage-driver":"overlay2"}' > "$root/etc/docker/daemon.json"
+printf '%s\n' '{"iptables":false,"ip6tables":false,"storage-driver":"overlay2","log-driver":"json-file","log-opts":{"max-size":"4m","max-file":"2"}}' > "$root/etc/docker/daemon.json"
 # Never copy the host resolver or search domains into the image.
 printf '%s\n' 'nameserver 1.1.1.1' > "$root/etc/resolv.conf"

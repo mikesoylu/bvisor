@@ -181,6 +181,60 @@ def check_interactive_shell(guest, image):
     assert "/dev/pts/" in result and "jobs-ok" in result and "can't" not in result, result
 
 
+def check_admission(guest, leaf):
+    # Reserve half of each parent budget without actually consuming it.
+    # A second reservation must fail before its command can print.
+    memory = int((leaf / "memory.max").read_text()) // 8192 * 4096
+    tasks = int((leaf / "pids.max").read_text()) // 2
+    common = ("docker", "run", "--network=none")
+    limits = (f"--memory={memory}", f"--pids-limit={tasks}")
+    guest(*common, *limits, "-d", "--name", "holder", "local:probe", "/bin/busybox", "sleep", "60")
+    for option in limits:
+        try:
+            guest(*common, "--rm", option, "local:probe", "/bin/busybox", "echo", "started")
+        except subprocess.CalledProcessError as error:
+            assert error.returncode == 137 and "started" not in error.stdout, error
+        else:
+            raise AssertionError(f"oversubscribed {option}")
+        assert guest("docker", "exec", "holder", "/bin/busybox", "cat", "/proc/1/comm") == "busybox"
+    guest("docker", "rm", "-f", "holder")
+    assert guest(*common, "--rm", *limits, "local:probe", "/bin/busybox", "echo", "ok") == "ok"
+    print("Aggregate admission, live reservations and reuse after exit passed.")
+
+
+def check_concurrent_launch(guest):
+    # Race PID namespace allocation and OCI joins. Verify from inside
+    # each workload that the identical path resolves to its own data.
+    result = guest("sh", "-ec", """
+        pids=""
+        for n in 1 2 3; do
+            (
+                docker run --network none --hostname "peer$n" --name "peer$n" -d local:probe \
+                    /bin/sh -ec '/bin/busybox hostname >/owner; exec /bin/busybox sleep 60' >/dev/null
+                docker exec "peer$n" /bin/sh -ec '
+                    for i in 1 2 3 4 5; do test ! -s /owner || break; /bin/busybox sleep 0.1; done
+                    test "$(/bin/busybox cat /proc/1/root/owner)" = "$(/bin/busybox hostname)"
+                    test ! -e /proc/1/root/var/run/docker.sock
+                    /bin/busybox cat /proc/sys/kernel/random/boot_id'
+            ) >"/tmp/peer$n" &
+            pids="$pids $!"
+        done
+        for p in $pids; do wait "$p"; done
+        cat /tmp/peer[123]
+        docker rm -f peer1 peer2 peer3 >/dev/null
+    """).splitlines()
+    assert len(result) == len(set(result)) == 3 and all(len(row) == 36 for row in result), result
+    outer = guest("readlink", "/proc/self/ns/cgroup")
+    inner = guest("docker", "run", "--rm", "--cgroupns=host", "--network=none",
+                  "local:probe", "/bin/sh", "-ec", """
+        /bin/busybox grep -q ' /sys/fs/cgroup cgroup2 ro,' /proc/mounts
+        test "$(/bin/busybox cat /proc/self/cgroup)" = 0::/
+        /bin/busybox readlink /proc/self/ns/cgroup
+    """)
+    assert inner.startswith("cgroup:[") and inner != outer, (inner, outer)
+    print("Concurrent launches, private roots, simultaneous exec and cgroup isolation passed.")
+
+
 def check_workload_accounts(guest):
     # Linux must enforce the CPU, process and memory ceilings. Blood
     # answers sysinfo from the same leaf, even on a fresh docker exec.
@@ -1345,6 +1399,8 @@ def exercise(binary, rootfs, base, online):
                 /bin/busybox ip route | /bin/busybox grep -q "^default via "
             '
         """)
+        check_admission(guest, leaf)
+        check_concurrent_launch(guest)
         check_peer_networks(guest)
         check_nested_devices(guest)
         shell("""
@@ -1366,13 +1422,15 @@ def exercise(binary, rootfs, base, online):
             test "$(hostname)" = bvisor
             test "$(docker exec -u 123:456 worker /bin/busybox id -u)" = 123
             test "$(docker exec -u 123:456 worker /bin/busybox id -g)" = 456
-            docker run --rm -d --network none --cap-drop ALL --name dropped local:probe /bin/busybox sleep 90
+            docker run --rm -d --network none --cap-drop ALL --ipc=shareable --name dropped local:probe /bin/busybox sleep 90
         """)
         worker_ns = check_inner(group.parent, pid, guest, "worker", 0x405FB)
         dropped_ns = check_inner(group.parent, pid, guest, "dropped", 0)
         assert all(worker_ns[k] != dropped_ns[k] for k in worker_ns), (worker_ns, dropped_ns)
         check_interactive_shell(guest, "local:probe")
-        for option in ("--pid=host", "--pid=container:worker", "--uts=host", "--ipc=host", "--network=host"):
+        for option in ("--pid=host", "--pid=container:worker", "--uts=host", "--ipc=host",
+                       "--ipc=container:dropped", "--network=host", "--network=container:worker",
+                       "--cap-add=SYS_ADMIN", "--privileged"):
             failed = subprocess.run([*cmd, "exec", name, "docker", "run", "--rm", option,
                                      "local:probe", "/bin/busybox", "true"],
                                     stdin=subprocess.DEVNULL, capture_output=True, timeout=30)

@@ -31,8 +31,10 @@ unshare --map-root-user --map-auto --mount --fork \
 Configure Docker in the guest's `/etc/docker/daemon.json`. The builder already writes these settings.
 
 ```json
-{"iptables":false,"ip6tables":false,"storage-driver":"overlay2"}
+{"iptables":false,"ip6tables":false,"storage-driver":"overlay2","log-driver":"json-file","log-opts":{"max-size":"4m","max-file":"2"}}
 ```
+
+The fixture enables [Docker log rotation](https://docs.docker.com/engine/logging/drivers/json-file/) with two 4 MiB files per container. Logs are written by Docker and consume controller storage, even when a workload has a memory limit. Keep rotation enabled and restrict who can change the log driver or mount shared data.
 
 The generated spec gives `/var/lib/docker` a separate tmpfs for overlay2. Keep this mount when using overlay2. The guest root has a disposable memory layer. **Stopping the sandbox discards all changes**, including Docker images and named volumes. A Docker service restart within the same sandbox preserves that data.
 
@@ -57,7 +59,7 @@ Blood tracks up to 256 active or pending private networks. A new socket uses the
 
 Run `docker run --rm -it alpine /bin/sh` inside the system guest for an interactive shell. The first process is PID 1. Linux handles the private procfs, signals, orphan adoption and terminal process groups. `docker exec NAME ps` shows that container's processes. Blood tracks up to 256 active or pending PID namespaces.
 
-Use the default private namespaces. Sharing the controller's PID, IPC, UTS or network namespace or joining another container's PID namespace is unsupported. The controller can still manage every workload. Protect its Docker socket and avoid sharing writable volumes between tenants.
+Use the default private namespaces. Sharing the controller's PID, IPC, UTS or network namespace or joining a sibling's PID, IPC or network namespace is unsupported. Even with `--cgroupns=host` the workload keeps a private cgroup namespace and a read-only cgroup mount. The controller can still manage every workload. Protect its Docker socket and avoid sharing writable volumes between tenants.
 
 Blood applies [per-workload budgets](src/nested_resources.blood) before it starts the image. Use Docker's `--memory`, `--pids-limit` and `--cpus` to request smaller limits. An unlimited memory or task setting, or one at least as large as the parent, gets one eighth of the parent with a ceiling of 1 GiB or 256 tasks. CPU time is capped at half the parent's quota per equivalent period. The runtime rejects launches whose combined memory or task reservations would exceed three quarters of the parent. The remaining quarter gives the controller room to operate.
 
@@ -101,7 +103,11 @@ Booting init requires the default systrap platform. The runtime rejects host bin
 
 Run the [acceptance test](tests/system_container.py) as your unprivileged login with the prepared rootfs. It uses Debian's perl-base to check mount operations, PID visibility, signal targets, reaper lifetime and irreversible permission drops. From the host it checks the credentials of PID 1, dockerd, the workers and two nested containers, including one launched with `--cap-drop ALL`.
 
+The test starts three workloads concurrently and checks their private roots. Simultaneously live peers reuse socket names, netlink ports, IPC keys and FUSE mount paths. It exercises admission failures and verifies that an OOM kill in a small container leaves both peers running. Attempts to launch privileged processes and join peer namespaces must fail.
+
 The test sends a timer signal during a root switch and checks that the switch executes exactly once. It starts a service as nobody, launches a container with `--user 123:456` and exercises Docker networks, hostnames, resource limits, interactive terminals, read-only roots and volumes with a writable tmpfs. It also checks restart, shutdown, cleanup and a second boot. Set `RB_CGROUP_ROOT` to a dedicated delegated parent to test direct subtree cleanup, including leftover groups with non-UTF-8 names. The optional online test pulls public images and fetches a file over HTTPS from inside an Alpine container.
+
+If your SSH session sits outside the user manager's cgroup and you choose an explicit delegation below that manager, start the test with `systemd-run --user --scope python3 ...`. This places the launcher under the same user manager so it can move its own processes. The default automatic setup works directly from SSH.
 
 ```sh
 python3 -B tests/system_container.py "$bundle/rootfs" --runtime ./runb
