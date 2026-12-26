@@ -338,6 +338,12 @@ def exercise(binary, rootfs, base, online):
                 my $addr = pack("S<a*", 1, "\0bvisor.bind.$$");
                 my $basefd = call(41, 1, 2, 0);
                 call(49, $basefd, $addr, length($addr));
+                # Unix bind keys include socket type. Hold the very same
+                # abstract names in the parent and in both children.
+                for my $kind (1, 5) {
+                    my $stream = call(41, 1, $kind, 0);
+                    call(49, $stream, $addr, length($addr));
+                }
                 deny(56, $net | 0x811, 0, 0, 0, 0);
                 die "partial net" unless readlink("/proc/self/ns/net") eq $netid;
                 my $netpid = call(56, $net | 17, 0, 0, 0, 0);
@@ -360,6 +366,17 @@ def exercise(binary, rootfs, base, online):
                     die "pair network" unless syscall(0, $privatefd, $pairbyte, 1) == 1 && $pairbyte eq "p";
                     call(3, $left);
                     call(3, $right);
+                    for my $kind (1, 5) {
+                        call(53, 1, 0x80800 | $kind, 0, $pair);
+                        my ($a, $b) = unpack("L<2", $pair);
+                        call(49, $a, $addr, length($addr));
+                        deny(49, $b, $addr, length($addr));
+                        die "flags" unless call(72, $a, 1, 0) && (call(72, $b, 3, 0) & 0x800);
+                        call(1, $a, "s", 1);
+                        die "pair" unless syscall(0, $b, $pairbyte, 1) == 1 && $pairbyte eq "s";
+                        call(3, $a);
+                        call(3, $b);
+                    }
                     my $otherfd = call(41, 1, 2, 0);
                     deny(49, $otherfd, $addr, length($addr));
                     deny(41, 17, 3, 0);
