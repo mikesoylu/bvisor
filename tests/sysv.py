@@ -124,6 +124,31 @@ try:
         os._exit(0)
     reap(pid)
     assert values() == (0, 0)
+    # A normal batch must preserve the owner's existing SEM_UNDO
+    # journal. Exit alone must then wake the process waiting for zero.
+    ready, writer = os.pipe()
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGCHLD])
+    pid = os.fork()
+    if pid == 0:
+        os.close(ready)
+        ok = semop((0, 4, 4096), (1, 3, 4096)) == 0 and semop((0, -1, 0), (1, 1, 0)) == 0
+        os.write(writer, b"R" if ok else b"E")
+        for _ in range(250):
+            if lib.semctl(semid, 0, 15) == 1:
+                os._exit(0)
+            time.sleep(.002)
+        os._exit(1)
+    os.close(writer)
+    try:
+        assert os.read(ready, 1) == b"R" and values() == (3, 4)
+        assert semop((0, 0, 0), timeout=900000000) == 0
+        reap(pid)
+        assert values() == (0, 1)
+        assert lib.semctl(semid, 1, 11) == pid
+        assert lib.semctl(semid, 1, 16, 0) == 0
+    finally:
+        os.close(ready)
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
     meta = C.create_string_buffer(104)
     assert lib.semctl(semid, 0, 2, meta) == 0
     assert struct.unpack_from("=Q", meta.raw, 80)[0] == 2

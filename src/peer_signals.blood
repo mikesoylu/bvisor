@@ -24,6 +24,85 @@ const PEER_WINDOW: u64 = 50000000
 
 struct PeerWait { call: Request, until: u64 }
 
+@derive(Copy)
+struct PeerDelivery {
+    sig: i32 = 0
+    unhandled: bool = false
+}
+
+// PID and TID arguments of a queued send are fixed in the syscall
+// registers. A kill of the caller's current group includes
+// PID 1 only unconditionally when PID 1 itself is the sender.
+priv fn peer_selector(nr: u32, first: u32, second: u32, third: u32, main: bool) -> i32 {
+    if nr == 129 && first == 1 { return second.to_i32() }
+    if nr == 297 && first == 1 && second == 1 { return third.to_i32() }
+    if nr == 62 && first == 0 && main { return second.to_i32() }
+    0
+}
+
+// A successful send can only have targeted init if no other task has
+// ever existed in the guest's PID namespace. Require that invariant
+// again at the exit stop, and verify the actual pidfd as well. A slot
+// read alone cannot authorize delivery in a shared descriptor table.
+priv fn sole_init_handle(k: Kernel, tid: i32, regs: [u8], only_init: bool) -> i32 needs { Linux } {
+    if !only_init || tid != k.init_pid { return 0 }
+    let fd = stopped_nsfd(tid, std.bytes.load_u64_le(regs, 112)) ?? { return 0 }
+    defer close(fd)
+    if (host_pidfd(fd) ?? 0) != k.init_pid { return 0 }
+    std.bytes.load_u32_le(regs, 104).to_i32()
+}
+
+// Successful delivery must come from the actual sender. In particular,
+// let Linux read and validate the final queued payload and enforce the
+// sender's credentials, LSM and signal queue limit. In a nested PID
+// namespace, number one does not name this supervisor's init.
+fn observe_peer_send(k: Kernel, tid: i32, nr: u32, regs: [u8], only_init: bool) -> PeerDelivery needs { Linux } {
+    if k.peer_init_pin < 0 || !k.restricted.is_empty() || (nr != 62 && nr != 129 && nr != 297 && nr != 424) {
+        return PeerDelivery {}
+    }
+    if std.bytes.load_u64_le(regs, 120) != nr.to_u64() { return PeerDelivery {} }
+    let sig = if nr == 424 { sole_init_handle(k, tid, regs, only_init) } else {
+        peer_selector(nr, std.bytes.load_u32_le(regs, 112), std.bytes.load_u32_le(regs, 104),
+            std.bytes.load_u32_le(regs, 96), tid == k.init_pid)
+    }
+    if sig != 9 && !terminating_signal(sig) { return PeerDelivery {} }
+    if tid != k.init_pid {
+        let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0) ?? { return PeerDelivery {} }
+        defer close(ns)
+        if (task_target(ns, 1) ?? 0) != k.init_pid { return PeerDelivery {} }
+    }
+    if waiting_signal(k.init_wait, sig) { return PeerDelivery {} }
+    let state = disposition(k.init_pid, sig)
+    if state == 0 { return PeerDelivery {} }
+    PeerDelivery { sig, unhandled: state == 1 }
+}
+
+// Called at the sending thread's syscall exit stop, only on success.
+// A handler, explicit ignore or active wait always wins. If the signal
+// is blocked, the existing unmask path checks the live pending queues.
+fn finish_peer_send(mut k: Kernel, delivery: PeerDelivery) needs { Linux } {
+    let sig = delivery.sig
+    if k.peer_init_pin < 0 || !k.restricted.is_empty() || waiting_signal(k.init_wait, sig) { return }
+    let state = disposition(k.init_pid, sig)
+    if state < 0 { k.peer_pending = k.peer_pending | action_bit(sig.to_u32()); return }
+    if state != 1 || !delivery.unhandled { return }
+    if (host_pidfd(k.peer_init_pin) ?? 0) != k.init_pid { return }
+    let _ = Linux.signal_fd(424, k.peer_init_pin.to_i64(), 9, 0, 0) ?? { return }
+    if sig != 9 { k.init_signal = sig }
+}
+
+test "queued sends and self groups select only the explicit init" {
+    assert peer_selector(129, 1, 64, 17, false) == 64
+    assert peer_selector(129, 2, 15, 17, true) == 0
+    assert peer_selector(297, 1, 1, 10, false) == 10
+    assert peer_selector(297, 1, 2, 10, true) == 0
+    assert peer_selector(297, 2, 1, 10, true) == 0
+    assert peer_selector(62, 0, 15, 0, true) == 15
+    assert peer_selector(62, 0, 15, 0, false) == 0
+    assert peer_selector(62, 0xffffffff, 15, 0, true) == 0
+    assert peer_selector(424, 1, 15, 0, true) == 0
+}
+
 priv fn defer_peer(mut k: Kernel, r: Request, until: u64) -> bool needs { Linux, std.sys.Clock } {
     if until == 0 || k.peer_waiting.len() >= 32 || std.sys.Clock.now() >= until { return false }
     if r.valid() { k.peer_waiting.push(PeerWait { call: r, until }) }
@@ -119,7 +198,7 @@ priv fn pending_fatal(status: str, watched: u64, mask: u64, how: u32) -> i32 fai
     // A just-continued sender may not yet have entered the real syscall.
     if active != 0 && (pending & active) == 0 { return -1 }
     if active == 0 { return 0 }
-    for number in 1..32 {
+    for number in 1..65 {
         if (active & pending & action_bit(number.to_u32())) != 0 && terminating_signal(number.to_i32()) {
             return number.to_i32()
         }
@@ -165,6 +244,12 @@ test "unblocking selects only pending default fatal signals" {
     assert pending_fatal(status, 0x0810, 0, 2)? == 0
     assert pending_fatal(status, 0x4000, 0x1000, 1)? == 0
     assert pending_fatal(status, 0x2000, 0x2000, 1)? == -1
+    let realtime = "SigPnd:\t8000000000000000\nShdPnd:\t0\nSigBlk:\t8000000000000000\nSigCgt:\t0\nSigIgn:\t0\n"
+    let last = action_bit(64)
+    assert pending_fatal(realtime, last, last, 1)? == 64
+    assert pending_fatal(realtime, last, 0, 2)? == 64
+    assert pending_fatal(realtime, last, last, 2)? == 0
+    assert pending_fatal(realtime, last, 0, 1)? == 0
 }
 
 test "peer signal notifications select PID one only for explicit unprotected init" {

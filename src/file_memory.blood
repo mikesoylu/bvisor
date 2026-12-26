@@ -1,0 +1,142 @@
+namespace bvisor
+
+// The PID namespace can impose a default for executable memory files.
+// Only an explicit NOEXEC_SEAL is independent of that default. For the
+// other modes Linux creates the object in the calling task and Blood
+// acquires the result at a verified return stop.
+const MEMORY_MODE: u32 = 11
+const MEMORY_NAME: u64 = 249
+const MEMORY_SEALS: u32 = 63
+
+fn memory_file_filter(mut b: std.bytes.Bytes, tracked: bool) {
+    let mode = std.bytes.Bytes.new()
+    insn(mut mode, 0x20, 0, 0, 24)
+    insn(mut mode, 0x45, 0, 1, ~MEMORY_MODE)
+    ret(mut mode, EPERM)
+    insn(mut mode, 0x45, 0, 1, 8)
+    ret(mut mode, NOTIFY)
+    ret(mut mode, if tracked { TRACE_SCALAR | 319 } else { ALLOW })
+    guarded(mut b, 319, mode)
+}
+
+fn application_memory_file(mut v: ApplicationVfs, r: Request) needs { Linux } fails { std.os.Errno } {
+    let flags = (r.b & 0xffffffff).to_u32()
+    if (flags & ~3u32) != 8 { fail std.os.Errno { code: 1 } }
+    if !v.file_actor(r)? { r.direct(); return }
+    let name = try { r.string_bytes(r.a, MEMORY_NAME + 1)? } catch {
+        std.os.Errno { code: 36 } => fail std.os.Errno { code: 22 },
+        _ => ?,
+    }
+    let packet = std.bytes.Bytes.with_capacity(8 + name.len())
+    packet.push_u32_le(319)
+    packet.push_u32_le(flags | 1)
+    packet.push_bytes(name)
+    if !r.valid() { return }
+    let fd = application_exchange(v.worker, packet, [])?
+    let owned = false
+    defer { if !owned { close(fd) } }
+    let st = stat_words(fd)?
+    if (st[3] & 0xf049) != 0x8000 || st[2] != 0 || st[6] != 0 ||
+        fs_type(fd)? != 0x01021994 || Linux.fcntl(fd, 1034, 0)? != 32 {
+        fail std.os.Errno { code: 5 }
+    }
+    owned = v.tables.publish(r, fd, if (flags & 1) != 0 { 0x80000u32 } else { 0u32 })?
+    v.anonymous = v.anonymous + 1
+}
+
+// F_ADD_SEALS changes the whole object. Let Linux arbitrate locks,
+// writable mappings and simultaneous changes against the original file.
+fn application_seals(mut k: Kernel, tasks: Vec<Task>, r: Request) needs { Linux } fails { std.os.Errno } {
+    let flags = (r.c & 0xffffffff).to_u32()
+    if flags > MEMORY_SEALS || !k.vfs.file_actor(r)? { r.direct(); return }
+    let file = k.vfs.tables.borrow(tasks, r)?
+    defer file.release()
+    let st = stat_words(file.fd)?
+    if st[2] != 0 || (st[3] & 0xf000) != 0x8000 || fs_type(file.fd)? != 0x01021994 ||
+        (Linux.fcntl(file.fd, 1034, 0) ?? -1) < 0 { r.direct(); return }
+    let packet = std.bytes.Bytes.new()
+    packet.push_u32_le(72)
+    packet.push_u32_le(flags)
+    if !r.valid() { return }
+    let _ = application_exchange(k.vfs.worker, packet, [file.fd])?
+    k.vfs.anonymous = k.vfs.anonymous + 1
+    r.respond(0, 0)
+}
+
+fn worker_memory(data: [u8], pins: Vec<i32>) -> i32 needs { Linux } fails { std.os.Errno } {
+    if data.len() < 8 { fail std.os.Errno { code: 22 } }
+    let op = std.bytes.load_u32_le(data, 0)
+    let flags = std.bytes.load_u32_le(data, 4)
+    if op == 72 {
+        if data.len() != 8 || pins.len() != 1 || pins[0] != 2 || flags > MEMORY_SEALS {
+            fail std.os.Errno { code: 22 }
+        }
+        let st = stat_words(2)?
+        if (st[3] & 0xf000) != 0x8000 || st[2] != 0 || fs_type(2)? != 0x01021994 {
+            fail std.os.Errno { code: 13 }
+        }
+        let _ = Linux.fcntl(2, 1033, flags.to_i32())?
+        return -1
+    }
+    if op != 319 || !pins.is_empty() || (flags != 9 && flags != 11) || data.len() > 8 + MEMORY_NAME {
+        fail std.os.Errno { code: 22 }
+    }
+    let name = std.bytes.Bytes.with_capacity(data.len() - 7)
+    for c in data[8..data.len()] {
+        if c == 0 { fail std.os.Errno { code: 22 } }
+        name.push_byte(c)
+    }
+    name.push_byte(0)
+    Linux.memory_name(319, name, flags.to_i64())?.to_i32()
+}
+
+fn worker_memory_filter(mut b: std.bytes.Bytes) {
+    scalar_choices(mut b, 319, 24, [9, 11], EPERM)
+    let change = std.bytes.Bytes.new()
+    require_scalar(mut change, 16, 2)
+    insn(mut change, 0x20, 0, 0, 24)
+    rule(mut change, OFD_QUERY, ALLOW)
+    rule(mut change, OFD_CHANGE, ALLOW)
+    let status = std.bytes.Bytes.new()
+    insn(mut status, 0x20, 0, 0, 32)
+    insn(mut status, 0x45, 0, 1, ~STREAM_FLAGS)
+    ret(mut status, EPERM)
+    ret(mut status, ALLOW)
+    guarded(mut change, 4, status)
+    require_scalar(mut change, 24, 1033)
+    insn(mut change, 0x20, 0, 0, 32)
+    insn(mut change, 0x25, 0, 1, MEMORY_SEALS)
+    ret(mut change, EPERM)
+    ret(mut change, ALLOW)
+    guarded(mut b, 72, change)
+}
+
+test "memory workers can create only NX files and seal only the received slot" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    let direct = workload_filter(FilterConfig { file_worker: true, backend: .Systrap })
+    let plain = workload_filter(FilterConfig { file_worker: true, backend: .Notify })
+    for role in [Worker.FileChanges, Worker.DockerFileSetup, Worker.DockerFileAccess] {
+        let policy = worker_policy(role)
+        data.put_u32_le(0, 319)
+        for flags in 0..32 {
+            data.put_u64_le(24, 0xff00000000 | flags)
+            let nx = flags >= 8 && flags <= 11
+            let bad = flags > 3 && !nx
+            assert evaluate(direct, data)? == (if bad { EPERM } else if nx { NOTIFY } else { TRACE_SCALAR | 319 })
+            assert evaluate(plain, data)? == (if bad { EPERM } else if nx { NOTIFY } else { ALLOW })
+            assert (evaluate(policy, data)? == ALLOW) == (flags == 9 || flags == 11)
+        }
+        data.put_u32_le(0, 72)
+        for fd in [0u32, 1, 2, 3, 0xffffffff] {
+            data.put_u32_le(16, fd)
+            for cmd in [0u32, 4, 1031, 1033, 1034] {
+                data.put_u64_le(24, cmd.to_u64())
+                for mask in [0u32, 15, 63, 64, 0xffffffff] {
+                    data.put_u32_le(32, mask)
+                    assert (evaluate(policy, data)? == ALLOW) == (fd == 2 && ((cmd == 1033 && mask <= 63) || (cmd == 4 && (mask & ~STREAM_FLAGS) == 0)))
+                }
+            }
+        }
+    }
+}

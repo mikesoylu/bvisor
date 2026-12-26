@@ -15,6 +15,7 @@ fn application_descriptor_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
     // before ADDFD returns to the supervisor. Serialize flock with the
     // release of that temporary pin, even without a file worker.
     if !config.file_worker { rule(mut b, 73, NOTIFY) }
+    if config.file_worker && config.backend.traced() { rule(mut b, 95, TRACE_SCALAR | 95) }
     // A signal can cancel an ADDFD response while a shell restores its
     // stdio. Keep ordinary fixed replacements at a register stop until
     // Linux can atomically swap entries in the caller's table. Both
@@ -32,9 +33,37 @@ fn application_descriptor_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
     }
     // Descriptor allocation and open-description queries. The remaining
     // commands still have to satisfy the normal fcntl allowlist.
+    stream_file_filter(mut b, config.file_worker)
+    if config.file_worker { memory_file_filter(mut b, config.file_tables()) }
     let block = std.bytes.Bytes.new()
     insn(mut block, 0x20, 0, 0, 24)
-    for cmd in [0u32, 1, 3, 1027, 1028, 1030, 1032, 1034] { rule(mut block, cmd, NOTIFY) }
+    if config.file_worker {
+        rule(mut block, 4, NOTIFY)
+        rule(mut block, 1033, NOTIFY)
+    }
+    // A query on any alias must follow release of a temporary pin,
+    // including when the proxy makes the task perform the lock itself.
+    rule(mut block, OFD_QUERY, NOTIFY)
+    rule(mut block, OFD_CHANGE, NOTIFY)
+    if config.file_tables() && !config.udp_compat {
+        // F_DUPFD with a nonzero lower bound requires an atomic search
+        // of the real table. Learn the resulting alias at syscall exit.
+        let search = std.bytes.Bytes.new()
+        insn(mut search, 0x20, 0, 0, 16)
+        insn(mut search, 0x35, 0, 1, FUSE_FIRST)
+        ret(mut search, NOTIFY)
+        insn(mut search, 0x20, 0, 0, 32)
+        rule(mut search, 0, NOTIFY)
+        insn(mut search, 0x35, 0, 1, FUSE_FIRST)
+        ret(mut search, NOTIFY)
+        ret(mut search, TRACE_SCALAR | 72)
+        insn(mut block, 0x15, 1, 0, 0)
+        guarded(mut block, 1030, search)
+    } else {
+        rule(mut block, 0, NOTIFY)
+        rule(mut block, 1030, NOTIFY)
+    }
+    for cmd in [1u32, 3, 1027, 1028, 1032, 1034] { rule(mut block, cmd, NOTIFY) }
     insn(mut block, 0x20, 0, 0, 0)
     guarded(mut b, 72, block)
 }
@@ -74,6 +103,7 @@ priv fn application_dup(mut tables: FileTables, udp: UdpDomain, r: Request, file
     if fixed {
         if target > 0x7fffffff { fail std.os.Errno { code: 9 } }
         r.inject_at(file, target, flags)?
+        tables.alias(r.tid.to_i32(), target, file)
     } else {
         let slot = r.place_file(file, flags)?
         tables.alias(r.tid.to_i32(), slot, file)
@@ -98,18 +128,35 @@ fn application_descriptor(mut v: ApplicationVfs, udp: UdpDomain, tasks: Vec<Task
         v.descriptors = v.descriptors + 1
         return
     }
-    let handle = v.tables.borrow(tasks, r)?
+    // Return from the helper before replying. After a successful query
+    // the guest can immediately close its last pipe end and read or
+    // write the other one, without another stop in the supervisor.
+    let result = ordinary_slot_reply(mut v.tables, udp, tasks, r, mut window, command)? ?? { r.direct(); return }
+    if r.nr == 5 || r.nr == 8 || (r.nr == 72 && command != 0 && command != 1030) {
+        r.respond(result, 0)
+    }
+    v.descriptors = v.descriptors + 1
+}
+
+priv fn ordinary_slot_reply(mut tables: FileTables, udp: UdpDomain, tasks: Vec<Task>, r: Request,
+    mut window: InitMemory, command: u32) -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    let handle = tables.borrow(tasks, r)?
     defer handle.release()
     let file = handle.fd
-    if r.nr == 5 { ordinary_metadata(r, tasks, mut window, file)? }
-    else if r.nr == 8 {
+    if r.nr == 5 {
+        let data = attribute_bytes(file)?
+        let error = window.output(tasks, r, r.b, data)
+        if error != 0 { fail std.os.Errno { code: error.to_i32() } }
+        return .Some(0)
+    }
+    if r.nr == 8 {
         let whence = r.c & 0xffffffff
         if whence > 4 { fail std.os.Errno { code: 22 } }
         // proc seq_file seeks may run task-specific show callbacks.
-        if kernel_filesystem(fs_type(file)?) { r.direct(); return }
-        let position = Linux.seek_bits(file, r.b, whence.to_i32())?
-        r.respond(position.to_u64(), 0)
-    } else if r.nr == 72 && command != 0 && command != 1030 {
+        if kernel_filesystem(fs_type(file)?) { return .None }
+        return .Some(Linux.seek_bits(file, r.b, whence.to_i32())?.to_u64())
+    }
+    if r.nr == 72 && command != 0 && command != 1030 {
         if command == 1027 {
             // F_DUPFD_QUERY takes another slot in this same table.
             // A guest number must never be interpreted as our own.
@@ -117,15 +164,18 @@ fn application_descriptor(mut v: ApplicationVfs, udp: UdpDomain, tasks: Vec<Task
             second.a = r.c
             let peer = application_file(tasks, second)?
             defer close(peer)
-            r.respond(Linux.fcntl(file, 1027, peer)?.to_u64(), 0)
-        } else {
-            if command != 3 && command != 1028 && command != 1032 && command != 1034 {
-                fail std.os.Errno { code: 1 }
-            }
-            r.respond(Linux.fcntl(file, command.to_i32(), 0)?.to_u64(), 0)
+            return .Some(Linux.fcntl(file, 1027, peer)?.to_u64())
         }
-    } else if !application_dup(mut v.tables, udp, r, file)? { r.direct(); return }
-    v.descriptors = v.descriptors + 1
+        if command != 3 && command != 1028 && command != 1032 && command != 1034 {
+            fail std.os.Errno { code: 1 }
+        }
+        return .Some(Linux.fcntl(file, command.to_i32(), 0)?.to_u64())
+    }
+    // ADDFD|SEND resumes the caller before we can drop the pinned
+    // source. Let the kernel duplicate pipe ends in the original table.
+    if handle.temporary && (stat_words(file)?[3] & 0xf000) == 0x1000 { return .None }
+    if !application_dup(mut tables, udp, r, file)? { return .None }
+    .Some(0)
 }
 
 fn application_directory(mut k: Kernel, tasks: Vec<Task>, r: Request, mut window: InitMemory)
@@ -165,6 +215,33 @@ test "atomic replacement stops exclude virtual sources and destinations" {
                     data.put_u64_le(24, 0xff00000000 | target.to_u64())
                     let trapped = old < FUSE_FIRST && target < FUSE_FIRST
                     assert evaluate(policy, data)? == (if trapped { TRACE_SCALAR | nr } else { NOTIFY })
+                }
+            }
+        }
+    }
+}
+
+test "only ordinary searches for low slots need duplicate exit stops" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 72)
+    for config in [
+        FilterConfig { backend: .Systrap, file_worker: true, guest_fuse: true },
+        FilterConfig { backend: .Ptrace, docker: true },
+        FilterConfig { backend: .Systrap, file_worker: true, virtual_udp: true, udp_compat: true },
+        FilterConfig { backend: .Ptrace, file_worker: true, guest_fuse: true, fuse_compat: true },
+        FilterConfig { backend: .Notify, file_worker: true },
+    ] {
+        let policy = workload_filter(config)
+        for cmd in [0u32, 1, 3, 1030] {
+            data.put_u64_le(24, 0xff00000000 | cmd.to_u64())
+            for source in [0u32, FUSE_FIRST - 1, FUSE_FIRST, 0xffffffff] {
+                data.put_u64_le(16, 0xff00000000 | source.to_u64())
+                for low in [0u32, 1, FUSE_FIRST - 1, FUSE_FIRST, 0xffffffff] {
+                    data.put_u64_le(32, 0xff00000000 | low.to_u64())
+                    let stop = config.file_tables() && !config.udp_compat && (cmd == 0 || cmd == 1030) &&
+                        source < FUSE_FIRST && low > 0 && low < FUSE_FIRST
+                    assert evaluate(policy, data)? == (if stop { TRACE_SCALAR | 72 } else { NOTIFY })
                 }
             }
         }

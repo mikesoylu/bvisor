@@ -67,6 +67,10 @@ def observe_guest(samples):
                 seen[name + " peek"] = other.recvfrom(3, socket.MSG_PEEK) == (b"fir", src)
                 data, extra, flags, address = reader.recvmsg(5)
                 seen[name + " truncation"] = [data.decode(), extra, flags, address == src]
+            vectors = [bytes([i]) * (i % 7) for i in range(100)]
+            seen[name + " vector count"] = writer.sendmsg(vectors)
+            seen[name + " vector order"] = reader.recv(4096) == b"".join(vectors)
+            observe(name + " datagram size", lambda: writer.sendmsg([bytes(60000), bytes(6000)]))
             writer.send(b"")
             seen[name + " empty datagram"] = reader.recv(1).hex()
             observe(name + " empty queue", lambda: reader.recv(1, socket.MSG_DONTWAIT).hex())
@@ -82,12 +86,19 @@ def observe_guest(samples):
             observe(name + " listening", lambda: listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
             with socket.socket(family) as conflict:
                 observe(name + " bind conflict", lambda: conflict.bind(listener.getsockname()))
+            with select.epoll() as events:
+                events.register(listener, select.EPOLLIN | select.EPOLLOUT)
+                seen[name + " idle epoll"] = [mask for _, mask in events.poll(0)]
+            seen[name + " passive writable"] = bool(select.select([], [listener], [], 0)[1])
             client.setblocking(False)
             code = client.connect_ex(listener.getsockname())
             seen[name + " nonblocking"] = errno.errorcode.get(code, code)
             seen[name + " writable"] = bool(select.select([], [client], [], 2)[1])
             seen[name + " error"] = client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
             client.setblocking(True)
+            with select.epoll() as events:
+                events.register(listener, select.EPOLLIN | select.EPOLLOUT)
+                seen[name + " accept epoll"] = [mask for _, mask in events.poll(1)]
             peer, addr = listener.accept()
             with peer:
                 seen[name + " address"] = (peer.getpeername() == addr == client.getsockname()
@@ -95,6 +106,10 @@ def observe_guest(samples):
                 with peer.dup() as alias:
                     alias.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     seen[name + " alias"] = peer.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
+                vector = [bytes([i]) * (i % 7) for i in range(100)]
+                seen[name + " writev"] = os.writev(client.fileno(), vector)
+                body = b"".join(vector)
+                seen[name + " vector order"] = peer.recv(len(body), socket.MSG_WAITALL) == body
                 seen[name + " sendmsg"] = client.sendmsg([b"one", b"two"])
                 seen[name + " peek"] = peer.recv(3, socket.MSG_PEEK | socket.MSG_WAITALL).decode()
                 seen[name + " waitall"] = peer.recv(6, socket.MSG_WAITALL).decode()

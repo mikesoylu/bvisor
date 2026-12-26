@@ -54,6 +54,22 @@ for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
         listener_events = select.poll()
         listener_events.register(server, select.POLLIN | select.POLLOUT)
         assert not listener_events.poll(0)
+        # A passive socket is not writable. This also applies to direct
+        # select, epoll and mixed poll sets after a buffer change.
+        with select.epoll() as epoll:
+            epoll.register(server, select.EPOLLIN | select.EPOLLOUT)
+            assert not epoll.poll(0)
+            server.setsockopt(S, socket.SO_SNDBUF, 32768)
+            server.listen(8)
+            assert server.getsockopt(S, socket.SO_SNDBUF) == 65536
+            event = os.eventfd(0)
+            try:
+                listener_events.register(event, select.POLLIN)
+                assert not epoll.poll(0) and not listener_events.poll(0)
+                assert select.select([server], [server], [], 0) == ([], [], [])
+                listener_events.unregister(event)
+            finally:
+                os.close(event)
         error(server.accept, errno.EAGAIN)
         client.setblocking(False)
         assert client.connect_ex(dest) == errno.EINPROGRESS
@@ -61,9 +77,13 @@ for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
         assert client.getsockopt(S, socket.SO_ERROR) == 0
         assert client.getpeername() == dest
         assert listener_events.poll(1000) == [(server.fileno(), select.POLLIN)]
-        with server.dup() as other:
-            assert select.select([other], [], [], 1)[0] == [other]
+        with server.dup() as other, select.epoll() as epoll:
+            epoll.register(other, select.EPOLLIN | select.EPOLLOUT)
+            assert epoll.poll(1) == [(other.fileno(), select.EPOLLIN)]
+            assert select.select([other], [other], [], 1) == ([other], [], [])
             child, address = other.accept()
+            assert not epoll.poll(0)
+            assert child.getsockopt(S, socket.SO_SNDBUF) == 65536
         with child:
             assert int(rows(child)[3], 16) == 1
             assert child.getpeername() == client.getsockname() == address
@@ -73,6 +93,12 @@ for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
             assert child.getsockopt(S, socket.SO_KEEPALIVE) == 1
             assert child.getsockopt(S, socket.SO_PEERCRED, 12) == struct.pack("iii", 0, -1, -1)
             assert not select.select([server], [], [], 0)[0]
+            server.listen(16)
+            vectors = [bytes([i % 256]) for i in range(1024)]
+            assert client.sendmsg(vectors) == 1024
+            buffers = [bytearray(1) for _ in vectors]
+            assert child.recvmsg_into(buffers, 0, socket.MSG_WAITALL)[0] == 1024
+            assert b''.join(buffers) == b''.join(vectors)
             assert client.sendmsg([b'one', b'two']) == 6
             assert child.recv(3, socket.MSG_PEEK) == b'one'
             assert child.recvmsg(6, 64, socket.MSG_WAITALL) == (b'onetwo', [], 0, None)

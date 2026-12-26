@@ -1,0 +1,146 @@
+namespace bvisor
+
+// Ordinary mq_open and fixed-number replacements keep their Linux
+// descriptor numbers. A read-only VFS open of a registered queue can
+// use a dispatched slot and still hold the actual queue description.
+// There is no per-read overhead on the ordinary descriptor fast path.
+fn queue_metadata_flags(flags: u64) -> bool {
+    broker_flags(flags) && (flags & 0x30000) == 0
+}
+
+fn queue_metadata_open(v: ApplicationVfs, q: PosixQueues, r: Request, pin: i32, flags: u64)
+    -> bool needs { Linux } fails { std.os.Errno } {
+    if !q.tracked || q.notices.is_empty() || v.worker < 0 || !queue_metadata_flags(flags) { return false }
+    let .Some(i) = q.index(pin)? else { return false }
+    if (Linux.fcntl(pin, 3, 0)? & O_PATH) == 0 || readable(q.notices[i].pin, 0) || !r.valid() { return false }
+    let data = change_packet(2, 0, flags.to_u32(), 0, b"")
+    let fd = application_exchange(v.worker, data, [pin]) ?? { return false }
+    defer close(fd)
+    if fs_type(fd)? != MQUEUE_FS || q.index(fd)? != .Some(i) || (Linux.fcntl(fd, 3, 0)? & 0x200003) != 0 {
+        fail std.os.Errno { code: 5 }
+    }
+    if (flags & 0x800) == 0 { let _ = Linux.fcntl(fd, 4, flags.to_i32())? }
+    // A guest can lower RLIMIT_NOFILE or fill the entire dispatch range.
+    // An unavailable slot never prevents opening the native description.
+    if (try r.dispatch_inject(fd, flags.to_u32(), .None)).is_err() { r.inject(fd, flags.to_u32()) }
+    true
+}
+
+priv fn queue_column(value: u64, width: u64) -> str {
+    let text = "$value"
+    while text.len() < width { text.push(" ") }
+    text
+}
+
+// Get QSIZE from the real queue, including zero-length messages and
+// direct handoffs. Only substitute the Blood registration. Expose the
+// owner relative to the reader's PID namespace, never a supervisor PID.
+priv fn queue_record(raw: [u8], event: MqEvent, owner: u32) -> std.bytes.Bytes fails { std.os.Errno } {
+    if raw.len() < 17 || raw[0..6] != b"QSIZE:" { fail std.os.Errno { code: 5 } }
+    let end = std.bytes.find_byte(raw, 6, raw.len(), 32)
+    if end < 7 || end > 26 { fail std.os.Errno { code: 5 } }
+    let value = std.text.from_utf8_slice(raw[6..end]) ?? { fail std.os.Errno { code: 5 } }
+    let size = std.num.parse_u64(value) ?? { fail std.os.Errno { code: 5 } }
+    let kind = if event.signal == 0 && !event.signal_zero { 1u64 } else { 0u64 }
+    let data = std.bytes.Bytes.new()
+    data.push_str("QSIZE:${queue_column(size, 10)} NOTIFY:${queue_column(kind, 5)} ")
+    data.push_str("SIGNO:${queue_column(event.signal.to_u64(), 5)} NOTIFY_PID:${queue_column(owner.to_u64(), 6)}\n")
+    data
+}
+
+priv fn queue_buffers(r: Request) -> Vec<AioSlice> needs { Linux } fails { std.os.Errno } {
+    let parts = Vec.new<AioSlice>()
+    if r.nr == 0 || r.nr == 17 {
+        parts.push(AioSlice { address: r.b, size: std.num.min(80, r.c) })
+        return parts
+    }
+    if r.c == 0 { return parts }
+    if r.c > 1024 { fail std.os.Errno { code: 22 } }
+    let vectors = r.input(r.b, r.c * 16)?
+    let remaining = 80u64
+    for i in 0..r.c {
+        let base = std.bytes.load_u64_le(vectors, i * 16)
+        let count = std.bytes.load_u64_le(vectors, i * 16 + 8)
+        if count > 0x7fffffffffffffff { fail std.os.Errno { code: 22 } }
+        let size = std.num.min(count, remaining)
+        if size != 0 {
+            parts.push(AioSlice { address: base, size })
+            remaining = remaining - size
+        }
+    }
+    parts
+}
+
+// Read the metadata through a pinned, open queue only. A name can be
+// reused immediately after unlink. Neither that name nor the slot is
+// a valid substitute for comparing the live generation.
+fn queue_metadata(q: PosixQueues, r: Request, tasks: Vec<Task>) -> bool needs { Linux } fails { std.os.Errno } {
+    let duplicate = r.nr == 32 || (r.nr == 72 && ((r.b & 0xffffffff) == 0 || (r.b & 0xffffffff) == 1030))
+    if duplicate {
+        if !virtual_slot((r.a & 0xffffffff).to_u32()) { return false }
+    } else if r.nr != 0 && r.nr != 17 && r.nr != 19 && r.nr != 295 && r.nr != 327 { return false }
+    if (r.nr == 295 || r.nr == 327) && (r.e != 0 || (r.nr == 327 && r.flags6 != 0)) { return false }
+    let fd = application_file(tasks, r)?
+    defer close(fd)
+    let .Some(i) = q.index(fd)? else { return false }
+    let notice = q.notices[i]
+    if readable(notice.pin, 0) { return false }
+    let flags = Linux.fcntl(fd, 3, 0)?
+    if (flags & O_PATH) != 0 { return false }
+    if duplicate {
+        let cloexec = r.nr == 72 && (r.b & 0xffffffff) == 1030
+        return (try r.dispatch_inject(fd, if cloexec { 0x80000 } else { 0 }, .None)).is_ok()
+    }
+    if (flags & 3) == 1 { fail std.os.Errno { code: 9 } }
+    let current = r.nr == 0 || r.nr == 19 || (r.nr == 327 && r.d == 0xffffffffffffffff)
+    let offset = if current { Linux.seek(fd, 0, 1)?.to_u64() } else { r.d }
+    if offset > 0x7fffffffffffffff { fail std.os.Errno { code: 22 } }
+    let parts = queue_buffers(r)?
+    if offset >= 80 || parts.is_empty() { r.respond(0, 0); return true }
+    let ns = ipc_reader(0, .Some(r)) ?? { return false }
+    defer close(ns)
+    let owner = ipc_guest_pid(ns, "${notice.owner}") ?? { return false }
+    if readable(notice.pin, 0) || !r.valid() { return false }
+    let raw = std.bytes.Bytes.zeroed(80)
+    let n = Linux.pread(fd, mut raw.slice_mut(0, 80), 0)?.to_u64()
+    let data = queue_record(raw.view_range(0, n), notice.event, owner.to_u32())?
+    if offset >= data.len() { r.respond(0, 0); return true }
+    let pins = SubmissionPins { access: output_access(tasks, r) }
+    defer release_pins(pins)
+    let count = copy_read(mut pins, r, data.view_range(offset, data.len()), parts)?
+    if current && count != 0 { let _ = Linux.seek(fd, count.to_i64(), 1)? }
+    r.respond(count, 0)
+    true
+}
+
+test "POSIX queue metadata projects a registration into the exact Linux record layout" {
+    let raw = b"QSIZE:146        NOTIFY:0     SIGNO:0     NOTIFY_PID:0     \n"
+    let none = queue_record(raw, MqEvent {}, 3)?
+    assert none.view_of() == b"QSIZE:146        NOTIFY:1     SIGNO:0     NOTIFY_PID:3     \n"
+    let signal = queue_record(raw, MqEvent { signal: 10 }, 1234567)?
+    assert signal.view_of() == b"QSIZE:146        NOTIFY:0     SIGNO:10    NOTIFY_PID:1234567\n"
+    let zero = queue_record(raw, MqEvent { signal_zero: true }, 4)?
+    assert zero.view_of() == b"QSIZE:146        NOTIFY:0     SIGNO:0     NOTIFY_PID:4     \n"
+    assert (try queue_record(b"QSIZE:22", MqEvent {}, 4)).is_err()
+    assert (try queue_record(b"QSIZE:wrong       NOTIFY:", MqEvent {}, 4)).is_err()
+    assert queue_metadata_flags(0x88800)
+    for invalid in [1u64, 2, 64, 512, 65536, 131072, 0x200000] { assert !queue_metadata_flags(invalid) }
+}
+
+test "read-only queue status slots leave ordinary data transfer in the caller" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for fuse in [false, true] {
+        for udp in [false, true] {
+            let policy = FilterConfig { backend: .Systrap, file_worker: true, guest_fuse: fuse, virtual_udp: udp }
+            let b = workload_filter(policy)
+            for nr in [0u32, 19] {
+                data.put_u32_le(0, nr)
+                for slot in [0u32, 3, FUSE_FIRST - 1, FUSE_FIRST, FUSE_END - 1, FUSE_END] {
+                    data.put_u32_le(16, slot)
+                    assert evaluate(b, data)? == (if virtual_slot(slot) { NOTIFY } else { ALLOW })
+                }
+            }
+        }
+    }
+}

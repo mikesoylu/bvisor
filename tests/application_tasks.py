@@ -35,6 +35,71 @@ raise AssertionError("wait mask survived timeout")
 """
 
 
+PEER_REALTIME = r"""
+import os, signal, sys
+sig = signal.SIGRTMAX
+if sys.argv[1] == "blocked":
+    signal.pthread_sigmask(signal.SIG_BLOCK, [sig])
+os.kill(1, sig)
+if sys.argv[1] == "blocked":
+    assert sig in signal.sigpending()
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, [sig])
+raise AssertionError("unhandled real-time signal did not terminate init")
+"""
+
+
+PEER_QUEUED = r"""
+import ctypes as c, errno, os, signal, sys
+lib = c.CDLL(None, use_errno=True)
+mode = sys.argv[1]
+sig = signal.SIGUSR1
+if mode == "pidfd":
+    self_fd = os.pidfd_open(1)
+def send():
+    info = (c.c_int * 32)(sig, 0, -1, 0, os.getpid(), os.getuid(), 23)
+    if mode == "group":
+        os.kill(0, sig)
+    elif mode == "pidfd":
+        signal.pidfd_send_signal(self_fd, sig)
+    elif mode == "thread":
+        assert lib.syscall(297, 1, 1, sig, info) == 0
+    else:
+        assert lib.syscall(129, 1, sig, info) == 0
+
+signal.signal(sig, signal.SIG_IGN)
+send()
+received = []
+signal.signal(sig, lambda signo, frame: received.append(signo))
+send()
+assert received == [sig]
+signal.signal(sig, signal.SIG_DFL)
+assert lib.syscall(129, 1, sig, 1) == -1 and c.get_errno() == errno.EFAULT
+signal.pthread_sigmask(signal.SIG_BLOCK, [sig])
+send()
+assert sig in signal.sigpending()
+event = signal.sigtimedwait([sig], 1)
+assert event and event.si_pid == 1 and event.si_uid == os.getuid()
+if mode not in ("group", "pidfd"):
+    assert event.si_code == -1 and event.si_status == 23
+signal.pthread_sigmask(signal.SIG_UNBLOCK, [sig])
+os.write(1, b"consumed\n")
+if mode == "thread":
+    signal.pthread_sigmask(signal.SIG_BLOCK, [sig])
+    send()
+    assert sig in signal.sigpending()
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, [sig])
+elif mode == "queue":
+    child = os.fork()
+    if not child:
+        send()
+        os._exit(0)
+    assert os.waitpid(child, 0) == (child, 0)
+else:
+    send()
+raise AssertionError("unhandled signal did not terminate init")
+"""
+
+
 GUEST = r"""
 import ctypes as c, errno, fcntl, mmap, os, resource, select, signal as s, sys, threading, time
 
@@ -658,6 +723,11 @@ if job == 0:
 os.close(r)
 os.setpgid(job, job)
 assert os.getpgid(job) == job
+assert os.waitpid(-job, os.WNOHANG) == (0, 0)
+assert os.waitid(os.P_PGID, job, os.WEXITED | os.WNOHANG) is None
+assert os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG) is None
+error(errno.ECHILD, 61, 0, 0, os.WNOHANG, 0)
+error(errno.ECHILD, 247, os.P_PGID, 0, 0, os.WEXITED | os.WNOHANG, 0)
 os.killpg(job, s.SIGSTOP)
 stopped = os.waitid(os.P_PGID, job, os.WSTOPPED)
 assert stopped.si_pid == job and stopped.si_status == s.SIGSTOP
@@ -770,7 +840,8 @@ for selected in (0, s.SIGUSR2):
     parent = os.fork()
     if not parent:
         os.close(resume)
-        if not os.fork():
+        task = os.fork()
+        if not task:
             os.close(ready)
             os.set_inheritable(announce, True)
             os.set_inheritable(release, True)
@@ -788,7 +859,11 @@ for selected in (0, s.SIGUSR2):
             worker.join()
             os._exit(1)
         os.close(announce)
-        os._exit(0 if os.read(ready, 1) == b"r" else 1)
+        assert os.read(ready, 1) == b"r"
+        error(errno.EACCES, 109, task, task)
+        assert os.waitpid(task, os.WNOHANG) == (0, 0)
+        assert os.waitid(os.P_PGID, 0, os.WEXITED | os.WNOHANG) is None
+        os._exit(0)
     os.close(announce)
     os.close(ready)
     os.close(release)
@@ -826,6 +901,14 @@ def main():
             process = subprocess.run(cmd, timeout=10, stdout=subprocess.PIPE)
             if process.returncode != 143 or process.stdout != b"waited\n":
                 raise SystemExit(f"{platform} init signal wait failed with {process.returncode} and {process.stdout!r}")
+            for mode in ("direct", "blocked"):
+                peer = subprocess.run(cmd[:-1] + [PEER_REALTIME, mode], timeout=10)
+                if peer.returncode != 192:
+                    raise SystemExit(f"{platform} {mode} real-time signal exited {peer.returncode}")
+            for mode in ("queue", "thread", "group", "pidfd"):
+                peer = subprocess.run(cmd[:-1] + [PEER_QUEUED, mode], timeout=10, stdout=subprocess.PIPE)
+                if peer.returncode != 138 or peer.stdout != b"consumed\n":
+                    raise SystemExit(f"{platform} {mode} failed with {peer.returncode} and {peer.stdout!r}")
             print(f"{platform} task and signal checks passed", flush=True)
 
 

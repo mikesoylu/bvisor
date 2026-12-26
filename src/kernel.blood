@@ -28,7 +28,9 @@ struct Kernel {
     audit: RefAudit = RefAudit {}
     init_signal: i32 = 0
     init_wait: u64 = 0
+    peer_init_pin: i32 = -1 // borrowed from tasks[0] while the supervisor serves trace stops
     task_completions: u64 = 0
+    credential_queries: u64 = 0
     peer_pending: u64 = 0
     peer_release: u64 = 0
     peer_mask_until: u64 = 0
@@ -426,14 +428,38 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         }
         return
     }
-    if k.routes.udp.enabled && serve_udp(mut k.routes, r, buf[9], k.completions, k.restricted.contains(r.fd)) { return }
+    if !k.posix.notices.is_empty() && !k.restricted.contains(r.fd) {
+        try { if queue_metadata(k.posix, r, tasks)? { return } } catch {
+            std.os.Errno { code } => { r.respond(0, code.to_u32()); return },
+        }
+    }
+    if k.routes.udp.enabled && serve_udp(mut k.routes, r, buf[9], k.completions, k.restricted.contains(r.fd), tasks) { return }
+    if k.routes.udp.external && k.routes.bridge.handle(r, mut k.shutdowns) { return }
     // Path opens and stat already have a single-copy dispatch below.
     // No other virtual operation can succeed before opening the device.
     if k.fuse.enabled && (k.fuse.peer >= 0 || k.fuse.detached != 0 || r.nr == 85) &&
         serve_guest_fuse(mut k.fuse, r, k.restricted.contains(r.fd)) { return }
     match r.nr {
+        319 => {
+            if !k.vfs.can_change() || k.restricted.contains(r.fd) || k.system_guest { r.direct(); return }
+            try { application_memory_file(mut k.vfs, r)? } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
         5 | 8 | 32 | 33 | 72 | 292 => {
             if k.system_guest { r.direct(); return }
+            let cmd = (r.b & 0xffffffff).to_u32()
+            if r.nr == 72 && (cmd == 4 || cmd == 1033 || cmd == OFD_QUERY || cmd == OFD_CHANGE) {
+                if !k.vfs.can_change() || k.restricted.contains(r.fd) { r.direct(); return }
+                try {
+                    if cmd == 4 { application_stream(mut k, tasks, r, mut tracer.window)? }
+                    else if cmd == 1033 { application_seals(mut k, tasks, r)? }
+                    else { application_record_lock(mut k, tasks, r, mut tracer.window)? }
+                } catch {
+                    std.os.Errno { code } => r.respond(0, code.to_u32()),
+                }
+                return
+            }
             try { application_descriptor(mut k.vfs, k.routes.udp, tasks, r, mut tracer.window)? } catch {
                 std.os.Errno { code } => r.respond(0, code.to_u32()),
             }
@@ -541,7 +567,13 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
             r.direct()
         },
         16 => {
-            if (r.b & 0xffffffff) == 0x541b { r.direct(); return }
+            if (r.b & 0xffffffff) == 0x541b || (r.b & 0xffffffff) == 0x5421 {
+                if k.system_guest || !k.vfs.can_change() || k.restricted.contains(r.fd) { r.direct(); return }
+                try { application_stream(mut k, tasks, r, mut tracer.window)? } catch {
+                    std.os.Errno { code } => r.respond(0, code.to_u32()),
+                }
+                return
+            }
             if k.restricted.contains(r.fd) { r.respond(0, 1); return }
             try { descriptor_control(k.devpts, k.system_guest, tasks, r)? } catch {
                 std.os.Errno { code } => r.respond(0, code.to_u32()),
@@ -653,12 +685,14 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
             r.respond(0, tracer.window.output(tasks, r, r.a, view.info()))
         },
         103 => if r.a == 3 || r.a == 9 || r.a == 10 { r.respond(0, 0) } else { r.respond(0, 1) },
-        102 | 104 | 105 | 106 | 107 | 108 | 113 | 114 | 117 | 119 | 122 | 123 => {
+        105 | 106 | 113 | 114 | 117 | 119 | 122 | 123 => {
             if k.docker { docker_transition(mut tracer.identities, r); return }
             let result = identity_call(r, k.queues.uid, k.queues.gid)
             r.respond(result.0, result.1)
         },
-        115 | 118 | 120 => credential_query(k, r, mut tracer.window, tasks),
+        102 | 104 | 107 | 108 | 115 | 118 | 120 => {
+            if credential_query(k, r, mut tracer, tasks) { k.credential_queries = k.credential_queries + 1 }
+        },
         125 | 126 => if k.system_guest { system_capget(k, r) }
             else { guest_caps(mut tracer.grants, r, k.docker, mut tracer.window, tasks) },
         137 | 138 => {

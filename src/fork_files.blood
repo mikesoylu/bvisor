@@ -7,7 +7,7 @@ namespace bvisor
 struct ForkDescriptor { tid: i32, fd: i32 }
 
 // A descendant can reopen a descriptor number independently. Stage that
-// open description above the entire family's live range until the child
+// description in a slot absent from every live table until the child
 // installs it with dup3. Every process then closes every staging slot.
 @derive(std.Json, Copy)
 struct ForkReplacement { tid: i32, fd: i32, source: i32 }
@@ -53,7 +53,6 @@ fn family_files(leader: Task, children: Vec<StoppedWorker>) -> ForkFiles
     // A description's status flags are shared, but FD_CLOEXEC can differ.
     // Read the original descriptor's flags once while the family is stopped.
     let flags = Map.new<i32, u64>()
-    let highest = 2i32
     let lock_bytes = 0u64
     let changed = Vec.new<(Task, i32)>()
     let bytes = std.bytes.Bytes.zeroed(1024)
@@ -62,7 +61,6 @@ fn family_files(leader: Task, children: Vec<StoppedWorker>) -> ForkFiles
         defer close(table)
         for fd in proc_numbers(table, IMAGE_FILES + 3, "too many fork descriptors")? {
             ensure(fd >= 0 && fd < 1048576, "invalid fork descriptor number")?
-            highest = std.num.max(highest, fd)
             seen.insert(fork_key(t.internal, fd))
             if files.owner.lookup(fd) is .Some(original) {
                 if Linux.compare_files(312, original.pid.to_i64(), t.pid.to_i64(), 0, fd.to_i64(), fd.to_i64())? != 0 {
@@ -110,12 +108,16 @@ fn family_files(leader: Task, children: Vec<StoppedWorker>) -> ForkFiles
         }
     }
     ensure(files.fds.len() + changed.len() <= IMAGE_FILES + 3, "too many inherited and replacement files")?
+    // Assign holes before capturing any per-file references. Aliases,
+    // epoll targets and queued datagrams then use the final staging
+    // order, even when the last permitted number is occupied.
+    let next = 3i32
     for item in changed {
-        highest = highest + 1
-        ensure(highest < 1048575, "no descriptor space for independent fork opens")?
-        files.fds.push(highest)
-        files.owner.insert(highest, item.0)
-        files.replacements.push(ForkReplacement { tid: item.0.internal, fd: item.1, source: highest })
+        while files.owner.contains(next) { next = next + 1 }
+        files.fds.push(next)
+        files.owner.insert(next, item.0)
+        files.replacements.push(ForkReplacement { tid: item.0.internal, fd: item.1, source: next })
+        next = next + 1
     }
     files
 }
@@ -153,19 +155,26 @@ fn validate_fork_files(task: TaskImage) fails { Error } {
         let source = for f in task.entries {
             if f.fd == op.source { break replacement_file(f) }
         } else { false }
-        ensure(source && op.source > previous && op.fd < op.source, "invalid fork replacement source")?
+        ensure(source && op.source > previous, "invalid fork replacement source")?
         let _ = staging.insert(op.source)
         first = std.num.min(first, op.source)
         previous = op.source
     }
     let descriptions = Map.new<i32, i32>()
     let signals = Set.new<i32>()
+    let dense = 2i32
+    let tail = true
     for f in task.entries {
+        if !f.transient && f.fd == dense + 1 { dense = f.fd }
+        if f.fd > first && !f.transient && !staging.contains(f.fd) { tail = false }
         descriptions.insert(f.fd, if f.alias < 0 { f.fd } else { f.alias })
         if f.kind == "signalfd" { signals.insert(f.fd) }
     }
+    // Legacy images stage after the last visible slot. A sparse family
+    // instead fills all holes through the final temporary slot. Neither
+    // form may close, toggle or replace a temporary as a guest slot.
+    ensure(tail || dense >= previous, "invalid fork staging range")?
     for f in task.entries {
-        ensure(f.fd < first || f.transient || staging.contains(f.fd), "invalid fork staging range")?
         let keys = Set.new<u64>()
         for item in f.interests {
             // A signalfd wait queue belongs to the process that called
@@ -198,7 +207,7 @@ fn validate_fork_files(task: TaskImage) fails { Error } {
                 break !closing || stable_poll_target(f) || replacement_file(f)
             }
         } else { false }
-        ensure(((closing && op.tid == 1) || member) && op.fd >= 3 && op.fd < first && valid,
+        ensure(((closing && op.tid == 1) || member) && op.fd >= 3 && !staging.contains(op.fd) && valid,
             "invalid inherited descriptor change")?
         let key = fork_key(op.tid, op.fd)
         let n = counts.lookup(op.fd) ?? 0

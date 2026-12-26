@@ -4,7 +4,7 @@ namespace bvisor
 // is only a hint. Validate every operation against a pinned descriptor.
 fn virtual_slot(n: u32) -> bool { n >= FUSE_FIRST && n < FUSE_END }
 
-priv fn virtual_watch(mut b: std.bytes.Bytes, nr: u32, all: bool) {
+fn virtual_watch(mut b: std.bytes.Bytes, nr: u32, all: bool) {
     let block = std.bytes.Bytes.new()
     if nr == 16 {
         insn(mut block, 0x20, 0, 0, 24)
@@ -29,15 +29,30 @@ fn virtual_udp_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
     for nr in [16u32, 44, 45] { virtual_watch(mut b, nr, config.udp_compat) }
 }
 
+fn Request.virtual_inject(r: Request, fd: i32, flags: u32, used: u64) needs { Linux } fails { std.os.Errno } {
+    r.dispatch_inject(fd, flags, .Some(used))?
+}
+
 // Probe the notifying thread's actual file table, including O_PATH
 // entries and inherited descriptors. Only EBADF denotes an empty slot.
 // Check RLIMIT_NOFILE again here as the guest may lower it after exec.
-fn Request.virtual_inject(r: Request, fd: i32, flags: u32, used: u64) needs { Linux } fails { std.os.Errno } {
+fn Request.dispatch_inject(r: Request, fd: i32, flags: u32, used: Option<u64>) needs { Linux } fails { std.os.Errno } {
     if !r.valid() { fail std.os.Errno { code: 2 } }
     let task = Linux.pidfd(434, r.tid.to_i64(), 128)?
     defer close(task.to_i32())
     let bounds: Vec<u64> = [0, 0]
-    let _ = Linux.read_limit(302, r.tid.to_i64(), 7, 0, mut bounds)?
+    try { let _ = Linux.read_limit(302, r.tid.to_i64(), 7, 0, mut bounds)? } catch {
+        // A Docker UID transition can make prlimit64 require
+        // CAP_SYS_RESOURCE. Use the stopped thread's exact limits
+        // record without changing authority or substituting our limit.
+        std.os.Errno { code: 1 } | std.os.Errno { code: 13 } => {
+            if !r.valid() { fail std.os.Errno { code: 2 } }
+            let status = proc_text("/proc/${r.tid}/limits")
+            if !r.valid() { fail std.os.Errno { code: 2 } }
+            bounds[0] = task_limit_record(status, "Max open files ", "files")?
+        },
+        _ => ?,
+    }
     let minimum = if r.nr == 72 { r.c & 0xffffffff } else { 0u64 }
     if minimum >= bounds[0] && r.nr == 72 { fail std.os.Errno { code: 22 } }
     let first = std.num.max(minimum, FUSE_FIRST.to_u64())
@@ -46,10 +61,11 @@ fn Request.virtual_inject(r: Request, fd: i32, flags: u32, used: u64) needs { Li
     // The kernel allocates ordinary descriptors from the bottom. Start
     // at the opposite end and vary the starting point across requests
     // so opening N virtual descriptors does not require N² pidfd_getfd calls.
-    // F_DUPFD still searches in increasing order from its minimum.
+    // F_DUPFD searches upward from its minimum. Queue metadata opens
+    // also search upward so the loader has space above saved slots.
     let count = end - first
     for i in 0..count {
-        let n = if r.nr == 72 { first + i } else { end - 1 - ((used + i) % count) }
+        let n = if r.nr == 72 || used.is_none() { first + i } else { end - 1 - (((used ?? 0) + i) % count) }
         let held = try { Linux.get_task_fd(438, task, n.to_i64(), 0)? } catch {
             std.os.Errno { code: 9 } => -1i64,
             _ => ?,
@@ -59,6 +75,13 @@ fn Request.virtual_inject(r: Request, fd: i32, flags: u32, used: u64) needs { Li
         return
     }
     fail std.os.Errno { code: 24 }
+}
+
+test "virtual descriptor limit records reject missing fields and hard limit violations" {
+    assert task_limit_record("Max open files 1024 65535 files\n", "Max open files ", "files")? == 1024
+    for bad in ["", "Max open files 1024 23 files", "Max open files 23 42 bytes", "Max open files 3 5"] {
+        assert (try task_limit_record(bad, "Max open files ", "files")).is_err()
+    }
 }
 
 test "userspace socket slots never skip ioctl policy and work without FUSE" {

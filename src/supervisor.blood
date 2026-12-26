@@ -455,23 +455,29 @@ priv fn simple_wait(s: Supervisor) -> bool {
         s.kernel.peer_waiting.is_empty() && s.kernel.pids.writers.is_empty() && s.kernel.fuse.peer < 0 && s.kernel.fuse.files.is_empty() &&
         s.kernel.devices.parked.is_empty() && s.kernel.sems.sets.is_empty() && s.kernel.posix.waiting.is_empty() &&
         s.kernel.mount_handles.is_empty() &&
-        !s.kernel.routes.udp.tcp.watches() && s.kernel.routes.udp.endpoints.is_empty() && s.kernel.routes.sockets.is_empty() &&
+        s.kernel.routes.bridge.pending.is_empty() && !s.kernel.routes.udp.tcp.watches() && s.kernel.routes.udp.endpoints.is_empty() && s.kernel.routes.sockets.is_empty() &&
         s.kernel.routes.waiting.is_empty() && s.kernel.routes.controls.is_empty() &&
         !s.tracer.more && s.tracer.reaped.is_empty()
 }
 
-// Reuse the complete descriptor list across consecutive notifications.
-// Every iteration still polls all the control, lifecycle and worker
-// channels, and hands simultaneous events to the ordinary dispatcher.
-priv fn poll_supervisor(mut s: Supervisor, mut fds: Vec<u64>, base: u64, timeout: i32)
+// Reuse the descriptor list across consecutive notifications and
+// register stops. Each iteration still polls control, lifecycle and
+// worker channels. Multiple events use the full dispatcher.
+priv fn poll_supervisor(mut s: Supervisor, mut fds: Vec<u64>, base: u64, tracing: u64, timeout: i32)
     -> bool needs { Linux, std.sys.Clock, std.sys.Fs } fails { std.os.Errno } {
     let count = fds.len()
     let delay = timeout
     while true {
         let n = Linux.poll(mut fds, count, delay)?
-        if n != 1 || s.listeners.is_empty() || (fds[base] >> 48) != 1 || !simple_wait(s) { return true }
+        if n != 1 || s.listeners.is_empty() || !simple_wait(s) { return true }
         s.kernel.tasks = s.tasks.len()
-        service_call(mut s.kernel, s.listeners[0], s.tasks, mut s.tracer)
+        if (fds[base] >> 48) == 1 {
+            service_call(mut s.kernel, s.listeners[0], s.tasks, mut s.tracer)
+        } else if s.tracer.signals >= 0 && (fds[tracing] >> 48) == 1 && !s.kernel.system_guest {
+            service_tracer(mut s.tracer, mut s.kernel, s.tasks)?
+        } else { return true }
+        // Reaping, new deadlines or a full trace batch require a fresh
+        // poll set, including a zero timeout for deferred trace work.
         if !simple_wait(s) { return false }
         delay = load_timeout(mut s.kernel)
     }
@@ -561,7 +567,7 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
             timeout = watch_devices(s.kernel.devices, mut fds, mut devices, timeout)
         }
         let routes = fds.len()
-        if s.kernel.routes.udp.tcp.watches() || !s.kernel.routes.udp.endpoints.is_empty() || !s.kernel.routes.sockets.is_empty() ||
+        if !s.kernel.routes.bridge.pending.is_empty() || s.kernel.routes.udp.tcp.watches() || !s.kernel.routes.udp.endpoints.is_empty() || !s.kernel.routes.sockets.is_empty() ||
             !s.kernel.routes.waiting.is_empty() || !s.kernel.routes.controls.is_empty() {
             timeout = watch_routes(s.kernel.routes, mut fds, timeout)
         }
@@ -570,7 +576,7 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
         let count = fds.len()
         if (!s.kernel.peer_waiting.is_empty() || !s.kernel.pids.writers.is_empty()) && timeout > 1 { timeout = 1 }
         if s.tracer.more || !s.tracer.reaped.is_empty() { timeout = 0 }
-        try { if !poll_supervisor(mut s, mut fds, base, timeout)? { continue } } catch {
+        try { if !poll_supervisor(mut s, mut fds, base, tracing, timeout)? { continue } } catch {
             std.os.Errno { code: 4 } => continue,
             _ => ?,
         }
@@ -1014,6 +1020,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         user_log: o.user_log_fd >= 0, netlink_route: o.netlink_route, netlink_diag: o.netlink_diag,
         netlink_uevent: o.netlink_uevent,
         setup: if resume.stack.is_some() { resume.setup } else { 0 } }
+    kernel.vfs.masks.enabled = policy.file_worker && !policy.system_guest && policy.backend.traced()
     if policy.file_tables() {
         kernel.posix.tracked = !policy.shared_ipc
         kernel.vfs.tables.start()?
@@ -1025,6 +1032,13 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     let reader = start_system_helper(o.system_guest, .NetworkView)?
     defer stop_broker(reader)
     kernel.routes.reader = reader.channel
+    // Create before CLONE_NEWPID, inside the private network. Only the
+    // bridge path may use it once the engine has finished configuration.
+    let bridge = if kernel.docker && virtual_udp && o.guest_landlock == 0 && m.owner < 0 {
+        start_docker_addresses(mut kernel.routes.bridge, config.process)?
+    } else { Broker { pid: -1, channel: -1 } }
+    defer { stop_broker(bridge) }
+    kernel.routes.bridge.completions = kernel.completions
     let sockets = start_system_helper(o.system_guest, .GuestSocket)?
     defer stop_broker(sockets)
     kernel.routes.factory = sockets.channel
@@ -1120,6 +1134,9 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     files.route_inputs.clear()
     kernel.init_pid = task.pid
     task.peer_signals = o.peer_signals
+    // Keep ownership on the initial task. The trace loop ends before
+    // that task's pidfd is closed, even when PID 1 exits first.
+    if o.peer_signals && !kernel.system_guest { kernel.peer_init_pin = task.pidfd }
     errdefer terminate(task.runner)
     // Prepare the detached views while init applies its own confinement.
     // Keep these supervisor-only descriptors out of the launch stub.
@@ -1152,6 +1169,11 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         if m.owner < 0 { docker_egress(root, config.mounts, o.execution.private_paths)? }
     }
     kernel.routes.udp.engine_network()
+    if !kernel.routes.udp.external && bridge.channel >= 0 {
+        stop_broker(bridge)
+        bridge = Broker { pid: -1, channel: -1 }
+        kernel.routes.bridge = DockerAddresses {}
+    }
     // No gate opens on a failed transition. The normal error path
     // terminates the blocked loader and removes the leaf.
     if !original_cpu.is_empty() {

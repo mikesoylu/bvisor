@@ -1,0 +1,123 @@
+namespace bvisor
+
+// Ordinary TCP and UDP selectors use the same allowlist in the task,
+// supervisor, actor and actor seccomp program. The IP worker cannot
+// install filters, select devices, join groups or force a buffer limit.
+const IP_OPTION_REPLY: u64 = 264
+const IP_OPTION_DATA: u64 = IP_OPTION_REPLY - 8
+
+fn bridge_option(nr: u32, level: u32, key: u32) -> bool {
+    let r = Request { fd: 0, id: 0, tid: 0, nr, a: 0, b: level.to_u64(), c: key.to_u64() }
+    udp_option_call(r) || stream_option_call(r)
+}
+
+priv fn option_length(nr: u32, level: u32, key: u32, length: u64) -> u64 fails { std.os.Errno } {
+    if !bridge_option(nr, level, key) { fail std.os.Errno { code: 1 } }
+    if length > 0x7fffffff { fail std.os.Errno { code: 22 } }
+    let width = if level == 6 && key == 11 { IP_OPTION_DATA }
+        else if level == 6 && key == 13 { 16u64 }
+        else if level == 1 && key == 17 { 12u64 }
+        else if level == 1 { std.num.max(4u64, queue_option_size(key)) }
+        else { 4u64 }
+    // IPv4 has byte-sized setters. Pass their exact length, including
+    // an empty value, so Linux preserves its per-option validation.
+    if nr == 54 && level != 0 && length < width { fail std.os.Errno { code: 22 } }
+    std.num.min(length, width)
+}
+
+fn bridge_command(mut data: std.bytes.Bytes, r: Request) -> u64 needs { Linux } fails { std.os.Errno } {
+    if r.nr == 48 || r.nr == 50 {
+        let argument = (r.b & 0xffffffff).to_u32()
+        if r.nr == 48 && argument > 2 { fail std.os.Errno { code: 22 } }
+        data.push_u32_le(argument)
+        return 0
+    }
+    let level = (r.b & 0xffffffff).to_u32()
+    let key = (r.c & 0xffffffff).to_u32()
+    let n = if r.nr == 55 { std.bytes.load_u32_le(r.input(r.e, 4)?, 0).to_u64() } else { r.e & 0xffffffff }
+    let size = option_length(r.nr, level, key, n)?
+    data.push_u32_le(level)
+    data.push_u32_le(key)
+    data.push_u32_le(size.to_u32())
+    if r.nr == 54 && size != 0 { data.push_bytes(r.input(r.d, size)?) }
+    size
+}
+
+fn bridge_response(code: u32) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    data.push_u32_le(code)
+    data
+}
+
+// Validate the complete record in the actor. Option values are
+// copied only into private storage, up to one TCP_INFO structure.
+fn bridge_control(data: [u8]) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    if data.len() < 8 { fail std.os.Errno { code: 22 } }
+    let nr = std.bytes.load_u32_le(data, 0)
+    let level = std.bytes.load_u32_le(data, 4)
+    if data.len() == 8 && nr == 50 {
+        let _ = Linux.listen(1, level.to_i32())?
+        return bridge_response(0)
+    }
+    if data.len() == 8 && nr == 48 && level <= 2 {
+        let _ = Linux.checked_shutdown(1, level.to_i32())?
+        return bridge_response(0)
+    }
+    if data.len() < 16 { fail std.os.Errno { code: 22 } }
+    let key = std.bytes.load_u32_le(data, 8)
+    let size = std.bytes.load_u32_le(data, 12).to_u64()
+    if option_length(nr, level, key, size)? != size { fail std.os.Errno { code: 22 } }
+    if nr == 54 && data.len() == 16 + size {
+        let _ = Linux.set_sock_bytes(54, 1, level.to_i64(), key.to_i64(), data[16..data.len()], size.to_i64())?
+        return bridge_response(0)
+    }
+    if nr != 55 || data.len() != 16 { fail std.os.Errno { code: 22 } }
+    let words = Vec.with_capacity<u32>(IP_OPTION_DATA / 4)
+    for _ in 0..(IP_OPTION_DATA / 4) { words.push(0) }
+    let length = [size.to_u32()]
+    let _ = Linux.peer(1, level.to_i32(), key.to_i32(), mut words, mut length)?
+    if length[0].to_u64() > size { fail std.os.Errno { code: 5 } }
+    let reply = std.bytes.Bytes.with_capacity(IP_OPTION_REPLY)
+    reply.push_u32_le(0)
+    reply.push_u32_le(length[0])
+    for word in words { reply.push_u32_le(word) }
+    reply
+}
+
+fn bridge_result(channel: i32, r: Request, limit: u64) -> u32 needs { Linux } fails { std.os.Errno } {
+    if !readable(channel, 2000) { fail std.os.Errno { code: 5 } }
+    let bound = if r.nr == 55 { IP_OPTION_REPLY } else { 4u64 }
+    let data = std.bytes.Bytes.zeroed(bound)
+    let n = Linux.recv(channel, mut data.slice_mut(0, bound), 0x20)?.to_u64()
+    let code = std.bytes.load_u32_le(data, 0)
+    if n == 4 && code <= 4095 && (code != 0 || r.nr != 55) { return code }
+    if n != IP_OPTION_REPLY || bound != IP_OPTION_REPLY || code != 0 { fail std.os.Errno { code: 5 } }
+    let count = std.bytes.load_u32_le(data, 4).to_u64()
+    if count > limit || count > IP_OPTION_DATA { fail std.os.Errno { code: 5 } }
+    let pins = SubmissionPins {}
+    defer release_pins(pins)
+    socket_sized(mut pins, r, r.d, limit, r.e, data.view_range(8, 8 + count))?
+    0
+}
+
+test "Docker IP option records limit values before any socket operation" {
+    assert option_length(55, 6, 11, 1024)? == IP_OPTION_DATA
+    assert option_length(55, 6, 13, 9)? == 9
+    assert option_length(54, 1, 13, 100)? == 8
+    assert option_length(54, 0, 1, 1)? == 1
+    assert option_length(54, 1, 66, 128)? == 16
+    assert (try option_length(54, 6, 1, 3)).is_err()
+    assert (try option_length(55, 6, 1, 0xffffffff)).is_err()
+    assert (try option_length(54, 1, 25, 8)).is_err()
+    assert (try option_length(54, 6, 13, 8)).is_err()
+    provide { Linux } {
+        let data = std.bytes.Bytes.zeroed(32)
+        for nr in [48u32, 50, 54, 55] {
+            data.put_u32_le(0, nr)
+            data.put_u32_le(4, 6)
+            data.put_u32_le(8, 1)
+            data.put_u32_le(12, 16)
+            assert (try bridge_control(data)).is_err()
+        }
+    }
+}

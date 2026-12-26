@@ -6,6 +6,7 @@
 #include <grp.h>
 #include <linux/capability.h>
 #include <mqueue.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -19,6 +20,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 // A failed check must end the guest even when it is PID 1.
@@ -56,6 +58,74 @@ static void change(uid_t user, gid_t group, int keep_groups) {
     CHECK(setegid(group) == 0);
     CHECK(seteuid(user) == 0);
     identity(0, user, 0, group);
+}
+
+static void thread_ids(uid_t saved, gid_t saved_group) {
+    uid_t r, e, s;
+    gid_t gr, ge, gs, groups[3];
+    CHECK(getuid() == 123 && geteuid() == 123 && getgid() == 456 && getegid() == 456);
+    CHECK(getresuid(&r, &e, &s) == 0 && r == 123 && e == 123 && s == saved);
+    CHECK(getresgid(&gr, &ge, &gs) == 0 && gr == 456 && ge == 456 && gs == saved_group);
+    CHECK(getgroups(0, NULL) == 3 && getgroups(3, groups) == 3);
+    CHECK(groups[0] == 9 && groups[1] == 22 && groups[2] == 22);
+    CHECK(getgroups(2, groups) == -1 && errno == EINVAL);
+    char status[8192], field[64];
+    int fd = open("/proc/thread-self/status", O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    ssize_t n = read(fd, status, sizeof(status) - 1);
+    CHECK(n > 0 && close(fd) == 0);
+    status[n] = 0;
+    snprintf(field, sizeof(field), "\nUid:\t123\t123\t%u\t%d\n", saved, setfsuid(-1));
+    CHECK(strstr(status, field));
+    snprintf(field, sizeof(field), "\nGid:\t456\t456\t%u\t%d\n", saved_group, setfsgid(-1));
+    CHECK(strstr(status, field));
+    CHECK(strstr(status, "\nGroups:\t9 22 22 "));
+}
+
+static pthread_barrier_t changed;
+
+static void *credential_thread(void *unused) {
+    (void)unused;
+    gid_t groups[] = {22, 9, 22};
+    gid_t inherited[2];
+    CHECK(getgroups(2, inherited) == 2 && inherited[0] == 456 && inherited[1] == 789);
+    // libc coordinates setters across all threads. These raw syscalls
+    // deliberately affect this worker only. Keep real and effective IDs
+    // equal so no_new_privs will preserve them at exec.
+    CHECK(syscall(SYS_setgroups, 3, groups) == 0);
+    CHECK(syscall(SYS_setresgid, 456, 456, 457) == 0);
+    CHECK(syscall(SYS_setresuid, 123, 123, 124) == 0);
+    CHECK(setfsuid(124) == 123 && setfsuid(-1) == 124);
+    CHECK(setfsgid(457) == 456 && setfsgid(-1) == 457);
+    thread_ids(124, 457);
+    pthread_barrier_wait(&changed);
+    pthread_barrier_wait(&changed);
+    // Non-leader exec replaces the leader's TID and resets the saved
+    // IDs. Neither the worker's old record nor the leader's can survive.
+    execl("/bin/credentials", "credentials", "after-thread-exec", (char *)NULL);
+    CHECK(0);
+}
+
+static void test_thread_credentials(void) {
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        gid_t groups[] = {789, 456};
+        CHECK(setgroups(2, groups) == 0);
+        identity(0, 0, 0, 0);
+        CHECK(pthread_barrier_init(&changed, NULL, 2) == 0);
+        pthread_t worker;
+        CHECK(pthread_create(&worker, NULL, credential_thread, NULL) == 0);
+        pthread_barrier_wait(&changed);
+        identity(0, 0, 0, 0);
+        CHECK(getgroups(2, groups) == 2 && groups[0] == 456 && groups[1] == 789);
+        pthread_barrier_wait(&changed);
+        CHECK(pthread_join(worker, NULL) == 0);
+        CHECK(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    identity(0, 0, 0, 0);
 }
 
 static void test_files(void) {
@@ -169,6 +239,44 @@ static void test_queues(int mixed) {
     CHECK(mq_close(q) == 0);
 }
 
+static void test_queue_metadata(void) {
+    const char *name = "/credential-status";
+    const char *path = "/dev/mqueue/credential-status";
+    struct mq_attr attr = { .mq_maxmsg = 2, .mq_msgsize = 16 };
+    struct sigevent none = { .sigev_notify = SIGEV_NONE };
+    change(123, 456, 0);
+    mqd_t queue = mq_open(name, O_CREAT | O_EXCL | O_RDWR, 0600, &attr);
+    CHECK(queue >= 0 && mq_notify(queue, &none) == 0);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+    int alias = dup(fd);
+    CHECK(alias >= 0);
+    change(124, 457, 0);
+    CHECK(open(path, O_RDONLY) == -1 && errno == EACCES);
+    // The descriptor remains readable after switching to a user that
+    // cannot open a new description of this queue.
+    char buf[80], expected[80];
+    int n = snprintf(expected, sizeof(expected),
+                     "QSIZE:0          NOTIFY:1     SIGNO:0     NOTIFY_PID:%-6d\n", (int)getpid());
+    CHECK(n > 7 && n < (int)sizeof(buf));
+    CHECK(read(fd, buf, 7) == 7);
+    CHECK(read(alias, buf + 7, sizeof(buf) - 7) == n - 7 && !memcmp(buf, expected, (size_t)n));
+    CHECK(pread(queue, buf, sizeof(buf), 0) == n && !memcmp(buf, expected, (size_t)n));
+    CHECK(close(alias) == 0 && mq_notify(queue, &none) == 0);
+    CHECK(close(fd) == 0 && mq_close(queue) == 0);
+    change(123, 456, 0);
+    CHECK(mq_unlink(name) == 0);
+    change(0, 0, 0);
+}
+
+static volatile sig_atomic_t queue_received;
+
+static void queue_handler(int signo, siginfo_t *event, void *context) {
+    (void)context;
+    queue_received = (signo == SIGUSR2 && event->si_code == SI_MESGQ && event->si_pid == 0 &&
+                      event->si_uid == 123 && event->si_value.sival_int == 0x12345678) ? 1 : -1;
+}
+
 static void test_queue_signals(void) {
     const char *name = "/cross-user-signal";
     struct mq_attr limits = { .mq_maxmsg = 2, .mq_msgsize = 16 };
@@ -214,6 +322,14 @@ static void test_queue_signals(void) {
     char buf[16];
     CHECK(mq_receive(queue, buf, sizeof(buf), NULL) == 5 && !memcmp(buf, "child", 5));
     CHECK(mq_notify(queue, &armed) == 0 && mq_notify(queue, NULL) == 0);
+    struct sigaction action = { .sa_sigaction = queue_handler, .sa_flags = SA_SIGINFO };
+    sigemptyset(&action.sa_mask);
+    CHECK(sigaction(SIGUSR2, &action, NULL) == 0);
+    CHECK(mq_notify(queue, &armed) == 0 && mq_send(queue, "self", 4, 1) == 0);
+    CHECK(sigprocmask(SIG_UNBLOCK, &mask, NULL) == 0);
+    for (int i = 0; i < 200 && !queue_received; ++i) usleep(10000);
+    CHECK(queue_received == 1);
+    CHECK(mq_receive(queue, buf, sizeof(buf), NULL) == 4 && !memcmp(buf, "self", 4));
     CHECK(mq_close(queue) == 0);
 }
 
@@ -383,6 +499,21 @@ static void check_death_signal(int expected) {
     CHECK(current == expected);
 }
 
+static void test_timers(void) {
+    struct sigevent silent = {.sigev_notify = SIGEV_NONE};
+    struct itimerspec value = {.it_interval.tv_nsec = 51, .it_value.tv_sec = 60};
+    struct itimerspec old;
+    int timer = -1;
+    CHECK(syscall(SYS_timer_create, CLOCK_MONOTONIC, &silent, &timer) == 0);
+    CHECK(syscall(SYS_timer_settime, timer, 0, &value, &old) == 0);
+    CHECK(old.it_value.tv_sec == 0 && old.it_value.tv_nsec == 0);
+    CHECK(syscall(SYS_timer_gettime, timer, &old) == 0);
+    CHECK(old.it_value.tv_sec > 0 && old.it_value.tv_sec <= 60 && old.it_interval.tv_nsec == 51);
+    CHECK(syscall(SYS_timer_getoverrun, timer) == 0);
+    CHECK(syscall(SYS_timer_delete, timer) == 0);
+    CHECK(syscall(SYS_timer_gettime, timer, &old) == -1 && errno == EINVAL);
+}
+
 // A sender's real UID is visible to the recipient even when the
 // effective UID authorizes the send. Dropping all three IDs revokes it.
 static void test_signals(void) {
@@ -434,6 +565,16 @@ static void test_signals(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "after-thread-exec") == 0) {
+        thread_ids(123, 456);
+        puts("Docker thread credentials passed");
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "metadata") == 0) {
+        test_queue_metadata();
+        puts("Docker queue metadata passed");
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "notify") == 0) {
         test_queue_signals();
         puts("Docker queue notifications passed");
@@ -452,10 +593,13 @@ int main(int argc, char **argv) {
     }
     if (argc == 2) {
         identity(123, 123, 456, 456);
+        test_timers();
         test_queues(0);
         return 0;
     }
     identity(0, 0, 0, 0);
+    test_timers();
+    test_thread_credentials();
     test_files();
     test_signals();
     test_transitions();

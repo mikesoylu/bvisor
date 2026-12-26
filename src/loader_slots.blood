@@ -1,0 +1,177 @@
+namespace bvisor
+
+// All loader temporaries are CLOEXEC duplicates. The normal path uses
+// the first free number above the final table. A sparse table can reach
+// RLIMIT_NOFILE without being full. In that case skip every destination,
+// including descriptors to be restored later or kept for the sealed image.
+struct LoaderSlots {
+    floor: i32 = 3
+    targets: Set<i32> = Set.new<i32>()
+}
+
+priv fn LoaderSlots.protect(mut slots: LoaderSlots, fd: i32) {
+    if fd < 3 { return }
+    slots.floor = std.num.max(slots.floor, fd + 1)
+    let _ = slots.targets.insert(fd)
+}
+
+fn restore_slots(entries: Vec<FileImage>) -> LoaderSlots {
+    let slots = LoaderSlots {}
+    for f in entries { slots.protect(f.fd) }
+    slots
+}
+
+fn loader_slots(files: Files) -> LoaderSlots fails { Error } {
+    ensure(files.fds.len() == 3 + files.targets.len(), "descriptor count mismatch")?
+    let slots = if files.saved_task is .Some(t) { restore_slots(t.entries) } else { LoaderSlots {} }
+    slots.protect(files.image_copy)
+    for d in files.targets {
+        ensure(d == -1 || (d >= 3 && d <= 1048575), "invalid descriptor target")?
+        slots.protect(d)
+    }
+    slots
+}
+
+fn LoaderSlots.duplicate(slots: LoaderSlots, fd: i32) -> i32 needs { Linux } fails { std.os.Errno } {
+    try { return Linux.fcntl(fd, 1030, slots.floor)? } catch {
+        std.os.Errno { code: 22 } | std.os.Errno { code: 24 } => return slots.sparse(fd)?,
+        _ => ?,
+    }
+}
+
+priv fn LoaderSlots.sparse(slots: LoaderSlots, fd: i32) -> i32 needs { Linux } fails { std.os.Errno } {
+    // F_DUPFD_CLOEXEC never overwrites an existing handle. Its search
+    // may skip directly to a reserved but still unoccupied destination.
+    let low = 3i32
+    while low < slots.floor {
+        if slots.targets.contains(low) { low = low + 1; continue }
+        let candidate = Linux.fcntl(fd, 1030, low)?
+        if !slots.targets.contains(candidate) { return candidate }
+        close(candidate)
+        low = candidate + 1
+    }
+    fail std.os.Errno { code: 24 }
+}
+
+test "sparse staging skips occupied low slots and future destinations" {
+    provide { Linux } {
+        let src = open("/dev/null", CLOEXEC, 0)?
+        defer close(src)
+        let occupied = Linux.fcntl(src, 1030, 3)?
+        defer close(occupied)
+        let free = Linux.fcntl(src, 1030, 3)?
+        close(free)
+        let slots = LoaderSlots { floor: 0x7fffffff }
+        slots.protect(free)
+        slots.protect(free + 1)
+        let copy = slots.duplicate(src)?
+        defer close(copy)
+        assert copy > free + 1 && Linux.fcntl(copy, 1, 0)? == 1
+        assert Linux.fcntl(src, 1027, copy)? == 1
+        assert Linux.fcntl(src, 1027, occupied)? == 1
+    }
+}
+
+// Checkpoint input IDs are serialized after the guest's slot numbers.
+// They are not guest-visible descriptors. Assign those inputs to actual
+// holes before emitting the loader and carry along both kinds of users
+// (mapping instructions and inotify watches). Guest aliases never move.
+fn compact_inputs(mut entries: Vec<FileImage>, mut regions: Vec<Region>) -> Map<i32, u64> fails { Error } {
+    let offsets = Map.new<i32, u64>()
+    let fixed = Set.new<i32>()
+    for f in entries { if !f.transient { let _ = fixed.insert(f.fd) } }
+    if fixed.len() == entries.len() { return offsets }
+    let original = Vec.new<i32>()
+    let names = Map.new<i32, i32>()
+    let next = 3i32
+    let start = 0u64
+    for f in mut entries {
+        if f.transient {
+            while fixed.contains(next) { next = next + 1 }
+            names.insert(f.fd, next)
+            f.fd = next
+            next = next + 1
+        }
+        original.push(f.fd)
+        if f.bytes != 0 { offsets.insert(f.fd, start) }
+        start = start + f.bytes
+    }
+    for r in mut regions {
+        if names.lookup(r.mapped_fd) is .Some(slot) { r.mapped_fd = slot }
+    }
+    let order = Vec.new<i32>()
+    let by_slot = Map.new<i32, FileImage>()
+    while !entries.is_empty() {
+        let f = entries.pop() ?? { fail Error { message: "missing loader input" } }
+        for w in mut f.watches {
+            if names.lookup(w.target) is .Some(slot) { w.target = slot }
+        }
+        order.push(f.fd)
+        by_slot.insert(f.fd, f)
+    }
+    order.sort()
+    // Unix datagram origins are one-based entry indices. IP origins
+    // are port numbers and must remain unchanged.
+    let senders = Map.new<i32, u16>()
+    for i in 0..order.len() { senders.insert(order[i], (i + 1).to_u16()) }
+    let position = 0u64
+    let moved = false
+    for slot in order {
+        let item = by_slot.remove(slot) ?? { fail Error { message: "duplicate loader input" } }
+        if item.unix.is_some() {
+            for packet in mut item.datagrams {
+                let n = packet.source.to_u64()
+                ensure(n > 0 && n <= original.len(), "invalid loader datagram index")?
+                packet.source = senders.lookup(original[n - 1]) ?? { fail Error { message: "missing loader datagram sender" } }
+            }
+        }
+        if item.bytes != 0 && offsets.lookup(slot) != .Some(position) { moved = true }
+        position = position + item.bytes
+        entries.push(item)
+    }
+    // Reusing clean file mappings moves no payload data.
+    if !moved { offsets.clear() }
+    offsets
+}
+
+fn compact_payload(entries: Vec<FileImage>, offsets: Map<i32, u64>, mut payload: std.bytes.Bytes) fails { Error } {
+    if offsets.is_empty() { return }
+    let ordered = std.bytes.Bytes.with_capacity(payload.len())
+    for f in entries {
+        if f.bytes == 0 { continue }
+        let pos = offsets.lookup(f.fd) ?? { fail Error { message: "missing loader input offset" } }
+        ensure(pos <= payload.len() && f.bytes <= payload.len() - pos, "truncated loader input")?
+        ordered.push_bytes(payload.view_range(pos, pos + f.bytes))
+    }
+    ensure(ordered.len() == payload.len(), "loader input size mismatch")?
+    payload = ordered
+}
+
+test "transient mappings and inotify paths share sparse loader slots without moving guest descriptors" {
+    let file = FileImage { fd: 3, path: "", flags: 0, offset: 0, device: 0, inode: 1, size: 0, seconds: 0, nanos: 0 }
+    let watch = file.clone()
+    watch.watches.push(FileWatch { wd: 1, target: 128, mask: 2 })
+    let high = file.clone()
+    high.fd = 127
+    high.bytes = 2
+    high.unix = .Some(UnixEndpoint { kind: 2, sndbuf: 4096, rcvbuf: 4096 })
+    high.datagrams.push(Datagram { source: 2, size: 2 })
+    let target = file.clone()
+    target.fd = 128
+    target.transient = true
+    target.bytes = 3
+    let mapped = file.clone()
+    mapped.fd = 129
+    mapped.transient = true
+    let entries: Vec<FileImage> = [watch, high, target, mapped]
+    let regions: Vec<Region> = [Region { base: 4096, end: 8192, flags: 4, mapped_fd: 129 }]
+    let offsets = compact_inputs(mut entries, mut regions)?
+    assert entries[0].watches[0].target == 4 && regions[0].mapped_fd == 5
+    assert entries[1].fd == 4 && entries[2].fd == 5 && entries[3].fd == 127
+    assert entries[3].datagrams[0].source == 4
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(b"ABxyz")
+    compact_payload(entries, offsets, mut payload)?
+    assert payload.to_str_range(0, 5)? == "xyzAB"
+    assert compact_inputs(mut entries, mut regions)?.is_empty()
+}

@@ -49,18 +49,20 @@ priv fn change_loop(root: str, c: Config, channel: i32, docker: bool) needs { Li
 fn serve_file_changes(docker: bool) needs { Linux } fails { std.os.Errno } {
     while true {
         let msg = receive_binary_fds(0, CHANGE_PACKET)?
-        defer close_all(msg.fds)
-        if msg.body.is_empty() { return }
+        if msg.body.is_empty() { close_all(msg.fds); return }
         let reply = std.bytes.Bytes.zeroed(4)
         let op = if msg.body.len() >= 4 { std.bytes.load_u32_le(msg.body, 0) } else { 0u32 }
         let position = op == 18 || (docker && op == 17)
-        if position || (docker && file_query_call(op)) {
+        let record_lock = op == 72 && msg.body.len() == 40
+        if position || record_lock || (docker && file_query_call(op)) {
             try {
-                reply = if position { worker_position(msg.body, msg.fds)? }
+                reply = if record_lock { worker_record_lock(msg.body, msg.fds)? }
+                    else if position { worker_position(msg.body, msg.fds)? }
                     else { worker_query(msg.body, msg.fds)? }
             } catch {
                 std.os.Errno { code } => reply.put_u32_le(0, code.to_u32()),
             }
+            close_all(msg.fds)
             let _ = Linux.send(0, reply, 0x4000)?
             continue
         }
@@ -70,6 +72,8 @@ fn serve_file_changes(docker: bool) needs { Linux } fails { std.os.Errno } {
         } catch {
             std.os.Errno { code } => { reply.put_u32_le(0, code.to_u32()); -1i32 },
         }
+        // Retire temporary pipe and lock references before the caller can observe success.
+        close_all(msg.fds)
         if result >= 0 {
             defer close(result)
             send_binary_rights(0, reply, [result])?
@@ -94,7 +98,7 @@ fn application_exchange(channel: i32, data: [u8], pins: Vec<i32>) -> i32 needs {
     errdefer close_all(msg.fds)
     if msg.body.len() != 4 || msg.fds.len() > 1 { fail std.os.Errno { code: 5 } }
     let err = std.bytes.load_u32_le(msg.body, 0)
-    let output = op == 2 || op == 240 || op == 257 || op == 437
+    let output = op == 2 || op == 240 || op == 257 || op == 319 || op == 437
     if err > 4095 || (output && err == 0) != !msg.fds.is_empty() { fail std.os.Errno { code: 5 } }
     received = true
     if err != 0 { fail std.os.Errno { code: err.to_i32() } }
@@ -115,6 +119,8 @@ priv fn change_string(bytes: [u8], leaf: bool) -> std.bytes.Bytes fails { std.os
 priv fn apply_change(data: [u8], pins: Vec<i32>) -> i32 needs { Linux } fails { std.os.Errno } {
     if data.len() < 4 { fail std.os.Errno { code: 22 } }
     let op = std.bytes.load_u32_le(data, 0)
+    if op == 72 && data.len() == 12 { worker_stream(data, pins)?; return -1 }
+    if op == 319 || op == 72 { return worker_memory(data, pins)? }
     if op == 233 { worker_watch(data, pins)?; return -1 }
     if op == 73 { worker_lock(data, pins)?; return -1 }
     if op == 76 || op == 77 || op == 285 {
@@ -154,7 +160,12 @@ priv fn apply_change(data: [u8], pins: Vec<i32>) -> i32 needs { Linux } fails { 
             (flags & 0x20000) != 0 || (flags & 3) == 3 || split != CHANGE_HEADER { fail std.os.Errno { code: 22 } }
         // Verify the pinned object after adopting the caller's identity.
         let kind = stat_words(2)?[3] & 0xf000
-        if (kind != 0x8000 && kind != 0x4000) || kernel_filesystem(fs_type(2)?) { fail std.os.Errno { code: 13 } }
+        if kind != 0x8000 && kind != 0x4000 { fail std.os.Errno { code: 13 } }
+        let magic = fs_type(2)?
+        if kernel_filesystem(magic) && !(magic == MQUEUE_FS && kind == 0x8000 && mode == 0 && mask == 0 &&
+            queue_metadata_flags(flags.to_u64())) {
+            fail std.os.Errno { code: 13 }
+        }
         return Linux.openat(1, c"2", flags.to_i32() | CLOEXEC | 0x800, 0)?
     }
     let leaf = change_string(data[CHANGE_HEADER..split], true)?

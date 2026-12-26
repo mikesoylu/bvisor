@@ -97,6 +97,7 @@ ENGINE
     printf 'root:x:0:root\nbin:x:1:root\nwheel:x:10:root\n' >/tmp/img/etc/group
     cp /bin/busybox /tmp/img/bin/
     cp /bin/credentials /tmp/img/bin/
+    if [ -x /bin/network ]; then cp /bin/network /tmp/img/bin/; fi
     cp -r /etc/fuse-probe /tmp/img/
     ln -s busybox /tmp/img/bin/uname
     ln -s busybox /tmp/img/bin/sh
@@ -241,6 +242,7 @@ CHECKS = r"""
     guest /bin/credentials
     timeout 45 docker run --rm --network=none --user 123:456 local/busybox:demo /bin/credentials identity
     guest /bin/credentials notify
+    guest /bin/credentials metadata
     # The permission checks alone would also pass on a native fallback.
     # Require a live rb-files child with all 2,048 supplementary groups.
     actor=$(timeout 45 docker run -d --network=none local/busybox:demo /bin/credentials groups)
@@ -268,6 +270,31 @@ CHECKS = r"""
         exec /bin/busybox taskset -p "$mask" $$
     '
     guest sh -ec "$affinity"
+    if [ -x /bin/network ]; then
+        net_task=$(timeout 45 docker run -d --user 123:456 local/busybox:demo /bin/network hold)
+        timeout 45 docker exec --user 123:456 "$net_task" sh -ec '
+            for i in $(/bin/busybox seq 100); do
+                [ ! -f /tmp/addresses-ready ] || exit 0
+                /bin/busybox sleep 0.1
+            done
+            exit 1
+        '
+        active=no
+        for comm in $(/bin/busybox grep -l '^rb-docker-ip$' /proc/[0-9]*/comm 2>/dev/null); do
+            if /bin/busybox awk '
+                $1 == "CapEff:" && $2 == "0000000000000000" { empty=1 }
+                $1 == "Seccomp:" && $2 == "2" { filtered=1 }
+                $1 == "NoNewPrivs:" && $2 == "1" { locked=1 }
+                END { exit !(empty && filtered && locked) }' "${comm%/*}/status"; then
+                active=yes
+            fi
+        done
+        test "$active" = yes || { echo "missing confined Docker address worker"; exit 1; }
+        timeout 45 docker exec --user 0:0 "$net_task" /bin/network
+        timeout 45 docker exec --user 123:456 "$net_task" /bin/network
+        docker rm -f "$net_task"
+        echo "Docker IP identity changes passed"
+    fi
     # Check real Linux credentials on a file belonging to an unrelated
     # UID. In the rootless VM create it before changing to the login UID.
     cap_mask() {
@@ -594,13 +621,15 @@ def fuse_probe(folder):
 
 def build_image(args, tmp):
     root = linux_vm.root_tree(args, tmp)
-    subprocess.run(["cc", "-static", "-O2", "-o", root / "bin/credentials",
+    subprocess.run(["cc", "-static", "-O2", "-pthread", "-o", root / "bin/credentials",
                     Path(__file__).with_name("docker_credentials.c")], timeout=30, check=True)
     (root / "etc/storage-driver").write_text(args.storage_driver)
     modules = args.bridge_modules or Path("/lib/modules") / Path(args.kernel).name.removeprefix("vmlinuz-") / "kernel"
     with lzma.open(modules / "fs/overlayfs/overlay.ko.xz") as module:
         (root / "etc/overlay.ko").write_bytes(module.read())
     if args.bridge_modules:
+        subprocess.run(["cc", "-static", "-O2", "-o", root / "bin/network",
+                        Path(__file__).with_name("docker_network.c")], timeout=30, check=True)
         # Only the four signed modules from the matching Debian kernel
         # package. They load inside the disposable VM.
         for path in ("net/llc/llc", "net/802/stp", "net/bridge/bridge", "drivers/net/veth"):

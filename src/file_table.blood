@@ -14,6 +14,7 @@ struct FileTables {
     serial: u64 = 0
     used: u64 = 0
     hits: u64 = 0
+    retained: u64 = 0
     owners: Map<i32, u64> = Map.new<i32, u64>()
     tables: Map<u64, FileTable> = Map.new<u64, FileTable>()
     refs: Map<i32, u64> = Map.new<i32, u64>()
@@ -138,6 +139,25 @@ priv fn importable_file(file: i32) -> bool needs { Linux } {
     !kernel_filesystem(fs_type(file) ?? { return false })
 }
 
+// At a memfd_create return stop the kernel has selected an unused
+// slot. A peer can still replace the slot in a shared table. Take only
+// a verified anonymous shmem description and recheck it on every use.
+fn FileTables.created_memory(mut t: FileTables, tid: i32, result: u64) -> bool needs { Linux } {
+    if result >= FUSE_FIRST.to_u64() || t.refs.len() >= t.limit || t.used >= FILE_SLOTS { return false }
+    let task = Linux.pidfd(434, tid.to_i64(), 128) ?? { return false }
+    defer close(task.to_i32())
+    let file = Linux.get_task_fd(438, task, result.to_i64(), 0) ?? { return false }
+    let fd = file.to_i32()
+    let kept = false
+    defer { if !kept { close(fd) } }
+    let st = stat_words(fd) ?? { return false }
+    if st[2] != 0 || (st[3] & 0xf000) != 0x8000 || (fs_type(fd) ?? 0) != 0x01021994 ||
+        (Linux.fcntl(fd, 1034, 0) ?? -1) < 0 || !same_stopped_file(tid, result.to_u32(), fd) { return false }
+    t.record(tid, result.to_u32(), fd)
+    kept = true
+    true
+}
+
 fn FileTables.born(mut t: FileTables, parent: i32, child: i32, share: bool) needs { Linux } {
     if t.limit == 0 { return }
     t.leave(child)
@@ -155,9 +175,56 @@ fn FileTables.born(mut t: FileTables, parent: i32, child: i32, share: bool) need
     t.tables.insert(id, table)
 }
 
-// Exec atomically unshares and discards CLOEXEC slots, including flags
-// changed by native fcntl. Drop this task's mirror and re-pin inherited
-// entries on demand. The old table remains valid for its other users.
+// Use these checks only for a task held in a verified ptrace stop.
+// As with a normal borrow, the number and inode alone are insufficient.
+priv fn same_stopped_file(tid: i32, slot: u32, pin: i32) -> bool needs { Linux } {
+    (Linux.compare_files(312, Linux.pid().to_i64(), tid.to_i64(), 0, pin.to_i64(), slot.to_i64()) ?? -1) == 0
+}
+
+fn FileTables.tracked(t: FileTables, tid: i32, slot: u32) -> bool {
+    t.used != 0 && slot < FUSE_FIRST && t.pin(tid, slot) >= 0
+}
+
+fn FileTables.replaced(mut t: FileTables, tid: i32, source: u32, result: u64) needs { Linux } {
+    if result >= FUSE_FIRST.to_u64() || t.used >= FILE_SLOTS { return }
+    let pin = t.pin(tid, source)
+    if pin < 0 || !same_stopped_file(tid, result.to_u32(), pin) { return }
+    t.record(tid, result.to_u32(), pin)
+    t.retained = t.retained + 1
+}
+
+// After exec or a successful unshare the task has a private table. Keep
+// only descriptions verified at this stop. The original table can still
+// serve unrelated threads, even when the old leader's TID is reused.
+fn FileTables.detach(mut t: FileTables, old: i32, tid: i32) needs { Linux } {
+    if old != tid { t.leave(tid) }
+    let .Some(id) = t.owners.remove(old) else { return }
+    let .Some(table) = t.tables.remove(id) else { return }
+    if table.members > 1 {
+        table.members = table.members - 1
+        for slot in table.slots.keys_view() {
+            if t.used >= FILE_SLOTS { break }
+            let .Some(pin) = table.slots.lookup(slot) else { continue }
+            if !same_stopped_file(tid, slot, pin) { continue }
+            t.record(tid, slot, pin)
+            t.retained = t.retained + 1
+        }
+    } else {
+        let removed = Vec.new<u32>()
+        for slot in table.slots.keys_view() {
+            let .Some(pin) = table.slots.lookup(slot) else { continue }
+            if same_stopped_file(tid, slot, pin) { t.retained = t.retained + 1 }
+            else { removed.push(slot) }
+        }
+        for slot in removed {
+            if table.slots.remove(slot) is .Some(pin) { t.drop_pin(pin) }
+        }
+        if table.slots.is_empty() { return }
+        t.owners.insert(tid, id)
+    }
+    t.tables.insert(id, table)
+}
+
 fn FileTables.leave(mut t: FileTables, tid: i32) needs { Linux } {
     let .Some(id) = t.owners.remove(tid) else { return }
     let .Some(table) = t.tables.remove(id) else { return }

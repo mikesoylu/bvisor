@@ -3,6 +3,7 @@ import ctypes as c
 import errno
 import os
 import resource
+import select
 import signal
 import struct
 import sys
@@ -101,6 +102,21 @@ join(child)
 delivered(child)
 receive()
 send()
+receive()
+absent()
+
+# A blocked signal can be consumed through signalfd without running
+# a signal handler. Check its complete 64-bit sigval and source fields.
+mask = c.c_uint64(1 << (signo - 1))
+signals = lib.syscall(289, -1, c.byref(mask), 8, os.O_CLOEXEC | os.O_NONBLOCK)
+assert signals >= 0, c.get_errno()
+notify(other, event)
+send()
+assert select.select([signals], [], [], 2)[0] == [signals]
+data = os.read(signals, 128)
+visible = 0 if sys.argv[-1] == "enabled" else os.getpid()
+assert struct.unpack_from("=IiiII28xQ", data) == (signo, 0, -3, visible, os.getuid(), value), data
+os.close(signals)
 receive()
 absent()
 

@@ -1,0 +1,122 @@
+namespace bvisor
+
+// Never retain a pipe endpoint after replying. A spare reference can
+// suppress EOF or SIGPIPE in another process. Linux reserves and copies
+// out both slots in the calling task under its own file and page limits.
+const PIPE_OPTIONS: u32 = 0x84800 // CLOEXEC, DIRECT (packet), NONBLOCK
+const STREAM_FLAGS: u32 = 0x4c00 // DIRECT, APPEND, NONBLOCK
+
+fn stream_file_filter(mut b: std.bytes.Bytes, worker: bool) {
+    let pair = std.bytes.Bytes.new()
+    insn(mut pair, 0x20, 0, 0, 24)
+    insn(mut pair, 0x45, 0, 1, ~PIPE_OPTIONS)
+    ret(mut pair, 0x50016)
+    // Keep optional tracing for allowed calls. Watch queues
+    // (O_NOTIFICATION_PIPE) are outside the data pipe ABI.
+    insn(mut pair, 0x20, 0, 0, 0)
+    guarded(mut b, 293, pair)
+    if !worker { return }
+    let stream = std.bytes.Bytes.new()
+    insn(mut stream, 0x20, 0, 0, 24)
+    rule(mut stream, 0x541b, NOTIFY)
+    rule(mut stream, 0x5421, NOTIFY)
+    insn(mut stream, 0x20, 0, 0, 0)
+    guarded(mut b, 16, stream)
+}
+
+priv fn stream_control_target(domain: SyncDomain, fd: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    let st = stat_words(fd)?
+    let mode = st[3] & 0xf000
+    if mode != 0x8000 && mode != 0x1000 { return false }
+    let kind = fs_type(fd)?
+    if mode == 0x1000 && kind == 0x50495045 { return true }
+    private_memory_file(domain, fd, st, kind)
+}
+
+fn application_stream(mut k: Kernel, tasks: Vec<Task>, r: Request, mut window: InitMemory)
+    needs { Linux } fails { std.os.Errno } {
+    if !apply_stream_control(mut k, tasks, r, mut window)? { r.direct(); return }
+    k.vfs.streams = k.vfs.streams + 1
+    k.vfs.descriptors = k.vfs.descriptors + 1
+    r.respond(0, 0)
+}
+
+priv fn apply_stream_control(mut k: Kernel, tasks: Vec<Task>, r: Request, mut window: InitMemory)
+    -> bool needs { Linux } fails { std.os.Errno } {
+    let cmd = (r.b & 0xffffffff).to_u32()
+    let setting = r.nr == 72 && cmd == 4
+    let flags = (r.c & 0xffffffff).to_u32()
+    // Leave asynchronous ownership and no-atime permission to the
+    // caller. The file worker never receives either bit.
+    if setting && (flags & 0x42000) != 0 { return false }
+    let pin = k.vfs.tables.borrow(tasks, r)?
+    defer pin.release()
+    let fd = pin.fd
+    if !stream_control_target(k.filesystems, fd)? { return false }
+    let current = Linux.fcntl(fd, 3, 0)?
+    if (current & O_PATH) != 0 { fail std.os.Errno { code: 9 } }
+    if setting {
+        if (current & 0x42000) != 0 || !k.vfs.file_actor(r)? { return false }
+        let data = std.bytes.Bytes.new()
+        data.push_u32_le(72)
+        data.push_u32_le(4)
+        data.push_u32_le(flags & STREAM_FLAGS)
+        if !r.valid() { fail std.os.Errno { code: 3 } }
+        let _ = application_exchange(k.vfs.worker, data, [fd])?
+    } else if r.nr == 16 && cmd == 0x541b {
+        let size = std.bytes.Bytes.zeroed(4)
+        if !r.valid() { fail std.os.Errno { code: 3 } }
+        let _ = Linux.ioctl(fd, 0x541b, mut size.slice_mut(0, 4))?
+        let error = window.output(tasks, r, r.c, size)
+        if error != 0 { fail std.os.Errno { code: error.to_i32() } }
+    } else if r.nr == 16 && cmd == 0x5421 {
+        let mode = r.input(r.c, 4)?
+        if !r.valid() { fail std.os.Errno { code: 3 } }
+        // FIONBIO changes a single bit and preserves concurrent changes
+        // to the rest of the open description's status flags.
+        let _ = Linux.ioctl(fd, 0x5421, mut mode.slice_mut(0, 4))?
+    } else { fail std.os.Errno { code: 22 } }
+    true
+}
+
+fn worker_stream(data: [u8], pins: Vec<i32>) needs { Linux } fails { std.os.Errno } {
+    if data.len() != 12 || pins.len() != 1 || pins[0] != 2 || std.bytes.load_u32_le(data, 4) != 4 {
+        fail std.os.Errno { code: 22 }
+    }
+    let flags = std.bytes.load_u32_le(data, 8)
+    if (flags & ~STREAM_FLAGS) != 0 { fail std.os.Errno { code: 22 } }
+    let mode = stat_words(2)?[3] & 0xf000
+    let kind = fs_type(2)?
+    if !((kind == 0x01021994 && (mode == 0x8000 || mode == 0x1000)) ||
+        (kind == 0x50495045 && mode == 0x1000)) { fail std.os.Errno { code: 13 } }
+    let _ = Linux.fcntl(2, 4, flags.to_i32())?
+}
+
+test "stream controls restrict worker slots and preserve other ioctl policy" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    let policy = workload_filter(FilterConfig { file_worker: true, guest_fuse: true })
+    data.put_u32_le(0, 293)
+    for bits in [0u32, 0x800, 0x4000, 0x80000, PIPE_OPTIONS, 0x80, 1, 0xffffffff] {
+        data.put_u64_le(24, 0xff00000000 | bits.to_u64())
+        assert evaluate(policy, data)? == (if (bits & ~PIPE_OPTIONS) == 0 { ALLOW } else { 0x50016u32 })
+    }
+    data.put_u32_le(0, 16)
+    for code in [0x541bu32, 0x5421, 0x5412, 0xdeadbeef] {
+        data.put_u64_le(24, code.to_u64())
+        assert evaluate(policy, data)? == (if code == 0x541b || code == 0x5421 { NOTIFY } else { EPERM })
+    }
+    data.put_u32_le(0, 72)
+    data.put_u32_le(24, 4)
+    assert evaluate(policy, data)? == NOTIFY
+    for role in [Worker.FileChanges, Worker.DockerFileSetup, Worker.DockerFileAccess] {
+        let program = worker_policy(role)
+        for fd in [0u32, 1, 2, 3, 0xffffffff] {
+            data.put_u32_le(16, fd)
+            for flags in [0u32, 0x400, 0x800, 0x4000, STREAM_FLAGS, 0x2000, 0x40000, 0xffffffff] {
+                data.put_u32_le(32, flags)
+                assert (evaluate(program, data)? == ALLOW) == (fd == 2 && (flags & ~STREAM_FLAGS) == 0)
+            }
+        }
+    }
+}

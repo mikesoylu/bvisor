@@ -1,0 +1,390 @@
+namespace bvisor
+
+// Docker installs routes, address policy, DNS and port publishing in
+// the private network namespace. Keep socket creation in the guest leaf
+// for socket cgroup attribution. Only transfer a pinned IP socket and a
+// canonical address to its credential-bound worker in that namespace.
+const BIND_SERVICE: u32 = 1u32 << 10
+
+const BRIDGE_CONNECT_LIMIT: u64 = 32
+
+@derive(Copy)
+struct BridgePort {
+    channel: i32
+    local: u64
+    peer: u64
+}
+
+fn BridgePort.hide(port: BridgePort, mut hidden: Set<u64>) {
+    let _ = hidden.insert(port.local)
+    let _ = hidden.insert(port.peer)
+}
+
+struct BridgeConnect {
+    request: Request
+    port: BridgePort
+    generation: u64
+    canceled: bool = false
+}
+
+struct DockerAddresses {
+    pending: Vec<BridgeConnect> = []
+    idle: Option<BridgePort> = .None
+    generation: u64 = 0
+    factory: i32 = -1
+    completions: i32 = -1
+    setup_inodes: [u64; 2] = [0, 0]
+    label: u8 = 0
+    ceiling: u32 = 0
+    channel: i32 = -1
+    identity: std.bytes.Bytes = std.bytes.Bytes.new()
+    inodes: [u64; 2] = [0, 0]
+}
+
+priv fn address_identity(status: str, ceiling: u32) -> std.bytes.Bytes fails { std.os.Errno } {
+    let users = credential_ids(status, "Uid:")?
+    let gids = credential_ids(status, "Gid:")?
+    let groups = credential_groups(status)?
+    let permitted = system_capabilities(status, "CapPrm:") ?? { fail std.os.Errno { code: 13 } }
+    let effective = system_capabilities(status, "CapEff:") ?? { fail std.os.Errno { code: 13 } }
+    let bounded = system_capabilities(status, "CapBnd:") ?? { fail std.os.Errno { code: 13 } }
+    let grant = (effective & BIND_SERVICE.to_u64()).to_u32()
+    if users[1] != users[3] || gids[1] != gids[3] || (effective & permitted & bounded) != effective {
+        fail std.os.Errno { code: 13 }
+    }
+    let data = std.bytes.Bytes.zeroed(NET_SOCKET_HEADER)
+    data.put_u32_le(0, users[0])
+    data.put_u32_le(4, grant)
+    data.put_u32_le(12, users[1])
+    data.put_u32_le(16, gids[1])
+    append_docker_groups(mut data, groups)?
+    validate_address_identity(data, ceiling)?
+    data
+}
+
+priv fn validate_address_identity(data: [u8], ceiling: u32) fails { std.os.Errno } {
+    if data.len() < NET_SOCKET_HEADER { fail std.os.Errno { code: 22 } }
+    let grant = std.bytes.load_u32_le(data, 4)
+    let mode = std.bytes.load_u32_le(data, 8)
+    if (grant & ceiling & BIND_SERVICE) != grant || mode > 1 || (mode == 1 && grant != 0) ||
+        (grant != 0 && std.bytes.load_u32_le(data, 12) != 0) { fail std.os.Errno { code: 22 } }
+    for offset in [0u64, 12, 16] {
+        if std.bytes.load_u32_le(data, offset) >= DOCKER_ID_COUNT { fail std.os.Errno { code: 22 } }
+    }
+    validate_actor_groups(std.bytes.load_u32_le(data, 20), data[NET_SOCKET_HEADER..data.len()])?
+}
+
+priv fn network_cookie(fd: i32) -> u64 needs { Linux } fails { std.os.Errno } {
+    net_cookie(fd) ?? { fail std.os.Errno { code: 13 } }
+}
+
+priv fn DockerAddresses.reset(mut d: DockerAddresses) needs { Linux } {
+    if d.idle is .Some(port) { close(port.channel); d.idle = .None }
+    d.generation = d.generation + 1
+    close(d.channel)
+    d.channel = -1
+    d.inodes = [0, 0]
+}
+
+priv fn DockerAddresses.credentials(mut d: DockerAddresses, r: Request) -> bool needs { Linux } fails { std.os.Errno } {
+    if d.factory < 0 || !r.valid() { return false }
+    let profile = docker_worker_label("/proc/${r.tid}/attr/apparmor/current") ?? 0
+    if profile == 0 || profile != d.label { return false }
+    let identity = address_identity(guest_credential_status(r.tid), d.ceiling) ?? { return false }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    if d.identity.view_of() != identity.view_of() {
+        d.reset()
+        d.identity = identity
+    }
+    true
+}
+
+priv fn DockerAddresses.spawn(d: DockerAddresses, stream: bool) -> BridgePort needs { Linux } fails { std.os.Errno } {
+    let pair = socket_pair()?
+    errdefer close(pair.0)
+    defer close(pair.1)
+    let port = BridgePort { channel: pair.0, local: stat_words(pair.0)?[1], peer: stat_words(pair.1)?[1] }
+    let identity = d.identity.clone()
+    if stream {
+        identity.put_u32_le(4, 0)
+        identity.put_u32_le(8, 1)
+    }
+    transfer_binary_rights(d.factory, identity, [pair.1], 0x4040)?
+    port
+}
+
+priv fn bridge_ip(fd: i32) -> u32 needs { Linux } fails { std.os.Errno } {
+    let family = socket_scalar(fd, 39)?
+    if family != 2 && family != 10 { return 0 }
+    let ty = socket_scalar(fd, 3)?
+    let proto = socket_scalar(fd, 38)?
+    if (ty == 2 && proto == 17) || (ty == 1 && proto == 6) { return family }
+    0
+}
+
+priv fn bridge_address(nr: u32, family: u32, raw: [u8]) -> std.bytes.Bytes fails { std.os.Errno } {
+    if raw.len() < 2 || raw.len() > 128 { fail std.os.Errno { code: 22 } }
+    let domain = std.bytes.load_u16_le(raw, 0).to_u32()
+    if domain == 0 {
+        // AF_UNSPEC disconnect for UDP. IPv4 bind also accepts
+        // AF_UNSPEC with INADDR_ANY and a full sockaddr_in.
+        if nr == 42 { return std.bytes.Bytes.zeroed(16) }
+        if family != 2 || raw.len() < 16 || std.bytes.load_u32_be(raw, 4) != 0 { fail std.os.Errno { code: 97 } }
+        let out = std.bytes.Bytes.zeroed(16)
+        out.put_u16_le(0, 2)
+        out.put_u16_be(2, std.bytes.load_u16_be(raw, 2))
+        return out
+    }
+    if nr == 49 && family != domain { fail std.os.Errno { code: 97 } }
+    endpoint_destination(family, raw)?
+}
+
+fn DockerAddresses.handle(mut d: DockerAddresses, r: Request, mut log: ShutdownLog)
+    -> bool needs { Linux } {
+    if d.factory < 0 { return false }
+    if r.nr != 42 && r.nr != 48 && r.nr != 49 && r.nr != 50 &&
+        !udp_option_call(r) && !stream_option_call(r) { return false }
+    try { d.dispatch(r, mut log)? } catch {
+        std.os.Errno { code } => { r.respond(0, code.to_u32()); true },
+    }
+}
+
+priv fn DockerAddresses.dispatch(mut d: DockerAddresses, r: Request, mut log: ShutdownLog)
+    -> bool needs { Linux } fails { std.os.Errno } {
+    let fd = r.held_file() ?? { return false }
+    let tcp = (socket_scalar(fd, 38) ?? 0) == 6
+    defer { if tcp { release_tcp(d.completions, fd) } else { close(fd) } }
+    let family = bridge_ip(fd) ?? { return false }
+    if family == 0 || !d.credentials(r)? { return false }
+    if network_cookie(fd)? != network_cookie(d.factory)? { fail std.os.Errno { code: 13 } }
+    let data = std.bytes.Bytes.new()
+    data.push_u32_le(r.nr)
+    let limit = 0u64
+    if r.nr == 42 || r.nr == 49 {
+        let n = r.c & 0xffffffff
+        if n < 2 || n > 128 { fail std.os.Errno { code: 22 } }
+        data.push_bytes(bridge_address(r.nr, family, r.input(r.b, n)?)?)
+    } else { limit = bridge_command(mut data, r)? }
+    let record = r.nr == 48 && !tcp && (r.b & 0xffffffff) == 1
+    let inode = if record { stat_words(fd)?[1] } else { 0u64 }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    if tcp && r.nr == 42 {
+        d.connect(r, fd, data)?
+        return true
+    }
+    errdefer d.reset()
+    if d.channel < 0 {
+        let port = d.spawn(false)?
+        d.channel = port.channel
+        d.inodes = [port.local, port.peer]
+        let _ = descriptor_result(d.channel, 0)?
+    }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    transfer_binary_rights(d.channel, data, [fd], 0x4040)?
+    let code = bridge_result(d.channel, r, limit)?
+    // UDP can change shutdown state even if the socket has no peer.
+    if record && (code == 0 || code == 107) { log.record(inode) }
+    r.respond(0, code)
+    true
+}
+
+priv fn address_operation(data: [u8], net: u64, stream: bool) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    if data.len() < 4 || data.len() > 32 { fail std.os.Errno { code: 22 } }
+    let nr = std.bytes.load_u32_le(data, 0)
+    let family = bridge_ip(1)?
+    if family == 0 || network_cookie(1)? != net { fail std.os.Errno { code: 13 } }
+    if (nr == 42 && socket_scalar(1, 3)? == 1) != stream { fail std.os.Errno { code: 22 } }
+    if nr != 42 && nr != 49 { return bridge_control(data)? }
+    if data.len() != 20 && data.len() != 32 { fail std.os.Errno { code: 22 } }
+    let address = bridge_address(nr, family, data[4..data.len()])?
+    if nr == 49 { let _ = Linux.bind(1, address, address.len().to_u32())? }
+    else { let _ = Linux.connect(1, address, address.len().to_u32())? }
+    bridge_response(0)
+}
+
+priv fn address_actor(identity: [u8]) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.dup(1, 0)?
+    close(1)
+    install_actor_ids(identity, NET_SOCKET_HEADER, std.bytes.load_u32_le(identity, 4),
+        std.bytes.load_u32_le(identity, 0), BIND_SERVICE)?
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let stream = std.bytes.load_u32_le(identity, 8) == 1
+    confine_worker(if stream { .DockerConnect } else { .DockerAddress })?
+    let net = network_cookie(0)?
+    if !stream { context_reply(0)? }
+    while true {
+        let msg = receive_binary_fds(0, 32)?
+        if msg.body.is_empty() { return }
+        if msg.fds.len() != 1 || msg.fds[0] != 1 { fail std.os.Errno { code: 22 } }
+        let result = try { address_operation(msg.body, net, stream)? } catch {
+            std.os.Errno { code } => bridge_response(code.to_u32()),
+        }
+        close(1)
+        if Linux.send(0, result, 0x4000)? != result.len().to_i64() { fail std.os.Errno { code: 5 } }
+    }
+}
+
+priv fn docker_address_loop(channel: i32, profile: bool, ceiling: u32) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let _ = Linux.prctl(15, c"rb-docker-ip".as_ptr(), 0, 0, 0)?
+    let _ = Linux.dup(channel, 0)?
+    let _ = Linux.close_range(1, 0xffffffff, 0)?
+    let label = docker_worker_profile(profile) ?? 0
+    if label == 0 {
+        let _ = Linux.send(0, [0u8], 0x4000)?
+        return
+    }
+    let _ = Linux.prctl(38, 1, 0, 0, 0)?
+    let _ = Linux.prctl(28, 3, 0, 0, 0)?
+    for cap in 0..(LAST_CAPABILITY + 1) { let _ = Linux.prctl(24, cap, 0, 0, 0)? }
+    let caps = DOCKER_IPC_CAPS | ceiling
+    let _ = Linux.caps([0x20080522, 0], [caps, caps, 0, 0, 0, 0])?
+    let abi = Linux.landlock_version(444, 0, 0, 1)?
+    let rules = if abi >= 6 { Linux.landlock_new(444, [FILE_RIGHTS, 0, 3], 24, 0)? }
+        else { Linux.landlock_new(444, [FILE_RIGHTS], 8, 0)? }
+    let _ = Linux.landlock_enter(446, rules, 0)?
+    close(rules.to_i32())
+    confine_worker(.DockerAddressSetup)?
+    let _ = Linux.send(0, [label], 0x4000)?
+    let active = 0u64
+    let status: [i32; 1] = [0]
+    while true {
+        let msg = receive_binary_fds(0, NET_SOCKET_HEADER + ACTOR_BITMAP_BYTES)?
+        if msg.body.is_empty() { return }
+        if msg.fds.len() != 1 || msg.fds[0] != 1 { fail std.os.Errno { code: 22 } }
+        validate_address_identity(msg.body, ceiling)?
+        // The cached datagram/bind actor and a small, fixed number of
+        // connecting streams may be alive concurrently. A canceled
+        // notification does not refund a slot until the child exits.
+        while active != 0 {
+            let reaped = try { Linux.wait(-1, mut status, 1)? } catch {
+                std.os.Errno { code: 10 } => { active = 0; break },
+                std.os.Errno { code: 4 } => continue,
+                _ => ?,
+            }
+            if reaped == 0 { break }
+            active = active - 1
+        }
+        if active >= BRIDGE_CONNECT_LIMIT + 2 { close(1); continue }
+        let child = Linux.fork_peer(56, 17, 0, 0, 0, 0) ?? { close(1); continue }
+        if child == 0 {
+            try { address_actor(msg.body)? } catch {
+                std.os.Errno { code } => worker_exit(code),
+            }
+            worker_exit(0)
+        }
+        close(1)
+        active = active + 1
+    }
+}
+
+fn start_docker_addresses(mut d: DockerAddresses, process: Process) -> Broker needs { Linux } fails { std.os.Errno } {
+    let pair = socket_pair()?
+    errdefer close(pair.0)
+    let local = stat_words(pair.0)?[1]
+    let remote = stat_words(pair.1)?[1]
+    let profile = process.apparmorProfile == .Some("docker-default")
+    d.ceiling = docker_caps(process) & BIND_SERVICE
+    let pid = try { Linux.fork()? } catch {
+        std.os.Errno { code } => { close(pair.1); fail std.os.Errno { code } },
+    }
+    if pid == 0 {
+        close(pair.0)
+        try { docker_address_loop(pair.1, profile, d.ceiling)? } catch {
+            std.os.Errno { code } => worker_exit(code),
+        }
+        worker_exit(0)
+    }
+    close(pair.1)
+    errdefer terminate(pid)
+    if !readable(pair.0, 5000) { fail std.os.Errno { code: 110 } }
+    let label = [0u8]
+    if Linux.recv(pair.0, mut label, 0x20)? != 1 || label[0] > APPARMOR_DOCKER { fail std.os.Errno { code: 5 } }
+    if label[0] == 0 {
+        close(pair.0)
+        terminate(pid)
+        return Broker { pid: -1, channel: -1 }
+    }
+    if profile != (label[0] == APPARMOR_DOCKER) { fail std.os.Errno { code: 13 } }
+    d.setup_inodes = [local, remote]
+    d.label = label[0]
+    d.factory = pair.0
+    Broker { pid, channel: pair.0 }
+}
+
+test "Docker IP address actors require matching credentials and a narrow bind capability" {
+    let status = "Uid:\t42\t0\t0\t0\nGid:\t4\t5\t5\t5\nGroups:\t7 7 777\nNStgid:\t1\nCapPrm:\t4fb\nCapEff:\t4fb\nCapBnd:\t4fb\n"
+    let identity = address_identity(status, BIND_SERVICE)?
+    assert std.bytes.load_u32_le(identity, 0) == 42
+    assert std.bytes.load_u32_le(identity, 4) == BIND_SERVICE
+    assert std.bytes.load_u32_le(identity, 16) == 5
+    assert std.bytes.load_u32_le(identity, 20) == 3
+    assert (try address_identity(status, 0)).is_err()
+    identity.put_u32_le(8, 1)
+    assert (try validate_address_identity(identity, BIND_SERVICE)).is_err()
+    identity.put_u32_le(8, 0)
+    identity.put_u32_le(12, 1)
+    assert (try validate_address_identity(identity, BIND_SERVICE)).is_err()
+    identity.put_u32_le(4, 0)
+    validate_address_identity(identity, BIND_SERVICE)?
+    identity.put_u32_le(20, 4)
+    assert (try validate_address_identity(identity, BIND_SERVICE)).is_err()
+}
+
+test "Docker IP address requests normalize IPv4 padding and reject foreign addresses" {
+    let data = std.bytes.Bytes.zeroed(128)
+    data.put_u16_le(0, 2)
+    data.put_u16_be(2, 32000)
+    data.put_u32_be(4, 0x7f000001)
+    data.put_u64_le(8, 98765)
+    let parsed = bridge_address(49, 2, data)?
+    assert parsed.len() == 16 && std.bytes.load_u64_le(parsed, 8) == 0
+    assert std.bytes.load_u16_be(parsed, 2) == 32000
+    data.put_u16_le(0, 1)
+    assert (try bridge_address(42, 2, data)).is_err()
+    data.put_u16_le(0, 0)
+    assert (try bridge_address(49, 2, data)).is_err()
+    assert bridge_address(42, 2, data)?.len() == 16
+    data.put_u16_le(0, 10)
+    assert (try bridge_address(49, 2, data)).is_err()
+    assert (try bridge_address(42, 10, data.view_range(0, 22))).is_err()
+}
+
+// O_NONBLOCK is mutable through aliases. A blocking TCP connect must
+// not stall the supervisor or prevent another identity from binding a
+// listener. Keep one idle stream worker per current identity. Each
+// busy worker has exactly one outstanding request. No descriptor or
+// guest payload can arrive in the reply direction.
+priv fn DockerAddresses.connect(mut d: DockerAddresses, r: Request, fd: i32, data: [u8])
+    needs { Linux } fails { std.os.Errno } {
+    if d.pending.len() >= BRIDGE_CONNECT_LIMIT { fail std.os.Errno { code: 11 } }
+    let port = if d.idle is .Some(cached) { d.idle = .None; cached } else { d.spawn(true)? }
+    errdefer close(port.channel)
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    transfer_binary_rights(port.channel, data, [fd], 0x4040)?
+    d.pending.push(BridgeConnect { request: r, port, generation: d.generation })
+}
+
+fn DockerAddresses.finish(mut d: DockerAddresses, fds: Vec<u64>, start: u64) needs { Linux } {
+    let i = d.pending.len()
+    while i > 0 {
+        i = i - 1
+        if !ready(fds[start + i]) { continue }
+        let pending = d.pending.swap_remove(i) ?? { continue }
+        let fd = pending.port.channel
+        if pending.canceled || !pending.request.valid() { close(fd); continue }
+        let result: [u8; 4] = [0, 0, 0, 0]
+        let n = Linux.recv(fd, mut result, 0x60) ?? -1
+        let code = std.bytes.load_u32_le(result, 0)
+        if n != 4 || code > 4095 {
+            close(fd)
+            pending.request.respond(0, if n == 0 { 11 } else { 5 })
+            continue
+        }
+        if pending.generation == d.generation && d.idle.is_none() { d.idle = .Some(pending.port) }
+        else { close(fd) }
+        pending.request.respond(0, code)
+    }
+}

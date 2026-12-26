@@ -10,6 +10,7 @@ struct SemOp { number: u64, delta: i32, flags: u16 }
 
 struct SemBatch {
     undo_id: u64 = 0
+    adjusts: bool = false
     request: Request
     ops: Vec<SemOp> = []
     host: i32
@@ -19,8 +20,9 @@ struct SemBatch {
     zero: bool = false
 }
 
-// One pidfd per thread group with outstanding SEM_UNDO adjustments.
-// PID reuse cannot accidentally apply an old adjustment to a new task.
+// Every adjustment in a set uses the same lifetime source, chosen by
+// trace_undo at launch and again on restore. The tracer tracks list
+// membership. Notify-only sandboxes pin the owning process instead.
 struct Adjustment {
     undo_id: u64 = 0
     host: i32
@@ -88,7 +90,9 @@ fn stage_sem(s: SemSet, mut batch: SemBatch, prior: u64) -> Journal {
 fn attempt_sem(mut s: SemSet, mut batch: SemBatch, now: u64) -> bool needs { Linux } {
     let r = batch.request
     if !r.valid() { return true }
-    let owner = 0u64
+    // A batch that cannot change an adjustment need not look up a
+    // prior one, even when many other processes share this set.
+    let owner = if batch.adjusts { 0u64 } else { s.undo.len() }
     while owner < s.undo.len() {
         let matches = if batch.undo_id == 0 { s.undo[owner].host == batch.host }
             else { s.undo[owner].undo_id == batch.undo_id }
@@ -141,19 +145,21 @@ fn wake_sem(mut s: SemSet, now: u64) needs { Linux } {
     }
 }
 
+priv fn SemSet.watches_exits(s: SemSet) -> bool {
+    !s.undo.is_empty() && s.undo[0].undo_id == 0
+}
+
 fn wait_sem(domain: SemDomain, mut poll: Vec<u64>, timeout: i32) -> i32 needs { std.sys.Clock } {
     let deadline = 0u64
     for s in domain.sets {
-        for action in s.undo {
-            // A tracer event wakes the poller when the last user leaves.
-            // Keep one slot per adjustment so the snapshot stays aligned.
-            poll.push(if action.fd < 0 { 0xffffffff } else { watch(action.fd) })
-        }
+        if s.watches_exits() { for action in s.undo { poll.push(watch(action.fd)) } }
         for key in s.pending.keys_view() {
             let .Some(b) = s.pending.get_view(key) else { continue }
             if b.deadline != 0 && (deadline == 0 || b.deadline < deadline) { deadline = b.deadline }
         }
     }
+    // Other tracer consumers may already have drained the exit event.
+    if domain.owners.released && !domain.sets.is_empty() { return 0 }
     deadline_timeout(deadline, timeout)
 }
 
@@ -180,20 +186,29 @@ fn apply_exit(mut s: SemSet, i: u64) needs { Linux } {
 }
 
 fn service_sem(mut domain: SemDomain, poll: Vec<u64>, base: u64) needs { Linux, std.sys.Clock } {
+    let released = domain.owners.released
+    domain.owners.released = false
     if domain.sets.is_empty() { return }
-    let now = std.sys.Clock.now()
+    let now = 0u64
     let offset = base
     for set in mut domain.sets {
-        let i = set.undo.len()
-        let end = offset + i
-        while i > 0 {
-            i = i - 1
-            let token = set.undo[i].undo_id
-            let done = if token == 0 { ready(poll[offset + i]) } else { !domain.owners.users.contains(token) }
-            if done { apply_exit(mut set, i) }
+        let native = set.watches_exits()
+        if native || released {
+            // Use the pre-removal length for the next set's offset.
+            // Traced adjustments do not occupy any poll slots.
+            let i = set.undo.len()
+            let end = if native { offset + i } else { offset }
+            while i > 0 {
+                i = i - 1
+                let done = if native { ready(poll[offset + i]) } else { !domain.owners.users.contains(set.undo[i].undo_id) }
+                if done { apply_exit(mut set, i) }
+            }
+            offset = end
         }
-        offset = end
-        wake_sem(mut set, now)
+        if !set.pending.is_empty() {
+            if now == 0 { now = std.sys.Clock.now() }
+            wake_sem(mut set, now)
+        }
     }
 }
 
@@ -238,12 +253,17 @@ fn sem_get(mut domain: SemDomain, scope: IpcScope, r: Request) needs { Linux } {
     r.respond(id, 0)
 }
 
-fn sem_op(mut s: SemSet, r: Request, access: u32, now: u64, undo_id: u64) needs { Linux } {
+fn sem_op(mut d: SemDomain, index: u64, r: Request, access: u32, now: u64, undo_id: u64) needs { Linux } {
     if r.c == 0 { r.respond(0, 22); return }
     let data = r.input(r.b, r.c * 6) ?? { r.respond(0, 14); return }
-    let host = request_group(r)
-    if host == 0 { r.respond(0, 3); return }
-    let batch = SemBatch { request: r, host, guest: queue_pid(r), undo_id }
+    // The first two NStgid values come from the same status read.
+    // They identify the pidfd target and the IPC namespace's GETPID.
+    let ids = (descriptor_info(guest_credential_status(r.tid), "NStgid:") ?? "").split("\t")
+    if ids.len() < 2 { r.respond(0, 3); return }
+    let host = id_number(ids[0]) ?? 0
+    let guest = id_number(ids[1]) ?? 0
+    if host <= 0 || guest <= 0 { r.respond(0, 3); return }
+    let batch = SemBatch { request: r, host, guest: guest.to_u32(), undo_id }
     if r.nr == 220 && r.d != 0 {
         let spec = r.input(r.d, 16) ?? { r.respond(0, 14); return }
         let sec = std.bytes.load_u64_le(spec, 0)
@@ -257,15 +277,19 @@ fn sem_op(mut s: SemSet, r: Request, access: u32, now: u64, undo_id: u64) needs 
         let raw = std.bytes.load_u16_le(data, i * 6 + 2).to_i32()
         let delta = if raw > 32767 { raw - 65536 } else { raw }
         let flags = std.bytes.load_u16_le(data, i * 6 + 4)
-        if num >= s.values.len() { r.respond(0, 27); return }
-        if delta != 0 { alter = true }
+        if num >= d.sets[index].values.len() { r.respond(0, 27); return }
+        if delta != 0 {
+            alter = true
+            if (flags & SEM_UNDO) != 0 { batch.adjusts = true }
+        }
         batch.ops.push(SemOp { number: num, delta, flags })
     }
     if (access & (if alter { 2u32 } else { 4u32 })) == 0 { r.respond(0, 13); return }
-    if attempt_sem(mut s, mut batch, now) { wake_sem(mut s, now); return }
-    if s.pending.len() >= 1024 { r.respond(0, 11); return }
-    s.pending.insert(s.next, batch)
-    s.next = s.next + 1
+    if attempt_sem(mut d.sets[index], mut batch, now) { wake_sem(mut d.sets[index], now); return }
+    if !d.may_wait() { r.respond(0, 11); return }
+    let key = d.sets[index].next
+    d.sets[index].pending.insert(key, batch)
+    d.sets[index].next = key + 1
 }
 
 fn sem_stat(s: SemSet, uid: u32, gid: u32) -> std.bytes.Bytes {
@@ -411,7 +435,7 @@ fn sem_call(mut domain: SemDomain, scope: IpcScope, r: Request, uid: u32, gid: u
             else { owner.shift(scope, r) ?? { r.respond(0, 13); return } }
         let access = (domain.sets[i].mode >> shift) & 7
         if r.nr != 66 {
-            sem_op(mut domain.sets[i], r, access, now, undo_id)
+            sem_op(mut domain, i, r, access, now, undo_id)
             return
         }
         if cmd == 0 {
@@ -443,6 +467,36 @@ test "atomic semop journal does not commit blocked prefixes" {
     let ok = stage_sem(set, mut b, 0)
     assert ok.values.lookup(0) == .Some(2)
     assert ok.undo.lookup(0) == .Some(1)
+}
+
+test "traced semaphore undo waits for the last user without occupying poll slots" {
+    provide { Linux, std.sys.Clock.Fixed } {
+        let d = SemDomain {}
+        let token = d.owners.of_task(8)
+        d.owners.share(8, 9)
+        let action = Adjustment { host: 8, guest: 3, undo_id: token, fd: -1 }
+        action.changes.insert(0, -2)
+        d.sets.push(SemSet { id: 1, key: 0, mode: 384, changed: 0, values: [3], pids: [0], undo: [action] })
+        let fd = Linux.memfd(c"undo-poll", 1)?
+        let other = Adjustment { host: 10, guest: 4, fd }
+        other.changes.insert(0, 4)
+        d.sets.push(SemSet { id: 2, key: 0, mode: 384, changed: 0, values: [0], pids: [0], undo: [other] })
+        let poll: Vec<u64> = [0]
+        assert wait_sem(d, mut poll, 50) == 50
+        assert poll.len() == 2 && poll[1] == watch(fd)
+        d.owners.leave(8)
+        service_sem(mut d, poll, 1)
+        assert d.sets[0].values[0] == 3 && d.sets[1].values[0] == 0
+        d.owners.leave(9)
+        poll.clear()
+        poll.push(0)
+        assert wait_sem(d, mut poll, 50) == 0 && poll.len() == 2
+        poll[1] = poll[1] | (1u64 << 48)
+        service_sem(mut d, poll, 1)
+        assert !d.owners.released && d.sets[0].undo.is_empty() && d.sets[1].undo.is_empty()
+        assert d.sets[0].values[0] == 1 && d.sets[1].values[0] == 4
+        assert d.sets[0].pids[0] == 3 && d.sets[1].pids[0] == 4
+    }
 }
 
 fn remove_semaphore_set(mut domain: SemDomain, i: u64) needs { Linux } {

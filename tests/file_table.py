@@ -117,6 +117,50 @@ for action in ("unshare", "range", "shared"):
         assert syscall(8, fd, 0, 1) == -1 and c.get_errno() == errno.EBADF
     unlocked()
 
+# Two F_DUPFD searches must allocate different slots with a common
+# offset. A nonleader exec takes the leader's TID and only the aliases
+# marked inheritable. Require both previously free numbers to remain
+# available after CLOEXEC even when the survivor has a lower number.
+fd = acquire()
+assert os.lseek(fd, 2, 0) == 2
+keep = fcntl.fcntl(fd, fcntl.F_DUPFD, 80)
+drop = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 80)
+assert (keep, drop) == (80, 81)
+assert os.dup2(keep, 82) == 82
+assert os.dup2(drop, 83, inheritable=False) == 83
+assert os.lseek(83, 0, 1) == 2
+os.close(fd)
+pid = os.fork()
+if pid == 0:
+    def inherit():
+        assert syscall(272, 0x400) == 0, c.get_errno()
+        os.execv(sys.executable, [sys.executable, "-ISB", "-c", """
+import errno, os
+for fd in (81, 83):
+    try:
+        os.fstat(fd)
+    except OSError as e:
+        assert e.errno == errno.EBADF
+    else:
+        raise AssertionError(fd)
+assert os.fstat(80) == os.fstat(82)
+assert os.read(80, 2) == b'cd'
+assert os.lseek(82, 0, 1) == 4
+os.close(80)
+os.close(82)
+"""])
+    worker = threading.Thread(target=inherit)
+    worker.start()
+    worker.join()
+    os._exit(10)
+assert os.waitpid(pid, 0) == (pid, 0)
+assert os.lseek(keep, 0, 1) == 4
+for slot in (80, 81, 82):
+    os.close(slot)
+assert_locked()
+os.close(83)
+unlocked()
+
 # Closing the last CLOEXEC alias must also release its advisory lock.
 fd = acquire()
 assert not os.get_inheritable(fd)

@@ -83,6 +83,42 @@ with open("/tmp/locks", "wb") as writer, open("/tmp/locks", "rb") as reader:
     os.close(alias)
     fcntl.flock(reader, fcntl.LOCK_EX | fcntl.LOCK_NB)
     fcntl.flock(reader, fcntl.LOCK_UN)
+# OFD records follow the open description, unlike POSIX process locks.
+def record(kind, start=0, length=0, base=os.SEEK_SET, owner=0):
+    return struct.pack("=hh4xqqi4x", kind, base, start, length, owner)
+
+
+def conflict(fd, first=0, length=0):
+    data = fcntl.fcntl(fd, fcntl.F_OFD_GETLK, record(fcntl.F_WRLCK, first, length))
+    return struct.unpack("=hh4xqqi4x", data)
+
+
+with open("/tmp/locks", "r+b") as first, open("/tmp/locks", "r+b") as other:
+    a, b = first.fileno(), other.fileno()
+    alias = os.dup(a)
+    os.ftruncate(a, 128)
+    os.lseek(a, 64, 0)
+    setlk = fcntl.F_OFD_SETLK
+    fcntl.fcntl(alias, setlk, record(fcntl.F_WRLCK, -8, -6, os.SEEK_CUR))
+    assert conflict(b) == (fcntl.F_WRLCK, 0, 50, 6, -1)
+    assert conflict(a)[0] == fcntl.F_UNLCK
+    assert conflict(b, 56, 10)[0] == fcntl.F_UNLCK
+    error(errno.EAGAIN, fcntl.fcntl, b, setlk, record(fcntl.F_RDLCK, 51, 1))
+    error(errno.EINVAL, fcntl.fcntl, a, setlk, record(fcntl.F_WRLCK, owner=1))
+    assert lib.syscall(72, b, setlk, 0) == -1 and c.get_errno() == errno.EFAULT
+    first.close()
+    assert conflict(b)[-1] == -1
+    fcntl.fcntl(alias, setlk, record(fcntl.F_UNLCK))
+    assert conflict(b)[0] == fcntl.F_UNLCK
+    fcntl.fcntl(alias, setlk, record(fcntl.F_RDLCK, -10, 0, os.SEEK_END))
+    assert conflict(b) == (fcntl.F_RDLCK, 0, 118, 0, -1)
+    os.close(alias)
+    assert conflict(b)[0] == fcntl.F_UNLCK
+    # F_OFD_GETLK must return a guest PID for a classic POSIX conflict.
+    fcntl.lockf(b, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    assert conflict(b)[-1] == os.getpid()
+    fcntl.lockf(b, fcntl.LOCK_UN)
+
 notifier = lib.syscall(294, os.O_NONBLOCK)
 assert notifier >= 0, c.get_errno()
 os.chdir("/tmp")

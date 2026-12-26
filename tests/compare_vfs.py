@@ -50,6 +50,48 @@ def exercise():
                                          for x in (fd, alias, other)])
     fcntl.fcntl(fd, fcntl.F_SETFL, 0)
     os.lseek(alias, 2, os.SEEK_SET)
+    import struct
+    import termios
+
+    def available(n):
+        return struct.unpack("i", fcntl.ioctl(n, termios.FIONREAD, bytes(4)))[0]
+
+    record("bad cwd file", os.fchdir, fd)
+    record("bad cwd descriptor", os.fchdir, 123456)
+    record("unchanged cwd", lambda: os.getcwdb() == root + b"/" + name)
+    record("file bytes remaining", available, fd)
+    lengths = (bytearray(1), bytearray(), bytearray(4))
+    record("short sequential vector", os.readv, alias, lengths)
+    record("short vector data", lambda: b"".join(lengths).hex())
+    record("shared vector offset", os.lseek, fd, 0, os.SEEK_CUR)
+    os.lseek(alias, 2, os.SEEK_SET)
+    # Compare conflicts across open descriptions and aliases.
+    def lock(n, change, kind):
+        key = struct.pack("=hh4xqqi4x", kind, 0, 1, 2, 0)
+        reply = fcntl.fcntl(n, fcntl.F_OFD_SETLK if change else fcntl.F_OFD_GETLK, key)
+        return list(struct.unpack("=hh4xqqi4x", reply))
+
+    record("OFD lock", lock, fd, True, fcntl.F_WRLCK)
+    record("OFD conflict", lock, other, False, fcntl.F_RDLCK)
+    record("OFD alias", lock, alias, False, fcntl.F_WRLCK)
+    record("OFD unlock", lock, alias, True, fcntl.F_UNLCK)
+    record("OFD after unlock", lock, other, False, fcntl.F_WRLCK)
+
+    reader, writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+    clone = os.dup(reader)
+    record("pipe flags", lambda: [os.get_inheritable(reader), os.get_blocking(writer)])
+    record("pipe empty", lambda: os.read(clone, 8).hex())
+    record("pipe writev", os.writev, writer, [b"pipe", b"bytes"])
+    record("pipe bytes queued", available, reader)
+    record("pipe partial read", lambda: os.read(clone, 3).hex())
+    record("pipe bytes remaining", available, writer)
+    record("pipe nonblocking ioctl", lambda: fcntl.ioctl(reader, termios.FIONBIO, bytes(4)).hex())
+    record("pipe shared mode", os.get_blocking, clone)
+    os.close(writer)
+    record("pipe drain", lambda: os.read(reader, 8).hex())
+    record("pipe EOF", lambda: os.read(clone, 1).hex())
+    os.close(clone)
+    os.close(reader)
     record("read at offset", lambda: os.pread(alias, 2, 5).hex())
     record("alias offset", lambda: os.read(fd, 2).hex())
     record("independent offset", lambda: os.read(other, 1).hex())
@@ -107,6 +149,22 @@ def exercise():
     os.fchdir(parent)
     os.close(work)
     os.close(parent)
+    # File seals are inode properties. Descriptor flags apply per
+    # slot, while aliases share the position and the open status.
+    mem = os.memfd_create("vfs", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    duplicate = fcntl.fcntl(mem, fcntl.F_DUPFD, 60)
+    record("memory file slots", lambda: [os.get_inheritable(x) for x in (mem, duplicate)])
+    record("memory file owner", lambda: os.fstat(mem).st_uid == os.geteuid())
+    record("memory file write", os.write, duplicate, b"payload")
+    record("memory file offset", os.lseek, mem, 0, os.SEEK_CUR)
+    record("memory file seal", fcntl.fcntl, mem, fcntl.F_ADD_SEALS, fcntl.F_SEAL_GROW)
+    record("memory file shared seal", fcntl.fcntl, duplicate, fcntl.F_GET_SEALS)
+    record("memory file refused extension", os.ftruncate, duplicate, 20)
+    os.close(mem)
+    record("memory file write seal", fcntl.fcntl, duplicate, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE)
+    record("memory file refused write", os.pwrite, duplicate, b"x", 1)
+    record("memory file readback", lambda: os.pread(duplicate, 7, 0).hex())
+    os.close(duplicate)
     print(json.dumps(results, sort_keys=True))
 
 

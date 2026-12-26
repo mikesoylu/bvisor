@@ -14,13 +14,18 @@ struct DispositionTable {
 struct TaskActions {
     owners: Map<i32, u64> = Map.new<i32, u64>()
     tables: Map<u64, DispositionTable> = Map.new<u64, DispositionTable>()
+    verified: Map<u64, Vec<SavedAction>> = Map.new<u64, Vec<SavedAction>>()
     serial: u64 = 0
 }
 
 fn TaskActions.leave(mut actions: TaskActions, tid: i32) {
     let id = actions.owners.remove(tid) ?? { return }
     let table = actions.tables.lookup(id) ?? { return }
-    if table.users <= 1 { let _ = actions.tables.remove(id); return }
+    if table.users <= 1 {
+        if !actions.verified.is_empty() { let _ = actions.verified.remove(id) }
+        let _ = actions.tables.remove(id)
+        return
+    }
     table.users = table.users - 1
     actions.tables.insert(id, table)
 }
@@ -32,13 +37,35 @@ fn TaskActions.start(mut actions: TaskActions, tid: i32, state: DispositionTable
     actions.tables.insert(actions.serial, DispositionTable { changed: state.changed, ignored: state.ignored })
 }
 
+// The sealed loader installed these exact records and verified each
+// syscall's return value before any guest instruction could execute.
+// SA_RESETHAND can change a disposition during signal delivery without
+// another syscall. Keep those records native from the outset.
+fn TaskActions.restored(mut actions: TaskActions, tid: i32, ignored: u64, handlers: Vec<SavedAction>) {
+    let table = DispositionTable { ignored: .Some(ignored) }
+    let stable = Vec.new<SavedAction>()
+    for action in handlers {
+        if (action.flags & 0x80000000) != 0 { table.changed = table.changed | action_bit(action.number) }
+        else { stable.push(action) }
+    }
+    actions.start(tid, table)
+    if !stable.is_empty() { actions.verified.insert(actions.serial, stable) }
+}
+
 // CLONE_SIGHAND is independent of CLONE_THREAD. The shared table can
 // outlive its original leader or be shared between two processes.
 fn TaskActions.born(mut actions: TaskActions, parent: i32, child: i32, shared: bool) {
     actions.leave(child)
     let id = actions.owners.lookup(parent) ?? { return }
     let table = actions.tables.lookup(id) ?? { return }
-    if !shared { actions.start(child, table); return }
+    if !shared {
+        actions.start(child, table)
+        if !actions.verified.is_empty() && actions.verified.get_view(id) is .Some(records) {
+            let copy = records.to_owned()
+            actions.verified.insert(actions.serial, copy)
+        }
+        return
+    }
     table.users = table.users + 1
     actions.tables.insert(id, table)
     actions.owners.insert(child, id)
@@ -79,16 +106,53 @@ priv fn TaskActions.handler(mut actions: TaskActions, tid: i32, number: u32) -> 
     .Some(if (ignored & bit) != 0 { 1u64 } else { 0u64 })
 }
 
+fn TaskActions.record(mut actions: TaskActions, tid: i32, number: u32) -> Option<SavedAction> needs { Linux } {
+    if !actions.verified.is_empty() {
+        let id = actions.owners.lookup(tid) ?? { return .None }
+        if actions.verified.get_view(id) is .Some(records) {
+            let table = actions.tables.lookup(id) ?? { return .None }
+            if (table.changed & action_bit(number)) != 0 { return .None }
+            for action in records.to_owned() { if action.number == number { return .Some(action) } }
+        }
+    }
+    let handler = actions.handler(tid, number) ?? { return .None }
+    .Some(SavedAction { number, handler, flags: 0, restorer: 0, mask: 0 })
+}
+
 priv fn application_disposition(mut actions: TaskActions, r: Request) -> bool
     needs { Linux } fails { std.os.Errno } {
     let number = (r.a & 0xffffffff).to_u32()
     if r.b != 0 || r.d != 8 || number == 0 || number > 64 { fail std.os.Errno { code: 22 } }
     if r.c == 0 { return true }
-    let handler = actions.handler(r.tid.to_i32(), number) ?? { return false }
+    let action = actions.record(r.tid.to_i32(), number) ?? { return false }
     let result = std.bytes.Bytes.zeroed(32)
-    result.put_u64_le(0, handler)
+    result.put_u64_le(0, action.handler)
+    result.put_u64_le(8, action.flags)
+    result.put_u64_le(16, action.restorer)
+    result.put_u64_le(24, action.mask)
     stopped_output(r.tid.to_i32(), r.c, result)?
     true
+}
+
+test "verified handler records survive fork but not setter invalidation, reset or exec" {
+    provide { Linux } {
+        let actions = TaskActions {}
+        let fixed = SavedAction { number: 10, handler: 0x10000, flags: 0x14000004, restorer: 0x20000, mask: 0x40 }
+        let once = fixed
+        once.number = 12
+        once.flags = once.flags | 0x80000000
+        actions.restored(20, 0x20, [fixed, once])
+        actions.born(20, 23, true)
+        actions.born(23, 24, false)
+        assert same_action(actions.record(23, 10), fixed)
+        assert actions.record(23, 12).is_none()
+        actions.change(23, 10)
+        assert actions.record(20, 10).is_none() && same_action(actions.record(24, 10), fixed)
+        actions.start(24, DispositionTable { ignored: .Some(0) })
+        assert actions.handler(24, 10) == .Some(0)
+        for tid in [20i32, 23, 24] { actions.leave(tid) }
+        assert actions.verified.is_empty() && actions.tables.is_empty() && actions.owners.is_empty()
+    }
 }
 
 test "dispositions copy on fork, share with CLONE_SIGHAND and separate on exec" {

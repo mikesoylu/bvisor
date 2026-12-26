@@ -78,6 +78,15 @@ for family, host in ((2, "127.0.0.1"), (10, "::1")):
         assert client.send(b"x" * 65507) == 65507
         assert available(server) == 65507
         assert server.recv(65535) == b"x" * 65507
+        vectors = [bytes([i % 256]) for i in range(1024)]
+        assert client.sendmsg(vectors) == len(vectors)
+        buffers = [bytearray(1) for _ in vectors]
+        n, extra, flags, peer = server.recvmsg_into(buffers)
+        assert (n, extra, flags, peer) == (len(vectors), [], 0, src)
+        assert b"".join(buffers) == b"".join(vectors)
+        rejected(lambda: client.sendmsg(vectors + [b"x"]), errno.EMSGSIZE)
+        rejected(lambda: client.sendmsg([bytes(60000), bytes(6000)]), errno.EMSGSIZE)
+        assert not event.poll(0)
         assert client.send(b"fork") == 4
         child = os.fork()
         if child == 0:

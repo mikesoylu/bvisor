@@ -4,6 +4,7 @@ import errno
 import fcntl
 import os
 import stat
+import threading
 
 lib = c.CDLL(None, use_errno=True)
 
@@ -19,6 +20,61 @@ def refused(codes, fn, *args, **kwargs):
 
 os.umask(0o027)
 os.chdir("/tmp")
+
+
+def directory_mode(name, mask):
+    os.mkdir(name, 0o777)
+    assert stat.S_IMODE(os.stat(name).st_mode) == 0o777 ^ mask
+    os.rmdir(name)
+
+
+assert os.umask(0o1027) == 0o027
+directory_mode("initial", 0o027)
+directory_mode("reuse", 0o027)
+seen = []
+
+
+def set_mask(private):
+    if private:
+        assert lib.syscall(272, 0x200) == 0, c.get_errno()
+    old = os.umask(0o077)
+    directory_mode("private" if private else "shared", 0o077)
+    seen.append(old)
+
+
+for private in (True, False):
+    thread = threading.Thread(target=set_mask, args=(private,))
+    thread.start()
+    thread.join()
+    directory_mode("after", 0o027 if private else 0o077)
+assert seen == [0o027, 0o027]
+assert os.umask(0o027) == 0o077
+child = os.fork()
+if not child:
+    assert os.umask(0o022) == 0o027
+    directory_mode("fork", 0o022)
+    os._exit(0)
+assert os.waitpid(child, 0) == (child, 0)
+directory_mode("parent", 0o027)
+
+# Simultaneous writers can leave their syscall stops in either order.
+barrier = threading.Barrier(2)
+def writer(value):
+    for _ in range(12):
+        barrier.wait(2)
+        os.umask(value)
+
+
+threads = [threading.Thread(target=writer, args=(mask,)) for mask in (0o003, 0o070)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+os.mkdir("raced")
+winner = os.umask(0o027)
+assert winner in (0o003, 0o070)
+assert stat.S_IMODE(os.stat("raced").st_mode) == 0o777 ^ winner
+os.rmdir("raced")
 os.mkdir("a")
 os.mkdir("b")
 assert stat.S_IMODE(os.stat("a").st_mode) == 0o750

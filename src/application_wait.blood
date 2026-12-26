@@ -41,6 +41,25 @@ priv fn matches_wait(kind: WaitClass, flags: u64) -> bool {
     (flags & 0x40000000) != 0 || ((flags & 0x80000000) != 0) == (kind is .Alternate)
 }
 
+// After wait_selector has excluded positive PIDs, pidfds and INT_MIN,
+// normalize the two wait ABIs. No group means every child. Group zero
+// always means the caller's current group, never the namespace's init.
+priv fn wait_job(r: Request) -> Option<u32> {
+    let first = (r.a & 0xffffffff).to_u32()
+    if r.nr == 247 {
+        if first == 0 { return .None }
+        return .Some((r.b & 0xffffffff).to_u32())
+    }
+    if first == 0xffffffff { return .None }
+    if first == 0 { return .Some(0) }
+    .Some((0x100000000 - first.to_u64()).to_u32())
+}
+
+priv fn exit_poll(r: Request) -> bool {
+    if r.nr == 61 { return (r.c & 0x1fffffff) == 1 }
+    (r.d & 0x1efffffe) == 4
+}
+
 // A sibling can normally wait for the creator's children. __WNOTHREAD
 // restricts that rule to the specific thread. Before denying a sibling,
 // confirm the child is still on the creator's list. Linux can reparent
@@ -80,8 +99,7 @@ priv fn wait_running(table: TaskIdentities, r: Request, child: i32, borrowed: i3
         if fields.len() <= 35 || fields[35] == "17" { return false }
     }
     if !matches_wait(birth.wait_class, flags) { fail std.os.Errno { code: 10 } }
-    if r.nr == 61 && (flags & 0x1fffffff) != 1 { return false }
-    if r.nr == 247 && (flags & 0x1efffffe) != 4 { return false }
+    if !exit_poll(r) { return false }
     let nonblocking = (flags & 1) != 0
     if !nonblocking && (borrowed < 0 || ((Linux.fcntl(borrowed, 3, 0) ?? 0) & 0x800) == 0) { return false }
     let fd = if borrowed >= 0 { borrowed } else { (Linux.pidfd(434, child.to_i64(), 0) ?? -1).to_i32() }
@@ -91,6 +109,31 @@ priv fn wait_running(table: TaskIdentities, r: Request, child: i32, borrowed: i3
     if (Linux.poll(mut state, 1, 0) ?? -1) != 0 { return false }
     if !nonblocking { fail std.os.Errno { code: 11 } }
     true
+}
+
+// A common process supervisor polls its only child via waitpid(-1) or
+// its current job. With one thread stopped at the call, no sibling can
+// consume an event or create a child. Match a complete children record,
+// not the current group leader's PID, which may no longer exist. Never
+// synthesize a missing-group error from a snapshot of live membership.
+priv fn sole_wait_child(table: TaskIdentities, r: Request) -> bool needs { Linux } fails { std.os.Errno } {
+    if !exit_poll(r) || (r.nr == 247 && (r.d & 1) == 0) { return false }
+    let tid = r.tid.to_i32()
+    let group = table.group_state(tid) ?? { return false }
+    if group.users != 1 { return false }
+    let children = proc_numeric("/proc/$tid/task/$tid/children")
+    if children.len() < 2 || children.len() > 11 || !children.ends_with(" ") { return false }
+    let child = id_number(children[0..children.len() - 1]) ?? { return false }
+    if !table.created(tid, child) { return false }
+    if wait_job(r) is .Some(requested) {
+        let wanted = if requested == 0 {
+            job_number(guest_credential_status(r.tid), false) ?? { return false }
+        } else { requested.to_u64() }
+        if wanted == 0 || job_number(guest_credential_status(child.to_u32()), false) != .Some(wanted) {
+            return false
+        }
+    }
+    wait_running(table, r, child, -1)?
 }
 
 // Resolve positive task IDs in the actual caller's PID namespace.
@@ -111,7 +154,7 @@ priv fn wait_child(table: TaskIdentities, r: Request, only_init: bool) -> bool n
         if selected == 0 {
             // No child or exec job has ever existed in this sandbox.
             if only_init { fail std.os.Errno { code: 10 } }
-            return false
+            return sole_wait_child(table, r)?
         }
         if table.members.lookup(tid) is .Some(ids) {
             if selected == ids.pid || selected == ids.tid { fail std.os.Errno { code: 10 } }
@@ -176,6 +219,11 @@ test "wait selectors distinguish tasks, groups, pidfds and reserved options" {
     assert wait_selector(r)? == 123
     r.a = 0xffffffff
     assert wait_selector(r)? == 0
+    assert wait_job(r).is_none()
+    r.a = 0xfffffffffffffff9
+    assert wait_job(r) == .Some(7)
+    r.a = 0
+    assert wait_job(r) == .Some(0)
     r.a = 0x80000000
     assert (try wait_selector(r)).is_err()
     r.nr = 247
@@ -190,6 +238,12 @@ test "wait selectors distinguish tasks, groups, pidfds and reserved options" {
         r.a = kind
         assert wait_selector(r)? == 0
     }
+    r.a = 0
+    assert wait_job(r).is_none()
+    r.a = 2
+    assert wait_job(r) == .Some(0)
+    r.b = 0x100000007
+    assert wait_job(r) == .Some(7)
     r.d = 20
     assert (try wait_selector(r)).is_err()
 }

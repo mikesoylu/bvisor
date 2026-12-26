@@ -74,12 +74,84 @@ priv fn docker_group_ids(count: u32, groups: [u8]) -> bool {
     true
 }
 
-fn docker_change_entry(r: Request) -> DockerAuthority needs { Linux } fails { std.os.Errno } {
+fn docker_credential_call(nr: u64) -> bool {
+    match nr {
+        105 | 106 | 113 | 114 | 116 | 117 | 119 | 122 | 123 | 126 => true,
+        _ => false,
+    }
+}
+
+fn docker_change_request(tid: i32, regs: [u8]) -> Request {
+    Request { fd: -1, id: 0, tid: tid.to_u32(), nr: std.bytes.load_u32_le(regs, 120),
+        a: std.bytes.load_u64_le(regs, 112), b: std.bytes.load_u64_le(regs, 104), c: std.bytes.load_u64_le(regs, 96) }
+}
+
+priv fn user_transition(nr: u32) -> bool { nr == 105 || nr == 113 || nr == 117 || nr == 122 }
+
+// Work from the original values throughout setre[ug]id: changing the
+// real ID or setting an effective ID distinct from the original real ID
+// also installs that resulting effective ID as the saved ID.
+priv fn predicted_ids(r: Request, prior: [u32; 4], effective: u64) -> [u32; 4] {
+    let a = (r.a & 0xffffffff).to_u32()
+    let b = (r.b & 0xffffffff).to_u32()
+    let c = (r.c & 0xffffffff).to_u32()
+    if r.nr == 122 || r.nr == 123 { return [prior[0], prior[1], prior[2], a] }
+    if r.nr == 105 || r.nr == 106 {
+        let grant = if r.nr == 105 { 128u64 } else { 64u64 }
+        if (effective & grant) != 0 { return [a, a, a, a] }
+        return [prior[0], a, prior[2], a]
+    }
+    let real = if a == 0xffffffff { prior[0] } else { a }
+    let current = if b == 0xffffffff { prior[1] } else { b }
+    let saved = prior[2]
+    if r.nr == 113 || r.nr == 114 {
+        if a != 0xffffffff || (b != 0xffffffff && b != prior[0]) { saved = current }
+    } else if c != 0xffffffff { saved = c }
+    [real, current, saved, current]
+}
+
+priv fn confirmed_ids(r: Request, prior: [u32; 4], after: [u32; 4], effective: u64, result: u64) -> bool {
+    let expected = predicted_ids(r, prior, effective)
+    if r.nr == 122 || r.nr == 123 {
+        // setfs[ug]id reports the *old* ID, even for an LSM refusal.
+        return result == prior[3].to_u64() && (after == expected || after == prior)
+    }
+    if result != 0 { return false }
+    if after == expected { return true }
+    // A no-op may return without resetting a distinct filesystem ID.
+    after == prior && expected[0] == prior[0] && expected[1] == prior[1] && expected[2] == prior[2]
+}
+
+// A local result skips Linux completely. Only an admitted mutation
+// continues, and even that remains stopped until its result is checked.
+fn docker_change_entry(mut d: DockerCredentials, r: Request) -> (DockerAuthority, Option<u64>)
+    needs { Linux } fails { std.os.Errno } {
+    let tid = r.tid.to_i32()
+    let fs = r.nr == 122 || r.nr == 123
+    let pointer = r.nr == 116 || r.nr == 126
+    let mapped = docker_transition_mapped(r)
+    if !pointer && !mapped {
+        if !fs { fail std.os.Errno { code: 22 } }
+        if d.ids.lookup(tid) is .Some(ids) {
+            let previous = if r.nr == 122 { ids.users[3] } else { ids.gids[3] }
+            return (DockerAuthority {}, .Some(previous.to_u64()))
+        }
+    }
     let status = guest_credential_status(r.tid)
     let before = docker_authority(status)?
+    let ids = primary_ids(status)?
+    d.ids.insert(tid, ids)
+    if !pointer {
+        let current = if user_transition(r.nr) { ids.users } else { ids.gids }
+        if !allowed_transition(r, current, before.effective) {
+            if fs { return (before, .Some(current[3].to_u64())) }
+            fail std.os.Errno { code: 1 }
+        }
+        return (before, .None)
+    }
     if r.nr == 126 {
         docker_capset(before, r, status)?
-        return before
+        return (before, .None)
     }
     if r.nr != 116 || (before.effective & 64) == 0 { fail std.os.Errno { code: 1 } }
     let count = (r.a & 0xffffffff).to_u32()
@@ -88,16 +160,32 @@ fn docker_change_entry(r: Request) -> DockerAuthority needs { Linux } fails { st
         let data = stopped_bytes(r.tid.to_i32(), r.b, count.to_u64() * 4) ?? { fail std.os.Errno { code: 14 } }
         if !docker_group_ids(count, data) { fail std.os.Errno { code: 22 } }
     }
-    before
+    (before, .None)
 }
 
-fn docker_change_valid(tid: i32, call: PendingTranslation) -> bool needs { Linux } {
+fn docker_change_valid(mut d: DockerCredentials, tid: i32, call: PendingTranslation, result: u64) -> bool needs { Linux } {
+    let prior = d.ids.lookup(tid) ?? { return false }
+    let r = docker_change_request(tid, call.original)
     let status = guest_credential_status(tid.to_u32())
     let after = docker_authority(status) ?? { return false }
     if !call.authority.admits(after) { return false }
-    if std.bytes.load_u64_le(call.original, 120) == 126 { return true }
-    let groups = credential_groups(status) ?? { return false }
-    docker_group_ids(std.bytes.load_u32_le(call.original, 112), groups)
+    let seen = primary_ids(status) ?? { return false }
+    if r.nr == 116 || r.nr == 126 {
+        if result != 0 || seen.users != prior.users || seen.gids != prior.gids { return false }
+        if r.nr == 116 {
+            let groups = credential_groups(status) ?? { return false }
+            if !docker_group_ids((r.a & 0xffffffff).to_u32(), groups) { return false }
+            d.set_groups(tid, move groups)
+        }
+        return true
+    }
+    if user_transition(r.nr) {
+        if seen.gids != prior.gids || !confirmed_ids(r, prior.users, seen.users, call.authority.effective, result) { return false }
+    } else if seen.users != prior.users || !confirmed_ids(r, prior.gids, seen.gids, call.authority.effective, result) {
+        return false
+    }
+    d.ids.insert(tid, seen)
+    true
 }
 
 test "Docker capability changes cannot grow the permitted set or escape its bounding set" {
@@ -134,14 +222,46 @@ test "Docker group changes preserve duplicate mapped IDs and reject short record
     assert docker_group_ids(0, b"")
 }
 
-test "Docker pointer credential changes require a tracing stop on every traced backend" {
+test "Docker credential changes require paired stops on every traced backend" {
     let data = std.bytes.Bytes.zeroed(64)
     data.put_u32_le(4, 0xc000003e)
     for backend in [TrapPlatform.Systrap, TrapPlatform.SystrapSlow, TrapPlatform.Ptrace] {
         let filter = workload_filter(FilterConfig { backend, docker: true })
-        for nr in [116u32, 126] {
+        for nr in [105u32, 106, 113, 114, 116, 117, 119, 122, 123, 126] {
+            assert docker_credential_call(nr.to_u64())
             data.put_u32_le(0, nr)
             assert evaluate(filter, data)? == (TRACE_SCALAR | nr)
         }
+        for nr in [102u32, 104, 107, 108, 115, 118, 120, 125] {
+            assert !docker_credential_call(nr.to_u64())
+            data.put_u32_le(0, nr)
+            assert evaluate(filter, data)? == NOTIFY
+        }
     }
+}
+
+test "credential commits distinguish real, effective, saved and filesystem IDs" {
+    let before = [1u32, 2, 3, 4]
+    let r = Request { fd: -1, id: 0, tid: 3, nr: 105, a: 3, b: 2, c: 1 }
+    assert confirmed_ids(r, before, [3, 3, 3, 3], 128, 0)
+    assert !confirmed_ids(r, before, [3, 3, 3, 3], 64, 0)
+    assert confirmed_ids(r, before, [1, 3, 3, 3], 64, 0)
+    r.nr = 106
+    assert confirmed_ids(r, before, [3, 3, 3, 3], 64, 0)
+    r.nr = 113
+    r.a = 0xffffffff
+    r.b = 1
+    assert confirmed_ids(r, before, [1, 1, 3, 1], 0, 0)
+    r.a = 2
+    assert confirmed_ids(r, before, [2, 1, 1, 1], 0, 0)
+    assert !confirmed_ids(r, before, [2, 1, 3, 1], 0, 0)
+    r.nr = 119
+    r.c = 0xffffffff
+    assert confirmed_ids(r, before, [2, 1, 3, 1], 0, 0)
+    assert !confirmed_ids(r, before, [2, 1, 3, 1], 0, 1)
+    r.nr = 123
+    assert confirmed_ids(r, before, [1, 2, 3, 2], 0, 4)
+    assert confirmed_ids(r, before, before, 0, 4)
+    assert !confirmed_ids(r, before, [1, 2, 3, 2], 0, 2)
+    assert !confirmed_ids(r, before, [1, 2, 3, 5], 0, 4)
 }

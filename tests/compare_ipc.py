@@ -72,8 +72,8 @@ def observe_guest():
     record("setgid self", libc.setgid(os.getgid()))
     record("setreuid unchanged", libc.setreuid(-1, -1))
     record("setregid unchanged", libc.setregid(-1, -1))
-    isolated("setresuid different", lambda: result(libc.setresuid(-1, 123, -1)))
-    isolated("setresgid different", lambda: result(libc.setresgid(-1, 456, -1)))
+    isolated("setresuid different", lambda: result(libc.setresuid(-1, 123 if os.getuid() == 0 else 0, -1)))
+    isolated("setresgid different", lambda: result(libc.setresgid(-1, 456 if os.getgid() == 0 else 0, -1)))
     isolated("setgroups one", lambda: result(libc.setgroups(1, (c.c_uint32 * 1)(456))))
     record("no new privileges", libc.prctl(39, 0, 0, 0, 0))
     header = (c.c_uint32 * 2)()
@@ -242,10 +242,12 @@ def observe_guest():
     print(json.dumps(results, sort_keys=True))
 
 
-def probe(runtime, platform, nofile):
+def probe(runtime, platform, nofile, nonroot):
     with tempfile.TemporaryDirectory(prefix="rb-ipc-compare-") as directory:
         base = Path(directory)
         bundle, config = fixture(base)
+        if nonroot:
+            config["process"]["user"] = {"uid": 123, "gid": 456}
         config["process"]["rlimits"] = [{"type": "RLIMIT_NOFILE", "soft": nofile, "hard": 1024}]
         program = inspect.getsource(observe_guest) + "\nobserve_guest()\n"
         config["process"]["args"] = ["/usr/bin/python3", "-ISB", "-c", program]
@@ -269,12 +271,13 @@ def main():
     parser.add_argument("--platform", choices=["systrap", "ptrace", "notify"], help="runb backend")
     parser.add_argument("--nofile", type=int, choices=[512, 1024], default=512,
                         help="use 1024 to include private descriptor lifetime tracking")
+    parser.add_argument("--nonroot", action="store_true", help="run the guest as UID 123 and GID 456")
     parser.add_argument("--strict", action="store_true", help="fail if any result differs")
     args = parser.parse_args()
     for runtime in (args.runtime, args.runsc):
         print(subprocess.check_output([runtime, "--version"], text=True).splitlines()[0], flush=True)
-    left = probe(args.runtime, args.platform, args.nofile)
-    right = probe(args.runsc, None, args.nofile)
+    left = probe(args.runtime, args.platform, args.nofile, args.nonroot)
+    right = probe(args.runsc, None, args.nofile, args.nonroot)
     names = sorted(left.keys() | right.keys())
     matched = 0
     for name in names:
