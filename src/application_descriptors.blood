@@ -1,0 +1,119 @@
+namespace bvisor
+
+// These operations act on the requesting thread's file table. Interpose
+// before the FUSE slot fast path so aliases and inherited slots are seen.
+fn descriptor_call(nr: u32) -> bool {
+    match nr {
+        5 | 8 | 32 | 33 | 78 | 137 | 138 | 217 | 292 => true,
+        _ => false,
+    }
+}
+
+fn application_descriptor_filter(mut b: std.bytes.Bytes) {
+    for nr in [5u32, 8, 32, 33, 78, 137, 138, 217, 292] { rule(mut b, nr, NOTIFY) }
+    // Descriptor allocation and open-description queries. The remaining
+    // commands still have to satisfy the normal fcntl allowlist.
+    let block = std.bytes.Bytes.new()
+    insn(mut block, 0x20, 0, 0, 24)
+    for cmd in [0u32, 3, 1030, 1032, 1034] { rule(mut block, cmd, NOTIFY) }
+    insn(mut block, 0x20, 0, 0, 0)
+    guarded(mut b, 72, block)
+}
+
+// The live table is shared with Linux during this stage of descriptor
+// virtualization. Resolve a number once. Hold the actual open description
+// through copyout or atomic installation, never just its inode. A recreated
+// file, reused number or even another open of the same inode is distinct.
+fn application_file(tasks: Vec<Task>, r: Request) -> i32 needs { Linux } fails { std.os.Errno } {
+    let owner = output_access(tasks, r).pidfd
+    if owner >= 0 { return r.duplicate_entry(owner.to_i64())? }
+    if !r.valid() { fail std.os.Errno { code: 3 } }
+    let task = Linux.pidfd(434, r.tid.to_i64(), 128)?
+    defer close(task.to_i32())
+    r.duplicate_entry(task)?
+}
+
+priv fn application_dup(r: Request, file: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    let target = (r.b & 0xffffffff).to_u32()
+    let fixed = r.nr == 33 || r.nr == 292
+    if fixed && (r.a & 0xffffffff) == target.to_u64() {
+        if r.nr == 292 { fail std.os.Errno { code: 22 } }
+        r.respond(target.to_u64(), 0)
+        return true
+    }
+    // ADDFD cannot transfer an O_PATH source. Its SETFD flag replaces
+    // a slot and cannot implement F_DUPFD's atomic lower-bound search.
+    if (Linux.fcntl(file, 3, 0)? & O_PATH) != 0 || (r.nr == 72 && (r.c & 0xffffffff) != 0) {
+        return false
+    }
+    let flags = if r.nr == 292 { (r.c & 0x80000).to_u32() }
+        else if r.nr == 72 && target == 1030 { 0x80000u32 } else { 0u32 }
+    if fixed {
+        if target > 0x7fffffff { fail std.os.Errno { code: 9 } }
+        r.inject_at(file, target, flags)?
+    } else { r.install_file(file, flags)? }
+    true
+}
+
+fn application_descriptor(mut v: ApplicationVfs, tasks: Vec<Task>, r: Request, mut window: InitMemory)
+    needs { Linux } fails { std.os.Errno } {
+    if r.nr == 292 && ((r.c & 0xfff7ffff) != 0 || (r.a & 0xffffffff) == (r.b & 0xffffffff)) {
+        fail std.os.Errno { code: 22 }
+    }
+    let file = application_file(tasks, r)?
+    defer close(file)
+    let command = (r.b & 0xffffffff).to_u32()
+    if r.nr == 5 { ordinary_metadata(r, tasks, mut window, file)? }
+    else if r.nr == 8 {
+        let whence = r.c & 0xffffffff
+        if whence > 4 { fail std.os.Errno { code: 22 } }
+        // proc seq_file seeks may run task-specific show callbacks.
+        if kernel_filesystem(fs_type(file)?) { r.direct(); return }
+        let position = Linux.seek_bits(file, r.b, whence.to_i32())?
+        r.respond(position.to_u64(), 0)
+    } else if r.nr == 72 && command != 0 && command != 1030 {
+        if command != 3 && command != 1032 && command != 1034 { fail std.os.Errno { code: 1 } }
+        r.respond(Linux.fcntl(file, command.to_i32(), 0)?.to_u64(), 0)
+    } else if !application_dup(r, file)? { r.direct(); return }
+    v.descriptors = v.descriptors + 1
+}
+
+fn application_directory(mut k: Kernel, tasks: Vec<Task>, r: Request, mut window: InitMemory)
+    needs { Linux } fails { std.os.Errno } {
+    if !application_paths(k) { r.direct(); return }
+    let file = application_file(tasks, r)?
+    defer close(file)
+    if kernel_filesystem(fs_type(file)?) { r.direct(); return }
+    // Preserve the shared stream position. A short batch is valid for
+    // both Linux dirent layouts. Zero padding before copying records out.
+    let length = std.num.min(65536, r.c & 0xffffffff)
+    let data = std.bytes.Bytes.zeroed(length)
+    let count = Linux.getdents(r.nr.to_i64(), file.to_i64(), mut data.slice_mut(0, length), length)?.to_u64()
+    if count == 0 { r.respond(0, 0) }
+    else {
+        let error = window.output(tasks, r, r.b, data.view_of()[0..count])
+        r.respond(if error == 0 { count } else { 0 }, error)
+    }
+    k.vfs.descriptors = k.vfs.descriptors + 1
+}
+
+test "application descriptor traps also see low ordinary and inherited slots" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for docker in [true, false] {
+        let program = workload_filter(FilterConfig { docker, guest_fuse: true })
+        for nr in 0..512 {
+            if !descriptor_call(nr.to_u32()) { continue }
+            data.put_u32_le(0, nr.to_u32())
+            for fd in [0u32, 4, FUSE_FIRST, FUSE_END, 65535] {
+                data.put_u32_le(16, fd)
+                assert evaluate(program, data)? == NOTIFY
+            }
+        }
+        data.put_u32_le(0, 72)
+        for op in [0u32, 3, 1030, 1032, 1034] {
+            data.put_u32_le(24, op)
+            assert evaluate(program, data)? == NOTIFY
+        }
+    }
+}

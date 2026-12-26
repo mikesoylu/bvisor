@@ -1,0 +1,168 @@
+namespace bvisor
+
+// Each listener is published after pivot and belongs to one immutable
+// application mount view. Keep its root until the last descendant leaves.
+// Never cache a pathname, cwd, dirfd number or authorization decision.
+struct ApplicationVfs {
+    roots: Map<i32, i32> = Map.new<i32, i32>()
+    lookups: u64 = 0
+    opens: u64 = 0
+    descriptors: u64 = 0
+}
+
+fn ApplicationVfs.forget(mut v: ApplicationVfs, listener: i32) needs { Linux } {
+    if v.roots.remove(listener) is .Some(fd) { close(fd) }
+}
+
+fn ApplicationVfs.release(mut v: ApplicationVfs) needs { Linux } {
+    for key in v.roots.keys_view() {
+        if v.roots.lookup(key) is .Some(fd) { close(fd) }
+    }
+    v.roots = Map.new<i32, i32>()
+}
+
+fn application_paths(k: Kernel) -> bool {
+    // A Docker task can switch filesystem IDs and have its own AppArmor
+    // label. System tasks can also switch roots. Inner Landlock listeners
+    // are excluded at dispatch, before opening any file on their behalf.
+    !k.system_guest && !k.docker && k.broker < 0 && !k.proxied
+}
+
+priv fn ApplicationVfs.root(mut v: ApplicationVfs, r: Request) -> i32 needs { Linux } fails { std.os.Errno } {
+    if v.roots.lookup(r.fd) is .Some(fd) { return fd }
+    let fd = open("/proc/${r.tid}/root", O_PATH | DIRECTORY | CLOEXEC, 0)?
+    errdefer close(fd)
+    if !r.valid() { fail std.os.Errno { code: 3 } }
+    v.roots.insert(r.fd, fd)
+    fd
+}
+
+priv fn application_base(r: Request, slot: u64) -> i32 needs { Linux } fails { std.os.Errno } {
+    if slot == 0xffffff9c {
+        let fd = open("/proc/${r.tid}/cwd", O_PATH | DIRECTORY | CLOEXEC, 0)?
+        errdefer close(fd)
+        if !r.valid() { fail std.os.Errno { code: 3 } }
+        return fd
+    }
+    let task = Linux.pidfd(434, r.tid.to_i64(), 128)?
+    defer close(task.to_i32())
+    let q = r
+    q.a = slot
+    q.duplicate_entry(task)?
+}
+
+priv fn lookup_scope(absolute: bool, resolve: u64) -> u64 {
+    // Set NO_MAGICLINKS on every lookup, including an explicit IN_ROOT.
+    if (resolve & 24) != 0 { return resolve | 2 }
+    resolve | (if absolute { 0x12 } else { 0xa })
+}
+
+// Copy in the name once, then resolve on the caller's actual mount.
+// Relative walks stay beneath their pinned base. Unscoped climbs and
+// magic links need the task's own root and procfs interpretation.
+priv fn ApplicationVfs.pin(mut v: ApplicationVfs, r: Request, name: [u8], slot: u64, nofollow: bool, resolve: u64)
+    -> i32 needs { Linux } fails { std.os.Errno } {
+    if name.len() == 0 { return application_base(r, slot)? }
+    let absolute = name[0] == 47
+    let root = absolute && (resolve & 24) == 0
+    let base = if root { v.root(r)? } else { application_base(r, slot)? }
+    defer { if !root { close(base) } }
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(name)
+    data.push_byte(0)
+    let flags = (O_PATH | CLOEXEC | (if nofollow { NOFOLLOW } else { 0 })).to_u64()
+    let scope = lookup_scope(absolute, resolve)
+    // An ordinary miss must be answered here too. Distinguish a symlink
+    // walk so /dev/stdin and links into /proc/self stay caller-relative.
+    try {
+        return Linux.anchored(437, base.to_i64(), data, [flags, 0, scope | 4], 24)?.to_i32()
+    } catch {
+        std.os.Errno { code: 40 } => if (resolve & 4) != 0 { fail std.os.Errno { code: 40 } },
+        std.os.Errno { code: 18 } => {
+            if (resolve & 25) == 0 { return -1 }
+            fail std.os.Errno { code: 18 }
+        },
+        _ => ?,
+    }
+    try { Linux.anchored(437, base.to_i64(), data, [flags, 0, scope], 24)?.to_i32() } catch {
+        std.os.Errno { code: 2 } | std.os.Errno { code: 18 } | std.os.Errno { code: 40 } => -1,
+        _ => ?,
+    }
+}
+
+fn application_metadata(mut v: ApplicationVfs, r: Request, name: [u8], tasks: Vec<Task>, mut window: InitMemory)
+    needs { Linux } fails { std.os.Errno } {
+    let legacy = r.nr == 4 || r.nr == 6 || r.nr == 21 || r.nr == 89
+    let slot = if legacy { 0xffffff9cu64 } else { r.a & 0xffffffff }
+    let flags = if r.nr == 332 { r.c } else if r.nr == 262 || r.nr == 439 { r.d } else { 0 }
+    let link = r.nr == 89 || r.nr == 267
+    if name.len() == 0 && (flags & 0x1000) == 0 && r.nr != 267 { fail std.os.Errno { code: 2 } }
+    let nofollow = link || r.nr == 6 || (flags & 256) != 0
+    let file = v.pin(r, name, slot, nofollow, 0)?
+    if file < 0 { r.direct(); return }
+    defer close(file)
+    if name.len() != 0 && kernel_filesystem(fs_type(file)?) { r.direct(); return }
+    if link {
+        if name.len() == 0 && kernel_filesystem(fs_type(file)?) { r.direct(); return }
+        let size = std.num.min(4096, (if legacy { r.c } else { r.d }) & 0xffffffff)
+        let out = std.bytes.Bytes.zeroed(size)
+        let n = Linux.readlink_fd(267, file.to_i64(), c"", mut out.slice_mut(0, size), size)?.to_u64()
+        let code = window.output(tasks, r, if legacy { r.b } else { r.c }, out.view_of()[0..n])
+        r.respond(if code == 0 { n } else { 0 }, code)
+    } else if r.nr == 21 || r.nr == 269 || r.nr == 439 {
+        let mode = (if legacy { r.b } else { r.c }) & 0xffffffff
+        let _ = Linux.access_target(439, file.to_i64(), c"", mode.to_i64(), ((flags & 0x300) | 0x1000).to_i64())?
+        r.respond(0, 0)
+    } else { ordinary_metadata(r, tasks, mut window, file)? }
+    v.lookups = v.lookups + 1
+}
+
+fn application_open(mut v: ApplicationVfs, r: Request, name: [u8], flags: u64, resolve: u64)
+    needs { Linux } fails { std.os.Errno } {
+    if name.len() == 0 { fail std.os.Errno { code: 2 } }
+    // F_GETFL retains O_NOFOLLOW. A procfd reopen necessarily follows
+    // the pin and would lose that status bit. Cached-only opens also
+    // cannot promise a non-blocking reopen through a second mount.
+    if (flags & 0x20000) != 0 || (resolve & 32) != 0 { r.direct(); return }
+    let slot = if r.nr == 2 { 0xffffff9cu64 } else { r.a & 0xffffffff }
+    let pin = v.pin(r, name, slot, false, resolve)?
+    if pin < 0 { r.direct(); return }
+    defer close(pin)
+    let kind = stat_words(pin)?[3] & 0xf000
+    // Never open devices, blocking FIFOs or task-dependent procfs files
+    // in the supervisor. A fresh description preserves independent offsets.
+    if (kind != 0x8000 && kind != 0x4000) || kernel_filesystem(fs_type(pin)?) { r.direct(); return }
+    if (flags & 0x10000) != 0 && kind != 0x4000 { fail std.os.Errno { code: 20 } }
+    let mode = flags.to_i32() | CLOEXEC
+    let fd = open("/proc/self/fd/$pin", mode | 0x800, 0)?
+    defer close(fd)
+    if (mode & 0x800) == 0 { let _ = Linux.fcntl(fd, 4, mode)? }
+    r.install_file(fd, flags.to_u32())?
+    v.opens = v.opens + 1
+}
+
+test "application lookups preserve explicit scopes and block magic links" {
+    assert lookup_scope(true, 0) == 0x12
+    assert lookup_scope(false, 0) == 0xa
+    assert lookup_scope(false, 0x11) == 0x13
+    assert lookup_scope(true, 0xc) == 0xe
+    assert lookup_scope(false, 0x20) == 0x2a
+}
+
+fn application_statfs(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitMemory)
+    needs { Linux } fails { std.os.Errno } {
+    let file = if r.nr == 138 { application_file(tasks, r)? }
+        else {
+            if !application_paths(k) { r.direct(); return }
+            let name = r.string_bytes(r.a, 4096)?
+            if name.is_empty() { fail std.os.Errno { code: 2 } }
+            k.vfs.pin(r, name, 0xffffff9c, false, 0)?
+        }
+    if file < 0 { r.direct(); return }
+    defer close(file)
+    let words = mount_info(file)?
+    let data = std.bytes.Bytes.zeroed(120)
+    for i in 0..11 { data.put_u64_le(i * 8, words[i]) }
+    r.respond(0, window.output(tasks, r, r.b, data))
+    k.vfs.descriptors = k.vfs.descriptors + 1
+}

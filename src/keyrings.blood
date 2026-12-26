@@ -12,6 +12,31 @@ struct SessionRing {
     serial: u32
     perms: u32
     name: Vec<u8>
+    // Legacy single-user images carry IDs in the process record.
+    uid: u32 = 0xffffffff
+    gid: u32 = 0xffffffff
+}
+
+struct RingActor {
+    uid: u32 = 0xffffffff
+    gid: u32 = 0xffffffff
+    fsuid: u32 = 0xffffffff
+    fsgid: u32 = 0xffffffff
+    groups: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn ring_actor(status: str) -> RingActor fails { std.os.Errno } {
+    let uids = credential_ids(status, "Uid:")?
+    let gids = credential_ids(status, "Gid:")?
+    RingActor { uid: uids[0], gid: gids[0], fsuid: uids[3], fsgid: gids[3], groups: credential_groups(status)? }
+}
+
+fn RingActor.member(actor: RingActor, gid: u32) -> bool {
+    if actor.fsgid == gid { return true }
+    for i in 0..actor.groups.len() / 4 {
+        if std.bytes.load_u32_le(actor.groups, 4 * i) == gid { return true }
+    }
+    false
 }
 
 @derive(Copy)
@@ -40,18 +65,20 @@ fn ring_serial(rings: Vec<SessionRing>) -> u32 needs { Linux } fails { std.os.Er
     fail std.os.Errno { code: 11 }
 }
 
-// The single mapped user owns every ring. Possession adds the high
-// permission byte. Owner bits alone govern a previously joined ring.
-fn ring_permits(ring: SessionRing, current: u32, right: u32) -> bool {
-    let allowed = ring.perms >> 16
+// Ring ownership uses the creator's real IDs. Access checks use the
+// caller's filesystem credentials, with possession adding the high byte.
+fn ring_permits(ring: SessionRing, actor: RingActor, current: u32, right: u32) -> bool {
+    let allowed = if ring.uid == actor.fsuid { ring.perms >> 16 }
+        else if (ring.perms & 0x3f00) != 0 && actor.member(ring.gid) { ring.perms >> 8 }
+        else { ring.perms }
     if current == ring.serial { allowed = allowed | (ring.perms >> 24) }
     (allowed & right) != 0
 }
 
-fn ring_named(rings: Vec<SessionRing>, name: [u8], current: u32) -> u64 {
+fn ring_named(rings: Vec<SessionRing>, name: [u8], actor: RingActor, current: u32) -> u64 {
     for i in 0..rings.len() {
         let candidate = rings[i].name.view_of()
-        if candidate.len() != name.len() || !ring_permits(rings[i], current, 8) { continue }
+        if candidate.len() != name.len() || !ring_permits(rings[i], actor, current, 8) { continue }
         let j = 0u64
         while j < name.len() && name[j] == candidate[j] { j = j + 1 }
         if j == name.len() { return i }
@@ -59,7 +86,9 @@ fn ring_named(rings: Vec<SessionRing>, name: [u8], current: u32) -> u64 {
     rings.len()
 }
 
-fn ring_description(ring: SessionRing, uid: u32, gid: u32) -> std.bytes.Bytes {
+fn ring_description(ring: SessionRing, fallback_uid: u32, fallback_gid: u32) -> std.bytes.Bytes {
+    let uid = if ring.uid != 0xffffffff { ring.uid } else { fallback_uid }
+    let gid = if ring.gid != 0xffffffff { ring.gid } else { fallback_gid }
     let out = std.bytes.Bytes.new()
     out.push_str("keyring;$uid;$gid;")
     let hex = "0123456789abcdef"
@@ -114,21 +143,19 @@ fn scoped_session(mut k: Kernel, r: Request, traced: bool) needs { Linux } fails
     let tid = r.tid.to_i32()
     let space = k.pids.nested.group(tid)
     let serial = 0u32
+    let actor = if k.docker || k.system_guest { ring_actor(guest_credential_status(r.tid))? } else { RingActor {} }
     if space == 0 {
-        session_call(mut k.rings, r, k.queues.uid, k.queues.gid, traced, mut serial)?
+        session_call(mut k.rings, r, actor, k.queues.uid, k.queues.gid, traced, mut serial)?
         return
     }
-    let status = proc_numeric("/proc/$tid/status")
-    let uid = ipc_identity(status, "Uid:", 1)?
-    let gid = ipc_identity(status, "Gid:", 1)?
     let local = Keyrings { nested: true, rings: k.pids.rings.remove(space) ?? Vec.new<SessionRing>() }
     defer { k.pids.rings.insert(space, local.rings) }
     serial = k.pids.sessions.lookup(tid) ?? 0
-    session_call(mut local, r, uid, gid, true, mut serial)?
+    session_call(mut local, r, actor, k.queues.uid, k.queues.gid, true, mut serial)?
     if serial != 0 { k.pids.sessions.insert(tid, serial) }
 }
 
-fn session_call(mut store: Keyrings, r: Request, uid: u32, gid: u32, traced: bool, mut serial_out: u32) needs { Linux } fails { std.os.Errno } {
+fn session_call(mut store: Keyrings, r: Request, actor: RingActor, uid: u32, gid: u32, traced: bool, mut serial_out: u32) needs { Linux } fails { std.os.Errno } {
     let op = r.a & 0xffffffff
     if op != 0 && op != 1 && op != 5 && op != 6 { fail std.os.Errno { code: 38 } }
     let id = (r.b & 0xffffffff).to_u32()
@@ -146,7 +173,7 @@ fn session_call(mut store: Keyrings, r: Request, uid: u32, gid: u32, traced: boo
     let name = std.bytes.Bytes.new()
     if named {
         name = r.string_bytes(r.b, 4096)?
-        index = ring_named(store.rings, name, current)
+        index = ring_named(store.rings, name, actor, current)
     } else if op != 1 {
         let serial = if id == SESSION_RING { current } else { id }
         index = ring_index(store.rings, serial)
@@ -157,12 +184,14 @@ fn session_call(mut store: Keyrings, r: Request, uid: u32, gid: u32, traced: boo
         if index >= MAX_RINGS { fail std.os.Errno { code: 122 } }
         if !named { name.push_str("_ses") }
         SessionRing { serial: ring_serial(store.rings)?, perms: if named { 0x3f130000 } else { 0x3f030000 },
-            name: std.bytes.Bytes.into_vec(name) }
+            uid: actor.uid, gid: actor.gid, name: std.bytes.Bytes.into_vec(name) }
     } else { store.rings[index].clone() }
     if op == 1 || (id == SESSION_RING && current == 0) { current = ring.serial }
-    if !ring_permits(ring, current, if op == 5 { 32 } else { 8 }) { fail std.os.Errno { code: 13 } }
+    let right = match op { 5 => 32u32, 6 => 1u32, _ => 8u32 }
+    if !ring_permits(ring, actor, current, right) { fail std.os.Errno { code: 13 } }
     if op == 5 {
         if (r.c & 0xc0c0c0c0) != 0 { fail std.os.Errno { code: 22 } }
+        if actor.fsuid != ring.uid { fail std.os.Errno { code: 13 } }
         ring.perms = (r.c & 0xffffffff).to_u32()
     }
     let track = !store.nested && member == store.members.len() && current != 0
@@ -197,6 +226,7 @@ fn validate_rings(data: KernelImage, task: TaskImage) -> u64 fails { Error } {
         let _ = seen.insert(ring.serial)
         ensure((ring.perms & 0xc0c0c0c0) == 0 && ring.name.len() < 4096 && !ring.name.contains(0),
             "invalid guest session metadata")?
+        ensure(ring.uid == 0xffffffff && ring.gid == 0xffffffff, "invalid saved session identity")?
     }
     ensure(data.session_ring == 0 || seen.contains(data.session_ring), "missing guest session keyring")?
     let count = 0u64
@@ -215,17 +245,32 @@ fn validate_rings(data: KernelImage, task: TaskImage) -> u64 fails { Error } {
 
 test "only current possession augments owner permissions on guest keyrings" {
     let ring = SessionRing { serial: 162, name: [97], perms: 0x3f130000 }
-    assert ring_permits(ring, 162, 32)
-    assert !ring_permits(ring, 163, 32)
-    assert ring_permits(ring, 163, 2)
-    assert !ring_permits(ring, 163, 8)
+    let actor = RingActor {}
+    assert ring_permits(ring, actor, 162, 32)
+    assert !ring_permits(ring, actor, 163, 32)
+    assert ring_permits(ring, actor, 163, 2)
+    assert !ring_permits(ring, actor, 163, 8)
     let rings: Vec<SessionRing> = [ring.clone()]
-    assert ring_named(rings, "a", 162) == 0
-    assert ring_named(rings, "a", 163) == 1
-    assert ring_named(rings, "ab", 162) == 1
+    assert ring_named(rings, "a", actor, 162) == 0
+    assert ring_named(rings, "a", actor, 163) == 1
+    assert ring_named(rings, "ab", actor, 162) == 1
     let desc = ring_description(ring, 10, 20)
     assert desc.len() == 25
     assert std.text.from_utf8_slice(desc.view_range(0, 24))? == "keyring;10;20;3f130000;a"
+}
+
+test "Docker session ownership survives dropping IDs and permissions follow filesystem IDs" {
+    let actor = ring_actor("Uid:\t123\t20\t20\t44\nGid:\t456\t22\t22\t55\nGroups:\t1 456 \nNStgid:\t42\t1\n")?
+    assert actor.uid == 123 && actor.gid == 456 && actor.fsuid == 44 && actor.fsgid == 55
+    let ring = SessionRing { serial: 90, uid: actor.uid, gid: actor.gid, name: [120], perms: 0x203f0801 }
+    assert ring_permits(ring, actor, 90, 32) && !ring_permits(ring, actor, 91, 32)
+    assert ring_permits(ring, actor, 91, 8) && !ring_permits(ring, actor, 91, 1)
+    ring.gid = 55
+    assert ring_permits(ring, actor, 91, 8)
+    ring.gid = 22
+    assert !ring_permits(ring, actor, 91, 8) && ring_permits(ring, actor, 91, 1)
+    let data = ring_description(ring, 0, 0)
+    assert data.to_str_range(0, data.len() - 1)? == "keyring;123;22;203f0801;x"
 }
 
 fn forget_ring_member(mut store: Keyrings, pid: i32) needs { Linux } {

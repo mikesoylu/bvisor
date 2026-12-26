@@ -547,13 +547,14 @@ priv fn cached_proc(k: Kernel, path: str) -> bool {
 
 // The PID-only proc mount has no host counterparts for the synthesized
 // files. Answer path-based metadata calls with the same backing file as
-// open, including its read-only mode. An fd-based query stays in Linux.
+// open, including its read-only mode. Descriptor queries pin the file.
 fn serve_metadata(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitMemory)
-    needs { Linux, std.sys.Fs, std.sys.Clock } fails { std.os.Errno, std.Malformed } {
-    if !k.proc && !k.fuse.enabled { r.direct(); return }
+    needs { Linux, std.sys.Fs, std.sys.Clock } fails { std.os.Errno } {
+    let ordinary = application_paths(k)
+    if !ordinary && !k.proc && !k.fuse.enabled { r.direct(); return }
     let legacy = r.nr == 4 || r.nr == 6 || r.nr == 21
     let addr = if legacy { r.a } else { r.b }
-    if addr == 0 && !k.fuse.enabled { r.direct(); return }
+    if addr == 0 && !k.fuse.enabled && !ordinary { r.direct(); return }
     // Preserve the kernel's argument validation on calls with unknown
     // flags. statx and newfstatat have different argument orders.
     if (r.nr == 262 && (r.d & 0xffffe6ff) != 0) ||
@@ -564,13 +565,19 @@ fn serve_metadata(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitM
     }
     // The abbreviated name cannot represent AT_EMPTY_PATH while a
     // device or a file description might supply that metadata.
-    let shortcut = k.fuse.target.is_empty() && k.fuse.peer < 0 && k.fuse.files.is_empty()
-    let path = if addr == 0 { "" } else { r.request_string(addr, 4096, if shortcut { .Metadata } else { .Full })?.to_str()? }
+    let shortcut = !ordinary && k.fuse.target.is_empty() && k.fuse.peer < 0 && k.fuse.files.is_empty()
+    let name = if addr == 0 { std.bytes.Bytes.new() } else { r.request_string(addr, 4096, if shortcut { .Metadata } else { .Full })? }
+    let path = name.to_str() ?? {
+        if ordinary { application_metadata(mut k.vfs, r, name, tasks, mut window)? }
+        else { r.direct() }
+        return
+    }
     if shortcut && path.is_empty() { r.direct(); return }
     if k.fuse.enabled && fuse_path_call(mut k.fuse, r, if legacy { 0xffffff9c } else { r.a & 0xffffffff }, path)? { return }
-    if !k.proc { r.direct(); return }
-    if path.is_empty() || (path.starts_with("/") && !path.starts_with("/proc/") && !path.starts_with("//") && !path.starts_with("/./")) {
-        r.direct()
+    if !k.proc || path.is_empty() || (path.starts_with("/") && !path.starts_with("/proc/") && !path.starts_with("//") && !path.starts_with("/./")) {
+        if ordinary && (addr != 0 || (r.nr == 262 && (r.d & 0x1000) != 0) || (r.nr == 332 && (r.c & 0x1000) != 0)) {
+            application_metadata(mut k.vfs, r, name, tasks, mut window)?
+        } else { r.direct() }
         return
     }
     if cached_proc(k, path) && k.static_files.get_view(path) is .Some(backing) {
@@ -583,7 +590,11 @@ fn serve_metadata(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitM
         return
     }
     let candidate = proc_candidate(r, path, 0)
-    if !candidate.starts_with("/proc/") { r.direct(); return }
+    if !candidate.starts_with("/proc/") {
+        if ordinary { application_metadata(mut k.vfs, r, name, tasks, mut window)? }
+        else { r.direct() }
+        return
+    }
     let nofollow = r.nr == 6 || (r.nr == 332 && (r.c & 256) != 0) ||
         ((r.nr == 262 || r.nr == 439) && (r.d & 256) != 0)
     if k.system_guest && !k.pids.space.members.is_empty() {
@@ -636,6 +647,11 @@ priv fn metadata_access(r: Request, mode: u64, executable: bool) needs { Linux }
     else { r.respond(0, 0) }
 }
 
+fn ordinary_metadata(r: Request, tasks: Vec<Task>, mut window: InitMemory, file: i32)
+    needs { Linux } fails { std.os.Errno } {
+    file_metadata(r, tasks, mut window, file, false, false, r.nr == 4 || r.nr == 5 || r.nr == 6)?
+}
+
 priv fn file_metadata(r: Request, tasks: Vec<Task>, mut window: InitMemory, file: i32, link: bool, notice: bool, legacy: bool)
     needs { Linux } fails { std.os.Errno } {
     if r.nr == 332 {
@@ -666,18 +682,22 @@ fn serve_open(mut k: Kernel, r: Request, tasks: Vec<Task>) needs { Linux, std.sy
     // Copy the name at most once. A virtual writable open is handled
     // before applying the read-only broker's narrower flag policy.
     let addr = if r.nr == 2 { r.a } else { r.b }
+    let ordinary = application_paths(k)
     let path = ""
-    if k.fuse.enabled {
-        let simple = k.broker < 0 && r.nr != 437 && k.fuse.target.is_empty() &&
+    let name = std.bytes.Bytes.new()
+    let binary = false
+    if k.fuse.enabled || ordinary {
+        let simple = !ordinary && k.broker < 0 && r.nr != 437 && k.fuse.target.is_empty() &&
             k.fuse.peer < 0 && k.fuse.files.is_empty()
-        let name = r.request_string(addr, 4096, if simple { .Open } else { .Full })?
+        name = r.request_string(addr, 4096, if simple { .Open } else { .Full })?
         if simple && name.is_empty() {
             if broker_flags(if r.nr == 2 { r.b } else { r.c }) { k.opens = k.opens + 1 }
             r.direct()
             return
         }
-        path = name.to_str()?
-        if fuse_path_call(mut k.fuse, r, if r.nr == 2 { 0xffffff9c } else { r.a & 0xffffffff }, path)? { return }
+        path = name.to_str() ?? { binary = true; "" }
+        if binary && !ordinary { r.direct(); return }
+        if k.fuse.enabled && !binary && fuse_path_call(mut k.fuse, r, if r.nr == 2 { 0xffffff9c } else { r.a & 0xffffffff }, path)? { return }
     }
     let resolve = 0u64
     let flags = if r.nr == 437 {
@@ -695,7 +715,8 @@ fn serve_open(mut k: Kernel, r: Request, tasks: Vec<Task>) needs { Linux, std.sy
         if open_system_control(mut k.routes, r, path, flags, grant)? { return }
     }
     if !broker_flags(flags) { r.direct(); return }
-    if !k.fuse.enabled { path = r.path(addr)? }
+    if !k.fuse.enabled && !ordinary { path = r.path(addr)? }
+    if binary { application_open(mut k.vfs, r, name, flags, resolve)?; return }
     if resolve == 0 && cached_proc(k, path) && k.static_files.get_view(path) is .Some(backing) {
         if (flags & 0x10000) != 0 { r.respond(0, 20); return }
         let file = backing.reader(mut k.static_dir, flags, false)?
@@ -783,6 +804,11 @@ fn serve_open(mut k: Kernel, r: Request, tasks: Vec<Task>) needs { Linux, std.sy
             r.inject(file.fd, flags.to_u32())
             return
         }
+    }
+    if ordinary {
+        if path.starts_with("/") && resolve == 0 { k.opens = k.opens + 1 }
+        application_open(mut k.vfs, r, name, flags, resolve)?
+        return
     }
     // A scoped open must never reach the plain absolute-path broker.
     if resolve != 0 || !path.starts_with("/") { r.direct(); return }

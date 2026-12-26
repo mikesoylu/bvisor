@@ -1,6 +1,7 @@
 namespace bvisor
 
 struct Kernel {
+    docker: bool = false
     system_guest: bool = false
     context_worker: i32 = -1
     nodes_worker: i32 = -1
@@ -37,6 +38,7 @@ struct Kernel {
     dir: str = ""
     group: str = ""
     anonymous: Set<u64> = Set.new<u64>()
+    vfs: ApplicationVfs = ApplicationVfs {}
     broker: i32 = -1
     proxied: bool = false
     image_device: u64 = 0
@@ -241,12 +243,15 @@ fn check_memory_api() needs { Linux } fails { Error, std.os.Errno } {
 fn Request.copy_out(r: Request, address: u64, data: [u8]) -> u32 needs { Linux } {
     if address == 0 || address >= 0x8000000000000000 { return 14 }
     let base = "/proc/${r.tid}"
-    let mem = open("$base/mem", 1, 0) ?? -1
-    if mem < 0 { return 14 }
-    defer close(mem)
+    let mem = try { open("$base/mem", 1, 0)? } catch {
+        std.os.Errno { code: 13 } => -1,
+        std.os.Errno { .. } => return 14,
+    }
+    defer { if mem >= 0 { close(mem) } }
     let maps = open("$base/maps", 0, 0) ?? -1
     if maps < 0 { return 14 }
     defer close(maps)
+    if mem < 0 { return r.traced_output(maps, address, data) }
     r.write_memory(mem, maps, address, data)
 }
 
@@ -270,12 +275,16 @@ fn Request.complete(r: Request, value: u64, errno: u32) -> bool needs { Linux } 
 }
 
 fn Request.inject(r: Request, fd: i32, flags: u32) needs { Linux } {
+    try { r.install_file(fd, flags)? } catch {
+        std.os.Errno { code } => r.respond(0, code.to_u32()),
+    }
+}
+
+fn Request.install_file(r: Request, fd: i32, flags: u32) needs { Linux } fails { std.os.Errno } {
     // seccomp_notif_addfd pairs flags with srcfd and newfd with newfd_flags.
     let source = 2 | (fd.to_u64() << 32) // SECCOMP_ADDFD_FLAG_SEND
     let target = (flags & 0x80000).to_u64() << 32
-    try {
-        let _ = Linux.ioctl_in(r.fd, 0x40182103, [r.id, source, target])?
-    } catch { std.os.Errno { code } => r.respond(0, code.to_u32()) }
+    let _ = Linux.ioctl_in(r.fd, 0x40182103, [r.id, source, target])?
 }
 
 fn Request.inject_at(r: Request, fd: i32, slot: u32, flags: u32) needs { Linux } fails { std.os.Errno } {
@@ -378,6 +387,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         }
     }
     observe_call(mut k, r, !tasks.is_empty() && fd != tasks[0].notify)
+    if !k.system_guest && application_task_request(mut tracer.identities, r) { return }
     if k.system_guest && (r.nr == 140 || r.nr == 141 || r.nr == 144 || r.nr == 145 ||
         r.nr == 204 || r.nr == 314 || r.nr == 315) && !schedule_visible(k.pids, r) {
         r.respond(0, 3)
@@ -401,7 +411,13 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
     if k.fuse.enabled && (k.fuse.peer >= 0 || k.fuse.detached != 0 || r.nr == 85) &&
         serve_guest_fuse(mut k.fuse, r, k.restricted.contains(r.fd)) { return }
     match r.nr {
-        3 | 5 | 8 | 19 | 20 | 74 | 75 | 76 | 77 | 80 | 82 | 83 | 84 | 85 | 86 | 87 | 88 | 90 | 91 | 92 | 93 | 94 | 132 |
+        5 | 8 | 32 | 33 | 72 | 292 => {
+            if k.system_guest { r.direct(); return }
+            try { application_descriptor(mut k.vfs, tasks, r, mut tracer.window)? } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        3 | 19 | 20 | 74 | 75 | 76 | 77 | 80 | 82 | 83 | 84 | 85 | 86 | 87 | 88 | 90 | 91 | 92 | 93 | 94 | 132 |
             235 | 258 | 260 | 261 | 263 | 264 | 265 | 266 | 268 | 280 | 295 | 296 | 316 | 327 | 328 | 452 => r.direct(),
         155 | 165 | 166 => r.respond(0, 1),
         // Virtual FUSE has no MKNOD implementation. While mounted,
@@ -411,7 +427,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
             if k.fuse.enabled && k.fuse.target.is_empty() { r.direct() }
             else { r.respond(0, 95) }
         },
-        0 | 1 | 17 | 18 | 22 | 32 | 33 | 57 | 72 | 253 | 283 | 284 | 290 | 292 | 293 | 294 => r.direct(),
+        0 | 1 | 17 | 18 | 22 | 57 | 253 | 283 | 284 | 290 | 293 | 294 => r.direct(),
         9 | 11 | 25 => replace_mapping(mut k.numa, r),
         28 => {
             k.has_advice = true
@@ -466,7 +482,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
             }
         },
         89 | 267 => {
-            if !k.proc || k.restricted.contains(r.fd) { r.direct(); return }
+            if (!k.proc && !application_paths(k)) || k.restricted.contains(r.fd) { r.direct(); return }
             serve_readlink(mut k, r, tasks, mut tracer.window)
         },
         53 => {
@@ -486,6 +502,10 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         54 | 55 => {
             let level = r.b & 0xffffffff
             let socket_key = r.c & 0xffffffff
+            if !k.system_guest && r.nr == 55 && level == 1 && endpoint_keys().contains(socket_key.to_u32()) {
+                guest_endpoint_query(mut k.routes, k.completions, r)
+                return
+            }
             if level != 0 && level != 6 && level != 41 && !(level == 1 && (socket_key == 6 || socket_key == 10 || socket_key == 25 || socket_key == 42)) {
                 route_call(mut k.routes, r, buf[9], 0)
                 return
@@ -498,7 +518,15 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
                 std.os.Errno { code } => r.respond(0, code.to_u32()),
             }
         },
-        42 | 44 | 45 | 47 | 49 | 51 | 52 | 299 => {
+        51 | 52 => {
+            if k.system_guest { route_call(mut k.routes, r, buf[9], 0) }
+            else { guest_endpoint_query(mut k.routes, k.completions, r) }
+        },
+        45 => {
+            if k.system_guest { route_call(mut k.routes, r, buf[9], 0) }
+            else { guest_receive(mut k.routes, k.completions, r, buf[9]) }
+        },
+        42 | 44 | 47 | 49 | 299 => {
             let grant = if r.nr == 44 { request_rights(k, r) } else { 0 }
             route_call(mut k.routes, r, buf[9], grant)
         },
@@ -521,12 +549,18 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
             let result = identity_call(r, k.queues.uid, k.queues.gid)
             r.respond(result.0, result.1)
         },
-        125 | 126 => if k.system_guest { system_capget(k, r) } else { guest_caps(mut tracer.grants, r) },
+        115 | 118 | 120 => credential_query(k, r, mut tracer.window, tasks),
+        125 | 126 => if k.system_guest { system_capget(k, r) }
+            else { guest_caps(mut tracer.grants, r, k.docker, mut tracer.window, tasks) },
         137 | 138 => {
             if k.restricted.contains(r.fd) { r.direct(); return }
             let stats = image_stats(r, k.image_device) ?? .None
             if stats is .Some(bytes) { r.respond(0, tracer.window.output(tasks, r, r.b, bytes)) }
-            else { r.direct() }
+            else if !k.system_guest && k.image_device == 0 {
+                try { application_statfs(mut k, r, tasks, mut tracer.window)? } catch {
+                    std.os.Errno { code } => r.respond(0, code.to_u32()),
+                }
+            } else { r.direct() }
         },
         140 | 141 | 144 | 145 | 314 | 315 => {
             try { guest_scheduling(mut k.schedules, r, tracer.signals >= 0)? } catch {

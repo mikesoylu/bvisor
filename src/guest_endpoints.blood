@@ -1,0 +1,133 @@
+namespace bvisor
+
+// Never give a host socket a guest address or length pointer. Linux can
+// add a NUL after a full-length Unix pathname. Abstract names, including
+// embedded and trailing zero bytes, must be kept byte for byte.
+fn endpoint_address(raw: [u8]) -> std.bytes.Bytes fails { std.os.Errno } {
+    if raw.len() < 2 { fail std.os.Errno { code: 5 } }
+    let family = std.bytes.load_u16_le(raw, 0)
+    if family == 2 && raw.len() == 16 {
+        let result = std.bytes.Bytes.zeroed(16)
+        for i in 0..8 { result.set(i, raw[i]) }
+        return result
+    }
+    if (family == 10 && raw.len() == 28) ||
+        (family == 1 && (raw.len() <= 110 || (raw.len() == 111 && raw[2] != 0 && raw[110] == 0))) {
+        let result = std.bytes.Bytes.new()
+        result.push_bytes(raw)
+        return result
+    }
+    fail std.os.Errno { code: 5 }
+}
+
+priv fn pinned_name(fd: i32, r: Request) needs { Linux } fails { std.os.Errno } {
+    let raw = std.bytes.Bytes.zeroed(128)
+    let length: [u32; 1] = [128]
+    if r.nr == 51 {
+        let _ = Linux.sockname(fd, mut raw.slice_mut(0, 128), mut length)?
+    } else {
+        let _ = Linux.remote_addr(52, fd.to_i64(), mut raw.slice_mut(0, 128), mut length)?
+    }
+    if length[0] > 128 { fail std.os.Errno { code: 5 } }
+    let value = endpoint_address(raw.view_range(0, length[0].to_u64()))?
+    let capacity = std.bytes.load_u32_le(r.input(r.c, 4)?, 0).to_u64()
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let pins = SubmissionPins {}
+    defer release_pins(pins)
+    socket_sized(mut pins, r, r.b, capacity, r.c, value)?
+}
+
+// These SOL_SOCKET getters return one scalar, a linger pair or a timeval.
+// SO_PEERCRED still requires the caller's PID and user namespace views.
+fn endpoint_keys() -> Vec<u32> {
+    [2, 3, 4, 7, 8, 9, 13, 15, 16, 18, 19, 20, 21, 30, 38, 39, 66, 67]
+}
+
+priv fn pinned_option(fd: i32, r: Request) needs { Linux } fails { std.os.Errno } {
+    let key = (r.c & 0xffffffff).to_u32()
+    if (r.b & 0xffffffff) != 1 || !endpoint_keys().contains(key) { fail std.os.Errno { code: 1 } }
+    let capacity = std.bytes.load_u32_le(r.input(r.e, 4)?, 0).to_u64()
+    if capacity > 0x7fffffff { fail std.os.Errno { code: 22 } }
+    let words: [u32; 4] = [0, 0, 0, 0]
+    let limit = std.num.min(capacity, 16)
+    let size = [limit.to_u32()]
+    // SO_ERROR consumes the pending error, even on a zero-length read.
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let _ = Linux.peer(fd, 1, key.to_i32(), mut words, mut size)?
+    let n = size[0].to_u64()
+    if n > limit { fail std.os.Errno { code: 5 } }
+    let out = std.bytes.Bytes.with_capacity(16)
+    for word in words { out.push_u32_le(word) }
+    let pins = SubmissionPins {}
+    defer release_pins(pins)
+    socket_sized(mut pins, r, r.d, capacity, r.e, out.view_range(0, n))?
+}
+
+priv fn query_endpoint(mut d: RouteDomain, channel: i32, r: Request) needs { Linux } fails { std.os.Errno } {
+    let fd = r.held_file()?
+    let tcp = (socket_scalar(fd, 38) ?? 0) == 6
+    defer { if tcp { release_tcp(channel, fd) } else { close(fd) } }
+    let key = r.c & 0xffffffff
+    if !d.sockets.is_empty() && (r.nr != 55 || key == 3 || key == 4 || key == 16 || key == 38 || key == 39) {
+        let cookie = route_cookie(fd)?
+        for i in 0..d.sockets.len() {
+            if d.sockets[i].cookie == cookie {
+                let _ = route_operation(mut d, i, r, 0)?
+                return
+            }
+        }
+    }
+    if r.nr == 55 { pinned_option(fd, r)? }
+    else { pinned_name(fd, r)? }
+}
+
+fn guest_endpoint_query(mut d: RouteDomain, channel: i32, r: Request) needs { Linux } {
+    try {
+        query_endpoint(mut d, channel, r)?
+        r.respond(0, 0)
+    } catch {
+        std.os.Errno { code } => r.respond(0, code.to_u32()),
+    }
+}
+
+test "endpoint output keeps exact Unix names and clears IPv4 padding" {
+    let raw = std.bytes.Bytes.zeroed(111)
+    raw.put_u16_le(0, 1)
+    raw.set(4, 72)
+    assert endpoint_address(raw.view_range(0, 2))?.len() == 2
+    let abstract = endpoint_address(raw.view_range(0, 110))?
+    assert abstract.len() == 110 && abstract.byte(4) == 72 && abstract.byte(109) == 0
+    assert (try endpoint_address(raw)).is_err()
+    raw.set(2, 47)
+    assert endpoint_address(raw)?.len() == 111
+    raw.put_u16_le(0, 2)
+    raw.set(8, 0xff)
+    let ipv4 = endpoint_address(raw.view_range(0, 16))?
+    assert ipv4.len() == 16 && ipv4.byte(4) == 72 && ipv4.byte(8) == 0
+    assert (try endpoint_address(raw.view_range(0, 15))).is_err()
+    raw.put_u16_le(0, 10)
+    assert endpoint_address(raw.view_range(0, 28))?.len() == 28
+    assert (try endpoint_address(raw.view_range(0, 29))).is_err()
+}
+
+test "standalone and Docker socket addresses always go through the endpoint handler" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for config in [FilterConfig {}, FilterConfig { docker: true, native_sockets: true }] {
+        let program = workload_filter(config)
+        for nr in [51u32, 52u32] {
+            data.put_u32_le(0, nr)
+            assert evaluate(program, data)? == NOTIFY
+        }
+        data.put_u32_le(0, 55)
+        data.put_u32_le(24, 1)
+        for key in endpoint_keys() {
+            data.put_u32_le(32, key)
+            assert evaluate(program, data)? == NOTIFY
+        }
+        data.put_u32_le(32, 17)
+        assert evaluate(program, data)? == ALLOW
+        data.put_u32_le(32, 57)
+        assert evaluate(program, data)? == EPERM
+    }
+}

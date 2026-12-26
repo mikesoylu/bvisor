@@ -12,6 +12,8 @@ struct IpcScope {
     pin: i32 = -1
     uid: u32 = 0xffffffff
     gid: u32 = 0xffffffff
+    cuid: u32 = 0xffffffff
+    cgid: u32 = 0xffffffff
 }
 
 // Keep an independent slot numbering and sequence for each private
@@ -42,18 +44,27 @@ fn IpcScope.serial(scope: IpcScope, mut shared: u64, mut local: Map<u64, u64>) -
 // IPC uses effective credentials. Require the full supplementary group
 // line before choosing between group and other bits. A truncated list
 // could otherwise select more permissive other bits.
-fn ipc_identity(status: str, field: str, column: u64) -> u32 fails { std.os.Errno } {
+fn credential_ids(status: str, field: str) -> [u32; 4] fails { std.os.Errno } {
     let raw = descriptor_info(status, field) ?? { fail std.os.Errno { code: 13 } }
     let ids = raw.split("\t")
     if ids.len() != 4 { fail std.os.Errno { code: 13 } }
-    let id = id_number(ids[column]) ?? { fail std.os.Errno { code: 13 } }
-    if id < 0 || id > 65535 { fail std.os.Errno { code: 13 } }
-    id.to_u32()
+    let parsed = [0u32, 0, 0, 0]
+    for i in 0..4 {
+        let id = std.num.parse_u64(ids[i]) ?? { fail std.os.Errno { code: 13 } }
+        if id >= DOCKER_ID_COUNT.to_u64() { fail std.os.Errno { code: 13 } }
+        parsed[i] = id.to_u32()
+    }
+    parsed
+}
+
+fn ipc_identity(status: str, field: str, column: u64) -> u32 fails { std.os.Errno } {
+    let ids = credential_ids(status, field)?
+    ids[column]
 }
 
 fn IpcScope.shift(owner: IpcScope, caller: IpcScope, r: Request) -> u32 needs { Linux } fails { std.os.Errno } {
-    if owner.uid == caller.uid { return 6 }
-    let status = proc_numeric("/proc/${r.tid}/status")
+    if owner.owns(caller.uid) { return 6 }
+    let status = guest_credential_status(r.tid)
     if !r.valid() { fail std.os.Errno { code: 13 } }
     ipc_group_shift(owner, status)?
 }
@@ -61,13 +72,35 @@ fn IpcScope.shift(owner: IpcScope, caller: IpcScope, r: Request) -> u32 needs { 
 fn ipc_group_shift(owner: IpcScope, status: str) -> u32 fails { std.os.Errno } {
     if !status.contains("\nNStgid:") { fail std.os.Errno { code: 13 } }
     // Linux in_group_p uses the filesystem GID plus supplementary groups.
-    if owner.gid == ipc_identity(status, "Gid:", 3)? { return 3 }
+    let gid = ipc_identity(status, "Gid:", 3)?
+    if owner.gid == gid || owner.cgid == gid { return 3 }
     let groups = descriptor_info(status, "Groups:") ?? { fail std.os.Errno { code: 13 } }
-    if groups.split(" ").contains("${owner.gid}") { 3 } else { 0 }
+    let bytes = std.bytes.of_str(groups)
+    let at = 0u64
+    while at < bytes.len() {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), 32)
+        let id = std.num.parse_u64(groups[at..end]) ?? { fail std.os.Errno { code: 13 } }
+        if id >= DOCKER_ID_COUNT.to_u64() { fail std.os.Errno { code: 13 } }
+        if owner.gid == id.to_u32() || owner.cgid == id.to_u32() { return 3 }
+        at = end + 1
+    }
+    0
+}
+
+fn IpcScope.owns(owner: IpcScope, uid: u32) -> bool {
+    owner.uid == uid || (owner.cuid != 0xffffffff && owner.cuid == uid)
+}
+
+fn IpcScope.waiter(owner: IpcScope, r: Request) -> u32 needs { Linux } fails { std.os.Errno } {
+    if owner.uid == 0xffffffff { return 6 }
+    let status = guest_credential_status(r.tid)
+    if !r.valid() { fail std.os.Errno { code: 3 } }
+    if owner.owns(ipc_identity(status, "Uid:", 1)?) { return 6 }
+    ipc_group_shift(owner, status)?
 }
 
 fn IpcScope.controls(owner: IpcScope, caller: IpcScope, r: Request) -> bool needs { Linux } {
-    owner.uid == caller.uid || (caller.uid != 0xffffffff && system_admin(r, caller.grant))
+    owner.owns(caller.uid) || (caller.grant == SYSTEM_ADMIN && system_admin(r, caller.grant))
 }
 
 // A single-domain application also supports checkpoint and restore.
@@ -76,16 +109,38 @@ fn IpcScope.owner(scope: IpcScope, uid: u32, gid: u32) -> (u32, u32) {
     if scope.uid == 0xffffffff { (uid, gid) } else { (scope.uid, scope.gid) }
 }
 
+fn IpcScope.creator(scope: IpcScope, uid: u32, gid: u32) -> (u32, u32) {
+    if scope.cuid == 0xffffffff { scope.owner(uid, gid) } else { (scope.cuid, scope.cgid) }
+}
+
+// IPC_SET replaces the owner without replacing the creator. Both keep
+// their permission class and authority to remove the object.
+fn IpcScope.transfer(scope: IpcScope, data: [u8], uid: u32, gid: u32) -> IpcScope fails { std.os.Errno } {
+    let user = std.bytes.load_u32_le(data, 4)
+    let group = std.bytes.load_u32_le(data, 8)
+    if scope.uid == 0xffffffff {
+        if user != uid || group != gid { fail std.os.Errno { code: 22 } }
+        return scope
+    }
+    if user >= DOCKER_ID_COUNT || group >= DOCKER_ID_COUNT { fail std.os.Errno { code: 22 } }
+    let next = scope
+    if next.cuid == 0xffffffff { next.cuid = scope.uid; next.cgid = scope.gid }
+    next.uid = user
+    next.gid = group
+    next
+}
+
 // The dispatcher borrows the membership pin. Only an object that
 // outlives this request takes an owned copy with retain().
 fn ipc_scope(k: Kernel, r: Request) -> IpcScope needs { Linux } fails { std.os.Errno } {
-    if !k.system_guest { return IpcScope {} }
+    if !k.system_guest && !k.docker { return IpcScope {} }
     if !r.valid() { fail std.os.Errno { code: 3 } }
-    let id = k.system_ipc.group(r.tid.to_i32())
-    let status = proc_numeric("/proc/${r.tid}/status")
+    let status = guest_credential_status(r.tid)
     let uid = ipc_identity(status, "Uid:", 1)?
     let gid = ipc_identity(status, "Gid:", 1)?
     if !r.valid() { fail std.os.Errno { code: 3 } }
+    if !k.system_guest { return IpcScope { uid, gid } }
+    let id = k.system_ipc.group(r.tid.to_i32())
     let grant = request_rights(k, r)
     if id == k.system_ipc.root { return IpcScope { id, uid, gid, grant } }
     let fd = k.system_ipc.pins.lookup(id) ?? { fail std.os.Errno { code: 5 } }
@@ -150,4 +205,26 @@ test "IPC proc files select one namespace and preserve object ownership" {
     for table in [queue_table(queues, 7), sem_table(sems, 7, 1, 2)] {
         assert table.contains("77 7 600 ") && table.contains(" 42 43 42 43 ") && !table.contains("77 0 600 ")
     }
+}
+
+test "IPC_SET retains original creator and classifies both groups after repeated transfers" {
+    let scope = IpcScope { uid: 123, gid: 456 }
+    let data = std.bytes.Bytes.zeroed(12)
+    data.put_u32_le(4, 55)
+    data.put_u32_le(8, 66)
+    let next = scope.transfer(data, 0, 0)?
+    data.put_u32_le(4, 77)
+    data.put_u32_le(8, 88)
+    let last = next.transfer(data, 0, 0)?
+    assert last.owns(123) && last.owns(77) && !last.owns(55)
+    assert last.owner(0, 0) == (77u32, 88u32)
+    assert last.creator(0, 0) == (123u32, 456u32)
+    let status = "Gid:\t0\t0\t0\t65\nGroups:\t"
+    assert ipc_group_shift(last, "${status}1 456 \nNStgid:\t1")? == 3
+    assert ipc_group_shift(last, "${status}1 88 \nNStgid:\t1")? == 3
+    assert ipc_group_shift(last, "${status}1 66 \nNStgid:\t1")? == 0
+    let single = IpcScope {}
+    assert (try single.transfer(data, 77, 65)).is_err()
+    data.put_u32_le(8, DOCKER_ID_COUNT)
+    assert (try last.transfer(data, 0, 0)).is_err()
 }

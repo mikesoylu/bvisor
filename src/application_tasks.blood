@@ -1,0 +1,178 @@
+namespace bvisor
+
+// Numbering follows the workload's PID namespace. A single supervisor
+// can serve an init, same-namespace execs and exec --new-pidns, each
+// with a different view of a target. Never index by a guest PID alone.
+@derive(Copy)
+struct TaskNumbers {
+    pid: u32
+    tid: u32
+}
+
+struct TaskIdentities {
+    members: Map<i32, TaskNumbers> = Map.new<i32, TaskNumbers>()
+}
+
+fn application_task_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
+    for nr in [39u32, 110, 186, 434] { rule(mut b, nr, NOTIFY) }
+    for nr in [62u32, 111, 121, 124, 129, 200, 234, 297, 424] {
+        if config.peer_signals && (nr == 62 || nr == 200 || nr == 234) {
+            peer_signal_filter(mut b, nr, TRACE_SCALAR | nr)
+        } else { rule(mut b, nr, TRACE_SCALAR | nr) }
+    }
+}
+
+fn application_task_call(nr: u64) -> bool {
+    match nr {
+        62 | 111 | 121 | 124 | 129 | 200 | 234 | 297 | 424 => true,
+        _ => false,
+    }
+}
+
+// A pid namespace descriptor is always taken from the actual caller.
+// NS_GET_PID_IN_PIDNS and NS_GET_TGID_IN_PIDNS identify a thread and
+// its group even for a caller with a very long supplementary group list.
+priv fn task_numbers(tid: i32) -> TaskNumbers needs { Linux } fails { std.os.Errno } {
+    let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0)?
+    defer close(ns)
+    let thread = Linux.ioctl_arg(ns, 0x8004b708, tid)?
+    let group = Linux.ioctl_arg(ns, 0x8004b709, tid)?
+    if thread <= 0 || group <= 0 { fail std.os.Errno { code: 3 } }
+    TaskNumbers { pid: group.to_u32(), tid: thread.to_u32() }
+}
+
+// PPid changes on orphan adoption. Translate the current parent, not
+// the task that created the child. The outer namespace parent of PID 1
+// (or of a separately launched exec job) is invisible to the guest.
+priv fn task_parent(tid: i32) -> u32 needs { Linux } fails { std.os.Errno } {
+    let status = proc_numeric("/proc/$tid/status")
+    let raw = descriptor_info(status, "PPid:") ?? { fail std.os.Errno { code: 3 } }
+    let host = id_number(raw) ?? { fail std.os.Errno { code: 3 } }
+    if host == 0 { return 0 }
+    let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0)?
+    defer close(ns)
+    let parent = Linux.ioctl_arg(ns, 0x8004b709, host) ?? 0
+    if parent <= 0 { 0 } else { parent.to_u32() }
+}
+
+priv fn task_target(ns: i32, local: u32) -> i32 needs { Linux } fails { std.os.Errno } {
+    if local == 0 || local > 0x7fffffff { fail std.os.Errno { code: 3 } }
+    let host = Linux.ioctl_arg(ns, 0x8004b706, local.to_i32()) ?? { fail std.os.Errno { code: 3 } }
+    if host <= 0 { fail std.os.Errno { code: 3 } }
+    host
+}
+
+// The target may exit between namespace translation and pidfd_open.
+// Check both directions against the pinned descriptor, then inject
+// that exact handle with CLOEXEC. A canceled request cannot install it.
+priv fn application_pidfd(r: Request) needs { Linux } fails { std.os.Errno } {
+    let local = (r.a & 0xffffffff).to_u32()
+    let flags = r.b & 0xffffffff
+    // PIDFD_THREAD | PIDFD_NONBLOCK
+    if local == 0 || local > 0x7fffffff || (flags & 0x880) != flags { fail std.os.Errno { code: 22 } }
+    let ns = open("/proc/${r.tid}/ns/pid", CLOEXEC, 0)?
+    defer close(ns)
+    if !r.valid() { return }
+    let host = task_target(ns, local)?
+    let fd = Linux.pidfd(434, host.to_i64(), flags.to_i64())?.to_i32()
+    defer close(fd)
+    if (Linux.ioctl_arg(ns, 0x8004b708, host) ?? -1) != local.to_i32() || (host_pidfd(fd) ?? 0) != host {
+        fail std.os.Errno { code: 3 }
+    }
+    r.inject(fd, CLOEXEC.to_u32())
+}
+
+fn application_task_request(mut table: TaskIdentities, r: Request) -> bool needs { Linux } {
+    let tid = r.tid.to_i32()
+    try {
+        if r.nr == 39 || r.nr == 186 {
+            // Lazily populate at first use. The tracer drops the entry
+            // on exit and both TIDs on exec from a non-leader thread.
+            // Store only after a successful response binds this read
+            // to the notifying task, including under concurrent SIGKILL.
+            if table.members.lookup(tid) is .Some(ids) {
+                r.respond((if r.nr == 39 { ids.pid } else { ids.tid }).to_u64(), 0)
+            } else {
+                let ids = task_numbers(tid)?
+                if r.complete((if r.nr == 39 { ids.pid } else { ids.tid }).to_u64(), 0) {
+                    table.members.insert(tid, ids)
+                }
+            }
+        } else if r.nr == 110 { r.respond(task_parent(tid)?.to_u64(), 0) }
+        else if r.nr == 434 { application_pidfd(r)? }
+        else { return false }
+    } catch { std.os.Errno { code } => r.respond(0, code.to_u32()) }
+    true
+}
+
+// Job control changes these IDs independently of exec and fork. The
+// kernel reports every visible namespace in NSpgid/NSsid, including
+// groups that outlive their leader. Require a complete innermost field.
+priv fn job_number(status: str, session: bool) -> Option<u64> {
+    let field = if session { "NSsid:" } else { "NSpgid:" }
+    let raw = descriptor_info(status, field) ?? { return .None }
+    if !status.contains("\nThreads:") { return .None }
+    let values = raw.split("\t")
+    if values.len() < 2 { return .None }
+    let id = id_number(values[values.len() - 1]) ?? { return .None }
+    .Some(id.to_u64())
+}
+
+priv fn application_target(table: TaskIdentities, tid: i32, nr: u32, a: u32, b: u32, c: u32, d: u32)
+    needs { Linux } fails { std.os.Errno } {
+    if nr == 424 {
+        // Linux takes its own reference to the actual descriptor and
+        // checks visibility in the sender's PID namespace. Never use a
+        // prior read of a mutable descriptor table to authorize a send.
+        if d != 0 && d != 1 && d != 2 && d != 4 { fail std.os.Errno { code: 22 } }
+        return
+    }
+    let pair = nr == 234 || nr == 297
+    if nr == 200 || pair {
+        if a == 0 || a > 0x7fffffff || (pair && (b == 0 || b > 0x7fffffff)) { fail std.os.Errno { code: 22 } }
+    }
+    if nr == 62 || nr == 200 || nr == 234 {
+        if (if pair { c } else { b }) > 64 { fail std.os.Errno { code: 22 } }
+    }
+    // Zero, -1 and negative kill operands are selectors, not task
+    // numbers. Let the sender's kernel apply the selection atomically.
+    if nr == 62 && (a == 0 || a > 0x7fffffff) { return }
+    let target = if pair { b } else { a }
+    if table.members.lookup(tid) is .Some(ids) {
+        if target == ids.tid || target == ids.pid {
+            if pair && a != ids.pid { fail std.os.Errno { code: 3 } }
+            return
+        }
+    }
+    let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0)?
+    defer close(ns)
+    let host = task_target(ns, target)?
+    if pair && (Linux.ioctl_arg(ns, 0x8004b709, host) ?? 0) != a.to_i32() { fail std.os.Errno { code: 3 } }
+}
+
+// Only immutable scalar operands participate in a decision here.
+// Positive signal targets must resolve in the sender's PID view and
+// tgkill requires a matching thread group. The final delivery remains
+// in the calling thread to preserve its real credentials, LSM checks,
+// si_pid, masks, PID 1 rules and queued signal payloads.
+fn application_task_stop(table: TaskIdentities, mut k: Kernel, tid: i32, nr: u32, mut regs: std.bytes.Bytes)
+    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let a = std.bytes.load_u32_le(regs, 112)
+    let b = std.bytes.load_u32_le(regs, 104)
+    let c = std.bytes.load_u32_le(regs, 96)
+    let d = std.bytes.load_u32_le(regs, 56)
+    observe_call(mut k, Request { fd: -1, id: 0, tid: tid.to_u32(), nr,
+        a: a.to_u64(), b: b.to_u64(), c: c.to_u64(), d: d.to_u64() }, false)
+    let answer = 0u64
+    if nr == 111 || ((nr == 121 || nr == 124) && a == 0) {
+        answer = job_number(proc_numeric("/proc/$tid/status"), nr == 124) ?? { return }
+    } else {
+        try {
+            application_target(table, tid, nr, a, b, c, d)?
+            return
+        } catch { std.os.Errno { code } => answer = 0xffffffffffffffff - code.to_u64() + 1 }
+    }
+    regs.put_u64_le(120, 0xffffffffffffffff)
+    regs.put_u64_le(80, answer)
+    platform_set(tid, mut regs)?
+}

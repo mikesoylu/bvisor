@@ -17,6 +17,7 @@ import unittest
 
 from benchmark import bundle_at, install_binary
 import shim_cases
+import application_tasks
 
 
 BIN = str(Path(os.environ.get("RUNB", "./runb")).resolve())
@@ -19568,11 +19569,10 @@ for path in ["/proc", "/./proc", "//proc", "/tmp/../proc", "/proc/"]:
             self.call("exec", *flags, "test", "python3", "-ISB", "-c", code)
 
     def test_proc_root(self):
-        for opts, expected in (([], "conditional"), (["--fuse=false"], "Linux"), (["--proc-listings"], "supervisor"),
-                               (["--override-procs=version"], "supervisor")):
+        for opts in ([], ["--fuse=false"], ["--proc-listings"], ["--override-procs=version"]):
             calls = self.call(*opts, "help", "syscalls")
             for nr, name in ((78, "getdents"), (217, "getdents64")):
-                self.assertIn(f"{nr}\t{name}\t{expected}\n", calls)
+                self.assertIn(f"{nr}\t{name}\tsupervisor\n", calls)
         self.cmd.append("--proc-listings")
         code = r"""
 import os, ctypes, errno, struct
@@ -20313,6 +20313,23 @@ def worker(n):
 with concurrent.futures.ThreadPoolExecutor(8) as executor:
     list(executor.map(worker, range(1, 9)))
 """)
+
+    def test_application_tasks(self):
+        self.configure("python3", "-ISB", "-c", application_tasks.GUEST)
+        self.call("run", "-b", self.bundle, "tasks")
+
+    def test_application_vfs(self):
+        script = Path(__file__).with_name("application_vfs.py").read_text()
+        self.configure("python3", "-ISB", "-c", script)
+        final = self.dir / "final"
+        self.assertEqual(self.call("--final-metrics-log", final, "run", "-b", self.bundle, "test"),
+                         "file semantics passed\n")
+        if not PROXY:
+            counters = {row.split("{")[0]: int(row.split()[-1]) for row in final.read_text().splitlines()
+                        if row.startswith("bvisor_vfs_")}
+            self.assertGreaterEqual(counters["bvisor_vfs_lookups_total"], 40)
+            self.assertGreaterEqual(counters["bvisor_vfs_opens_total"], 40)
+            self.assertGreaterEqual(counters["bvisor_vfs_descriptors_total"], 40)
 
     def test_metadata_name_boundaries(self):
         script = r"""
@@ -22403,24 +22420,22 @@ assert lib.prctl(38, 1, 0, 0, 0) == 0
 assert lib.prctl(22, 2, program, 0, 0) == 0
 os.execv(sys.argv[1], sys.argv[1:])
 """
-        script = """
-import ctypes as c, errno, mmap
-lib = c.CDLL(None, use_errno=True)
-buf = mmap.mmap(-1, 8192)
-base = c.addressof(c.c_char.from_buffer(buf))
-for offset in (8, 4080):
-    assert lib.uname(c.c_void_p(base + offset)) == -1 and c.get_errno() == errno.EFAULT
-    assert buf[:] == bytes(8192)
-"""
-        self.configure("sleep", "30")
+        # Ordinary metadata now also replies through the checked output
+        # path. A dynamic loader could fail its first stat before the test.
+        config = bundle_at(self.bundle, ["/bin/probe"])
+        probe = self.bundle / "rootfs/bin/probe"
+        subprocess.run(["cc", "-static", "-O2", "-o", probe,
+                        Path(__file__).with_name("output_policy.c")], check=True)
         cmd = self.cmd
         try:
             self.cmd = ["python3", "-ISB", "-c", wrapper, *cmd]
-            self.call("do", "python3", "-ISB", "-c", script)
+            self.call("run", "-b", self.bundle, "initial")
+            config["process"]["args"].append("wait")
+            self.save(config)
             self.launch()
         finally:
             self.cmd = cmd
-        self.call("exec", "test", "python3", "-ISB", "-c", script)
+        self.call("exec", "test", "/bin/probe")
 
     def test_ignored_child_exit_in_launcher(self):
         # The supervisor needs an explicit wait until the end of each
@@ -22883,6 +22898,12 @@ print(os.getpid())
         for opts in [[], ["--new-pidns"]]:
             pid = int(self.call("exec", *opts, "test", "python3", "-c", source))
             self.assertEqual(pid == 1, bool(opts))
+
+    def test_guest_endpoints(self):
+        program = Path(__file__).with_name("guest_endpoints.py").read_text()
+        for flags in ([], ["--netlink-route"]):
+            self.assertEqual(self.call(*flags, "do", "python3", "-", stdin=program),
+                             "endpoint semantics passed\n")
 
     def test_netlink_control(self):
         self.cmd.append("--netlink-route")
