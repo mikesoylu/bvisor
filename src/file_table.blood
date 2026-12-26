@@ -93,10 +93,7 @@ priv fn FileTables.record(mut t: FileTables, tid: i32, slot: u32, pin: i32, cloe
     let id = t.owner(tid)
     let table = t.tables.remove(id) ?? FileTable {}
     let old = table.slots.lookup(slot) ?? FileSlot { pin: -1 }
-    // High slots can hold regular files too. Their flag setters are
-    // outside the low-slot tracing policy. Track only the description.
-    let bit = if slot < FUSE_FIRST { cloexec } else { Option<u32>.None }
-    table.slots.insert(slot, FileSlot { pin, cloexec: bit })
+    table.slots.insert(slot, FileSlot { pin, cloexec })
     if old.pin != pin {
         if old.pin >= 0 { t.drop_pin(old.pin) }
         t.refs.insert(pin, (t.refs.lookup(pin) ?? 0) + 1)
@@ -179,7 +176,8 @@ fn FileTables.borrow(mut t: FileTables, tasks: Vec<Task>, r: Request)
 }
 
 fn FileTables.setup_mounts(mut t: FileTables, domain: SyncDomain) {
-    if t.limit == 0 { return }
+    // Parent walks use the mount view with a one-shot pin even on
+    // listeners without a retained file table.
     for dev in domain.temporary.items_view() { let _ = t.private_tmpfs.insert(dev) }
     for key in domain.overlays.keys_view() {
         if domain.overlays.get_view(key) is .Some(path) && path == "/" { t.overlay_fsid = key }
@@ -248,7 +246,7 @@ priv fn FileTables.importable_file(mut t: FileTables, r: Request, file: i32) -> 
 // state instead. A pin's own FD_CLOEXEC is unrelated to its guest slot.
 fn FileTables.cached_flag(mut t: FileTables, r: Request) -> Option<u32> needs { Linux } fails { std.os.Errno } {
     let slot = (r.a & 0xffffffff).to_u32()
-    if slot >= FUSE_FIRST || t.used == 0 || !t.exclusive.contains(r.tid.to_i32()) { return .None }
+    if t.used == 0 || !t.exclusive.contains(r.tid.to_i32()) { return .None }
     let .Some(item) = t.entry(r.tid.to_i32(), slot) else { return .None }
     let .Some(bit) = item.cloexec else { return .None }
     if t.verified_slot(r)? < 0 { return .None }
@@ -267,7 +265,6 @@ fn FileTables.same_flag(mut t: FileTables, tid: i32, slot: u32, bit: u32, ioctl:
 }
 
 fn FileTables.set_flag(mut t: FileTables, tid: i32, slot: u32, bit: Option<u32>) {
-    if slot >= FUSE_FIRST { return }
     let .Some(id) = t.owners.lookup(tid) else { return }
     let .Some(table) = t.tables.remove(id) else { return }
     if table.slots.lookup(slot) is .Some(item) {
@@ -277,7 +274,7 @@ fn FileTables.set_flag(mut t: FileTables, tid: i32, slot: u32, bit: Option<u32>)
 }
 
 fn FileTables.invalidate_flags(mut t: FileTables, tid: i32, first: u32, last: u32) {
-    if first >= FUSE_FIRST || first > last || t.used == 0 { return }
+    if first > last || t.used == 0 { return }
     let .Some(id) = t.owners.lookup(tid) else { return }
     let .Some(table) = t.tables.remove(id) else { return }
     let keys = Vec.new<u32>()
@@ -412,8 +409,7 @@ fn FileTables.detach(mut t: FileTables, old: i32, tid: i32, exec: bool) needs { 
             for slot in table.slots.keys_view() { slots.push(slot) }
             for slot in slots {
                 if table.slots.lookup(slot) is .Some(entry) {
-                    let flag = if slot < FUSE_FIRST { survivor } else { Option<u32>.None }
-                    table.slots.insert(slot, FileSlot { pin: entry.pin, cloexec: flag })
+                    table.slots.insert(slot, FileSlot { pin: entry.pin, cloexec: survivor })
                 }
             }
         }
@@ -456,12 +452,11 @@ fn slot_setter(nr: u32, command: u32, arg: u32) -> Option<u32> {
 }
 
 fn table_close_filter(mut b: std.bytes.Bytes) {
-    // Every low-slot setter must stop before the mirrored flag can
-    // change. High slots retain ordinary FUSE and socket dispatch.
+    // A close-on-exec bit belongs to the slot, even in the virtual
+    // range. Untracked setters run normally in the caller. No data,
+    // FUSE flush, or socket call is selected here.
     for nr in [16u32, 72] {
         let flags = std.bytes.Bytes.new()
-        insn(mut flags, 0x20, 0, 0, 16)
-        insn(mut flags, 0x35, if nr == 16 { 5 } else { 3 }, 0, FUSE_FIRST)
         insn(mut flags, 0x20, 0, 0, 24)
         if nr == 16 {
             rule(mut flags, 0x5450, TRACE_SCALAR | nr)
@@ -500,7 +495,7 @@ fn table_range_policy(oci: bool) -> std.bytes.Bytes {
     b
 }
 
-test "slot flag tracing preserves high slots and all unrelated ioctl and fcntl actions" {
+test "slot flag tracing includes high slots and preserves unrelated ioctl and fcntl actions" {
     let data = std.bytes.Bytes.zeroed(64)
     data.put_u32_le(4, 0xc000003e)
     for backend in [TrapPlatform.Ptrace, .Systrap, .SystrapSlow, .Notify] {
@@ -513,7 +508,7 @@ test "slot flag tracing preserves high slots and all unrelated ioctl and fcntl a
                 for fd in [0u32, 3, FUSE_FIRST - 1, FUSE_FIRST, FUSE_END, 0xffffffff] {
                     data.put_u64_le(16, 0xff00000000 | fd.to_u64())
                     let valid = slot_setter(nr, cmd, 0).is_some()
-                    let stop = config.file_tables() && fd < FUSE_FIRST
+                    let stop = config.file_tables()
                     let expected = if !valid { EPERM } else if stop { TRACE_SCALAR | nr } else { ALLOW }
                     assert evaluate(policy, data)? == expected
                 }
@@ -557,7 +552,7 @@ test "tracked closes preserve FUSE dispatch and seal filter installation" {
     }
 }
 
-test "sparse high aliases share the description but never cache slot flags" {
+test "sparse aliases share descriptions and invalidate independent range flags" {
     provide { Linux } {
         let t = FileTables { limit: 1 }
         let pin = open("/dev/null", CLOEXEC, 0)?
@@ -568,7 +563,12 @@ test "sparse high aliases share the description but never cache slot flags" {
             t.alias(12, slot, pin, 0x80000)
             t.set_flag(12, slot, .Some(0))
             let entry = t.entry(12, slot) ?? { assert false; return }
-            assert entry.pin == pin && entry.cloexec.is_none()
+            assert entry.pin == pin && entry.cloexec == .Some(0)
+        }
+        t.invalidate_flags(12, FUSE_FIRST, FUSE_END - 1)
+        for slot in [4u32, FUSE_FIRST, FUSE_END - 1, FUSE_END, 65535u32] {
+            let item = t.entry(12, slot) ?? { assert false; return }
+            assert item.cloexec.is_none() == virtual_slot(slot)
         }
         assert t.refs.len() == 1 && t.used == 5
         let _ = t.shmem.insert(pin)

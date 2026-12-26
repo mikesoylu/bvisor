@@ -1,0 +1,113 @@
+namespace bvisor
+
+// A connected batch with one plain iovec per entry can snapshot the
+// headers, vector table and (for sendmmsg) payloads in three reads.
+// A failed probe has no effects. Keep the ordinary per-message path
+// for partial tables, aliases of output fields, and complex messages.
+priv fn udp_batch_rows(r: Request, limit: u64) -> Option<Vec<AioSlice>> needs { Linux } {
+    if limit < 2 || limit > AIO_BATCH || r.b == 0 || r.b >= 0x8000000000000000 - limit * 64 { return .None }
+    let headers = r.input(r.b, limit * 64) ?? { return .None }
+    let tables = VectorTables {}
+    for i in 0..limit {
+        let pos = i * 64
+        if std.bytes.load_u64_le(headers, pos) != 0 || std.bytes.load_u32_le(headers, pos + 8) != 0 ||
+            std.bytes.load_u64_le(headers, pos + 24) != 1 || std.bytes.load_u64_le(headers, pos + 32) != 0 ||
+            std.bytes.load_u64_le(headers, pos + 40) != 0 { return .None }
+        let at = std.bytes.load_u64_le(headers, pos + 16)
+        if !tables.add(at, 1) || (at < r.b + limit * 64 && at + 16 > r.b) { return .None }
+    }
+    let vectors = r.gather_input(tables.sources, tables.size) ?? { return .None }
+    let rows = Vec.with_capacity<AioSlice>(limit)
+    let total = 0u64
+    for i in 0..limit {
+        let at = std.bytes.load_u64_le(vectors, tables.offsets[i])
+        let size = std.bytes.load_u64_le(vectors, tables.offsets[i] + 8)
+        let part = AioSlice { address: at, size }
+        if at == 0 || size == 0 || size > 65507 - total || !tables.separate(part) ||
+            (at < r.b + limit * 64 && at + size > r.b) { return .None }
+        rows.push(part)
+        total = total + size
+    }
+    .Some(rows)
+}
+
+fn UdpDomain.send_local_batch(mut d: UdpDomain, index: u64, r: Request, limit: u64, access: InlineAccess)
+    -> Option<u64> needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let dst = d.endpoints[index].peer
+    if (r.d & 0xffffbebf) != 0 || !dst.loopback() || dst.broadcast() || !d.clients.is_empty() ||
+        !d.endpoints[index].connected || d.endpoints[index].echo || d.endpoints[index].error != 0 ||
+        (d.endpoints[index].closed & 2) != 0 || d.endpoints[index].local.port == 0 ||
+        d.endpoints[index].segment != 0 || d.endpoints[index].cork || !d.endpoints[index].corked.is_empty() {
+        return .None
+    }
+    let fields = udp_sender(d.endpoints[index], r, RouteIO { flags: 0 }, dst)?
+    if d.unicast_receiver(fields.source, dst).is_none() { return .None }
+    let rows = udp_batch_rows(r, limit) ?? { return .None }
+    let inputs = Vec.with_capacity<u64>(limit * 2)
+    let size = 0u64
+    for row in rows {
+        inputs.push(row.address)
+        inputs.push(row.size)
+        size = size + row.size
+    }
+    let bytes = r.gather_input(inputs, size) ?? { return .None }
+    let offset = 0u64
+    let pins = SubmissionPins { access }
+    defer release_pins(pins)
+    for i in 0..limit {
+        try {
+            let entry = mmsg_entry(r, i)?
+            let n = rows[i].size
+            let payload = std.bytes.Bytes.with_capacity(n)
+            payload.push_bytes(bytes.view_range(offset, offset+n))
+            offset = offset + n
+            if !r.valid() { fail std.os.Errno { code: 2 } }
+            d.transmit_udp(index, UdpPacket { src: fields.source, dst, class: fields.class,
+                hops: fields.hops, payload })?
+            route_length(mut pins, entry, n)?
+        } catch {
+            std.os.Errno { code } => {
+                if i == 0 { fail std.os.Errno { code } }
+                return .Some(i)
+            },
+        }
+    }
+    .Some(limit)
+}
+
+// Only enter once the entire requested count is already in the
+// queue. Never keep a batch snapshot across a signal, timer or wait.
+// Per-entry writes and faults keep their usual order.
+fn UdpEndpoint.receive_batch(mut ep: UdpEndpoint, r: Request, fd: i32, limit: u64, access: InlineAccess)
+    -> bool needs { Linux } fails { std.os.Errno } {
+    if r.e != 0 || (r.d & 0x80002003) != 0 || ep.error != 0 || ep.echo || ep.queue.len() < limit {
+        return false
+    }
+    let rows = udp_batch_rows(r, limit) ?? { return false }
+    let pins = SubmissionPins { access }
+    defer release_pins(pins)
+    if ep.scatter_batch(mut pins, r, rows)? is .Some(done) {
+        ep.quiet(fd)
+        r.respond(done, 0)
+        return true
+    }
+    for i in 0..limit {
+        try {
+            let entry = mmsg_entry(r, i)?
+            let io = RouteIO { buffers: [rows[i]], flags: entry.c.to_u32() }
+            let n = udp_take(mut pins, mut ep, io, entry)?
+            route_length(mut pins, entry, n)?
+        } catch {
+            std.os.Errno { code } => {
+                if i == 0 { fail std.os.Errno { code } }
+                ep.batch_fault(i, code.to_u32())
+                ep.quiet(fd)
+                r.respond(i, 0)
+                return true
+            },
+        }
+    }
+    ep.quiet(fd)
+    r.respond(limit, 0)
+    true
+}

@@ -99,6 +99,17 @@ for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
                     assert n == 1 and entries[1] == 1 and entries[3] == 0x10001, (n, list(entries))
                     task.join()
                     assert udp.recv(16) == b'next'
+                for nr in (23, 270):
+                    nfds = max(alias.fileno(), udp.fileno()) + 1
+                    bits = (ctypes.c_ulong * ((nfds + 63) // 64))()
+                    for fd in (alias.fileno(), udp.fileno()):
+                        bits[fd // 64] |= 1 << (fd % 64)
+                    task = writer_at(sender, b'select')
+                    n = ctypes.CDLL(None).syscall(nr, nfds, bits, None, None, None, None)
+                    ready = sum(x << (64 * i) for i, x in enumerate(bits))
+                    assert n == 1 and ready == 1 << udp.fileno(), (n, ready)
+                    task.join()
+                    assert udp.recv(16) == b'select'
                 task = writer_at(c, b'bcd')
                 assert ep.poll(1) == [(alias.fileno(), select.EPOLLIN)]
                 task.join()

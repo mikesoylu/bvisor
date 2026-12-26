@@ -72,13 +72,11 @@ fn io_file_limit(r: Request) -> u64 needs { Linux } fails { std.os.Errno } {
 }
 
 fn aio_write(r: Request, fd: i32, t: AioTransfer) -> u64 needs { Linux } fails { std.os.Errno } {
-    let bytes = std.bytes.Bytes.with_capacity(t.size)
-    for part in t.buffers { bytes.push_bytes(r.input(part.address, part.size)?) }
-    let ptr = copy_in(bytes)?
+    let ptr = file_write_snapshot(r, t)?
     defer Linux.free(ptr)
     let end = io_file_limit(r)?
     if t.offset >= end { fail std.os.Errno { code: 27 } }
-    let size = std.num.min(end - t.offset, bytes.len())
+    let size = std.num.min(end - t.offset, t.size)
     if !r.valid() { fail std.os.Errno { code: 2 } }
     // Force the specified offset even if another guest thread changes
     // O_APPEND on the shared open file description during submission.
@@ -127,21 +125,56 @@ fn SubmissionPins.output(mut pins: SubmissionPins, r: Request, address: u64, dat
 // the available prefix in one call, including reversed or overlapping
 // vectors. Page-contained elements preserve the per-iovec fault boundary.
 // A positive short result is final. Only retry if no bytes were copied.
-priv fn scatter_read(r: Request, data: [u8], parts: Vec<AioSlice>) -> u64 needs { Linux } fails { std.os.Errno } {
+priv fn read_destinations(parts: Vec<AioSlice>, size: u64) -> Option<ReadDestinations> {
+    if size == 0 || size > AIO_TRANSFER || parts.len() > 1024 { return .None }
     let dest = ReadDestinations { remote: Vec.with_capacity<u64>(2 * parts.len()) }
     for part in parts {
-        let count = std.num.min(part.size, data.len() - dest.total)
-        if !dest.add(AioSlice { address: part.address, size: count }) { return 0 }
-        if dest.total == data.len() { break }
+        let count = std.num.min(part.size, size - dest.total)
+        if !dest.add(AioSlice { address: part.address, size: count }) { return .None }
+        if dest.total == size { return .Some(dest) }
     }
-    if dest.total != data.len() || dest.remote.len() <= 2 { return 0 }
+    .None
+}
+
+// The caller holds a live notification on its unreaped leader. Positive
+// progress is final, even on a fault. Never retry the file read.
+priv fn scatter_result(r: Request, ptr: u64, dest: ReadDestinations) -> u64 needs { Linux } {
+    if !r.valid() { return 0 }
+    let count = Linux.write_init(r.tid.to_i32(), [ptr, dest.total], 1, dest.remote, dest.remote.len() / 2, 0) ?? 0
+    count.to_u64()
+}
+
+priv fn scatter_read(r: Request, data: [u8], parts: Vec<AioSlice>) -> u64 needs { Linux } fails { std.os.Errno } {
+    let dest = read_destinations(parts, data.len()) ?? { return 0 }
     let ptr = copy_in(data)?
     defer Linux.free(ptr)
-    if !r.valid() { return 0 }
-    Linux.write_init(r.tid.to_i32(), [ptr, dest.total], 1, dest.remote, dest.remote.len() / 2, 0)?.to_u64()
+    scatter_result(r, ptr, dest)
+}
+
+// One private allocation serves as both the file target and copyout
+// source. Only expose the prefix initialized by the read. When the
+// direct copy cannot start, keep the same bytes for checked copyout.
+priv fn leader_read(mut pins: SubmissionPins, r: Request, fd: i32, t: AioTransfer)
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    if t.size == 0 || t.size > AIO_TRANSFER { fail std.os.Errno { code: 22 } }
+    let ptr = checked_alloc(t.size)?
+    defer Linux.free(ptr)
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let off = if t.current { -1i64 } else { t.offset.to_i64() }
+    let n = Linux.read_vector(327, fd.to_i64(), [ptr, t.size], 1, off, 0, 0)?.to_u64()
+    if n == 0 { return 0 }
+    if n > t.size { fail std.os.Errno { code: 5 } }
+    if read_destinations(t.buffers, n) is .Some(dest) {
+        let count = scatter_result(r, ptr, dest)
+        if count > 0 { return count }
+    }
+    let data = std.bytes.Bytes.zeroed(n)
+    let _ = Linux.get(mut data.slice_mut(0, n), ptr, n)
+    output_parts(mut pins, r, data, t.buffers)?
 }
 
 fn aio_read(mut pins: SubmissionPins, r: Request, fd: i32, t: AioTransfer) -> u64 needs { Linux } fails { std.os.Errno } {
+    if pins.access.use_vm { return leader_read(mut pins, r, fd, t)? }
     let data = std.bytes.Bytes.zeroed(t.size)
     let n = if t.current { Linux.read(fd, mut data.slice_mut(0, t.size))?.to_u64() }
         else { Linux.pread(fd, mut data.slice_mut(0, t.size), t.offset.to_i64())?.to_u64() }
@@ -155,6 +188,12 @@ fn copy_read(mut pins: SubmissionPins, r: Request, data: [u8], parts: Vec<AioSli
         let copied = scatter_read(r, data, parts) ?? 0
         if copied > 0 { return copied }
     }
+    output_parts(mut pins, r, data, parts)?
+}
+
+priv fn output_parts(mut pins: SubmissionPins, r: Request, data: [u8], parts: Vec<AioSlice>) -> u64
+    needs { Linux } fails { std.os.Errno } {
+    let n = data.len()
     let pos = 0u64
     for part in parts {
         if pos == n { break }
@@ -342,4 +381,24 @@ fn shared_charge_domain(group: str) -> bool needs { Linux } {
     data.resize(n.to_u64(), 0)
     let names = data.to_str() ?? { return false }
     !names.trim().split(" ").contains("memory")
+}
+
+test "copyout plans end at the initialized prefix and preserve overlap" {
+    let parts: Vec<AioSlice> = [
+        AioSlice { address: 0x3050, size: 512 }, AioSlice { address: 0x3000, size: 128 },
+        AioSlice { address: 0, size: 5 },
+    ]
+    assert !read_destinations(parts, 0).is_some()
+    let one = read_destinations(parts, 70) ?? { assert false; return }
+    assert one.remote.len() == 2 && one.total == 70 && one.remote[1] == 70
+    let two = read_destinations(parts, 620) ?? { assert false; return }
+    assert two.total == 620 && two.remote.len() == 4
+    assert two.remote[0] == 0x3050 && two.remote[1] == 512
+    assert two.remote[2] == 0x3000 && two.remote[3] == 108
+    assert !read_destinations(parts, 641).is_some()
+    let cross: Vec<AioSlice> = [AioSlice { address: 4094, size: 4 }]
+    assert !read_destinations(cross, 4).is_some()
+    assert !read_destinations(cross, 5).is_some()
+    assert read_destinations(cross, 2).is_some()
+    assert read_destinations(position_outputs(cross), 4).is_some()
 }

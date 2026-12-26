@@ -1,0 +1,100 @@
+namespace bvisor
+
+// Direct-child recvmmsg can commit a run of plain packets with a
+// single checked scatter. Stage only the exact payload bytes, the
+// 12-byte controllen/flags result and the separate 4-byte msg_len.
+// The four padding bytes between them belong to the caller.
+priv struct UdpScatter {
+    remote: Vec<u64> = []
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    ends: Vec<u64> = []
+}
+
+priv fn UdpScatter.target(mut out: UdpScatter, mut pins: SubmissionPins, r: Request,
+    address: u64, size: u64) -> bool needs { Linux } {
+    if size == 0 { return true }
+    if size > 4096 - (address & 4095) {
+        let maps = pins.output_maps(r) ?? { return false }
+        if !r.valid() || !writable_region(maps, address, size) { return false }
+    }
+    out.remote.push(address)
+    out.remote.push(size)
+    true
+}
+
+priv fn UdpScatter.stage(mut out: UdpScatter, mut pins: SubmissionPins, r: Request, part: AioSlice,
+    packet: UdpPacket, header: u64) -> bool needs { Linux } {
+    let full = packet.payload.len()
+    let count = std.num.min(part.size, full)
+    if count + 16 > AIO_TRANSFER - out.data.len() { return false }
+    if !out.target(mut pins, r, part.address, count) ||
+        !out.target(mut pins, r, header + 40, 12) ||
+        !out.target(mut pins, r, header + 56, 4) { return false }
+    out.data.push_bytes(packet.payload.view_range(0, count))
+    out.data.push_u64_le(0)
+    let flags = (r.d & 0x40000000).to_u32() | if full > count { 32u32 } else { 0u32 }
+    out.data.push_u32_le(flags)
+    out.data.push_u32_le(if (r.d & 32) != 0 { full.to_u32() } else { count.to_u32() })
+    out.ends.push(out.data.len())
+    true
+}
+
+// A short scatter completes only entries whose msg_len was written.
+// The first fault also consumes its packet, like an ordinary recvmsg.
+// Never repeat a partial output or consume a later packet.
+priv fn UdpScatter.completed(out: UdpScatter, bytes: u64) -> u64 {
+    for i in 0..out.ends.len() { if bytes < out.ends[i] { return i } }
+    out.ends.len()
+}
+
+fn UdpEndpoint.scatter_batch(mut ep: UdpEndpoint, mut pins: SubmissionPins, r: Request, rows: Vec<AioSlice>)
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    if !pins.access.use_vm || ep.stamp_mode != 0 || ep.report_drops || ep.gro || !ep.options.is_empty() ||
+        rows.len() > ep.queue.len() || rows.is_empty() || rows.len() > AIO_BATCH { return .None }
+    let out = UdpScatter { remote: Vec.with_capacity<u64>(rows.len() * 6), ends: Vec.with_capacity<u64>(rows.len()) }
+    let ready = ep.queue.ready.len()
+    for i in 0..rows.len() {
+        let header = r.b + i * 64
+        if i < ready {
+            if !out.stage(mut pins, r, rows[i], ep.queue.ready[ready - i - 1], header) { return .None }
+        } else {
+            if !out.stage(mut pins, r, rows[i], ep.queue.backlog[i - ready], header) { return .None }
+        }
+    }
+    let ptr = copy_in(out.data) ?? { return .None }
+    defer Linux.free(ptr)
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let bytes = try {
+        Linux.write_init(r.tid.to_i32(), [ptr, out.data.len()], 1, out.remote, out.remote.len() / 2, 0)?.to_u64()
+    } catch {
+        std.os.Errno { code: 14 } => 0u64,
+        // No remote bytes changed. The ordinary checked copy handles
+        // systems without process_vm_writev or with an outer filter.
+        std.os.Errno { code } if code == 1 || code == 13 || code == 38 => return .None,
+        _ => ?,
+    }
+    let done = out.completed(bytes)
+    for _ in 0..std.num.min(done + 1, rows.len()) {
+        let packet = ep.queue.pop() ?? { fail std.os.Errno { code: 5 } }
+        ep.charge = ep.charge - packet.charge()
+    }
+    if done == 0 { fail std.os.Errno { code: 14 } }
+    if done < rows.len() { ep.batch_fault(done, 14) }
+    .Some(done)
+}
+
+// Linux reports a copied prefix immediately and exposes the later
+// EFAULT through SO_ERROR. A nonblocking short read is not an error.
+fn UdpEndpoint.batch_fault(mut ep: UdpEndpoint, completed: u64, error: u32) needs { Linux } {
+    if completed == 0 || error != 14 { return }
+    ep.error = error
+    ep.wake()
+}
+
+test "UDP batch boundaries exclude padding and count only complete length outputs" {
+    let stage = UdpScatter { ends: [17, 45, 61] }
+    assert stage.completed(0) == 0 && stage.completed(16) == 0
+    assert stage.completed(17) == 1 && stage.completed(44) == 1
+    assert stage.completed(45) == 2 && stage.completed(60) == 2
+    assert stage.completed(61) == 3
+}

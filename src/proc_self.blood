@@ -1,0 +1,96 @@
+namespace bvisor
+
+// Only canonical self names may use a numeric proc directory. Do not
+// normalize a path through an unverified component or a magic link.
+fn self_alias(path: str) -> str {
+    if path == "/proc/self" || path.starts_with("/proc/self/") { return "/proc/self" }
+    if path == "/proc/thread-self" || path.starts_with("/proc/thread-self/") { return "/proc/thread-self" }
+    ""
+}
+
+priv fn self_metadata_path(path: str) -> bool {
+    let alias = self_alias(path)
+    if alias.is_empty() { return false }
+    let tail = path[alias.len()..path.len()]
+    match tail {
+        "" | "/cwd" | "/root" | "/exe" | "/status" | "/stat" | "/statm" | "/cmdline" |
+            "/comm" | "/maps" | "/fd" | "/fdinfo" | "/task" => true,
+        _ => {
+            let prefix = if tail.starts_with("/fd/") { "/fd/" }
+                else if tail.starts_with("/fdinfo/") { "/fdinfo/" } else { return false }
+            let slot = id_number(tail[prefix.len()..tail.len()]) ?? { return false }
+            tail == "$prefix$slot"
+        },
+    }
+}
+
+// Pin the link itself, without following it as the supervisor.
+// A numeric lookup must land on the same proc mount.
+priv fn self_link_pin(mut v: ApplicationVfs, r: Request, alias: str) -> i32 needs { Linux } {
+    let root = v.pin(r, b"/proc", CHANGE_CWD, true, 4) ?? -1
+    if root < 0 { return -1 }
+    defer close(root)
+    // NO_XDEV on this single component excludes a mount over the
+    // alias itself. Do not follow the link in the supervisor.
+    let name = std.bytes.of_str(alias[6..alias.len()])
+    let file = v.lookup_file(root, name, (O_PATH | CLOEXEC | NOFOLLOW).to_u64(), 0xf) ?? -1
+    if file < 0 { return -1 }
+    let kept = false
+    defer { if !kept { close(file) } }
+    if (fs_type(file) ?? 0) != 0x9fa0 { return -1 }
+    let st = stat_words(file) ?? { return -1 }
+    if (st[3] & 0xf000) != 0xa000 || !r.valid() { return -1 }
+    kept = true
+    file
+}
+
+fn application_self_link(mut k: Kernel, r: Request, path: str) -> str needs { Linux } {
+    if (path != "/proc/self" && path != "/proc/thread-self") || !k.proc || !application_paths(k) ||
+        k.docker || !k.fuse.target.is_empty() || !listed_path(k, path) || k.stubs.contains(path) { return "" }
+    let file = self_link_pin(mut k.vfs, r, path)
+    if file < 0 { return "" }
+    defer close(file)
+    let ids = caller_ids(proc_numeric("/proc/${r.tid}/status")) ?? { return "" }
+    if !r.valid() { return "" }
+    k.vfs.lookups = k.vfs.lookups + 1
+    if path == "/proc/self" { "${ids.0}" } else { "${ids.0}/task/${ids.1}" }
+}
+
+fn application_self_metadata(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitMemory,
+    path: str, nofollow: bool) -> bool needs { Linux } fails { std.os.Errno } {
+    if (r.nr != 4 && r.nr != 6 && r.nr != 262 && r.nr != 332) || !self_metadata_path(path) ||
+        k.docker || !k.fuse.target.is_empty() || !listed_path(k, path) || k.stubs.contains(path) { return false }
+    let alias = self_alias(path)
+    let link = self_link_pin(mut k.vfs, r, alias)
+    if link < 0 { return false }
+    defer close(link)
+    let mount = mount_key(link) ?? { return false }
+    let handle = if nofollow && alias == path { FileBorrow { fd: link } }
+        else { proc_self_pin(mut k.vfs, r, tasks, path, nofollow, mount.id) ?? { return false } }
+    if handle.fd < 0 { return false }
+    let tcp = false
+    defer { if tcp { release_tcp(k.completions, handle.fd) } else { handle.release() } }
+    // Leave task-dependent transport and device metadata to the guest.
+    let st = stat_words(handle.fd) ?? { return false }
+    let kind = st[3] & 0xf000
+    if kind != 0x8000 && kind != 0x4000 && kind != 0xa000 {
+        tcp = handle.temporary && kind == 0xc000 && (socket_scalar(handle.fd, 38) ?? 0) == 6
+        return false
+    }
+    if !r.valid() { return true }
+    ordinary_metadata(r, tasks, mut window, handle.fd)?
+    k.vfs.lookups = k.vfs.lookups + 1
+    true
+}
+
+test "self metadata is restricted to exact caller aliases and canonical slots" {
+    for alias in ["/proc/self", "/proc/thread-self"] {
+        for end in ["", "/exe", "/cwd", "/root", "/status", "/fd/0", "/fdinfo/1024"] {
+            assert self_metadata_path("$alias$end")
+        }
+        for end in ["/", "/.", "/../1", "/fd/", "/fd/01", "/fd/-1", "/fd/3/", "/fd/3/info", "/net/tcp"] {
+            assert !self_metadata_path("$alias$end")
+        }
+    }
+    assert !self_metadata_path("/proc/1") && !self_metadata_path("/proc/selfish/status")
+}

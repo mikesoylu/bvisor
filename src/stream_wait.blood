@@ -1,6 +1,6 @@
 namespace bvisor
 
-// For waits on virtual IP sockets, save the copied interest set
+// For virtual IP sockets and pipe wakeups, save the copied interest set
 // and timeout. Keep no application fd, memory pin or epoll alias while
 // sleeping. Edge watches on the private epoll instance disappear when
 // the last description closes. Recheck cookies before each observation.
@@ -10,6 +10,7 @@ struct StreamInterest {
     events: u32
     data: u64 = 0
     cookie: u64 = 0
+    pipe: u64 = 0
     mask: u32 = 0
 }
 
@@ -24,7 +25,8 @@ struct StreamWait {
 }
 
 priv fn stream_deadline(r: Request) -> u64 needs { Linux, std.sys.Clock } fails { std.os.Errno } {
-    if (r.nr == 7 && (r.c & 0x80000000) != 0) || (r.nr == 271 && r.c == 0) {
+    if (r.nr == 7 && (r.c & 0x80000000) != 0) || (r.nr == 271 && r.c == 0) ||
+        ((r.nr == 23 || r.nr == 270) && r.e == 0) {
         return STREAM_UNTIMED
     }
     let now = std.sys.Clock.now()
@@ -105,37 +107,49 @@ priv fn StreamWait.epoll_set(mut w: StreamWait) -> bool needs { Linux } fails { 
     !w.interests.is_empty()
 }
 
-priv fn StreamWait.pin(w: StreamWait, item: StreamInterest, d: UdpDomain) -> (i32, u64)
+priv fn StreamWait.pin(w: StreamWait, item: StreamInterest, d: UdpDomain) -> (i32, u64, u64)
     needs { Linux } fails { Error, std.os.Errno } {
     let r = w.request
     let lookup = r
     lookup.a = item.number.to_u64()
     let fd = lookup.held_file()?
     errdefer { if (socket_scalar(fd, 38) ?? 0) == 6 { release_tcp(w.closer, fd) } else { close(fd) } }
-    let cookie = route_cookie(fd)?
-    if !d.tcp.by_cookie.contains(cookie) && d.index(cookie).is_none() { fail std.os.Errno { code: 9 } }
-    ensure(item.cookie == 0 || item.cookie == cookie, "changed IP endpoint")?
+    let cookie = try { route_cookie(fd)? } catch {
+        std.os.Errno { code: 88 } => 0u64,
+        _ => ?,
+    }
+    let pipe = if cookie == 0 { anonymous_pipe_end(fd)? } else { 0u64 }
+    if cookie != 0 && !d.tcp.by_cookie.contains(cookie) && d.index(cookie).is_none() {
+        fail std.os.Errno { code: 9 }
+    }
+    ensure((item.cookie == 0 || item.cookie == cookie) && (item.pipe == 0 || item.pipe == pipe),
+        "changed wait descriptor")?
     if !w.registrations.is_empty() {
         let slot = [(r.a & 0xffffffff).to_u32(), item.number, 0u32]
         if !r.valid() || Linux.compare_watch(312, r.tid.to_i64(), r.tid.to_i64(), 7, item.number.to_i64(), slot)? != 0 {
             fail std.os.Errno { code: 9 }
         }
     }
-    (fd, cookie)
+    (fd, cookie, pipe)
 }
 
 priv fn StreamWait.arm(w: StreamWait, d: UdpDomain) needs { Linux } fails { Error, std.os.Errno } {
     let record = std.bytes.Bytes.zeroed(12)
     let seen = Set.new<u64>()
     let writable = Set.new<u64>()
+    let pipes = Set.new<u64>()
     for item in w.interests {
-        if (item.events & 0x104) != 0 { let _ = writable.insert(item.cookie) }
+        if item.pipe == 0 && (item.events & 0x104) != 0 { let _ = writable.insert(item.cookie) }
     }
     for item in w.interests {
-        if item.events == 0 || !seen.insert(item.cookie) { continue }
-        let (fd, _) = w.pin(item, d)?
+        if item.events == 0 { continue }
+        if item.pipe != 0 {
+            if !pipes.insert(item.pipe) { continue }
+        } else if !seen.insert(item.cookie) { continue }
+        let fd = w.pin(item, d)?.0
         defer close(fd)
-        let events = if writable.contains(item.cookie) { 0x2147u32 } else { 0x2043u32 }
+        let output = if item.pipe != 0 { (item.pipe & 1) != 0 } else { writable.contains(item.cookie) }
+        let events = if output { 0x2147u32 } else { 0x2043u32 }
         record.put_u32_le(0, POLL_EDGE | events)
         let _ = Linux.epoll_update(w.edge, 1, fd, record)?
     }
@@ -200,12 +214,14 @@ priv fn StreamWait.sample(mut w: StreamWait, d: UdpDomain) -> (bool, u64) needs 
     for j in 0..w.interests.len() {
         let item = w.interests[j]
         if item.events == 0 { continue }
-        let (fd, cookie) = w.pin(item, d)?
+        let (fd, cookie, pipe) = w.pin(item, d)?
         defer close(fd)
-        let (mask, guarded) = ip_interest(d, cookie, fd, item.events, mut live)?
+        let (mask, guarded) = if pipe == 0 { ip_interest(d, cookie, fd, item.events, mut live)? }
+            else { (pipe_readiness(fd, item.events)?, false) }
         if guarded { active = true }
         if mask != 0 { count = count + 1 }
         w.interests[j].cookie = cookie
+        w.interests[j].pipe = pipe
         w.interests[j].mask = mask
     }
     (active, count)

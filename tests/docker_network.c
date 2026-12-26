@@ -217,6 +217,17 @@ static void socket_vectors(int sender, int receiver, int type) {
         assert(readv(reader, in, 3) == -1 && errno == EAGAIN);
     }
     assert(!fcntl(reader, F_SETFL, rf) && !fcntl(writer, F_SETFL, wf));
+    assert(!(rf & O_NONBLOCK));
+    memset(data, '-', 8);
+    assert(send(writer, "ready!", 6, MSG_NOSIGNAL) == 6);
+    wait.revents = 0;
+    assert(poll(&wait, 1, 2000) == 1 && wait.revents & POLLIN);
+    assert(readv(reader, in, 3) == 6 && !memcmp(data, "-ready!-", 8));
+    struct timeval timeout = {.tv_usec=25000};
+    assert(!setsockopt(reader, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+    assert(readv(reader, in, 3) == -1 && errno == EAGAIN);
+    timeout.tv_usec = 0;
+    assert(!setsockopt(reader, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
     close(reader);
     close(writer);
 }
@@ -426,6 +437,41 @@ static void blocked_messages(int client, int peer, const char *payload, size_t s
     assert(waitpid(child, &status, 0) == child && !status);
 }
 
+/* A private nonblocking recvmsg must still honor the caller's
+ * blocking thresholds. A duplicate may read a short prefix directly. */
+static void stream_threshold(int sender, int reader) {
+    int alias = dup(reader);
+    assert(alias >= 0);
+    int threshold = 4;
+    struct timeval timeout = {.tv_sec=2};
+    assert(!setsockopt(alias, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+    assert(!setsockopt(alias, SOL_SOCKET, SO_RCVLOWAT, &threshold, sizeof(threshold)));
+    assert(send(sender, "ab", 2, MSG_NOSIGNAL) == 2);
+    char data[4] = {0};
+    struct iovec items[] = {{data, 1}, {data + 1, 3}};
+    struct msghdr header = {.msg_iov=items, .msg_iovlen=2};
+    assert(recvmsg(alias, &header, MSG_PEEK | MSG_DONTWAIT) == 2 && !memcmp(data, "ab", 2));
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        usleep(60000);
+        assert(send(sender, "cd", 2, MSG_NOSIGNAL) == 2);
+        _exit(0);
+    }
+    struct mmsghdr entry = {.msg_hdr=header};
+    assert(recvmmsg(reader, &entry, 1, MSG_PEEK | MSG_WAITALL, NULL) == 1);
+    assert(entry.msg_len == 4 && !memcmp(data, "abcd", 4));
+    memset(data, 0, sizeof(data));
+    assert(recvmsg(alias, &header, 0) == 4 && !memcmp(data, "abcd", 4));
+    int status;
+    assert(waitpid(child, &status, 0) == child && !status);
+    threshold = 1;
+    timeout.tv_sec = 0;
+    assert(!setsockopt(alias, SOL_SOCKET, SO_RCVLOWAT, &threshold, sizeof(threshold)));
+    assert(!setsockopt(alias, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+    close(alias);
+}
+
 static volatile sig_atomic_t pipe_signals;
 
 static void record_pipe(int sig) {
@@ -449,6 +495,7 @@ static void stream_messages(void) {
     int peer = accept(listener, NULL, NULL);
     assert(peer >= 0);
     close(listener);
+    stream_threshold(client, peer);
     struct iovec pieces[2] = {{"he", 2}, {"llo", 3}};
     struct msghdr message = {.msg_iov=pieces, .msg_iovlen=2};
     assert(sendmsg(client, &message, MSG_NOSIGNAL) == 5);

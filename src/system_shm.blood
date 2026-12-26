@@ -25,6 +25,7 @@ struct SystemSegment {
 
 struct SystemMemory {
     application: bool = false
+    attach_notify: bool = false
     queries: u64 = 0
     guest_meter: bool = false
     readers: Map<i32, i32> = Map.new<i32, i32>()
@@ -317,9 +318,7 @@ priv fn system_shm_get(mut d: SystemMemory, scope: IpcScope, r: Request, budget:
     }
     // A concurrent attach may already have passed the policy check.
     // Keep this slot inaccessible even if a native sequence wraps.
-    for tid in d.attaching.keys_view() {
-        if d.attaching.lookup(tid) == .Some((channel, physical)) { fail std.os.Errno { code: 11 } }
-    }
+    guard_attachment_reuse(mut d, channel, physical)?
     let index = 0u64
     while index < d.segments.len() {
         if d.segments[index].physical != physical || d.backend(d.segments[index].scope.id).channel != channel { index = index + 1; continue }
@@ -450,7 +449,24 @@ priv fn shm_scope(k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapP
 
 fn system_shm_call(mut k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapPlatform)
     needs { Linux } fails { std.os.Errno } {
-    if !k.shm.managed() { private_shm_query(mut k, r)?; return }
+    if !k.shm.managed() { fail std.os.Errno { code: 1 } }
+    if k.shm.attach_notify {
+        if platform.traced() || k.system_guest || k.docker || k.queues.shared || !r.valid() {
+            fail std.os.Errno { code: 1 }
+        }
+        // Observing this task blocked again proves any earlier shmat
+        // by that same TID has completed or been interrupted.
+        let _ = k.shm.attaching.remove(r.tid.to_i32())
+    }
+    if r.nr == 30 {
+        if !k.shm.attach_notify { fail std.os.Errno { code: 1 } }
+        let tid = r.tid.to_i32()
+        let physical = checked_shm_attach(k, tid, r.a & 0xffffffff, (r.c & 0xffffffff).to_u32(), d)?
+        remember_attachment(mut k.shm, tid, physical)?
+        continue_private_attach(k, r, physical)
+        return
+    }
+    if r.nr != 29 && r.nr != 31 { fail std.os.Errno { code: 1 } }
     if k.shm.application && k.docker && k.shm.channel >= 0 { verify_docker_ipc(k, r)? }
     let scope = shm_scope(k, r, mut d, platform)?
     let budget = if scope.nested { resource_view(k, r.tid.to_i32())?.memory } else { k.memory }
@@ -543,9 +559,14 @@ fn system_shm_table(k: Kernel, request: Option<Request>) -> str needs { Linux } 
 // real IPC permissions as well. shmdt is local to the same address space.
 fn system_shm_attach(k: Kernel, tid: i32, regs: [u8], d: TaskCredentials)
     -> u32 needs { Linux } fails { std.os.Errno } {
-    let space = k.system_ipc.group(tid)
     let id = std.bytes.load_u32_le(regs, 112).to_u64()
     let flags = std.bytes.load_u32_le(regs, 96)
+    checked_shm_attach(k, tid, id, flags, d)?
+}
+
+priv fn checked_shm_attach(k: Kernel, tid: i32, id: u64, flags: u32, d: TaskCredentials)
+    -> u32 needs { Linux } fails { std.os.Errno } {
+    let space = k.system_ipc.group(tid)
     if (flags & 0xf000) != flags { fail std.os.Errno { code: 22 } }
     let needed = if (flags & 4096) != 0 { 4u32 } else { 6u32 }
     if (flags & 32768) != 0 { needed = needed | 1 }
@@ -599,6 +620,23 @@ test "private applications mediate segment keys, controls and attachment" {
     assert d.managed() && d.backend(0).channel == LOCAL_SHM
 }
 
+test "only fixed standalone untraced attachments use notifications" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for policy in [FilterConfig { backend: .Notify }, FilterConfig { backend: .Notify, shared_ipc: true },
+        FilterConfig { backend: .Notify, docker: true }] {
+        let filter = workload_filter(policy)
+        for nr in [29u32, 30, 31] {
+            data.put_u32_le(0, nr)
+            assert evaluate(filter, data)? == (if policy.shared_ipc || policy.docker { ALLOW } else { NOTIFY })
+        }
+        data.put_u32_le(0, 272)
+        data.put_u32_le(16, SHARE_UNDO)
+        assert evaluate(filter, data)? == EPERM
+        data.put_u32_le(16, 0)
+    }
+}
+
 test "amd64 rejects legacy shared memory commands without allowing locks" {
     let data = std.bytes.Bytes.zeroed(64)
     data.put_u32_le(4, 0xc000003e)
@@ -614,7 +652,7 @@ test "amd64 rejects legacy shared memory commands without allowing locks" {
         }
         for cmd in [11u32, 12] {
             data.put_u32_le(24, cmd)
-            assert evaluate(filter, data)? == (if config.application_shm() { NOTIFY } else { EPERM })
+            assert evaluate(filter, data)? == (if config.application_shm() && config.backend.traced() { NOTIFY } else { EPERM })
         }
     }
 }

@@ -40,6 +40,13 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
             assert lib.syscall(436, slot, slot, 4) == 0
             assert not os.get_inheritable(slot)
             os.close(fd)
+            # No-op setters still require a verified open slot. Both the
+            # ioctl and fcntl paths must observe close_range above 511.
+            for _ in range(4):
+                for bit in (0, 1):
+                    assert fcntl.fcntl(slot, fcntl.F_SETFD, bit) == 0
+                    assert fcntl.ioctl(slot, 0x5450 | bit, 0) == 0
+                    assert fcntl.fcntl(slot, fcntl.F_GETFD) == bit
             for n in range(12):
                 assert os.fstat(slot).st_size == 6
                 assert os.lseek(slot, n % 6, 0) == n % 6
@@ -67,6 +74,8 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
         for _ in range(8):
             assert os.fstat(alias).st_size == 6
             assert fcntl.fcntl(alias, fcntl.F_GETFL) & os.O_PATH
+            assert fcntl.fcntl(alias, fcntl.F_GETFD) == 0
+            assert lib.syscall(16, alias, 0x5450, 0) == -1 and ctypes.get_errno() == errno.EBADF
         os.close(alias)
 
 print("high file slots passed")

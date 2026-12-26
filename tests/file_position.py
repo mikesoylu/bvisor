@@ -37,6 +37,18 @@ for fd in (os.memfd_create("data", os.MFD_ALLOW_SEALING),
     assert first + second == payload[32:5066]
     assert os.preadv(alias, [first, second], len(payload) - 4) == 4
     assert first[:4] == payload[-4:]
+    # Overlap must be applied in iovec order, even across page splits.
+    overlap = bytearray(b"!" * 6200)
+    views = [memoryview(overlap)[1000:5101], memoryview(overlap)[:1200]]
+    assert os.preadv(fd, views, 33) == 5301
+    assert overlap[:1200] == payload[4134:5334]
+    assert overlap[1200:5101] == payload[233:4134]
+    assert overlap[5101:] == b"!" * 1099
+    overlap[:] = b"?" * len(overlap)
+    assert os.preadv(alias, views, len(payload) - 4111) == 4111
+    assert overlap[:10] == payload[-10:] and overlap[10:1000] == b"?" * 990
+    assert overlap[1000:5101] == payload[-4111:-10] and overlap[5101:] == b"?" * 1099
+    assert os.lseek(alias, 0, 1) == 105
     assert os.pwrite(alias, b"start", 0) == 5
     assert os.pwritev(alias, [b"one", b"", b"two"], 5) == 6
     assert os.pread(fd, 11, 0) == b"startonetwo"

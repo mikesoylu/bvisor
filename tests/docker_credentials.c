@@ -1036,6 +1036,10 @@ int main(int argc, char **argv) {
     }
     if (argc == 2) {
         identity(123, 123, 456, 456);
+        CHECK(prctl(PR_SET_PDEATHSIG, SIGUSR1, 0, 0, 0) == 0);
+        check_death_signal(SIGUSR1);
+        CHECK(prctl(PR_SET_PDEATHSIG, 0, 0, 0, 0) == 0);
+        check_death_signal(0);
         unchanged_credentials(123, 456);
         CHECK(prctl(PR_GET_SECUREBITS, 0, 0, 0, 0) == 3);
         CHECK(prctl(PR_CAPBSET_READ, CAP_SETUID, 0, 0, 0) == 0);

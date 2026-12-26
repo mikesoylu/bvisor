@@ -36,6 +36,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             os.rename(b"../../" + folder + b"/child", b"../../new/child")
             os.mkdir(b"../../" + folder + b"/child")
         assert os.getcwdb() == os.fsencode(tmp) + b"/" + target + b"/child"
+        os.mkdir("inner")
         for _ in range(12):
             assert os.readlink("../alias", dir_fd=anchor) == "data"
             assert os.stat("..").st_ino == os.stat(b"../../" + target).st_ino
@@ -44,6 +45,18 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
                 assert f.read() == target
             with open("../../data", "rb") as f:
                 assert f.read() == b"top"
+            assert os.stat("./..//data", dir_fd=anchor).st_size == len(target)
+            assert os.readlink("./inner///../../alias") == "data"
+            with open("inner/../../..///data", "rb") as f:
+                assert f.read() == b"top"
+        os.rmdir("inner")
+        for missing, expected in (("inner/../../data", errno.ENOENT), ("data/../../data", errno.ENOTDIR)):
+            try:
+                os.stat(missing, dir_fd=anchor)
+            except OSError as exc:
+                assert exc.errno == expected
+            else:
+                raise AssertionError(missing)
         scoped(anchor, 8, errno.EXDEV)  # RESOLVE_BENEATH
         scoped(anchor, 16, b"child")  # RESOLVE_IN_ROOT
         out = os.open("../out", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=anchor)

@@ -12,6 +12,7 @@ from compare import fixture
 
 
 def observe_guest(samples, include_differences=False):
+    import ctypes
     import errno
     import json
     import os
@@ -100,6 +101,33 @@ def observe_guest(samples, include_differences=False):
                         elapsed.append((time.perf_counter_ns() - start) / (loops * 1000))
                 timings[label] = elapsed
 
+    def batch_headers(buffer, count, length):
+        messages = ctypes.create_string_buffer(count * 64)
+        vectors = ctypes.create_string_buffer(count * 16)
+        for i in range(count):
+            struct.pack_into("=2Q", vectors, i * 16, ctypes.addressof(buffer) + i * length, length)
+            struct.pack_into("=8Q", messages, i * 64, 0, 0, ctypes.addressof(vectors) + i * 16, 1, 0, 0, 0, 0)
+        return messages, vectors
+
+    def batch_results(name, writer, reader):
+        lib = ctypes.CDLL(None, use_errno=True)
+        payload = ctypes.create_string_buffer(b"aaaaBBBBccccDDDD", 16)
+        output = ctypes.create_string_buffer(12)
+        send, send_vectors = batch_headers(payload, 4, 4)
+        receive, read_vectors = batch_headers(output, 6, 2)
+        with writer.dup() as alias:
+            count = lib.sendmmsg(alias.fileno(), send, 4, socket.MSG_DONTWAIT)
+        lengths = [struct.unpack_from("=I", send, i * 64 + 56)[0] for i in range(count)]
+        seen[name + " sent batch"] = [count, lengths]
+        flags = socket.MSG_DONTWAIT | socket.MSG_TRUNC
+        delivered = lib.recvmmsg(reader.fileno(), receive, 6, flags, None)
+        seen[name + " short batch"] = [delivered, output.raw.hex()]
+        seen[name + " batch completion"] = [struct.unpack_from("=I4xI", receive, i * 64 + 48)
+                                             for i in range(delivered)]
+        seen[name + " batch trailing error"] = reader.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+        n = lib.recvmmsg(reader.fileno(), receive, 6, socket.MSG_DONTWAIT, None)
+        seen[name + " empty batch"] = [n, ctypes.get_errno() if n < 0 else 0]
+
     def udp(name, family, ip):
         with socket.socket(family, socket.SOCK_DGRAM) as reader, \
                 socket.socket(family, socket.SOCK_DGRAM) as writer:
@@ -123,6 +151,7 @@ def observe_guest(samples, include_differences=False):
             writer.send(b"")
             seen[name + " empty datagram"] = reader.recv(1).hex()
             observe(name + " empty queue", lambda: reader.recv(1, socket.MSG_DONTWAIT).hex())
+            batch_results(name, writer, reader)
             reader.setsockopt(socket.SOL_SOCKET, 29, 1)  # SO_TIMESTAMP on amd64
             seen[name + " timestamp option"] = reader.getsockopt(socket.SOL_SOCKET, 29)
             writer.send(b"stamp")
@@ -164,7 +193,42 @@ def observe_guest(samples, include_differences=False):
                 seen[name + " refusal error"] = sender.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
                 seen[name + " consumed"] = [m for _, m in events.poll(0)]
 
+    def mixed_wait(name, family, ip):
+        # Native Linux keeps the short prefix out of the readable set
+        # when the other descriptor is an anonymous pipe.
+        with socket.socket(family) as listener, socket.socket(family) as client, select.epoll() as ep:
+            listener.bind((ip, 0))
+            listener.listen()
+            client.connect(listener.getsockname())
+            with listener.accept()[0] as peer:
+                peer.setsockopt(1, socket.SO_RCVLOWAT, 4)
+                peer.setsockopt(1, socket.SO_RCVTIMEO, struct.pack("ll", 1, 0))
+                client.sendall(b"ab")
+                if peer.recvmsg(2, 0, socket.MSG_PEEK | socket.MSG_WAITALL)[0] != b"ab":
+                    raise ValueError("missing short prefix")
+                reader, writer = os.pipe()
+                try:
+                    poll = select.poll()
+                    for target in (reader, peer):
+                        poll.register(target, select.POLLIN)
+                        ep.register(target, select.EPOLLIN)
+                    seen[name + " lowat poll"] = not poll.poll(0)
+                    seen[name + " lowat epoll"] = not ep.poll(0)
+                    os.write(writer, b"w")
+                    seen[name + " pipe wake poll"] = poll.poll(100) == [(reader, select.POLLIN)]
+                    seen[name + " pipe wake epoll"] = ep.poll(.1) == [(reader, select.EPOLLIN)]
+                    seen[name + " pipe wake select"] = select.select([reader, peer], [], [], .1)[0] == [reader]
+                    os.read(reader, 1)
+                    client.sendall(b"cd")
+                    if peer.recvmsg(4, 0, socket.MSG_WAITALL)[0] != b"abcd":
+                        raise ValueError("short prefix changed")
+                finally:
+                    os.close(reader)
+                    os.close(writer)
+
     def tcp(name, family, ip):
+        if include_differences:
+            mixed_wait(name, family, ip)
         with socket.socket(family) as idle, socket.socket(family, 2) as udp, select.epoll() as events:
             events.register(idle, select.EPOLLIN)
             events.register(udp, select.EPOLLIN)
@@ -338,7 +402,45 @@ def observe_guest(samples, include_differences=False):
                 raise ValueError(f"{name} server failed")
             timings[name] = elapsed
 
+    def bench_udp_batch():
+        # Measure a complete connected sendmmsg/recvmmsg exchange. The
+        # timing is per datagram, including copies and completion records.
+        count = 16
+        length = 1200
+        loops = 48
+        lib = ctypes.CDLL(None, use_errno=True)
+        payload = b"".join(bytes([i + 1]) * length for i in range(count))
+        data = ctypes.create_string_buffer(payload, len(payload))
+        result = ctypes.create_string_buffer(len(payload))
+
+        senders, send_vectors = batch_headers(data, count, length)
+        readers, read_vectors = batch_headers(result, count, length)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx:
+            rx.bind(("127.0.0.1", 0))
+            tx.connect(rx.getsockname())
+            rx.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 524288)
+            rx.setsockopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, struct.pack("ll", 3, 0))
+            elapsed = []
+            for step in range(samples + 1):
+                start = time.perf_counter_ns()
+                for _ in range(loops):
+                    n = lib.sendmmsg(tx.fileno(), senders, count, 0)
+                    if n != count:
+                        raise ValueError("short UDP batch", n, ctypes.get_errno())
+                    done = 0
+                    while done < count:
+                        n = lib.recvmmsg(rx.fileno(), ctypes.byref(readers, done * 64), count - done, 0, None)
+                        if n <= 0:
+                            raise ValueError("incomplete UDP batch", n, ctypes.get_errno())
+                        done += n
+                    if result.raw != payload:
+                        raise ValueError("UDP batch payload mismatch")
+                if step:
+                    elapsed.append((time.perf_counter_ns() - start) / (loops * count * 1000))
+            timings["UDP batch 16"] = elapsed
+
     if samples:
+        bench_udp_batch()
         exchange("GET reuse 4K", 4096, stream=True)
         exchange("GET fresh 4K", 4096, stream=True, fresh=True)
         exchange("UDP echo 128", 128, stream=False)
@@ -379,7 +481,7 @@ def main():
     parser.add_argument("--nofile", type=int, choices=[128, 512, 1024], default=1024)
     parser.add_argument("--samples", type=int, default=0, help="benchmark repetitions, zero skips timing")
     parser.add_argument("--include-differences", action="store_true",
-                        help="also compare idle TCP write readiness and TCP error-queue errno where Linux and runsc differ")
+                        help="also compare idle TCP writes, TCP error queues and mixed low-water waits where Linux and runsc differ")
     parser.add_argument("--strict", action="store_true", help="fail on different observations")
     args = parser.parse_args()
     if args.samples < 0:

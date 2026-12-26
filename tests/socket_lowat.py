@@ -51,6 +51,20 @@ def exercise(tx, rx):
         finally:
             thread.join()
 
+        # A short request can complete below the socket polling threshold.
+        # Check both a single delayed byte and the final WAITALL tail.
+        thread = delayed(tx, b'!')
+        try:
+            assert alias.recvmsg(1)[0] == b'!'
+        finally:
+            thread.join()
+        tx.sendall(b'1234')
+        thread = delayed(tx, b'5')
+        try:
+            assert alias.recvmsg(5, 0, socket.MSG_WAITALL)[0] == b'12345'
+        finally:
+            thread.join()
+
         # A short prefix is returned at the receive deadline.
         alias.setsockopt(1, socket.SO_RCVTIMEO, struct.pack('ll', 0, 75000))
         tx.sendall(b'xy')

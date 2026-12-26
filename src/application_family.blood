@@ -1,0 +1,185 @@
+namespace bvisor
+
+// A simple foreground job has one parent, one child and no other
+// process that could supply an adopted child. Track that history
+// from a fresh init, never by counting the tasks left after an exit.
+// A confirmed generation receipt allows the next direct child.
+@derive(Copy)
+struct SingleChild {
+    parent: i32 = 0
+    owner: u64 = 0
+    child: i32 = 0
+    generation: u64 = 0
+}
+
+fn TaskIdentities.family_birth(mut table: TaskIdentities, parent: i32, child: i32, first: bool) {
+    let previous = table.single
+    table.single = SingleChild {}
+    if table.births.len() != 2 { return }
+    let owner = table.births.lookup(parent) ?? { return }
+    let member = table.births.lookup(child) ?? { return }
+    if member.creator != owner.serial || member.creator_tid != parent || !(member.wait_class is .Process) { return }
+    let group = table.groups.lookup(owner.group) ?? { return }
+    if !owner.executed || owner.group != owner.serial || group.users != 1 || group.threaded { return }
+    if first {
+        // The loader's first exec established empty accounting only
+        // if no hook or restore could have introduced other children.
+        if !group.no_child_usage || !table.exits.is_empty() { return }
+    } else if previous.parent != parent || previous.owner != owner.serial || previous.child != 0 { return }
+    table.single = SingleChild { parent, owner: owner.serial, child, generation: member.serial }
+}
+
+fn TaskIdentities.family_reap(mut table: TaskIdentities, pending: ReapAttempt) {
+    if table.single.child != pending.child || table.single.generation != pending.generation { return }
+    if table.single.owner != pending.waiter || pending.group != pending.waiter { return }
+    table.single.child = 0
+    table.single.generation = 0
+}
+
+priv fn TaskIdentities.family_member(table: TaskIdentities, r: Request) -> bool {
+    let family = table.single
+    if family.parent != r.tid.to_i32() || family.child <= 0 { return false }
+    let flags = if r.nr == 61 { r.c } else { r.d }
+    if (flags & 1) == 0 || !matches_wait(.Process, flags) { return false }
+    if !exit_poll(r) && (!stop_poll(r) || !table.no_job_stop(family.child)) { return false }
+    let caller = table.births.lookup(family.parent) ?? { return false }
+    let child = table.births.lookup(family.child) ?? { return false }
+    if caller.serial != family.owner || child.serial != family.generation || child.creator != caller.serial { return false }
+    if wait_job(r) is .Some(job) {
+        let wanted = job.to_u64()
+        if job == 0 {
+            let own = table.membership(family.parent) ?? { return false }
+            wanted = own.pgid
+        }
+        let actual = table.membership(family.child) ?? { return false }
+        if wanted == 0 || wanted != actual.pgid { return false }
+    }
+    true
+}
+
+// Reuse exactly the same supervisor-private pidfd as a positive
+// PID poll. A group-only first lookup has no guest PID translation,
+// so its slot never satisfies a future positive selector by itself.
+fn TaskIdentities.family_poll(mut table: TaskIdentities, r: Request) -> bool needs { Linux } {
+    if !table.family_member(r) { return false }
+    let family = table.single
+    if table.child_pidfd >= 0 && table.child_poll.child == family.child &&
+        table.child_poll.waiter == family.parent {
+        let visible = table.child_poll.visible
+        if table.repeated_poll(family.parent, visible) is .Some(live) { return live }
+    }
+    table.first_poll(family.parent, 0, family.child) ?? false
+}
+
+// A positive collection receipt for the only child leaves a known
+// empty list. Check the owner again before returning ECHILD. A pidfd
+// selector still validates its descriptor under the ordinary rules.
+fn TaskIdentities.family_empty(table: TaskIdentities, tid: i32) -> bool {
+    let family = table.single
+    if family.parent != tid || family.child != 0 || family.owner == 0 || table.births.len() != 1 { return false }
+    let parent = table.births.lookup(tid) ?? { return false }
+    parent.serial == family.owner && parent.group == family.owner
+}
+
+// A job wait can return the sole child, no event or an error. Name
+// that child in the stopped caller's namespace before entering Linux.
+// Only a matching positive return register can confirm a collection.
+// The live job selection and the actual reap stay in Linux.
+fn TaskIdentities.family_wait(mut table: TaskIdentities, r: Request) -> bool needs { Linux } {
+    if r.nr != 61 || (r.c & 0xfffffffe) != 0 || !table.jobs.pending.is_empty() { return false }
+    let tid = r.tid.to_i32()
+    let family = table.single
+    if family.parent != tid || family.child <= 0 { return false }
+    let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0) ?? { return false }
+    defer close(ns)
+    let visible = Linux.ioctl_arg(ns, 0x8004b708, family.child) ?? 0
+    if visible <= 0 || visible > 0x7fffffff { return false }
+    table.begin_reap(r, visible.to_u32(), family.child)
+    table.reaping(tid) == 61
+}
+
+fn TaskIdentities.same_job_wait(table: TaskIdentities, pending: ReapAttempt) -> bool {
+    let family = table.single
+    family.owner == pending.waiter && family.child == pending.child && family.generation == pending.generation &&
+        pending.job_serial == table.jobs.serial && table.jobs.pending.is_empty()
+}
+
+priv fn family_fixture() -> TaskIdentities {
+    let table = TaskIdentities { unaccounted_loader: 100 }
+    table.executed(100, fresh_group(), .None)
+    table.born(100, 101, .Process)
+    table.family_birth(100, 101, true)
+    table.clean_birth(101)
+    table
+}
+
+test "a verified single job is lost on a worker, sibling, descendant or exec" {
+    let r = Request { tid: 100, nr: 61, fd: -1, id: 0, a: 0xffffffff, b: 0, c: 3 }
+    for parent in [100i32, 101] {
+        for kind in [WaitClass.Process, WaitClass.Worker, WaitClass.Alternate] {
+            let table = family_fixture()
+            assert table.family_member(r)
+            table.born(parent, 102, kind)
+            assert table.single.parent == 0 && !table.family_member(r)
+            table.forget(102)
+            assert !table.family_member(r)
+        }
+        let table = family_fixture()
+        assert table.family_member(r)
+        table.executed(parent, fresh_group(), .None)
+        assert table.single.parent == 0 && !table.family_member(r)
+    }
+    let unknown = TaskIdentities {}
+    unknown.executed(100, fresh_group(), .None)
+    unknown.born(100, 101, .Process)
+    unknown.family_birth(100, 101, true)
+    assert unknown.single.parent == 0
+}
+
+test "only confirmed child receipts renew a single job" {
+    let r = Request { tid: 100, nr: 61, fd: -1, id: 0, a: 0xffffffff, b: 0, c: 3 }
+    for success in [false, true] {
+        let table = family_fixture()
+        let reap = Request { tid: 100, nr: 61, fd: -1, id: 0, a: 2, b: 0, c: 0 }
+        table.begin_reap(reap, 2, 101)
+        table.record_exit(101, 0)
+        table.forget(101)
+        assert table.finish_reap(100, if success { 2 } else { 0xfffffffffffffff2 }) == success
+        table.born(100, 101, .Process)
+        table.clean_birth(101)
+        assert table.family_member(r) == success
+    }
+    let table = family_fixture()
+    table.before_stop(101)
+    assert !table.family_member(r)
+    r.c = 1
+    assert table.family_member(r)
+    r.a = 0xfffffffe
+    assert !table.family_member(r)
+    table.remember_job(101, TaskJob { sid: 1, pgid: 2 })
+    assert table.family_member(r)
+    table.begin_job(101, 101, .None, 0)
+    assert !table.family_member(r)
+}
+
+test "a job wait renews the empty list only with a matching result and intact history" {
+    let wait = Request { tid: 100, nr: 61, fd: -1, id: 0, a: 0xffffffff, b: 0, c: 0 }
+    for action in 0..4 {
+        let table = family_fixture()
+        assert !table.family_empty(100)
+        table.begin_reap(wait, 2, 101)
+        if action == 1 { table.born(101, 102, .Process) }
+        if action == 2 {
+            table.begin_job(101, 101, .None, 0)
+            table.finish_job(101, 0)
+        }
+        table.record_exit(101, 0)
+        table.forget(101)
+        let result = if action == 3 { 3u64 } else { 2u64 }
+        assert table.finish_reap(100, result) == (action == 0)
+        assert table.family_empty(100) == (action == 0)
+        assert !table.family_empty(101)
+        table.forget(100)
+        assert !table.family_empty(100)
+    }
+}

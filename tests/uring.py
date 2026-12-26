@@ -331,10 +331,10 @@ def timed_enter(guest):
         syscall(426, ring.fd, 0, 1, 9, 0, 24, error=errno.EFAULT)
         args[2] = 1
         syscall(426, ring.fd, 0, 1, 9, addr(args), 24, error=errno.EFAULT)
+        args[0] = 1
+        enter(short, error=errno.EFAULT)
+        args[0] = 0
         if guest:
-            args[0] = 1
-            enter(short, error=errno.EOPNOTSUPP)
-            args[0] = 0
             enter((word * 2)(0, 1_000_000_000), error=errno.EINVAL)
         enter(immediate, error=errno.ETIME)
         start = time.monotonic()
@@ -458,7 +458,7 @@ def common():
         assert ring.pop() == (42, -errno.EINVAL, 0)
         assert os.lseek(fd, 0, 1) == 8
         syscall(426, ring.fd, 1, 0, 8, 0, 8, error=errno.EINVAL)
-        syscall(426, ring.fd, 1, 0, 0, 1, 8, error=errno.EFAULT)
+        syscall(426, ring.fd, 0, 1, 1, 1, 8, error=errno.EFAULT)
         syscall(426, fd, 1, 0, 0, 0, 8, error=errno.EBADF)
     finally:
         os.close(fd)

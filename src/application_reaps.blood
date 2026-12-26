@@ -3,7 +3,8 @@ namespace bvisor
 // A consuming wait runs on the original thread. For one positive
 // PID, exit-only wait4 returns that PID upon collection and zero on
 // an empty WNOHANG poll. Only a blocking waitid has an unambiguous
-// success register. A pidfd can be replaced by a concurrent close.
+// success register. A shared descriptor table can replace a pidfd
+// before Linux obtains it. Track that selector only on private tables.
 @derive(Copy)
 struct ReapAttempt {
     syscall: u64
@@ -12,6 +13,8 @@ struct ReapAttempt {
     child: i32
     generation: u64
     expected: u64
+    job: bool
+    job_serial: u64
 }
 
 fn TaskIdentities.begin_reap(mut table: TaskIdentities, r: Request, selected: u32, host: i32) {
@@ -19,6 +22,18 @@ fn TaskIdentities.begin_reap(mut table: TaskIdentities, r: Request, selected: u3
     if r.nr == 61 {
         if (r.c & 0xfffffffe) != 0 { return }
     } else if r.nr != 247 || (r.a & 0xffffffff) != 1 || (r.d & 0xffffffff) != 4 { return }
+    table.watch_reap(r, selected, host)
+}
+
+// The stopped caller has already resolved the pidfd through an exact
+// duplicate in its own PID namespace. A private file table stays
+// private until it can return from waitid and clone again.
+fn TaskIdentities.pidfd_reap(mut table: TaskIdentities, r: Request, host: i32, exclusive: bool) {
+    if !exclusive || host <= 0 || r.nr != 247 || (r.a & 0xffffffff) != 3 || (r.d & 0xffffffff) != 4 { return }
+    table.watch_reap(r, 0, host)
+}
+
+priv fn TaskIdentities.watch_reap(mut table: TaskIdentities, r: Request, selected: u32, host: i32) {
     let tid = r.tid.to_i32()
     let caller = table.births.lookup(tid) ?? { return }
     let generation = if table.births.lookup(host) is .Some(child) {
@@ -36,7 +51,8 @@ fn TaskIdentities.begin_reap(mut table: TaskIdentities, r: Request, selected: u3
     group.pending_reaps = group.pending_reaps + 1
     table.groups.insert(caller.group, group)
     table.reaps.insert(tid, ReapAttempt { syscall: r.nr.to_u64(), waiter: caller.serial, group: caller.group,
-        child: host, generation, expected: if r.nr == 61 { selected.to_u64() } else { 0u64 } })
+        child: host, generation, expected: if r.nr == 61 { selected.to_u64() } else { 0u64 },
+        job: r.nr == 61 && (r.a & 0xffffffff) != selected.to_u64(), job_serial: table.jobs.serial })
 }
 
 fn TaskIdentities.reaping(table: TaskIdentities, tid: i32) -> u64 {
@@ -67,11 +83,12 @@ fn TaskIdentities.finish_reap(mut table: TaskIdentities, tid: i32, result: u64) 
     let untouched = (pending.syscall == 61 && result == 0) || result == 0xfffffffffffffe00 ||
         result == 0xfffffffffffffffc || result == 0xfffffffffffffff6
     table.end_reap(pending.group, untouched)
-    if result != pending.expected { return false }
+    if result != pending.expected || (pending.job && !table.same_job_wait(pending)) { return false }
     let owner = table.births.lookup(tid) ?? { return false }
     if owner.serial != pending.waiter || owner.group != pending.group { return false }
     let exit = table.exits.lookup(pending.child) ?? { return false }
     if exit.generation != pending.generation || exit.parent_group != pending.group { return false }
+    if table.single.parent != 0 { table.family_reap(pending) }
     let _ = table.exits.remove(pending.child)
     true
 }
@@ -158,4 +175,29 @@ test "a nonblocking wait4 distinguishes no event from a confirmed exit" {
     assert table.finish_reap(71, 3) && table.exits.is_empty()
     let used = table.group_state(71) ?? { assert false; return }
     assert !used.no_child_usage && used.pending_reaps == 0
+}
+
+test "only private, unambiguous pidfd waits can retire an observed exit" {
+    let table = TaskIdentities {}
+    table.new_group(80, fresh_group())
+    table.born(80, 81, .Process)
+    let r = Request { fd: -1, id: 0, tid: 80, nr: 247, a: 3, b: 7, c: 0, d: 4 }
+    table.pidfd_reap(r, 81, false)
+    assert table.reaping(80) == 0
+    for flags in [5u64, 6, 8, 12, 0x01000004] {
+        r.d = flags
+        table.pidfd_reap(r, 81, true)
+        assert table.reaping(80) == 0
+    }
+    r.d = 4
+    table.pidfd_reap(r, 81, true)
+    assert table.reaping(80) == 247
+    assert !table.finish_reap(80, 0xfffffffffffffe00)
+    table.record_exit(81, 0)
+    table.forget(81)
+    table.pidfd_reap(r, 81, true)
+    assert table.finish_reap(80, 0) && table.exits.is_empty()
+    table.born(80, 81, .Worker)
+    table.pidfd_reap(r, 81, true)
+    assert table.reaping(80) == 0
 }

@@ -371,3 +371,211 @@ for turn in range(4):
     expect(errno.ESRCH, 234, pid, tid, 0)
     expect(errno.ESRCH, 297, pid, tid, queued, event)
 """
+
+
+SIGNAL_POLL = r"""
+import signal
+guest = sys.argv[1:] == ['guest']
+first, second = int(signal.SIGUSR1), int(signal.SIGRTMIN) + 2
+signal.pthread_sigmask(signal.SIG_BLOCK, {first, second})
+
+def selector(fd, sig):
+    mask = word(1 << (sig - 1))
+    return call(289, fd, addr(mask), 8, os.O_CLOEXEC | os.O_NONBLOCK)
+
+fd = selector(-1, first)
+alias = os.dup(fd)
+
+def receive(sig):
+    packet = os.read(fd, 128)
+    assert len(packet) == 128
+    number, pid = struct.unpack_from("<I8xI", packet)
+    assert (number, pid) == (sig, os.getpid()), (number, pid)
+    return struct.unpack_from("<i", packet, 44)[0]
+
+def exercise(child):
+    context = setup()
+    ring = Ring(4)
+    counter = os.eventfd(0, os.EFD_NONBLOCK)
+    events = select.POLLIN | select.POLLRDNORM
+
+    def observe():
+        requests = [block(target, 5, events, tag=8+i, flags=1, resfd=counter)
+                    for i, target in enumerate((fd, alias))]
+        assert submit(context, *requests) == 2
+        assert sorted(get(context, 2)) == [
+            (8+i, addr(item), select.POLLIN, 0) for i, item in enumerate(requests)]
+        assert os.eventfd_read(counter) == 2
+        for i, target in enumerate((alias, fd)):
+            ring.push(6, 21+i, fd=target, op_flags=events)
+        assert ring.submit(2, minimum=2) == 2
+        assert sorted([ring.pop(), ring.pop()]) == [(21, 1, 0), (22, 1, 0)]
+
+    def unavailable(flags=select.POLLIN):
+        if not guest:
+            return
+        item = block(alias, 5, flags)
+        submit(context, item, error=errno.EOPNOTSUPP)
+        assert get(context, 0, timeout=(0, 0)) == []
+        ring.push(6, 42, fd=fd, op_flags=flags)
+        assert ring.submit(1, minimum=1) == 1
+        assert ring.pop() == (42, -errno.EOPNOTSUPP, 0)
+
+    if child:
+        # The description is inherited. The parent's queue is not.
+        unavailable()
+        os.kill(os.getpid(), first)
+    observe()
+    unavailable(select.POLLPRI)
+    if guest:
+        ring.push(6, 43, fd=fd, length=1, op_flags=select.POLLIN)
+        assert ring.submit(1, minimum=1) == 1
+        assert ring.pop() == (43, -errno.EOPNOTSUPP, 0)
+    receive(first)
+    unavailable()
+    signal.pthread_kill(threading.get_ident(), first)
+    observe()
+    receive(first)
+    if not child:
+        for value in (117, 121):
+            assert lib.sigqueue(os.getpid(), second, word(value)) == 0
+        unavailable()
+        assert selector(alias, second) == alias
+        observe()
+        assert receive(second) == 117
+        observe()
+        assert receive(second) == 121
+        unavailable()
+        if guest:
+            # Never substitute a different thread's queue or register
+            # a wait on the supervisor's signalfd wait queue.
+            started = threading.Event()
+            released = threading.Event()
+            def other():
+                started.set()
+                released.wait(5)
+            worker = threading.Thread(target=other)
+            worker.start()
+            try:
+                assert started.wait(3)
+                os.kill(os.getpid(), second)
+                unavailable()
+                receive(second)
+            finally:
+                released.set()
+                worker.join()
+    call(207, context)
+    os.close(counter)
+    ring.close()
+
+os.kill(os.getpid(), first)
+child = os.fork()
+if not child:
+    exercise(True)
+    os._exit(0)
+assert os.waitpid(child, 0) == (child, 0)
+exercise(False)
+os.close(alias)
+os.close(fd)
+"""
+
+
+EXPLICIT_MASK = r"""
+import signal
+guest = sys.argv[1:] == ['guest']
+high = int(signal.SIGRTMAX)
+first = int(signal.SIGUSR1)
+signal.pthread_sigmask(signal.SIG_BLOCK, {first, high})
+def current():
+    out = word()
+    assert call(14, 0, 0, addr(out), 8) == 0
+    return out.value
+
+def exercise(worker):
+    before = current()
+    assert before & (1 << (high - 1))
+    assert bool(before & (1 << (first - 1))) != worker
+    # SIGSTOP and SIGKILL are always excluded.
+    same = word(before | (1 << 18) | (1 << 8))
+    changed = word(before ^ (1 << (first - 1)))
+    immediate = (word * 2)()
+    pair = (word * 3)(addr(same), 8, addr(immediate))
+    context = setup()
+    item = (word * 4)()
+    event = os.eventfd(0)
+    ring = Ring(4)
+    signal.pthread_kill(threading.get_ident(), high)
+    try:
+        def aio(error=None):
+            return call(333, context, 1, 1, addr(item), addr(immediate), addr(pair), error=error)
+
+        def extended(error=None):
+            return call(426, ring.fd, 0, 1, 9, addr(pair), 24, error=error)
+
+        assert aio() == 0
+        extended(errno.ETIME)
+        limits = [(1, 8, errno.EFAULT), (addr(same), 4, errno.EINVAL),
+                  (1, 4, errno.EINVAL)]
+        if guest:
+            limits.append((addr(changed), 8, errno.EOPNOTSUPP))
+        for pointer, size, error in limits:
+            pair[0], pair[1] = pointer, size
+            aio(error)
+            extended(error)
+            call(426, ring.fd, 0, 1, 1, pointer, size, error=error)
+            # A call without a wait, or with enough completions, never
+            # installs a temporary mask. Even a bad pointer is unused.
+            assert call(426, ring.fd, 1, 0, 0, pointer, size) == 0
+            assert call(426, ring.fd, 0, 0, 1, pointer, size) == 0
+            ring.push(0, 12)
+            assert ring.submit(1) == 1
+            assert call(426, ring.fd, 0, 1, 1, pointer, size) == 0
+            assert extended() == 0
+            assert ring.pop() == (12, 0, 0)
+        pair[0], pair[1] = addr(same), 8
+        delay = (word * 2)(3, 0)
+        pair[2] = addr(delay)
+        # Actual waits on eventfd prove the caller can still sleep,
+        # with its thread-directed realtime signal remaining pending.
+        for api in ("aio", "basic", "extended"):
+            if api == "aio":
+                op = block(event, 5, select.POLLIN)
+                assert submit(context, op) == 1
+            else:
+                ring.push(6, 22, fd=event, op_flags=select.POLLIN)
+                assert ring.submit(1) == 1
+            def wake():
+                time.sleep(.03)
+                os.eventfd_write(event, 1)
+            writer = threading.Thread(target=wake)
+            writer.start()
+            if api == "aio":
+                assert call(333, context, 1, 1, addr(item), addr(delay), addr(pair)) == 1
+                assert list(item) == [7, addr(op), select.POLLIN, 0]
+            else:
+                if api == "basic":
+                    assert call(426, ring.fd, 0, 1, 1, addr(same), 8) == 0
+                else:
+                    assert extended() == 0
+                assert ring.pop() == (22, 1, 0)
+            writer.join()
+            assert os.eventfd_read(event) == 1
+            assert current() == before and high in signal.sigpending()
+        assert signal.sigwait({high}) == high
+    finally:
+        os.close(event)
+        call(207, context)
+        ring.close()
+
+exercise(False)
+done = []
+def sibling():
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {first})
+    exercise(True)
+    done.append(True)
+t = threading.Thread(target=sibling)
+t.start()
+t.join()
+assert done == [True]
+assert current() & (1 << (first - 1))
+"""

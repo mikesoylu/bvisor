@@ -1,4 +1,4 @@
-"""Virtual parent controls in the initial thread group."""
+"""Virtual parent controls in the initial and direct exec thread groups."""
 
 CONTROL = r"""
 import ctypes as c, errno, os, signal, sys, threading
@@ -51,6 +51,11 @@ else:
 
 AFTER_EXEC = CONTROL + r"""
 assert os.getpid() == 1 and death() == int(sys.argv[1])
+choose(0)
+"""
+
+AFTER_JOB = CONTROL + r"""
+assert os.getppid() == 0 and death() == int(sys.argv[1])
 choose(0)
 """
 
