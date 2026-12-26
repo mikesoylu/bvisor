@@ -37,8 +37,9 @@ fn loopback_replay(task: TaskImage) -> SocketReplay {
                 if net.peer_port != 0 { continue }
             } else {
                 replay.datagrams = replay.datagrams + 1
-                if replay.datagrams > UDP_SLOTS || f.bytes > UDP_QUEUE_LIMIT ||
-                    f.datagrams.len() > (UDP_QUEUE_LIMIT - f.bytes) / UDP_OVERHEAD {
+                let output = net.output_size()
+                if replay.datagrams > UDP_SLOTS || f.bytes < output ||
+                    (try private_udp_charge(f.bytes - output, f.datagrams.len())).is_err() {
                     return SocketReplay {}
                 }
             }
@@ -158,15 +159,20 @@ priv fn UdpDomain.replay_endpoint(mut d: UdpDomain, f: FileImage, net: SavedInet
         payload.push_bytes(data[pos..end])
         let packet = UdpPacket { src: replay_address(net, msg.source), dst: replay_address(net, net.port),
             hops: msg.hops ?? 64, class: msg.traffic ?? 0, payload }
+        if msg.failed_port != 0 {
+            packet.src = replay_address(net, net.port)
+            packet.dst = replay_address(net, msg.failed_port)
+        }
         if msg.arrival is .Some(a) {
             packet.stamp = [a.seconds, a.nanos.to_u64()]
             packet.losses = a.losses
             packet.segment = a.segment
         }
-        ep.enqueue(move packet, false)
+        ep.enqueue(move packet, msg.failed_port != 0)
         pos = end
     }
-    ensure(pos == data.len() && ep.queue.len() == f.datagrams.len() && (ep.queue.is_empty() || ep.notified),
+    ep.replay_output(net, data[pos..data.len()])?
+    ensure(ep.queue.len() + ep.errors.len() == f.datagrams.len() && (f.datagrams.is_empty() || ep.notified),
         "cannot restore UDP readiness")?
     // Enable capture after enqueue so only new packets get new timestamps.
     if net.udp_state is .Some(state) {
@@ -175,6 +181,17 @@ priv fn UdpDomain.replay_endpoint(mut d: UdpDomain, f: FileImage, net: SavedInet
         ep.report_drops = state.report_drops
         ep.segment = state.segment
         ep.gro = state.gro
+        // SO_ERROR is a separate one-shot result. Reading it need
+        // not have consumed any of the MSG_ERRQUEUE records.
+        if state.refused {
+            ep.error = 111
+            ep.wake()
+            ensure(ep.notified, "cannot restore UDP error readiness")?
+        }
+        if state.refused || !ep.errors.is_empty() {
+            d.error_probe = true
+            ep.quiet(pair.0)
+        }
     }
     // A lower receive limit may have been set after the queue filled.
     // Restore the limit and shutdown bits only after the wake record.

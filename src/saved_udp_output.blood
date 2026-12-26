@@ -1,0 +1,101 @@
+namespace bvisor
+
+// A pending write is separate from the receive FIFO. The payload is
+// the suffix of the descriptor's binary record, including when empty.
+// Store neither addresses nor a route. Only the same private loopback
+// family and a unique live destination in the image can be restored.
+@derive(std.Json, Copy)
+struct SavedUdpOutput {
+    port: u16
+    size: u32
+    hops: u8
+    traffic: u8
+    segment: u32
+}
+
+fn SavedUdpOutput.same_output(a: SavedUdpOutput, b: SavedUdpOutput) -> bool {
+    a.port == b.port && a.size == b.size && a.hops == b.hops && a.traffic == b.traffic && a.segment == b.segment
+}
+
+fn UdpEndpoint.pending_output(ep: UdpEndpoint) -> Option<SavedUdpOutput> fails { Error } {
+    if ep.corked.is_empty() { return .None }
+    let v6 = ep.family == 10
+    let p = ep.corked[0]
+    ensure(ep.corked.len() == 1 && p.src.port == ep.local.port && p.src.saved_loopback(v6) &&
+        p.dst.saved_loopback(v6), "unsupported pending UDP destination")?
+    .Some(SavedUdpOutput { port: p.dst.port, size: p.payload.len().to_u32(),
+        hops: p.hops, traffic: p.class, segment: p.segment })
+}
+
+fn SavedInet.output_record(net: SavedInet) -> Option<SavedUdpOutput> {
+    let state = net.udp_state ?? { return .None }
+    state.pending
+}
+
+fn SavedInet.output_size(net: SavedInet) -> u64 {
+    let p = net.output_record() ?? { return 0 }
+    p.size.to_u64()
+}
+
+fn saved_udp_output(task: TaskImage) -> bool {
+    for f in task.entries {
+        if f.inet is .Some(net) && net.udp_state is .Some(state) && (state.cork || state.pending.is_some()) { return true }
+    }
+    false
+}
+
+fn validate_udp_output(net: SavedInet) fails { Error } {
+    let p = net.output_record() ?? { return }
+    ensure(!net.tcp && net.port != 0 && p.port != 0 && (net.udp_shutdown & 2) == 0 &&
+        p.size <= (if net.ipv6 { 65527 } else { 65507 }) && p.segment <= 65535 && (net.ipv6 || p.hops > 0),
+        "invalid pending UDP output")?
+}
+
+// Copy only. In particular a checkpoint never flushes an in-progress
+// send and cannot turn an empty MSG_MORE into an absent datagram.
+fn save_udp_output(ep: UdpEndpoint, net: SavedInet, mut f: FileImage, mut out: std.bytes.Bytes) fails { Error } {
+    let current = ep.pending_output()? ?? {
+        ensure(net.output_record().is_none(), "missing pending UDP output")?
+        return
+    }
+    let saved = net.output_record() ?? { fail Error { message: "unexpected pending UDP output" } }
+    ensure(current.same_output(saved), "UDP output changed during capture")?
+    let size = current.size.to_u64()
+    ensure(size <= MAX_FD_BYTES - out.len(), "UDP output exceeds image limit")?
+    out.push_bytes(ep.corked[0].payload)
+    f.bytes = f.bytes + size
+}
+
+fn UdpEndpoint.replay_output(mut ep: UdpEndpoint, net: SavedInet, data: [u8]) fails { Error } {
+    ensure(data.len() == net.output_size(), "invalid saved UDP output length")?
+    let state = net.udp_state ?? { return }
+    ep.cork = state.cork
+    let p = state.pending ?? { return }
+    validate_udp_output(net)?
+    let payload = std.bytes.Bytes.with_capacity(data.len())
+    payload.push_bytes(data)
+    ep.corked.push(UdpPacket { src: replay_address(net, net.port), dst: replay_address(net, p.port),
+        hops: p.hops, class: p.traffic, segment: p.segment, payload })
+}
+
+test "a pending datagram retains its own controls and never enters the receive queue" {
+    let ep = UdpEndpoint { cookie: 12, writer: -1, inode: 1, uid: 0, family: 2, local: udp_any(2) }
+    ep.local.port = 5100
+    let pending = SavedUdpOutput { port: 5101, size: 0, hops: 42, traffic: 7, segment: 32 }
+    let net = SavedInet { tcp: false, ipv6: false, wildcard: true, port: 5100,
+        udp_state: .Some(SavedUdpState { pending: .Some(pending) }) }
+    ep.replay_output(net, std.bytes.of_str(""))?
+    assert !ep.cork && !ep.notified && ep.queue.is_empty() && ep.corked.len() == 1
+    assert ep.corked[0].payload.is_empty() && ep.corked[0].segment == 32
+    let restored = ep.pending_output()? ?? { assert false; return }
+    assert restored.same_output(pending)
+    assert (try ep.replay_output(net, std.bytes.of_str("x"))).is_err()
+    ep.corked[0].dst = udp_any(2)
+    assert (try ep.pending_output()).is_err()
+    net.udp_shutdown = 2
+    assert (try validate_udp_output(net)).is_err()
+    net.udp_shutdown = 0
+    pending.size = 65508
+    net.udp_state = .Some(SavedUdpState { pending: .Some(pending) })
+    assert (try validate_udp_output(net)).is_err()
+}

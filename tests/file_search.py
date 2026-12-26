@@ -1,10 +1,37 @@
-"""F_DUPFD lower bounds in and above the virtual descriptor range."""
+"""Atomic dup and F_DUPFD searches across the virtual descriptor range."""
+import ctypes
 import errno
 import fcntl
 import os
 import resource
 
 limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+# No target is specified. A zero lower bound must select the first
+# available slot. Ignore all unused arguments to dup, including the
+# third word which would hold a minimum on fcntl.
+lib = ctypes.CDLL(None, use_errno=True)
+fd = os.memfd_create("ordinary")
+assert os.write(fd, b"abcdefgh") == 8
+empty = os.dup(fd)
+busy = os.dup(fd)
+os.close(empty)
+operations = (
+    (lambda: lib.syscall(32, fd, 1030, 500, 0, 0, 7), True),
+    (lambda: fcntl.fcntl(fd, fcntl.F_DUPFD, 0), True),
+    (lambda: fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 0), False),
+)
+for op, inheritable in operations:
+    for _ in range(8):
+        alias = op()
+        assert alias == empty, (alias, empty)
+        assert os.lseek(fd, 2, os.SEEK_SET) == 2
+        assert os.read(alias, 2) == b"cd"
+        assert os.lseek(busy, 0, os.SEEK_CUR) == 4
+        assert os.get_inheritable(alias) == inheritable
+        os.close(alias)
+os.close(fd)
+os.close(busy)
+
 pairs = 0
 # A sparse lower bound searches upward, skipping occupied slots.
 # The source has no link, so later metadata queries cannot import a

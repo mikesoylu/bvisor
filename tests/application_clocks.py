@@ -54,4 +54,43 @@ for clock in (0, 1, 4, 5, 6, 7, 11):
     assert lib.syscall(229, clock, 0) == 0
     error(228, clock, 0)
     error(229, clock, 1)
+for clock in (8, 9):
+    if lib.syscall(228, clock, tv) < 0:
+        # Linux requires an alarm-capable RTC even to read this clock.
+        assert c.get_errno() == errno.EINVAL
+        error(229, clock, None, code=errno.EINVAL)
+        continue
+    clocks[clock] = tv[0] * 1000000000 + tv[1]
+    assert lib.syscall(229, clock, tv) == 0 and tv[0] == 0 and tv[1] > 0
+    error(228, clock, 1)
+    error(229, clock, 1)
+for clock in (10, 12, 0x7fffffff):
+    for nr in (228, 229):
+        error(nr, clock, None, code=errno.EINVAL)
+
+
+def cpu_time(clock):
+    value = pair()
+    assert lib.syscall(228, clock, value) == 0
+    return value[0] * 1000000000 + value[1]
+
+
+def cpu_checks():
+    for clock, dynamic in ((2, -6), (3, -2)):
+        assert cpu_time(dynamic) <= cpu_time(clock) <= cpu_time(dynamic)
+        result, expected = pair(), pair()
+        assert lib.syscall(229, clock, result) == lib.syscall(229, dynamic, expected) == 0
+        assert list(result) == list(expected)
+        assert lib.syscall(229, clock, None) == 0
+        error(228, clock, 1)
+        error(229, clock, 1)
+    assert lib.syscall(230, 2, 0, pair(0, 0), None) == 0
+    error(230, 2, 0, pair(0, 1000000000), None, code=errno.EINVAL)
+    return True
+
+
+import concurrent.futures
+cpu_checks()
+with concurrent.futures.ThreadPoolExecutor(1) as pool:
+    assert pool.submit(cpu_checks).result()
 print(json.dumps(clocks))

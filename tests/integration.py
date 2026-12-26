@@ -4793,25 +4793,93 @@ os.write(1, b"UDP arrivals restored\n")
             self.call("statefile", path, code=1)
 
     def test_checkpoint_udp_cork(self):
-        for mode in ("corked", "pending"):
-            with self.subTest(mode=mode):
-                (self.bundle / "config.json").unlink(missing_ok=True)
-                self.checkpoint_guest(f"""
+        self.checkpoint_guest(r"""
+import errno, select, socket
+pairs = []
+for family, host in ((2, "127.0.0.1"), (10, "::1")):
+    for mode in ("cork", "more", "empty", "idle"):
+        s, r = socket.socket(family, 2), socket.socket(family, 2)
+        r.bind((host, 0))
+        s.connect(r.getsockname())
+        alias = s.dup()
+        if mode in ("cork", "idle"):
+            alias.setsockopt(17, 1, 1)
+        if mode == "cork":
+            # The segment setting belongs to the first write.
+            s.setsockopt(17, 103, 3)
+            assert alias.send(b"abcde") == 5
+            alias.setsockopt(17, 103, 0)
+            assert r.sendto(b"received", s.getsockname()) == 8
+        if mode == "more":
+            assert alias.send(b"x" * 60000, socket.MSG_MORE) == 60000
+        if mode == "empty":
+            assert alias.send(b"", socket.MSG_MORE) == 0
+        pairs.append((mode, s, alias, r))
+for _ in range(2):
+    barrier()
+    for mode, s, alias, r in pairs:
+        assert not select.select([r], [], [], 0)[0]
+        assert s.getsockopt(17, 1) == int(mode in ("cork", "idle"))
+        assert s.getsockopt(17, 103) == 0
+        if mode != "idle":
+            try:
+                alias.connect(r.getsockname())
+            except OSError as exc:
+                assert exc.errno == errno.EBUSY
+            else:
+                raise AssertionError("lost pending output")
+        if mode == "cork":
+            assert s.recv(32, socket.MSG_PEEK) == b"received"
+for mode, s, alias, r in pairs:
+    if mode == "cork":
+        assert alias.recv(32) == b"received"
+        assert s.send(b"fg") == 2
+        assert not select.select([r], [], [], 0)[0]
+        alias.setsockopt(17, 1, 0)
+        expected = [b"abc", b"def", b"g"]
+    elif mode == "more":
+        assert s.send(b"!") == 1
+        expected = [b"x" * 60000 + b"!"]
+    else:
+        s.setsockopt(17, 1, 0)
+        expected = [b""] if mode == "empty" else []
+    for payload in expected:
+        assert r.recvfrom(65535, socket.MSG_DONTWAIT) == (payload, alias.getsockname())
+    assert not select.select([r], [], [], 0)[0]
+os.write(1, b"UDP cork restored\n")
+""")
+        first, second = self.dir / "first", self.dir / "second"
+        self.call("checkpoint", "--image-path", first, "source")
+        self.call("delete", "-f", "source")
+        self.checkpoint_again(first, second)
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second, "final", stdin="r"),
+                         "UDP cork restored\n")
+        path = first / "state.img"
+        raw = path.read_bytes()
+        self.assertEqual(raw[:4], b"R181")
+        path.write_bytes(b"R180" + raw[4:])
+        self.call("statefile", path, code=1)
+        for key, value in (("port", 1), ("size", 6), ("hops", 0), ("segment", 65536)):
+            meta = self.checkpoint_core(raw)
+            f = next(f for f in meta["task"]["entries"] if f.get("datagrams") and not f["inet"]["ipv6"])
+            f["inet"]["udp_state"]["pending"][key] = value
+            path.write_bytes(self.replace_checkpoint_core(raw, meta))
+            self.call("statefile", path, code=1)
+
+    def test_checkpoint_udp_cork_destination(self):
+        self.checkpoint_guest(r"""
 import socket
 sender = socket.socket(type=2)
 reader = socket.socket(type=2)
-reader.bind(('127.0.0.1', 0))
-sender.connect(reader.getsockname())
-if "{mode}" == "corked":
-    sender.setsockopt(17, 1, 1)
-else:
-    assert sender.send(b'pending', socket.MSG_MORE) == 7
+reader.bind(("127.0.0.1", 0))
+assert sender.sendto(b"pending", socket.MSG_MORE, reader.getsockname()) == 7
+reader.close()
 barrier()
 """)
-                image = self.dir / mode
-                self.call("checkpoint", "--image-path", image, "source", code=1)
-                self.assertFalse((image / "state.img").exists())
-                self.call("delete", "-f", "source")
+        image = self.dir / "no-peer"
+        self.call("checkpoint", "--image-path", image, "source", code=1)
+        self.assertFalse((image / "state.img").exists())
+        self.call("delete", "-f", "source")
 
     def test_checkpoint_virtual_udp(self):
         # Start on low slots, restore with the ordinary descriptor limit.
@@ -5101,6 +5169,75 @@ os.write(1,b'options\\n')
         self.call("statefile", path, code=1)
 
     def test_checkpoint_udp_error_queue(self):
+        self.checkpoint_guest(r"""
+import errno, select, socket, struct
+pairs = []
+for family, host, level, key in ((2, '127.0.0.1', 0, 11), (10, '::1', 41, 25)):
+    s = socket.socket(family, 2)
+    s.bind((host, 0))
+    sender = socket.socket(family, 2)
+    sender.bind((host, 0))
+    s.setsockopt(level, key, 1)
+    s.setsockopt(1, 35, 1)
+    with socket.socket(family, 2) as other:
+        other.bind((host, 0))
+        target = other.getsockname()
+    for data in (b"", b"second"):
+        assert s.sendto(data, target) == len(data)
+        if not data or level:
+            assert s.getsockopt(1, 4) == errno.ECONNREFUSED
+    if family == 2:
+        sender.sendto(b"ordinary", s.getsockname())
+    pairs.append((s, s.dup(), sender, level, key, target))
+def events(s):
+    poll = select.poll()
+    poll.register(s, select.POLLIN | select.POLLERR)
+    return dict(poll.poll(0)).get(s.fileno(), 0)
+for _ in range(2):
+    barrier()
+    for s, alias, sender, level, key, target in pairs:
+        expected = select.POLLERR | (0 if level else select.POLLIN)
+        assert events(alias) == expected, (events(s), expected)
+for s, alias, sender, level, key, target in pairs:
+    assert alias.getsockopt(1, 4) == (0 if level else errno.ECONNREFUSED)
+    for index, expected in enumerate((b"", b"second")):
+        data, controls, flags, peer = s.recvmsg(64, 256, socket.MSG_ERRQUEUE | socket.MSG_DONTWAIT)
+        assert data == expected and peer == target and flags == socket.MSG_ERRQUEUE
+        assert [item[:2] for item in controls] == [(1, 35), (level, key)], controls
+        assert struct.unpack_from('I', controls[-1][2])[0] == errno.ECONNREFUSED
+        assert alias.getsockopt(1, 4) == (errno.ECONNREFUSED if index == 0 else 0)
+    if not level:
+        assert s.recvfrom(32, socket.MSG_DONTWAIT) == (b"ordinary", sender.getsockname())
+    assert not events(alias)
+os.write(1, b"UDP errors restored\n")
+""")
+        first, second = self.dir / "first", self.dir / "second"
+        self.call("checkpoint", "--image-path", first, "source")
+        self.call("delete", "-f", "source")
+        self.checkpoint_again(first, second)
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second, "final", stdin="r"),
+                         "UDP errors restored\n")
+        path = first / "state.img"
+        raw = path.read_bytes()
+        self.assertEqual(raw[:4], b"R182")
+        path.write_bytes(b"R181" + raw[4:])
+        self.call("statefile", path, code=1)
+        for change in ("source", "enabled", "order", "charge"):
+            meta = self.checkpoint_core(raw)
+            f = next(f for f in meta["task"]["entries"] if f.get("datagrams") and not f["inet"]["ipv6"])
+            if change == "source":
+                f["datagrams"][-1]["source"] = f["inet"]["port"]
+            elif change == "enabled":
+                f["inet"]["packet"]["receive_errors"] = False
+            elif change == "order":
+                f["datagrams"].reverse()
+            else:
+                f["inet"]["udp_charge"] -= 1
+            path.write_bytes(self.replace_checkpoint_core(raw, meta))
+            self.call("statefile", path, code=1)
+
+    def test_checkpoint_native_udp_error_queue(self):
+        self.cmd.extend(["--ignore-cgroups", "--iouring"])
         proc = self.checkpoint_guest("""
 import socket, select, errno, struct
 for family,host,level,key in ((2,'127.0.0.1',0,11),(10,'::1',41,25)):
@@ -14797,7 +14934,10 @@ assert os.waitpid(child, 0) == (child, 47 << 8)
 check(10, original, a)
 os.write(1, b'private fork handlers restored\n')
 """)
+        # The grandchild reports readiness. The middle process still
+        # has to install its private actions and disable its stack.
         self.await_syscall("source", "61")
+        self.await_syscall("source", "61", child=True)
         first, second = self.dir / "actions", self.dir / "second"
         self.call("checkpoint", "--image-path", first, "source")
         self.call("delete", "-f", "source")
@@ -14811,6 +14951,7 @@ os.write(1, b'private fork handlers restored\n')
         self.addCleanup(child.stdin.close)
         self.assertEqual(child.wait(timeout=5), 0)
         self.await_syscall("again", "61")
+        self.await_syscall("again", "61", child=True)
         self.call("checkpoint", "--compression=flate-best-speed", "--image-path", second, "again")
         self.call("delete", "-f", "again")
         self.assertEqual((second / "state.img").read_bytes()[:8], b"RB68FZP6")
@@ -18762,6 +18903,7 @@ print(len(files))
         self.assertFalse(missing.exists())
 
     def test_application_clocks(self):
+        import errno
         program = Path(__file__).with_name("application_clocks.py").read_text()
         mode = "traced" if TRACED else "notify"
         config = self.configure("python3", "-ISB", "-c", program, mode)
@@ -18776,10 +18918,17 @@ print(len(files))
                          args=[dict(index=0, op="SCMP_CMP_EQ", value=11)])])
             self.save(config)
             ids = [0, 1, 4, 5, 6, 7] + ([] if filtered else [11])
+            for clock in (8, 9):
+                try:
+                    time.clock_getres(clock)
+                except OSError as error:
+                    self.assertEqual(error.errno, errno.EINVAL)
+                else:
+                    ids.append(clock)
             lower = {i: time.clock_gettime_ns(i) for i in ids}
             out = json.loads(self.call("run", "-b", self.bundle, f"clock-{int(filtered)}"))
             for i in ids:
-                shift = 702123456789 if i == 7 else 301900000000 if i in (1, 4, 6) else 0
+                shift = 702123456789 if i in (7, 9) else 301900000000 if i in (1, 4, 6) else 0
                 actual = out[str(i)] - shift
                 self.assertLessEqual(lower[i], actual)
                 self.assertLessEqual(actual, time.clock_gettime_ns(i))
@@ -22763,7 +22912,7 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 held = next(int(row.split()[-1]) for row in stats if row.startswith("bvisor_vfs_retained_total"))
                 hits = next(int(row.split()[-1]) for row in stats if row.startswith("bvisor_vfs_high_owned_total"))
                 if TRACED and i < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
-                    self.assertGreaterEqual(held, 2 * pairs)
+                    self.assertGreaterEqual(held, 2 * pairs + 24)
                     # Both aliases are used after the source closes.
                     self.assertGreaterEqual(hits, 5 * pairs)
                 else:
@@ -23086,8 +23235,10 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 imports = next(int(row.split()[-1]) for row in final.read_text().splitlines()
                                if row.startswith("bvisor_vfs_path_imports_total"))
                 if TRACED and n < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
-                    # Two opens and a duplicate for each of file and symlink.
-                    self.assertEqual(imports, 6)
+                    # Two opens for each of the file and the symlink.
+                    # Both duplicates reuse the retained description.
+                    self.assertEqual(imports, 4)
+                    self.assertGreaterEqual(self.file_metrics(final)["retained_total"], 2)
                 else:
                     self.assertEqual(imports, 0)
 
@@ -23126,10 +23277,10 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 imports = next(int(row.split()[-1]) for row in final.read_text().splitlines()
                                if row.startswith("bvisor_vfs_directory_imports_total"))
                 if TRACED and n < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
-                    # The original, a native duplicate and its replacement.
-                    # Repeated use, fork, and shared-table swaps must not
-                    # keep importing copies of the same description.
-                    self.assertEqual(imports, 3)
+                    # Import each of the two directories once. The
+                    # duplicate, fork and subsequent swaps reuse them.
+                    self.assertEqual(imports, 2)
+                    self.assertGreaterEqual(self.file_metrics(final)["retained_total"], 1)
                 else:
                     self.assertEqual(imports, 0)
 
