@@ -36,7 +36,7 @@ struct StdioReplacement { tid: i32 = 0, source: u32 = 0, target: u32 = 0 }
 // A path-only reference keeps the pipe inode allocated without
 // keeping a reader or writer open. It is never a data description.
 @derive(Copy)
-struct PipeIdentity { mount: u64, inode: u64 }
+struct PipeIdentity { mount: u64, inode: u64, private_pair: bool = false }
 
 struct FileTables {
     pipe_marks: Map<i32, PipeIdentity> = Map.new<i32, PipeIdentity>()
@@ -311,7 +311,8 @@ priv fn pipe_reference(tid: i32, slot: u32) -> (i32, PipeIdentity)
 // Even a private file table can point its result at shared memory.
 // Treat both integers as hints. Check the slots, direction and flags
 // against the stopped task before publishing a single reference.
-fn FileTables.created_pipe(mut t: FileTables, tid: i32, address: u64, options: u32) needs { Linux } {
+fn FileTables.created_pipe(mut t: FileTables, tid: i32, address: u64, options: u32,
+    before: Option<Vec<i32>>) needs { Linux } {
     if !t.exclusive.contains(tid) || t.refs.len() >= t.limit || t.used + 2 > FILE_SLOTS { return }
     let .Some(pair) = stopped_bytes(tid, address, 8) else { return }
     let read = std.bytes.load_u32_le(pair, 0)
@@ -324,12 +325,31 @@ fn FileTables.created_pipe(mut t: FileTables, tid: i32, address: u64, options: u
     let first = fork_flags(proc_numeric("/proc/$tid/fdinfo/$read")) ?? { return }
     let second = fork_flags(proc_numeric("/proc/$tid/fdinfo/$write")) ?? { return }
     if !pipe_pair_flags(first, second, options) { return }
+    // Neither guest pointer contents nor the presence of both ends is
+    // proof of origin. Both slots must have been absent from a complete
+    // private table at entry to this successful pipe creation.
+    id.private_pair = new_pipe_slots(before, read, write)
     let bit = (options >> 19) & 1
     t.pipe_marks.insert(fd, id)
     t.record(tid, read, fd, .Some(bit))
     t.record(tid, write, fd, .Some(bit))
     t.pipe_pairs = t.pipe_pairs + 1
     kept = true
+}
+
+priv fn new_pipe_slots(before: Option<Vec<i32>>, read: u32, write: u32) -> bool {
+    let occupied = before ?? { return false }
+    read < write && write <= 0x7fffffff && !occupied.contains(read.to_i32()) && !occupied.contains(write.to_i32())
+}
+
+// A path-only pin excludes inode reuse. Continue just the unchanged
+// scalar fcntl in the stopped caller, only with a private file table.
+// Never resize a FIFO, an inherited host pipe or a supervisor pin.
+fn FileTables.can_resize(t: FileTables, tid: i32, slot: u32, size: u64) -> bool needs { Linux } {
+    if size > MAX_PIPE_SIZE || slot > 0x7fffffff || !t.sole_stopped_task(tid) { return false }
+    let item = t.entry(tid, slot) ?? { return false }
+    let id = t.pipe_marks.lookup(item.pin) ?? { return false }
+    id.private_pair && (same_pipe_slot(id, tid, slot) ?? false)
 }
 
 priv fn pipe_pair_flags(first: u64, second: u64, options: u32) -> bool {
@@ -544,8 +564,11 @@ fn FileTables.verify_stdio(mut t: FileTables, tid: i32, request: Option<Request>
 
 fn FileTables.replaced(mut t: FileTables, tid: i32, source: u32, result: u64, cloexec: u32) needs { Linux } {
     if result > 0x7fffffff || t.used >= FILE_SLOTS { return }
-    let pin = t.pin(tid, source)
-    if pin < 0 || !same_stopped_file(tid, result.to_u32(), pin) { return }
+    let item = t.entry(tid, source) ?? { return }
+    let pin = item.pin
+    if t.pipe_marks.lookup(pin) is .Some(id) {
+        if !id.private_pair || !t.sole_stopped_task(tid) || !(same_pipe_slot(id, tid, result.to_u32()) ?? false) { return }
+    } else if !same_stopped_file(tid, result.to_u32(), pin) { return }
     t.record(tid, result.to_u32(), pin, .Some(cloexec))
     t.retained = t.retained + 1
 }
@@ -926,5 +949,23 @@ test "slot flags have a fresh lifetime after the final sharing peer leaves" {
         }
         t.leave(20)
         assert t.refs.is_empty() && t.used == 0
+    }
+}
+
+test "guest pipe sizes require both new slots and a traced private table" {
+    assert new_pipe_slots(.Some([0, 1, 2, 5]), 3, 4)
+    assert !new_pipe_slots(.None, 3, 4) && !new_pipe_slots(.Some([3]), 3, 4)
+    assert !new_pipe_slots(.Some([4]), 3, 4) && !new_pipe_slots(.Some([]), 4, 3)
+    assert !new_pipe_slots(.Some([]), 3, 3)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(0, 72)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(24, 1031)
+    for backend in [TrapPlatform.Systrap, TrapPlatform.Ptrace, TrapPlatform.SystrapSlow, TrapPlatform.Notify] {
+        for compat in [true, false] {
+            let policy = FilterConfig { backend, guest_fuse: true, fuse_compat: compat, file_worker: true }
+            let expected = if policy.file_tables() { TRACE_SCALAR | 72 } else { EPERM }
+            assert evaluate(workload_filter(policy), data)? == expected
+        }
     }
 }

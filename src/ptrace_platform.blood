@@ -11,6 +11,7 @@ struct PendingTranslation {
     admin: u32 = 0
     peer: PeerDelivery = PeerDelivery {}
     queue_closes: Vec<u64> = []
+    before_pipe: Option<Vec<i32>> = .None
     original: std.bytes.Bytes
     tid_output: u64
 }
@@ -110,6 +111,20 @@ priv fn descriptor_stop(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, i
         let fd = (info[4] & 0xffffffff).to_u32()
         let command = if nr == 32 { 0u32 } else { (info[5] & 0xffffffff).to_u32() }
         let arg = if nr == 32 { 0u32 } else { (info[6] & 0xffffffff).to_u32() }
+        if nr == 72 && command == 1031 {
+            observe_call(mut kernel, Request { fd: -1, id: 0, tid: tid.to_u32(), nr,
+                a: fd.to_u64(), b: command.to_u64(), c: info[6] }, false)
+            if !kernel.vfs.tables.can_resize(tid, fd, info[6]) {
+                if regs.is_empty() { regs = platform_regs(tid)? }
+                regs.put_u64_le(120, 0xffffffffffffffff)
+                regs.put_u64_le(80, 0xffffffffffffffff)
+                platform_set(tid, mut regs)?
+            }
+            // Linux applies pipe memory accounting, checks occupied
+            // pages and commits the bounded change as the original task.
+            let _ = Linux.trace(101, 7, pid, 0, 0)?
+            return
+        }
         if slot_setter(nr, command, arg) is .Some(bit) {
             observe_call(mut kernel, Request { fd: -1, id: 0, tid: tid.to_u32(), nr,
                 a: fd.to_u64(), b: command.to_u64(), c: arg.to_u64() }, false)
@@ -147,7 +162,7 @@ priv fn descriptor_stop(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, i
         }
         observe_call(mut kernel, Request { fd: -1, id: 0, tid: tid.to_u32(), nr,
             a: fd.to_u64(), b: command.to_u64(), c: arg.to_u64() }, false)
-        let watch = kernel.vfs.tables.tracked(tid, fd)
+        let watch = kernel.vfs.tables.tracked_flag(tid, fd)
         if watch {
             if regs.is_empty() { regs = platform_regs(tid)? }
             tracer.calls.insert(tid, PendingTranslation { original: regs, tid_output: 0 })
@@ -178,7 +193,7 @@ priv fn descriptor_stop(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, i
             let tracked = kernel.vfs.tables.tracked(tid, source)
             if tracked && target <= 2 && closing.is_empty() && tracer.only_init && kernel.init_pid == tid {
                 kernel.vfs.tables.stdio = StdioReplacement { tid, source, target }
-            } else if !closing.is_empty() || tracked {
+            } else if !closing.is_empty() || kernel.vfs.tables.tracked_flag(tid, source) {
                 if regs.is_empty() { regs = platform_regs(tid)? }
                 tracer.calls.insert(tid, PendingTranslation { original: regs, tid_output: 0, queue_closes: closing })
                 let _ = Linux.trace(101, 24, pid, 0, 0)?
@@ -296,7 +311,7 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
         task_frame(tid, event[0], mut regs)?
     }
     if !kernel.system_guest && (event[0] == 46 || event[0] == 307) {
-        stopped_unix_send(mut tracer, mut kernel, tid, move regs)?
+        stopped_unix_send(mut tracer, mut kernel, tasks, tid, move regs)?
         return
     }
     if !kernel.system_guest && (if kernel.docker { docker_credential_call(event[0]) } else { fixed_credential_call(event[0]) }) {
@@ -376,7 +391,10 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
         observe_call(mut kernel, Request { fd: -1, id: 0, tid: tid.to_u32(), nr: event[0].to_u32(),
             a: std.bytes.load_u64_le(regs, 112), b: options.to_u64(), c: 0 }, false)
         let track = kernel.vfs.tables.exclusive.contains(tid)
-        if track { tracer.calls.insert(tid, PendingTranslation { original: regs, tid_output: 0 }) }
+        if track {
+            let before: Option<Vec<i32>> = try proc_ids("/proc/$tid/fd", 256, "large pipe table")
+            tracer.calls.insert(tid, PendingTranslation { original: regs, tid_output: 0, before_pipe: before })
+        }
         let _ = Linux.trace(101, if track { 24 } else { 7 }, pid, 0, 0)?
         return
     }
@@ -409,13 +427,16 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
         return
     }
     if task_call {
-        application_task_stop(mut tracer.identities, tracer.credentials, tracer.calls, tracer.only_init,
+        application_task_stop(mut tracer.identities, tracer.spaces, tracer.credentials, tracer.calls, tracer.only_init,
             tasks, mut kernel, tid, info, mut regs)?
         if regs.is_empty() { kernel.task_fast_stops = kernel.task_fast_stops + 1 }
         if event[0] == 13 && info[5] != 0 && tracer.signal_candidate(kernel, tasks, tid) {
             tracer.identities.mark_action_entry(tid)
         }
-        if event[0] == 273 && (regs.is_empty() || std.bytes.load_u64_le(regs, 120) == 273) {
+        let cmd = (info[4] & 0xffffffff).to_u32()
+        if (event[0] == 273 || (event[0] == 324 && (barrier_registration(cmd) || cmd == 512))) &&
+            (regs.is_empty() || std.bytes.load_u64_le(regs, 120) == event[0]) {
+            if event[0] == 324 { tracer.spaces.begin_barrier(tid, cmd) }
             task_frame(tid, event[0], mut regs)?
             tracer.calls.insert(tid, PendingTranslation { original: regs, tid_output: 0 })
             let _ = Linux.trace(101, 24, pid, 0, 0)?
@@ -945,6 +966,18 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Ta
             let _ = Linux.trace(101, 7, pid, 0, 0)?
             return
         }
+        if !kernel.system_guest && nr == 324 {
+            let regs = platform_regs(tid)?
+            let command = std.bytes.load_u32_le(call.original, 112)
+            ensure(std.bytes.load_u64_le(regs, 120) == 324 && std.bytes.load_u32_le(regs, 112) == command &&
+                (barrier_registration(command) || command == 512) && std.bytes.load_u32_le(regs, 104) == 0,
+                "unexpected membarrier registration exit")?
+            let result = std.bytes.load_u64_le(regs, 80)
+            if command == 512 { tracer.spaces.barrier_query(tid, result) }
+            else if result == 0 { tracer.spaces.confirm_barrier(tid, command) }
+            let _ = Linux.trace(101, 7, pid, 0, 0)?
+            return
+        }
         if !kernel.system_guest && nr == 273 {
             let regs = platform_regs(tid)?
             let head = std.bytes.load_u64_le(call.original, 112)
@@ -980,7 +1013,7 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Ta
         if !kernel.system_guest && (nr == 22 || nr == 293) {
             if std.bytes.load_u64_le(platform_regs(tid)?, 80) == 0 {
                 let options = if nr == 293 { std.bytes.load_u32_le(call.original, 104) } else { 0u32 }
-                kernel.vfs.tables.created_pipe(tid, std.bytes.load_u64_le(call.original, 112), options)
+                kernel.vfs.tables.created_pipe(tid, std.bytes.load_u64_le(call.original, 112), options, call.before_pipe)
             }
             let _ = Linux.trace(101, 7, pid, 0, 0)?
             return

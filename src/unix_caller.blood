@@ -68,9 +68,9 @@ priv fn credential_header(r: Request, mut header: std.bytes.Bytes) needs { Linux
 }
 
 // A byte sequence split across adjacent iovecs can be represented by
-// one immutable address and length. Never ask Linux to reread an iovec
-// array after this proof. A gap, an overlap or a reversed element needs
-// the ordinary bounded copy so that no other guest bytes are sent.
+// one immutable address and length. Never extend that span over a
+// gap, overlap or reversed element. Those require a separate proof
+// for the whole vector or the ordinary bounded copy.
 priv fn unix_span(raw: [u8]) -> Option<AioSlice> {
     if raw.is_empty() || raw.len() > FILE_IOV_MAX * 16 || raw.len() % 16 != 0 { return .None }
     let address = 0u64
@@ -87,8 +87,44 @@ priv fn unix_span(raw: [u8]) -> Option<AioSlice> {
     .Some(AioSlice { address, size })
 }
 
-priv fn caller_unix_part(k: Kernel, ids: TaskCredentials, r: Request)
-    -> AioSlice needs { Linux } fails { std.os.Errno } {
+@derive(Copy)
+struct CallerSend { address: u64, size: u64, vectors: u64 = 0 }
+
+fn FilterConfig.caller_vectors(config: FilterConfig, profile: Option<Profile>) -> bool {
+    if !config.caller_messages() || !config.file_worker { return false }
+    if profile is .Some(p) { return unfiltered_interface(p, "pwritev2") }
+    true
+}
+
+priv fn silent_sigpipe(status: str) -> bool fails { Error } {
+    let ignored = image_number(descriptor_info(status, "SigIgn:")?)?
+    let blocked = image_number(descriptor_info(status, "SigBlk:")?)?
+    (ignored & 4096) != 0 && (blocked & 4096) == 0
+}
+
+// A vector write to a connected socket cannot carry a destination,
+// ancillary record or descriptor transfer. Use only a private anonymous
+// vector in a stopped address space without outstanding asynchronous I/O.
+// Payload bytes have the same semantics as a scalar send. The list itself
+// must stay stable until the task consumes it.
+priv fn vector_send(tracer: CloneTracer, k: Kernel, tasks: Vec<Task>, r: Request, position: u64, raw: [u8])
+    -> Option<CallerSend> needs { Linux } {
+    if !k.caller_vectors || raw.is_empty() || raw.len() > FILE_IOV_MAX * 16 || raw.len() % 16 != 0 ||
+        !tracer.signal_candidate(k, tasks, r.tid.to_i32()) ||
+        !private_task_input(tracer.siglog.leader.maps, position, raw.len()) { return .None }
+    if (r.c & 0x4000) != 0 && !(silent_sigpipe(guest_credential_status(r.tid)) ?? false) { return .None }
+    let size = 0u64
+    for i in 0..(raw.len() / 16) {
+        let base = std.bytes.load_u64_le(raw, i * 16)
+        let count = std.bytes.load_u64_le(raw, i * 16 + 8)
+        if count > UNIX_SNAPSHOT - size || base > 0x8000000000000000 - count { return .None }
+        size = size + count
+    }
+    .Some(CallerSend { address: position, size, vectors: raw.len() / 16 })
+}
+
+priv fn caller_unix_part(k: Kernel, tracer: CloneTracer, tasks: Vec<Task>, r: Request)
+    -> CallerSend needs { Linux } fails { std.os.Errno } {
     let tid = r.tid.to_i32()
     // The notification identifies the originating listener even
     // for descendants of an independently launched exec. Keep it
@@ -105,9 +141,11 @@ priv fn caller_unix_part(k: Kernel, ids: TaskCredentials, r: Request)
     credential_header(r, mut header)?
     let position = unix_iovec(header) ?? { fail std.os.Errno { code: 95 } }
     let raw = change_input(r, position, std.bytes.load_u64_le(header, 24) * 16)?
-    let part = unix_span(raw) ?? { fail std.os.Errno { code: 95 } }
+    let part = if unix_span(raw) is .Some(span) { CallerSend { address: span.address, size: span.size } }
+        else if sole { vector_send(tracer, k, tasks, r, position, raw) ?? { fail std.os.Errno { code: 95 } } }
+        else { fail std.os.Errno { code: 95 } }
     if k.docker {
-        let caller = ids.ids.lookup(tid) ?? { primary_ids(proc_numeric("/proc/$tid/status"))? }
+        let caller = tracer.credentials.ids.lookup(tid) ?? { primary_ids(proc_numeric("/proc/$tid/status"))? }
         if !uniform_sender(caller) || part.size > UNIX_PACKET - 5 { fail std.os.Errno { code: 95 } }
     }
     let task = Linux.pidfd(434, tid.to_i64(), 128)?
@@ -134,7 +172,7 @@ priv fn caller_unix_part(k: Kernel, ids: TaskCredentials, r: Request)
     part
 }
 
-fn stopped_unix_send(mut tracer: CloneTracer, mut k: Kernel, tid: i32,
+fn stopped_unix_send(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, tid: i32,
     move original: std.bytes.Bytes) needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
     let r = docker_change_request(tid, original)
     if r.nr == 307 {
@@ -144,15 +182,24 @@ fn stopped_unix_send(mut tracer: CloneTracer, mut k: Kernel, tid: i32,
     let send = r
     if r.nr == 307 { send.c = r.d & 0xffffffff }
     let regs = original.clone()
-    let part: Option<AioSlice> = try caller_unix_part(k, tracer.credentials, send)
+    let part: Option<CallerSend> = try caller_unix_part(k, tracer, tasks, send)
     if part is .Some(item) {
         observe_call(mut k, r, false)
-        regs.put_u64_le(120, 44)
         regs.put_u64_le(104, item.address)
-        regs.put_u64_le(96, item.size)
-        regs.put_u64_le(56, send.c)
         regs.put_u64_le(72, 0)
-        regs.put_u64_le(64, 0)
+        if item.vectors != 0 {
+            // offset -1 selects the current position. Linux translates
+            // RWF_NOWAIT to MSG_DONTWAIT for socket writes.
+            regs.put_u64_le(120, 328)
+            regs.put_u64_le(96, item.vectors)
+            regs.put_u64_le(56, 0xffffffffffffffff)
+            regs.put_u64_le(64, if (send.c & 64) == 0 { 0u64 } else { FILE_NOWAIT.to_u64() })
+        } else {
+            regs.put_u64_le(120, 44)
+            regs.put_u64_le(96, item.size)
+            regs.put_u64_le(56, send.c)
+            regs.put_u64_le(64, 0)
+        }
     } else {
         if k.docker && k.routes.udp.external && complete_bridge_message(mut k, r, original, mut regs)? {
             observe_call(mut k, r, false)
@@ -173,7 +220,8 @@ fn stopped_unix_send(mut tracer: CloneTracer, mut k: Kernel, tid: i32,
 // the length untouched and the original arguments are restored below.
 fn finish_send_batch(tid: i32, original: [u8], mut regs: std.bytes.Bytes) needs { Linux } fails { Error } {
     let sent = std.bytes.load_u64_le(regs, 80)
-    ensure(single_send_batch(original) && std.bytes.load_u64_le(regs, 120) == 44,
+    let via = std.bytes.load_u64_le(regs, 120)
+    ensure(single_send_batch(original) && (via == 44 || via == 328),
         "unexpected sendmmsg exit")?
     if sent >= 0xfffffffffffff001 { return }
     let head = std.bytes.load_u64_le(original, 104)

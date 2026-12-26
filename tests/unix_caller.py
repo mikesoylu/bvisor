@@ -12,7 +12,7 @@ import time
 
 
 mode = sys.argv[1] if len(sys.argv) > 1 else "direct"
-direct = mode in ("direct", "controls")
+direct = mode in ("direct", "controls", "scalar")
 sandbox = os.uname().release.endswith("-bvisor")
 nosig = socket.MSG_NOSIGNAL
 now = nosig | socket.MSG_DONTWAIT
@@ -38,14 +38,25 @@ def identities(want_direct, shared=False):
             body = memoryview(b"joined")
             assert tx.sendmsg([b"", body[:2], b"", body[2:]], [], now) == 6
             check(rx, b"joined", os.getpid() if want_direct else 0)
-            # A gap, overlap or reversed range needs the bounded copy.
+            # A private vector can retain its gaps and overlaps. A
+            # shared table or restricted vector call still needs a copy.
+            vector_pid = os.getpid() if not sandbox or (want_direct and not shared and mode != "scalar") else 0
             for first, second, want in ((body[:2], body[3:], b"joned"),
                                         (body[:3], body[2:], b"joiined"),
                                         (body[4:], body[:2], b"edjo")):
                 assert tx.sendmsg([first, second], [], now) == len(want)
-                check(rx, want, 0 if sandbox else os.getpid())
+                check(rx, want, vector_pid)
             assert tx.sendmsg([b"spl", b"it"], [], now) == 5
-            check(rx, b"split", 0 if sandbox else os.getpid())
+            check(rx, b"split", vector_pid)
+            if want_direct and not shared and sandbox:
+                signals = {signal.SIGPIPE}
+                previous = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+                try:
+                    # A suppressed SIGPIPE must never become pending.
+                    assert tx.sendmsg([body[4:], body[:2]], [], now) == 4
+                    check(rx, b"edjo", 0)
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, previous)
             current = (os.getpid(), os.getuid(), os.getgid())
             if want_direct and not shared:
                 same = [(level, creds, struct.pack("=iII", *current))]

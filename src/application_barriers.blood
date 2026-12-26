@@ -1,0 +1,118 @@
+namespace bvisor
+
+// The three scalar arguments to membarrier(2) are 32-bit integers.
+// Query once before confinement. New commands must be reviewed before
+// the guest can select them. No registration is made by the supervisor.
+fn barrier_commands() -> u32 needs { Linux } {
+    let available = try { Linux.membarrier(324, 0, 0, 0)? } catch { std.os.Errno { .. } => return 0 }
+    (available.to_u64() & 1023).to_u32()
+}
+
+fn barrier_registration(command: u32) -> bool {
+    command == 4 || command == 16 || command == 64 || command == 256
+}
+
+// An exec clears the registrations. A fork copies the actual mask
+// when Linux creates the new mm. A registration on a second thread
+// may finish between the fork and the tracer handling its event.
+// Inherit only bits proved before sharing. A successful query from
+// the sole remaining user can resolve ambiguous bits for checkpoint,
+// but never authorizes a fast barrier on its own.
+@derive(Copy)
+struct BarrierState {
+    confirmed: u32 = 0
+    saved: u32 = 0
+    possible: u32 = 0
+    inherited: u32 = 0
+    shared: bool = false
+}
+
+fn TaskSpaces.fork_barriers(s: TaskSpaces, tid: i32) -> BarrierState {
+    let id = s.owners.lookup(tid) ?? { return BarrierState {} }
+    let old = s.barriers.lookup(id) ?? { return BarrierState { possible: 340 } }
+    BarrierState { confirmed: old.confirmed & old.inherited, saved: old.inherited,
+        possible: old.possible, inherited: old.inherited }
+}
+
+fn TaskSpaces.confirmed_barriers(s: TaskSpaces, tid: i32) -> u32 {
+    let id = s.owners.lookup(tid) ?? { return 0 }
+    let bits = s.barriers.lookup(id) ?? { return 0 }
+    bits.confirmed
+}
+
+fn TaskSpaces.begin_barrier(mut s: TaskSpaces, tid: i32, command: u32) {
+    if !barrier_registration(command) { return }
+    let id = s.owners.lookup(tid) ?? { return }
+    let bits = s.barriers.lookup(id) ?? { return }
+    bits.possible = bits.possible | command
+    s.barriers.insert(id, bits)
+}
+
+fn TaskSpaces.confirm_barrier(mut s: TaskSpaces, tid: i32, command: u32) {
+    if !barrier_registration(command) { return }
+    let id = s.owners.lookup(tid) ?? { return }
+    let bits = s.barriers.lookup(id) ?? { return }
+    if !bits.shared { bits.inherited = bits.inherited | command }
+    bits.possible = bits.possible | command
+    bits.confirmed = bits.confirmed | command
+    bits.saved = bits.saved | command
+    s.barriers.insert(id, bits)
+}
+
+fn TaskSpaces.barrier_query(mut s: TaskSpaces, tid: i32, result: u64) {
+    if result > 340 || (result & 340) != result || !s.alone(tid) { return }
+    let id = s.owners.lookup(tid) ?? { return }
+    let bits = s.barriers.lookup(id) ?? { return }
+    bits.saved = result.to_u32()
+    bits.possible = bits.saved
+    bits.confirmed = bits.confirmed & bits.saved
+    bits.inherited = if bits.shared { bits.inherited & bits.saved } else { bits.saved }
+    s.barriers.insert(id, bits)
+}
+
+// A private expedited barrier has no other CPU to synchronize when
+// only the stopped caller can use this address space. Core serialization,
+// restartable sequences and global barriers always execute in Linux.
+fn TaskSpaces.barrier(s: TaskSpaces, available: u32, tid: i32, command: u32, flags: u32)
+    -> Option<u64> fails { std.os.Errno } {
+    if (flags != 0 && !(command == 128 && flags == 1)) || command > 512 ||
+        (command != 0 && (command & (command - 1)) != 0) { fail std.os.Errno { code: 22 } }
+    if available == 0 { return .None }
+    if command == 0 { return .Some(available.to_u64()) }
+    if (available & command) == 0 { fail std.os.Errno { code: 22 } }
+    let confirmed = s.confirmed_barriers(tid)
+    if barrier_registration(command) && (confirmed & command) != 0 { return .Some(0) }
+    if command == 8 && (confirmed & 16) != 0 && s.alone(tid) { return .Some(0) }
+    if command == 512 && confirmed == 340 { return .Some(340) }
+    .None
+}
+
+test "membarrier registrations follow the address space and require successful registration" {
+    let s = TaskSpaces {}
+    s.start(10)
+    assert s.barrier(1023, 10, 0, 0)? == .Some(1023)
+    assert s.barrier(0, 10, 0, 0)?.is_none()
+    for command in [8u32, 16, 512] { assert s.barrier(1023, 10, command, 0)?.is_none() }
+    s.confirm_barrier(10, 16)
+    assert s.barrier(1023, 10, 16, 0)? == .Some(0)
+    assert s.barrier(1023, 10, 8, 0)? == .Some(0)
+    s.born(10, 11, 56, 0x111)
+    assert s.barrier(1023, 11, 16, 0)? == .Some(0)
+    assert s.barrier(1023, 10, 8, 0)?.is_none()
+    s.born(11, 12, 57, 0)
+    for op in [4u32, 64, 256] { s.confirm_barrier(11, op) }
+    assert s.barrier(1023, 10, 512, 0)? == .Some(340)
+    assert s.confirmed_barriers(12) == 16
+    s.leave(11)
+    for command in [1u32, 2, 32, 128] { assert s.barrier(1023, 10, command, 0)?.is_none() }
+    assert s.barrier(1023, 10, 128, 1)?.is_none()
+    s.start(10)
+    assert s.confirmed_barriers(10) == 0
+    s.born(12, 13, 0, 0)
+    s.confirm_barrier(13, 4)
+    assert s.confirmed_barriers(13) == 0 && s.confirmed_barriers(12) == 0
+    for op in [3u32, 5, 1024, 0xffffffff] { assert (try s.barrier(1023, 10, op, 0)).is_err() }
+    for op in [0u32, 4, 8, 16, 512] { assert (try s.barrier(1023, 10, op, 1)).is_err() }
+    assert (try s.barrier(1023, 10, 128, 2)).is_err()
+    assert (try s.barrier(511, 10, 512, 0)).is_err()
+}

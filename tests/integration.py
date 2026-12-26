@@ -3383,8 +3383,7 @@ os.write(1, b"thresholds restored\n")
             self.assertEqual(self.call("statefile", "--get=tuned_sockets", image), "10\n")
             self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target,
                                        compression, stdin="r"), "thresholds restored\n")
-            raw = image.read_bytes()
-            self.assertEqual(raw[:4], b"R117")
+            raw = self.legacy_udp_bindings(image, b"R117")
             image.write_bytes(b"R116" + raw[4:])
             self.call("statefile", image, code=1)
         proc.stdin.write("r")
@@ -3585,8 +3584,7 @@ os.write(1,b'bound ok\n')
         for folder in (first,second):
             path = folder / "state.img"
             self.assertEqual(self.call("statefile","--get=loopback_bindings",path),"10\n")
-        raw = path.read_bytes()
-        self.assertEqual(raw[:4], b"R161")
+        raw = self.legacy_udp_bindings(path, b"R161")
         path.write_bytes(b"R160"+raw[4:])
         self.call("statefile",path,code=1)
 
@@ -3920,8 +3918,7 @@ os.write(1,b'port groups restored\n')
         for folder in (first, second):
             image = folder / "state.img"
             self.assertEqual(self.call("statefile", "--get=reuse_port", image), "13\n")
-            data = image.read_bytes()
-            self.assertEqual(data[:4], b"R127")
+            data = self.legacy_udp_bindings(image, b"R127")
             image.write_bytes(b"R126" + data[4:])
             self.call("statefile", image, code=1)
             n = int.from_bytes(data[8:16], "little")
@@ -4515,8 +4512,7 @@ os.write(1,b'options restored\n')
         target = self.dir / "socket-options"
         self.call("checkpoint", "--image-path", target, "source")
         path = target / "state.img"
-        image = path.read_bytes()
-        self.assertEqual(image[:4], b"RB86")
+        image = self.legacy_udp_bindings(path, b"RB86")
         self.assertEqual(self.call("statefile", "--get=tuned_sockets", path).strip(), "12")
         self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target, "opts", stdin="r"),
                          "options restored\n")
@@ -4608,6 +4604,21 @@ os.write(1,b'active\n')
             self.call("statefile", path, code=1)
         path.write_bytes(b'RB82' + image[4:])
         self.call("statefile", path, code=1)
+
+    def test_udp_disconnect(self):
+        program = Path(__file__).with_name("udp_disconnect.py").read_text()
+        for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
+            self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
+                             "UDP disconnect passed\n")
+
+    def test_checkpoint_udp_disconnect(self):
+        self.checkpoint_guest(Path(__file__).with_name("udp_disconnect.py").read_text())
+        first, second = self.dir / "first", self.dir / "second"
+        self.call("checkpoint", "--image-path", first, "source")
+        self.call("delete", "-f", "source")
+        self.checkpoint_again(first, second)
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second, "final", stdin="r"),
+                         "UDP disconnect passed\n")
 
     def test_checkpoint_deferred_ports(self):
         self.checkpoint_guest(r"""
@@ -4976,7 +4987,7 @@ os.write(1,b'self datagrams\n')
         self.call("checkpoint", "--compression=flate-best-speed", "--image-path", target, "source")
         self.assertEqual(proc.wait(timeout=5), 0)
         path = target / "state.img"
-        self.assertEqual(path.read_bytes()[:4], b'RB83')
+        self.legacy_udp_bindings(path, b"RB83")
         self.assertEqual(self.call("statefile", "--get=self_udp", path).strip(), "4")
         self.assertEqual(self.call("statefile", "--get=udp_datagrams", path).strip(), "8")
         self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target, "active", stdin="r"),
@@ -5113,8 +5124,7 @@ os.write(1, b'datagram shutdown\n')
         for i in range(2):
             self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target,
                                        f"restored{i}", stdin="r"), "datagram shutdown\n")
-        raw = path.read_bytes()
-        self.assertEqual(raw[:4], b"R109")
+        raw = self.legacy_udp_bindings(path, b"R109")
         path.write_bytes(b"R108" + raw[4:])
         self.call("statefile", path, code=1)
         size = int.from_bytes(raw[8:16], "little")
@@ -5156,8 +5166,7 @@ os.write(1,b'options\\n')
         self.assertEqual(self.call("statefile", "--get=udp_options", path).strip(), "4")
         self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target, "restored",
                                    stdin="r"), "options\n")
-        image = path.read_bytes()
-        self.assertEqual(image[:4], b"R100")
+        image = self.legacy_udp_bindings(path, b"R100")
         path.write_bytes(b"RB99" + image[4:])
         self.call("statefile", path, code=1)
         size = int.from_bytes(image[8:16], "little")
@@ -5313,8 +5322,7 @@ os.write(1,b"destinations restored\n")
             self.assertEqual(self.call("statefile", "--get=udp_datagrams", path / "state.img"), "4\n")
         self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", b,
                                    "back", stdin="r"), "destinations restored\n")
-        raw = (a / "state.img").read_bytes()
-        self.assertEqual(raw[:4], b"R121")
+        raw = self.legacy_udp_bindings((a / "state.img"), b"R121")
         (a / "state.img").write_bytes(b"R120" + raw[4:])
         self.call("statefile", a / "state.img", code=1)
         proc.stdin.write("rr")
@@ -5431,8 +5439,7 @@ os.write(1,b"path options restored\n")
             self.assertEqual(self.call("statefile", "--get=udp_path_options", path / "state.img"), "6\n")
         self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", b,
                                    "back", stdin="r"), "path options restored\n")
-        raw = (a / "state.img").read_bytes()
-        self.assertEqual(raw[:4], b"R123")
+        raw = self.legacy_udp_bindings((a / "state.img"), b"R123")
         (a / "state.img").write_bytes(b"R122"+raw[4:])
         self.call("statefile", a / "state.img", code=1)
         n = int.from_bytes(raw[8:16], "little")
@@ -5529,8 +5536,7 @@ os.write(1,b"packet metadata\\n")
                                        f"replay{i}", stdin="r"), "packet metadata\n")
         path = target / "state.img"
         self.assertEqual(self.call("statefile", "--get=udp_options", path).strip(), "6")
-        image = path.read_bytes()
-        self.assertEqual(image[:4], b"RB94")
+        image = self.legacy_udp_bindings(path, b"RB94")
         path.write_bytes(b"RB93" + image[4:])
         self.call("statefile", path, code=1)
         size = int.from_bytes(image[8:16], "little")
@@ -5620,8 +5626,7 @@ os.write(1,b'large UDP restored\n')
             for key,value in (("udp_queue_bytes", 525312), ("udp_max_datagrams", 256),
                               ("udp_datagrams", 524), ("udp_largest_queue", 262144)):
                 self.assertEqual(self.call("statefile", "--get="+key, path), f"{value}\n")
-        raw = path.read_bytes()
-        self.assertEqual(raw[:4], b"R156")
+        raw = self.legacy_udp_bindings(path, b"R156")
         path.write_bytes(b"R155"+raw[4:])
         self.call("statefile", path, code=1)
         n = int.from_bytes(raw[8:16], "little")
@@ -6338,6 +6343,7 @@ for family, host in ((2, "127.0.0.1"), (10, "::1")):
     os.write(pipe[1], b"after TCP")
     udp = socket.socket(family, 2)
     udp.bind((host, 0))
+    udp.setsockopt(1, 35, 1)  # SO_TIMESTAMPNS survives a TCP-only disconnect.
     udp.sendto(b"untouched", udp.getsockname())
     pairs.append((family, listener, addr, c, s, alias, pending, pipe, udp))
 assert len(poll.poll(1)) == 2
@@ -6370,7 +6376,9 @@ for family, listener, addr, c, s, alias, pending, pipe, udp in pairs:
     client.sendall(b"fresh")
     assert peer.recv(5) == b"fresh"
     assert os.read(pipe[0], 20) == b"after TCP"
-    assert udp.recv(32) == b"untouched"
+    assert udp.getsockopt(1, 35) == 1
+    payload, ancillary, _, _ = udp.recvmsg(32, 128)
+    assert payload == b"untouched" and any(v[:2] == (1, 35) for v in ancillary)
 print("disconnected" if lost else "live", flush=True)
 """
         live, dropped = self.dir / "live", self.dir / "dropped"
@@ -9154,14 +9162,18 @@ os.write(1,b'woke\\n')
         self.assertEqual(proc.stdout.readline(), "woke\n")
 
     def test_checkpoint_pending_unix_send(self):
-        # Exercise both the translated caller and the notification
-        # fallback. No image can replay either in-flight send safely.
+        # Scalar, vector and copied sends must all remain cancellable.
+        # An image cannot replay an in-flight write safely.
         proc = self.checkpoint_guest(r"""
 import select, socket
 def cancel(*args):
     raise InterruptedError
 signal.signal(signal.SIGUSR1, cancel)
-for vectors in ([b'direct'], [b'fall', b'back']):
+data = memoryview(b'fall....back')
+for mode in ('direct', 'vector', 'worker'):
+    vectors = [b'direct'] if mode == 'direct' else [data[:4], data[8:]]
+    if mode == 'worker':
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGPIPE})
     tx, rx = socket.socketpair()
     with tx, rx:
         tx.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
@@ -9183,15 +9195,18 @@ for vectors in ([b'direct'], [b'fall', b'back']):
         os.write(1, b'canceled\n')
         assert os.read(0, 1) == b'r'
 """)
-        for method in ("direct", "worker"):
-            if method == "worker":
+        for method in ("direct", "vector", "worker"):
+            if method != "direct":
                 proc.stdin.write("r")
                 proc.stdin.flush()
                 self.assertTrue(select.select([proc.stdout], [], [], 4)[0])
                 self.assertEqual(proc.stdout.readline(), "ready\n")
-            # A single-vector Unix send runs as sendto in the actual
-            # caller. The multi-vector case uses the listener marker.
-            self.await_syscall("source", "44" if TRACED else "46")
+            # Traced sends use sendto, pwritev2 or the listener marker.
+            if TRACED and method == "worker":
+                self.await_syscall("source", redirected=True)
+            else:
+                number = "328" if method == "vector" else "44"
+                self.await_syscall("source", number if TRACED else "46")
             image = self.dir / method
             self.call("checkpoint", "--image-path", image, "source", code=1)
             self.assertFalse((image / "state.img").exists())
@@ -18902,6 +18917,78 @@ print(len(files))
         self.call("exec", "--pid-file", missing, "test", "no-such-program", code=1)
         self.assertFalse(missing.exists())
 
+    @unittest.skipUnless(TRACED, "requires traced registration stops")
+    def test_checkpoint_barriers(self):
+        self.checkpoint_guest(r"""
+import ctypes, errno
+lib = ctypes.CDLL(None, use_errno=True)
+def op(command):
+    result = lib.syscall(324, command, 0, 0)
+    return -ctypes.get_errno() if result == -1 else result
+commands = op(0)
+assert commands & 24 == 24
+assert op(16) == 0
+child = os.fork()
+if child:
+    assert op(4) == 0
+    assert os.waitpid(child, 0) == (child, 27 << 8)
+    if commands & 512:
+        assert op(512) == 20
+    assert op(8) == 0
+    assert op(32) == -errno.EPERM
+    os.write(1, b"barriers restored\n")
+else:
+    assert op(64) == 0
+    barrier()
+    for _ in range(2):
+        assert op(8) == 0 and op(32) == 0
+        if commands & 512:
+            assert op(512) == 80
+        if not _:
+            barrier()
+    os._exit(27)
+""")
+        self.await_syscall("source", "61")
+        first, second = self.dir / "first", self.dir / "second"
+        self.call("checkpoint", "--image-path", first, "source")
+        self.call("delete", "-f", "source")
+        self.checkpoint_again(first, second)
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second, "final", stdin="r"),
+                         "barriers restored\n")
+        path = first / "state.img"
+        raw = path.read_bytes()
+        self.assertEqual(raw[:4], b"R183")
+        path.write_bytes(b"R182" + raw[4:])
+        self.call("statefile", path, code=1)
+        for who in ("leader", "child"):
+            task = self.checkpoint_core(raw)
+            process = task["task"]
+            if who == "child":
+                process = process["forks"][0]
+            self.assertEqual(process["barriers"], 20 if who == "leader" else 80)
+            process["barriers"] |= 8
+            path.write_bytes(self.replace_checkpoint_core(raw, task))
+            self.call("statefile", path, code=1)
+
+    def test_application_barriers(self):
+        program = Path(__file__).with_name("application_barriers.py").read_text()
+        # Supply the same program to the exec child without depending on
+        # the guest's access to this checkout.
+        config = self.configure("python3", "-ISB", "-c", program, program)
+        self.save(config)
+        path = self.dir / "barrier-counts"
+        self.assertEqual(self.call("--final-metrics-log", path, "run", "-b", self.bundle, "barriers"),
+                         "memory barriers passed\n")
+        if TRACED:
+            completed = next(int(row.split()[-1]) for row in path.read_text().splitlines()
+                             if row.startswith("bvisor_task_completions_total"))
+            self.assertGreaterEqual(completed, 192)
+        config["process"]["args"][-1] = "filtered"
+        config["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=["membarrier"], action="SCMP_ACT_ERRNO", errnoRet=13)])
+        self.save(config)
+        self.assertEqual(self.call("run", "-b", self.bundle, "filtered"), "filtered\n")
+
     def test_application_clocks(self):
         import errno
         program = Path(__file__).with_name("application_clocks.py").read_text()
@@ -20213,8 +20300,7 @@ os.write(1,b"multicast settings restored\n")
         self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second,
                                    "back", stdin="r"), "multicast settings restored\n")
         image = first / "state.img"
-        raw = image.read_bytes()
-        self.assertEqual(raw[:4], b"R120")
+        raw = self.legacy_udp_bindings(image, b"R120")
         image.write_bytes(b"R119" + raw[4:])
         self.call("statefile", image, code=1)
         n = int.from_bytes(raw[8:16], "little")
@@ -20433,8 +20519,7 @@ os.write(1, b"memberships restored\n")
             self.assertEqual(self.call("statefile", "--get=multicast_memberships", path / "state.img"), "3\n")
         self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second,
                                    "back", stdin="r"), "memberships restored\n")
-        raw = (first / "state.img").read_bytes()
-        self.assertEqual(raw[:4], b"R119")
+        raw = self.legacy_udp_bindings((first / "state.img"), b"R119")
         n = int.from_bytes(raw[8:16], "little")
         meta = json.loads(raw[16:16+n])
         opts = next(f["inet"] for f in meta["task"]["entries"] if f.get("inet") and not f["inet"]["ipv6"])
@@ -23377,6 +23462,25 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 # recognize the shmem superblock of their created file.
                 self.assertGreaterEqual(count, 92)
 
+    def test_file_pipe_size(self):
+        import fcntl
+        program = Path(__file__).with_name("file_pipe_size.py").read_text()
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        original = fcntl.fcntl(r, fcntl.F_GETPIPE_SZ)
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                mode = "tracked" if self.transfer_stops(flags) else "untracked"
+                (self.bundle / "config.json").unlink(missing_ok=True)
+                self.configure("python3", "-ISB", "-c", program, mode, "31", "32")
+                cmd = self.cmd + list(flags) + ["run", "-b", self.bundle, "--pass-fd", f"{r}:31",
+                                                "--pass-fd", f"{w}:32", f"capacity{i}"]
+                result = subprocess.run(cmd, pass_fds=(r, w), text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "pipe sizes passed\n")
+                self.assertEqual(fcntl.fcntl(w, fcntl.F_GETPIPE_SZ), original)
+
     def test_file_pipe_flags(self):
         program = Path(__file__).with_name("file_pipe_flags.py").read_text()
         for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
@@ -24533,6 +24637,29 @@ with concurrent.futures.ThreadPoolExecutor(1) as pool:
             return (raw[:8] + updated.to_bytes(8, "little") + raw[16:28] +
                     len(header).to_bytes(4, "little") + header + raw[32 + old:])
         return raw[:8] + len(header).to_bytes(8, "little") + header + raw[16 + length:]
+
+    def legacy_udp_bindings(self, path, version):
+        # Private UDP now records which parts of the local address were
+        # selected by bind. Exercise both generations of these fixtures.
+        raw = path.read_bytes()
+        self.assertEqual(raw[:4], b"R180")
+        meta = self.checkpoint_core(raw)
+        removed = 0
+        for entry in meta["task"]["entries"]:
+            net = entry.get("inet")
+            if net and not net["tcp"] and net.get("binding"):
+                net.pop("binding")
+                removed += 1
+        self.assertGreater(removed, 0)
+        legacy = version + self.replace_checkpoint_core(raw, meta)[4:]
+        try:
+            path.write_bytes(version + raw[4:])
+            self.call("statefile", path, code=1)
+            path.write_bytes(legacy)
+            self.call("statefile", path)
+        finally:
+            path.write_bytes(raw)
+        return legacy
 
     def legacy_ring_metadata(self, path, raw, version):
         # Verify the feature prefix for images from both ring layouts.
@@ -27032,9 +27159,11 @@ print(os.getpid())
 
     def test_unix_caller_oci(self):
         script = Path(__file__).with_name("unix_caller.py").read_text()
-        for name in ("sendmsg", "sendto"):
+        for name in ("sendmsg", "sendto", "pwritev2"):
             (self.bundle / "config.json").unlink(missing_ok=True)
             mode = "blocked" if name == "sendmsg" else "worker"
+            if name == "pwritev2" and TRACED:
+                mode = "scalar"
             cfg = self.configure("python3", "-ISB", "-c", script, mode)
             cfg["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
                 dict(names=[name], action="SCMP_ACT_ERRNO", errnoRet=13)])

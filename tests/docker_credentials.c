@@ -1404,6 +1404,8 @@ static void check_unix_sender(int fd, pid_t expected) {
     struct ucred credentials;
     memcpy(&credentials, CMSG_DATA(hdr), sizeof(credentials));
     CHECK(credentials.uid == getuid() && credentials.gid == getgid());
+    if (credentials.pid != expected)
+        dprintf(2, "Unix sender PID %d expected %d for guest %d\n", credentials.pid, expected, getpid());
     CHECK(credentials.pid == expected);
 }
 
@@ -1431,12 +1433,19 @@ static void test_completion_sender(void) {
     int pair[2], on = 1;
     CHECK(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair) == 0);
     CHECK(setsockopt(pair[1], SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) == 0);
-    struct iovec parts[] = { { "the", 3 }, { "irs", 3 } };
+    // A shared vector must keep the copied-message path even in the
+    // sole traced init task, including after a credential transition.
+    struct iovec *parts = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                               MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(parts != MAP_FAILED);
+    parts[0] = (struct iovec){ "the", 3 };
+    parts[1] = (struct iovec){ "irs", 3 };
     struct msghdr msg = { .msg_iov = parts, .msg_iovlen = 2 };
     for (int i = 0; i < 2; ++i) {
         CHECK(sendmsg(pair[0], &msg, 0) == 6);
         check_unix_sender(pair[1], 0);
     }
+    CHECK(munmap(parts, 4096) == 0);
     CHECK(close(pair[0]) == 0 && close(pair[1]) == 0);
 }
 
@@ -1481,6 +1490,8 @@ static void test_unix_payload(pid_t expected) {
     CHECK(getuid() == 123 && getgid() == 456);
     test_unix_wait(SOCK_STREAM, expected);
     test_unix_wait(SOCK_SEQPACKET, expected);
+    // Only a sole traced init may use its private vector directly.
+    pid_t vector_pid = getpid() == 1 ? expected : 0;
     int kinds[] = {SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET};
     for (unsigned i = 0; i < sizeof(kinds)/sizeof(kinds[0]); ++i) {
         int pair[2], on = 1;
@@ -1488,9 +1499,15 @@ static void test_unix_payload(pid_t expected) {
         CHECK(setsockopt(pair[1], SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) == 0);
         struct iovec parts[] = { { "the", 3 }, { NULL, 0 }, { "irs", 3 } };
         struct msghdr msg = { .msg_iov = parts, .msg_iovlen = 3 };
+        sigset_t old, mask;
+        CHECK(sigemptyset(&mask) == 0 && sigaddset(&mask, SIGPIPE) == 0);
+        CHECK(sigprocmask(SIG_BLOCK, &mask, &old) == 0);
         CHECK(sendmsg(pair[0], &msg, MSG_DONTWAIT | MSG_NOSIGNAL) == 6);
-        // The confined worker is outside our PID namespace.
+        CHECK(sigprocmask(SIG_SETMASK, &old, NULL) == 0);
+        // A blocked SIGPIPE requires the copied path to honor NOSIGNAL.
         check_unix_sender(pair[1], 0);
+        CHECK(sendmsg(pair[0], &msg, MSG_DONTWAIT) == 6);
+        check_unix_sender(pair[1], vector_pid);
         struct mmsghdr batch[2] = { { .msg_hdr = msg }, { .msg_hdr = msg } };
         CHECK(sendmmsg(pair[0], batch, 2, MSG_DONTWAIT) == 2);
         CHECK(batch[0].msg_len == 6 && batch[1].msg_len == 6);
@@ -1504,7 +1521,7 @@ static void test_unix_payload(pid_t expected) {
         many[1023] = parts[2];
         struct msghdr wide = { .msg_iov = many, .msg_iovlen = 1024 };
         CHECK(sendmsg(pair[0], &wide, 0) == 6);
-        check_unix_sender(pair[1], 0);
+        check_unix_sender(pair[1], vector_pid);
         wide.msg_iovlen = 1025;
         CHECK(sendmsg(pair[0], &wide, 0) == -1 && errno == EMSGSIZE);
         CHECK(sendmsg(pair[0], &msg, MSG_OOB) == -1 && errno == EOPNOTSUPP);
@@ -1523,6 +1540,12 @@ static void test_unix_payload(pid_t expected) {
         hdr->cmsg_len = CMSG_LEN(sizeof(struct ucred));
         struct ucred self = { .pid = getpid(), .uid = getuid(), .gid = getgid() };
         memcpy(CMSG_DATA(hdr), &self, sizeof(self));
+        if (vector_pid) {
+            CHECK(sendmsg(pair[0], &msg, 0) == 6);
+            check_unix_sender(pair[1], vector_pid);
+            self.pid++;
+            memcpy(CMSG_DATA(hdr), &self, sizeof(self));
+        }
         CHECK(sendmsg(pair[0], &msg, 0) == -1 && errno == EPERM);
         hdr->cmsg_type = SCM_RIGHTS;
         hdr->cmsg_len = CMSG_LEN(sizeof(int));

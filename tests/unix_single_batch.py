@@ -24,7 +24,7 @@ def check(rx, expected):
     assert controls == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, sender)], controls
 
 
-def exercise():
+def exercise(shared=False):
     for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM, socket.SOCK_SEQPACKET):
         tx, rx = socket.socketpair(type=kind)
         with tx, rx:
@@ -44,6 +44,21 @@ def exercise():
                 check(rx, os.getpid() if mode == "direct" else 0)
             if mode != "direct":
                 continue
+            # A noncontiguous private iovec may be submitted by the
+            # caller. A MAP_SHARED list stays on the copy path.
+            chunks = c.create_string_buffer(b"bat......ch")
+            start = c.addressof(chunks)
+            parts = (c.c_ulong * 4)(start, 3, start + 9, 2)
+            with mmap.mmap(-1, mmap.PAGESIZE, flags=mmap.MAP_SHARED) as page:
+                page[:32] = bytes(parts)
+                other = c.addressof(c.c_char.from_buffer(page))
+                for pos in (c.addressof(parts), other):
+                    header[2] = pos
+                    header[7] = unchanged
+                    assert lib.sendmmsg(tx.fileno(), header, 1, now) == 1
+                    assert header[7] == 0xAAAABBBB00000005
+                    check(rx, 0 if shared or pos == other else os.getpid())
+            header[2] = c.addressof(vec)
             header[7] = unchanged
             assert lib.sendmmsg(-1, header, 1, now) == -1 and c.get_errno() == errno.EBADF
             assert header[7] == unchanged
@@ -65,7 +80,7 @@ ready = threading.Event()
 helper = threading.Thread(target=ready.wait)
 helper.start()
 try:
-    exercise()
+    exercise(shared=True)
 finally:
     ready.set()
     helper.join()
