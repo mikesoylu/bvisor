@@ -1,6 +1,6 @@
 namespace bvisor
 
-// For virtual IP sockets and pipe wakeups, save the copied interest set
+// For virtual IP sockets and auxiliary wakeups, save the interest set
 // and timeout. Keep no application fd, memory pin or epoll alias while
 // sleeping. Edge watches on the private epoll instance disappear when
 // the last description closes. Recheck cookies before each observation.
@@ -10,7 +10,8 @@ struct StreamInterest {
     events: u32
     data: u64 = 0
     cookie: u64 = 0
-    pipe: u64 = 0
+    wake: u64 = 0
+    registration: i32 = -1
     mask: u32 = 0
 }
 
@@ -25,14 +26,14 @@ struct StreamWait {
 }
 
 priv fn stream_deadline(r: Request) -> u64 needs { Linux, std.sys.Clock } fails { std.os.Errno } {
-    if (r.nr == 7 && (r.c & 0x80000000) != 0) || (r.nr == 271 && r.c == 0) ||
-        ((r.nr == 23 || r.nr == 270) && r.e == 0) {
+    if (r.nr == 271 && r.c == 0) ||
+        ((r.nr == 23 || r.nr == 270) && r.e == 0) || (r.nr == 441 && r.d == 0) {
         return STREAM_UNTIMED
     }
     let now = std.sys.Clock.now()
     if r.nr == 232 || r.nr == 281 || r.nr == 7 {
         let ms = if r.nr == 7 { r.c } else { r.d }
-        if (ms & 0x80000000) != 0 { return 0 }
+        if (ms & 0x80000000) != 0 { return STREAM_UNTIMED }
         return now + (ms & 0xffffffff)*1000000
     }
     let ptr = if r.nr == 271 { r.c } else if r.nr == 441 { r.d } else { r.e }
@@ -118,37 +119,56 @@ priv fn StreamWait.pin(w: StreamWait, item: StreamInterest, d: UdpDomain) -> (i3
         std.os.Errno { code: 88 } => 0u64,
         _ => ?,
     }
-    let pipe = if cookie == 0 { anonymous_pipe_end(fd)? } else { 0u64 }
+    let wake = if cookie == 0 { auxiliary_source(fd)? } else { 0u64 }
     if cookie != 0 && !d.tcp.by_cookie.contains(cookie) && d.index(cookie).is_none() {
+        if !local_wakeup(fd)? { fail std.os.Errno { code: 9 } }
+        wake = WAIT_LOCAL
+    }
+    ensure((item.cookie == 0 || item.cookie == cookie) && (item.wake == 0 || item.wake == wake),
+        "changed wait descriptor")?
+    if item.registration >= 0 && !same_wakeup(w.edge, item.registration, fd) {
         fail std.os.Errno { code: 9 }
     }
-    ensure((item.cookie == 0 || item.cookie == cookie) && (item.pipe == 0 || item.pipe == pipe),
-        "changed wait descriptor")?
     if !w.registrations.is_empty() {
         let slot = [(r.a & 0xffffffff).to_u32(), item.number, 0u32]
         if !r.valid() || Linux.compare_watch(312, r.tid.to_i64(), r.tid.to_i64(), 7, item.number.to_i64(), slot)? != 0 {
             fail std.os.Errno { code: 9 }
         }
     }
-    (fd, cookie, pipe)
+    (fd, cookie, wake)
 }
 
-priv fn StreamWait.arm(w: StreamWait, d: UdpDomain) needs { Linux } fails { Error, std.os.Errno } {
+priv fn StreamWait.arm(mut w: StreamWait, d: UdpDomain) needs { Linux } fails { Error, std.os.Errno } {
     let record = std.bytes.Bytes.zeroed(12)
     let seen = Set.new<u64>()
     let writable = Set.new<u64>()
     let pipes = Set.new<u64>()
-    for item in w.interests {
-        if item.pipe == 0 && (item.events & 0x104) != 0 { let _ = writable.insert(item.cookie) }
+    // Give each counter, timer or local socket a distinct watch slot.
+    // Close these temporary pins before the first sample or sleep. The
+    // kernel removes the watch when the last application alias closes.
+    let pins = Vec.new<i32>()
+    defer close_all(pins)
+    for i in 0..w.interests.len() {
+        let item = w.interests[i]
+        if item.events == 0 || item.wake < WAIT_COUNTER { continue }
+        let fd = w.pin(item, d)?.0
+        pins.push(fd)
+        let events = if (item.events & 0x104) != 0 { 0x2147u32 } else { 0x2043u32 }
+        record.put_u32_le(0, POLL_EDGE | events)
+        let _ = Linux.epoll_update(w.edge, 1, fd, record)?
+        w.interests[i].registration = fd
     }
     for item in w.interests {
-        if item.events == 0 { continue }
-        if item.pipe != 0 {
-            if !pipes.insert(item.pipe) { continue }
+        if item.wake == 0 && (item.events & 0x104) != 0 { let _ = writable.insert(item.cookie) }
+    }
+    for item in w.interests {
+        if item.events == 0 || item.registration >= 0 { continue }
+        if item.wake != 0 {
+            if !pipes.insert(item.wake) { continue }
         } else if !seen.insert(item.cookie) { continue }
         let fd = w.pin(item, d)?.0
         defer close(fd)
-        let output = if item.pipe != 0 { (item.pipe & 1) != 0 } else { writable.contains(item.cookie) }
+        let output = if item.wake != 0 { (item.wake & 1) != 0 } else { writable.contains(item.cookie) }
         let events = if output { 0x2147u32 } else { 0x2043u32 }
         record.put_u32_le(0, POLL_EDGE | events)
         let _ = Linux.epoll_update(w.edge, 1, fd, record)?
@@ -199,7 +219,8 @@ priv fn ip_interest(d: UdpDomain, cookie: u64, fd: i32, events: u32, mut live: S
         return (d.revents(item).to_u32() & events, !d.tcp.sockets[i].listening)
     }
     let mask = d.revents(item).to_u32()
-    (mask & events, (mask & 8) != 0)
+    let index = d.index(cookie) ?? { fail std.os.Errno { code: 9 } }
+    (mask & events, (mask & 8) != 0 || d.endpoints[index].expects_errors())
 }
 
 priv fn StreamWait.sample(mut w: StreamWait, d: UdpDomain) -> (bool, u64) needs { Linux }
@@ -214,14 +235,14 @@ priv fn StreamWait.sample(mut w: StreamWait, d: UdpDomain) -> (bool, u64) needs 
     for j in 0..w.interests.len() {
         let item = w.interests[j]
         if item.events == 0 { continue }
-        let (fd, cookie, pipe) = w.pin(item, d)?
+        let (fd, cookie, wake) = w.pin(item, d)?
         defer close(fd)
-        let (mask, guarded) = if pipe == 0 { ip_interest(d, cookie, fd, item.events, mut live)? }
-            else { (pipe_readiness(fd, item.events)?, false) }
+        let (mask, guarded) = if wake == 0 { ip_interest(d, cookie, fd, item.events, mut live)? }
+            else { (auxiliary_readiness(fd, item.events)?, false) }
         if guarded { active = true }
         if mask != 0 { count = count + 1 }
         w.interests[j].cookie = cookie
-        w.interests[j].pipe = pipe
+        w.interests[j].wake = wake
         w.interests[j].mask = mask
     }
     (active, count)
@@ -282,16 +303,34 @@ priv fn StreamWait.deliver(w: StreamWait, count: u64, now: u64) needs { Linux } 
     }
 }
 
+fn LoopStreams.guarded_readiness(t: LoopStreams) -> bool {
+    t.thresholds || t.read_closed || t.idle != 0
+}
+
+// A private marker has one readable bit. A connected socket can
+// receive ECONNREFUSED at any time, and extended ICMP records outlive
+// the one-shot SO_ERROR value. Keep checking both queues while asleep.
+priv fn UdpEndpoint.expects_errors(ep: UdpEndpoint) -> bool {
+    !ep.echo && (ep.connected || ep.setting(0, 11) != 0 || ep.setting(41, 25) != 0)
+}
+
+priv fn UdpDomain.observe_errors(mut d: UdpDomain, r: Request) -> bool {
+    if d.error_probe {
+        for ep in d.endpoints { if ep.error != 0 || !ep.errors.is_empty() { return true } }
+        d.error_probe = false
+    }
+    if (r.nr == 7 && (r.c & 0xffffffff) == 0) ||
+        ((r.nr == 232 || r.nr == 281) && (r.d & 0xffffffff) == 0) { return false }
+    for ep in d.endpoints { if ep.expects_errors() { return true } }
+    false
+}
+
 // Readiness transitions can race a newly armed edge. Consume the initial
 // wake and perform another complete sample after arming. A timeout or a
 // signal never restarts the wait using the user's mutable timeout buffer.
 fn threshold_wait(mut d: UdpDomain, r: Request, closer: i32) -> bool needs { Linux, std.sys.Clock }
     fails { Error, std.os.Errno } {
-    if !d.tcp.thresholds && !d.tcp.read_closed && d.tcp.idle == 0 {
-        if !d.error_probe || r.nr == 7 || r.nr == 271 { return false }
-        let active = for ep in d.endpoints { if ep.error != 0 || !ep.errors.is_empty() { break true } } else { false }
-        if !active { d.error_probe = false; return false }
-    }
+    if !d.tcp.guarded_readiness() && !d.observe_errors(r) { return false }
     let end = stream_deadline(r)?
     if end == 0 { return false }
     let w = StreamWait { request: r, closer, deadline: end }

@@ -1,57 +1,109 @@
 namespace bvisor
 
-// A simple foreground job has one parent, one child and no other
-// process that could supply an adopted child. Track that history
-// from a fresh init, never by counting the tasks left after an exit.
-// A confirmed generation receipt allows the next direct child.
+// Track a bounded set of direct children from a fresh init. Never
+// reconstruct it by counting tasks after an exit. An unobserved
+// collection leaves an extra record, so it cannot imply ECHILD.
+const FAMILY_LIMIT: u64 = 8
+
 @derive(Copy)
-struct SingleChild {
-    parent: i32 = 0
-    owner: u64 = 0
-    child: i32 = 0
-    generation: u64 = 0
+struct FamilyChild {
+    host: i32
+    generation: u64
+    visible: u32 = 0
 }
 
-fn TaskIdentities.family_birth(mut table: TaskIdentities, parent: i32, child: i32, first: bool) {
-    let previous = table.single
-    table.single = SingleChild {}
-    if table.births.len() != 2 { return }
-    let owner = table.births.lookup(parent) ?? { return }
-    let member = table.births.lookup(child) ?? { return }
-    if member.creator != owner.serial || member.creator_tid != parent || !(member.wait_class is .Process) { return }
-    let group = table.groups.lookup(owner.group) ?? { return }
-    if !owner.executed || owner.group != owner.serial || group.users != 1 || group.threaded { return }
+struct ChildFamily {
+    parent: i32 = 0
+    owner: u64 = 0
+    children: Vec<FamilyChild> = []
+}
+
+priv fn TaskIdentities.direct_child(mut table: TaskIdentities, parent: i32, child: i32, first: bool) -> bool {
+    let owner = table.births.lookup(parent) ?? { return false }
+    let member = table.births.lookup(child) ?? { return false }
+    if member.creator != owner.serial || member.creator_tid != parent || !(member.wait_class is .Process) { return false }
+    let group = table.groups.lookup(owner.group) ?? { return false }
+    if !owner.executed || owner.group != owner.serial || group.users != 1 || group.threaded { return false }
     if first {
         // The loader's first exec established empty accounting only
         // if no hook or restore could have introduced other children.
-        if !group.no_child_usage || !table.exits.is_empty() { return }
-    } else if previous.parent != parent || previous.owner != owner.serial || previous.child != 0 { return }
-    table.single = SingleChild { parent, owner: owner.serial, child, generation: member.serial }
+        if table.births.len() != 2 || !group.no_child_usage || !table.exits.is_empty() { return false }
+        table.family = ChildFamily { parent, owner: owner.serial }
+    } else {
+        if table.family.parent != parent || table.family.owner != owner.serial { return false }
+        if table.family.children.len() >= FAMILY_LIMIT { return false }
+        for item in table.family.children {
+            if item.host == child { return false }
+        }
+    }
+    table.family.children.push(FamilyChild { host: child, generation: member.serial })
+    true
+}
+
+fn TaskIdentities.family_birth(mut table: TaskIdentities, parent: i32, child: i32, first: bool) {
+    if !table.direct_child(parent, child, first) { table.family = ChildFamily {} }
+}
+
+// A successful exec by the same single-thread leader preserves its
+// parent, PID and waitability. The trace dispatcher captures the old
+// leader and group before dropping their execution state. Rebind only
+// a member whose old generation and original creator both still match.
+fn TaskIdentities.family_exec(table: TaskIdentities, tid: i32, state: TaskGroup, origin: Option<TaskBirth>) -> Option<u64> {
+    if table.family.parent == 0 || table.family.parent == tid || state.threaded || state.users != 1 { return .None }
+    let prior = origin ?? { return .None }
+    if prior.group != prior.serial || !(prior.wait_class is .Process) || table.exits.contains(tid) { return .None }
+    if prior.creator_tid != table.family.parent || prior.creator != table.family.owner { return .None }
+    let parent = table.births.lookup(table.family.parent) ?? { return .None }
+    if parent.serial != prior.creator || parent.group != parent.serial { return .None }
+    let group = table.groups.lookup(parent.group) ?? { return .None }
+    if group.threaded || group.users != 1 { return .None }
+    for i in 0..table.family.children.len() {
+        let item = table.family.children[i]
+        if item.host == tid && item.generation == prior.serial { return .Some(i) }
+    }
+    .None
+}
+
+// A parent already waiting at the exec stop still names this exact
+// process. Other waits, even for another sibling, keep their own keys.
+fn TaskIdentities.replace_member(mut table: TaskIdentities, index: u64, generation: u64) {
+    let item = table.family.children[index]
+    table.family.children[index].generation = generation
+    let tid = table.family.parent
+    let pending = table.reaps.lookup(tid) ?? { return }
+    if pending.waiter != table.family.owner || pending.group != table.family.owner { return }
+    if pending.child != item.host || pending.generation != item.generation { return }
+    pending.generation = generation
+    table.reaps.insert(tid, pending)
 }
 
 fn TaskIdentities.family_reap(mut table: TaskIdentities, pending: ReapAttempt) {
-    if table.single.child != pending.child || table.single.generation != pending.generation { return }
-    if table.single.owner != pending.waiter || pending.group != pending.waiter { return }
-    table.single.child = 0
-    table.single.generation = 0
+    if table.family.owner != pending.waiter || pending.group != pending.waiter { return }
+    for i in 0..table.family.children.len() {
+        let item = table.family.children[i]
+        if item.host == pending.child && item.generation == pending.generation {
+            let _ = table.family.children.swap_remove(i) ?? { return }
+            return
+        }
+    }
 }
 
 priv fn TaskIdentities.family_member(table: TaskIdentities, r: Request) -> bool {
-    let family = table.single
-    if family.parent != r.tid.to_i32() || family.child <= 0 { return false }
+    if table.family.parent != r.tid.to_i32() || table.family.children.len() != 1 { return false }
+    let only = table.family.children[0]
     let flags = if r.nr == 61 { r.c } else { r.d }
     if (flags & 1) == 0 || !matches_wait(.Process, flags) { return false }
-    if !exit_poll(r) && (!stop_poll(r) || !table.no_job_stop(family.child)) { return false }
-    let caller = table.births.lookup(family.parent) ?? { return false }
-    let child = table.births.lookup(family.child) ?? { return false }
-    if caller.serial != family.owner || child.serial != family.generation || child.creator != caller.serial { return false }
+    if !exit_poll(r) && (!stop_poll(r) || !table.no_job_stop(only.host)) { return false }
+    let caller = table.births.lookup(table.family.parent) ?? { return false }
+    let child = table.births.lookup(only.host) ?? { return false }
+    if caller.serial != table.family.owner || child.serial != only.generation || child.creator != caller.serial { return false }
     if wait_job(r) is .Some(job) {
         let wanted = job.to_u64()
         if job == 0 {
-            let own = table.membership(family.parent) ?? { return false }
+            let own = table.membership(table.family.parent) ?? { return false }
             wanted = own.pgid
         }
-        let actual = table.membership(family.child) ?? { return false }
+        let actual = table.membership(only.host) ?? { return false }
         if wanted == 0 || wanted != actual.pgid { return false }
     }
     true
@@ -62,46 +114,86 @@ priv fn TaskIdentities.family_member(table: TaskIdentities, r: Request) -> bool 
 // so its slot never satisfies a future positive selector by itself.
 fn TaskIdentities.family_poll(mut table: TaskIdentities, r: Request) -> bool needs { Linux } {
     if !table.family_member(r) { return false }
-    let family = table.single
-    if table.child_pidfd >= 0 && table.child_poll.child == family.child &&
-        table.child_poll.waiter == family.parent {
+    let parent = table.family.parent
+    let child = table.family.children[0].host
+    if table.child_pidfd >= 0 && table.child_poll.child == child &&
+        table.child_poll.waiter == parent {
         let visible = table.child_poll.visible
-        if table.repeated_poll(family.parent, visible) is .Some(live) { return live }
+        if table.repeated_poll(parent, visible) is .Some(live) { return live }
     }
-    table.first_poll(family.parent, 0, family.child) ?? false
+    table.first_poll(parent, 0, child) ?? false
 }
 
-// A positive collection receipt for the only child leaves a known
-// empty list. Check the owner again before returning ECHILD. A pidfd
-// selector still validates its descriptor under the ordinary rules.
 fn TaskIdentities.family_empty(table: TaskIdentities, tid: i32) -> bool {
-    let family = table.single
-    if family.parent != tid || family.child != 0 || family.owner == 0 || table.births.len() != 1 { return false }
+    if table.family.parent != tid || !table.family.children.is_empty() || table.family.owner == 0 { return false }
+    if table.births.len() != 1 { return false }
     let parent = table.births.lookup(tid) ?? { return false }
-    parent.serial == family.owner && parent.group == family.owner
+    parent.serial == table.family.owner && parent.group == table.family.owner
 }
 
-// A job wait can return the sole child, no event or an error. Name
-// that child in the stopped caller's namespace before entering Linux.
-// Only a matching positive return register can confirm a collection.
-// The live job selection and the actual reap stay in Linux.
-fn TaskIdentities.family_wait(mut table: TaskIdentities, r: Request) -> bool needs { Linux } {
-    if r.nr != 61 || (r.c & 0xfffffffe) != 0 || !table.jobs.pending.is_empty() { return false }
-    let tid = r.tid.to_i32()
-    let family = table.single
-    if family.parent != tid || family.child <= 0 { return false }
+// Resolve only when a job wait can collect an exit. A PID is stable
+// during that generation and the parent's active PID namespace never
+// changes. If a previously unobserved collection allowed reuse of the
+// same guest PID, neither generation may be selected by that number.
+priv fn ChildFamily.mark_visible(mut family: ChildFamily, at: u64, visible: u32) -> bool {
+    if visible == 0 || visible > 0x7fffffff || at >= family.children.len() { return false }
+    for item in family.children {
+        if item.visible == visible { return false }
+    }
+    family.children[at].visible = visible
+    true
+}
+
+priv fn ChildFamily.identify(mut family: ChildFamily) -> bool needs { Linux } {
+    let need = for child in family.children {
+        if child.visible == 0 { break true }
+    } else { false }
+    if !need { return true }
+    let tid = family.parent
     let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0) ?? { return false }
     defer close(ns)
-    let visible = Linux.ioctl_arg(ns, 0x8004b708, family.child) ?? 0
-    if visible <= 0 || visible > 0x7fffffff { return false }
-    table.begin_reap(r, visible.to_u32(), family.child)
-    table.reaping(tid) == 61
+    for i in 0..family.children.len() {
+        let item = family.children[i]
+        if item.visible != 0 { continue }
+        let visible = Linux.ioctl_arg(ns, 0x8004b708, item.host) ?? 0
+        if visible <= 0 || visible > 0x7fffffff || !family.mark_visible(i, visible.to_u32()) { return false }
+    }
+    true
 }
 
-fn TaskIdentities.same_job_wait(table: TaskIdentities, pending: ReapAttempt) -> bool {
-    let family = table.single
-    family.owner == pending.waiter && family.child == pending.child && family.generation == pending.generation &&
-        pending.job_serial == table.jobs.serial && table.jobs.pending.is_empty()
+// Linux still chooses the child and reaps it. wait4 returns the
+// selected PID, even when no status pointer was supplied. waitid
+// always returns zero on success, so only a blocking wait with a
+// single eligible child gives a sufficient receipt.
+fn TaskIdentities.family_wait(mut table: TaskIdentities, r: Request) -> bool needs { Linux } {
+    let tid = r.tid.to_i32()
+    if table.family.parent != tid || table.family.children.is_empty() || !table.jobs.pending.is_empty() { return false }
+    if !collecting_exit(r) { return false }
+    if r.nr == 61 {
+        if !table.family.identify() { return false }
+    } else if table.family.children.len() != 1 { return false }
+    let item = table.family.children[0]
+    table.watch_reap(r, item.visible, item.host)
+    table.reaping(tid) == r.nr.to_u64()
+}
+
+fn TaskIdentities.selected_child(table: TaskIdentities, pending: ReapAttempt, result: u64) -> Option<FamilyChild> {
+    if table.family.owner != pending.waiter || table.family.children.is_empty() ||
+        pending.job_serial != table.jobs.serial || !table.jobs.pending.is_empty() { return .None }
+    if pending.syscall == 247 {
+        if result != 0 { return .None }
+        for item in table.family.children {
+            if item.host == pending.child && item.generation == pending.generation { return .Some(item) }
+        }
+        return .None
+    }
+    let head = table.family.children[0]
+    if head.host != pending.child || head.generation != pending.generation { return .None }
+    if result == 0 || result > 0x7fffffff { return .None }
+    for item in table.family.children {
+        if result == item.visible.to_u64() { return .Some(item) }
+    }
+    .None
 }
 
 priv fn family_fixture() -> TaskIdentities {
@@ -113,27 +205,28 @@ priv fn family_fixture() -> TaskIdentities {
     table
 }
 
-test "a verified single job is lost on a worker, sibling, descendant or exec" {
+test "single-child polling excludes workers, siblings, descendants and unknown exec" {
     let r = Request { tid: 100, nr: 61, fd: -1, id: 0, a: 0xffffffff, b: 0, c: 3 }
     for parent in [100i32, 101] {
         for kind in [WaitClass.Process, WaitClass.Worker, WaitClass.Alternate] {
             let table = family_fixture()
             assert table.family_member(r)
             table.born(parent, 102, kind)
-            assert table.single.parent == 0 && !table.family_member(r)
+            assert (table.family.parent == 100) == (parent == 100 && kind is .Process)
+            assert !table.family_member(r)
             table.forget(102)
             assert !table.family_member(r)
         }
         let table = family_fixture()
         assert table.family_member(r)
         table.executed(parent, fresh_group(), .None)
-        assert table.single.parent == 0 && !table.family_member(r)
+        assert table.family.parent == 0 && !table.family_member(r)
     }
     let unknown = TaskIdentities {}
     unknown.executed(100, fresh_group(), .None)
     unknown.born(100, 101, .Process)
     unknown.family_birth(100, 101, true)
-    assert unknown.single.parent == 0
+    assert unknown.family.parent == 0
 }
 
 test "only confirmed child receipts renew a single job" {
@@ -167,6 +260,7 @@ test "a job wait renews the empty list only with a matching result and intact hi
     for action in 0..4 {
         let table = family_fixture()
         assert !table.family_empty(100)
+        assert table.family.mark_visible(0, 2)
         table.begin_reap(wait, 2, 101)
         if action == 1 { table.born(101, 102, .Process) }
         if action == 2 {
@@ -182,4 +276,121 @@ test "a job wait renews the empty list only with a matching result and intact hi
         table.forget(100)
         assert !table.family_empty(100)
     }
+}
+
+test "direct siblings qualify until overflow, a nested birth or task reuse" {
+    let many = family_fixture()
+    for child in 102..109 { many.born(100, child.to_i32(), .Process) }
+    assert many.family.children.len() == FAMILY_LIMIT
+    many.born(100, 109, .Process)
+    assert many.family.parent == 0
+    let nested = family_fixture()
+    nested.born(100, 102, .Process)
+    nested.born(101, 103, .Process)
+    assert nested.family.parent == 0
+    let reused = family_fixture()
+    reused.record_exit(101, 0)
+    reused.forget(101)
+    reused.born(100, 101, .Process)
+    assert reused.family.parent == 0
+}
+
+test "a group wait selects the actual generation without inferring order or using guest output" {
+    let wait = Request { tid: 100, nr: 61, fd: -1, id: 0, a: 0xffffffff, b: 0, c: 0 }
+    for result in [0u64, 2, 3, 4, 0xfffffffffffffe00] {
+        let table = family_fixture()
+        table.born(100, 102, .Process)
+        assert table.family.mark_visible(0, 2)
+        assert !table.family.mark_visible(1, 2)
+        assert table.family.mark_visible(1, 3)
+        table.begin_reap(wait, 2, 101)
+        for tid in [101i32, 102] {
+            table.record_exit(tid, 0)
+            table.forget(tid)
+        }
+        let collect = result == 2 || result == 3
+        assert table.finish_reap(100, result) == collect
+        assert table.exits.contains(101) == (result != 2)
+        assert table.exits.contains(102) == (result != 3)
+        assert !table.family_empty(100)
+        if collect {
+            let last = table.family.children[0]
+            assert table.family.children.len() == 1 && last.visible.to_u64() != result
+            table.begin_reap(wait, last.visible, last.host)
+            assert table.finish_reap(100, last.visible.to_u64())
+            assert table.family_empty(100)
+        }
+    }
+}
+
+test "blocking waitid completion needs a single intact candidate" {
+    provide { Linux } {
+        let wait = Request { tid: 100, nr: 247, fd: -1, id: 0, a: 0, b: 0, c: 0, d: 4 }
+        let table = family_fixture()
+        table.born(100, 102, .Process)
+        assert !table.family_wait(wait)
+        for flags in [5u64, 6, 12, 0x01000004, 0x40000004] {
+            let one = family_fixture()
+            one.before_stop(101)
+            wait.d = flags
+            assert !one.family_wait(wait)
+        }
+        wait.d = 4
+        for which in [0u64, 2] {
+            let one = family_fixture()
+            wait.a = which
+            assert one.family_wait(wait)
+            one.record_exit(101, 0)
+            one.forget(101)
+            assert one.finish_reap(100, 0) && one.family_empty(100)
+        }
+    }
+}
+
+test "only a matching unthreaded child exec keeps a pending wait" {
+    let wait = Request { tid: 100, nr: 61, fd: -1, id: 0, a: 0xffffffff, b: 0, c: 10 }
+    for invalid in 0..8 {
+        let table = family_fixture()
+        assert table.family.mark_visible(0, 2)
+        table.begin_reap(wait, 2, 101)
+        let origin = table.exec_origin(101, 101) ?? { assert false; return }
+        let state = table.group_state(101) ?? { assert false; return }
+        if invalid == 1 { origin.creator = origin.creator + 1 }
+        if invalid == 2 { origin.creator_tid = 99 }
+        if invalid == 3 { origin.serial = origin.serial + 1 }
+        if invalid == 4 { state.threaded = true }
+        if invalid == 5 { state.users = 2 }
+        if invalid == 6 { origin.wait_class = .Alternate }
+        if invalid == 7 { table.record_exit(101, 0) }
+        table.forget(101)
+        table.executed(101, state, .Some(origin))
+        assert (table.family.parent == 100) == (invalid == 0)
+        assert table.no_job_stop(101) == (invalid == 0)
+        table.record_exit(101, 0)
+        table.forget(101)
+        assert table.finish_reap(100, 2) == (invalid == 0)
+        assert table.family_empty(100) == (invalid == 0)
+    }
+}
+
+test "a confirmed exec preserves previous stop uncertainty and unrelated siblings" {
+    let table = family_fixture()
+    table.born(100, 102, .Process)
+    assert table.family.mark_visible(0, 2)
+    assert table.family.mark_visible(1, 3)
+    let wait = Request { tid: 100, nr: 61, fd: -1, id: 0, a: 0xffffffff, b: 0, c: 0 }
+    table.begin_reap(wait, 2, 101)
+    table.clean_birth(102)
+    table.before_stop(102)
+    for _ in 0..2 {
+        let origin = table.exec_origin(102, 102)
+        let state = table.group_state(102) ?? { assert false; return }
+        table.forget(102)
+        table.executed(102, state, origin)
+        assert !table.no_job_stop(102)
+    }
+    table.record_exit(102, 9)
+    table.forget(102)
+    assert table.finish_reap(100, 3) && !table.family_empty(100)
+    assert table.family.children.len() == 1 && table.family.children[0].host == 101
 }

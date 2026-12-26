@@ -91,6 +91,29 @@ SETUP = linux_vm.INIT + r"""
         --userland-proxy=false --iptables=false --ip-masq=false --ip-forward=false "$@"
 ENGINE
     ln -s /bin/runb /bin/containerd-shim-runb-v1
+    # The VM's init has CAP_SETGID, including before RootlessKit starts.
+    # Verify standalone one-ID launches against the actual DAC checks.
+    for part in bin dev etc proc sys tmp; do mkdir -p "/tmp/fixed/rootfs/$part"; done
+    cp /bin/credentials /tmp/fixed/rootfs/bin/
+    touch /tmp/fixed/rootfs/permit /tmp/fixed/rootfs/deny
+    chown 123:0 /tmp/fixed/rootfs/permit
+    chown 123:123 /tmp/fixed/rootfs/deny
+    chmod 040 /tmp/fixed/rootfs/permit /tmp/fixed/rootfs/deny
+    for count in 0 2; do
+        groups='[]'
+        if [ "$count" = 2 ]; then groups='[456,456]'; fi
+        cat >/tmp/fixed/config.json <<BUNDLE
+{"ociVersion":"1.1.0","root":{"path":"rootfs","readonly":true},
+"process":{"args":["/bin/credentials","fixed-$count"],"cwd":"/",
+"user":{"uid":123,"gid":456,"additionalGids":$groups}},
+"mounts":[{"type":"proc","source":"proc","destination":"/proc","options":["ro","nosuid","nodev","noexec"]}],
+"linux":{"namespaces":[{"type":"pid"},{"type":"ipc"},{"type":"network"},{"type":"mount"},{"type":"uts"},{"type":"user"}]}}
+BUNDLE
+        runb --root=/tmp/fixed-state --network=none --ignore-cgroups \
+            --require-empty-groups run -b /tmp/fixed "groups-$count" \
+            </dev/null >/tmp/fixed-output 2>&1 || { cat /tmp/fixed-output; exit 1; }
+    done
+    echo 'Standalone mapped group checks passed'
     # Both engines import a root-owned image, including in the rootless VM.
     mkdir -p /tmp/img/bin /tmp/img/dev /tmp/img/proc /tmp/img/sys /tmp/img/etc /tmp/img/tmp
     # Include real group memberships like those in the registry images.
@@ -232,6 +255,7 @@ CHECKS = r"""
             /bin/busybox nc -w 1 10.2.0.54 53 2>&1 | /bin/busybox grep -i "permission denied"
         '
         echo 'Docker bridge, resolver, host and private route checks passed'
+        timeout 45 docker run --rm --user 123:456 local/busybox:demo /bin/credentials unix-credentials
     fi
     guest() {
         timeout 45 docker run --rm --network=none local/busybox:demo "$@"
@@ -244,6 +268,16 @@ CHECKS = r"""
         task=$(timeout 45 docker run -d --network=none local/busybox:demo /bin/busybox sleep 120)
         pid=$(docker inspect --format '{{.State.Pid}}' "$task")
         test "$(awk '/^TracerPid:/ {print $2}' /proc/"$pid"/status)" = 0
+        active=no
+        for comm in $(/bin/busybox grep -l '^rb-docker-ipc$' /proc/[0-9]*/comm 2>/dev/null); do
+            if /bin/busybox awk '
+                $1 == "Seccomp:" && $2 == "2" { filtered=1 }
+                $1 == "NoNewPrivs:" && $2 == "1" { locked=1 }
+                END { exit !(filtered && locked) }' "${comm%/*}/status"; then
+                active=yes
+            fi
+        done
+        test "$active" = yes || { echo "missing confined Docker IPC worker"; exit 1; }
         timeout 45 docker exec --user 123:456 "$task" /bin/credentials pointer-changes
         docker rm -f "$task"
         guest /bin/credentials pointer-changes
@@ -313,8 +347,11 @@ CHECKS = r"""
             /^bvisor_bridge_endpoints_total[{]/ && $NF >= 8 { adopted=1 }
             /^bvisor_bridge_queries_total[{]/ && $NF >= 72 { queries=1 }
             /^bvisor_bridge_connects_total[{]/ && $NF >= 4 { connected=1 }
-            /^bvisor_bridge_vector_reads_total[{]/ && $NF >= 1 { reads=1 }
-            /^bvisor_bridge_vector_writes_total[{]/ && $NF >= 1 { writes=1 }
+            # IPv4 alone exercises eight reads and five writes per identity.
+            # Even an IPv6-enabled namespace cannot hit these minima using
+            # only nonblocking operations.
+            /^bvisor_bridge_vector_reads_total[{]/ && $NF >= 13 { reads=1 }
+            /^bvisor_bridge_vector_writes_total[{]/ && $NF >= 9 { writes=1 }
             END { exit !(adopted && queries && connected && reads && writes) }
         ' /tmp/net-metrics || { cat /tmp/net-metrics; exit 1; }
         docker rm -f "$net_task"

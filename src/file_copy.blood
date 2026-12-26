@@ -18,6 +18,23 @@ fn copy_advance(mut window: InitMemory, tasks: Vec<Task>, r: Request, address: u
     window.output(tasks, r, address, data)
 }
 
+priv fn same_data_mount(source: Option<PrivateData>, target: Option<PrivateData>) -> bool {
+    let .Some(first) = source else { return false }
+    let .Some(last) = target else { return false }
+    match first {
+        .Upper => last is .Upper,
+        .Memory(device) => if last is .Memory(other) { device == other } else { false },
+    }
+}
+
+test "file copies require two verified memory descriptions on one mount" {
+    let upper = Option<PrivateData>.Some(.Upper)
+    let memory = Option<PrivateData>.Some(.Memory(7))
+    assert same_data_mount(upper, upper) && same_data_mount(memory, memory)
+    assert !same_data_mount(memory, .Some(.Memory(8))) && !same_data_mount(memory, upper)
+    assert !same_data_mount(upper, memory) && !same_data_mount(.None, .None)
+}
+
 // Take both references before reading user offsets. The pins name exact
 // open descriptions, not paths or descriptor numbers in the supervisor.
 // Use one bounded operation for shared offsets, seals and partial copies.
@@ -37,10 +54,9 @@ fn application_copy(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: Ini
     defer output.release()
     let source = stat_words(input.fd)?
     let dest = stat_words(output.fd)?
-    if source[0] != dest[0] || (source[3] & 0xf000) != 0x8000 || (dest[3] & 0xf000) != 0x8000 ||
-        !private_memory_file(k.filesystems, input.fd, source, fs_type(input.fd)?) ||
-        !private_memory_file(k.filesystems, output.fd, dest, fs_type(output.fd)?) ||
-        !k.vfs.file_actor(r)? { r.direct(); return }
+    let first_file = k.vfs.private_data(k.filesystems, r, input.fd, source, false)
+    let last_file = k.vfs.private_data(k.filesystems, r, output.fd, dest, true)
+    if !same_data_mount(first_file, last_file) || !k.vfs.file_actor(r)? { r.direct(); return }
     // Let the caller resolve exceptional addresses and offsets before
     // committing any operation. No guest pointer crosses the channel.
     let a = copy_offset(r, r.b) ?? { r.direct(); return }
@@ -72,21 +88,20 @@ priv fn transfer_files(worker: i32, input: i32, output: i32, a: u64, b: u64, cou
 }
 
 @derive(Copy)
-struct SendOperand { held: FileBorrow, device: u64, inode: u64, pipe: bool = false }
+struct SendOperand { held: FileBorrow, origin: Option<PrivateData>, device: u64, inode: u64, pipe: bool = false }
 
 // Received or inherited descriptions need not have a retained pin.
 // A TCP socket's final close, including a configured linger, belongs
 // on the closer. Pipe ends are released before the caller can resume.
-priv fn send_operand(mut k: Kernel, tasks: Vec<Task>, r: Request, allow_pipe: bool)
+priv fn send_operand(mut k: Kernel, tasks: Vec<Task>, r: Request, output: bool)
     -> Option<SendOperand> needs { Linux } {
     let held = k.vfs.tables.borrow(tasks, r) ?? { return .None }
     let st = stat_words(held.fd) ?? { held.release(); return .None }
     let kind = st[3] & 0xf000
-    if kind == 0x8000 && private_memory_file(k.filesystems, held.fd, st, fs_type(held.fd) ?? 0) {
-        return .Some(SendOperand { held, device: st[0], inode: st[1] })
-    }
-    if allow_pipe && kind == 0x1000 && (fs_type(held.fd) ?? 0) == 0x50495045 {
-        return .Some(SendOperand { held, device: st[0], inode: st[1], pipe: true })
+    let origin = k.vfs.private_data(k.filesystems, r, held.fd, st, output)
+    if origin.is_some() { return .Some(SendOperand { held, origin, device: st[0], inode: st[1] }) }
+    if output && r.d <= PIPE_TRANSFER.to_u64() && kind == 0x1000 && data_pipe(k.filesystems, st, fs_type(held.fd) ?? 0) {
+        return .Some(SendOperand { held, origin, device: st[0], inode: st[1], pipe: true })
     }
     if held.temporary && kind == 0xc000 && (socket_scalar(held.fd, 38) ?? 0) == 6 {
         release_tcp(k.completions, held.fd)
@@ -119,11 +134,11 @@ priv fn file_send_result(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window
     source.a = r.b
     let left = send_operand(mut k, tasks, source, false) ?? { return .None }
     defer left.held.release()
-    let right = send_operand(mut k, tasks, r, r.d <= PIPE_TRANSFER.to_u64()) ?? { return .None }
+    let right = send_operand(mut k, tasks, r, true) ?? { return .None }
     defer right.held.release()
     let input = left.held.fd
     let output = right.held.fd
-    if !right.pipe && (left.device != right.device || left.inode == right.inode ||
+    if !right.pipe && (!same_data_mount(left.origin, right.origin) || (left.device == right.device && left.inode == right.inode) ||
         !shared_charge_domain(k.group)) { return .None }
     // Retain native error precedence on append, direct I/O, invalid
     // access modes and unusual offsets. Only copy the pointer once.
@@ -183,10 +198,18 @@ fn worker_copy(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Linux } fa
         (b != COPY_CURRENT && b > 0x7fffffffffffffff) { fail std.os.Errno { code: 22 } }
     let st = stat_words(2)?
     let device = st[0]
-    if (st[3] & 0xf000) != 0x8000 || fs_type(2)? != 0x01021994 { fail std.os.Errno { code: 13 } }
-    // fstat only. The worker has no path lookup permission on slot 3.
+    let source = mount_info(2)?
+    let magic = source[0]
+    if (st[3] & 0xf000) != 0x8000 ||
+        (magic != 0x01021994 && (magic != 0x794c7630 || !upper_access(Linux.fcntl(2, 3, 0)?, false))) {
+        fail std.os.Errno { code: 13 }
+    }
+    // Slot 3 is output-only. No worker lookup or fcntl on this slot.
+    // copy_file_range checks write access on the pinned destination.
     let _ = Linux.stat_pin(5, 3, mut st)?
-    if device != st[0] || (st[3] & 0xf000) != 0x8000 || fs_type(3)? != 0x01021994 {
+    let dest = mount_info(3)?
+    let same = if magic == 0x794c7630 { source[7] != 0 && source[7] == dest[7] } else { device == st[0] }
+    if !same || (st[3] & 0xf000) != 0x8000 || dest[0] != magic {
         fail std.os.Errno { code: 13 }
     }
     let local = copy_in(data[8..24])?

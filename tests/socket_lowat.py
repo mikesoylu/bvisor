@@ -51,6 +51,20 @@ def exercise(tx, rx):
         finally:
             thread.join()
 
+        # Scalar recv has no source address. A low alias still needs
+        # the same TCP threshold as a copied message or recvfrom.
+        for threshold, flags in ((4, 0), (1, socket.MSG_WAITALL)):
+            alias.setsockopt(1, socket.SO_RCVLOWAT, threshold)
+            tx.sendall(b'12')
+            assert alias.recv(4, socket.MSG_PEEK | flags | socket.MSG_DONTWAIT) == b'12'
+            thread = delayed(tx, b'34')
+            try:
+                assert alias.recv(4, socket.MSG_PEEK | flags) == b'1234'
+            finally:
+                thread.join()
+            assert rx.recvmsg(4)[0] == b'1234'
+        alias.setsockopt(1, socket.SO_RCVLOWAT, 4)
+
         # A short request can complete below the socket polling threshold.
         # Check both a single delayed byte and the final WAITALL tail.
         thread = delayed(tx, b'!')
@@ -69,6 +83,9 @@ def exercise(tx, rx):
         alias.setsockopt(1, socket.SO_RCVTIMEO, struct.pack('ll', 0, 75000))
         tx.sendall(b'xy')
         start = time.monotonic()
+        assert alias.recv(8, socket.MSG_PEEK) == b'xy'
+        assert .04 < time.monotonic() - start < 2
+        start = time.monotonic()
         assert rx.recvmsg(8)[0] == b'xy'
         assert .04 < time.monotonic() - start < 2
         alias.setsockopt(1, socket.SO_RCVTIMEO, bytes(16))
@@ -86,16 +103,18 @@ def exercise(tx, rx):
         # Interrupt before reaching the threshold. Nothing was consumed.
         rx.setsockopt(1, socket.SO_RCVLOWAT, 4)
         tx.sendall(b'hi')
-        previous = signal.signal(signal.SIGALRM, cancel)
-        signal.setitimer(signal.ITIMER_REAL, .05)
-        try:
-            alias.recvmsg(4, 0, socket.MSG_PEEK)
-            raise AssertionError('short message returned before the alarm')
-        except InterruptedError:
-            pass
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, previous)
+        for peek in (lambda: alias.recv(4, socket.MSG_PEEK),
+                     lambda: alias.recvmsg(4, 0, socket.MSG_PEEK)):
+            previous = signal.signal(signal.SIGALRM, cancel)
+            signal.setitimer(signal.ITIMER_REAL, .05)
+            try:
+                peek()
+                raise AssertionError('short message returned before the alarm')
+            except InterruptedError:
+                pass
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                signal.signal(signal.SIGALRM, previous)
         tx.shutdown(socket.SHUT_WR)
         assert rx.recvmsg(4)[0] == b'hi'
         assert rx.recvmsg(4)[0] == b''

@@ -401,7 +401,8 @@ priv fn shm_usage(fd: i32) -> Map<u32, ShmUsage> needs { Linux } fails { std.os.
     usage
 }
 
-priv fn system_shm_info(mut d: SystemMemory, space: u64, r: Request, budget: u64, live: bool) needs { Linux } fails { std.os.Errno } {
+priv fn system_shm_info(mut d: SystemMemory, space: u64, r: Request, budget: u64, live: bool, tasks: Vec<Task>,
+    mut window: InitMemory) needs { Linux } fails { std.os.Errno } {
     let meter = d.backend(space).meter
     let usage = if live && meter >= 0 { shm_usage(meter)? } else { Map.new<u32, ShmUsage>() }
     let rss = 0u64
@@ -436,7 +437,7 @@ priv fn system_shm_info(mut d: SystemMemory, space: u64, r: Request, budget: u64
         buf.put_u64_le(24, slots)
         buf.put_u64_le(32, budget / 4096)
     }
-    d.status(r, high, buf)
+    d.status(r, high, buf, tasks, mut window)
 }
 
 priv fn shm_scope(k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapPlatform)
@@ -447,11 +448,13 @@ priv fn shm_scope(k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapP
     scope
 }
 
-fn system_shm_call(mut k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapPlatform)
+fn system_shm_call(mut k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapPlatform, tasks: Vec<Task>,
+    mut window: InitMemory)
     needs { Linux } fails { std.os.Errno } {
     if !k.shm.managed() { fail std.os.Errno { code: 1 } }
+    if k.shm.application && k.docker && k.shm.channel >= 0 { verify_docker_ipc(k, r)? }
     if k.shm.attach_notify {
-        if platform.traced() || k.system_guest || k.docker || k.queues.shared || !r.valid() {
+        if platform.traced() || k.system_guest || k.queues.shared || (k.docker && k.shm.channel < 0) || !r.valid() {
             fail std.os.Errno { code: 1 }
         }
         // Observing this task blocked again proves any earlier shmat
@@ -467,7 +470,6 @@ fn system_shm_call(mut k: Kernel, r: Request, mut d: TaskCredentials, platform: 
         return
     }
     if r.nr != 29 && r.nr != 31 { fail std.os.Errno { code: 1 } }
-    if k.shm.application && k.docker && k.shm.channel >= 0 { verify_docker_ipc(k, r)? }
     let scope = shm_scope(k, r, mut d, platform)?
     let budget = if scope.nested { resource_view(k, r.tid.to_i32())?.memory } else { k.memory }
     if k.shm.forced { collect_segments(mut k.shm, scope)? }
@@ -479,7 +481,7 @@ fn system_shm_call(mut k: Kernel, r: Request, mut d: TaskCredentials, platform: 
     if (r.a & 0x80000000) != 0 { fail std.os.Errno { code: 22 } }
     if cmd == 3 || cmd == 14 {
         if !k.shm.forced { collect_segments(mut k.shm, scope)? }
-        system_shm_info(mut k.shm, scope.id, r, budget, cmd == 14)?
+        system_shm_info(mut k.shm, scope.id, r, budget, cmd == 14, tasks, mut window)?
         return
     }
     let indexed = cmd == 13 || cmd == 15
@@ -520,7 +522,7 @@ fn system_shm_call(mut k: Kernel, r: Request, mut d: TaskCredentials, platform: 
             forget_segment(mut k.shm, i)
             fail std.os.Errno { code: 22 }
         }
-        k.shm.status(r, if indexed { seg.id } else { 0 }, data)
+        k.shm.status(r, if indexed { seg.id } else { 0 }, data, tasks, mut window)
         return
     }
     fail std.os.Errno { code: 22 }
@@ -577,7 +579,9 @@ priv fn checked_shm_attach(k: Kernel, tid: i32, id: u64, flags: u32, d: TaskCred
             if std.bytes.load_u64_le(stat, 88) == 0 { fail std.os.Errno { code: 22 } }
         }
         let shift = 6u32
-        if k.docker && !k.system_guest && d.stopped_ipc_shift(seg.scope, tid)? is .Some(known) {
+        // Only traced tasks have a verified credential cache. Sample
+        // the blocked notifying thread for every Docker attachment.
+        if k.docker && !k.system_guest && !k.shm.attach_notify && d.stopped_ipc_shift(seg.scope, tid)? is .Some(known) {
             shift = known
         } else if k.docker || k.system_guest {
             let status = guest_credential_status(tid.to_u32())
@@ -620,15 +624,17 @@ test "private applications mediate segment keys, controls and attachment" {
     assert d.managed() && d.backend(0).channel == LOCAL_SHM
 }
 
-test "only fixed standalone untraced attachments use notifications" {
+test "untraced Docker attachments require the verified IPC worker" {
     let data = std.bytes.Bytes.zeroed(64)
     data.put_u32_le(4, 0xc000003e)
     for policy in [FilterConfig { backend: .Notify }, FilterConfig { backend: .Notify, shared_ipc: true },
-        FilterConfig { backend: .Notify, docker: true }] {
+        FilterConfig { backend: .Notify, docker: true }, FilterConfig { backend: .Notify, docker: true, docker_shm: true },
+        FilterConfig { backend: .Notify, docker: true, docker_shm: true, shared_ipc: true }] {
         let filter = workload_filter(policy)
         for nr in [29u32, 30, 31] {
             data.put_u32_le(0, nr)
-            assert evaluate(filter, data)? == (if policy.shared_ipc || policy.docker { ALLOW } else { NOTIFY })
+            let native = policy.shared_ipc || (policy.docker && !policy.docker_shm)
+            assert evaluate(filter, data)? == (if native { ALLOW } else { NOTIFY })
         }
         data.put_u32_le(0, 272)
         data.put_u32_le(16, SHARE_UNDO)

@@ -986,6 +986,422 @@ if len(sys.argv) > 1:
 """
 
 
+POOL_REAPS = r"""
+import ctypes as c, errno, os, signal, sys
+lib = c.CDLL(None, use_errno=True)
+turns = int(sys.argv[1])
+rounds = int(sys.argv[2])
+
+
+def spawn(code, group=None):
+    ready, ack = os.pipe()
+    read, write = os.pipe()
+    pid = os.fork()
+    if not pid:
+        if group is not None:
+            os.setpgid(0, group)
+        os.write(ack, b"r")
+        os.read(read, 1)
+        os._exit(code)
+    assert os.read(ready, 1) == b"r"
+    for fd in (ready, ack, read):
+        os.close(fd)
+    return pid, write
+
+
+def release(entry):
+    pid, write = entry
+    os.write(write, b"x")
+    os.close(write)
+    return pid
+
+
+def empty():
+    for _ in range(rounds):
+        for target in (-1, 0):
+            assert lib.syscall(61, target, 0, os.WNOHANG, 0) == -1 and c.get_errno() == errno.ECHILD
+        for which in (os.P_ALL, os.P_PGID):
+            assert lib.syscall(247, which, 0, 0, os.WEXITED, 0) == -1 and c.get_errno() == errno.ECHILD
+
+
+for turn in range(turns):
+    first = spawn(40)
+    lead = spawn(41, 0)
+    peer = spawn(42, lead[0])
+    sibling = spawn(43)
+    last = spawn(44)
+    for target in (-1, 0, -lead[0]):
+        assert os.waitpid(target, os.WNOHANG) == (0, 0)
+    if turn == 1:
+        signal.signal(signal.SIGALRM, lambda *_: None)
+        signal.setitimer(signal.ITIMER_REAL, .06, .06)
+        try:
+            assert lib.syscall(61, -1, 0, 0, 0) == -1 and c.get_errno() == errno.EINTR
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    pid = release(peer)
+    event = os.waitid(os.P_PGID, lead[0], os.WEXITED | os.WNOWAIT)
+    assert event.si_pid == pid and event.si_status == 42
+    assert os.waitpid(-lead[0], os.WNOHANG) == (pid, 42 << 8)
+    pid = release(sibling)
+    assert os.waitpid(0, 0) == (pid, 43 << 8)
+    pid = release(lead)
+    assert os.waitpid(-1, 0) == (pid, 41 << 8)
+    new = spawn(45)
+    pid = release(new)
+    assert os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT).si_status == 45
+    assert os.waitpid(-1, os.WNOHANG) == (pid, 45 << 8)
+    pid = release(first)
+    assert os.waitpid(pid, 0) == (pid, 40 << 8)
+    # A confirmed collection can turn a pool back into a single job.
+    for _ in range(rounds):
+        assert os.waitpid(-1, os.WUNTRACED | os.WCONTINUED | os.WNOHANG) == (0, 0)
+        assert os.waitid(os.P_ALL, 0, os.WNOHANG | os.WEXITED) is None
+    pid = release(last)
+    which = os.P_ALL if turn % 2 == 0 else os.P_PGID
+    event = os.waitid(which, 0, os.WEXITED)
+    assert event.si_pid == pid and event.si_status == 44
+    empty()
+"""
+
+
+POOL_FALLBACK = POOL_REAPS.split("for turn in range(turns):")[0] + r"""
+mode = sys.argv[3]
+if mode == "ignored":
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    launch = spawn(61)
+    release(launch)
+    try:
+        os.waitpid(-1, 0)
+        raise AssertionError("SIG_IGN should have reaped the child")
+    except ChildProcessError:
+        pass
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+children = [spawn(i + 50) for i in range(turns)]
+for i in range(turns - 1, -1, -1):
+    pid = release(children[i])
+    if i > 0 and mode == "waitid":
+        event = os.waitid(os.P_ALL, 0, os.WEXITED)
+        assert event.si_pid == pid and event.si_status == 50 + i
+    else:
+        assert os.waitpid(-1, 0) == (pid, (50 + i) << 8)
+empty()
+"""
+
+
+SHELL_EVENTS = r"""
+import os, signal, sys
+rounds = int(sys.argv[1])
+continued = os.WCONTINUED
+mixed = os.WCONTINUED | os.WUNTRACED
+
+
+def launch(group):
+    ready, ack = os.pipe()
+    read, write = os.pipe()
+    pid = os.fork()
+    if not pid:
+        if group:
+            os.setpgid(0, 0)
+        signal.signal(signal.SIGCONT, lambda *_: os.write(ack, b"c"))
+        os.write(ack, b"r")
+        os.read(read, 1)
+        os._exit(31)
+    assert os.read(ready, 1) == b"r"
+    os.close(ack)
+    os.close(read)
+    return pid, ready, write
+
+
+def resume(item):
+    pid, ready, _ = item
+    os.kill(pid, signal.SIGCONT)
+    assert os.read(ready, 1) == b"c"
+
+
+def release(item):
+    pid, ready, write = item
+    os.write(write, b"x")
+    os.close(write)
+    os.close(ready)
+    return pid
+
+
+a = launch(False)
+b = launch(True)
+fd = os.pidfd_open(a[0])
+# A continuation signal alone does not produce a WCONTINUED event.
+resume(a)
+resume(b)
+targets = ((os.P_PID, a[0]), (os.P_PIDFD, fd), (os.P_ALL, 0), (os.P_PGID, b[0]))
+for _ in range(rounds):
+    for flags in (continued, mixed):
+        for target in (a[0], -1, -b[0], 0):
+            assert os.waitpid(target, flags | os.WNOHANG) == (0, 0)
+        for which, target in targets:
+            for extra in (0, os.WNOWAIT, os.WEXITED, os.WEXITED | os.WNOWAIT):
+                assert os.waitid(which, target, flags | extra | os.WNOHANG) is None
+
+pid = release(b)
+assert os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT).si_status == 31
+assert os.waitpid(-1, mixed | os.WNOHANG) == (pid, 31 << 8)
+pid = release(a)
+event = os.waitid(os.P_PGID, 0, mixed | os.WEXITED)
+assert event.si_pid == pid and event.si_status == 31
+os.close(fd)
+
+# One actual stop permanently ends the no-stop proof for this child.
+# The stop, continuation and final exit each appear exactly once.
+c = launch(False)
+pid = c[0]
+os.kill(pid, signal.SIGSTOP)
+event = os.waitid(os.P_PID, pid, os.WSTOPPED | os.WNOWAIT)
+assert event.si_code == os.CLD_STOPPED
+observed, status = os.waitpid(-1, mixed)
+assert observed == pid and os.WSTOPSIG(status) == signal.SIGSTOP
+resume(c)
+event = os.waitid(os.P_PID, pid, continued | os.WNOWAIT)
+assert event.si_code == os.CLD_CONTINUED
+observed, status = os.waitpid(-1, mixed | os.WNOHANG)
+assert observed == pid and os.WIFCONTINUED(status)
+assert os.waitpid(-1, mixed | os.WNOHANG) == (0, 0)
+release(c)
+assert os.waitpid(-1, mixed) == (pid, 31 << 8)
+"""
+
+
+EXEC_POOL = r"""
+import ctypes as c, errno, os, signal, sys, time
+lib = c.CDLL(None, use_errno=True)
+rounds = int(sys.argv[1])
+mixed = os.WUNTRACED | os.WCONTINUED
+
+
+def later(code):
+    ready, ack = os.pipe()
+    pid = os.fork()
+    if not pid:
+        # Establish the clean birth before the parent requests job events.
+        os.write(ack, b"r")
+        time.sleep(.04)
+        os.execv(sys.executable, [sys.executable, "-ISB", "-c", f"import os; os._exit({code})"])
+    os.close(ack)
+    assert os.read(ready, 1) == b"r"
+    os.close(ready)
+    return pid
+
+
+def holding(code):
+    ready, ack = os.pipe()
+    read, write = os.pipe()
+    pid = os.fork()
+    if not pid:
+        os.set_inheritable(ack, True)
+        os.set_inheritable(read, True)
+        body = f"import os; os.write({ack}, b'r'); os.read({read}, 1); os._exit({code})"
+        command = [sys.executable, "-ISB", "-c", body]
+        os.execv(sys.executable, [sys.executable, "-ISB", "-c",
+                 f"import os; os.execv({sys.executable!r}, {command!r})"])
+    os.close(ack)
+    os.close(read)
+    assert os.read(ready, 1) == b"r"
+    os.close(ready)
+    return pid, write
+
+
+pid = later(34)
+assert os.waitpid(-1, mixed) == (pid, 34 << 8)
+pid = later(35)
+assert os.waitpid(pid, 0) == (pid, 35 << 8)
+pid = later(36)
+event = os.waitid(os.P_ALL, 0, os.WEXITED | mixed)
+assert event.si_pid == pid and event.si_status == 36
+a, tx = holding(37)
+b, ty = holding(38)
+for _ in range(rounds):
+    assert os.waitpid(-1, mixed | os.WNOHANG) == (0, 0)
+    assert os.waitpid(0, os.WNOHANG) == (0, 0)
+os.write(ty, b"x")
+assert os.waitpid(-1, 0) == (b, 38 << 8)
+os.write(tx, b"x")
+assert os.waitpid(0, mixed) == (a, 37 << 8)
+for _ in range(rounds):
+    assert lib.syscall(61, -1, 0, 0, 0) == -1 and c.get_errno() == errno.ECHILD
+
+# The earlier stop survives exec in the supervisor's history. A
+# mixed exit wait must still be left to Linux without a receipt.
+pid = os.fork()
+if not pid:
+    os.kill(os.getpid(), signal.SIGSTOP)
+    os.execv(sys.executable, [sys.executable, "-ISB", "-c", "import os; os._exit(39)"])
+observed, status = os.waitpid(-1, os.WUNTRACED)
+assert observed == pid and os.WSTOPSIG(status) == signal.SIGSTOP
+os.kill(pid, signal.SIGCONT)
+assert os.waitpid(-1, os.WUNTRACED) == (pid, 39 << 8)
+"""
+
+
+EXEC_UNCERTAIN = r"""
+import os, sys, threading
+mode = sys.argv[1]
+pid = os.fork()
+if not pid:
+    if mode == "parent":
+        os._exit(40)
+    def replace():
+        os.execv(sys.executable, [sys.executable, "-ISB", "-c", "import os; os._exit(41)"])
+    if mode == "worker":
+        thread = threading.Thread(target=replace)
+        thread.start()
+        thread.join()
+    else:
+        thread = threading.Thread(target=lambda: None)
+        thread.start()
+        thread.join()
+        replace()
+    os._exit(1)
+if mode == "parent":
+    os.execv(sys.executable, [sys.executable, "-ISB", "-c",
+             f"import os; assert os.waitpid(-1, 0) == ({pid}, 40 << 8)"])
+assert os.waitpid(-1, 0) == (pid, 41 << 8)
+"""
+
+
+GROUP_POOL = r"""
+import ctypes as c, errno, os, sys, time
+rounds = int(sys.argv[1])
+lib = c.CDLL(None, use_errno=True)
+current = os.getpgrp()
+assert current > 0
+mixed = os.WNOHANG | os.WUNTRACED | os.WCONTINUED
+
+
+def launch(code, group=None):
+    ready, ack = os.pipe()
+    read, write = os.pipe()
+    pid = os.fork()
+    if not pid:
+        if group is not None:
+            os.setpgid(0, group)
+        os.write(ack, b"r")
+        action = os.read(read, 4)
+        if action != b"exit":
+            time.sleep(.08)
+            if action != b"hold":
+                os.setpgid(0, int.from_bytes(action, "little"))
+        os._exit(code)
+    for fd in (ack, read):
+        os.close(fd)
+    assert os.read(ready, 1) == b"r"
+    os.close(ready)
+    return pid, write
+
+
+def release(item, action=b"hold"):
+    os.write(item[1], action)
+    os.close(item[1])
+
+
+def absent(pid):
+    assert lib.syscall(61, -pid, 0, mixed, 0) == -1 and c.get_errno() == errno.ECHILD
+    info = (c.c_uint * 32)()
+    assert lib.syscall(247, os.P_PGID, pid, info, os.WEXITED | os.WNOHANG, 0) == -1
+    assert c.get_errno() == errno.ECHILD and not any(info)
+
+
+own = launch(44)
+lead = launch(45, 0)
+peer = launch(46, lead[0])
+other = launch(47, 0)
+for _ in range(rounds):
+    for target in (0, lead[0], other[0]):
+        assert os.waitpid(-target, mixed) == (0, 0)
+        assert os.waitid(os.P_PGID, target, mixed | os.WEXITED) is None
+    # A child PID need not also identify its process group.
+    absent(own[0])
+    absent(peer[0])
+
+os.setpgid(peer[0], current)
+release(lead)
+assert os.waitid(os.P_PGID, lead[0], os.WEXITED).si_pid == lead[0]
+absent(lead[0])
+os.setpgid(peer[0], 0)
+release(own)
+assert os.waitid(os.P_PGID, 0, os.WEXITED).si_pid == own[0]
+release(peer)
+assert os.waitid(os.P_PGID, peer[0], os.WEXITED).si_pid == peer[0]
+release(other, b"exit")
+assert os.waitpid(-1, 0) == (other[0], 47 << 8)
+
+# A second child joins the selected group during a blocking wait.
+# A zero waitid return no longer identifies the original candidate.
+lead = launch(48, 0)
+joining = launch(49)
+release(joining, lead[0].to_bytes(4, "little"))
+event = os.waitid(os.P_PGID, lead[0], os.WEXITED)
+assert event.si_pid == joining[0] and event.si_status == 49
+release(lead, b"exit")
+assert os.waitpid(lead[0], 0) == (lead[0], 48 << 8)
+"""
+
+
+FAMILY_POLL_LIFETIME = r"""
+import os, sys
+mixed = os.WNOHANG | os.WUNTRACED | os.WCONTINUED
+assert os.getpgrp() > 0
+
+
+def start(code):
+    ready, ack = os.pipe()
+    read, send = os.pipe()
+    pid = os.fork()
+    if not pid:
+        for fd in (ack, read):
+            os.set_inheritable(fd, True)
+        os.write(ack, b"r")
+        if os.read(read, 1) == b"e":
+            script = f"import os; os.write({ack}, b'e'); os.read({read}, 1); os._exit({code})"
+            os.execv(sys.executable, [sys.executable, "-ISB", "-c", script])
+        os._exit(code)
+    os.close(ack)
+    os.close(read)
+    assert os.read(ready, 1) == b"r"
+    return pid, ready, send, code
+
+
+def warm():
+    for _ in range(4):
+        assert os.waitpid(-1, mixed) == (0, 0)
+        assert os.waitid(os.P_PGID, 0, os.WEXITED | os.WNOHANG) is None
+
+
+def collect(entry):
+    pid, ready, send, code = entry
+    os.write(send, b"x")
+    assert os.waitpid(-1, mixed & ~os.WNOHANG) == (pid, code << 8)
+    os.close(ready)
+    os.close(send)
+
+
+jobs = [start(i + 30) for i in range(8)]
+for i in range(3):
+    warm()
+    pid, ready, send, _ = jobs[i]
+    os.write(send, b"e")
+    assert os.read(ready, 1) == b"e"
+    warm()
+    # Switch between the one-child and whole-job polling paths.
+    assert os.waitpid(pid, mixed) == (0, 0)
+    warm()
+    collect(jobs.pop())
+    warm()
+    jobs.append(start(50 + i))
+while jobs:
+    warm()
+    collect(jobs.pop())
+"""
+
+
 JOB_REAPS = r"""
 import ctypes as c, errno, os, time
 lib = c.CDLL(None, use_errno=True)

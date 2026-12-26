@@ -1,0 +1,200 @@
+namespace bvisor
+
+// A mapped sender can use only connected Unix sockets. The actor runs
+// in the caller's user and network namespaces, outside its PID namespace.
+// SO_PASSCRED receives the actual UID and GID and no visible sender PID.
+const UNIX_ACTOR: u32 = 2
+const UNIX_MESSAGE: u8 = 85
+const UNIX_PACKET: u64 = 5 + 65535
+
+// Wait for engine setup before choosing the shared factory's permanent
+// scope. On a network without an external interface, remove even the
+// ability to supply a destination address before the guest can run.
+fn sender_scope() -> bool needs { Linux } fails { std.os.Errno } {
+    let msg = receive_binary_fds(0, 1)?
+    if !msg.fds.is_empty() || msg.body.len() != 1 { fail std.os.Errno { code: 22 } }
+    let mode = msg.body.byte(0)
+    if mode != 1 && mode != 2 { fail std.os.Errno { code: 22 } }
+    if mode == 2 { confine_worker(.DockerUnixSetup)? }
+    context_reply(0)?
+    mode == 2
+}
+
+fn prepare_unix_sender(mut d: RouteDomain) needs { Linux } fails { std.os.Errno } {
+    let channel = d.datagrams.factory
+    if channel < 0 { return }
+    let mode = if d.udp.external { 1u8 } else { 2u8 }
+    if Linux.send(channel, [mode], 0x4000)? != 1 { fail std.os.Errno { code: 5 } }
+    let _ = descriptor_result(channel, 0)?
+    d.unix_sender.factory = channel
+    d.unix_sender.setup_inodes = d.datagrams.setup_inodes
+    d.unix_sender.label = d.datagrams.label
+}
+
+fn validate_unix_identity(data: [u8]) fails { std.os.Errno } {
+    if data.len() < NET_SOCKET_HEADER || std.bytes.load_u32_le(data, 8) != UNIX_ACTOR ||
+        std.bytes.load_u32_le(data, 4) != 0 || std.bytes.load_u32_le(data, 0) >= DOCKER_ID_COUNT ||
+        std.bytes.load_u32_le(data, 16) >= DOCKER_ID_COUNT ||
+        std.bytes.load_u32_le(data, 0) != std.bytes.load_u32_le(data, 12) {
+        fail std.os.Errno { code: 22 }
+    }
+    validate_actor_groups(std.bytes.load_u32_le(data, 20), data[NET_SOCKET_HEADER..data.len()])?
+}
+
+priv fn unix_identity(actor: FuseActor) -> std.bytes.Bytes fails { std.os.Errno } {
+    let data = std.bytes.Bytes.zeroed(NET_SOCKET_HEADER)
+    data.put_u32_le(0, actor.uid)
+    data.put_u32_le(8, UNIX_ACTOR)
+    data.put_u32_le(12, actor.uid)
+    data.put_u32_le(16, actor.gid)
+    let groups = std.bytes.Bytes.new()
+    for id in actor.groups { groups.push_u32_le(id) }
+    append_docker_groups(mut data, groups)?
+    validate_unix_identity(data)?
+    data
+}
+
+priv fn unix_pin(fd: i32, net: u64) needs { Linux } fails { std.os.Errno } {
+    let kind = socket_scalar(fd, 3)?
+    if (kind != 1 && kind != 2 && kind != 5) || socket_scalar(fd, 39)? != 1 ||
+        socket_scalar(fd, 38)? != 0 || net == 0 || network_cookie(fd)? != net {
+        fail std.os.Errno { code: 13 }
+    }
+}
+
+// Only the supervisor can choose an identity. A changed UID, GID,
+// group set or AppArmor profile can never reuse an old sender.
+fn DockerAddresses.unix_writer(mut d: DockerAddresses, r: Request, fd: i32, actor: FuseActor)
+    -> i32 needs { Linux } fails { std.os.Errno } {
+    if d.factory < 0 || d.label == 0 || !r.valid() { fail std.os.Errno { code: 1 } }
+    let profile = docker_worker_label("/proc/${r.tid}/attr/apparmor/current") ?? 0
+    if profile != d.label { fail std.os.Errno { code: 1 } }
+    unix_pin(fd, network_cookie(d.factory)?)?
+    let identity = unix_identity(actor)?
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    if d.identity.len() != identity.len() || Linux.compare(d.identity, identity, identity.len()) != 0 {
+        d.reset()
+        d.identity = identity
+    }
+    if d.channel < 0 {
+        errdefer d.reset()
+        let port = d.spawn(.DockerUnix)?
+        d.channel = port.channel
+        d.inodes = [port.local, port.peer]
+        let _ = descriptor_result(d.channel, 0)?
+    }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    d.channel
+}
+
+fn unix_message_header(data: [u8]) -> bool {
+    data.len() >= 5 && data.len() <= UNIX_PACKET && data[0] == UNIX_MESSAGE &&
+        std.bytes.load_u32_le(data, 1) == 0
+}
+
+priv fn unix_payload_output(fd: i32, data: [u8], net: u64) -> u32 needs { Linux } fails { std.os.Errno } {
+    if !unix_message_header(data) { fail std.os.Errno { code: 22 } }
+    unix_pin(fd, net)?
+    Linux.send(fd, data[5..data.len()], 0x4040)?.to_u32()
+}
+
+fn unix_payload_actor() needs { Linux } fails { std.os.Errno } {
+    confine_worker(.DockerUnix)?
+    let net = network_cookie(0)?
+    context_reply(0)?
+    while true {
+        let msg = receive_binary_fds(0, UNIX_PACKET)?
+        if msg.body.is_empty() { return }
+        if msg.fds.len() != 1 || msg.fds[0] != 1 { fail std.os.Errno { code: 22 } }
+        let result = try { unix_payload_output(1, msg.body, net)? } catch {
+            std.os.Errno { code } => (0x100000000 - code.to_u64()).to_u32(),
+        }
+        close(1)
+        if Linux.send(0, bridge_response(result), 0x4000)? != 4 { fail std.os.Errno { code: 5 } }
+    }
+}
+
+test "Docker Unix sender binds all IDs and refuses a capability or foreign mode" {
+    let actor = FuseActor { uid: 123, gid: 456, groups: [9, 11] }
+    let data = unix_identity(actor)?
+    assert data.len() == NET_SOCKET_HEADER + 8
+    assert std.bytes.load_u32_le(data, 16) == 456
+    assert std.bytes.load_u32_le(data, NET_SOCKET_HEADER + 4) == 11
+    for (at, n) in [(0u64, 0u32), (4u64, BIND_SERVICE), (8u64, 0u32), (12u64, 122u32),
+        (16u64, DOCKER_ID_COUNT), (20u64, 1u32), (NET_SOCKET_HEADER, DOCKER_ID_COUNT)] {
+        let previous = std.bytes.load_u32_le(data, at)
+        data.put_u32_le(at, n)
+        assert (try validate_unix_identity(data)).is_err()
+        data.put_u32_le(at, previous)
+    }
+    validate_unix_identity(data)?
+}
+
+test "Docker Unix actor accepts only its own connected payload format in the current network" {
+    provide { Linux } {
+        let pair = socket_pair()?
+        defer close(pair.0)
+        defer close(pair.1)
+        let packet = std.bytes.Bytes.zeroed(9)
+        packet.set(0, UNIX_MESSAGE)
+        packet.put_u32_le(5, 123)
+        let net = network_cookie(pair.0)?
+        assert unix_payload_output(pair.1, packet, net)? == 4
+        let result = [0u8, 0, 0, 0]
+        assert Linux.recv(pair.0, mut result, 0x60)? == 4
+        assert std.bytes.load_u32_le(result, 0) == 123
+        assert (try unix_payload_output(pair.1, packet, net + 1)).is_err()
+        for kind in [1i32, 2i32] {
+            let fd = Linux.socket(2, kind | CLOEXEC, 0)?
+            defer close(fd)
+            assert (try unix_payload_output(fd, packet, net)).is_err()
+        }
+        for tag in [77u8, BRIDGE_STREAM] {
+            packet.set(0, tag)
+            assert !unix_message_header(packet)
+        }
+        packet.set(0, UNIX_MESSAGE)
+        for i in 1..5 {
+            packet.set(i, 1)
+            assert !unix_message_header(packet)
+            packet.set(i, 0)
+        }
+        packet.resize(UNIX_PACKET, 0)
+        assert unix_message_header(packet)
+        packet.push_byte(0)
+        assert !unix_message_header(packet)
+    }
+}
+
+test "Docker Unix sender filters deny destinations and ancillary sends" {
+    for role in [Worker.DockerUnixSetup, Worker.DockerUnix] {
+        let filter = worker_policy(role)
+        let data = std.bytes.Bytes.zeroed(64)
+        data.put_u32_le(4, 0xc000003e)
+        data.put_u32_le(16, 1)
+        data.put_u32_le(40, 0x4040)
+        for nr in [2u32, 41, 42, 43, 45, 46, 48, 49, 50, 53, 54, 62, 257, 272, 307] {
+            data.put_u32_le(0, nr)
+            assert evaluate(filter, data)? == EPERM
+        }
+        data.put_u32_le(0, 44)
+        for size in [0u64, 65535, 65536, 0x100000000] {
+            data.put_u64_le(32, size)
+            for destination in [0u64, 1, 16, 28, 0x100000000] {
+                data.put_u64_le(56, destination)
+                assert (evaluate(filter, data)? == ALLOW) == (destination == 0 && size <= 65535)
+            }
+        }
+        data.put_u64_le(32, 1)
+        data.put_u64_le(56, 0)
+        for ptr in [1u64, 0x100000000] {
+            data.put_u64_le(48, ptr)
+            assert evaluate(filter, data)? == EPERM
+        }
+        data.put_u64_le(48, 0)
+        for flags in [0u32, 64, 0x4000, 0x4041] {
+            data.put_u32_le(40, flags)
+            assert evaluate(filter, data)? == EPERM
+        }
+    }
+}

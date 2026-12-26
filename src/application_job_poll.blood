@@ -1,0 +1,116 @@
+namespace bvisor
+
+// One set of private pidfds for repeated nonblocking waits in a
+// verified direct family. Use the first request to recognize a
+// repeated selection. Most short-lived commands need no retained
+// descriptors. The ordinary one-child slot and this set do not coexist.
+// The JobPoll owns the files. Slot values only name those handles.
+@derive(Copy)
+struct JobPin {
+    host: i32
+    generation: u64
+    fd: i32
+}
+
+struct JobPoll {
+    owner: u64 = 0
+    pins: Vec<JobPin> = []
+}
+
+fn TaskIdentities.release_job_poll(mut table: TaskIdentities) needs { Linux } {
+    if table.job_poll.owner == 0 { return }
+    for i in 0..table.job_poll.pins.len() { close(table.job_poll.pins[i].fd) }
+    table.job_poll.pins.clear()
+    table.job_poll.owner = 0
+}
+
+priv fn TaskIdentities.prepare_job_poll(mut table: TaskIdentities) -> bool needs { Linux } {
+    let owner = table.family.owner
+    if owner == 0 || table.family.children.len() < 2 || table.family.children.len() > FAMILY_LIMIT { return false }
+    if table.job_poll.owner != owner {
+        table.release_job_poll()
+        table.job_poll.owner = owner
+        return false
+    }
+    if !table.job_poll.pins.is_empty() { return true }
+    if table.child_pidfd >= 0 {
+        table.release_child_poll()
+        table.job_poll.owner = owner
+    }
+    for item in table.family.children {
+        let fd = Linux.pidfd(434, item.host.to_i64(), 0) ?? {
+            table.release_job_poll()
+            return false
+        }
+        table.job_poll.pins.push(JobPin { host: item.host, generation: item.generation, fd: fd.to_i32() })
+    }
+    true
+}
+
+// Selection, group membership and stop history are always current.
+// Reuse only the process handles. Include every child when verifying
+// an absent group. A positive poll leaves event selection to the
+// normal wait path, including in the presence of simultaneous exits.
+fn TaskIdentities.cached_job_poll(mut table: TaskIdentities, r: Request, selected: u64) -> Option<bool> needs { Linux } {
+    if !table.prepare_job_poll() { return .None }
+    let events: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let count = 0u64
+    if table.job_poll.pins.len() != table.family.children.len() || table.job_poll.pins.len() > events.len() {
+        table.release_job_poll()
+        return .None
+    }
+    let mixed = selected != 0 && stop_poll(r)
+    for i in 0..table.job_poll.pins.len() {
+        let item = table.family.children[i]
+        if table.job_poll.pins[i].host != item.host || table.job_poll.pins[i].generation != item.generation {
+            table.release_job_poll()
+            return .None
+        }
+        if selected != 0 && (selected & (1u64 << i)) == 0 { continue }
+        if mixed && !table.no_job_stop(item.host) { return .Some(false) }
+        events[count] = watch(table.job_poll.pins[i].fd)
+        count = count + 1
+    }
+    if count != 0 && (Linux.poll(mut events, count, 0) ?? -1) == 0 { return .Some(true) }
+    table.release_job_poll()
+    .Some(false)
+}
+
+test "a family poll keeps only generation-bound handles and checks the current selection" {
+    provide { Linux } {
+        let r = Request { nr: 61, fd: -1, id: 0, tid: 100, a: 0xffffffff, b: 0, c: 11 }
+        for why in 0..6 {
+            let table = family_fixture()
+            table.born(100, 102, .Process)
+            table.clean_birth(102)
+            assert table.cached_job_poll(r, 3).is_none() && table.job_poll.pins.is_empty()
+            let a = [0i32, 0]
+            let b = [0i32, 0]
+            let _ = Linux.pipe(mut a, CLOEXEC)?
+            let _ = Linux.pipe(mut b, CLOEXEC)?
+            defer close(a[1])
+            defer close(b[1])
+            table.job_poll.pins.push(JobPin { host: 101, generation: table.family.children[0].generation, fd: a[0] })
+            table.job_poll.pins.push(JobPin { host: 102, generation: table.family.children[1].generation, fd: b[0] })
+            assert table.cached_job_poll(r, 3) == .Some(true)
+            if why == 0 {
+                let _ = Linux.write(b[1], b"x")?
+                assert table.cached_job_poll(r, 1) == .Some(true)
+                assert table.cached_job_poll(r, 0) == .Some(false)
+            } else if why == 1 {
+                table.family.children[1].generation = 99
+                assert table.cached_job_poll(r, 1).is_none()
+            } else if why == 2 {
+                table.before_stop(102)
+                assert table.cached_job_poll(r, 3) == .Some(false)
+                assert table.cached_job_poll(r, 1) == .Some(true)
+                table.release_child_poll()
+            } else if why == 3 { table.forget_child_poll(101) }
+            else if why == 4 { table.forget_child_poll(100) }
+            else { table.release_job_poll() }
+            assert table.job_poll.pins.is_empty() && table.job_poll.owner == 0
+            assert (Linux.fcntl(a[0], 1, 0) ?? -1) == -1
+            assert (Linux.fcntl(b[0], 1, 0) ?? -1) == -1
+        }
+    }
+}

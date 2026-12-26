@@ -1,23 +1,36 @@
 namespace bvisor
 
-// A connected batch with one plain iovec per entry can snapshot the
+@derive(Copy)
+struct DatagramRow {
+    payload: AioSlice
+    name: u64
+    capacity: u64
+    control: u64
+    control_size: u64
+}
+
+fn DatagramRow.reply(row: DatagramRow, header: u64, flags: u32) -> RouteIO {
+    RouteIO { flags, name: row.name, capacity: row.capacity, size_ptr: header + 8,
+        control: row.control, control_size: row.control_size }
+}
+
+// A batch with one plain iovec per entry can snapshot the
 // headers, vector table and (for sendmmsg) payloads in three reads.
+// A shared explicit destination requires one additional copy.
 // A failed probe has no effects. Keep the ordinary per-message path
 // for partial tables, aliases of output fields, and complex messages.
-priv fn udp_batch_rows(r: Request, limit: u64) -> Option<Vec<AioSlice>> needs { Linux } {
+priv fn udp_batch_rows(r: Request, limit: u64) -> Option<Vec<DatagramRow>> needs { Linux } {
     if limit < 2 || limit > AIO_BATCH || r.b == 0 || r.b >= 0x8000000000000000 - limit * 64 { return .None }
     let headers = r.input(r.b, limit * 64) ?? { return .None }
     let tables = VectorTables {}
     for i in 0..limit {
         let pos = i * 64
-        if std.bytes.load_u64_le(headers, pos) != 0 || std.bytes.load_u32_le(headers, pos + 8) != 0 ||
-            std.bytes.load_u64_le(headers, pos + 24) != 1 || std.bytes.load_u64_le(headers, pos + 32) != 0 ||
-            std.bytes.load_u64_le(headers, pos + 40) != 0 { return .None }
+        if std.bytes.load_u64_le(headers, pos + 24) != 1 { return .None }
         let at = std.bytes.load_u64_le(headers, pos + 16)
         if !tables.add(at, 1) || (at < r.b + limit * 64 && at + 16 > r.b) { return .None }
     }
     let vectors = r.gather_input(tables.sources, tables.size) ?? { return .None }
-    let rows = Vec.with_capacity<AioSlice>(limit)
+    let rows = Vec.with_capacity<DatagramRow>(limit)
     let total = 0u64
     for i in 0..limit {
         let at = std.bytes.load_u64_le(vectors, tables.offsets[i])
@@ -25,30 +38,68 @@ priv fn udp_batch_rows(r: Request, limit: u64) -> Option<Vec<AioSlice>> needs { 
         let part = AioSlice { address: at, size }
         if at == 0 || size == 0 || size > 65507 - total || !tables.separate(part) ||
             (at < r.b + limit * 64 && at + size > r.b) { return .None }
-        rows.push(part)
+        let name = std.bytes.load_u64_le(headers, i * 64)
+        let capacity = std.bytes.load_u32_le(headers, i * 64 + 8).to_u64()
+        if name != 0 {
+            // IPv6 is the largest reply. Keep names disjoint from
+            // every later iovec and header, even on a short receive.
+            let span = std.num.min(capacity, 28)
+            if (r.nr == 307 && capacity != 16 && capacity != 28) || capacity > 0x7fffffff ||
+                !tables.separate(AioSlice { address: name, size: span }) ||
+                (name < r.b + limit * 64 && name + span > r.b) { return .None }
+        } else if capacity != 0 { return .None }
+        let control = std.bytes.load_u64_le(headers, i * 64 + 32)
+        let control_size = std.bytes.load_u64_le(headers, i * 64 + 40)
+        if control != 0 {
+            if r.nr != 299 || control_size > 4096 ||
+                !tables.separate(AioSlice { address: control, size: control_size }) ||
+                (control < r.b + limit * 64 && control + control_size > r.b) { return .None }
+        } else if control_size != 0 { return .None }
+        rows.push(DatagramRow { payload: part, name, capacity, control, control_size })
         total = total + size
     }
     .Some(rows)
 }
 
+// Match only one destination for the entire synchronous operation.
+// A connected send can still supply an explicit target. Different
+// addresses, partial names or a missing peer use ordinary dispatch.
+priv fn batch_destination(ep: UdpEndpoint, r: Request, rows: Vec<DatagramRow>)
+    -> Option<UdpAddress> needs { Linux } {
+    let first = rows[0]
+    for row in rows {
+        if row.name != first.name || row.capacity != first.capacity { return .None }
+    }
+    if first.name == 0 {
+        if !ep.connected { return .None }
+        return .Some(ep.peer)
+    }
+    let name = r.input(first.name, first.capacity) ?? { return .None }
+    let dst = udp_named_target(ep, name) ?? { return .None }
+    .Some(dst)
+}
+
 fn UdpDomain.send_local_batch(mut d: UdpDomain, index: u64, r: Request, limit: u64, access: InlineAccess)
-    -> Option<u64> needs { Linux, std.sys.Clock } fails { std.os.Errno } {
-    let dst = d.endpoints[index].peer
-    if (r.d & 0xffffbebf) != 0 || !dst.loopback() || dst.broadcast() || !d.clients.is_empty() ||
-        !d.endpoints[index].connected || d.endpoints[index].echo || d.endpoints[index].error != 0 ||
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    if (r.d & 0xffffbebf) != 0 || !d.clients.is_empty() ||
+        d.endpoints[index].echo || d.endpoints[index].error != 0 ||
         (d.endpoints[index].closed & 2) != 0 || d.endpoints[index].local.port == 0 ||
         d.endpoints[index].segment != 0 || d.endpoints[index].cork || !d.endpoints[index].corked.is_empty() {
         return .None
     }
-    let fields = udp_sender(d.endpoints[index], r, RouteIO { flags: 0 }, dst)?
-    if d.unicast_receiver(fields.source, dst).is_none() { return .None }
     let rows = udp_batch_rows(r, limit) ?? { return .None }
+    let dst = batch_destination(d.endpoints[index], r, rows) ?? { return .None }
+    if !dst.loopback() || dst.broadcast() { return .None }
+    let fields = udp_sender(d.endpoints[index], r, RouteIO { flags: 0 }, dst)?
+    // The endpoint table cannot change during synchronous dispatch.
+    // Match a unicast receiver once, including SO_REUSEPORT selection.
+    let receiver = d.unicast_receiver(fields.source, dst) ?? { return .None }
     let inputs = Vec.with_capacity<u64>(limit * 2)
     let size = 0u64
     for row in rows {
-        inputs.push(row.address)
-        inputs.push(row.size)
-        size = size + row.size
+        inputs.push(row.payload.address)
+        inputs.push(row.payload.size)
+        size = size + row.payload.size
     }
     let bytes = r.gather_input(inputs, size) ?? { return .None }
     let offset = 0u64
@@ -57,13 +108,14 @@ fn UdpDomain.send_local_batch(mut d: UdpDomain, index: u64, r: Request, limit: u
     for i in 0..limit {
         try {
             let entry = mmsg_entry(r, i)?
-            let n = rows[i].size
+            let n = rows[i].payload.size
             let payload = std.bytes.Bytes.with_capacity(n)
             payload.push_bytes(bytes.view_range(offset, offset+n))
             offset = offset + n
             if !r.valid() { fail std.os.Errno { code: 2 } }
-            d.transmit_udp(index, UdpPacket { src: fields.source, dst, class: fields.class,
-                hops: fields.hops, payload })?
+            d.account_datagram(dst, n)
+            d.endpoints[receiver].enqueue(UdpPacket { src: fields.source, dst, class: fields.class,
+                hops: fields.hops, payload }, false)
             route_length(mut pins, entry, n)?
         } catch {
             std.os.Errno { code } => {
@@ -75,15 +127,21 @@ fn UdpDomain.send_local_batch(mut d: UdpDomain, index: u64, r: Request, limit: u
     .Some(limit)
 }
 
-// Only enter once the entire requested count is already in the
-// queue. Never keep a batch snapshot across a signal, timer or wait.
-// Per-entry writes and faults keep their usual order.
-fn UdpEndpoint.receive_batch(mut ep: UdpEndpoint, r: Request, fd: i32, limit: u64, access: InlineAccess)
+// Never keep a batch snapshot across a signal, timer or wait.
+// MSG_WAITFORONE makes all entries after the first nonblocking.
+// Validate even the next header before returning a queued prefix so
+// that a malformed trailing iovec keeps its ordinary SO_ERROR result.
+fn UdpEndpoint.receive_batch(mut ep: UdpEndpoint, r: Request, fd: i32, requested: u64, access: InlineAccess)
     -> bool needs { Linux } fails { std.os.Errno } {
-    if r.e != 0 || (r.d & 0x80002003) != 0 || ep.error != 0 || ep.echo || ep.queue.len() < limit {
+    if r.e != 0 || (r.d & 0x80002003) != 0 || ep.error != 0 || ep.echo || requested > AIO_BATCH {
         return false
     }
-    let rows = udp_batch_rows(r, limit) ?? { return false }
+    let limit = std.num.min(requested, ep.queue.len())
+    if limit < 2 { return false }
+    if limit < requested && ((ep.closed & 1) != 0 ||
+        ((r.d & 0x10040) == 0 && (Linux.fcntl(fd, 3, 0)? & 0x800) == 0)) { return false }
+    let rows = udp_batch_rows(r, requested) ?? { return false }
+    while rows.len() > limit { let _ = rows.pop() ?? { return false } }
     let pins = SubmissionPins { access }
     defer release_pins(pins)
     if ep.scatter_batch(mut pins, r, rows)? is .Some(done) {
@@ -94,7 +152,8 @@ fn UdpEndpoint.receive_batch(mut ep: UdpEndpoint, r: Request, fd: i32, limit: u6
     for i in 0..limit {
         try {
             let entry = mmsg_entry(r, i)?
-            let io = RouteIO { buffers: [rows[i]], flags: entry.c.to_u32() }
+            let io = rows[i].reply(entry.b, entry.c.to_u32())
+            io.buffers.push(rows[i].payload)
             let n = udp_take(mut pins, mut ep, io, entry)?
             route_length(mut pins, entry, n)?
         } catch {

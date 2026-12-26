@@ -9,6 +9,7 @@ struct QueueImage {
     mode: u32
     length: u64
     size: u64
+    pending: Vec<QueuePayload> = []
 }
 
 struct QueueIndex {
@@ -34,6 +35,7 @@ fn validate_mqueue_file(f: FileImage) fails { Error } {
 
 fn validate_mqueues(task: TaskImage) fails { Error } {
     ensure(task.mqueues.len() <= IMAGE_FILES, "too many POSIX queues")?
+    validate_queue_payloads(task.mqueues)?
     let live = Set.new<u64>()
     let creators = Set.new<u64>()
     for f in task.entries {
@@ -74,20 +76,21 @@ fn check_mqueue_limits(values: Map<str, str>, queues: Vec<QueueImage>) fails { E
 
 // mq_getsetattr with a null new-attributes pointer is read-only. Even
 // a zero-length message increments mq_curmsgs. Do not drain a queue.
-fn inspect_mqueue(fd: i32, st: [u64], name: str, removed: bool) -> QueueImage
+fn inspect_mqueue(fd: i32, st: [u64], name: str, removed: bool, contents: QueueStore) -> QueueImage
     needs { Linux } fails { Error, std.os.Errno } {
     ensure(fs_type(fd)? == MQUEUE_FS && (st[3] & 0xfe00) == 0x8000 &&
         (st[3] >> 32) == Linux.uid().to_u64() && (st[4] & 0xffffffff) == Linux.gid().to_u64() &&
         st[2] == (if removed { 0 } else { 1 }), "unexpected POSIX queue identity")?
     let data: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
     let _ = Linux.mq_info(245, fd.to_i64(), 0, mut data)?
-    ensure(data[3] == 0, "cannot checkpoint a POSIX queue with pending messages")?
-    QueueImage { name: name.clone(), removed, mode: (st[3] & 511).to_u32(), length: data[1], size: data[2] }
+    let pending = contents.snapshot(st[0], st[1], data[3])?
+    QueueImage { name: name.clone(), removed, mode: (st[3] & 511).to_u32(), length: data[1], size: data[2], pending }
 }
 
 // Named queues persist without open descriptions. The detached
 // mount is pinned before the supervisor drops mount authority.
-fn capture_mqueues(root: i32, mut queues: Vec<QueueImage>) -> QueueIndex needs { Linux } fails { Error, std.os.Errno } {
+fn capture_mqueues(root: i32, mut queues: Vec<QueueImage>, contents: QueueStore)
+    -> QueueIndex needs { Linux } fails { Error, std.os.Errno } {
     ensure(root != -2, "cannot inspect POSIX queues")?
     if root < 0 { return QueueIndex {} }
     let index = QueueIndex { device: stat_words(root)?[0] }
@@ -102,14 +105,14 @@ fn capture_mqueues(root: i32, mut queues: Vec<QueueImage>) -> QueueIndex needs {
         defer close(fd)
         let st = stat_words(fd)?
         ensure(st[0] == index.device && !index.ids.contains(st[1]), "duplicate POSIX queue identity")?
-        queues.push(inspect_mqueue(fd, st, slot.name, false)?)
+        queues.push(inspect_mqueue(fd, st, slot.name, false, contents)?)
         index.ids.insert(st[1], queues.len())
     }
     index
 }
 
 fn capture_mqueue_file(mut f: FileImage, mut queues: Vec<QueueImage>, mut index: QueueIndex, owner: Task,
-    st: [u64], slot: i32)
+    st: [u64], slot: i32, contents: QueueStore)
     needs { Linux } fails { Error, std.os.Errno } {
     // A fork union can reassign an image number. Inspect the original
     // slot, before remapping, and never infer a per-slot CLOEXEC bit
@@ -130,7 +133,7 @@ fn capture_mqueue_file(mut f: FileImage, mut queues: Vec<QueueImage>, mut index:
         while start > 0 && f.path.byte(start - 1) != 47 { start = start - 1 }
         let name = f.path[start..end].clone()
         ensure(queue_name(name), "invalid unlinked POSIX queue name")?
-        queues.push(inspect_mqueue(fd, actual, name, true)?)
+        queues.push(inspect_mqueue(fd, actual, name, true, contents)?)
         index.ids.insert(st[1], queues.len())
     }
     f.kind = "mqueue"
@@ -172,6 +175,16 @@ fn restore_mqueues(task: TaskImage) needs { Linux } fails { Error, std.os.Errno 
                 let pin = slots.duplicate(opened)?
                 close(opened)
                 defer close(pin)
+                if !q.pending.is_empty() {
+                    // Creation with access mode 3 has metadata rights
+                    // only. Reopen privately before installing final
+                    // permissions, then discard the temporary handle.
+                    let sender = if (flags & 3) == 3 {
+                        Linux.mq_open(240, name, 2049, 0, attr)?.to_i32()
+                    } else { pin }
+                    defer { if sender != pin { close(sender) } }
+                    replay_queue_payloads(sender, q.pending)?
+                }
                 for f in task.entries {
                     if f.kind != "mqueue" || f.inode != i + 1 || f.alias >= 0 { continue }
                     let fd = if (f.flags & 3) == 3 { pin } else {

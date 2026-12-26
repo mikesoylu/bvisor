@@ -1,0 +1,136 @@
+namespace bvisor
+
+// This mask describes the eligible direct children at the stopped
+// parent's wait, never the order of events. A mixed history, an
+// uncommitted group operation or an unverified job keeps Linux in
+// charge of membership. A zombie needs separate waitability checks.
+fn TaskIdentities.family_selection(table: TaskIdentities, r: Request) -> Option<u64> {
+    let tid = r.tid.to_i32()
+    if tid != table.family.parent || table.family.children.is_empty() || table.family.children.len() > FAMILY_LIMIT {
+        return .None
+    }
+    let caller = table.births.lookup(tid) ?? { return .None }
+    if caller.serial != table.family.owner || caller.group != caller.serial { return .None }
+    let group = table.groups.lookup(caller.group) ?? { return .None }
+    if group.threaded || group.users != 1 { return .None }
+    let flags = if r.nr == 61 { r.c } else { r.d }
+    if !matches_wait(.Process, flags) { return .None }
+    let target = 0u64
+    if wait_job(r) is .Some(number) {
+        target = if number == 0 {
+            let own = table.membership(tid) ?? { return .None }
+            own.pgid
+        } else { number.to_u64() }
+        if target == 0 { return .None }
+    }
+    let selected = 0u64
+    for i in 0..table.family.children.len() {
+        let item = table.family.children[i]
+        let task = table.births.lookup(item.host) ?? { return .None }
+        if task.serial != item.generation || task.creator != caller.serial || task.creator_tid != tid ||
+            !(task.wait_class is .Process) { return .None }
+        if target != 0 {
+            let job = table.membership(item.host) ?? { return .None }
+            if job.pgid == 0 { return .None }
+            if job.pgid != target { continue }
+        }
+        selected = selected | (1u64 << i)
+    }
+    .Some(selected)
+}
+
+// The only possible virtual results here are an empty poll or an
+// ineligible group. A real event still follows Linux child-list order.
+// Require every recorded child to remain live before reporting ECHILD.
+// The cache keeps only a verified family’s process handles.
+priv fn selected_poll(mut table: TaskIdentities, r: Request, selected: u64) -> bool
+    needs { Linux } fails { std.os.Errno } {
+    if selected != 0 {
+        let flags = if r.nr == 61 { r.c } else { r.d }
+        if (flags & 1) == 0 || (!exit_poll(r) && !stop_poll(r)) { return false }
+    }
+    if table.cached_job_poll(r, selected) is .Some(live) {
+        if !live { return false }
+        if selected == 0 { fail std.os.Errno { code: 10 } }
+        return true
+    }
+    for i in 0..table.family.children.len() {
+        let host = table.family.children[i].host
+        if selected == 0 {
+            let fd = Linux.pidfd(434, host.to_i64(), 0) ?? { return false }
+            let live = live_child(fd.to_i32())
+            close(fd.to_i32())
+            if !live { return false }
+        } else if (selected & (1u64 << i)) != 0 {
+            if !wait_running(table, r, host, -1)? { return false }
+        }
+    }
+    if selected == 0 { fail std.os.Errno { code: 10 } }
+    true
+}
+
+// A blocking P_PGID waitid can have a single possible recipient
+// while other children run outside the job. A committed or pending
+// group change before return invalidates the receipt.
+fn TaskIdentities.selected_wait(mut table: TaskIdentities, r: Request, selected: u64) -> bool {
+    if r.nr != 247 || (r.a & 0xffffffff) != 2 || !collecting_exit(r) || !table.jobs.pending.is_empty() { return false }
+    if selected == 0 || (selected & (selected - 1)) != 0 { return false }
+    for i in 0..table.family.children.len() {
+        if selected == (1u64 << i) {
+            let host = table.family.children[i].host
+            table.watch_reap(r, 0, host)
+            return table.reaping(r.tid.to_i32()) == 247
+        }
+    }
+    false
+}
+
+test "family selectors require every live generation and an authoritative job" {
+    let table = family_fixture()
+    table.born(100, 102, .Process)
+    let first = TaskJob { pgid: 1, sid: 1 }
+    let second = TaskJob { pgid: 2, sid: 1 }
+    let r = Request { fd: -1, id: 0, tid: 100, nr: 61, a: 0xffffffff, b: 0, c: 1 }
+    assert table.family_selection(r) == .Some(3)
+    r.a = 0
+    assert table.family_selection(r).is_none()
+    table.remember_job(100, first)
+    table.remember_job(101, first)
+    table.remember_job(102, second)
+    assert table.family_selection(r) == .Some(1)
+    r.a = 0xfffffffe
+    assert table.family_selection(r) == .Some(2)
+    r.a = 0xfffffffd
+    assert table.family_selection(r) == .Some(0)
+    table.begin_job(102, 102, .Some(first), 0)
+    assert table.family_selection(r).is_none()
+    table.finish_job(102, 0)
+    r.a = 0
+    assert table.family_selection(r) == .Some(3)
+    table.record_exit(101, 0)
+    table.forget(101)
+    assert table.family_selection(r).is_none()
+}
+
+test "only one eligible process and an unchanged group can complete a selected waitid" {
+    let r = Request { fd: -1, id: 0, tid: 100, nr: 247, a: 2, b: 2, c: 0, d: 4 }
+    for event in 0..5 {
+        let table = family_fixture()
+        table.born(100, 102, .Process)
+        table.remember_job(101, TaskJob { pgid: 1, sid: 1 })
+        table.remember_job(102, TaskJob { pgid: 2, sid: 1 })
+        let mask = table.family_selection(r) ?? { assert false; return }
+        assert mask == 2 && !table.selected_wait(r, 0) && !table.selected_wait(r, 3)
+        assert table.selected_wait(r, mask)
+        if event == 1 || event == 2 {
+            table.begin_job(101, 101, .Some(TaskJob { pgid: 2, sid: 1 }), 0)
+            if event == 2 { table.finish_job(101, 0) }
+        }
+        if event == 3 { table.born(102, 103, .Process) }
+        let tid = if event == 4 { 101i32 } else { 102i32 }
+        table.record_exit(tid, 0)
+        table.forget(tid)
+        assert table.finish_reap(100, 0) == (event == 0)
+        assert table.exits.contains(tid) == (event != 0)
+    }
+}

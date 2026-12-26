@@ -1,0 +1,83 @@
+namespace bvisor
+
+// Blood owns these packet bytes. A scatter may copy the whole receive
+// into the notifying leader, including source, control and status. No
+// guest pointer survives the call. Page-spanning vectors and other tasks
+// keep the checked per-output path in exactly the same order.
+fn DatagramOutput.owned(out: DatagramOutput, mut pins: SubmissionPins, r: Request, bytes: [u8])
+    needs { Linux } fails { std.os.Errno } {
+    if bytes.len() < out.payload || out.payload > AIO_TRANSFER { fail std.os.Errno { code: 5 } }
+    if pins.access.use_vm && out.targets.len() > 1 && out.metadata.len() <= DATAGRAM_DATA &&
+        out.payload + out.metadata.len() <= AIO_TRANSFER {
+        let scratch = datagram_scratch(out.payload)?
+        defer Linux.free(scratch.base)
+        if out.payload > 0 { let _ = Linux.put(scratch.base + DATAGRAM_DATA, bytes[0..out.payload]) }
+        if out.scatter(mut pins, r, scratch)? { return }
+    }
+    let offset = 0u64
+    for part in out.targets {
+        if offset < out.payload {
+            if part.size > out.payload - offset { fail std.os.Errno { code: 5 } }
+            socket_output(mut pins, r, part.address, bytes[offset..offset + part.size])?
+        } else {
+            let i = offset - out.payload
+            socket_output(mut pins, r, part.address, out.metadata.view_range(i, i + part.size))?
+        }
+        offset = offset + part.size
+    }
+}
+
+priv fn stage_udp_reply(mut out: DatagramOutput, r: Request, io: RouteIO, ep: UdpEndpoint,
+    packet: UdpPacket, count: u64) fails { std.os.Errno } {
+    for part in io.buffers {
+        if out.payload == count { break }
+        out.packet(part.address, std.num.min(part.size, count - out.payload))
+    }
+    if io.name != 0 {
+        if io.capacity > 0x7fffffff { fail std.os.Errno { code: 22 } }
+        let address = if (io.flags & 0x2000) != 0 { packet.dst } else { packet.src }
+        let raw = address.sockaddr(ep.family)
+        out.record(io.name, raw.view_range(0, std.num.min(io.capacity, raw.len())))
+        let length = std.bytes.Bytes.new()
+        length.push_u32_le(raw.len().to_u32())
+        out.record(io.size_ptr, length)
+    }
+    if r.nr == 47 { udp_metadata(mut out, r.b, io, ep, packet, packet.payload.len() > count)? }
+}
+
+fn udp_reply(mut pins: SubmissionPins, r: Request, io: RouteIO, ep: UdpEndpoint,
+    packet: UdpPacket, count: u64) needs { Linux } fails { std.os.Errno } {
+    if r.nr != 47 && io.name == 0 && io.buffers.len() == 1 {
+        socket_output(mut pins, r, io.buffers[0].address, packet.payload.view_range(0, count))?
+        return
+    }
+    let out = DatagramOutput {}
+    // A later invalid control or address cannot roll back successful
+    // writes to earlier vectors. A payload fault still takes precedence.
+    let error = try { stage_udp_reply(mut out, r, io, ep, packet, count)?; 0i32 } catch {
+        std.os.Errno { code } => code,
+    }
+    out.owned(mut pins, r, packet.payload)?
+    if error != 0 { fail std.os.Errno { code: error } }
+}
+
+test "a queued UDP message lays out payload and metadata without touching padding" {
+    let out = DatagramOutput {}
+    let dst = UdpAddress { low: UDP_MAPPED | 0x7f000001, port: 9999 }
+    let ep = UdpEndpoint { cookie: 1, family: 2, inode: 1, uid: 3, writer: -1, local: dst }
+    ep.options.insert(12, 1)
+    let p = UdpPacket { src: dst, dst, class: 0, hops: 64, payload: std.bytes.Bytes.zeroed(16) }
+    let r = Request { tid: 1, fd: -1, id: 1, nr: 47, a: 3, b: 0x8000, c: 0 }
+    let io = RouteIO { name: 0x2000, capacity: 6, size_ptr: 0x8008, control: 0x3000, control_size: 64,
+        buffers: [AioSlice { address: 0x1000, size: 4 }, AioSlice { address: 0x1100, size: 6 }], flags: 0 }
+    stage_udp_reply(mut out, r, io, ep, p, 10)?
+    assert out.payload == 10 && out.targets.len() == 6
+    assert out.targets[2].address == 0x2000 && out.targets[2].size == 6
+    assert out.targets[3].address == 0x8008 && out.targets[3].size == 4
+    assert out.targets[4].address == 0x3000 && out.targets[4].size == 20
+    assert out.targets[5].address == 0x8028 && out.targets[5].size == 12
+    assert std.bytes.load_u32_le(out.metadata, 6) == 16
+    assert std.bytes.load_u32_le(out.metadata, 26) == 64
+    assert std.bytes.load_u64_le(out.metadata, 30) == 24
+    assert std.bytes.load_u32_le(out.metadata, 38) == 32
+}

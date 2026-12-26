@@ -6,13 +6,13 @@ namespace bvisor
 priv fn bridge_vector_kind(r: Request, protocol: u32, flags: i32) -> bool {
     if r.c < 2 || r.c > 64 || (flags & O_PATH) != 0 { return false }
     if r.nr == 19 { return protocol == 6 || protocol == 17 }
-    r.nr == 20 && protocol == 17 && (flags & 0x800) != 0
+    r.nr == 20 && protocol == 17
 }
 
 // The UDP actor rechecks the carrier and all credentials on every
 // operation. No guest header, address or control crosses this channel.
-priv fn write_bridge_vector(mut d: RouteDomain, fd: i32, r: Request, t: AioTransfer)
-    -> u64 needs { Linux } fails { std.os.Errno } {
+priv fn write_bridge_vector(mut d: RouteDomain, fd: i32, r: Request, t: AioTransfer, flags: i32)
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
     let (channel, family) = d.datagrams.ip_writer(r, fd, 17, mut d.bridge.descriptions)?
     let writer = MessageWriter { completion: -1, datagram: channel, family }
     defer { if writer.failed { d.datagrams.reset() } }
@@ -21,14 +21,26 @@ priv fn write_bridge_vector(mut d: RouteDomain, fd: i32, r: Request, t: AioTrans
     packet.push_bytes(ip_payload(r, t.buffers, 65535, false)?)
     if !r.valid() { fail std.os.Errno { code: 2 } }
     let code = writer.exchange(packet, [fd])?.to_u64()
+    // An explicit EAGAIN from the pinned UDP socket means no packet
+    // was sent. A channel error or a short result must never retry.
+    if code == 0xfffffff5 && (flags & 0x800) == 0 { return .None }
     if code >= 0xfffff001 { fail std.os.Errno { code: (0x100000000 - code).to_i32() } }
     if code != t.size { fail std.os.Errno { code: 5 } }
     d.bridge.descriptions.vector_writes = d.bridge.descriptions.vector_writes + 1
-    code
+    .Some(code)
+}
+
+// A blocking call must already be ready on this open description.
+// Leave timeout, signal and restart handling in the original task if
+// the queue is empty, below SO_RCVLOWAT or under backpressure.
+priv fn bridge_vector_ready(fd: i32, nr: u32) -> bool needs { Linux } fails { std.os.Errno } {
+    let interest = if nr == 20 { 4u64 } else { 1u64 }
+    let row = [fd.to_u64() | (interest << 32)]
+    Linux.poll(mut row, 1, 0)? == 1 && (row[0] >> 48) == interest
 }
 
 // Called with a temporary file-table pin. The caller has checked that
-// the receiver is alone in its address space. Validate all destinations
+// a receiver is alone in its address space. Validate all destinations
 // before consuming bytes. Neither a pin nor a user pointer survives.
 fn bridge_vector(mut d: RouteDomain, fd: i32, protocol: u32, r: Request, request: FileOperation,
     tasks: Vec<Task>, mut window: InitMemory) -> Option<u64> needs { Linux } fails { std.os.Errno } {
@@ -36,18 +48,13 @@ fn bridge_vector(mut d: RouteDomain, fd: i32, protocol: u32, r: Request, request
     if !bridge_vector_kind(r, protocol, flags) { return .None }
     let t = aio_transfer(r, request) ?? { return .None }
     if t.size == 0 { return .None }
+    let blocking = (flags & 0x800) == 0
+    if blocking && !bridge_vector_ready(fd, r.nr)? { return .None }
     if t.write {
         if d.datagrams.factory < 0 || t.size > 65535 { return .None }
-        return .Some(write_bridge_vector(mut d, fd, r, t)?)
+        return write_bridge_vector(mut d, fd, r, t, flags)?
     }
     let _ = d.bridge.descriptions.endpoint(fd, protocol, d.bridge.factory)?
-    let blocking = (flags & 0x800) == 0
-    if blocking {
-        // An empty queue or a short TCP prefix below SO_RCVLOWAT
-        // needs the caller's own timeout, signals and restart handling.
-        let row = [watch(fd)]
-        if Linux.poll(mut row, 1, 0)? != 1 || (row[0] >> 48) != 1 { return .None }
-    }
     let pins = SubmissionPins { access: output_access(tasks, r) }
     defer release_pins(pins)
     if !sequential_outputs(r, t, mut pins, mut window, tasks[0].notify == r.fd) { return .None }
@@ -65,7 +72,7 @@ fn bridge_vector(mut d: RouteDomain, fd: i32, protocol: u32, r: Request, request
     .Some(amount)
 }
 
-test "Docker IP vectors admit ready reads and leave blocking writes in the caller" {
+test "Docker IP vectors admit UDP writes and reads but keep stream writes in the caller" {
     let r = Request { fd: 0, id: 1, tid: 1, nr: 19, a: 3, b: 0, c: 2 }
     for nr in [0u32, 1, 19, 20, 295, 296] {
         r.nr = nr
@@ -74,7 +81,7 @@ test "Docker IP vectors admit ready reads and leave blocking writes in the calle
             let vector = count >= 2 && count <= 64
             assert bridge_vector_kind(r, 17, 0x800) == (vector && (nr == 19 || nr == 20))
             assert bridge_vector_kind(r, 6, 0x800) == (vector && nr == 19)
-            assert bridge_vector_kind(r, 17, 0) == (vector && nr == 19)
+            assert bridge_vector_kind(r, 17, 0) == (vector && (nr == 19 || nr == 20))
             assert bridge_vector_kind(r, 6, 0) == (vector && nr == 19)
             assert !bridge_vector_kind(r, 0, 0x800)
             assert !bridge_vector_kind(r, 17, O_PATH | 0x800)

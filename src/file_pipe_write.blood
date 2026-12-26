@@ -1,0 +1,87 @@
+namespace bvisor
+
+// PIPE_BUF on Linux. One nonblocking write of at most this size
+// preserves atomicity between writers, including packet-mode pipes.
+// Never change O_NONBLOCK on a file shared with the application.
+const PIPE_ATOMIC: u64 = 4096
+
+fn pipe_write(mut k: Kernel, r: Request, fd: i32, op: FileOperation)
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    if !op.current || (r.nr == 328 && r.flags6 != 0) || (fs_type(fd) ?? 0) != 0x50495045 ||
+        !shared_charge_domain(k.group) { return .None }
+    let t = synchronous_transfer(r, op, false) ?? { return .None }
+    if !t.write || t.size == 0 || t.size > PIPE_ATOMIC || !k.vfs.file_actor(r)? { return .None }
+    let payload = file_write_snapshot(r, t) ?? { return .None }
+    defer Linux.free(payload)
+    let packet = std.bytes.Bytes.zeroed(4 + t.size)
+    packet.put_u32_le(0, 328)
+    let _ = Linux.get(mut packet.slice_mut(4, 4 + t.size), payload, t.size)
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let reply = file_reply(k.vfs.worker, fd, packet, 4, true)?
+    let size = std.bytes.load_u32_le(reply, 4)
+    if size == PIPE_RETRY { return .None }
+    if size.to_u64() > t.size { fail std.os.Errno { code: 5 } }
+    k.vfs.pipe_writes = k.vfs.pipe_writes + 1
+    k.vfs.descriptors = k.vfs.descriptors + 1
+    .Some(size.to_u64())
+}
+
+// Only a tagged no-progress result can defer to the caller. This
+// keeps blocking, interruptions and SIGPIPE delivery in that thread.
+// A short result or a lost worker reply must never repeat the write.
+fn worker_pipe_write(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    if data.len() <= 4 || data.len() > 4 + PIPE_ATOMIC || pins.len() != 1 || pins[0] != 2 ||
+        std.bytes.load_u32_le(data, 0) != 328 { fail std.os.Errno { code: 22 } }
+    if (stat_words(2)?[3] & 0xf000) != 0x1000 || fs_type(2)? != 0x50495045 {
+        fail std.os.Errno { code: 13 }
+    }
+    let payload = copy_in(data[4..data.len()])?
+    defer Linux.free(payload)
+    let reply = std.bytes.Bytes.zeroed(8)
+    let n = try {
+        Linux.write_vector(328, 2, [payload, data.len() - 4], 1, -1, 0, FILE_NOWAIT.to_i64())?.to_u32()
+    } catch {
+        std.os.Errno { code: 11 } | std.os.Errno { code: 32 } | std.os.Errno { code: 95 } => PIPE_RETRY,
+        _ => ?,
+    }
+    reply.put_u32_le(4, n)
+    reply
+}
+
+fn pipe_write_filter(mut b: std.bytes.Bytes) {
+    let block = std.bytes.Bytes.new()
+    require_scalar(mut block, 16, 2)
+    require_scalar(mut block, 20, 0)
+    require_scalar(mut block, 32, 1)
+    require_scalar(mut block, 36, 0)
+    require_scalar(mut block, 40, 0xffffffff)
+    require_scalar(mut block, 44, 0xffffffff)
+    require_scalar(mut block, 48, 0)
+    require_scalar(mut block, 52, 0)
+    require_scalar(mut block, 56, FILE_NOWAIT)
+    require_scalar(mut block, 60, 0)
+    ret(mut block, ALLOW)
+    guarded(mut b, 328, block)
+}
+
+test "atomic pipe writes require a single local vector at the current offset and NOWAIT" {
+    for role in [Worker.FileChanges, Worker.DockerFileSetup, Worker.DockerFileAccess] {
+        let policy = worker_policy(role)
+        let data = std.bytes.Bytes.zeroed(64)
+        data.put_u32_le(4, 0xc000003e)
+        data.put_u32_le(0, 328)
+        data.put_u64_le(16, 2)
+        data.put_u64_le(32, 1)
+        data.put_u64_le(40, COPY_CURRENT)
+        data.put_u32_le(56, FILE_NOWAIT)
+        assert evaluate(policy, data)? == ALLOW
+        for at in [16u64, 32, 40, 48, 56] {
+            let saved = std.bytes.load_u64_le(data, at)
+            for value in [0u64, 1, 2, 3, 8, 0xffffffff, 0x100000000, COPY_CURRENT] {
+                data.put_u64_le(at, value)
+                assert (evaluate(policy, data)? == ALLOW) == (value == saved)
+            }
+            data.put_u64_le(at, saved)
+        }
+    }
+}

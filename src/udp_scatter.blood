@@ -1,9 +1,8 @@
 namespace bvisor
 
-// Direct-child recvmmsg can commit a run of plain packets with a
-// single checked scatter. Stage only the exact payload bytes, the
-// 12-byte controllen/flags result and the separate 4-byte msg_len.
-// The four padding bytes between them belong to the caller.
+// A direct-child recvmmsg can commit queued packets in one checked
+// scatter. Include only the returned payload, address, controls, and
+// exact lengths and flags. Padding belongs to the caller.
 priv struct UdpScatter {
     remote: Vec<u64> = []
     data: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -13,6 +12,7 @@ priv struct UdpScatter {
 priv fn UdpScatter.target(mut out: UdpScatter, mut pins: SubmissionPins, r: Request,
     address: u64, size: u64) -> bool needs { Linux } {
     if size == 0 { return true }
+    if out.remote.len() >= 2048 { return false }
     if size > 4096 - (address & 4095) {
         let maps = pins.output_maps(r) ?? { return false }
         if !r.valid() || !writable_region(maps, address, size) { return false }
@@ -22,18 +22,39 @@ priv fn UdpScatter.target(mut out: UdpScatter, mut pins: SubmissionPins, r: Requ
     true
 }
 
-priv fn UdpScatter.stage(mut out: UdpScatter, mut pins: SubmissionPins, r: Request, part: AioSlice,
-    packet: UdpPacket, header: u64) -> bool needs { Linux } {
+priv fn UdpScatter.stage(mut out: UdpScatter, mut pins: SubmissionPins, r: Request, row: DatagramRow,
+    packet: UdpPacket, header: u64, ep: UdpEndpoint) -> bool needs { Linux } {
     let full = packet.payload.len()
-    let count = std.num.min(part.size, full)
-    if count + 16 > AIO_TRANSFER - out.data.len() { return false }
-    if !out.target(mut pins, r, part.address, count) ||
-        !out.target(mut pins, r, header + 40, 12) ||
-        !out.target(mut pins, r, header + 56, 4) { return false }
+    let count = std.num.min(row.payload.size, full)
+    let extra = if row.name == 0 { 0u64 } else { 4 + std.num.min(row.capacity, 28) }
+    if count + extra + 16 > AIO_TRANSFER - out.data.len() { return false }
+    if !out.target(mut pins, r, row.payload.address, count) { return false }
     out.data.push_bytes(packet.payload.view_range(0, count))
-    out.data.push_u64_le(0)
-    let flags = (r.d & 0x40000000).to_u32() | if full > count { 32u32 } else { 0u32 }
-    out.data.push_u32_le(flags)
+    if row.name != 0 {
+        let source = packet.src.sockaddr(ep.family)
+        let copied = std.num.min(row.capacity, source.len())
+        if !out.target(mut pins, r, row.name, copied) || !out.target(mut pins, r, header + 8, 4) { return false }
+        out.data.push_bytes(source.view_range(0, copied))
+        out.data.push_u32_le(source.len().to_u32())
+    }
+    if ep.stamp_mode != 0 || ep.report_drops || ep.gro || !ep.options.is_empty() {
+        // Use the exact same record builder as a single recvmsg. Each
+        // output slice excludes any alignment bytes left to the caller.
+        let records = DatagramOutput {}
+        let io = row.reply(header, (r.d & 0xffffffff).to_u32())
+        udp_metadata(mut records, header, io, ep, packet, full > count) ?? { return false }
+        if records.metadata.len() + 4 > AIO_TRANSFER - out.data.len() { return false }
+        for part in records.targets {
+            if !out.target(mut pins, r, part.address, part.size) { return false }
+        }
+        out.data.push_bytes(records.metadata)
+    } else {
+        if !out.target(mut pins, r, header + 40, 12) { return false }
+        out.data.push_u64_le(0)
+        let flags = (r.d & 0x40000000).to_u32() | if full > count { 32u32 } else { 0u32 }
+        out.data.push_u32_le(flags)
+    }
+    if !out.target(mut pins, r, header + 56, 4) { return false }
     out.data.push_u32_le(if (r.d & 32) != 0 { full.to_u32() } else { count.to_u32() })
     out.ends.push(out.data.len())
     true
@@ -47,18 +68,18 @@ priv fn UdpScatter.completed(out: UdpScatter, bytes: u64) -> u64 {
     out.ends.len()
 }
 
-fn UdpEndpoint.scatter_batch(mut ep: UdpEndpoint, mut pins: SubmissionPins, r: Request, rows: Vec<AioSlice>)
+fn UdpEndpoint.scatter_batch(mut ep: UdpEndpoint, mut pins: SubmissionPins, r: Request, rows: Vec<DatagramRow>)
     -> Option<u64> needs { Linux } fails { std.os.Errno } {
-    if !pins.access.use_vm || ep.stamp_mode != 0 || ep.report_drops || ep.gro || !ep.options.is_empty() ||
-        rows.len() > ep.queue.len() || rows.is_empty() || rows.len() > AIO_BATCH { return .None }
+    if !pins.access.use_vm || rows.len() > ep.queue.len() || rows.is_empty() ||
+        rows.len() > AIO_BATCH { return .None }
     let out = UdpScatter { remote: Vec.with_capacity<u64>(rows.len() * 6), ends: Vec.with_capacity<u64>(rows.len()) }
     let ready = ep.queue.ready.len()
     for i in 0..rows.len() {
         let header = r.b + i * 64
         if i < ready {
-            if !out.stage(mut pins, r, rows[i], ep.queue.ready[ready - i - 1], header) { return .None }
+            if !out.stage(mut pins, r, rows[i], ep.queue.ready[ready - i - 1], header, ep) { return .None }
         } else {
-            if !out.stage(mut pins, r, rows[i], ep.queue.backlog[i - ready], header) { return .None }
+            if !out.stage(mut pins, r, rows[i], ep.queue.backlog[i - ready], header, ep) { return .None }
         }
     }
     let ptr = copy_in(out.data) ?? { return .None }

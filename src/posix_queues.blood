@@ -20,6 +20,7 @@ struct PosixQueueOp {
 }
 
 struct PosixQueues {
+    contents: QueueStore = QueueStore {}
     waiting: Vec<PosixQueueOp> = []
     bytes: u64 = 0
     notices: Vec<MqNotice> = []
@@ -45,7 +46,7 @@ priv fn mq_deadline(stamp: [u8]) -> u64 fails { std.os.Errno } {
     std.num.min(RING_MAX_NS, std.num.min(sec, 9223372037) * 1000000000 + ns)
 }
 
-priv fn mq_attributes(r: Request) needs { Linux } fails { std.os.Errno } {
+priv fn mq_attributes(r: Request, tasks: Vec<Task>) needs { Linux } fails { std.os.Errno } {
     // Linux validates the requested flags before looking up the queue.
     let ptr = 0u64
     if r.b != 0 {
@@ -66,24 +67,25 @@ priv fn mq_attributes(r: Request) needs { Linux } fails { std.os.Errno } {
     if r.c == 0 { r.respond(0, 0); return }
     let data = std.bytes.Bytes.zeroed(64)
     for i in 0..4 { data.put_u64_le(i * 8, old[i]) }
-    r.respond(0, r.copy_out(r.c, data))
+    r.respond(0, r.ipc_output(tasks, r.c, data))
 }
 
-priv fn mq_copy(r: Request, data: [u8], priority: u32) -> QueueReply needs { Linux } {
+priv fn mq_copy(r: Request, data: [u8], priority: u32, tasks: Vec<Task>) -> QueueReply needs { Linux } {
     let err = 0u32
     if r.d != 0 {
         let word = std.bytes.Bytes.new()
         word.push_u32_le(priority)
-        err = r.copy_out(r.d, word)
+        err = r.ipc_output(tasks, r.d, word)
     }
-    if err == 0 && !data.is_empty() { err = r.copy_out(r.b, data) }
+    if err == 0 && !data.is_empty() { err = r.ipc_output(tasks, r.b, data) }
     QueueReply { value: if err == 0 { data.len() } else { 0 }, error: err, changed: true }
 }
 
 // An expired absolute deadline makes each attempt nonblocking even if
 // an alias changes O_NONBLOCK after the request starts. The real deadline
 // lives in the event loop. Never change the shared file status flags.
-priv fn mq_attempt(op: PosixQueueOp) -> QueueReply needs { Linux } fails { std.os.Errno } {
+priv fn mq_attempt(mut contents: QueueStore, op: PosixQueueOp, tasks: Vec<Task>)
+    -> QueueReply needs { Linux } fails { std.os.Errno } {
     let r = op.request
     if !r.valid() { return QueueReply {} }
     if r.nr == 242 {
@@ -94,15 +96,18 @@ priv fn mq_attempt(op: PosixQueueOp) -> QueueReply needs { Linux } fails { std.o
     let data = std.bytes.Bytes.zeroed(op.size)
     let n = Linux.mq_fetch(243, op.fd.to_i64(), mut data.slice_mut(0, op.size), op.size, mut priority, [0, 0])?.to_u64()
     if n > op.size { fail std.os.Errno { code: 5 } }
-    mq_copy(r, data.view_range(0, n), priority[0])
+    if contents.receive(op, data.view_range(0, n), priority[0]) is .Some(item) {
+        return mq_copy(r, item.body.view_of(), item.priority, tasks)
+    }
+    mq_copy(r, data.view_range(0, n), priority[0], tasks)
 }
 
 priv fn mq_expired(deadline: u64) -> bool needs { Linux } {
     deadline != MQ_FOREVER && deadline <= (ring_clock_now(0) ?? MQ_FOREVER)
 }
 
-priv fn mq_complete(op: PosixQueueOp) -> Option<QueueReply> needs { Linux } {
-    try { .Some(mq_attempt(op)?) } catch {
+priv fn mq_complete(mut contents: QueueStore, op: PosixQueueOp, tasks: Vec<Task>) -> Option<QueueReply> needs { Linux } {
+    try { .Some(mq_attempt(mut contents, op, tasks)?) } catch {
         std.os.Errno { code } if code == 110 || (code == 11 && op.queued) => {
             // A late F_SETFL on an alias must not make an already
             // blocked operation fail when another waiter wins a race.
@@ -118,7 +123,7 @@ priv fn mq_complete(op: PosixQueueOp) -> Option<QueueReply> needs { Linux } {
 // SIGCHLD. When the queue is empty, deliver directly and leave the
 // payload with the sender until a live receiver commits its reply.
 // Open descriptions are pinned on both sides, including after unlink.
-priv fn mq_handoff(mut q: PosixQueues, op: PosixQueueOp) -> bool needs { Linux } {
+priv fn mq_handoff(mut q: PosixQueues, op: PosixQueueOp, tasks: Vec<Task>) -> bool needs { Linux } {
     let identity = stat_words(op.fd) ?? { return false }
     let i = 0u64
     while i < q.waiting.len() {
@@ -134,22 +139,23 @@ priv fn mq_handoff(mut q: PosixQueues, op: PosixQueueOp) -> bool needs { Linux }
         }
         if op.request.nr == 242 {
             if !op.request.valid() { return true }
-            let reply = mq_copy(r, op.payload, (op.request.d & 0xffffffff).to_u32())
+            let reply = mq_copy(r, op.payload, (op.request.d & 0xffffffff).to_u32(), tasks)
             let committed = r.complete(reply.value, reply.error)
             mq_forget(mut q, i)
             if !committed { continue }
             op.request.respond(0, 0)
             return true
         }
-        let .Some(reply) = mq_complete(other) else { return false }
+        let .Some(reply) = mq_complete(mut q.contents, other, tasks) else { return false }
         r.respond(reply.value, reply.error)
-        mq_forget(mut q, i)
+        mq_finish(mut q, i, reply)
         if reply.changed { return true }
     }
     false
 }
 
 priv fn PosixQueueOp.identify(mut op: PosixQueueOp) needs { Linux } fails { std.os.Errno } {
+    if op.device != 0 { return }
     let st = stat_words(op.fd)?
     op.device = st[0]
     op.inode = st[1]
@@ -181,16 +187,22 @@ priv fn PosixQueues.reclaim(mut q: PosixQueues) needs { Linux } {
     }
 }
 
-fn posix_queue_call(mut q: PosixQueues, r: Request, mut tracer: CloneTracer, fixed: Option<u32>)
+fn posix_queue_call(mut q: PosixQueues, r: Request, mut tracer: CloneTracer, fixed: Option<u32>, tasks: Vec<Task>)
     needs { Linux } fails { std.os.Errno } {
-    if r.nr == 245 { mq_attributes(r)?; return }
+    if r.nr == 245 { mq_attributes(r, tasks)?; return }
     let sending = r.nr == 242
     if sending && (r.d & 0xffffffff) >= 32768 { fail std.os.Errno { code: 22 } }
     let deadline = if r.e != 0 { mq_deadline(r.input(r.e, 16)?)? } else { MQ_FOREVER }
     let fd = r.held_file()?
     let parked = false
     defer { if !parked { close(fd) } }
-    if fs_type(fd)? != MQUEUE_FS { fail std.os.Errno { code: 9 } }
+    // For a tracked queue one fstat identifies both the private
+    // filesystem and queue. Other descriptors keep the fstatfs path.
+    let op = PosixQueueOp { request: r, fd, deadline, size: 0 }
+    if q.contents.device != 0 { op.identify()? }
+    if (op.device == 0 || op.device != q.contents.device) && fs_type(fd)? != MQUEUE_FS {
+        fail std.os.Errno { code: 9 }
+    }
     let access = Linux.fcntl(fd, 3, 0)? & 3
     // Linux can create a queue with access mode 3. It has metadata
     // rights only, so neither a direct handoff nor a wait is possible.
@@ -200,16 +212,18 @@ fn posix_queue_call(mut q: PosixQueues, r: Request, mut tracer: CloneTracer, fix
     let size = attr[2]
     if attr[1] == 0 || attr[3] > attr[1] || size == 0 || size > MQ_DATA_MAX { fail std.os.Errno { code: 5 } }
     if (sending && r.c > size) || (!sending && r.c < size) { fail std.os.Errno { code: 90 } }
-    let op = PosixQueueOp { request: r, fd, deadline, size }
+    op.size = size
+    q.contents.observe(op.device, op.inode, attr[3])
     if sending {
         if r.c > MQ_DATA_MAX - q.bytes { q.reclaim() }
         if r.c > MQ_DATA_MAX - q.bytes { fail std.os.Errno { code: 11 } }
+        if q.contents.total > MQ_DATA_MAX - q.bytes - r.c { q.contents.clear_messages() }
         while op.payload.len() < r.c {
             let at = op.payload.len()
             op.payload.push_bytes(r.input(r.b + at, std.num.min(65536, r.c - at))?)
         }
     }
-    if sending && attr[3] == 0 && !q.waiting.is_empty() && mq_handoff(mut q, op) { return }
+    if sending && attr[3] == 0 && !q.waiting.is_empty() && mq_handoff(mut q, op, tasks) { return }
     if !mq_park(mut q, mut op, attr)? {
         // All producers and consumers of a registered private queue run
         // through this event loop. Only a fresh post to an empty queue
@@ -217,8 +231,9 @@ fn posix_queue_call(mut q: PosixQueues, r: Request, mut tracer: CloneTracer, fix
         let delivery = if sending && attr[3] == 0 && !q.notices.is_empty() {
             queue_delivery(q, op, mut tracer, fixed)?
         } else { MqDelivery {} }
-        if mq_complete(op) is .Some(reply) {
-            if !sending && reply.changed && !q.waiting.is_empty() { let _ = mq_handoff(mut q, op) }
+        if mq_complete(mut q.contents, op, tasks) is .Some(reply) {
+            if sending && reply.changed { q.contents.post(mut op) }
+            if !sending && reply.changed && !q.waiting.is_empty() { let _ = mq_handoff(mut q, op, tasks) }
             r.respond(reply.value, reply.error)
             if reply.changed { q.deliver(delivery) }
             return
@@ -249,12 +264,17 @@ fn watch_posix_queues(q: PosixQueues, mut fds: Vec<u64>, timeout: i32) -> i32 ne
 }
 
 priv fn mq_forget(mut q: PosixQueues, i: u64) needs { Linux } {
+    mq_finish(mut q, i, QueueReply {})
+}
+
+priv fn mq_finish(mut q: PosixQueues, i: u64, reply: QueueReply) needs { Linux } {
     let op = q.waiting.remove(i) ?? { return }
     q.bytes = q.bytes - op.payload.len()
     close(op.fd)
+    if reply.changed && op.request.nr == 242 { q.contents.post(mut op) }
 }
 
-fn service_posix_queues(mut q: PosixQueues, fds: Vec<u64>, base: u64) needs { Linux, std.sys.Clock } {
+fn service_posix_queues(mut q: PosixQueues, fds: Vec<u64>, base: u64, tasks: Vec<Task>) needs { Linux, std.sys.Clock } {
     if q.waiting.is_empty() { return }
     let tick = std.sys.Clock.now()
     let sweep = tick == 0 || tick >= q.next_reap
@@ -269,9 +289,9 @@ fn service_posix_queues(mut q: PosixQueues, fds: Vec<u64>, base: u64) needs { Li
         if !wake && sweep && op.request.ipc_interrupted() { mq_forget(mut q, i); continue }
         if op.deadline != MQ_FOREVER && now == 0 { now = ring_clock_now(0) ?? MQ_FOREVER }
         if wake {
-            if mq_complete(op) is .Some(reply) {
+            if mq_complete(mut q.contents, op, tasks) is .Some(reply) {
                 op.request.respond(reply.value, reply.error)
-                mq_forget(mut q, i)
+                mq_finish(mut q, i, reply)
                 continue
             }
         } else if op.deadline != MQ_FOREVER && op.deadline <= now {

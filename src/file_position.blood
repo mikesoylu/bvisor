@@ -13,13 +13,15 @@ priv fn vector_hints(write: bool, flags: u32) -> bool {
         (write && (append == POSITION_APPEND || append == POSITION_NOAPPEND)))
 }
 
-fn position_filter(mut b: std.bytes.Bytes, local_writes: bool) {
+fn position_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
     for nr in [17u32, 18] {
         let span = std.bytes.Bytes.new()
         insn(mut span, 0x20, 0, 0, 36)
         insn(mut span, 0x15, 0, 3, 0)
         insn(mut span, 0x20, 0, 0, 32)
-        insn(mut span, 0x25, 1, 0, if nr == 17 || local_writes { AIO_TRANSFER.to_u32() } else { WORKER_WRITE.to_u32() })
+        let limit = if !config.docker && (nr == 17 || config.file_sends) { FILE_TRANSFER_LIMIT }
+            else if nr == 17 { AIO_TRANSFER } else { WORKER_WRITE }
+        insn(mut span, 0x25, 1, 0, limit.to_u32())
         ret(mut span, NOTIFY)
         // Larger buffers still require virtual descriptor dispatch.
         insn(mut span, 0x20, 0, 0, 0)
@@ -30,10 +32,10 @@ fn position_filter(mut b: std.bytes.Bytes, local_writes: bool) {
         insn(mut vectors, 0x20, 0, 0, 16)
         insn(mut vectors, 0x35, 0, 4, 3)
         insn(mut vectors, 0x20, 0, 0, 32)
-        // A single buffer has the same data path as read or write.
-        // Reserve the scatter/gather service for actual vector I/O.
-        insn(mut vectors, 0x35, 0, 2, 2)
-        insn(mut vectors, 0x25, 1, 0, 64)
+        // A synchronous list may span the full Linux IOV_MAX. The
+        // worker still sees a single bounded scratch buffer.
+        insn(mut vectors, 0x35, 0, 2, 1)
+        insn(mut vectors, 0x25, 1, 0, FILE_IOV_MAX.to_u32())
         ret(mut vectors, NOTIFY)
         // Keep the remaining FUSE, queue and socket filters in force.
         insn(mut vectors, 0x20, 0, 0, 0)
@@ -59,9 +61,9 @@ priv fn positioned_request(r: Request) -> Option<FileOperation> {
     // I/O, excluded after the live descriptor lookup. A per-call
     // append override needs one write on the original description.
     if offset > 0x7fffffffffffffff || r.c == 0 ||
-        (op > 1 && (r.c > 64 || (!regular && r.e != 0))) ||
+        (op > 1 && (r.c > FILE_IOV_MAX || (!regular && r.e != 0))) ||
         (r.nr >= 327 && !vector_hints(r.nr == 328, r.flags6)) ||
-        (op <= 1 && r.c > AIO_TRANSFER) { return .None }
+        (op <= 1 && r.c > FILE_TRANSFER_LIMIT) { return .None }
     .Some(FileOperation { target: (r.a & 0xffffffff).to_u32(), op, address: r.b, count: r.c, offset, current })
 }
 
@@ -124,7 +126,7 @@ fn application_position(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Tas
 // snapshot leaves the file untouched. Synchronous writes can then run
 // in the caller while AIO can return the error in its completion.
 fn file_write_snapshot(r: Request, t: AioTransfer) -> u64 needs { Linux } fails { std.os.Errno } {
-    if !t.write || t.size == 0 || t.size > AIO_TRANSFER || t.buffers.len() > 64 {
+    if !t.write || t.size == 0 || t.size > FILE_TRANSFER_LIMIT || t.buffers.len() > FILE_IOV_MAX {
         fail std.os.Errno { code: 22 }
     }
     let remote = Vec.with_capacity<u64>(t.buffers.len() * 2)
@@ -146,6 +148,69 @@ fn file_write_snapshot(r: Request, t: AioTransfer) -> u64 needs { Linux } fails 
     ptr
 }
 
+// On the disposable root, opening a regular file for writing
+// copies its data to the private upper layer. A read-only open may
+// still be on the image or even keep a lower file after copy-up.
+// Never assume that a path, inode or filesystem type proves this.
+fn upper_access(flags: i32, write: bool) -> bool {
+    let mode = flags & 3
+    (flags & (O_PATH | 0x4000)) == 0 && (mode == 2 || (write && mode == 1))
+}
+
+priv fn ApplicationVfs.root_upper(mut v: ApplicationVfs, r: Request, fd: i32, info: [u64]) -> bool needs { Linux } {
+    if info[0] != 0x794c7630 || info[7] == 0 || info[7] != v.tables.overlay_fsid || (info[10] & 1) != 0 {
+        return false
+    }
+    let _ = v.root(r) ?? { return false }
+    let .Some(root) = v.tables.overlay_ids.lookup(r.fd) else { return false }
+    let key = mount_key(fd) ?? { return false }
+    key.id == root && r.valid()
+}
+
+// Descriptor operations must not copy up the image or acquire locks
+// against a persistent volume. Only the original writable description
+// can establish upper-layer access. Never upgrade a path-only handle.
+fn ApplicationVfs.private_control(mut v: ApplicationVfs, domain: SyncDomain, r: Request, fd: i32)
+    -> bool needs { Linux } fails { std.os.Errno } {
+    v.private_data(domain, r, fd, stat_words(fd)?, true).is_some()
+}
+
+// OverlayFS may report a lower device number even for a copied-up
+// file. Only the exact root of this listener has the Upper identity.
+@derive(Copy)
+enum PrivateData { Upper, Memory(u64) }
+
+fn ApplicationVfs.private_data(mut v: ApplicationVfs, domain: SyncDomain, r: Request, fd: i32, st: [u64],
+    writing: bool) -> Option<PrivateData> needs { Linux } {
+    if (st[3] & 0xf000) != 0x8000 { return .None }
+    let info = mount_info(fd) ?? { return .None }
+    if private_memory_file(domain, fd, st, info[0]) { return .Some(.Memory(st[0])) }
+    if info[0] != 0x794c7630 || r.nr == 76 || !upper_access(Linux.fcntl(fd, 3, 0) ?? O_PATH, writing) ||
+        !v.root_upper(r, fd, info) { return .None }
+    .Some(.Upper)
+}
+
+// File workers receive only the caller's pin in slot 2. The sole
+// pathname operation here (truncate) stays limited to tmpfs.
+fn worker_regular_control(allow_upper: bool) -> bool needs { Linux } fails { std.os.Errno } {
+    if (stat_words(2)?[3] & 0xf000) != 0x8000 { return false }
+    let magic = fs_type(2)?
+    magic == 0x01021994 || (allow_upper && magic == 0x794c7630 && upper_access(Linux.fcntl(2, 3, 0)?, true))
+}
+
+test "only a writable open on the memory upper can supply regular data" {
+    for extra in [0i32, 0x400, 0x800, 0x8000, 0x20000, 0x101000] {
+        for mode in [0i32, 1, 2, 3] {
+            for writing in [true, false] {
+                let flags = mode | extra
+                assert upper_access(flags, writing) == (mode == 2 || (mode == 1 && writing))
+                assert !upper_access(flags | O_PATH, writing)
+                assert !upper_access(flags | 0x4000, writing)
+            }
+        }
+    }
+}
+
 // Release temporary file references before either reply. In particular,
 // a pipe may occupy a slot in the virtual descriptor range. Never keep
 // a pipe end alive while the caller resumes a blocking read or write.
@@ -165,6 +230,7 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
     let pipe = false
     let readonly = false
     let cached = false
+    let upper = false
     // A verified retained pin cannot change its inode type or move to a
     // different superblock. Check access mode, flags, accounting and actor
     // again below. A read-only mount or an unlinked donor is never cached.
@@ -178,7 +244,8 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
             return bridge_vector(mut k.routes, fd, protocol, r, request, tasks, mut window)?
         }
         let kind = st[3] & 0xf000
-        pipe = kind == 0x1000 && request.current && !write
+        if kind == 0x1000 && write { return pipe_write(mut k, r, fd, request)? }
+        pipe = kind == 0x1000 && request.current
         if kind != 0x8000 && !pipe { return .None }
         let info = mount_info(fd)?
         readonly = !pipe && !write && local_read_mount(info)
@@ -186,6 +253,13 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
             // Only a stream read, with no guest-supplied I/O hints. Named
             // FIFOs and positioned operations keep their caller semantics.
             if info[0] != 0x50495045 || (r.nr == 327 && r.flags6 != 0) { return .None }
+        } else if info[0] == 0x794c7630 {
+            if !k.vfs.root_upper(r, fd, info) { return .None }
+            upper = true
+            // Writes go through the confined actor, with the same
+            // single-operation bound as Docker. It never opens a name.
+            local_write = false
+            if r.nr == 328 && (r.flags6 & (POSITION_APPEND | POSITION_NOAPPEND)) != 0 { return .None }
         } else if !readonly && !private_memory_file(k.filesystems, fd, st, info[0]) { return .None }
         cached = readonly && info[0] != 0x01021994
         if !holder.temporary && kind == 0x8000 && info[0] == 0x01021994 && (info[10] & 1) == 0 &&
@@ -196,12 +270,16 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
     let nowait = cached || pipe
     if write && !shared_charge_domain(k.group) { return .None }
     let flags = Linux.fcntl(fd, 3, 0)?
+    if upper && !upper_access(flags, write) { return .None }
     if !pipe && (flags & 0x4000) != 0 { return .None }
     if (flags & O_PATH) != 0 { fail std.os.Errno { code: 9 } }
-    let t = aio_transfer(r, request) ?? { return .None }
+    // Large requests stay in the synchronous supervisor path. No
+    // larger worker packet, async submission or ring buffer is allowed.
+    let local = !k.docker && !nowait && !upper
+    let t = synchronous_transfer(r, request, local) ?? { return .None }
     if t.size == 0 || (write && !local_write && t.size > WORKER_WRITE) || !k.vfs.file_actor(r)? { return .None }
     let packet = std.bytes.Bytes.new()
-    if k.docker || nowait {
+    if k.docker || nowait || (write && upper) {
         packet = std.bytes.Bytes.with_capacity(16 + (if write { t.size } else { 0u64 }))
         packet.push_u32_le(if write { 18u32 } else if nowait { 327u32 } else { 17u32 })
         packet.push_u32_le(t.size.to_u32())
@@ -235,6 +313,7 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
         defer release_pins(pins)
         if t.current && !sequential_outputs(r, t, mut pins, mut window, tasks[0].notify == r.fd) { return .None }
         let parts = position_outputs(t.buffers)
+        if t.size > AIO_TRANSFER && (!pins.access.use_vm || parts.len() > FILE_IOV_MAX) { return .None }
         if nowait {
             let reply = file_reply(k.vfs.worker, fd, packet, t.size + 1, false)?
             if reply.len() == 5 && reply.byte(4) == 1 { return .None }
@@ -249,6 +328,7 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
         }
     }
     k.vfs.descriptors = k.vfs.descriptors + 1
+    if upper { k.vfs.upper_transfers = k.vfs.upper_transfers + 1 }
     if readonly { k.vfs.readonly_reads = k.vfs.readonly_reads + 1 }
     if pipe {
         k.vfs.pipe_reads = k.vfs.pipe_reads + 1
@@ -273,7 +353,11 @@ fn worker_position(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Linux 
     }
     let kind = stat_words(2)?[3] & 0xf000
     if nr == 327 { return worker_nowait_read(size, off, kind)? }
-    if kind != 0x8000 || fs_type(2)? != 0x01021994 { fail std.os.Errno { code: 13 } }
+    if kind != 0x8000 { fail std.os.Errno { code: 13 } }
+    let magic = fs_type(2)?
+    if magic != 0x01021994 && (magic != 0x794c7630 || !upper_access(Linux.fcntl(2, 3, 0)?, nr == 18)) {
+        fail std.os.Errno { code: 13 }
+    }
     if nr == 18 {
         let out = std.bytes.Bytes.zeroed(8)
         let n = if current { Linux.write(2, data[16..data.len()])? }
@@ -290,6 +374,7 @@ fn worker_position(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Linux 
 
 fn worker_position_filter(mut b: std.bytes.Bytes, docker: bool) {
     cached_read_filter(mut b)
+    pipe_write_filter(mut b)
     for nr in [0u32, 1, 17, 18] {
         let read = nr == 0 || nr == 17
         if read && !docker { continue }
@@ -306,7 +391,7 @@ fn worker_position_filter(mut b: std.bytes.Bytes, docker: bool) {
 
 test "private scalar I/O shares offsets and ignores unused syscall arguments" {
     for nr in [0u32, 1] {
-        let maximum = AIO_TRANSFER
+        let maximum = FILE_TRANSFER_LIMIT
         let r = Request { fd: -1, id: 1, tid: 1, nr, a: 520, b: 1024, c: maximum,
             d: 0x8000000000000000, e: 9, flags6: 0xffffffff }
         let a = positioned_request(r) ?? { assert false; return }
@@ -347,7 +432,8 @@ test "positioned I/O confines both the target slot and complete byte count" {
                 let valid = fd == 2 && size <= maximum
                 assert (evaluate(docker, data)? == ALLOW) == valid
                 assert (evaluate(fixed, data)? == ALLOW) == (valid && !read)
-                assert (evaluate(guest, data)? == NOTIFY) == (fd == FUSE_FIRST || (nr >= 17 && size <= maximum))
+                let bound = if nr == 17 { FILE_TRANSFER_LIMIT } else { WORKER_WRITE }
+                assert (evaluate(guest, data)? == NOTIFY) == (fd == FUSE_FIRST || (nr >= 17 && size <= bound))
             }
         }
     }
@@ -363,16 +449,16 @@ test "larger pwrite requests require a standalone shared charging domain" {
     for docker in [false, true] {
         for shared in [false, true] {
             let policy = workload_filter(FilterConfig { file_worker: true, file_sends: shared, docker })
-            for size in [WORKER_WRITE, WORKER_WRITE + 1, AIO_TRANSFER, AIO_TRANSFER + 1, 0x100000001] {
+            for size in [WORKER_WRITE, WORKER_WRITE + 1, AIO_TRANSFER, AIO_TRANSFER + 1, FILE_TRANSFER_LIMIT, FILE_TRANSFER_LIMIT + 1, 0x100000001] {
                 data.put_u64_le(32, size)
-                let trapped = size <= WORKER_WRITE || (!docker && shared && size <= AIO_TRANSFER)
+                let trapped = size <= WORKER_WRITE || (!docker && shared && size <= FILE_TRANSFER_LIMIT)
                 assert (evaluate(policy, data)? == NOTIFY) == trapped
             }
         }
     }
 }
 
-test "ordinary vector dispatch preserves stdio, wide and virtual table paths" {
+test "ordinary vectors cover IOV_MAX and preserve stdio and virtual dispatch" {
     let policy = workload_filter(FilterConfig { file_worker: true, guest_fuse: true })
     let data = std.bytes.Bytes.zeroed(64)
     data.put_u32_le(4, 0xc000003e)
@@ -380,9 +466,9 @@ test "ordinary vector dispatch preserves stdio, wide and virtual table paths" {
         data.put_u32_le(0, nr)
         for fd in [0u32, 1, 2, 3, FUSE_FIRST - 1, FUSE_FIRST] {
             data.put_u32_le(16, fd)
-            for count in [0u32, 1, 2, 64, 65, 1024] {
+            for count in [0u32, 1, 2, 64, 65, 1024, 1025, 0xffffffff] {
                 data.put_u32_le(32, count)
-                let selected = virtual_slot(fd) || (fd >= 3 && count >= 2 && count <= 64)
+                let selected = virtual_slot(fd) || (fd >= 3 && count > 0 && count <= 1024)
                 assert evaluate(policy, data)? == (if selected { NOTIFY } else { ALLOW })
             }
         }

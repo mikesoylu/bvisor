@@ -12,8 +12,12 @@ struct AioTransfer {
 }
 
 fn add_aio_slice(mut t: AioTransfer, address: u64, size: u64) fails { std.os.Errno } {
+    add_file_slice(mut t, address, size, AIO_TRANSFER)?
+}
+
+priv fn add_file_slice(mut t: AioTransfer, address: u64, size: u64, limit: u64) fails { std.os.Errno } {
     if size == 0 { return }
-    if size > AIO_TRANSFER - t.size { fail std.os.Errno { code: 22 } }
+    if t.size > limit || size > limit - t.size { fail std.os.Errno { code: 22 } }
     t.buffers.push(AioSlice { address, size })
     t.size = t.size + size
 }
@@ -30,17 +34,33 @@ struct FileOperation {
 }
 
 fn aio_vectors(mut t: AioTransfer, vectors: [u8]) fails { std.os.Errno } {
-    if vectors.len() > 64 * 16 || (vectors.len() & 15) != 0 { fail std.os.Errno { code: 22 } }
+    if vectors.len() > 64 * 16 { fail std.os.Errno { code: 22 } }
+    file_vectors(mut t, vectors, AIO_TRANSFER)?
+}
+
+// The synchronous interface accepts the full Linux vector count. AIO
+// and ring requests keep their independent 64-entry submission bound.
+const FILE_IOV_MAX: u64 = 1024
+
+const FILE_TRANSFER_LIMIT: u64 = 1048576
+
+priv fn file_vectors(mut t: AioTransfer, vectors: [u8], limit: u64) fails { std.os.Errno } {
+    if vectors.len() > FILE_IOV_MAX * 16 || (vectors.len() & 15) != 0 { fail std.os.Errno { code: 22 } }
     t.buffers = Vec.with_capacity<AioSlice>(vectors.len() / 16)
     for i in 0..(vectors.len() / 16) {
         let base = std.bytes.load_u64_le(vectors, i * 16)
         let size = std.bytes.load_u64_le(vectors, i * 16 + 8)
-        add_aio_slice(mut t, base, size)?
+        add_file_slice(mut t, base, size, limit)?
     }
     if t.offset > 0x7fffffffffffffff - t.size { fail std.os.Errno { code: 22 } }
 }
 
 fn aio_transfer(r: Request, request: FileOperation) -> AioTransfer needs { Linux } fails { std.os.Errno } {
+    bounded_transfer(r, request, 64, AIO_TRANSFER)?
+}
+
+priv fn bounded_transfer(r: Request, request: FileOperation, vectors: u64, limit: u64)
+    -> AioTransfer needs { Linux } fails { std.os.Errno } {
     let op = request.op
     let off = request.offset
     let t = AioTransfer { offset: off, write: op == 1 || op == 8, current: request.current }
@@ -48,16 +68,45 @@ fn aio_transfer(r: Request, request: FileOperation) -> AioTransfer needs { Linux
     let ptr = request.address
     let count = request.count
     if op == 0 || op == 1 {
-        add_aio_slice(mut t, ptr, count)?
+        add_file_slice(mut t, ptr, count, limit)?
     } else if op == 7 || op == 8 {
-        if count > 64 { fail std.os.Errno { code: 22 } }
+        if count > vectors { fail std.os.Errno { code: 22 } }
         if count > 0 {
-            aio_vectors(mut t, r.input(ptr, count * 16)?)?
+            file_vectors(mut t, r.input(ptr, count * 16)?, limit)?
             return t
         }
     } else { fail std.os.Errno { code: 22 } }
     if off > 0x7fffffffffffffff - t.size { fail std.os.Errno { code: 22 } }
     t
+}
+
+fn synchronous_transfer(r: Request, request: FileOperation, local: bool)
+    -> AioTransfer needs { Linux } fails { std.os.Errno } {
+    bounded_transfer(r, request, FILE_IOV_MAX, if local { FILE_TRANSFER_LIMIT } else { AIO_TRANSFER })?
+}
+
+test "synchronous vectors preserve the separate queue limit and total byte bound" {
+    let data = std.bytes.Bytes.zeroed(FILE_IOV_MAX * 16 + 16)
+    data.put_u64_le(8, AIO_TRANSFER - 1)
+    data.put_u64_le(FILE_IOV_MAX * 16 - 8, 1)
+    let t = AioTransfer { offset: 0, write: true }
+    file_vectors(mut t, data.view_range(0, FILE_IOV_MAX * 16), AIO_TRANSFER)?
+    assert t.size == AIO_TRANSFER && t.buffers.len() == 2
+    let queue = AioTransfer { offset: 0, write: false }
+    let denied = try { aio_vectors(mut queue, data.view_range(0, 65 * 16))?; false } catch {
+        std.os.Errno { code: 22 } => true,
+        _ => ?,
+    }
+    assert denied && queue.size == 0
+    for n in [FILE_IOV_MAX * 16 + 16, FILE_IOV_MAX * 16] {
+        if n == FILE_IOV_MAX * 16 { data.put_u64_le(24, 2) }
+        let full = AioTransfer { offset: 0, write: false }
+        let rejected = try { file_vectors(mut full, data.view_range(0, n), AIO_TRANSFER)?; false } catch {
+            std.os.Errno { code: 22 } => true,
+            _ => ?,
+        }
+        assert rejected
+    }
 }
 
 // Neither writes nor truncation may cross the guest's soft file limit
@@ -126,11 +175,11 @@ fn SubmissionPins.output(mut pins: SubmissionPins, r: Request, address: u64, dat
 // vectors. Page-contained elements preserve the per-iovec fault boundary.
 // A positive short result is final. Only retry if no bytes were copied.
 priv fn read_destinations(parts: Vec<AioSlice>, size: u64) -> Option<ReadDestinations> {
-    if size == 0 || size > AIO_TRANSFER || parts.len() > 1024 { return .None }
+    if size == 0 || size > FILE_TRANSFER_LIMIT || parts.len() > FILE_IOV_MAX { return .None }
     let dest = ReadDestinations { remote: Vec.with_capacity<u64>(2 * parts.len()) }
     for part in parts {
         let count = std.num.min(part.size, size - dest.total)
-        if !dest.add(AioSlice { address: part.address, size: count }) { return .None }
+        if !dest.add_bounded(AioSlice { address: part.address, size: count }, size) { return .None }
         if dest.total == size { return .Some(dest) }
     }
     .None
@@ -156,7 +205,7 @@ priv fn scatter_read(r: Request, data: [u8], parts: Vec<AioSlice>) -> u64 needs 
 // direct copy cannot start, keep the same bytes for checked copyout.
 priv fn leader_read(mut pins: SubmissionPins, r: Request, fd: i32, t: AioTransfer)
     -> u64 needs { Linux } fails { std.os.Errno } {
-    if t.size == 0 || t.size > AIO_TRANSFER { fail std.os.Errno { code: 22 } }
+    if t.size == 0 || t.size > FILE_TRANSFER_LIMIT { fail std.os.Errno { code: 22 } }
     let ptr = checked_alloc(t.size)?
     defer Linux.free(ptr)
     if !r.valid() { fail std.os.Errno { code: 2 } }

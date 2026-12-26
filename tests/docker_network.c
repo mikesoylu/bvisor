@@ -200,6 +200,9 @@ static void socket_vectors(int sender, int receiver, int type) {
     assert(writev(writer, out, 3) == 6);
     struct pollfd wait = {.fd=reader, .events=POLLIN};
     assert(poll(&wait, 1, 2000) == 1 && wait.revents & POLLIN);
+    char prefix[3];
+    assert(recv(reader, prefix, sizeof(prefix), MSG_PEEK | MSG_DONTWAIT) == 3);
+    assert(!memcmp(prefix, "abc", 3));
     assert(readv(reader, in, 3) == 6);
     assert(!memcmp(data, "-abcdef-", 8));
     assert(readv(receiver, in, 3) == -1 && errno == EAGAIN);
@@ -217,7 +220,24 @@ static void socket_vectors(int sender, int receiver, int type) {
         assert(readv(reader, in, 3) == -1 && errno == EAGAIN);
     }
     assert(!fcntl(reader, F_SETFL, rf) && !fcntl(writer, F_SETFL, wf));
-    assert(!(rf & O_NONBLOCK));
+    assert(!((rf | wf) & O_NONBLOCK));
+    if (type == SOCK_DGRAM) {
+        /* Ready blocking vectors must deliver one packet on a connected
+         * alias. A bad final fragment cannot deliver a partial packet. */
+        out[2].iov_base = NULL;
+        assert(writev(writer, out, 3) == -1 && errno == EFAULT);
+        assert(recv(reader, data, 8, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+        out[2].iov_base = "f";
+        out[2].iov_len = 1;
+        for (int i = 0; i < 3; ++i) {
+            memset(data, '-', 8);
+            assert(writev(i % 2 ? writer : sender, out, 3) == 6);
+            wait.revents = 0;
+            assert(poll(&wait, 1, 2000) == 1 && wait.revents & POLLIN);
+            assert(readv(reader, in, 3) == 6 && !memcmp(data, "-abcdef-", 8));
+            assert(recv(receiver, data, 8, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+        }
+    }
     memset(data, '-', 8);
     assert(send(writer, "ready!", 6, MSG_NOSIGNAL) == 6);
     wait.revents = 0;
@@ -286,6 +306,9 @@ static void local_exchange(int family, int type) {
         close(receiver);
     }
     if (type == SOCK_DGRAM) {
+        struct iovec parts[] = {{"drop", 4}, {"!", 1}};
+        assert(writev(client, parts, 2) == -1 && errno == EPIPE);
+        assert(recv(srv, data, sizeof(data), MSG_DONTWAIT) == -1 && errno == EAGAIN);
         struct sockaddr reset = {.sa_family = AF_UNSPEC};
         assert(connect(client, &reset, sizeof(reset)) == 0);
         assert(getpeername(client, (struct sockaddr *)&peer, &length) == -1 && errno == ENOTCONN);
@@ -464,6 +487,18 @@ static void stream_threshold(int sender, int reader) {
     memset(data, 0, sizeof(data));
     assert(recvmsg(alias, &header, 0) == 4 && !memcmp(data, "abcd", 4));
     int status;
+    assert(waitpid(child, &status, 0) == child && !status);
+    assert(send(sender, "ef", 2, MSG_NOSIGNAL) == 2);
+    assert(recv(alias, data, 4, MSG_PEEK | MSG_DONTWAIT) == 2 && !memcmp(data, "ef", 2));
+    child = fork();
+    assert(child >= 0);
+    if (!child) {
+        usleep(60000);
+        assert(send(sender, "gh", 2, MSG_NOSIGNAL) == 2);
+        _exit(0);
+    }
+    assert(recv(alias, data, 4, MSG_PEEK) == 4 && !memcmp(data, "efgh", 4));
+    assert(recv(reader, data, 4, 0) == 4 && !memcmp(data, "efgh", 4));
     assert(waitpid(child, &status, 0) == child && !status);
     threshold = 1;
     timeout.tv_sec = 0;

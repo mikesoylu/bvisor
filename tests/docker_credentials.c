@@ -66,6 +66,9 @@ static void change(uid_t user, gid_t group, int keep_groups) {
 }
 
 static void test_shm_pids(void) {
+    struct shminfo limits = {0};
+    CHECK(shmctl(0, IPC_INFO, (struct shmid_ds *)&limits) >= 0);
+    CHECK(limits.shmmni > 0 && limits.shmmni <= 256);
     int id = shmget(IPC_PRIVATE, 4096, 0600);
     CHECK(id >= 0);
     struct shmid_ds ds;
@@ -692,6 +695,9 @@ static void check_ipc_access(struct ipc_access a, int member) {
         CHECK(semget(a.key, 1, 0400) == a.sem && semctl(a.sem, 0, GETVAL) == 0);
         CHECK(shmget(a.key, 0, 0400) == a.shm);
         CHECK(shmctl(a.shm, IPC_STAT, &s) == 0 && s.shm_perm.gid == 456);
+        void *alias = shmat(a.shm, NULL, SHM_RDONLY);
+        CHECK(alias != (void *)-1 && shmdt(alias) == 0);
+        CHECK(shmat(a.shm, NULL, 0) == (void *)-1 && errno == EACCES);
     } else {
         CHECK(msgget(a.key, 0400) == -1 && errno == EACCES);
         CHECK(msgctl(a.queue, IPC_STAT, &q) == -1 && errno == EACCES);
@@ -700,6 +706,7 @@ static void check_ipc_access(struct ipc_access a, int member) {
         CHECK(semctl(a.sem, 0, GETVAL) == -1 && errno == EACCES);
         CHECK(shmget(a.key, 0, 0400) == -1 && errno == EACCES);
         CHECK(shmctl(a.shm, IPC_STAT, &s) == -1 && errno == EACCES);
+        CHECK(shmat(a.shm, NULL, SHM_RDONLY) == (void *)-1 && errno == EACCES);
     }
 }
 
@@ -738,6 +745,37 @@ static void test_ipc_membership(void) {
     change(123, 456, 0);
     CHECK(msgctl(a.queue, IPC_RMID, NULL) == 0 && msgctl(a.inverse, IPC_RMID, NULL) == 0);
     CHECK(semctl(a.sem, 0, IPC_RMID) == 0 && shmctl(a.shm, IPC_RMID, NULL) == 0);
+    change(0, 0, 0);
+}
+
+static void test_shm_transfer(void) {
+    change(123, 456, 0);
+    int id = shmget(IPC_PRIVATE, 4096, 0600);
+    CHECK(id >= 0);
+    struct shmid_ds st;
+    CHECK(shmctl(id, IPC_STAT, &st) == 0);
+    CHECK(st.shm_perm.cuid == 123 && st.shm_perm.cgid == 456);
+    st.shm_perm.uid = 65536;
+    CHECK(shmctl(id, IPC_SET, &st) == -1 && errno == EINVAL);
+    CHECK(shmctl(id, IPC_STAT, &st) == 0 && st.shm_perm.uid == 123);
+    st.shm_perm.uid = 124;
+    st.shm_perm.gid = 457;
+    CHECK(shmctl(id, IPC_SET, &st) == 0);
+    change(125, 458, 0);
+    CHECK(shmat(id, NULL, SHM_RDONLY) == (void *)-1 && errno == EACCES);
+    CHECK(shmctl(id, IPC_RMID, NULL) == -1 && errno == EPERM);
+    change(124, 457, 0);
+    CHECK(shmctl(id, IPC_STAT, &st) == 0);
+    CHECK(st.shm_perm.cuid == 123 && st.shm_perm.cgid == 456);
+    CHECK(st.shm_perm.uid == 124 && st.shm_perm.gid == 457);
+    char *data = shmat(id, NULL, 0);
+    CHECK(data != (void *)-1);
+    *data = 'x';
+    CHECK(shmdt(data) == 0);
+    change(123, 456, 0);
+    const char *alias = shmat(id, NULL, SHM_RDONLY);
+    CHECK(alias != (void *)-1 && *alias == 'x');
+    CHECK(shmctl(id, IPC_RMID, NULL) == 0 && shmdt(alias) == 0);
     change(0, 0, 0);
 }
 
@@ -980,10 +1018,191 @@ static void test_signals(void) {
     close(fd);
 }
 
+static void check_unix_sender(int fd, pid_t expected) {
+    char data[6] = {0};
+    struct iovec vector = { .iov_base = data, .iov_len = sizeof(data) };
+    union { struct cmsghdr align; char buf[CMSG_SPACE(sizeof(struct ucred))]; } c;
+    struct msghdr m = {
+        .msg_iov = &vector, .msg_iovlen = 1,
+        .msg_control = c.buf, .msg_controllen = sizeof(c.buf)
+    };
+    CHECK(recvmsg(fd, &m, MSG_DONTWAIT) == 6 && !memcmp(data, "theirs", 6));
+    CHECK(!(m.msg_flags & MSG_CTRUNC));
+    struct cmsghdr *hdr = CMSG_FIRSTHDR(&m);
+    CHECK(hdr && hdr->cmsg_level == SOL_SOCKET && hdr->cmsg_type == SCM_CREDENTIALS);
+    CHECK(hdr->cmsg_len == CMSG_LEN(sizeof(struct ucred)) && !CMSG_NXTHDR(&m, hdr));
+    struct ucred credentials;
+    memcpy(&credentials, CMSG_DATA(hdr), sizeof(credentials));
+    CHECK(credentials.uid == getuid() && credentials.gid == getgid());
+    CHECK(credentials.pid == expected);
+}
+
+static void test_unix_payload(void) {
+    CHECK(getuid() == 123 && getgid() == 456);
+    int kinds[] = {SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET};
+    for (unsigned i = 0; i < sizeof(kinds)/sizeof(kinds[0]); ++i) {
+        int pair[2], on = 1;
+        CHECK(socketpair(AF_UNIX, kinds[i] | SOCK_CLOEXEC, 0, pair) == 0);
+        CHECK(setsockopt(pair[1], SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) == 0);
+        struct iovec parts[] = { { "the", 3 }, { NULL, 0 }, { "irs", 3 } };
+        struct msghdr msg = { .msg_iov = parts, .msg_iovlen = 3 };
+        CHECK(sendmsg(pair[0], &msg, MSG_DONTWAIT | MSG_NOSIGNAL) == 6);
+        // The confined worker is outside our PID namespace.
+        check_unix_sender(pair[1], 0);
+        struct mmsghdr batch[2] = { { .msg_hdr = msg }, { .msg_hdr = msg } };
+        CHECK(sendmmsg(pair[0], batch, 2, MSG_DONTWAIT) == 2);
+        CHECK(batch[0].msg_len == 6 && batch[1].msg_len == 6);
+        check_unix_sender(pair[1], 0);
+        check_unix_sender(pair[1], 0);
+        // The ordinary direct syscall still reports the guest PID.
+        CHECK(sendto(pair[0], "theirs", 6, 0, NULL, 0) == 6);
+        check_unix_sender(pair[1], getpid());
+        CHECK(sendmsg(pair[0], &msg, MSG_OOB) == -1 && errno == EOPNOTSUPP);
+        struct sockaddr name = { .sa_family = AF_UNIX };
+        msg.msg_name = &name;
+        msg.msg_namelen = sizeof(name);
+        CHECK(sendmsg(pair[0], &msg, 0) == -1 && errno == EOPNOTSUPP);
+        msg.msg_name = NULL;
+        msg.msg_namelen = 0;
+        union { struct cmsghdr align; char buf[CMSG_SPACE(sizeof(struct ucred))]; } c = {0};
+        msg.msg_control = c.buf;
+        msg.msg_controllen = sizeof(c.buf);
+        struct cmsghdr *hdr = CMSG_FIRSTHDR(&msg);
+        hdr->cmsg_level = SOL_SOCKET;
+        hdr->cmsg_type = SCM_CREDENTIALS;
+        hdr->cmsg_len = CMSG_LEN(sizeof(struct ucred));
+        struct ucred self = { .pid = getpid(), .uid = getuid(), .gid = getgid() };
+        memcpy(CMSG_DATA(hdr), &self, sizeof(self));
+        CHECK(sendmsg(pair[0], &msg, 0) == -1 && errno == EPERM);
+        hdr->cmsg_type = SCM_RIGHTS;
+        hdr->cmsg_len = CMSG_LEN(sizeof(int));
+        msg.msg_controllen = CMSG_SPACE(sizeof(int));
+        memcpy(CMSG_DATA(hdr), &pair[1], sizeof(int));
+        CHECK(sendmsg(pair[0], &msg, 0) == -1 && errno == EPERM);
+        msg.msg_control = NULL;
+        msg.msg_controllen = 0;
+        parts[2].iov_len = 65533;
+        CHECK(sendmsg(pair[0], &msg, 0) == -1 && errno == EMSGSIZE);
+        char empty;
+        CHECK(recv(pair[1], &empty, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+        CHECK(close(pair[0]) == 0 && close(pair[1]) == 0);
+    }
+}
+
+// A non-root docker exec owns its proc memory file even on the notify
+// platform. Exercise the synchronous and parked reply paths, including
+// ranges for which the sender's mappings are unrelated to the receiver.
+static void test_ipc_output(void) {
+    char *pages = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(pages != MAP_FAILED);
+    int q = msgget(IPC_PRIVATE, 0600);
+    int s = semget(IPC_PRIVATE, 3, 0600);
+    CHECK(q >= 0 && s >= 0);
+    struct msqid_ds *m = (struct msqid_ds *)(pages + 4096 - 32);
+    CHECK(msgctl(q, IPC_STAT, m) == 0 && m->msg_perm.uid == geteuid());
+    struct msginfo mi;
+    CHECK(msgctl(0, IPC_INFO, (struct msqid_ds *)&mi) >= 0 && mi.msgmni > 0);
+    struct semid_ds ss;
+    struct seminfo si;
+    CHECK(semctl(s, 0, IPC_STAT, &ss) == 0 && ss.sem_nsems == 3);
+    CHECK(semctl(0, 0, IPC_INFO, &si) >= 0 && si.semmni > 0);
+    unsigned short values[] = {7, 22, 3};
+    unsigned short *out = (unsigned short *)(pages + 4094);
+    CHECK(semctl(s, 0, SETALL, values) == 0);
+    CHECK(semctl(s, 0, GETALL, out) == 0 && !memcmp(out, values, sizeof(values)));
+    CHECK(mprotect(pages + 4096, 4096, PROT_READ) == 0);
+    CHECK(semctl(s, 0, GETALL, out) == -1 && errno == EFAULT);
+    CHECK(msgctl(q, IPC_STAT, m) == -1 && errno == EFAULT);
+    CHECK(mprotect(pages + 4096, 4096, PROT_READ | PROT_WRITE) == 0);
+    CHECK(semctl(s, 0, IPC_RMID) == 0);
+
+    const char *name = "/ipc-output";
+    struct mq_attr attr = {.mq_maxmsg = 2, .mq_msgsize = 16};
+    mqd_t posix = mq_open(name, O_CREAT | O_EXCL | O_RDWR, 0600, &attr);
+    CHECK(posix >= 0 && mq_unlink(name) == 0);
+    struct mq_attr *state = (struct mq_attr *)(pages + 4096 - 16);
+    CHECK(mq_getattr(posix, state) == 0 && state->mq_msgsize == 16);
+    struct record { long type; char bytes[8]; };
+    struct record payload = {7, "data"};
+    struct record *record = (struct record *)(pages + 4096 - 8);
+    for (int delayed = 0; delayed <= 1; ++delayed) {
+        int done[2] = {-1, -1};
+        pid_t child = -1;
+        if (delayed) {
+            CHECK(pipe(done) == 0);
+            child = fork();
+            CHECK(child >= 0);
+        }
+        if (child <= 0) {
+            if (!child) {
+                CHECK(close(done[1]) == 0 && munmap(pages, 8192) == 0);
+                usleep(30000);
+            }
+            CHECK(msgsnd(q, &payload, 4, 0) == 0);
+            if (!child) usleep(30000);
+            CHECK(mq_send(posix, "data", 4, 59) == 0);
+            if (!child) {
+                char ok;
+                CHECK(read(done[0], &ok, 1) == 1);
+                _exit(0);
+            }
+        }
+        memset(record, 0, sizeof(*record));
+        CHECK(msgrcv(q, record, 8, 0, 0) == 4);
+        CHECK(record->type == 7 && !memcmp(record->bytes, "data", 4));
+        unsigned rank = 0;
+        char *data = pages + 4094;
+        CHECK(mq_receive(posix, data, 16, &rank) == 4 && rank == 59 && !memcmp(data, "data", 4));
+        if (delayed) {
+            int status;
+            CHECK(close(done[0]) == 0 && write(done[1], "x", 1) == 1 && close(done[1]) == 0);
+            CHECK(waitpid(child, &status, 0) == child && status == 0);
+        }
+    }
+    CHECK(msgctl(q, IPC_RMID, NULL) == 0 && mq_close(posix) == 0);
+    CHECK(munmap(pages, 8192) == 0);
+}
+
+static void test_fixed_groups(int count) {
+    gid_t groups[2] = {0};
+    CHECK(getuid() == 123 && getgid() == 456);
+    CHECK(getgroups(0, NULL) == count && getgroups(2, groups) == count);
+    for (int i = 0; i < count; ++i) CHECK(groups[i] == 456);
+    FILE *status = fopen("/proc/self/status", "r");
+    CHECK(status);
+    char line[256];
+    int found = 0;
+    while (fgets(line, sizeof(line), status)) {
+        if (strncmp(line, "Groups:", 7) != 0) continue;
+        unsigned int a, b, c;
+        int n = sscanf(line + 7, "%u %u %u", &a, &b, &c);
+        if (count) CHECK(n == 2 && a == 456 && b == 456);
+        else CHECK(n == EOF);
+        found = 1;
+    }
+    CHECK(found && fclose(status) == 0);
+    CHECK(setgroups(0, NULL) == -1 && errno == EPERM);
+    test_peer_credentials();
+    int fd = open("/permit", O_RDONLY);
+    CHECK(fd >= 0 && close(fd) == 0);
+    CHECK(open("/deny", O_RDONLY) == -1 && errno == EACCES);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "unix-credentials") == 0) {
+        test_unix_payload();
+        puts("Docker mapped Unix sender checks passed");
+        return 0;
+    }
+    if (argc == 2 && (!strcmp(argv[1], "fixed-2") || !strcmp(argv[1], "fixed-0"))) {
+        test_fixed_groups(argv[1][6] - '0');
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "pointer-changes") == 0) {
         if (geteuid() == 0) {
             unchanged_credentials(0, 0);
+            test_ipc_membership();
+            test_shm_transfer();
             test_cap_transitions();
             test_group_and_capability_changes();
             // The final ID lies well beyond one 64 KiB request buffer.
@@ -998,6 +1217,7 @@ int main(int argc, char **argv) {
             CHECK(setgroups(0, NULL) == 0);
         } else {
             unchanged_credentials(123, 456);
+            test_unix_payload();
             CHECK(setgroups(0, NULL) == -1 && errno == EPERM);
         }
         struct __user_cap_header_struct header = {0};
@@ -1005,6 +1225,7 @@ int main(int argc, char **argv) {
         CHECK(header.version == _LINUX_CAPABILITY_VERSION_3);
         test_peer_credentials();
         test_shm_pids();
+        test_ipc_output();
         puts("Docker pointer credential checks passed");
         return 0;
     }
@@ -1036,6 +1257,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 2) {
         identity(123, 123, 456, 456);
+        test_unix_payload();
         CHECK(prctl(PR_SET_PDEATHSIG, SIGUSR1, 0, 0, 0) == 0);
         check_death_signal(SIGUSR1);
         CHECK(prctl(PR_SET_PDEATHSIG, 0, 0, 0, 0) == 0);
@@ -1048,6 +1270,7 @@ int main(int argc, char **argv) {
         test_wait_uid();
         test_peer_credentials();
         test_shm_pids();
+        test_ipc_output();
         test_queues(0);
         return 0;
     }
@@ -1066,6 +1289,7 @@ int main(int argc, char **argv) {
     test_saved_ids();
     test_cap_transitions();
     test_ipc_membership();
+    test_shm_transfer();
     test_group_and_capability_changes();
     gid_t groups[] = {789, 456, 456};
     CHECK(setgroups(3, groups) == 0);

@@ -1,6 +1,6 @@
 namespace bvisor
 
-// Bounded copies require two anonymous pipe ends or a single pipe
+// Bounded copies require two checked pipe ends or a single pipe
 // and a private memory file. Only the file can have an explicit
 // offset. The worker never receives a guest address.
 const PIPE_TRANSFER: u32 = 65536
@@ -27,15 +27,22 @@ fn pipe_transfer_filter(mut b: std.bytes.Bytes, worker: bool) {
     }
 }
 
+// A FIFO keeps its tmpfs superblock after it is unlinked. Only the
+// guest's known private tmpfs devices can supply named endpoints.
+// Neither the supervisor nor worker reopens the name.
+fn data_pipe(domain: SyncDomain, st: [u64], magic: u64) -> bool {
+    (st[3] & 0xf000) == 0x1000 &&
+        (magic == 0x50495045 || (magic == 0x01021994 && domain.temporary.contains(st[0])))
+}
+
 // Return the worker slot occupied by the file, or zero for pipe to
-// pipe. Defer sockets, named FIFOs, O_PATH and direct I/O to their
-// existing handlers before reading any user offsets.
-priv fn pipe_endpoint(domain: SyncDomain, fd: i32, slot: u32, splice: bool)
+// pipe. Other filesystems retain the existing caller path.
+priv fn pipe_endpoint(mut v: ApplicationVfs, domain: SyncDomain, r: Request, fd: i32, slot: u32, splice: bool)
     -> u32 needs { Linux } fails { std.os.Errno } {
     let st = stat_words(fd)?
     let kind = st[3] & 0xf000
-    if kind == 0x1000 && fs_type(fd)? == 0x50495045 { return 0 }
-    if !splice || kind != 0x8000 || !private_memory_file(domain, fd, st, fs_type(fd)?) ||
+    if kind == 0x1000 && data_pipe(domain, st, fs_type(fd)?) && (Linux.fcntl(fd, 3, 0)? & O_PATH) == 0 { return 0 }
+    if !splice || !v.private_data(domain, r, fd, st, slot == 3).is_some() ||
         (Linux.fcntl(fd, 3, 0)? & 0x204000) != 0 { fail std.os.Errno { code: 95 } }
     slot
 }
@@ -53,10 +60,10 @@ priv fn pipe_pair_transfer(mut k: Kernel, tasks: Vec<Task>, r: Request, mut wind
     target.a = if splice { r.c } else { r.b }
     let input = application_file(tasks, r) ?? { return .None }
     defer close(input)
-    let first = pipe_endpoint(k.filesystems, input, 2, splice) ?? { return .None }
+    let first = pipe_endpoint(mut k.vfs, k.filesystems, r, input, 2, splice) ?? { return .None }
     let output = application_file(tasks, target) ?? { return .None }
     defer close(output)
-    let last = pipe_endpoint(k.filesystems, output, 3, splice) ?? { return .None }
+    let last = pipe_endpoint(mut k.vfs, k.filesystems, r, output, 3, splice) ?? { return .None }
     if (first != 0 && last != 0) || (splice && ((first == 0 && r.b != 0) || (last == 0 && r.d != 0))) {
         return .None
     }
@@ -100,8 +107,8 @@ fn application_pipe_transfer(mut k: Kernel, tasks: Vec<Task>, r: Request, mut wi
 }
 
 priv fn pipe_pin(mode: u64, magic: u64, file: bool) -> bool {
-    if file { (mode & 0xf000) == 0x8000 && magic == 0x01021994 }
-    else { (mode & 0xf000) == 0x1000 && magic == 0x50495045 }
+    if file { (mode & 0xf000) == 0x8000 && (magic == 0x01021994 || magic == 0x794c7630) }
+    else { (mode & 0xf000) == 0x1000 && (magic == 0x50495045 || magic == 0x01021994) }
 }
 
 fn worker_pipe_transfer(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
@@ -118,7 +125,9 @@ fn worker_pipe_transfer(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { L
         fail std.os.Errno { code: 22 }
     }
     let st = stat_words(2)?
-    if !pipe_pin(st[3], fs_type(2)?, side == 2) { fail std.os.Errno { code: 13 } }
+    let magic = fs_type(2)?
+    if !pipe_pin(st[3], magic, side == 2) ||
+        (magic == 0x794c7630 && !upper_access(Linux.fcntl(2, 3, 0)?, false)) { fail std.os.Errno { code: 13 } }
     let _ = Linux.stat_pin(5, 3, mut st)?
     if !pipe_pin(st[3], fs_type(3)?, side == 3) { fail std.os.Errno { code: 13 } }
     let local = if offset == COPY_CURRENT { 0u64 } else { copy_in(data[16..24])? }
@@ -165,6 +174,22 @@ fn worker_pipe_filter(mut b: std.bytes.Bytes) {
         if nr == 275 { for flag in [3u32, 6, 7] { rule(mut op, flag, ALLOW) } }
         ret(mut op, EPERM)
         guarded(mut b, nr, op)
+    }
+}
+
+test "only a FIFO on guest tmpfs or pipefs can occupy a stream slot" {
+    let domain = SyncDomain {}
+    let _ = domain.temporary.insert(15)
+    for device in [15u64, 19] {
+        for kind in [0x1000u64, 0x8000, 0x4000, 0xc000, 0x2000] {
+            for magic in [0x50495045u64, 0x01021994, 0x794c7630, 0x9fa0, 0xef53] {
+                let st = [device, 0u64, 0, kind | 432]
+                let stream = kind == 0x1000 && (magic == 0x50495045 || magic == 0x01021994)
+                assert pipe_pin(st[3], magic, false) == stream
+                assert pipe_pin(st[3], magic, true) == (kind == 0x8000 && (magic == 0x01021994 || magic == 0x794c7630))
+                assert data_pipe(domain, st, magic) == (stream && (magic == 0x50495045 || device == 15))
+            }
+        }
     }
 }
 

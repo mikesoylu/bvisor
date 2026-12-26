@@ -14,14 +14,22 @@ struct ReapAttempt {
     generation: u64
     expected: u64
     job: bool
+    mixed: bool
     job_serial: u64
 }
 
+// wait4 returns a positive PID for either an exit or a job event.
+// waitid has an unambiguous result only for a blocking collection.
+// A mixed request additionally needs uninterrupted evidence across
+// the syscall that the selected child never stopped.
+priv fn collecting_exit(r: Request) -> bool {
+    if r.nr == 61 { return (r.c & 0xfffffff4) == 0 }
+    r.nr == 247 && (r.d & 0xfffffff5) == 4
+}
+
 fn TaskIdentities.begin_reap(mut table: TaskIdentities, r: Request, selected: u32, host: i32) {
-    if selected == 0 || selected > 0x7fffffff || host <= 0 { return }
-    if r.nr == 61 {
-        if (r.c & 0xfffffffe) != 0 { return }
-    } else if r.nr != 247 || (r.a & 0xffffffff) != 1 || (r.d & 0xffffffff) != 4 { return }
+    if selected == 0 || selected > 0x7fffffff || host <= 0 || !collecting_exit(r) { return }
+    if r.nr == 247 && (r.a & 0xffffffff) != 1 { return }
     table.watch_reap(r, selected, host)
 }
 
@@ -29,21 +37,24 @@ fn TaskIdentities.begin_reap(mut table: TaskIdentities, r: Request, selected: u3
 // duplicate in its own PID namespace. A private file table stays
 // private until it can return from waitid and clone again.
 fn TaskIdentities.pidfd_reap(mut table: TaskIdentities, r: Request, host: i32, exclusive: bool) {
-    if !exclusive || host <= 0 || r.nr != 247 || (r.a & 0xffffffff) != 3 || (r.d & 0xffffffff) != 4 { return }
+    if !exclusive || host <= 0 || r.nr != 247 || (r.a & 0xffffffff) != 3 || !collecting_exit(r) { return }
     table.watch_reap(r, 0, host)
 }
 
-priv fn TaskIdentities.watch_reap(mut table: TaskIdentities, r: Request, selected: u32, host: i32) {
+fn TaskIdentities.watch_reap(mut table: TaskIdentities, r: Request, selected: u32, host: i32) {
     let tid = r.tid.to_i32()
     let caller = table.births.lookup(tid) ?? { return }
+    let flags = if r.nr == 61 { r.c } else { r.d }
+    let mixed = (flags & 10) != 0
     let generation = if table.births.lookup(host) is .Some(child) {
+        if mixed && !table.no_job_stop(host) { return }
         if !(child.wait_class is .Process) || child.creator == 0 { return }
         let owner = table.births.lookup(child.creator_tid) ?? { return }
         if owner.serial != child.creator || caller.group != owner.group { return }
         child.serial
     } else {
         let child = table.exits.lookup(host) ?? { return }
-        if child.parent_group != caller.group { return }
+        if child.parent_group != caller.group || (mixed && !child.stop_free) { return }
         child.generation
     }
     let group = table.groups.lookup(caller.group) ?? { return }
@@ -52,7 +63,8 @@ priv fn TaskIdentities.watch_reap(mut table: TaskIdentities, r: Request, selecte
     table.groups.insert(caller.group, group)
     table.reaps.insert(tid, ReapAttempt { syscall: r.nr.to_u64(), waiter: caller.serial, group: caller.group,
         child: host, generation, expected: if r.nr == 61 { selected.to_u64() } else { 0u64 },
-        job: r.nr == 61 && (r.a & 0xffffffff) != selected.to_u64(), job_serial: table.jobs.serial })
+        job: if r.nr == 61 { (r.a & 0xffffffff) != selected.to_u64() } else { (r.a & 1) == 0 },
+        mixed, job_serial: table.jobs.serial })
 }
 
 fn TaskIdentities.reaping(table: TaskIdentities, tid: i32) -> u64 {
@@ -83,12 +95,19 @@ fn TaskIdentities.finish_reap(mut table: TaskIdentities, tid: i32, result: u64) 
     let untouched = (pending.syscall == 61 && result == 0) || result == 0xfffffffffffffe00 ||
         result == 0xfffffffffffffffc || result == 0xfffffffffffffff6
     table.end_reap(pending.group, untouched)
-    if result != pending.expected || (pending.job && !table.same_job_wait(pending)) { return false }
+    if pending.job {
+        let selected = table.selected_child(pending, result) ?? { return false }
+        pending.child = selected.host
+        pending.generation = selected.generation
+    } else if result != pending.expected { return false }
     let owner = table.births.lookup(tid) ?? { return false }
     if owner.serial != pending.waiter || owner.group != pending.group { return false }
     let exit = table.exits.lookup(pending.child) ?? { return false }
     if exit.generation != pending.generation || exit.parent_group != pending.group { return false }
-    if table.single.parent != 0 { table.family_reap(pending) }
+    // A stop may be consumed just before a resume and exit. The
+    // retained final status cannot alone identify a mixed result.
+    if pending.mixed && !exit.stop_free { return false }
+    if table.family.parent != 0 { table.family_reap(pending) }
     let _ = table.exits.remove(pending.child)
     true
 }
@@ -200,4 +219,38 @@ test "only private, unambiguous pidfd waits can retire an observed exit" {
     table.born(80, 81, .Worker)
     table.pidfd_reap(r, 81, true)
     assert table.reaping(80) == 0
+}
+
+test "mixed receipts need a stop-free lifetime up to the actual exit" {
+    for number in [61u64, 247] {
+        for flags in [2u64, 8, 10] {
+            for transition in 0..5 {
+                let table = TaskIdentities {}
+                table.new_group(70, fresh_group())
+                table.born(70, 71, .Process)
+                table.clean_birth(71)
+                let r = Request { fd: -1, id: 0, tid: 70, nr: number.to_u32(), a: if number == 61 { 2u64 } else { 1u64 },
+                    b: 2, c: flags, d: flags | 4 }
+                if transition == 1 { table.before_stop(71) }
+                if transition == 4 {
+                    table.record_exit(71, 0)
+                    table.forget(71)
+                }
+                table.begin_reap(r, 2, 71)
+                assert (table.reaping(70) == number) == (transition != 1)
+                if transition == 2 { table.before_stop(71) }
+                if transition == 3 {
+                    table.born(71, 72, .Worker)
+                    table.forget(72)
+                }
+                if transition != 4 {
+                    table.record_exit(71, 0)
+                    table.forget(71)
+                }
+                let collected = transition == 0 || transition == 4
+                assert table.finish_reap(70, if number == 61 { 2u64 } else { 0u64 }) == collected
+                assert table.exits.contains(71) != collected
+            }
+        }
+    }
 }

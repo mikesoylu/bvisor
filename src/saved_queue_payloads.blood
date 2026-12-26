@@ -1,0 +1,87 @@
+namespace bvisor
+
+fn queue_payload_count(queues: Vec<QueueImage>) -> u64 {
+    let count = 0u64
+    for queue in queues { count = count + queue.pending.len() }
+    count
+}
+
+fn validate_queue_payloads(queues: Vec<QueueImage>) fails { Error } {
+    ensure(queue_payload_count(queues) <= QUEUE_STORE_COUNT, "too many pending POSIX messages")?
+    let remaining = QUEUE_STORE_BYTES
+    for queue in queues {
+        ensure(queue.pending.len() <= queue.length && queue.pending.len() <= QUEUE_STORE_DEPTH,
+            "pending messages exceed POSIX queue depth")?
+        for item in queue.pending {
+            ensure(item.priority < 32768 && item.body.len() <= queue.size && item.body.len() <= remaining,
+                "invalid POSIX message priority or size")?
+            remaining = remaining - item.body.len()
+        }
+    }
+}
+
+// Never drain a queue. A complete private history must match the live
+// count, including messages whose payload is empty.
+fn QueueStore.snapshot(s: QueueStore, device: u64, inode: u64, count: u64) -> Vec<QueuePayload> fails { Error } {
+    if count == 0 { return [] }
+    ensure(s.eligible(device, inode), "untracked POSIX queue with pending messages")?
+    let .Some(list) = s.entries.get_view(inode) else { fail Error { message: "missing POSIX queue messages" } }
+    ensure(list.len() == count, "incomplete POSIX queue messages")?
+    list.to_owned()
+}
+
+// Fill each exclusive queue before publishing epoll watches or one-shot
+// registrations. Linux also applies the loader's message queue limit.
+fn replay_queue_payloads(fd: i32, messages: Vec<QueuePayload>) needs { Linux } fails { std.os.Errno } {
+    for item in messages {
+        let _ = Linux.mq_post(242, fd.to_i64(), item.body.view_of(), item.body.len(), item.priority.to_u64(), [0, 0])?
+    }
+}
+
+priv fn reopened_queue(task: TaskImage, init: Task, children: Vec<i32>, root: i32, index: u64)
+    -> i32 needs { Linux } fails { Error, std.os.Errno } {
+    let entry = task.mqueues[index]
+    if !entry.removed {
+        return Linux.anchored(437, root.to_i64(), "${entry.name}\0", [0xa0800, 0, 0xf], 24)?.to_i32()
+    }
+    for f in task.entries {
+        if f.kind != "mqueue" || f.inode != index + 1 { continue }
+        let owner = if holds_description(task, 1, f.fd) { init.pid } else {
+            for i in 0..task.forks.len() {
+                if holds_description(task, task.forks[i].process.tid, f.fd) { break children[task.workers.len() + i] }
+            } else { continue }
+        }
+        let pin = Linux.pidfd(434, owner.to_i64(), 0)?
+        defer close(pin.to_i32())
+        let slot = original_number(task.replacements, f.fd)
+        return Linux.get_task_fd(438, pin, slot.to_i64(), 0)?.to_i32()
+    }
+    fail Error { message: "missing restored POSIX message owner" }
+}
+
+// Validate kernel-created identities with the whole family stopped.
+// No supervisor inode, host PID or handle comes from the image.
+fn restore_queue_payloads(mut k: Kernel, task: TaskImage, init: Task, children: Vec<i32>)
+    needs { Linux } fails { Error, std.os.Errno } {
+    if queue_payload_count(task.mqueues) == 0 { return }
+    ensure(k.posix.contents.device != 0 && k.queue_root >= 0 && k.posix.contents.count == 0 &&
+        children.len() == task.workers.len() + task.forks.len(), "POSIX messages need private tracked queues")?
+    validate_mqueues(task)?
+    let restored = QueueStore { device: k.posix.contents.device }
+    for i in 0..task.mqueues.len() {
+        let q = task.mqueues[i]
+        if q.pending.is_empty() { continue }
+        let fd = reopened_queue(task, init, children, k.queue_root, i)?
+        defer close(fd)
+        let st = stat_words(fd)?
+        ensure(restored.eligible(st[0], st[1]) && !restored.entries.contains(st[1]),
+            "unexpected restored POSIX message identity")?
+        for message in q.pending { restored.total = restored.total + message.body.len() }
+        restored.count = restored.count + q.pending.len()
+        restored.entries.insert(st[1], q.pending.clone())
+        let actual = inspect_mqueue(fd, st, q.name, q.removed, restored)?
+        ensure(actual.pending.len() == q.pending.len() && actual.size == q.size && actual.length == q.length &&
+            actual.mode == q.mode, "restored POSIX message state changed")?
+    }
+    k.posix.contents = move restored
+}

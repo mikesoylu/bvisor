@@ -1,0 +1,167 @@
+namespace bvisor
+
+// A private queue keeps the send buffer it already owns. Linux still
+// enforces RLIMIT_MSGQUEUE, poll/epoll readiness, file status and queue
+// limits. Preserve the full interoperable message in the backing queue,
+// including when a descriptor leaves the supervisor's control.
+const QUEUE_STORE_BYTES: u64 = 131072
+const QUEUE_STORE_COUNT: u64 = 512
+const QUEUE_STORE_DEPTH: u64 = 128
+
+@derive(std.Json)
+struct QueuePayload {
+    priority: u32
+    body: Vec<u8>
+}
+
+struct QueueStore {
+    device: u64 = 0
+    total: u64 = 0
+    count: u64 = 0
+    entries: Map<u64, Vec<QueuePayload>> = Map.new<u64, Vec<QueuePayload>>()
+    exported: Set<u64> = Set.new<u64>()
+}
+
+fn setup_queue_history(mut k: Kernel) needs { Linux } fails { std.os.Errno } {
+    if !k.posix.tracked || k.queue_root < 0 { return }
+    k.posix.device = stat_words(k.queue_root)?[0]
+    if !k.docker && !k.system_guest && !k.queues.shared {
+        k.posix.contents.device = k.posix.device
+    }
+}
+
+fn QueueStore.eligible(s: QueueStore, device: u64, inode: u64) -> bool {
+    s.device != 0 && device == s.device && inode > 0 && !s.exported.contains(inode)
+}
+
+fn QueueStore.retire(mut s: QueueStore, inode: u64) {
+    let .Some(list) = s.entries.remove(inode) else { return }
+    s.count = s.count - list.len()
+    for item in list { s.total = s.total - item.body.len() }
+}
+
+fn QueueStore.clear_messages(mut s: QueueStore) {
+    s.total = 0
+    s.count = 0
+    s.entries = Map.new<u64, Vec<QueuePayload>>()
+}
+
+fn QueueStore.expose(mut s: QueueStore, inode: u64) {
+    if s.device == 0 { return }
+    s.retire(inode)
+    if s.exported.len() >= QUEUE_STORE_COUNT {
+        // Do not forget an export and risk treating that object as
+        // private. Message I/O continues on the Linux descriptions.
+        s.device = 0
+        s.clear_messages()
+        s.exported = Set.new<u64>()
+        return
+    }
+    let _ = s.exported.insert(inode)
+}
+
+fn QueueStore.observe(mut s: QueueStore, device: u64, inode: u64, count: u64) {
+    if !s.eligible(device, inode) { return }
+    if s.entries.get_view(inode) is .Some(list) && list.len() != count {
+        // This also retires an old unlinked queue when its inode is
+        // reused. Capture always requires a complete live count.
+        s.retire(inode)
+    }
+}
+
+fn QueueStore.post(mut s: QueueStore, mut op: PosixQueueOp) {
+    if op.request.nr != 242 || !s.eligible(op.device, op.inode) { return }
+    let size = op.payload.len()
+    if size > QUEUE_STORE_BYTES { s.retire(op.inode); return }
+    if s.count >= QUEUE_STORE_COUNT || size > QUEUE_STORE_BYTES - s.total {
+        // Even unlinked messages with no final close observation
+        // cannot retain more than this global bound.
+        s.clear_messages()
+    }
+    if s.entries.get_view(op.inode) is .Some(current) && current.len() >= QUEUE_STORE_DEPTH {
+        s.retire(op.inode)
+        return
+    }
+    let list = s.entries.remove(op.inode) ?? Vec.new<QueuePayload>()
+    let data = std.mem.replace(mut op.payload, std.bytes.Bytes.new())
+    list.push(QueuePayload { priority: (op.request.d & 0xffffffff).to_u32(), body: std.bytes.Bytes.into_vec(data) })
+    s.entries.insert(op.inode, move list)
+    s.total = s.total + size
+    s.count = s.count + 1
+}
+
+// Select the highest priority, breaking ties by insertion order. Consume
+// the backing receipt only once. A discrepancy discards the local state,
+// so the caller always receives the message removed from its own queue.
+fn QueueStore.receive(mut s: QueueStore, op: PosixQueueOp, actual: [u8], priority: u32)
+    -> Option<QueuePayload> needs { Linux } {
+    if !s.eligible(op.device, op.inode) { return .None }
+    let .Some(list) = s.entries.remove(op.inode) else { return .None }
+    let best = 0u64
+    for i in 1..list.len() {
+        if list[i].priority > list[best].priority { best = i }
+    }
+    let item = list.remove(best) ?? { return .None }
+    s.total = s.total - item.body.len()
+    s.count = s.count - 1
+    if !list.is_empty() { s.entries.insert(op.inode, move list) }
+    if item.priority != priority || item.body.len() != actual.len() ||
+        (!actual.is_empty() && Linux.compare(item.body.view_of(), actual, actual.len()) != 0) {
+        s.retire(op.inode)
+        return .None
+    }
+    .Some(move item)
+}
+
+test "queue payloads preserve priority and FIFO ties, including empty messages" {
+    let s = QueueStore { device: 11 }
+    let request = Request { fd: -1, id: 0, tid: 1, nr: 242, a: 3, b: 0, c: 0 }
+    let op = PosixQueueOp { request, fd: 4, deadline: MQ_FOREVER, size: 40, device: 11, inode: 2 }
+    s.post(mut op)
+    op.request.d = 32767
+    for i in 1u64..3 {
+        op.payload.push_byte(i.to_u8())
+        s.post(mut op)
+        assert op.payload.is_empty()
+    }
+    assert s.total == 2 && s.count == 3
+    assert s.snapshot(11, 2, 3)?.len() == 3
+    assert (try s.snapshot(11, 2, 2)).is_err()
+    assert (try s.snapshot(12, 2, 3)).is_err()
+    provide { Linux } {
+        assert s.receive(op, [1], 32767).is_some()
+        assert s.receive(op, [2], 32767).is_some()
+        assert s.receive(op, [], 0).is_some()
+    }
+    assert s.total == 0 && s.count == 0 && s.entries.is_empty()
+}
+
+test "queue history retires mismatches, exported descriptions and over-budget data" {
+    let s = QueueStore { device: 11 }
+    let request = Request { fd: -1, id: 0, tid: 1, nr: 242, a: 3, b: 0, c: 0 }
+    let op = PosixQueueOp { request, fd: 4, deadline: MQ_FOREVER, size: 40, device: 11, inode: 2 }
+    s.post(mut op)
+    s.observe(11, 2, 0)
+    assert s.count == 0
+    s.post(mut op)
+    s.post(mut op)
+    provide { Linux } {
+        assert s.receive(op, [1], 0).is_none() && s.count == 0
+        op.payload.push_byte(2)
+        s.post(mut op)
+        s.post(mut op)
+        assert s.receive(op, [3], 0).is_none() && s.count == 0 && s.total == 0
+    }
+    for _ in 0..(QUEUE_STORE_DEPTH + 1) { s.post(mut op) }
+    assert s.count == 0
+    op.payload = std.bytes.Bytes.zeroed(QUEUE_STORE_BYTES + 1)
+    s.post(mut op)
+    assert s.total == 0 && s.count == 0
+    op.payload = std.bytes.Bytes.zeroed(1)
+    s.post(mut op)
+    s.expose(2)
+    s.post(mut op)
+    assert s.count == 0 && !s.eligible(11, 2) && s.eligible(11, 3)
+    for i in 3..(QUEUE_STORE_COUNT + 4) { s.expose(i) }
+    assert s.device == 0 && !s.eligible(11, 4) && s.exported.is_empty()
+}

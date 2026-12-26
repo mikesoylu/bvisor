@@ -24,6 +24,31 @@ priv fn self_metadata_path(path: str) -> bool {
     }
 }
 
+// Numeric spellings only qualify when expanding the caller's alias
+// would produce the exact original path. Never translate another PID,
+// assume the leader's table is shared, or normalize a directory walk.
+priv fn caller_record(path: str, ids: (u64, u64)) -> str {
+    let task = "/proc/${ids.0}/task/${ids.1}"
+    let process = "/proc/${ids.0}"
+    let thread = path == task || path.starts_with("$task/")
+    if !thread && path != process && !path.starts_with("$process/") { return "" }
+    let base = if thread { task } else { process }
+    let alias = if thread { "/proc/thread-self" } else { "/proc/self" }
+    let name = "$alias${path[base.len()..path.len()]}"
+    if self_metadata_path(name) { name } else { "" }
+}
+
+test "numeric process metadata names require an exact round trip" {
+    let ids = (21u64, 23u64)
+    assert caller_record("/proc/21", ids) == "/proc/self"
+    assert caller_record("/proc/21/status", ids) == "/proc/self/status"
+    assert caller_record("/proc/21/task/23/fd/4", ids) == "/proc/thread-self/fd/4"
+    for path in ["/proc/210/fd/4", "/proc/021/fd/4", "/proc/23/fd/4", "/proc/21/task/21/fd/4",
+                 "/proc/21/task/23x/fd/4", "/proc/21/task/23/fd/04", "/proc/21/../21/fd/4"] {
+        assert caller_record(path, ids).is_empty()
+    }
+}
+
 // Pin the link itself, without following it as the supervisor.
 // A numeric lookup must land on the same proc mount.
 priv fn self_link_pin(mut v: ApplicationVfs, r: Request, alias: str) -> i32 needs { Linux } {
@@ -56,29 +81,115 @@ fn application_self_link(mut k: Kernel, r: Request, path: str) -> str needs { Li
     if path == "/proc/self" { "${ids.0}" } else { "${ids.0}/task/${ids.1}" }
 }
 
+// The anonymous filesystems have no guest pathname. Derive names
+// only from a recognized filesystem and the same pinned object. Do
+// not return arbitrary kernel object labels or supervisor paths.
+priv fn anonymous_link(kind: u64, magic: u64, inode: u64) -> str {
+    if kind == 0x1000 && magic == 0x50495045 { return "pipe:[$inode]" }
+    if kind == 0xc000 && magic == 0x534f434b { return "socket:[$inode]" }
+    ""
+}
+
+priv fn anonymous_name(fd: i32, st: [u64]) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    let kind = st[3] & 0xf000
+    let magic = fs_type(fd)?
+    let name = anonymous_link(kind, magic, st[1])
+    if !name.is_empty() {
+        let out = std.bytes.Bytes.new()
+        out.push_str(name)
+        return out
+    }
+    if kind != 0 || magic != 0x09041934 { fail std.os.Errno { code: 18 } }
+    let out = std.bytes.Bytes.zeroed(64)
+    let n = provide { std.mem.Arena } {
+        Linux.readlink_fd(267, -100, cstr("/proc/self/fd/$fd")?, mut out.slice_mut(0, 64), 64)?.to_u64()
+    }
+    let label = out.view_range(0, n)
+    if label != b"anon_inode:[eventfd]" && label != b"anon_inode:[eventpoll]" &&
+        label != b"anon_inode:[timerfd]" && label != b"anon_inode:[signalfd]" && label != b"anon_inode:inotify" {
+        fail std.os.Errno { code: 18 }
+    }
+    out.resize(n, 0)
+    out
+}
+
+test "proc links distinguish anonymous pipes and sockets from named filesystem nodes" {
+    assert anonymous_link(0x1000, 0x50495045, 123) == "pipe:[123]"
+    assert anonymous_link(0xc000, 0x534f434b, 456) == "socket:[456]"
+    assert anonymous_link(0x1000, 0x01021994, 123).is_empty()
+    assert anonymous_link(0xc000, 0x01021994, 456).is_empty()
+    assert anonymous_link(0x8000, 0x534f434b, 456).is_empty()
+}
+
+// A proc magic link can refer to a special object, a deleted name,
+// or a file outside the visible root. Only publish a raw name that
+// resolves back to this exact object in the current guest tree.
+// A final O_PATH symlink describes the link itself, never its target.
+priv fn checked_self_name(mut v: ApplicationVfs, r: Request, fd: i32, st: [u64])
+    -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    if st[2] == 0 || kernel_filesystem(fs_type(fd)?) { fail std.os.Errno { code: 18 } }
+    let name = descriptor_candidate(fd)?
+    let file = v.pin(r, name, CHANGE_CWD, true, 4)?
+    if file < 0 { fail std.os.Errno { code: 18 } }
+    defer close(file)
+    confirm_open_name(fd, st, file, st[3] & 0xf000)?
+    let current = descriptor_candidate(fd)?
+    if current.view_of() != name.view_of() { fail std.os.Errno { code: 18 } }
+    name
+}
+
 fn application_self_metadata(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitMemory,
     path: str, nofollow: bool) -> bool needs { Linux } fails { std.os.Errno } {
-    if (r.nr != 4 && r.nr != 6 && r.nr != 262 && r.nr != 332) || !self_metadata_path(path) ||
+    let reading = r.nr == 89 || r.nr == 267
+    if (!reading && r.nr != 4 && r.nr != 6 && r.nr != 262 && r.nr != 332) ||
         k.docker || !k.fuse.target.is_empty() || !listed_path(k, path) || k.stubs.contains(path) { return false }
-    let alias = self_alias(path)
+    let status = ""
+    let name = path.clone()
+    if !self_metadata_path(path) {
+        if path.len() <= 6 || !path.starts_with("/proc/") || path.byte(6) < 49 || path.byte(6) > 57 { return false }
+        status = proc_numeric("/proc/${r.tid}/status")
+        let ids = caller_ids(status) ?? { return false }
+        name = caller_record(path, ids)
+        if name.is_empty() || !listed_path(k, name) || k.stubs.contains(name) { return false }
+    }
+    let alias = self_alias(name)
+    if reading {
+        let tail = name[alias.len()..name.len()]
+        if nofollow || (tail != "/cwd" && tail != "/root" && tail != "/exe" && !tail.starts_with("/fd/")) {
+            return false
+        }
+    }
     let link = self_link_pin(mut k.vfs, r, alias)
     if link < 0 { return false }
     defer close(link)
     let mount = mount_key(link) ?? { return false }
     let handle = if nofollow && alias == path { FileBorrow { fd: link } }
-        else { proc_self_pin(mut k.vfs, r, tasks, path, nofollow, mount.id) ?? { return false } }
+        else { proc_self_pin(mut k.vfs, r, tasks, name, nofollow, mount.id, status) ?? { return false } }
     if handle.fd < 0 { return false }
-    let tcp = false
-    defer { if tcp { release_tcp(k.completions, handle.fd) } else { handle.release() } }
-    // Leave task-dependent transport and device metadata to the guest.
-    let st = stat_words(handle.fd) ?? { return false }
+    let st = stat_words(handle.fd) ?? { handle.release(); return false }
     let kind = st[3] & 0xf000
-    if kind != 0x8000 && kind != 0x4000 && kind != 0xa000 {
-        tcp = handle.temporary && kind == 0xc000 && (socket_scalar(handle.fd, 38) ?? 0) == 6
-        return false
+    let stored = kind == 0x8000 || kind == 0x4000 || kind == 0xa000
+    if reading {
+        // Drop the transient pin before the task can observe a
+        // successful lookup, close its last writer and expect EOF.
+        let target = if stored { checked_self_name(mut k.vfs, r, handle.fd, st) ?? std.bytes.Bytes.new() }
+            else { anonymous_name(handle.fd, st) ?? std.bytes.Bytes.new() }
+        if handle.temporary && kind == 0xc000 && (socket_scalar(handle.fd, 38) ?? 0) == 6 {
+            release_tcp(k.completions, handle.fd)
+        } else { handle.release() }
+        if target.len() == 0 { return false }
+        if !r.valid() { return true }
+        let n = std.num.min(target.len(), (if r.nr == 89 { r.c } else { r.d }) & 0xffffffff)
+        let code = window.output(tasks, r, if r.nr == 89 { r.b } else { r.c }, target.view_range(0, n))
+        r.respond(if code == 0 { n } else { 0 }, code)
+        k.vfs.self_names = k.vfs.self_names + 1
+    } else {
+        let tcp = handle.temporary && kind == 0xc000 && (socket_scalar(handle.fd, 38) ?? 0) == 6
+        defer { if tcp { release_tcp(k.completions, handle.fd) } else { handle.release() } }
+        if !stored { return false }
+        if !r.valid() { return true }
+        ordinary_metadata(r, tasks, mut window, handle.fd)?
     }
-    if !r.valid() { return true }
-    ordinary_metadata(r, tasks, mut window, handle.fd)?
     k.vfs.lookups = k.vfs.lookups + 1
     true
 }

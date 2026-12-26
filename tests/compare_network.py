@@ -128,6 +128,40 @@ def observe_guest(samples, include_differences=False):
         n = lib.recvmmsg(reader.fileno(), receive, 6, socket.MSG_DONTWAIT, None)
         seen[name + " empty batch"] = [n, ctypes.get_errno() if n < 0 else 0]
 
+    def stamp_buffers(headers, count):
+        sources = ctypes.create_string_buffer(count * 32)
+        controls = ctypes.create_string_buffer(count * 32)
+        for i in range(count):
+            struct.pack_into("=QI", headers, i * 64, ctypes.addressof(sources) + i * 32, 32)
+            struct.pack_into("=QQ", headers, i * 64 + 32, ctypes.addressof(controls) + i * 32, 32)
+        return sources, controls
+
+    def stamp_results(writer, headers, count, sources, controls):
+        family = writer.family
+        sender, port = writer.getsockname()[:2]
+        raw = struct.pack("=H", family) + struct.pack("!H", port)
+        raw += (bytes(4) if family == socket.AF_INET6 else b"") + socket.inet_pton(family, sender)
+        stamps = [struct.unpack_from("=QIIqq", controls, i * 32) for i in range(count)]
+        return {
+            "sources": [sources.raw[i * 32:i * 32 + len(raw)] == raw for i in range(count)],
+            "source lengths": [struct.unpack_from("=I", headers, i * 64 + 8)[0] for i in range(count)],
+            "status": [struct.unpack_from("=QI4xI", headers, i * 64 + 40) for i in range(count)],
+            "timestamps": [stamp[:3] == (32, 1, 29) and stamp[3] > 0 and 0 <= stamp[4] < 10**6
+                           for stamp in stamps],
+        }
+
+    def batch_metadata(name, writer, reader):
+        lib = ctypes.CDLL(None, use_errno=True)
+        data = ctypes.create_string_buffer(12)
+        headers, vectors = batch_headers(data, 3, 4)
+        targets = stamp_buffers(headers, 3)
+        for i in range(3):
+            writer.send(bytes([i + 1]) * 4)
+        count = lib.recvmmsg(reader.fileno(), headers, 3, socket.MSG_DONTWAIT, None)
+        seen[name + " stamped batch"] = [count, data.raw.hex()]
+        for field, value in stamp_results(writer, headers, count, *targets).items():
+            seen[name + " batch " + field] = value
+
     def udp(name, family, ip):
         with socket.socket(family, socket.SOCK_DGRAM) as reader, \
                 socket.socket(family, socket.SOCK_DGRAM) as writer:
@@ -154,6 +188,7 @@ def observe_guest(samples, include_differences=False):
             batch_results(name, writer, reader)
             reader.setsockopt(socket.SOL_SOCKET, 29, 1)  # SO_TIMESTAMP on amd64
             seen[name + " timestamp option"] = reader.getsockopt(socket.SOL_SOCKET, 29)
+            batch_metadata(name, writer, reader)
             writer.send(b"stamp")
             peek = reader.recvmsg(16, 64, socket.MSG_PEEK)
             got = reader.recvmsg(16, 64)
@@ -402,7 +437,7 @@ def observe_guest(samples, include_differences=False):
                 raise ValueError(f"{name} server failed")
             timings[name] = elapsed
 
-    def bench_udp_batch():
+    def bench_udp_batch(stamp=False):
         # Measure a complete connected sendmmsg/recvmmsg exchange. The
         # timing is per datagram, including copies and completion records.
         count = 16
@@ -420,6 +455,9 @@ def observe_guest(samples, include_differences=False):
             tx.connect(rx.getsockname())
             rx.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 524288)
             rx.setsockopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, struct.pack("ll", 3, 0))
+            if stamp:
+                rx.setsockopt(socket.SOL_SOCKET, 29, 1)  # SO_TIMESTAMP
+                targets = stamp_buffers(readers, count)
             elapsed = []
             for step in range(samples + 1):
                 start = time.perf_counter_ns()
@@ -437,10 +475,17 @@ def observe_guest(samples, include_differences=False):
                         raise ValueError("UDP batch payload mismatch")
                 if step:
                     elapsed.append((time.perf_counter_ns() - start) / (loops * count * 1000))
-            timings["UDP batch 16"] = elapsed
+            if stamp:
+                # Validate the last full receive outside the timing loop.
+                records = stamp_results(tx, readers, count, *targets)
+                if (not all(records["sources"]) or not all(records["timestamps"]) or
+                        records["source lengths"] != [16] * count or records["status"] != [(32, 0, length)] * count):
+                    raise ValueError("UDP batch metadata mismatch")
+            timings["UDP stamp 16" if stamp else "UDP batch 16"] = elapsed
 
     if samples:
         bench_udp_batch()
+        bench_udp_batch(stamp=True)
         exchange("GET reuse 4K", 4096, stream=True)
         exchange("GET fresh 4K", 4096, stream=True, fresh=True)
         exchange("UDP echo 128", 128, stream=False)
