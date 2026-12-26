@@ -339,10 +339,22 @@ def check_nested_devices(guest):
         my $events = syscall(41, 16, 2, 15);
         my $port = pack("SSLL", 16, 0, 424242, 0);
         die "uevent: $!" if $events < 0 || syscall(49, $events, $port, length($port)) < 0;
+        my @handles;
         for (1..8) {
             my $handle = "\0" x 8;
             die "io_setup: $!" unless syscall(206, 512, $handle) == 0;
+            push @handles, unpack("Q", $handle);
         }
+        # Hold both workloads' entire poll allowances at the same time.
+        # A partial batch fills the last slot, even on another context.
+        my $event = syscall(290, 0, 0);
+        die "eventfd: $!" if $event < 0;
+        my @iocbs = map { pack("Qx8Sx2LQx32", $_, 5, $event, 1) } (0..16);
+        die "initial polls: $!" unless syscall(209, $handles[0], 15, pack("p*", @iocbs)) == 15;
+        die "partial polls: $!" unless syscall(209, $handles[1], 2, pack("p*", @iocbs[15,16])) == 1;
+        die "excess poll" unless syscall(209, $handles[2], 1, pack("p", $iocbs[16])) < 0 && $! == 11;
+        die "cancel: $!" unless syscall(210, $handles[0], $iocbs[0], 0) < 0 && $! == 115;
+        die "reused poll: $!" unless syscall(209, $handles[2], 1, pack("p", $iocbs[16])) == 1;
         my $extra = "\0" x 8;
         die "aio budget" unless syscall(206, 1, $extra) < 0 && $! == 11;
         my $target = "/tmp/view";
