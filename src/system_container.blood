@@ -1,34 +1,52 @@
 namespace bvisor
 
+// Only the operator's command line selects service management. Neither
+// an OCI entrypoint, an image annotation nor a shim request can opt in.
+// On bundle launches the explicit command must match the complete argv.
+fn boot_init(command: str, args: Vec<str>) -> bool {
+    let at = match command {
+        "spec" | "do" => 0u64,
+        "run" | "create" => 1u64,
+        _ => return false,
+    }
+    if args.len() != at + 1 { return false }
+    match args[at] {
+        "/sbin/init" | "/usr/lib/systemd/systemd" | "/lib/systemd/systemd" => true,
+        _ => false,
+    }
+}
+
 // A system container manages its own service accounts, child mounts and
 // cgroups. Only the operator can select this profile. In particular a bundle
 // cannot request it through linux.capabilities, annotations or a mount.
 fn system_config(mut o: Options, mut c: Config) needs { Linux } fails { Error } {
-    ensure(Linux.uid() == 0 && Linux.gid() == 0, "--system needs unshare --map-auto --map-root-user --mount")?
+    ensure(Linux.uid() == 0 && Linux.gid() == 0, "launching init needs unshare --map-auto --map-root-user --mount")?
     let owner = docker_rootless_uid(proc_text("/proc/self/uid_map"))
     ensure(owner.is_some() && docker_rootless_uid(proc_text("/proc/self/gid_map")).is_some() &&
-        proc_text("/proc/self/setgroups").trim() == "allow", "--system requires a rootless login and 65535 subordinate UIDs and GIDs")?
+        proc_text("/proc/self/setgroups").trim() == "allow", "launching init requires a rootless login and 65535 subordinate UIDs and GIDs")?
     o.rootless_uid = owner
     system_policy(mut o, mut c)?
 }
 
 fn system_policy(mut o: Options, mut c: Config) fails { Error } {
+    ensure(boot_init(o.command, o.args) && c.process.args.len() == 1 &&
+        c.process.args[0] == o.args[o.args.len() - 1], "init command must match the bundle entrypoint")?
     ensure(!o.shim_docker && o.shim_group.is_empty() && !o.infrastructure && o.sandbox.is_empty() &&
         !o.ignore_cgroups && o.device_cgroup == "skip" && !c.hooks.any() && !o.hooks &&
         c.linux.uidMappings.is_empty() && c.linux.gidMappings.is_empty() && c.linux.sysctl.is_empty() &&
         c.process.user.uid == 0 && c.process.user.gid == 0 && c.process.capabilities.is_none() &&
         c.linux.devices.is_empty() && c.linux.device_access == 255 && !c.process.terminal &&
         c.linux.rootfsPropagation == "private" && c.linux.cgroupsPath.is_empty(),
-        "--system requires standalone namespace root, private namespaces and delegated cgroup v2")?
+        "launching init requires standalone namespace root, private namespaces and delegated cgroup v2")?
     ensure(!o.host_network && !o.shim_cni && !o.host_loopback && o.execution.ports.is_empty() &&
         o.network_proxy.is_empty() && o.passt.is_empty() && o.netgofer == "off" && !o.netlink_route &&
         o.targets.is_empty() && o.sources.is_empty() && o.exec_path.is_empty() && o.directfs && !o.separate_gofer_net &&
         !o.overlay_disabled && !o.allow_upper_tar && o.images.is_empty() && o.erofs.is_empty() && o.restore.is_empty() && c.root.path != "/" &&
         o.backend is .Systrap && !o.iouring && o.guest_landlock == 0,
-        "--system needs systrap, private networking and a dedicated memory-backed rootfs without donated descriptors")?
-    ensure(!c.root.readonly, "--system requires a writable guest root, use runb --system spec")?
+        "launching init needs systrap, private networking and a dedicated memory-backed rootfs without donated descriptors")?
+    ensure(!c.root.readonly, "launching init requires a writable guest root, use runb spec -- /sbin/init")?
     ensure(c.linux.maskedPaths.is_empty() && c.linux.readonlyPaths.is_empty(),
-        "--system does not support additional path masks")?
+        "launching init does not support additional path masks")?
     if !o.overlay { overlay_mode(mut o, "root:memory")? }
     let paths = Set.new<str>()
     for m in c.mounts {
@@ -371,22 +389,28 @@ test "only the operator can select a system guest and its private subtree" {
     let bad = "{\"system_guest\":true,${raw[1..raw.len()]}"
     let invalid: Option<Config> = try parse_config(bad)
     assert invalid.is_none()
-    for cmd in ["exec", "restore", "bwrap", "install"] {
-        assert (try options(["--system", cmd.clone()], "/state")).is_err()
+    for cmd in ["exec", "restore", "bwrap", "install", "start"] {
+        assert !boot_init(cmd, ["lab", "/sbin/init"])
     }
+    assert !boot_init("run", ["lab"]) && !boot_init("create", ["lab", "/sbin/init", "extra"])
+    assert !boot_init("do", ["/sbin/../sbin/init"]) && !boot_init("spec", ["/bin/sh"])
+    assert boot_init("do", ["/sbin/init"]) && boot_init("spec", ["/lib/systemd/systemd"])
+    assert boot_init("create", ["lab", "/usr/lib/systemd/systemd"])
     let c = parse_config(raw)?
-    let o = options(["--system", "run"], "/state")?
+    let o = options(["run", "lab", "/sbin/init"], "/state")?
     assert o.system_guest && !c.system_guest
     assert (try system_policy(mut o, mut c)).is_err()
-    c = parse_config(launch_spec([], "/", true))?
+    c = parse_config(launch_spec(["/bin/sh"], "/", true))?
+    assert (try system_policy(mut o, mut c)).is_err()
+    c = parse_config(launch_spec(["/sbin/init"], "/", true))?
     assert c.process.args[0] == "/sbin/init" && !c.root.readonly
     for mode in ["--network=host", "--ignore-cgroups", "--overlay2=none"] {
-        let incompatible = options(["--system", mode.clone(), "run"], "/state")?
+        let incompatible = options([mode.clone(), "run", "lab", "/sbin/init"], "/state")?
         assert (try system_policy(mut incompatible, mut c)).is_err()
     }
-    let hooks = options(["--system", "run", "--allow-hooks"], "/state")?
+    let hooks = options(["run", "--allow-hooks", "lab", "/sbin/init"], "/state")?
     assert (try system_policy(mut hooks, mut c)).is_err()
-    let relay = options(["--system", "--network=sandbox", "run"], "/state")?
+    let relay = options(["--network=sandbox", "run", "lab", "/sbin/init"], "/state")?
     relay.host_loopback = true
     assert (try system_policy(mut relay, mut c)).is_err()
     let attached = c.clone()
@@ -444,9 +468,9 @@ fn system_reexec(words: Vec<str>, state: str) needs { Linux, std.sys.Fs, std.sys
     fails { Error, std.os.Errno, std.sys.IoError } {
     ensure(Linux.uid() != 0 && full_engine_map(proc_text("/proc/self/uid_map")) &&
         full_engine_map(proc_text("/proc/self/gid_map")),
-        "--system needs an unprivileged login with subordinate UIDs and GIDs")?
+        "launching init needs an unprivileged login with subordinate UIDs and GIDs")?
     for path in ["/usr/bin/unshare", "/usr/bin/newuidmap", "/usr/bin/newgidmap"] {
-        ensure(std.sys.Fs.exists(path)?, "--system needs util-linux and uidmap, missing $path")?
+        ensure(std.sys.Fs.exists(path)?, "launching init needs util-linux and uidmap, missing $path")?
     }
     let binary = std.sys.Fs.read_link("/proc/self/exe")?
     ensure(absolute(binary), "cannot locate runtime executable")?

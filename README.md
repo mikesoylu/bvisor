@@ -47,7 +47,7 @@ runb run --bundle ./my-oci-bundle demo
 
 ## Run Docker inside bVisor
 
-Boot a [rootless system container](SYSTEM_CONTAINERS.md) with systemd as PID 1 and its own Docker daemon. Use `runb --system` with a trusted guest image and subordinate IDs. This mode grants [extra permissions](SECURITY.md#rootless-system-containers) inside the sandbox.
+[Boot systemd and Docker](SYSTEM_CONTAINERS.md) as a regular user with a dedicated Linux rootfs and subordinate IDs. Each nested Docker workload gets its own [namespaces](SECURITY.md#rootless-system-containers).
 
 ## Use with Docker
 

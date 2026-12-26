@@ -1,8 +1,8 @@
 # Run systemd and Docker inside bVisor
 
-`runb --system` boots a **trusted** Linux system as a regular host user. systemd runs as PID 1. Docker runs inside that system with its own socket, containerd, images, volumes and networks. Guest root maps to your login on the host. The runtime needs neither KVM nor a host Docker socket.
+Boot a **trusted systemd image** as a regular host user. systemd runs as PID 1. Docker runs inside that system with its own socket, containerd, images, volumes and networks. Guest root maps to your login on the host. The runtime needs neither KVM nor a host Docker socket.
 
-Use the [ordinary profile](SECURITY.md#default-protections) for applications that do not need to manage services and containers. System mode runs systemd and Docker without Linux `SYS_ADMIN` or `NET_ADMIN` in the guest. Blood handles namespace and mount requests through [dedicated workers](SECURITY.md#rootless-system-containers). All services and inner containers share one trust domain.
+Keep systemd, Docker, runc and access to the Docker API under your control. Each nested workload gets its own user, PID, mount, IPC, UTS, network and cgroup namespaces. Blood [checks the boundary](SECURITY.md#rootless-system-containers) before the image starts and on each `docker exec`. The runtime remains experimental.
 
 ## Prepare a guest
 
@@ -17,7 +17,7 @@ From a source checkout, the [fixture builder](tests/system_rootfs.sh) can prepar
 ```sh
 bundle=$(mktemp -d)
 bash tests/system_rootfs.sh "$bundle/rootfs"
-runb --system spec --bundle "$bundle"
+runb spec --bundle "$bundle" -- /sbin/init
 ```
 
 To use your own image, unpack a trusted rootfs tar **as the same login** into a new directory in place of the builder step.
@@ -41,7 +41,7 @@ The generated spec gives `/var/lib/docker` a separate tmpfs for overlay2. Keep t
 The default is offline. Add `--network=sandbox` at launch to pull public images. This requires a usable host `/dev/net/tun` and a reachable public nameserver in the guest's `/etc/resolv.conf`. The example builder sets `1.1.1.1`.
 
 ```sh
-runb --system --network=sandbox run --bundle "$bundle" --detach lab
+runb --network=sandbox run --bundle "$bundle" --detach lab /sbin/init
 runb exec lab sh -ec 'timeout 30 sh -c "until test -S /run/systemd/private; do sleep 0.1; done"
   systemctl is-system-running --wait'
 runb exec lab systemctl is-active docker
@@ -49,17 +49,15 @@ runb exec lab docker run --rm hello-world
 runb exec lab docker run --rm --memory 64m --pids-limit 12 alpine id
 ```
 
-Use `--system` only on `spec`, `run`, `create` or `do`. Control commands use the existing container's policy. You can pass a different command after `spec --bundle "$bundle" --` or launch one directly with `runb --system do --root "$bundle/rootfs" /bin/sh`. To use a predelegated hierarchy, place `--cgroup-root DIR` before `run` or `create`.
+Name the init executable on the command line for both `spec` and `run` or `create`. The operator's command must match the bundle exactly. Supported paths are `/sbin/init`, `/lib/systemd/systemd` and `/usr/lib/systemd/systemd`. The OCI entrypoint alone cannot grant service management rights. For a foreground boot without a bundle, use `runb do --root "$bundle/rootfs" /sbin/init`. To use a predelegated hierarchy, place `--cgroup-root DIR` before the command.
 
-The inner Docker bridge can route IPv4 TCP and UDP through the sandbox relay. Inner `--network=host` refers to the system guest. Docker runs without `NET_ADMIN`. Blood handles the bridge, virtual Ethernet pairs, interface addresses, routes and selected network settings that Docker uses. The supported operations cover the default IPv4 bridge and a separate Docker bridge with one container interface named `eth0`. Arbitrary netlink commands, Docker firewall rules, port publishing to the physical host, external network helpers and host loopback access are outside this profile. Treat the inner containers as one trust domain.
+The inner Docker bridge can route IPv4 TCP and UDP through the sandbox relay. Docker runs without `NET_ADMIN`. Blood handles the bridge, virtual Ethernet pairs, interface addresses, routes and selected network settings. The supported operations cover the default IPv4 bridge and a separate Docker bridge with one container interface named `eth0`. Arbitrary netlink commands, Docker firewall rules, port publishing to the physical host, external network helpers and host loopback access are outside this profile. Use `--network none` for offline workloads.
 
 Blood tracks up to 256 active or pending private networks. A new socket uses the calling thread's network, and existing sockets keep theirs across namespace changes. Socket creation in a private network and route socket creation require matching real, effective, saved and filesystem IDs and at most 512 supplementary groups. Read the interface list from `/proc/net/dev` and IPv4 routes from `/proc/net/route`.
 
-An inner container's first process sees PID 1. Run `docker exec NAME ps` in an image with BusyBox to inspect processes in that view. Other PIDs can have gaps. Blood supports up to 256 active or pending PID namespaces. A PID namespace change through `unshare` or `setns` applies to future children. Mount a fresh procfs in the child for a private process list.
+Run `docker run --rm -it alpine /bin/sh` inside the system guest for an interactive shell. The first process is PID 1. Linux handles the private procfs, signals, orphan adoption and terminal process groups. `docker exec NAME ps` shows that container's processes. Blood tracks up to 256 active or pending PID namespaces.
 
-Run `docker run --rm -it alpine /bin/sh` inside the system guest for an interactive shell. Blood translates the foreground process group and session for the terminal. Use `--pid=container:NAME` to share a container’s process list. Inner `--pid=host` shares the system guest’s process list, including systemd and dockerd. Use it only for services that need that visibility.
-
-Use individual positive PIDs for signals. Group and broadcast signals, complete shell job control, full procfs traversal and Linux orphan adoption semantics are outside this implementation. Some interfaces can still reveal the surrounding system guest. The [security guide](SECURITY.md#rootless-system-containers) describes the limits.
+Use the default private namespaces. Sharing the controller's PID, IPC, UTS or network namespace or joining another container's PID namespace is unsupported. The controller can still manage every workload. Protect its Docker socket and avoid sharing writable volumes between tenants.
 
 Docker's `--hostname` follows the container's UTS namespace, including during `docker exec`. Blood tracks UTS membership, stores the hostname and domain name and answers `uname` and the corresponding proc file lookups. A system guest can have up to 256 active or pending private UTS namespaces. After the last member leaves, Blood retains the 64 most recently vacated name records for processes that rejoin through saved handles. Rejoining an older empty namespace starts with the system guest's names.
 
@@ -93,7 +91,7 @@ runb delete lab
 
 Use `runb delete --force lab` if init fails. A boot message about setting `RLIMIT_CORE` can occur because the runtime keeps the core file limit at zero. Check `systemctl is-system-running` for the actual startup result.
 
-System mode requires the default systrap platform. It rejects host binds, hooks, descriptor donation, custom OCI capabilities, additional path masks, shared sandboxes and checkpoint operations. The outer exec command accepts a command in the existing namespaces. Run services as other UIDs with `systemd-run --wait --pipe --uid=nobody id` or use Docker's `--user` inside the guest.
+Booting init requires the default systrap platform. The runtime rejects host binds, hooks, descriptor donation, custom OCI capabilities, additional path masks, shared sandboxes and checkpoint operations. The outer exec command accepts a command in the existing controller namespace. Use `docker exec` for a workload.
 
 ## Verify
 

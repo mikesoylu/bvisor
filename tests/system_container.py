@@ -193,12 +193,12 @@ def exercise(binary, rootfs, base, online):
     bundle.mkdir()
     (bundle / "rootfs").symlink_to(rootfs)
     cmd = [binary, "--root", base / "state"]
-    system = [*cmd, "--system"]
+    system = list(cmd)
     if os.environ.get("RB_CGROUP_ROOT"):
         system.extend(["--cgroup-root", os.environ["RB_CGROUP_ROOT"]])
     if online:
         system.append("--network=sandbox")
-    run(*system, "spec", "--bundle", bundle)
+    run(*system, "spec", "--bundle", bundle, "--", "/sbin/init")
     name = "system"
 
     def guest(*args):
@@ -211,7 +211,7 @@ def exercise(binary, rootfs, base, online):
     try:
         with log.open("w") as output:
             run(*system, "--strace", "--strace-syscalls=mq_open,mq_unlink,fsopen,fsconfig,fsmount,open_tree,move_mount,mount_setattr,mount,umount2,pivot_root",
-                "run", "--detach", "--bundle", bundle, name, stderr=output)
+                "run", "--detach", "--bundle", bundle, name, "/sbin/init", stderr=output)
         shell('timeout 30 sh -c "until test -S /run/systemd/private; do sleep 0.1; done"')
         assert guest("systemctl", "is-system-running", "--wait") == "running"
         shell("""
@@ -1204,7 +1204,7 @@ def exercise(binary, rootfs, base, online):
         # runs. No writable data survives the previous sandbox.
         with log.open("a") as output:
             # A created init keeps its configured stdout through start.
-            subprocess.run([*system, "create", "--bundle", bundle, name], stdin=subprocess.DEVNULL,
+            subprocess.run([*system, "create", "--bundle", bundle, name, "/sbin/init"], stdin=subprocess.DEVNULL,
                            stdout=output, stderr=output, timeout=30, check=True)
         assert json.loads(run(*cmd, "state", name))["status"] == "created"
         run(*cmd, "start", name)
