@@ -1,0 +1,206 @@
+namespace bvisor
+
+// The Linux amd64 signal ABI uses one u64. SIGKILL and SIGSTOP are
+// never maskable, even when passed in a full replacement set.
+const MASKABLE_SIGNALS: u64 = 0xfffffffffffbfeff
+
+priv fn update_signal_mask(previous: u64, how: u32, requested: u64) -> u64 fails { std.os.Errno } {
+    let next = match how {
+        0 => previous | requested,
+        1 => previous & ~requested,
+        2 => requested,
+        _ => fail std.os.Errno { code: 22 },
+    }
+    next & MASKABLE_SIGNALS
+}
+
+// Only the current stopped thread's memory is addressed here. Use a
+// regular permission-checked copy, never forced ptrace writes.
+priv fn signal_output(tid: i32, address: u64, mask: u64, size: u64) needs { Linux } fails { std.os.Errno } {
+    if size == 0 { return }
+    if address == 0 || size > 8 || address > 0x8000000000000000 - size { fail std.os.Errno { code: 14 } }
+    let data = std.bytes.Bytes.new()
+    data.push_u64_le(mask)
+    let src = copy_in(data)?
+    defer Linux.free(src)
+    if (Linux.write_init(tid, [src, size], 1, [address, size], 1, 0) ?? -1) != size.to_i64() {
+        fail std.os.Errno { code: 14 }
+    }
+}
+
+// Read the live mask at the stop. Delivery, sigreturn and temporary
+// masks in ppoll/pselect can all change it without rt_sigprocmask.
+// Commit before copying the old value out, including when that final
+// copy faults. No host syscall receives a guest-supplied set pointer.
+priv fn application_mask(r: Request) needs { Linux } fails { std.os.Errno } {
+    if r.d != 8 { fail std.os.Errno { code: 22 } }
+    let tid = r.tid.to_i32()
+    let how = (r.a & 0xffffffff).to_u32()
+    let old = [0u64]
+    if r.c != 0 || (r.b != 0 && how != 2) {
+        let _ = Linux.trace_vec(101, 0x420a, tid.to_i64(), 8, mut old)?
+    }
+    if r.b != 0 {
+        let data = stopped_bytes(tid, r.b, 8) ?? { fail std.os.Errno { code: 14 } }
+        let next = [update_signal_mask(old[0], how, std.bytes.load_u64_le(data, 0))?]
+        let _ = Linux.trace_vec(101, 0x420b, tid.to_i64(), 8, mut next)?
+    }
+    if r.c != 0 { signal_output(tid, r.c, old[0], 8)? }
+}
+
+priv fn queued_mask(status: str) -> u64 fails { Error } {
+    let local = image_number(descriptor_info(status, "SigPnd:")?)?
+    let shared = image_number(descriptor_info(status, "ShdPnd:")?)?
+    local | shared
+}
+
+priv fn pending_mask(status: str) -> u64 fails { Error } {
+    let blocked = image_number(descriptor_info(status, "SigBlk:")?)?
+    queued_mask(status)? & blocked
+}
+
+// A status record contains the local and shared signal queues and
+// mask from the same task. This is a query only. Never dequeue events.
+priv fn application_pending(r: Request) needs { Linux } fails { std.os.Errno } {
+    if r.b > 8 { fail std.os.Errno { code: 22 } }
+    if r.b == 0 { return }
+    let pending = pending_mask(guest_credential_status(r.tid)) ?? { fail std.os.Errno { code: 5 } }
+    signal_output(r.tid.to_i32(), r.a, pending, r.b)?
+}
+
+// A poll with an empty intersection can finish in Blood. Blocking
+// and consuming a queued event must remain atomic with other waiters,
+// descriptor reads and signal delivery in the original task.
+priv fn application_signal_wait(r: Request) needs { Linux } fails { std.os.Errno } {
+    if r.d != 8 { fail std.os.Errno { code: 22 } }
+    let tid = r.tid.to_i32()
+    let set = stopped_bytes(tid, r.a, 8) ?? { fail std.os.Errno { code: 14 } }
+    if r.c == 0 { return }
+    let limit = stopped_bytes(tid, r.c, 16) ?? { fail std.os.Errno { code: 14 } }
+    let seconds = std.bytes.load_u64_le(limit, 0)
+    let nanos = std.bytes.load_u64_le(limit, 8)
+    if seconds > 0x7fffffffffffffff || nanos >= 1000000000 { fail std.os.Errno { code: 22 } }
+    if seconds != 0 || nanos != 0 { return }
+    let wanted = std.bytes.load_u64_le(set, 0) & MASKABLE_SIGNALS
+    let queued = queued_mask(guest_credential_status(r.tid)) ?? { fail std.os.Errno { code: 5 } }
+    if (queued & wanted) == 0 { fail std.os.Errno { code: 11 } }
+}
+
+// A queued send can carry a user payload. Refuse privileged or
+// synthetic thread-sender codes across tasks. The copy is used only
+// to reject invalid requests. Linux checks the exact payload again
+// while queuing under the sender's real credentials.
+priv fn queued_sender_only(tid: i32, address: u64, signo: Option<u32>) -> bool
+    needs { Linux } fails { std.os.Errno } {
+    let header = stopped_bytes(tid, address, 12) ?? { fail std.os.Errno { code: 14 } }
+    if signo is .Some(value) {
+        if std.bytes.load_u32_le(header, 0) != value { fail std.os.Errno { code: 22 } }
+    }
+    let code = std.bytes.load_u32_le(header, 8)
+    code <= 0x7fffffff || code == 0xfffffffa
+}
+
+priv fn signalfd_flags(r: Request) -> u32 fails { std.os.Errno } {
+    let flags = if r.nr == 289 { (r.d & 0xffffffff).to_u32() } else { 0u32 }
+    if r.c != 8 || (flags & 0x80800) != flags { fail std.os.Errno { code: 22 } }
+    flags
+}
+
+// A signalfd stores a selector. Its read and poll methods consult the
+// calling thread's queues. Only create the open description here,
+// never read or poll a guest signalfd in the supervisor.
+priv fn application_signalfd(r: Request) needs { Linux } fails { std.os.Errno } {
+    if (r.a & 0xffffffff) != 0xffffffff { fail std.os.Errno { code: 9 } }
+    let flags = signalfd_flags(r)?
+    let mask = std.bytes.load_u64_le(r.input(r.b, 8)?, 0) & MASKABLE_SIGNALS
+    let fd = Linux.signalfd(-1, [mask, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], flags.to_i32() | CLOEXEC)?
+    defer close(fd)
+    r.inject(fd, flags)
+}
+
+test "signal mask operations keep SIGSTOP and SIGKILL deliverable" {
+    assert update_signal_mask(0x11, 0, 0x22)? == 0x33
+    assert update_signal_mask(0x33, 1, 0x22)? == 0x11
+    assert update_signal_mask(0x33, 2, 0x44)? == 0x44
+    for how in [0u32, 2] {
+        assert update_signal_mask(0, how, 0xffffffffffffffff)? == ~(action_bit(9) | action_bit(19))
+    }
+    assert (try update_signal_mask(0, 3, 0)).is_err()
+    let status = "SigPnd:\t0200\nShdPnd:\t4800\nSigBlk:\t0a00\n"
+    assert pending_mask(status)? == 0x0a00
+    assert (try pending_mask("SigPnd:\t0\nShdPnd:\t1\n")).is_err()
+}
+
+// Docker tasks may change IDs and capabilities after fork. Read each
+// thread's credentials for the operation that uses them. Ordinary
+// single-ID applications cannot acquire a different UID.
+priv fn signal_authorized(sender: str, receiver: str, sig: u32) -> bool fails { std.os.Errno } {
+    let from = credential_ids(sender, "Uid:")?
+    let to = credential_ids(receiver, "Uid:")?
+    if from[0] == to[0] || from[0] == to[2] || from[1] == to[0] || from[1] == to[2] { return true }
+    let caller = descriptor_info(sender, "Tgid:") ?? { fail std.os.Errno { code: 3 } }
+    let group = descriptor_info(receiver, "Tgid:") ?? { fail std.os.Errno { code: 3 } }
+    if caller == group { return true }
+    let caps = system_capabilities(sender, "CapEff:") ?? { fail std.os.Errno { code: 1 } }
+    if (caps & 0x20) != 0 { return true } // CAP_KILL
+    if sig != 18 { return false }
+    // SIGCONT additionally permits any process in the same session.
+    // Compare the outer column since a nested exec can have a different
+    // innermost namespace. A detached zombie has no session to compare.
+    let a = descriptor_info(sender, "NSsid:") ?? { fail std.os.Errno { code: 3 } }
+    let b = descriptor_info(receiver, "NSsid:") ?? { fail std.os.Errno { code: 3 } }
+    let target = b.split("\t")[0]
+    target == "0" || a.split("\t")[0] == target
+}
+
+priv fn signal_permission(tid: i32, host: i32, sig: u32) needs { Linux } fails { std.os.Errno } {
+    if tid == host { return }
+    let sender = guest_credential_status(tid.to_u32())
+    let target = guest_credential_status(host.to_u32())
+    if sender.is_empty() || target.is_empty() { fail std.os.Errno { code: 3 } }
+    if !signal_authorized(sender, target, sig)? { fail std.os.Errno { code: 1 } }
+}
+
+// Resolve actual pidfds in the sender's PID view. Linux also supports
+// historical proc directory descriptors and group handles that outlive
+// their leader. Those require its own lookup. The original sender
+// always repeats the permission and visibility checks against the FD
+// it acquires, including on concurrent descriptor replacement.
+priv fn signal_handle(r: Request, docker: bool) needs { Linux } fails { std.os.Errno } {
+    let tid = r.tid.to_i32()
+    let sig = (r.b & 0xffffffff).to_u32()
+    let flags = (r.d & 0xffffffff).to_u32()
+    if flags != 0 && flags != 1 && flags != 2 && flags != 4 { fail std.os.Errno { code: 22 } }
+    let fd = stopped_nsfd(tid, r.a)?
+    defer close(fd)
+    let kind = fs_type(fd)?
+    if kind == 0x9fa0 { return }
+    if kind != 0x50494446 { fail std.os.Errno { code: 9 } }
+    let self_only = r.c != 0 && queued_sender_only(tid, r.c, .Some(sig))?
+    if flags == 4 {
+        if self_only { fail std.os.Errno { code: 1 } }
+        return
+    }
+    let who = host_pidfd(fd) ?? { fail std.os.Errno { code: 3 } }
+    let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0)?
+    defer close(ns)
+    if (Linux.ioctl_arg(ns, 0x8004b708, who) ?? 0) <= 0 { fail std.os.Errno { code: 22 } }
+    if self_only && who != tid { fail std.os.Errno { code: 1 } }
+    if sig > 64 { fail std.os.Errno { code: 22 } }
+    if docker { signal_permission(tid, who, sig)? }
+    if (host_pidfd(fd) ?? 0) != who { fail std.os.Errno { code: 3 } }
+}
+
+test "Docker signals compare source real and effective IDs to destination real and saved IDs" {
+    let from = "Uid:\t123\t456\t789\t456\nTgid:\t20\nCapEff:\t0\nNSsid:\t18\t2\n"
+    let to = "Uid:\t0\t456\t789\t0\nTgid:\t21\nCapEff:\t0\nNSsid:\t18\t2\n"
+    assert !signal_authorized(from, to, 0)?
+    assert !signal_authorized(from, to, 9)?
+    assert signal_authorized(from, to, 18)?
+    assert !signal_authorized(from, to.replace("18", "19"), 18)?
+    assert signal_authorized(from, to.replace("21", "20"), 9)?
+    assert signal_authorized(from, to.replace("789", "123"), 9)?
+    assert signal_authorized(from, to.replace("789", "456"), 9)?
+    assert signal_authorized(from.replace("CapEff:\t0", "CapEff:\t20"), to, 9)?
+    assert (try signal_authorized(from, "", 0)).is_err()
+}

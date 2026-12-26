@@ -1,0 +1,187 @@
+namespace bvisor
+
+const CHANGE_CWD: u64 = 0xffffff9c
+
+// Keep the last component separate from the directory walk so a
+// concurrent rename cannot replace a checked prefix. Absolute symlinks
+// in the prefix resolve against the listener's own root.
+priv fn change_leaf(path: [u8]) -> u64 {
+    let n = path.len()
+    while n > 0 && path[n - 1] != 47 { n = n - 1 }
+    let leaf = path[n..path.len()]
+    if leaf.len() == 0 || leaf == b"." || leaf == b".." { return path.len() }
+    n
+}
+
+priv fn change_parent(mut v: ApplicationVfs, r: Request, slot: u64, path: [u8], index: u64, resolve: u64)
+    -> i32 needs { Linux } fails { std.os.Errno } {
+    let fd = if index == 0 { v.pin(r, b".", slot, false, resolve)? }
+        else { v.pin(r, path[0..index], slot, false, resolve)? }
+    if fd < 0 { return -1 }
+    errdefer close(fd)
+    if !is_dir(fd)? { fail std.os.Errno { code: 20 } }
+    if kernel_filesystem(fs_type(fd)?) { close(fd); return -1 }
+    fd
+}
+
+priv fn change_mask(r: Request) -> u32 needs { Linux } fails { std.os.Errno } {
+    let field = descriptor_info(proc_numeric("/proc/${r.tid}/status"), "Umask:") ?? { fail std.os.Errno { code: 3 } }
+    if field.len() != 4 { fail std.os.Errno { code: 5 } }
+    let mask = read_oct(field, 0, 4) ?? { fail std.os.Errno { code: 5 } }
+    if mask > 511 { fail std.os.Errno { code: 5 } }
+    mask.to_u32()
+}
+
+priv fn change_packet(op: u32, mask: u32, flags: u32, mode: u32, leaf: [u8]) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.with_capacity(CHANGE_HEADER + leaf.len())
+    packet.push_u32_le(op)
+    packet.push_u32_le(mask)
+    packet.push_u32_le(flags)
+    packet.push_u32_le(mode & 4095)
+    packet.push_u32_le(leaf.len().to_u32())
+    packet.push_bytes(leaf)
+    packet
+}
+
+fn mutation_call(nr: u32) -> bool {
+    match nr {
+        82 | 83 | 84 | 85 | 86 | 87 | 88 | 258 | 263 | 264 | 265 | 266 | 316 => true,
+        _ => false,
+    }
+}
+
+fn mutation_filter(mut b: std.bytes.Bytes) {
+    for nr in 82..317 {
+        if mutation_call(nr.to_u32()) { rule(mut b, nr.to_u32(), NOTIFY) }
+    }
+}
+
+fn application_change(mut v: ApplicationVfs, r: Request) needs { Linux } fails { std.os.Errno } {
+    let nr = r.nr
+    let legacy = nr < 258
+    let symlink = nr == 88 || nr == 266
+    let slot = if legacy { CHANGE_CWD } else if symlink { r.b & 0xffffffff } else { r.a & 0xffffffff }
+    let address = if symlink { if legacy { r.b } else { r.c } } else if legacy { r.a } else { r.b }
+    let path = r.string_bytes(address, 4096)?
+    if nr == 85 { application_write(mut v, r, path, 0x241, r.b, 0)?; return }
+    let op = match nr {
+        83 | 258 => 258u32,
+        84 | 87 | 263 => 263u32,
+        86 | 265 => 265u32,
+        88 | 266 => 266u32,
+        _ => 316u32,
+    }
+    let flags = match nr {
+        84 => 512u32,
+        263 => (r.c & 0xffffffff).to_u32(),
+        265 | 316 => (r.e & 0xffffffff).to_u32(),
+        _ => 0u32,
+    }
+    if (op == 265 && flags != 0) || (op == 316 && flags > 2) ||
+        (op == 263 && flags != 0 && flags != 512) { r.direct(); return }
+    let index = change_leaf(path)
+    if index == path.len() { r.direct(); return }
+    let parent = change_parent(mut v, r, slot, path, index, 0)?
+    if parent < 0 { r.direct(); return }
+    defer close(parent)
+    let mode = if op == 258 { ((if legacy { r.b } else { r.c }) & 4095).to_u32() } else { 0u32 }
+    let mask = if op == 258 { change_mask(r)? } else { 0u32 }
+    let packet = change_packet(op, mask, flags, mode, path.view_range(index, path.len()))
+    let pins: Vec<i32> = [parent]
+    let dest = -1i32
+    defer close(dest)
+    if symlink { packet.push_bytes(r.string_bytes(r.a, 4096)?) }
+    else if op == 265 || op == 316 {
+        let target = r.string_bytes(if legacy { r.b } else { r.d }, 4096)?
+        let at = change_leaf(target)
+        if at == target.len() { r.direct(); return }
+        dest = change_parent(mut v, r, if legacy { CHANGE_CWD } else { r.c & 0xffffffff }, target, at, 0)?
+        if dest < 0 { r.direct(); return }
+        pins.push(dest)
+        packet.push_bytes(target.view_range(at, target.len()))
+    }
+    if !r.valid() { return }
+    let _ = application_exchange(v.worker, packet, pins)?
+    v.changes = v.changes + 1
+    r.respond(0, 0)
+}
+
+priv fn change_create(mut v: ApplicationVfs, r: Request, slot: u64, path: [u8], flags: u32, mode: u64, resolve: u64)
+    -> i32 needs { Linux } fails { std.os.Errno } {
+    let index = change_leaf(path)
+    if index == path.len() { return -1 }
+    let parent = change_parent(mut v, r, slot, path, index, resolve)?
+    if parent < 0 { return -1 }
+    defer close(parent)
+    let packet = change_packet(257, change_mask(r)?, flags & (CHANGE_REOPEN | 0x20000),
+        (mode & 4095).to_u32(), path[index..path.len()])
+    if !r.valid() { fail std.os.Errno { code: 3 } }
+    try { application_exchange(v.worker, packet, [parent])? } catch {
+        std.os.Errno { code: 17 } | std.os.Errno { code: 18 } => {
+            // The exclusive probe refuses to cross even a single-file
+            // bind mount. For a pre-existing bind, re-resolve the file
+            // with the original scope. This preserves NO_XDEV requests
+            // and sends devices back to the guest without opening them.
+            if (flags & 128) != 0 {
+                if (resolve & 1) != 0 { return -1 }
+                fail std.os.Errno { code: 17 }
+            }
+            -2i32
+        },
+        _ => ?,
+    }
+}
+
+// The read-only decoder remains the authority for synthetic files.
+// This decoder admits only the write subset with an explicit mode and
+// scope that survive separating a parent walk from an exclusive create.
+fn application_write_how(data: [u8]) -> bool {
+    if data.len() < 24 || data.len() > 4096 { return false }
+    let flags = std.bytes.load_u64_le(data, 0)
+    let mode = std.bytes.load_u64_le(data, 8)
+    let scope = std.bytes.load_u64_le(data, 16)
+    if mode > 4095 || (mode != 0 && (flags & 64) == 0) || scope > 31 || (scope & 24) == 24 ||
+        (flags & (CHANGE_REOPEN | 0x200c0).to_u64()) != flags || (flags & 3) == 3 ||
+        (flags & 0x243) == 0 || (flags & 0xc0) == 0x80 { return false }
+    for i in 24..data.len() { if data[i] != 0 { return false } }
+    true
+}
+
+// For existing files, send only the checked O_PATH descriptor. An
+// exclusive create never touches an existing device, FIFO or symlink.
+fn application_write(mut v: ApplicationVfs, r: Request, path: [u8], flags: u64, mode: u64, resolve: u64)
+    needs { Linux } fails { std.os.Errno } {
+    if path.len() == 0 { fail std.os.Errno { code: 2 } }
+    if (flags & (CHANGE_REOPEN | 0x200c0).to_u64()) != flags || (flags & 3) == 3 { r.direct(); return }
+    let bits = flags.to_u32()
+    let slot = if r.nr == 2 || r.nr == 85 { CHANGE_CWD } else { r.a & 0xffffffff }
+    let file = if (bits & 64) != 0 { change_create(mut v, r, slot, path, bits, mode, resolve)? } else { -2i32 }
+    if file == -1 { r.direct(); return }
+    if file == -2 {
+        if (bits & 0x20000) != 0 { r.direct(); return }
+        let pin = v.pin(r, path, slot, false, resolve)?
+        if pin < 0 { r.direct(); return }
+        defer close(pin)
+        if (stat_words(pin)?[3] & 0xf000) != 0x8000 || kernel_filesystem(fs_type(pin)?) { r.direct(); return }
+        let packet = change_packet(2, 0, bits & CHANGE_REOPEN, 0, b"")
+        if !r.valid() { return }
+        file = application_exchange(v.worker, packet, [pin])?
+    }
+    defer close(file)
+    if file < 0 || (stat_words(file)?[3] & 0xf000) != 0x8000 || kernel_filesystem(fs_type(file)?) {
+        fail std.os.Errno { code: 5 }
+    }
+    let current = Linux.fcntl(file, 3, 0)?.to_u32()
+    if (current & 3) != (bits & 3) || (current & 0x200000) != 0 { fail std.os.Errno { code: 5 } }
+    if (current & 0x800) != (bits & 0x800) { let _ = Linux.fcntl(file, 4, (bits & CHANGE_REOPEN).to_i32())? }
+    r.install_file(file, bits)?
+    v.changes = v.changes + 1
+}
+
+test "file changes separate raw directory and leaf components" {
+    assert change_leaf(b"/file") == 1
+    assert change_leaf(b"file") == 0
+    assert change_leaf(b"../tree//node") == 9
+    assert change_leaf(b"x/..") == 4
+    assert change_leaf(b"/dir/") == 5
+}

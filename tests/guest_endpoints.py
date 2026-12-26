@@ -81,6 +81,36 @@ def check_datagrams(left, right):
     task.join()
 
 
+def check_messages(left, right):
+    src, dst = left.getsockname(), right.getsockname()
+    left.sendto(b"scatter", dst)
+    one, two = bytearray(2), bytearray(3)
+    n, control, flags, peer = right.recvmsg_into(
+        [one, two], 128, socket.MSG_PEEK | socket.MSG_CMSG_CLOEXEC)
+    assert n == 5 and one + two == b"scatt" and peer == src
+    assert flags == socket.MSG_TRUNC | socket.MSG_CMSG_CLOEXEC and not control
+    assert right.recvmsg(16) == (b"scatter", [], 0, src)
+    # Linux amd64 mmsghdr with four bytes of padding after msg_len.
+    names = [c.create_string_buffer(32) for _ in range(3)]
+    payloads = [c.create_string_buffer(4) for _ in range(3)]
+    vectors = [c.create_string_buffer(struct.pack("QQ", c.addressof(p), 4)) for p in payloads]
+    batch = c.create_string_buffer(3 * 64)
+    for i in range(3):
+        struct.pack_into("=8Q", batch, i * 64, c.addressof(names[i]), 32,
+                         c.addressof(vectors[i]), 1, 0, 0, 0, 0)
+    left.sendto(b"first", dst)
+    left.sendto(b"end", dst)
+    # MSG_WAITFORONE makes the third empty receive nonblocking.
+    assert lib.recvmmsg(right.fileno(), batch, 3, 0x10000, None) == 2
+    for i, (data, flags) in enumerate([(b"firs", socket.MSG_TRUNC), (b"end", 0)]):
+        entry = struct.unpack_from("=8Q", batch, i * 64)
+        assert entry[1] == (16 if left.family == socket.AF_INET else 28)
+        assert entry[6:] == (flags, len(data))
+        assert names[i].raw[2:4] == struct.pack("!H", src[1])
+        assert payloads[i].raw[:len(data)] == data
+    assert not any(payloads[2].raw)
+
+
 with open("/dev/null", "rb") as regular:
     check_error(lib.getsockname(regular.fileno(), None, None), errno.ENOTSOCK)
     check_error(lib.getpeername(-1, None, None), errno.EBADF)
@@ -105,6 +135,7 @@ for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
         left.bind((host, 0))
         right.bind((host, 0))
         check_datagrams(left, right)
+        check_messages(left, right)
     with socket.socket(family) as server:
         server.bind((host, 0))
         server.listen()
@@ -123,5 +154,9 @@ for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
                 check_name(accepted, raw)
                 client.sendall(b"stream")
                 assert accepted.recvfrom(8) == (b"stream", None)
+                client.sendall(b"split")
+                a, b = bytearray(2), bytearray(3)
+                assert accepted.recvmsg_into([a, b], 0, socket.MSG_WAITALL) == (5, [], 0, None)
+                assert a + b == b"split"
 
 print("endpoint semantics passed")

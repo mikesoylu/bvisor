@@ -18,6 +18,7 @@ fn EndpointRead.accepted(ep: EndpointRead) -> bool {
 }
 
 priv fn endpoint_packet(mut w: RouteWait, ep: EndpointRead) -> u64 needs { Linux } fails { std.os.Errno } {
+    if w.request.nr != 45 { return endpoint_message(w, ep)? }
     let r = w.request
     let flags = w.io.flags
     // One IP datagram fits in 64 KiB. Unix packet sockets permit
@@ -54,36 +55,52 @@ priv fn endpoint_attempt(mut w: RouteWait, ep: EndpointRead) -> bool needs { Lin
     let wait_all = ep.kind == 1 && (flags & 0x2103) == 256
     let n = try { endpoint_packet(mut w, ep)? } catch {
         std.os.Errno { code: 11 } => {
-            if (flags & 0x2041) != 0 || (Linux.fcntl(w.reader, 3, 0)? & 0x800) != 0 {
-                fail std.os.Errno { code: 11 }
-            }
+            if (flags & 0x2041) != 0 || (Linux.fcntl(w.reader, 3, 0)? & 0x800) != 0 { fail std.os.Errno { code: 11 } }
             if ep.protocol == 17 && udp_read_closed(w.reader)? {
-                let code = w.request.copy_out(w.io.size_ptr, [0, 0, 0, 0])
-                w.request.respond(0, code)
-                return true
+                endpoint_shutdown(w)?
+                0u64
+            } else {
+                if w.deadline == 0 { w.deadline = route_deadline(w.reader)? }
+                return false
             }
-            if w.deadline == 0 { w.deadline = route_deadline(w.reader)? }
-            return false
         },
         _ => ?,
     }
     w.progress = w.progress + n
-    if wait_all && n != 0 && w.progress < w.request.c &&
+    if wait_all && n != 0 && endpoint_more(w) &&
         (flags & 64) == 0 && (Linux.fcntl(w.reader, 3, 0)? & 0x800) == 0 {
         if w.deadline == 0 { w.deadline = route_deadline(w.reader)? }
         return false
     }
-    w.request.respond(w.progress, 0)
     true
 }
 
 fn endpoint_error(w: RouteWait, code: u32) needs { Linux } {
-    if w.progress == 0 { w.request.respond(0, code) }
+    if w.batch.done != 0 { w.batch.finish(w.request) }
+    else if w.progress == 0 { w.request.respond(0, code) }
     else { w.request.respond(w.progress, 0) }
 }
 
+// Complete a batch up to the first blocked entry, without keeping any
+// guest buffer mapped during the wait. MSG_WAITFORONE sets DONTWAIT
+// on all but the first entry through mmsg_entry.
+priv fn drain_endpoint(mut w: RouteWait, ep: EndpointRead) -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let pins = SubmissionPins {}
+    defer release_pins(pins)
+    while true {
+        if !endpoint_attempt(mut w, ep)? { return false }
+        if w.request.nr != 299 { w.request.respond(w.progress, 0); return true }
+        route_length(mut pins, endpoint_entry(w)?, w.progress)?
+        if !w.batch.advance() { w.batch.finish(w.request); return true }
+        w.deadline = 0
+        w.progress = 0
+        w.io = snapshot_io(endpoint_entry(w)?, 0)?
+    }
+    false
+}
+
 fn endpoint_read(mut w: RouteWait, ep: EndpointRead) -> bool needs { Linux, std.sys.Clock } {
-    try { endpoint_attempt(mut w, ep)? } catch {
+    try { drain_endpoint(mut w, ep)? } catch {
         std.os.Errno { code } => { endpoint_error(w, code.to_u32()); true },
     }
 }
@@ -110,8 +127,20 @@ priv fn start_endpoint_read(mut d: RouteDomain, channel: i32, r: Request, sixth:
     }
     let ep = EndpointRead { family: socket_scalar(fd, 39)?, kind: socket_scalar(fd, 3)?, protocol, closer }
     if !ep.accepted() { fail std.os.Errno { code: 97 } }
-    let io = RouteIO { name: r.e, size_ptr: sixth, flags: (r.d & 0xffffffff).to_u32() }
-    let w = RouteWait { request: r, io, batch: RouteBatch {}, reader: fd, cookie: 0, deadline: 0, endpoint: .Some(ep) }
+    // Linux must install Unix SCM_RIGHTS and translate SCM_CREDENTIALS
+    // in the receiving task's descriptor table and PID/user namespaces.
+    if r.nr != 45 && ep.family == 1 { r.direct(); return }
+    let batch = RouteBatch {}
+    let entry = r
+    if r.nr == 299 {
+        batch.limit = mmsg_limit(r)?
+        batch.end = relative_deadline(r, r.e)?
+        if batch.limit == 0 { r.respond(0, 0); return }
+        entry = mmsg_entry(r, 0)?
+    }
+    let io = if r.nr == 45 { RouteIO { name: r.e, size_ptr: sixth, flags: (r.d & 0xffffffff).to_u32() } }
+        else { snapshot_io(entry, 0)? }
+    let w = RouteWait { request: r, io, batch, reader: fd, cookie: 0, deadline: 0, endpoint: .Some(ep) }
     if endpoint_read(mut w, ep) { return }
     if d.waiting.len() >= 128 { endpoint_error(w, 11); return }
     retained = true

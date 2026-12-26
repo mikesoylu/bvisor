@@ -78,6 +78,7 @@ struct Kernel {
     rings: Keyrings = Keyrings {}
     loads: Loads = Loads {}
     queues: QueueDomain = QueueDomain {}
+    posix: PosixQueues = PosixQueues {}
     sems: SemDomain = SemDomain {}
     completions: i32 = -1
     aio: Vec<AioContext> = []
@@ -406,6 +407,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         }
         return
     }
+    if k.routes.udp.enabled && serve_udp(mut k.routes, r, buf[9], k.completions, k.restricted.contains(r.fd)) { return }
     // Path opens and stat already have a single-copy dispatch below.
     // No other virtual operation can succeed before opening the device.
     if k.fuse.enabled && (k.fuse.peer >= 0 || k.fuse.detached != 0 || r.nr == 85) &&
@@ -413,12 +415,18 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
     match r.nr {
         5 | 8 | 32 | 33 | 72 | 292 => {
             if k.system_guest { r.direct(); return }
-            try { application_descriptor(mut k.vfs, tasks, r, mut tracer.window)? } catch {
+            try { application_descriptor(mut k.vfs, k.routes.udp, tasks, r, mut tracer.window)? } catch {
                 std.os.Errno { code } => r.respond(0, code.to_u32()),
             }
         },
-        3 | 19 | 20 | 74 | 75 | 76 | 77 | 80 | 82 | 83 | 84 | 85 | 86 | 87 | 88 | 90 | 91 | 92 | 93 | 94 | 132 |
-            235 | 258 | 260 | 261 | 263 | 264 | 265 | 266 | 268 | 280 | 295 | 296 | 316 | 327 | 328 | 452 => r.direct(),
+        82 | 83 | 84 | 85 | 86 | 87 | 88 | 258 | 263 | 264 | 265 | 266 | 316 => {
+            if k.vfs.worker < 0 || k.restricted.contains(r.fd) || !k.fuse.target.is_empty() { r.direct(); return }
+            try { application_change(mut k.vfs, r)? } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        3 | 19 | 20 | 74 | 75 | 76 | 77 | 80 | 90 | 91 | 92 | 93 | 94 | 132 |
+            235 | 260 | 261 | 268 | 280 | 295 | 296 | 327 | 328 | 452 => r.direct(),
         155 | 165 | 166 => r.respond(0, 1),
         // Virtual FUSE has no MKNOD implementation. While mounted,
         // deny these two calls even for aliases, relative dirfds and
@@ -459,6 +467,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
             r.direct()
         },
         16 => {
+            if (r.b & 0xffffffff) == 0x541b { r.direct(); return }
             if k.restricted.contains(r.fd) { r.respond(0, 1); return }
             try { descriptor_control(k.devpts, k.system_guest, tasks, r)? } catch {
                 std.os.Errno { code } => r.respond(0, code.to_u32()),
@@ -496,12 +505,21 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
                 try { system_socket(mut k.routes, r)? } catch {
                     std.os.Errno { code } => r.respond(0, code.to_u32()),
                 }
+            } else if k.routes.udp.isolated() && (r.a == 2 || r.a == 10) && (r.b & 15) == 2 && (r.c == 0 || r.c == 17) {
+                try { k.routes.udp.open(r)? } catch {
+                    std.os.Errno { code } => r.respond(0, code.to_u32()),
+                }
             } else if r.a == 16 { route_call(mut k.routes, r, buf[9], 0) }
             else { r.socket(k.network) }
         },
         54 | 55 => {
             let level = r.b & 0xffffffff
             let socket_key = r.c & 0xffffffff
+            let route_key = level == 1 && (socket_key == 16 || socket_key == 7 || socket_key == 8)
+            if k.routes.udp.enabled && udp_option_call(r) && !route_key {
+                r.direct()
+                return
+            }
             if !k.system_guest && r.nr == 55 && level == 1 && endpoint_keys().contains(socket_key.to_u32()) {
                 guest_endpoint_query(mut k.routes, k.completions, r)
                 return
@@ -522,14 +540,19 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
             if k.system_guest { route_call(mut k.routes, r, buf[9], 0) }
             else { guest_endpoint_query(mut k.routes, k.completions, r) }
         },
-        45 => {
-            if k.system_guest { route_call(mut k.routes, r, buf[9], 0) }
+        45 | 47 | 299 => {
+            if r.nr == 45 && r.e == 0 { r.direct() }
+            else if k.system_guest { route_call(mut k.routes, r, buf[9], 0) }
             else { guest_receive(mut k.routes, k.completions, r, buf[9]) }
         },
-        42 | 44 | 47 | 49 | 299 => {
-            let grant = if r.nr == 44 { request_rights(k, r) } else { 0 }
-            route_call(mut k.routes, r, buf[9], grant)
+        44 => {
+            if r.e == 0 && k.routes.sockets.is_empty() && !k.system_guest { r.direct() }
+            else if k.system_guest {
+                let grant = request_rights(k, r)
+                route_call(mut k.routes, r, buf[9], grant)
+            } else { send_guest_message(mut k.routes, k.fuse, k.completions, r) }
         },
+        42 | 49 => route_call(mut k.routes, r, buf[9], 0),
         46 | 307 => send_guest_message(mut k.routes, k.fuse, k.completions, r),
         48 => observe_shutdown(mut k.shutdowns, r),
         14 => peer_signal_mask(mut k, tasks[0], r, k.peer_send_until),
@@ -546,6 +569,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         },
         103 => if r.a == 3 || r.a == 9 || r.a == 10 { r.respond(0, 0) } else { r.respond(0, 1) },
         102 | 104 | 105 | 106 | 107 | 108 | 113 | 114 | 117 | 119 | 122 | 123 => {
+            if k.docker { docker_transition(r); return }
             let result = identity_call(r, k.queues.uid, k.queues.gid)
             r.respond(result.0, result.1)
         },
@@ -570,7 +594,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         157 => {
             match r.a & 0xffffffff {
                 1 => parent_death_signal(mut k.process_log, r, tasks),
-                23 => if tracer.grants.enabled && (r.b & 0xffffffff) == 21 { r.respond(1, 0) } else { r.direct() },
+                23 => capability_bound(r, tracer.grants, k.docker || k.system_guest),
                 36 => observe_control(mut k.process_log, r, tasks, request_group(r)),
                 47 => r.respond(0, ambient_error(r)),
                 0x53564d41 => {
@@ -610,7 +634,15 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
             }
         },
         240 | 241 => {
-            try { system_mqueue(k, r)? } catch {
+            try {
+                if k.system_guest { system_mqueue(k, r)? }
+                else { application_mqueue(k, r)? }
+            } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        242 | 243 | 245 => {
+            try { posix_queue_call(mut k.posix, r)? } catch {
                 std.os.Errno { code } => r.respond(0, code.to_u32()),
             }
         },
@@ -651,7 +683,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
             }
         },
         438 => {
-            try { pidfd_duplicate(r)? } catch {
+            try { pidfd_duplicate(k.fuse, k.routes.udp, r)? } catch {
                 std.os.Errno { code } => r.respond(0, code.to_u32()),
             }
         },

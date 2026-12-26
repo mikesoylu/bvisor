@@ -1,0 +1,178 @@
+namespace bvisor
+
+// The virtual datagram filter intercepts these controls on every
+// descriptor. Only resume operations the ordinary policy already allowed.
+fn udp_option_call(r: Request) -> bool {
+    if r.nr != 54 && r.nr != 55 { return false }
+    let key = r.c & 0xffffffff
+    match r.b & 0xffffffff {
+        1 => match key {
+            2 | 7 | 8 | 9 | 13 | 15 | 16 | 18 | 19 | 20 | 21 | 66 | 67 => r.nr == 54,
+            17 => r.nr == 55,
+            _ => false,
+        },
+        0 => match key { 1 | 2 | 8 | 11 | 12 | 13 => true, _ => false },
+        41 => match key { 16 | 25 | 26 | 49 | 51 | 66 | 67 => true, _ => false },
+        _ => false,
+    }
+}
+
+fn UdpEndpoint.setting(ep: UdpEndpoint, level: u32, key: u32) -> u32 {
+    if ep.options.lookup(level.to_u64() << 32 | key.to_u64()) is .Some(n) { return n }
+    if level == 0 {
+        return match key { 2 => ep.default_ttl, 10 | 33 | 34 | 49 => 1, _ => 0 }
+    }
+    if level == 41 {
+        return match key { 16 => 64, 18 | 19 | 23 | 29 => 1, 26 if ep.v6only => 1, _ => 0 }
+    }
+    if level == 1 && key == 42 { return 0xffffffff }
+    0
+}
+
+priv fn udp_value(r: Request, size: u64, data: [u8]) needs { Linux } fails { std.os.Errno } {
+    let pins = SubmissionPins {}
+    defer release_pins(pins)
+    socket_sized(mut pins, r, r.d, size, r.e, data[0..std.num.min(size, data.len())])?
+}
+
+priv fn udp_get_option(mut ep: UdpEndpoint, fd: i32, r: Request, level: u32, key: u32)
+    needs { Linux } fails { std.os.Errno } {
+    let size = std.bytes.load_u32_le(r.input(r.e, 4)?, 0).to_u64()
+    if size > 0x7fffffff { fail std.os.Errno { code: 22 } }
+    let value = ep.setting(level, key)
+    let out = std.bytes.Bytes.new()
+    if level == 1 {
+        if key == 17 {
+            // Internet sockets have no local Unix peer credentials.
+            out.push_u32_le(0)
+            out.push_u64_le(0xffffffffffffffff)
+            udp_value(r, size, out)?
+            return
+        }
+        if key == 25 {
+            if value != 0 {
+                if size < 16 { fail std.os.Errno { code: 22 } }
+                out.push_bytes([108u8, 111, 0])
+            }
+            udp_value(r, size, out)?
+            return
+        }
+        value = match key {
+            3 => 2,
+            4 => ep.error,
+            30 => 0,
+            38 => 17,
+            39 => ep.family,
+            2 | 6 | 15 | 16 | 42 => value,
+            _ => { pinned_option(fd, r)?; return },
+        }
+    } else if (level == 0 && key == 14) || (level == 41 && key == 24) {
+        if !ep.connected { fail std.os.Errno { code: 107 } }
+        value = if level == 0 { 65535 } else { 65536 }
+    }
+    if level == 0 && size < 4 && key != 32 && value < 256 { out.push_byte(value.to_u8()) }
+    else { out.push_u32_le(value) }
+    udp_value(r, size, out)?
+    if level == 1 && key == 4 { ep.error = 0 }
+}
+
+priv fn udp_membership(mut ep: UdpEndpoint, r: Request, v6: bool, key: u32)
+    needs { Linux } fails { std.os.Errno } {
+    let (group, join) = membership_request(r, v6, key)?
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let addr = UdpAddress { high: group.high, low: if v6 { group.low } else { UDP_MAPPED | group.low } }
+    for i in 0..ep.groups.len() {
+        if !ep.groups[i].same_ip(addr) { continue }
+        if join { fail std.os.Errno { code: 98 } }
+        let _ = ep.groups.swap_remove(i) ?? { fail std.os.Errno { code: 99 } }
+        return
+    }
+    if !join { fail std.os.Errno { code: 99 } }
+    if ep.groups.len() >= 64 { fail std.os.Errno { code: 105 } }
+    ep.groups.push(addr)
+}
+
+priv fn udp_scalar(r: Request, level: u32, key: u32, size: u64) -> u32 needs { Linux } fails { std.os.Errno } {
+    if level == 0 && key == 32 {
+        let n = if size < 8 { 4u64 } else if size < 12 { 8u64 } else { 12u64 }
+        if size < n { fail std.os.Errno { code: 22 } }
+        let mode = interface_mode(r.input(r.d, n)?, false)?
+        return if mode == 1 { 0x0100007f } else { 0 }
+    }
+    if level == 1 && key == 25 {
+        if size == 0 { return 0 }
+        return if select_loopback(r.input(r.d, std.num.min(size, 3))?)? { 1 } else { 0 }
+    }
+    if size == 0 && level == 0 && (key == 10 || key == 20) { return 0 }
+    if size == 0 || (level != 0 && size < 4) { fail std.os.Errno { code: 22 } }
+    let raw = r.input(r.d, if size < 4 { 1 } else { 4 })?
+    let v = if size < 4 { raw.byte(0).to_u32() } else { std.bytes.load_u32_le(raw, 0) }
+    if level == 0 && key == 1 { return v & 255 }
+    if level == 1 && key == 42 { return v }
+    if level == 41 && key == 17 { return interface_mode(raw, true)?.to_u32() }
+    if (level == 0 && key == 10) || (level == 41 && key == 23) {
+        if v > 5 { fail std.os.Errno { code: 22 } }
+        return v
+    }
+    if (level == 0 && (key == 2 || key == 33)) || (level == 41 && (key == 16 || key == 18 || key == 67)) {
+        if v == 0xffffffff {
+            return match key { 2 => v, 18 | 33 => 1, 67 => 0, _ => 64 }
+        }
+        if v > 255 || (key == 2 && v == 0) { fail std.os.Errno { code: 22 } }
+        return v
+    }
+    if (key == 49 && level == 0 || key == 19 && level == 41) && v > 1 { fail std.os.Errno { code: 22 } }
+    if v == 0 { 0 } else { 1 }
+}
+
+// Only bounded buffer, watermark, timeout and linger settings reach the
+// queue descriptor. IP controls are state in Blood, never kernel joins.
+fn udp_option(mut ep: UdpEndpoint, fd: i32, r: Request) needs { Linux } fails { std.os.Errno } {
+    let level = (r.b & 0xffffffff).to_u32()
+    let key = (r.c & 0xffffffff).to_u32()
+    // Isolated TCP controls and SO_OOBINLINE require a stream.
+    if level == 6 || (level == 1 && key == 10) { fail std.os.Errno { code: 1 } }
+    if level != 1 && level != 0 && level != 41 { fail std.os.Errno { code: 92 } }
+    if (level == 41 && ep.family != 10) || (level == 0 && ep.family != 2 && !udp_option_call(r)) {
+        fail std.os.Errno { code: 1 }
+    }
+    if r.nr == 55 { udp_get_option(mut ep, fd, r, level, key)?; return }
+    let size = r.e & 0xffffffff
+    if size > 0x7fffffff { fail std.os.Errno { code: 22 } }
+    if level == 1 {
+        let n = match key {
+            7 | 8 | 9 | 18 | 19 => 4u64,
+            13 => 8u64,
+            20 | 21 | 66 | 67 => 16u64,
+            _ => 0u64,
+        }
+        if n != 0 {
+            if size < n { fail std.os.Errno { code: 22 } }
+            let data = r.input(r.d, n)?
+            let _ = Linux.set_sock_bytes(54, fd.to_i64(), 1, key.to_i64(), data, n.to_i64())?
+            if key == 7 { ep.sndbuf = socket_scalar(fd, 7)? }
+            if key == 8 {
+                ep.rcvbuf = socket_scalar(fd, 8)?
+                // The writer's budget bounds the sequenced packet queue.
+                let _ = Linux.set_sock_bytes(54, ep.writer.to_i64(), 1, 7, data, n.to_i64())?
+            }
+            return
+        }
+        if key == 25 && ep.setting(1, 25) != 0 { fail std.os.Errno { code: 1 } }
+    } else if key == 42 || key == 45 || (level == 0 && (key == 35 || key == 36)) ||
+        (level == 41 && (key == 20 || key == 21)) {
+        udp_membership(mut ep, r, level == 41, key)?
+        return
+    }
+    let value = udp_scalar(r, level, key, size)?
+    if level == 0 && key == 2 && value == 0xffffffff { value = ep.default_ttl }
+    if level == 1 {
+        if key == 2 { ep.reuse = value != 0 }
+        if key == 6 { ep.broadcast = value != 0 }
+        if key == 15 { ep.reuse_port = value != 0 }
+    } else if level == 41 && key == 26 {
+        if ep.local.port != 0 { fail std.os.Errno { code: 22 } }
+        ep.v6only = value != 0
+    }
+    ep.options.insert((level.to_u64() << 32) | key.to_u64(), value)
+}

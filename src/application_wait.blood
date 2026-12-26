@@ -1,0 +1,86 @@
+namespace bvisor
+
+// Both waits accept Linux's three thread/clone selection bits. wait4
+// implies exited children. waitid requires at least one event class.
+priv fn wait_selector(r: Request) -> u32 fails { std.os.Errno } {
+    let first = (r.a & 0xffffffff).to_u32()
+    if r.nr == 61 {
+        if (r.c & 0x1ffffff4) != 0 { fail std.os.Errno { code: 22 } }
+        if first == 0x80000000 { fail std.os.Errno { code: 3 } }
+        return if first > 0x7fffffff { 0 } else { first }
+    }
+    let id = (r.b & 0xffffffff).to_u32()
+    if (r.d & 0x1efffff0) != 0 || (r.d & 14) == 0 { fail std.os.Errno { code: 22 } }
+    if first == 0 { return 0 }
+    if first > 3 || id > 0x7fffffff || (first == 1 && id == 0) { fail std.os.Errno { code: 22 } }
+    if first == 1 { id } else { 0 }
+}
+
+// Resolve positive task IDs in the actual caller's PID namespace.
+// Nonchildren cannot be reaped. Keep selection over process groups,
+// WNOWAIT, stop/continue events, blocking, rusage and the final atomic
+// reap in the parent thread. The host reevaluates the parent relation.
+priv fn wait_child(table: TaskIdentities, r: Request) needs { Linux } fails { std.os.Errno } {
+    let selected = wait_selector(r)?
+    let tid = r.tid.to_i32()
+    let host = 0i32
+    if r.nr == 247 && (r.a & 0xffffffff) == 3 {
+        let fd = stopped_nsfd(tid, r.b)?
+        defer close(fd)
+        if fs_type(fd)? != 0x50494446 { fail std.os.Errno { code: 9 } }
+        host = namespace_task(tid, fd) ?? { fail std.os.Errno { code: 10 } }
+    } else {
+        if selected == 0 { return }
+        if table.members.lookup(tid) is .Some(ids) {
+            if selected == ids.pid || selected == ids.tid { fail std.os.Errno { code: 10 } }
+        }
+        let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0)?
+        defer close(ns)
+        host = task_target(ns, selected) ?? { fail std.os.Errno { code: 10 } }
+    }
+    // The common case is a direct wait on a child this thread just
+    // created. Linux still checks waitability (including CLONE_THREAD).
+    // Unknown and adopted children need a fresh parent lookup.
+    if table.created(tid, host) { return }
+    let status = proc_numeric("/proc/$host/status")
+    let raw = descriptor_info(status, "PPid:") ?? { fail std.os.Errno { code: 10 } }
+    let parent = id_number(raw) ?? { fail std.os.Errno { code: 10 } }
+    if parent == tid { return }
+    if parent == 0 || parent != request_group(r) { fail std.os.Errno { code: 10 } }
+}
+
+// Linux clears these six siginfo fields even on waitid errors. Leave
+// the padding and the rest of the caller's buffer untouched. An invalid
+// destination takes precedence over the selection error.
+priv fn wait_error(r: Request, error: u32) -> u32 needs { Linux } {
+    if r.nr != 247 || r.c == 0 { return error }
+    if r.c > 0x8000000000000000 - 128 { return 14 }
+    let blank = std.bytes.Bytes.zeroed(24)
+    let local = copy_in(blank) ?? { return 14 }
+    defer Linux.free(local)
+    let written = Linux.write_init(r.tid.to_i32(), [local, 24], 1, [r.c, 12, r.c + 16, 12], 2, 0) ?? -1
+    if written == 24 { error } else { 14 }
+}
+
+test "wait selectors distinguish tasks, groups, pidfds and reserved options" {
+    let r = Request { fd: -1, id: 0, tid: 1, nr: 61, a: 123, b: 0, c: 0xe000000b }
+    assert wait_selector(r)? == 123
+    r.a = 0xffffffff
+    assert wait_selector(r)? == 0
+    r.a = 0x80000000
+    assert (try wait_selector(r)).is_err()
+    r.nr = 247
+    r.a = 1
+    r.b = 123
+    assert (try wait_selector(r)).is_err()
+    r.d = 0xe100000f
+    assert wait_selector(r)? == 123
+    r.b = 0
+    assert (try wait_selector(r)).is_err()
+    for kind in [0u64, 2, 3] {
+        r.a = kind
+        assert wait_selector(r)? == 0
+    }
+    r.d = 20
+    assert (try wait_selector(r)).is_err()
+}

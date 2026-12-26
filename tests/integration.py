@@ -17322,8 +17322,11 @@ time.sleep(30)
         supervisor = int(next(row.split()[1] for row in status if row.startswith("PPid:")))
         children = Path(f"/proc/{supervisor}/task/{supervisor}/children").read_text().split()
         workers = [int(pid) for pid in children if int(pid) != guest]
-        # Direct opens in the default profile need no filesystem worker.
-        self.assertEqual(len(workers), 4 if PROXY else 3)
+        # Direct filesystems use a confined write worker. Proxy mode
+        # uses its own filesystem worker in the same budget.
+        self.assertEqual(len(workers), 4)
+        names = {Path(f"/proc/{pid}/comm").read_text().strip() for pid in workers}
+        self.assertEqual("rb-files" in names, not PROXY)
 
         def soft(pid):
             rows = Path(f"/proc/{pid}/limits").read_text().splitlines()
@@ -20318,6 +20321,26 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
         self.configure("python3", "-ISB", "-c", application_tasks.GUEST)
         self.call("run", "-b", self.bundle, "tasks")
 
+    def test_file_changes(self):
+        program = Path(__file__).with_name("file_changes.py").read_text()
+        for n, flags in enumerate(([], ["--fuse=false"])):
+            with self.subTest(flags=flags):
+                source = self.dir / str(n)
+                source.mkdir()
+                (source / "input").write_text("original")
+                final = self.dir / f"final{n}"
+                overlay = ["--overlay2=all:memory"] if PROXY else []
+                out = self.call(*flags, *overlay, "--final-metrics-log", final, "do",
+                                "-v", f"{source}:/ro:ro", "-v", f"{source}:/rw:rw",
+                                "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "file changes passed\n")
+                self.assertEqual((source / "input").read_text(), "original")
+                if not PROXY:
+                    self.assertEqual((source / "output").read_bytes(), b"persist")
+                    changes = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                                   if row.startswith("bvisor_vfs_changes_total"))
+                    self.assertGreaterEqual(changes, 18)
+
     def test_application_vfs(self):
         script = Path(__file__).with_name("application_vfs.py").read_text()
         self.configure("python3", "-ISB", "-c", script)
@@ -22899,6 +22922,16 @@ print(os.getpid())
             pid = int(self.call("exec", *opts, "test", "python3", "-c", source))
             self.assertEqual(pid == 1, bool(opts))
 
+    def test_udp_loopback(self):
+        program = Path(__file__).with_name("udp_loopback.py").read_text()
+        for flags in ([], ["--fuse=false"], ["--fuse=compat"]):
+            self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
+                             "UDP loopback passed\n")
+        config = self.configure("python3", "-ISB", "-")
+        config["process"]["rlimits"] = [{"type": "RLIMIT_NOFILE", "soft": 128, "hard": 128}]
+        self.save(config)
+        self.assertEqual(self.call("run", "-b", self.bundle, "low", stdin=program), "UDP loopback passed\n")
+
     def test_guest_endpoints(self):
         program = Path(__file__).with_name("guest_endpoints.py").read_text()
         for flags in ([], ["--netlink-route"]):
@@ -23086,8 +23119,11 @@ pause()
                     self.assertEqual(counters(), before)
                     resume()
                     calls, sockets = counters()
-                    count = 32 if network == "host" else 0
-                    self.assertEqual((calls, sockets), (before[0] + count, before[1] + count))
+                    # Private networking allocates 16 virtual UDP endpoints
+                    # and traps their closes. Host networking mediates all
+                    # 32 opens and leaves their descriptor closes native.
+                    self.assertEqual(calls, before[0] + 32)
+                    self.assertEqual(sockets, before[1] + (32 if network == "host" else 16))
                     resume()
                     self.assertEqual(counters(), (calls + 1, sockets))
                     resume()
@@ -23144,6 +23180,10 @@ print(os.uname().nodename)
         self.assertGreater(event["data"]["emulated"], 5)
         self.assertGreater(json.loads(self.call("usage", "test"))["Total"], 0)
         self.assertIn("bvisor_socket_requests_total", self.call("export-metrics", "test"))
+
+    def test_posix_queue_operations(self):
+        program = Path(__file__).with_name("posix_queues.py").read_text()
+        self.assertEqual(self.call("do", "python3", "-ISB", "-", stdin=program), "POSIX queues passed\n")
 
     def test_sysv_ipc(self):
         program = Path(__file__).with_name("sysv.py").read_text()
@@ -24644,15 +24684,17 @@ for n in range(10000, 10300):
         positions = dict(zip(rows[::2], rows[1::2]))
         self.assertEqual(len(positions) * 2, len(rows))
         self.assertEqual(len(set(positions.values())), len(positions))
-        src = coverage_map.KERNEL.read_text().splitlines()
+        sources = {path.relative_to(coverage_map.ROOT).as_posix(): path.read_text().splitlines()
+                   for path in coverage_map.SOURCES}
         numbers = {}
         for pc, location in positions.items():
             file, span = location.split(":")
-            self.assertEqual(file, "src/kernel.blood")
+            self.assertIn(file, sources)
+            src = sources[file]
             a, b = [[int(n) for n in part.split(".")] for part in span.split(",")]
             self.assertEqual(a[0], b[0])
             numbers[int(src[a[0] - 1][a[1] - 1:b[1] - 1])] = pc
-        self.assertTrue({63, 204, 206, 425, 438, 446} <= numbers.keys())
+        self.assertTrue({39, 61, 63, 204, 206, 289, 425, 438, 446} <= numbers.keys())
         pc = numbers[63]
         expect = pc + "\n" + positions[pc] + "\n"
         self.assertEqual(self.call("symbolize", stdin=pc[2:].upper() + "\n" + pc), expect * 2)
@@ -26490,6 +26532,31 @@ print(os.uname().sysname,flush=True)
         self.assertNotIn("syscall=", debug.read_text())
         self.assertNotIn("syscall=", user.read_text())
 
+    def test_redirection_during_child_exit(self):
+        # BusyBox restores stdout via dup2 as a child exits. A canceled
+        # ADDFD response here can interrupt the shell or stall forever.
+        script = r"""
+import ctypes as c, os, signal
+dup2 = c.CDLL(None, use_errno=True).dup2
+signal.signal(signal.SIGCHLD, lambda *_: None)
+left = os.open('/dev/null', os.O_WRONLY)
+right = os.dup(left)
+for i in range(48):
+    pid = os.fork()
+    if not pid:
+        os._exit(0)
+    for _ in range(8):
+        assert dup2(left, right) == right, c.get_errno()
+    assert os.waitpid(pid, 0) == (pid, 0)
+assert os.write(right, b'valid') == 5
+"""
+        if PLATFORM == "notify":
+            self.skipTest("requires a traced platform")
+        log = self.dir / "dup.log"
+        self.call("--strace", "--strace-syscalls=dup2", "--debug-log", log, "do",
+                  "python3", "-ISB", "-", stdin=script)
+        self.assertGreaterEqual(log.read_text().count("syscall=33 name=dup2"), 48 * 8)
+
     def test_traced_close_during_child_exit(self):
         # Command substitution races SIGCHLD against close(pipe_writer).
         # Both ends must close even when the child exits immediately.
@@ -26833,7 +26900,7 @@ os.write(1, b"marker\n")
 
     def test_filtered_strace(self):
         self.configure("sleep", "30")
-        self.call("--strace", "--strace-syscalls=getpid", "run", "-b", self.bundle, "invalid", code=1)
+        self.call("--strace", "--strace-syscalls=clock_gettime", "run", "-b", self.bundle, "invalid", code=1)
         log = self.dir / "calls"
         with log.open("w") as out:
             subprocess.run(self.cmd + ["--strace", "--strace-syscalls=socket", "run", "-d",

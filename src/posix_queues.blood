@@ -1,0 +1,234 @@
+namespace bvisor
+
+// The namespace supplies the queue object and readiness. Blood owns
+// the syscall arguments, descriptor reference, payload, wait and copyout.
+// A guest address is never passed to the backing queue operation.
+const MQ_DATA_MAX: u64 = 16777216
+const MQ_WAITERS: u64 = 1024
+const MQ_FOREVER: u64 = 0xffffffffffffffff
+
+struct PosixQueueOp {
+    request: Request
+    fd: i32
+    deadline: u64
+    size: u64
+    payload: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+struct PosixQueues {
+    waiting: Vec<PosixQueueOp> = []
+    bytes: u64 = 0
+}
+
+@derive(Copy)
+struct QueueReply {
+    value: u64 = 0
+    error: u32 = 0
+    changed: bool = false
+}
+
+priv fn mq_deadline(stamp: [u8]) -> u64 fails { std.os.Errno } {
+    let sec = std.bytes.load_u64_le(stamp, 0)
+    let ns = std.bytes.load_u64_le(stamp, 8)
+    if sec > 0x7fffffffffffffff || ns >= 1000000000 { fail std.os.Errno { code: 22 } }
+    std.num.min(RING_MAX_NS, std.num.min(sec, 9223372037) * 1000000000 + ns)
+}
+
+priv fn mq_attributes(r: Request, fd: i32) needs { Linux } fails { std.os.Errno } {
+    let ptr = 0u64
+    if r.b != 0 {
+        let requested = r.input(r.b, 64)?
+        let flags = std.bytes.load_u64_le(requested, 0)
+        if flags != 0 && flags != 2048 { fail std.os.Errno { code: 22 } }
+        let settings = std.bytes.Bytes.zeroed(64)
+        settings.put_u64_le(0, flags)
+        ptr = copy_in(settings)?
+    }
+    defer { if ptr != 0 { Linux.free(ptr) } }
+    let old: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    if !r.valid() { return }
+    let _ = Linux.mq_info(245, fd.to_i64(), ptr.to_i64(), mut old)?
+    if r.c == 0 { r.respond(0, 0); return }
+    let data = std.bytes.Bytes.zeroed(64)
+    for i in 0..4 { data.put_u64_le(i * 8, old[i]) }
+    r.respond(0, r.copy_out(r.c, data))
+}
+
+priv fn mq_copy(r: Request, data: [u8], priority: u32) -> QueueReply needs { Linux } {
+    let err = 0u32
+    if r.d != 0 {
+        let word = std.bytes.Bytes.new()
+        word.push_u32_le(priority)
+        err = r.copy_out(r.d, word)
+    }
+    if err == 0 && !data.is_empty() { err = r.copy_out(r.b, data) }
+    QueueReply { value: if err == 0 { data.len() } else { 0 }, error: err, changed: true }
+}
+
+// An expired absolute deadline makes each attempt nonblocking even if
+// an alias changes O_NONBLOCK after the request starts. The real deadline
+// lives in the event loop. Never change the shared file status flags.
+priv fn mq_attempt(op: PosixQueueOp) -> QueueReply needs { Linux } fails { std.os.Errno } {
+    let r = op.request
+    if !r.valid() { return QueueReply {} }
+    if r.nr == 242 {
+        let _ = Linux.mq_post(242, op.fd.to_i64(), op.payload, r.c, r.d & 0xffffffff, [0, 0])?
+        return QueueReply { changed: true }
+    }
+    let priority = [0u32]
+    let data = std.bytes.Bytes.zeroed(op.size)
+    let n = Linux.mq_fetch(243, op.fd.to_i64(), mut data.slice_mut(0, op.size), op.size, mut priority, [0, 0])?.to_u64()
+    if n > op.size { fail std.os.Errno { code: 5 } }
+    mq_copy(r, data.view_range(0, n), priority[0])
+}
+
+priv fn mq_complete(op: PosixQueueOp) -> Option<QueueReply> needs { Linux } {
+    try { .Some(mq_attempt(op)?) } catch {
+        std.os.Errno { code: 110 } => {
+            if op.deadline == MQ_FOREVER || op.deadline > (ring_clock_now(0) ?? MQ_FOREVER) { return .None }
+            .Some(QueueReply { error: 110 })
+        },
+        std.os.Errno { code } => .Some(QueueReply { error: code.to_u32() }),
+    }
+}
+
+// Complete a blocked peer before waking the caller. In particular the
+// caller can exit immediately, interrupting its parent's receive with
+// SIGCHLD. When the queue is empty, deliver directly and leave the
+// payload with the sender until a live receiver commits its reply.
+// Open descriptions are pinned on both sides, including after unlink.
+priv fn mq_handoff(mut q: PosixQueues, op: PosixQueueOp) -> bool needs { Linux } {
+    let identity = stat_words(op.fd) ?? { return false }
+    let i = 0u64
+    while i < q.waiting.len() {
+        let other = q.waiting[i]
+        if op.request.nr == other.request.nr { i = i + 1; continue }
+        let target = stat_words(other.fd) ?? { i = i + 1; continue }
+        if identity[0] != target[0] || identity[1] != target[1] { i = i + 1; continue }
+        let r = other.request
+        if !r.valid() { mq_forget(mut q, i); continue }
+        if other.deadline != MQ_FOREVER && other.deadline <= (ring_clock_now(0) ?? MQ_FOREVER) {
+            r.respond(0, 110)
+            mq_forget(mut q, i)
+            continue
+        }
+        if op.request.nr == 242 {
+            if !op.request.valid() { return true }
+            let reply = mq_copy(r, op.payload, (op.request.d & 0xffffffff).to_u32())
+            let committed = r.complete(reply.value, reply.error)
+            mq_forget(mut q, i)
+            if !committed { continue }
+            op.request.respond(0, 0)
+            return true
+        }
+        let .Some(reply) = mq_complete(other) else { return false }
+        r.respond(reply.value, reply.error)
+        mq_forget(mut q, i)
+        if reply.changed { return true }
+    }
+    false
+}
+
+fn posix_queue_call(mut q: PosixQueues, r: Request) needs { Linux } fails { std.os.Errno } {
+    let sending = r.nr == 242
+    if sending && (r.d & 0xffffffff) >= 32768 { fail std.os.Errno { code: 22 } }
+    let deadline = if r.nr != 245 && r.e != 0 { mq_deadline(r.input(r.e, 16)?)? } else { MQ_FOREVER }
+    let fd = r.held_file()?
+    let parked = false
+    defer { if !parked { close(fd) } }
+    if fs_type(fd)? != MQUEUE_FS { fail std.os.Errno { code: 9 } }
+    if r.nr == 245 { mq_attributes(r, fd)?; return }
+    let access = Linux.fcntl(fd, 3, 0)? & 3
+    if (sending && access == 0) || (!sending && access == 1) { fail std.os.Errno { code: 9 } }
+    let attr: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let _ = Linux.mq_info(245, fd.to_i64(), 0, mut attr)?
+    let size = attr[2]
+    if size == 0 || size > MQ_DATA_MAX { fail std.os.Errno { code: 5 } }
+    if (sending && r.c > size) || (!sending && r.c < size) { fail std.os.Errno { code: 90 } }
+    let op = PosixQueueOp { request: r, fd, deadline, size }
+    if sending {
+        if r.c > MQ_DATA_MAX - q.bytes { fail std.os.Errno { code: 11 } }
+        while op.payload.len() < r.c {
+            let at = op.payload.len()
+            op.payload.push_bytes(r.input(r.b + at, std.num.min(65536, r.c - at))?)
+        }
+    }
+    if sending && attr[3] == 0 && !q.waiting.is_empty() && mq_handoff(mut q, op) { return }
+    if mq_complete(op) is .Some(reply) {
+        if !sending && reply.changed && !q.waiting.is_empty() { let _ = mq_handoff(mut q, op) }
+        r.respond(reply.value, reply.error)
+        return
+    }
+    if q.waiting.len() >= MQ_WAITERS { fail std.os.Errno { code: 11 } }
+    q.bytes = q.bytes + op.payload.len()
+    q.waiting.push(op)
+    parked = true
+}
+
+fn watch_posix_queues(q: PosixQueues, mut fds: Vec<u64>, timeout: i32) -> i32 needs { Linux } {
+    if q.waiting.is_empty() { return timeout }
+    let deadline = MQ_FOREVER
+    for op in q.waiting {
+        let events = if op.request.nr == 242 { 4u64 } else { 1u64 }
+        fds.push(op.fd.to_u64() | (events << 32))
+        deadline = std.num.min(deadline, op.deadline)
+    }
+    // Reap interrupted requests even if the object never becomes ready.
+    let limit = if timeout < 0 { 250i32 } else { std.num.min(250, timeout) }
+    if deadline == MQ_FOREVER { return limit }
+    deadline_ms(deadline, ring_clock_now(0) ?? MQ_FOREVER, limit)
+}
+
+priv fn mq_forget(mut q: PosixQueues, i: u64) needs { Linux } {
+    let op = q.waiting.remove(i) ?? { return }
+    q.bytes = q.bytes - op.payload.len()
+    close(op.fd)
+}
+
+fn service_posix_queues(mut q: PosixQueues, fds: Vec<u64>, base: u64) needs { Linux } {
+    let i = 0u64
+    let slot = base
+    let now = 0u64
+    while i < q.waiting.len() {
+        let op = q.waiting[i]
+        let wake = ready(fds[slot])
+        slot = slot + 1
+        if !op.request.valid() { mq_forget(mut q, i); continue }
+        if op.deadline != MQ_FOREVER && now == 0 { now = ring_clock_now(0) ?? MQ_FOREVER }
+        if wake {
+            if mq_complete(op) is .Some(reply) {
+                op.request.respond(reply.value, reply.error)
+                mq_forget(mut q, i)
+                continue
+            }
+        } else if op.deadline != MQ_FOREVER && op.deadline <= now {
+            op.request.respond(0, 110)
+            mq_forget(mut q, i)
+            continue
+        }
+        i = i + 1
+    }
+}
+
+fn forget_posix_queues(mut q: PosixQueues, fd: i32) needs { Linux } {
+    let i = q.waiting.len()
+    while i > 0 {
+        i = i - 1
+        if fd < 0 || q.waiting[i].request.fd == fd { mq_forget(mut q, i) }
+    }
+}
+
+test "message queue timeouts preserve the epoch and reject invalid timespecs" {
+    let buf = std.bytes.Bytes.zeroed(16)
+    assert mq_deadline(buf)? == 0
+    buf.put_u64_le(0, 13)
+    buf.put_u64_le(8, 999999999)
+    assert mq_deadline(buf)? == 13999999999
+    buf.put_u64_le(0, RING_MAX_NS)
+    assert mq_deadline(buf)? == RING_MAX_NS
+    buf.put_u64_le(8, 1000000000)
+    assert (try mq_deadline(buf)).is_err()
+    buf.put_u64_le(0, 0xffffffffffffffff)
+    buf.put_u64_le(8, 0)
+    assert (try mq_deadline(buf)).is_err()
+}

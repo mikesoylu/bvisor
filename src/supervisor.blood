@@ -453,8 +453,10 @@ priv fn simple_wait(s: Supervisor) -> bool {
     for q in s.kernel.aio { if !q.waiting.is_empty() || !q.polls.is_empty() { return false } }
     s.pending.is_empty() && s.exporter.fd < 0 && s.ports.bindings.is_empty() &&
         s.kernel.peer_waiting.is_empty() && s.kernel.pids.writers.is_empty() && s.kernel.fuse.peer < 0 && s.kernel.fuse.files.is_empty() &&
-        s.kernel.devices.parked.is_empty() && s.kernel.sems.sets.is_empty() && s.kernel.mount_handles.is_empty() &&
-        s.kernel.routes.sockets.is_empty() && s.kernel.routes.waiting.is_empty() && s.kernel.routes.controls.is_empty() &&
+        s.kernel.devices.parked.is_empty() && s.kernel.sems.sets.is_empty() && s.kernel.posix.waiting.is_empty() &&
+        s.kernel.mount_handles.is_empty() &&
+        s.kernel.routes.udp.endpoints.is_empty() && s.kernel.routes.sockets.is_empty() &&
+        s.kernel.routes.waiting.is_empty() && s.kernel.routes.controls.is_empty() &&
         !s.tracer.more && s.tracer.reaped.is_empty()
 }
 
@@ -485,6 +487,7 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
     defer { s.kernel.devices.release(s.kernel.fuse) }
     defer s.kernel.vfs.release()
     defer { s.kernel.shm.release(); s.kernel.system_ipc.release() }
+    defer forget_posix_queues(mut s.kernel.posix, -1)
     defer {
         s.kernel.mount_space.release()
         for tid in s.kernel.root_changes.keys_view() {
@@ -539,6 +542,8 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
         let interval = load_timeout(mut s.kernel)
         let deadline = if s.pending.is_empty() && s.exporter.fd < 0 { interval } else { std.num.min(interval, 250) }
         let timeout = wait_sem(s.kernel.sems, mut fds, aio_timeout(s.kernel.aio, deadline))
+        let mq_base = fds.len()
+        if !s.kernel.posix.waiting.is_empty() { timeout = watch_posix_queues(s.kernel.posix, mut fds, timeout) }
         let aio_base = fds.len()
         watch_aio(s.kernel.aio, mut fds)
         let ring_base = fds.len()
@@ -556,7 +561,8 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
             timeout = watch_devices(s.kernel.devices, mut fds, mut devices, timeout)
         }
         let routes = fds.len()
-        if !s.kernel.routes.sockets.is_empty() || !s.kernel.routes.waiting.is_empty() || !s.kernel.routes.controls.is_empty() {
+        if !s.kernel.routes.udp.endpoints.is_empty() || !s.kernel.routes.sockets.is_empty() ||
+            !s.kernel.routes.waiting.is_empty() || !s.kernel.routes.controls.is_empty() {
             timeout = watch_routes(s.kernel.routes, mut fds, timeout)
         }
         let trees = fds.len()
@@ -577,6 +583,7 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
         if tick != event_base && ready(fds[tick]) { s.sampler.collect(s.kernel, false) }
         if profiles != tick && ready(fds[profiles]) { s.lifetime.collect(s.dir, s.worker) }
         service_sem(mut s.kernel.sems, fds, sem_base)
+        if mq_base < aio_base { service_posix_queues(mut s.kernel.posix, fds, mq_base) }
         if ring_base != aio_base { service_aio(mut s.kernel.aio, fds, aio_base, s.kernel.completions)? }
         if !s.kernel.io_rings.is_empty() {
             service_io_rings(mut s.kernel.io_rings, fds, ring_base, s.kernel.completions)?
@@ -682,6 +689,7 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
             } else if events != 0 {
                 let fd = s.listeners.swap_remove(i) ?? { continue }
                 forget_requests(mut s.kernel.queues, fd)
+                forget_posix_queues(mut s.kernel.posix, fd)
                 forget_aio(mut s.kernel.aio, fd)
                 forget_io_rings(mut s.kernel.io_rings, fd, s.kernel.completions)?
                 forget_routes(mut s.kernel.routes, fd)
@@ -915,6 +923,11 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         }
     }
     kernel.proxied = !o.directfs
+    let changes = if application_paths(kernel) { start_changes(root, config)? }
+        else { Broker { pid: -1, channel: -1 } }
+    defer stop_broker(changes)
+    kernel.vfs.worker = changes.channel
+    if o.netlink_diag && changes.channel >= 0 { hide_channel(mut kernel.routes, changes.channel)? }
     if o.dcache is .Some(limit) { kernel.probes.limit = std.num.min(limit, 4096) }
     let sampler = start_sampler(o.sampling, mut kernel.routes)?
     close(o.sampling.fd)
@@ -955,13 +968,24 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     // credential calls from tracing and coverage selected at launch.
     let inline_ids = o.backend is .Systrap && !o.shim_docker && !o.system_guest && !o.trace && o.coverage_fd < 0 &&
         o.startup_trace.is_none() && c.linux.seccomp.is_none() && Linux.prctl(21, 0, 0, 0, 0)? == 0
-    let fuse_compat = o.guest_fuse && (o.fuse_compat || fuse_small_table(config.process, host_limits)?)
+    // A private loopback domain can own its datagram port table.
+    // Shared networks and external relays need a common transport.
+    let virtual_udp = kernel.private_tcp_options && sandbox.is_empty() && !o.system_guest &&
+        !o.shim_cni && !o.iouring && o.execution.ports.is_empty() &&
+        !late_trace && resume.task.is_none()
+    let small = (o.guest_fuse || virtual_udp) && fuse_small_table(config.process, host_limits)?
+    let fuse_compat = o.guest_fuse && (o.fuse_compat || small)
+    let udp_compat = virtual_udp && (small || o.fuse_compat)
+    kernel.routes.udp.enabled = virtual_udp
+    kernel.routes.udp.compat = udp_compat
     kernel.fuse = GuestFuse { enabled: o.guest_fuse, parser: if o.system_guest { -1 } else { decoder.channel },
         factory: if o.system_guest { decoder.channel } else { -1 }, compat: fuse_compat,
         uid: kernel.queues.uid, gid: kernel.queues.gid }
+    let replay_shm = if resume.task is .Some(saved) { !saved.segments.is_empty() } else { false }
     let policy = FilterConfig { install_flags: filter.install_flags, images: kernel.image_device != 0,
+        shared_ipc: kernel.queues.shared, replay_shm, file_worker: changes.channel >= 0,
         docker: o.shim_docker, system_guest: o.system_guest,
-        guest_fuse: o.guest_fuse, fuse_compat,
+        guest_fuse: o.guest_fuse, fuse_compat, virtual_udp, udp_compat,
         lock_memory: memlock.hard != 0,
         fixed_ids: if inline_ids { .Some((kernel.queues.uid, kernel.queues.gid)) } else { .None },
         trace_io, trace_calls, native_sockets, host_factory: kernel.network >= 0,
@@ -991,6 +1015,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     kernel.routes.sysctl = controls.channel
     let contexts = start_system_helper(o.system_guest, .MountContext)?
     defer stop_broker(contexts)
+    kernel.shm.application = policy.application_shm()
     let shm = start_system_helper(o.system_guest, .SharedMemory)?
     defer stop_broker(shm)
     let allocators = start_system_helper(o.system_guest, .MemoryFactory)?
@@ -1101,6 +1126,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         refresh_docker_files(root, o, config.mounts, mounts)?
         if m.owner < 0 { docker_egress(root, config.mounts, o.execution.private_paths)? }
     }
+    kernel.routes.udp.engine_network()
     // No gate opens on a failed transition. The normal error path
     // terminates the blocked loader and removes the leaf.
     if !original_cpu.is_empty() {
@@ -1121,6 +1147,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     // Only anonymous page replay still needs the sealed image. In
     // deferred shim restores the pending Resume owns it until Start.
     if resume.plan.anonymous.is_empty() { close(resume.fd); resume.fd = -1 }
+    if changes.channel >= 0 { let _ = pivot_broker(changes, .Inherit)? }
     let direct_net = if broker.channel >= 0 { pivot_broker(broker, worker_plan)? } else { -1 }
     defer close(direct_net)
     let worker = if o.directfs { broker.pid } else { proxy.pid }

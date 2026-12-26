@@ -1,11 +1,13 @@
 namespace bvisor
 
-// System containers keep the key space, object IDs and ownership in
-// Blood. Each allocator creates backing segments in its own private
-// IPC namespace. After setup it cannot attach them or open files.
+// Blood owns the guest key space, permissions and accounting. Ordinary
+// workloads share one private IPC namespace with the supervisor, so
+// backing allocation needs no additional process or namespace change.
+// Nested system namespaces have one restricted allocator per space.
 const SYSTEM_SHM_MAX: u64 = 256
 const SHM_ALLOCATE: u32 = 29
 const SHM_REPORT: u32 = 15
+const LOCAL_SHM: i32 = -2
 
 struct SystemSegment {
     id: u64
@@ -14,11 +16,14 @@ struct SystemSegment {
     mode: u32
     bytes: u64
     creator: i32
+    creator_pin: i32 = -1
     scope: IpcScope
     removed: bool = false
 }
 
 struct SystemMemory {
+    application: bool = false
+    forced: bool = false
     channel: i32 = -1
     meter: i32 = -1
     factory: i32 = -1
@@ -29,9 +34,11 @@ struct SystemMemory {
     generation: u64 = 0
 }
 
+fn SystemMemory.managed(d: SystemMemory) -> bool { d.application || d.channel >= 0 }
+
 // The control packet is fixed-size. No guest pointer is interpreted by
 // the helper. Start with mode 000 until the supervisor checks the ID.
-priv fn backing_operation(req: [u8], mut out: std.bytes.Bytes) needs { Linux } fails { std.os.Errno } {
+priv fn backing_operation(req: [u8], mut out: std.bytes.Bytes, local: bool) needs { Linux } fails { std.os.Errno } {
     let cmd = std.bytes.load_u32_le(req, 0)
     let id = std.bytes.load_u32_le(req, 4)
     if cmd == SHM_ALLOCATE {
@@ -45,7 +52,8 @@ priv fn backing_operation(req: [u8], mut out: std.bytes.Bytes) needs { Linux } f
         let mode = std.bytes.load_u32_le(req, 16)
         let uid = std.bytes.load_u32_le(req, 20)
         let gid = std.bytes.load_u32_le(req, 24)
-        if mode > 511 || uid >= DOCKER_ID_COUNT || gid >= DOCKER_ID_COUNT { fail std.os.Errno { code: 22 } }
+        if mode > 511 || (uid >= DOCKER_ID_COUNT && (!local || uid != Linux.uid())) ||
+            (gid >= DOCKER_ID_COUNT && (!local || gid != Linux.gid())) { fail std.os.Errno { code: 22 } }
         out.put_u32_le(4, uid)
         out.put_u32_le(8, gid)
         out.put_u32_le(20, mode)
@@ -88,7 +96,7 @@ fn run_shm_allocator(controller: bool) needs { Linux } fails { std.os.Errno } {
         if n == 0 { return }
         if n != 28 { fail std.os.Errno { code: 22 } }
         let out = std.bytes.Bytes.zeroed(116)
-        try { backing_operation(req, mut out)? } catch {
+        try { backing_operation(req, mut out, false)? } catch {
             std.os.Errno { code } => out.put_u32_le(112, code.to_u32()),
         }
         if Linux.send(0, out, 0x4000)? != 116 { fail std.os.Errno { code: 5 } }
@@ -104,6 +112,11 @@ priv fn shm_exchange(channel: i32, cmd: u32, id: u32, size: u64, mode: u32, uid:
     request.push_u32_le(mode)
     request.push_u32_le(uid)
     request.push_u32_le(gid)
+    if channel == LOCAL_SHM {
+        let out = std.bytes.Bytes.zeroed(112)
+        backing_operation(request, mut out, true)?
+        return out
+    }
     let received = false
     defer { if !received { let _ = Linux.shutdown(channel, 2) } }
     let out = std.bytes.Bytes.zeroed(116)
@@ -122,12 +135,13 @@ fn SystemMemory.release(d: SystemMemory) needs { Linux } {
     for id in d.services.keys_view() {
         if d.services.lookup(id) is .Some(backend) { close(backend.channel); close(backend.meter) }
     }
-    for seg in d.segments { close(seg.scope.pin) }
+    for seg in d.segments { close(seg.scope.pin); close(seg.creator_pin) }
 }
 
 priv fn forget_segment(mut d: SystemMemory, i: u64) needs { Linux } {
     let seg = d.segments.swap_remove(i) ?? { return }
     close(seg.scope.pin)
+    close(seg.creator_pin)
 }
 
 // Linux destroys a removed segment after the last mapping goes away,
@@ -135,7 +149,7 @@ priv fn forget_segment(mut d: SystemMemory, i: u64) needs { Linux } {
 // detach count. Verify the full ID, anonymous key and size.
 priv fn backing_stat(channel: i32, seg: SystemSegment) -> Option<std.bytes.Bytes> needs { Linux } fails { std.os.Errno } {
     let stat = try { shm_exchange(channel, SHM_REPORT, seg.physical, 0, 0, 0, 0)? } catch {
-        std.os.Errno { code: 22 } | std.os.Errno { code: 43 } if seg.removed => return .None,
+        std.os.Errno { code: 22 } | std.os.Errno { code: 43 } if seg.removed || seg.creator_pin >= 0 => return .None,
         _ => ?,
     }
     if std.bytes.load_u32_le(stat, 0) != 0 || std.bytes.load_u64_le(stat, 48) != seg.bytes ||
@@ -150,7 +164,18 @@ priv fn collect_segments(mut d: SystemMemory, scope: IpcScope) needs { Linux } f
     while i > 0 {
         i = i - 1
         if d.segments[i].scope.id != scope.id && (scope.nested || d.segments[i].scope.nested) { continue }
-        if d.segments[i].removed && backing_stat(d.backend(d.segments[i].scope.id).channel, d.segments[i])?.is_none() { forget_segment(mut d, i) }
+        let seg = d.segments[i]
+        if !seg.removed && seg.creator_pin < 0 { continue }
+        let channel = d.backend(seg.scope.id).channel
+        let .Some(stat) = backing_stat(channel, seg)? else { forget_segment(mut d, i); continue }
+        // Under shm_rmid_forced, the guest creator's exit also removes
+        // an unattached segment. Linux sees our backing allocator as
+        // creator, so use a pidfd and the live kernel attachment count.
+        if !seg.removed && seg.creator_pin >= 0 && readable(seg.creator_pin, 0) &&
+            std.bytes.load_u64_le(stat, 88) == 0 {
+            let _ = shm_exchange(channel, 0, seg.physical, 0, 0, 0, 0)?
+            forget_segment(mut d, i)
+        }
     }
 }
 
@@ -181,7 +206,7 @@ priv fn system_shm_get(mut d: SystemMemory, scope: IpcScope, r: Request, budget:
     }
     let total = segment_bytes(r.b)?
     if total > budget { fail std.os.Errno { code: 28 } }
-    collect_segments(mut d, scope)?
+    if !d.forced { collect_segments(mut d, scope)? }
     if d.segments.len() >= SYSTEM_SHM_MAX { fail std.os.Errno { code: 28 } }
     let used = std.bytes.Bytes.zeroed(SYSTEM_SHM_MAX)
     let count = 0u64
@@ -200,6 +225,8 @@ priv fn system_shm_get(mut d: SystemMemory, scope: IpcScope, r: Request, budget:
     let published = false
     defer { if !published { close(held.pin) } }
     d.prepare(scope)?
+    let pin = if d.forced { Linux.pidfd(434, creator.to_i64(), 0)?.to_i32() } else { -1i32 }
+    defer { if !published { close(pin) } }
     let channel = d.backend(scope.id).channel
     let data = shm_exchange(channel, SHM_ALLOCATE, (r.c & 4096).to_u32(), r.b, 0, 0, 0)?
     let physical = std.bytes.load_u32_le(data, 0)
@@ -219,17 +246,22 @@ priv fn system_shm_get(mut d: SystemMemory, scope: IpcScope, r: Request, budget:
     }
     set_backing(channel, physical, scope, mode)?
     let slot = std.bytes.find_byte(used, 0, SYSTEM_SHM_MAX, 0)
-    let id = slot + (scope.serial(mut d.generation, mut d.serials) << 15)
+    // Standalone checkpoint mappings encode the native shmem inode.
+    // The guest cannot attach by inode alone, every attach still needs
+    // a live entry in this table and the caller's current credentials.
+    let id = if d.application { physical.to_u64() } else { slot + (scope.serial(mut d.generation, mut d.serials) << 15) }
     if !r.complete(id, 0) { return }
-    d.segments.push(SystemSegment { id, physical, key, mode, bytes: r.b, creator, scope: held })
+    d.segments.push(SystemSegment { id, physical, key, mode, bytes: r.b, creator, creator_pin: pin, scope: held })
     published = true
 }
 
 priv fn scoped_shm_stat(channel: i32, seg: SystemSegment, ns: i32) -> Option<std.bytes.Bytes> needs { Linux } fails { std.os.Errno } {
     let .Some(stat) = backing_stat(channel, seg)? else { return .None }
+    if seg.creator_pin >= 0 && readable(seg.creator_pin, 0) && std.bytes.load_u64_le(stat, 88) == 0 { return .None }
     stat.put_u32_le(0, if seg.removed { 0 } else { seg.key })
-    stat.put_u32_le(12, seg.scope.uid)
-    stat.put_u32_le(16, seg.scope.gid)
+    let (cuid, cgid) = seg.scope.creator(seg.scope.uid, seg.scope.gid)
+    stat.put_u32_le(12, cuid)
+    stat.put_u32_le(16, cgid)
     stat.put_u16_le(24, (seg.id >> 15).to_u16())
     let last = std.bytes.load_u32_le(stat, 84)
     let owner = seg.creator
@@ -290,7 +322,7 @@ priv fn system_shm_info(d: SystemMemory, space: u64, r: Request, budget: u64, li
             rss = rss + pair.0 / 4096
             swap = swap + pair.1 / 4096
         }
-        high = std.num.max(high, seg.id % SYSTEM_SHM_MAX)
+        high = std.num.max(high, seg.id & 32767)
         pages = pages + (seg.bytes + 4095) / 4096
         count = count + 1
     }
@@ -300,6 +332,8 @@ priv fn system_shm_info(d: SystemMemory, space: u64, r: Request, budget: u64, li
         buf.put_u64_le(8, pages)
         buf.put_u64_le(16, rss)
         buf.put_u64_le(24, swap)
+    } else if d.application {
+        buf = application_shm_limits(budget)?
     } else {
         buf.put_u64_le(0, budget)
         buf.put_u64_le(8, 1)
@@ -311,14 +345,24 @@ priv fn system_shm_info(d: SystemMemory, space: u64, r: Request, budget: u64, li
     r.respond(high, r.copy_out(r.c, buf))
 }
 
-fn system_shm_call(mut k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
-    if !k.system_guest || k.shm.channel < 0 { fail std.os.Errno { code: 1 } }
+priv fn shm_scope(k: Kernel, r: Request) -> IpcScope needs { Linux } fails { std.os.Errno } {
     let scope = ipc_scope(k, r)?
+    if scope.uid == 0xffffffff { scope.uid = k.queues.uid; scope.gid = k.queues.gid }
+    scope
+}
+
+fn system_shm_call(mut k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
+    if !k.shm.managed() { fail std.os.Errno { code: 1 } }
+    let scope = shm_scope(k, r)?
     let budget = if scope.nested { resource_view(k, r.tid.to_i32())?.memory } else { k.memory }
+    if k.shm.forced { collect_segments(mut k.shm, scope)? }
     if r.nr == 29 { system_shm_get(mut k.shm, scope, r, budget)?; return }
     let cmd = r.b & 0xffffffff
+    if cmd != 0 && cmd != 1 && cmd != 2 && cmd != 3 && cmd != 13 && cmd != 14 && cmd != 15 {
+        fail std.os.Errno { code: 1 }
+    }
     if cmd == 3 || cmd == 14 {
-        collect_segments(mut k.shm, scope)?
+        if !k.shm.forced { collect_segments(mut k.shm, scope)? }
         system_shm_info(k.shm, scope.id, r, budget, cmd == 14)?
         return
     }
@@ -327,28 +371,32 @@ fn system_shm_call(mut k: Kernel, r: Request) needs { Linux } fails { std.os.Err
     let channel = k.shm.backend(scope.id).channel
     for i in 0..k.shm.segments.len() {
         let seg = k.shm.segments[i]
-        if seg.scope.id != scope.id || (if indexed { seg.id % SYSTEM_SHM_MAX } else { seg.id }) != id { continue }
+        if seg.scope.id != scope.id || (if indexed { seg.id & 32767 } else { seg.id }) != id { continue }
         if cmd == 0 || cmd == 1 {
             if !seg.scope.controls(scope, r) { fail std.os.Errno { code: 1 } }
             if cmd == 0 {
                 if !r.valid() { return }
                 let _ = shm_exchange(channel, 0, seg.physical, 0, 0, 0, 0)?
                 k.shm.segments[i].removed = true
-                k.shm.segments[i].key = 0
+                // Hide the key immediately. Retain it only for the
+                // checkpoint image of mappings that still exist.
             } else {
                 let stat = r.input(r.c, 112)?
-                if std.bytes.load_u32_le(stat, 4) != seg.scope.uid || std.bytes.load_u32_le(stat, 8) != seg.scope.gid {
-                    fail std.os.Errno { code: 1 }
+                let next = seg.scope
+                if k.system_guest || k.docker {
+                    next = seg.scope.transfer(stat, seg.scope.uid, seg.scope.gid)?
+                } else if std.bytes.load_u32_le(stat, 4) != seg.scope.uid || std.bytes.load_u32_le(stat, 8) != seg.scope.gid {
+                    fail std.os.Errno { code: 22 }
                 }
                 let mode = std.bytes.load_u32_le(stat, 20) & 511
                 if !r.valid() { return }
-                set_backing(channel, seg.physical, seg.scope, mode)?
+                set_backing(channel, seg.physical, next, mode)?
+                k.shm.segments[i].scope = next
                 k.shm.segments[i].mode = mode
             }
             r.respond(0, 0)
             return
         }
-        if cmd != 2 && !indexed { fail std.os.Errno { code: 1 } }
         if cmd != 15 && ((seg.mode >> seg.scope.shift(scope, r)?) & 4) == 0 { fail std.os.Errno { code: 13 } }
         let ns = ipc_reader(k.init_pid, .Some(r)) ?? { fail std.os.Errno { code: 3 } }
         defer close(ns)
@@ -362,25 +410,26 @@ fn system_shm_call(mut k: Kernel, r: Request) needs { Linux } fails { std.os.Err
     fail std.os.Errno { code: 22 }
 }
 
-fn system_shm_table(k: Kernel, r: Request) -> str needs { Linux } fails { std.os.Errno } {
-    let scope = ipc_scope(k, r)?
-    let ns = ipc_reader(k.init_pid, .Some(r)) ?? { fail std.os.Errno { code: 3 } }
+fn system_shm_table(k: Kernel, request: Option<Request>) -> str needs { Linux } fails { std.os.Errno } {
+    let space = ipc_view(k, request) ?? { fail std.os.Errno { code: 3 } }
+    let ns = ipc_reader(k.init_pid, request) ?? { fail std.os.Errno { code: 3 } }
     defer close(ns)
-    let backend = k.shm.backend(scope.id)
+    let backend = k.shm.backend(space)
     if backend.meter < 0 { return ipc_layout(.Memory).header }
     let usage = shm_usage(backend.meter)?
     let text = ipc_layout(.Memory).header
     for seg in k.shm.segments {
-        if seg.scope.id != scope.id { continue }
+        if seg.scope.id != space { continue }
         let .Some(data) = scoped_shm_stat(backend.channel, seg, ns)? else { continue }
         let mode = std.bytes.load_u32_le(data, 20)
         let uid = seg.scope.uid
         let gid = seg.scope.gid
-        let key = if seg.key <= 0x7fffffff { seg.key.to_i64() } else { seg.key.to_i64() - 4294967296 }
+        let key = if seg.removed { 0i64 } else if seg.key <= 0x7fffffff { seg.key.to_i64() } else { seg.key.to_i64() - 4294967296 }
         let prefix = if mode > 511 { "1" } else { "" }
         text.push("$key ${seg.id} $prefix${(mode >> 6) & 7}${(mode >> 3) & 7}${mode & 7} ${seg.bytes} ")
         text.push("${std.bytes.load_u32_le(data, 80)} ${std.bytes.load_u32_le(data, 84)} ${std.bytes.load_u64_le(data, 88)} ")
-        text.push("$uid $gid $uid $gid ")
+        let (cuid, cgid) = seg.scope.creator(uid, gid)
+        text.push("$uid $gid $cuid $cgid ")
         for pos in [56u64, 64, 72] { text.push("${std.bytes.load_u64_le(data, pos)} ") }
         let pair = usage.lookup(seg.physical) ?? (0u64, 0u64)
         text.push("${pair.0} ${pair.1}\n")
@@ -401,9 +450,16 @@ fn system_shm_attach(k: Kernel, tid: i32, regs: [u8]) -> u32 needs { Linux } fai
     if (flags & 32768) != 0 { needed = needed | 1 }
     for seg in k.shm.segments {
         if seg.id != id || seg.scope.id != space { continue }
-        let status = proc_numeric("/proc/$tid/status")
-        let uid = ipc_identity(status, "Uid:", 1)?
-        let shift = if uid == seg.scope.uid { 6u32 } else { ipc_group_shift(seg.scope, status)? }
+        if seg.creator_pin >= 0 && readable(seg.creator_pin, 0) {
+            let .Some(stat) = backing_stat(LOCAL_SHM, seg)? else { fail std.os.Errno { code: 22 } }
+            if std.bytes.load_u64_le(stat, 88) == 0 { fail std.os.Errno { code: 22 } }
+        }
+        let shift = 6u32
+        if k.docker || k.system_guest {
+            let status = guest_credential_status(tid.to_u32())
+            let uid = ipc_identity(status, "Uid:", 1)?
+            if !seg.scope.owns(uid) { shift = ipc_group_shift(seg.scope, status)? }
+        }
         if ((seg.mode >> shift) & needed) != needed { fail std.os.Errno { code: 13 } }
         return seg.physical
     }
@@ -414,6 +470,30 @@ test "shared memory rounds charges up without unsigned wrap" {
     assert segment_bytes(1)? == 4096 && segment_bytes(4096)? == 4096
     assert segment_bytes(4097)? == 8192
     for n in [0u64, 0x8000000000000000, 0xffffffffffffffff] { assert (try segment_bytes(n)).is_err() }
+}
+
+test "private applications mediate segment keys, controls and attachment" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for docker in [false, true] {
+        for backend in [TrapPlatform.Ptrace, TrapPlatform.Systrap, TrapPlatform.SystrapSlow] {
+            let policy = FilterConfig { docker, backend }
+            let program = workload_filter(policy)
+            for nr in [29u32, 31] {
+                data.put_u32_le(0, nr)
+                assert evaluate(program, data)? == NOTIFY
+            }
+            data.put_u32_le(0, 30)
+            assert evaluate(program, data)? == (TRACE_SCALAR | 30)
+            policy.shared_ipc = true
+            assert !policy.application_shm()
+            policy.shared_ipc = false
+            policy.replay_shm = true
+            assert !policy.application_shm()
+        }
+    }
+    let d = SystemMemory { application: true }
+    assert d.managed() && d.backend(0).channel == LOCAL_SHM
 }
 
 test "shared memory worker can only create inaccessible anonymous segments" {

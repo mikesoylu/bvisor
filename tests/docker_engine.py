@@ -1,7 +1,7 @@
 """Run Docker Engine and a local BusyBox image in a diskless, offline QEMU VM.
 
-Requires trusted Linux amd64 Docker, containerd, runc, static BusyBox and
-QEMU binaries. Rootless tests additionally need RootlessKit, the Docker
+Requires trusted Linux amd64 Docker, containerd, runc, static BusyBox,
+QEMU and a static C toolchain. Rootless tests additionally need RootlessKit, the Docker
 proxies and uidmap. Bridge tests use dnsmasq in the VM. The host daemon,
 its images and its config are never used.
 """
@@ -96,6 +96,7 @@ ENGINE
     echo 'root:x:0:0:root:/root:/bin/sh' >/tmp/img/etc/passwd
     printf 'root:x:0:root\nbin:x:1:root\nwheel:x:10:root\n' >/tmp/img/etc/group
     cp /bin/busybox /tmp/img/bin/
+    cp /bin/credentials /tmp/img/bin/
     cp -r /etc/fuse-probe /tmp/img/
     ln -s busybox /tmp/img/bin/uname
     ln -s busybox /tmp/img/bin/sh
@@ -237,6 +238,8 @@ CHECKS = r"""
     cat /tmp/release
     grep -qxF '6.1.0-bvisor' /tmp/release
     test "$(guest /bin/busybox id -G)" = "0 1 10"
+    guest /bin/credentials
+    timeout 45 docker run --rm --network=none --user 123:456 local/busybox:demo /bin/credentials identity
     # First taskset runs in a child targeting the shell. The second
     # replaces that same shell, so its explicit PID now selects itself.
     # Reapply the existing mask so neither path changes the allocation.
@@ -443,6 +446,7 @@ CHECKS = r"""
     test "$(docker exec "$task" /bin/busybox id -G)" = "0 1 10"
     docker exec "$task" /bin/busybox grep -q '^CapEff:.*00000000000004fb' /proc/self/status
     test "$(docker exec --user 0:0 "$task" /bin/busybox id -G)" = "0"
+    docker exec --user 123:456 "$task" /bin/credentials identity
     peer=$(start_server second)
     test "$(read_server "$task")" = first
     test "$(read_server "$peer")" = second
@@ -573,6 +577,8 @@ def fuse_probe(folder):
 
 def build_image(args, tmp):
     root = linux_vm.root_tree(args, tmp)
+    subprocess.run(["cc", "-static", "-O2", "-o", root / "bin/credentials",
+                    Path(__file__).with_name("docker_credentials.c")], timeout=30, check=True)
     (root / "etc/storage-driver").write_text(args.storage_driver)
     modules = args.bridge_modules or Path("/lib/modules") / Path(args.kernel).name.removeprefix("vmlinuz-") / "kernel"
     with lzma.open(modules / "fs/overlayfs/overlay.ko.xz") as module:

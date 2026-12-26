@@ -1,4 +1,4 @@
-"""Exercise only queues allocated in this test's private IPC namespace."""
+"""Exercise queues, semaphores and memory in this test's private IPC namespace."""
 import ctypes as C
 import errno
 import os
@@ -133,3 +133,38 @@ try:
     print("semaphore semantics passed")
 finally:
     lib.semctl(semid, 0, 0)
+
+
+# A key is a guest lookup handle. IPC_RMID hides it immediately while
+# live attachments retain their data and an independent generation.
+lib.shmat.restype = C.c_void_p
+key = 553930
+segment = lib.shmget(key, 4097, 0o3600)
+assert segment >= 0, C.get_errno()
+expect_error(errno.EEXIST, lib.shmget, key, 4097, 0o3600)
+expect_error(errno.EINVAL, lib.shmget, key, 4098, 0o600)
+assert lib.shmget(key, 0, 0) == segment
+info = C.create_string_buffer(112)
+assert lib.shmctl(segment, 2, info) == 0
+assert struct.unpack_from("=IIIII", info.raw) == (key, os.geteuid(), os.getegid(), os.geteuid(), os.getegid())
+assert struct.unpack_from("=Q", info.raw, 48) == (4097,)
+assert struct.unpack_from("=I", info.raw, 80) == (os.getpid(),)
+struct.pack_into("=I", info, 20, 0o400)
+assert lib.shmctl(segment, 1, info) == 0
+assert lib.shmat(segment, None, 0) == C.c_void_p(-1).value and C.get_errno() == errno.EACCES
+struct.pack_into("=I", info, 20, 0o600)
+assert lib.shmctl(segment, 1, info) == 0
+base = lib.shmat(segment, None, 0)
+assert base != C.c_void_p(-1).value
+C.c_ubyte.from_address(base + 4096).value = 72
+assert lib.shmctl(segment, 0, None) == 0
+expect_error(errno.ENOENT, lib.shmget, key, 0, 0)
+replacement = lib.shmget(key, 1, 0o3600)
+assert replacement >= 0 and replacement != segment
+assert lib.shmctl(segment, 2, info) == 0
+assert struct.unpack_from("=I", info.raw)[0] == 0
+assert struct.unpack_from("=Q", info.raw, 88)[0] == 1
+assert C.c_ubyte.from_address(base + 4096).value == 72
+assert lib.shmdt(C.c_void_p(base)) == 0
+expect_error(errno.EINVAL, lib.shmctl, segment, 2, info)
+assert lib.shmctl(replacement, 0, None) == 0

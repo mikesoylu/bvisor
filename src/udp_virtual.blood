@@ -1,0 +1,99 @@
+namespace bvisor
+
+priv fn udp_shutdown(mut ep: UdpEndpoint, how: u64) needs { Linux } fails { std.os.Errno } {
+    let op = how & 0xffffffff
+    if op > 2 { fail std.os.Errno { code: 22 } }
+    let mask = if op == 0 { 1u32 } else if op == 1 { 2u32 } else { 3u32 }
+    if (mask & 1) != 0 && (ep.closed & 1) == 0 {
+        // An empty record after the last data packet wakes a parked
+        // reader. It carries no IP header and is never a UDP datagram.
+        let _ = Linux.send(ep.writer, std.bytes.Bytes.new(), 0x4040) ?? -1
+    }
+    ep.closed = ep.closed | mask
+    if !ep.connected { fail std.os.Errno { code: 107 } }
+}
+
+priv fn udp_request(mut d: RouteDomain, index: u64, r: Request, fd: i32, sixth: u64, restricted: bool)
+    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let n = 0u64
+    match r.nr {
+        0 | 19 | 45 | 47 | 299 => { queue_udp_read(mut d, index, r, fd, sixth)?; return },
+        1 | 20 | 44 | 46 | 307 => { n = d.udp.send_packets(index, r, sixth)? },
+        16 => {
+            let value = std.bytes.Bytes.new()
+            value.push_u32_le(udp_available(fd)?)
+            r.respond(0, r.copy_out(r.c, value))
+            return
+        },
+        42 | 49 => d.udp.change(index, r)?,
+        48 => udp_shutdown(mut d.udp.endpoints[index], r.b)?,
+        51 | 52 => d.udp.endpoints[index].name(r)?,
+        54 | 55 => {
+            if restricted && !udp_option_call(r) && !(r.nr == 55 && (r.b & 0xffffffff) == 1 &&
+                endpoint_keys().contains((r.c & 0xffffffff).to_u32())) { fail std.os.Errno { code: 1 } }
+            udp_option(mut d.udp.endpoints[index], fd, r)?
+        },
+        _ => fail std.os.Errno { code: 95 },
+    }
+    r.respond(n, 0)
+}
+
+// The slot is a dispatch hint only. Identity is the cookie of one
+// pinned, live open description, including aliases inherited at fork.
+fn serve_udp(mut d: RouteDomain, r: Request, sixth: u64, channel: i32, restricted: bool)
+    -> bool needs { Linux, std.sys.Clock } {
+    if d.udp.endpoints.is_empty() || (!d.udp.compat && !virtual_slot((r.a & 0xffffffff).to_u32())) { return false }
+    match r.nr {
+        0 | 1 | 19 | 20 | 42 | 44 | 45 | 46 | 47 | 48 | 49 | 51 | 52 | 54 | 55 | 299 | 307 => {},
+        16 if (r.b & 0xffffffff) == 0x541b => {},
+        _ => return false,
+    }
+    let fd = r.held_file() ?? { return false }
+    let tcp = false
+    defer { if tcp { release_tcp(channel, fd) } else { close(fd) } }
+    let cookie = route_cookie(fd) ?? { return false }
+    let index = d.udp.index(cookie) ?? {
+        tcp = (socket_scalar(fd, 38) ?? 0) == 6
+        return false
+    }
+    try { udp_request(mut d, index, r, fd, sixth, restricted)? } catch {
+        std.os.Errno { code } => r.respond(0, code.to_u32()),
+    }
+    true
+}
+
+test "userspace datagrams intercept the UDP tuple without enabling other socket controls" {
+    let base = workload_filter(FilterConfig { isolated: true, native_sockets: true })
+    let program = workload_filter(FilterConfig { isolated: true, virtual_udp: true, native_sockets: true })
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 41)
+    for family in [2u32, 10] {
+        data.put_u32_le(16, family)
+        data.put_u32_le(24, 0x80802)
+        for protocol in [0u32, 1, 6, 17, 58, 255] {
+            data.put_u32_le(32, protocol)
+            let action = evaluate(base, data)?
+            assert evaluate(program, data)? == (if protocol == 0 || protocol == 17 { NOTIFY } else { action })
+        }
+    }
+    let r = Request { fd: 0, tid: 0, id: 0, nr: 54, a: 0, b: 0, c: 0 }
+    for nr in [54u32, 55] {
+        r.nr = nr
+        data.put_u32_le(0, nr)
+        for level in [0u32, 1, 6, 41, 270] {
+            r.b = level.to_u64()
+            data.put_u32_le(24, level)
+            for key in 0..80 {
+                r.c = key
+                data.put_u32_le(32, key.to_u32())
+                let original = evaluate(base, data)?
+                if udp_option_call(r) {
+                    assert original == ALLOW
+                    assert evaluate(program, data)? == NOTIFY
+                } else { assert evaluate(program, data)? == original }
+            }
+        }
+    }
+}

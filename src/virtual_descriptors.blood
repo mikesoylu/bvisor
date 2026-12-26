@@ -1,0 +1,87 @@
+namespace bvisor
+
+// Guest FUSE and userspace sockets share a dispatch range. A slot
+// is only a hint. Validate every operation against a pinned descriptor.
+fn virtual_slot(n: u32) -> bool { n >= FUSE_FIRST && n < FUSE_END }
+
+priv fn virtual_watch(mut b: std.bytes.Bytes, nr: u32, all: bool) {
+    let block = std.bytes.Bytes.new()
+    if nr == 16 {
+        insn(mut block, 0x20, 0, 0, 24)
+        insn(mut block, 0x15, 0, if all { 1 } else { 4 }, 0x541b) // FIONREAD
+    }
+    if !all {
+        insn(mut block, 0x20, 0, 0, 16)
+        insn(mut block, 0x35, 0, 2, FUSE_FIRST)
+        insn(mut block, 0x35, 1, 0, FUSE_END)
+    }
+    ret(mut block, NOTIFY)
+    insn(mut block, 0x20, 0, 0, 0)
+    guarded(mut b, nr, block)
+}
+
+fn virtual_udp_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
+    // FUSE has an ALLOW fast path for ordinary reads and writes.
+    // If the listener needs all slots, this check must precede it.
+    if !config.guest_fuse || config.udp_compat {
+        for nr in [0u32, 1, 19, 20] { virtual_watch(mut b, nr, config.udp_compat) }
+    }
+    for nr in [16u32, 44, 45] { virtual_watch(mut b, nr, config.udp_compat) }
+}
+
+// Probe the notifying thread's actual file table, including O_PATH
+// entries and inherited descriptors. Only EBADF denotes an empty slot.
+// Check RLIMIT_NOFILE again here as the guest may lower it after exec.
+fn Request.virtual_inject(r: Request, fd: i32, flags: u32, used: u64) needs { Linux } fails { std.os.Errno } {
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let task = Linux.pidfd(434, r.tid.to_i64(), 128)?
+    defer close(task.to_i32())
+    let bounds: Vec<u64> = [0, 0]
+    let _ = Linux.read_limit(302, r.tid.to_i64(), 7, 0, mut bounds)?
+    let minimum = if r.nr == 72 { r.c & 0xffffffff } else { 0u64 }
+    if minimum >= bounds[0] && r.nr == 72 { fail std.os.Errno { code: 22 } }
+    let first = std.num.max(minimum, FUSE_FIRST.to_u64())
+    let end = std.num.min(bounds[0], FUSE_END.to_u64())
+    if first >= end { fail std.os.Errno { code: 24 } }
+    // The kernel allocates ordinary descriptors from the bottom. Start
+    // at the opposite end and vary the starting point across requests
+    // so opening N virtual descriptors does not require N² pidfd_getfd calls.
+    // F_DUPFD still searches in increasing order from its minimum.
+    let count = end - first
+    for i in 0..count {
+        let n = if r.nr == 72 { first + i } else { end - 1 - ((used + i) % count) }
+        let held = try { Linux.get_task_fd(438, task, n.to_i64(), 0)? } catch {
+            std.os.Errno { code: 9 } => -1i64,
+            _ => ?,
+        }
+        if held >= 0 { close(held.to_i32()); continue }
+        r.inject_at(fd, n.to_u32(), flags)?
+        return
+    }
+    fail std.os.Errno { code: 24 }
+}
+
+test "userspace socket slots never skip ioctl policy and work without FUSE" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for fuse in [false, true] {
+        for small in [false, true] {
+            let b = workload_filter(FilterConfig { guest_fuse: fuse, virtual_udp: true, udp_compat: small })
+            for fd in [0u32, FUSE_FIRST - 1, FUSE_FIRST, FUSE_END - 1, FUSE_END, 65535] {
+                data.put_u64_le(16, 0xff00000000000000 | fd.to_u64())
+                let selected = small || virtual_slot(fd)
+                for nr in [0u32, 1, 19, 20, 16] {
+                    data.put_u32_le(0, nr)
+                    data.put_u32_le(24, 0x541b)
+                    assert evaluate(b, data)? == (if selected { NOTIFY } else { ALLOW })
+                }
+                data.put_u32_le(24, 0x5412) // TIOCSTI
+                assert evaluate(b, data)? == EPERM
+                for nr in [44u32, 45] {
+                    data.put_u32_le(0, nr)
+                    if selected { assert evaluate(b, data)? == NOTIFY }
+                }
+            }
+        }
+    }
+}

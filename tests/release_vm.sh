@@ -5,7 +5,7 @@ test "$PWD" = /work && test -x /work/runb || exit 1
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C
 apt-get -o Acquire::Retries=3 update
 apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-  make python3 cpio busybox-static qemu-system-x86 seabios docker.io docker-cli \
+  make gcc libc6-dev python3 cpio busybox-static qemu-system-x86 seabios docker.io docker-cli \
   containerd runc rootlesskit uidmap dnsmasq-base bsdutils systemd iproute2
 
 # Extract a Debian kernel for QEMU without installing a bootloader or

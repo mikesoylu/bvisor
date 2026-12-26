@@ -9,14 +9,58 @@ struct TaskNumbers {
     tid: u32
 }
 
+@derive(Copy)
+struct TaskBirth {
+    serial: u64
+    creator: u64 = 0
+}
+
 struct TaskIdentities {
     members: Map<i32, TaskNumbers> = Map.new<i32, TaskNumbers>()
+    births: Map<i32, TaskBirth> = Map.new<i32, TaskBirth>()
+    serial: u64 = 0
+}
+
+// The tracer observes births before either task can resume. A serial
+// distinguishes creators across kernel TID reuse, including orphans.
+// Never use creation history as a substitute for the current PPid.
+fn TaskIdentities.born(mut table: TaskIdentities, parent: i32, child: i32) {
+    if !table.births.contains(parent) {
+        table.serial = table.serial + 1
+        table.births.insert(parent, TaskBirth { serial: table.serial })
+    }
+    let creator = table.births.lookup(parent) ?? { return }
+    table.serial = table.serial + 1
+    table.births.insert(child, TaskBirth { serial: table.serial, creator: creator.serial })
+    let _ = table.members.remove(child)
+}
+
+fn TaskIdentities.forget(mut table: TaskIdentities, tid: i32) {
+    let _ = table.members.remove(tid)
+    let _ = table.births.remove(tid)
+}
+
+fn TaskIdentities.created(table: TaskIdentities, parent: i32, child: i32) -> bool {
+    let creator = table.births.lookup(parent) ?? { return false }
+    let record = table.births.lookup(child) ?? { return false }
+    creator.serial == record.creator
+}
+
+fn application_task_calls() -> Vec<u32> {
+    [14, 39, 61, 62, 109, 110, 111, 112, 121, 124, 127, 128, 129, 186, 200, 234, 247, 282, 289, 297, 310, 311, 424, 434]
 }
 
 fn application_task_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
-    for nr in [39u32, 110, 186, 434] { rule(mut b, nr, NOTIFY) }
-    for nr in [62u32, 111, 121, 124, 129, 200, 234, 297, 424] {
-        if config.peer_signals && (nr == 62 || nr == 200 || nr == 234) {
+    for nr in application_task_calls() {
+        if nr == 14 && config.peer_signals { continue }
+        if !application_task_call(nr.to_u64()) { rule(mut b, nr, NOTIFY) }
+        else if nr == 282 || nr == 289 {
+            let block = std.bytes.Bytes.new()
+            insn(mut block, 0x20, 0, 0, 16)
+            rule(mut block, 0xffffffff, NOTIFY)
+            ret(mut block, TRACE_SCALAR | nr)
+            guarded(mut b, nr, block)
+        } else if config.peer_signals && (nr == 62 || nr == 200 || nr == 234) {
             peer_signal_filter(mut b, nr, TRACE_SCALAR | nr)
         } else { rule(mut b, nr, TRACE_SCALAR | nr) }
     }
@@ -24,7 +68,7 @@ fn application_task_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
 
 fn application_task_call(nr: u64) -> bool {
     match nr {
-        62 | 111 | 121 | 124 | 129 | 200 | 234 | 297 | 424 => true,
+        14 | 61 | 62 | 109 | 111 | 112 | 121 | 124 | 127 | 128 | 129 | 200 | 234 | 247 | 282 | 289 | 297 | 310 | 311 | 424 => true,
         _ => false,
     }
 }
@@ -98,8 +142,14 @@ fn application_task_request(mut table: TaskIdentities, r: Request) -> bool needs
                     table.members.insert(tid, ids)
                 }
             }
-        } else if r.nr == 110 { r.respond(task_parent(tid)?.to_u64(), 0) }
+        } else if r.nr == 110 {
+            if table.members.lookup(tid) is .Some(ids) {
+                if ids.pid == 1 { r.respond(0, 0); return true }
+            }
+            r.respond(task_parent(tid)?.to_u64(), 0)
+        }
         else if r.nr == 434 { application_pidfd(r)? }
+        else if r.nr == 282 || r.nr == 289 { application_signalfd(r)? }
         else { return false }
     } catch { std.os.Errno { code } => r.respond(0, code.to_u32()) }
     true
@@ -118,29 +168,63 @@ priv fn job_number(status: str, session: bool) -> Option<u64> {
     .Some(id.to_u64())
 }
 
-priv fn application_target(table: TaskIdentities, tid: i32, nr: u32, a: u32, b: u32, c: u32, d: u32)
-    needs { Linux } fails { std.os.Errno } {
-    if nr == 424 {
-        // Linux takes its own reference to the actual descriptor and
-        // checks visibility in the sender's PID namespace. Never use a
-        // prior read of a mutable descriptor table to authorize a send.
-        if d != 0 && d != 1 && d != 2 && d != 4 { fail std.os.Errno { code: 22 } }
+// A job can create a session only if it is not already a group
+// leader. Moving a different process requires a direct child in the
+// current session. Linux rechecks under its task-list lock and applies
+// the change to the real terminal. Group leaders can exit before the
+// last member, so a destination PGID need not name a live PID.
+priv fn job_change(table: TaskIdentities, r: Request) needs { Linux } fails { std.os.Errno } {
+    let tid = r.tid.to_i32()
+    let ids = table.members.lookup(tid) ?? task_numbers(tid)?
+    let current = guest_credential_status(r.tid)
+    if r.nr == 112 {
+        if job_number(current, false) == .Some(ids.pid.to_u64()) { fail std.os.Errno { code: 1 } }
         return
     }
+    let pid = (r.a & 0xffffffff).to_u32()
+    let group = (r.b & 0xffffffff).to_u32()
+    if group > 0x7fffffff || (group == 0 && pid > 0x7fffffff) { fail std.os.Errno { code: 22 } }
+    if pid == 0 || pid == ids.pid {
+        if job_number(current, true) == .Some(ids.pid.to_u64()) { fail std.os.Errno { code: 1 } }
+        return
+    }
+    let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0)?
+    defer close(ns)
+    let host = task_target(ns, pid)?
+    if Linux.ioctl_arg(ns, 0x8004b709, host)? != pid.to_i32() { fail std.os.Errno { code: 22 } }
+    let child = guest_credential_status(host.to_u32())
+    let parent = descriptor_info(child, "PPid:") ?? { fail std.os.Errno { code: 3 } }
+    let own = descriptor_info(current, "Tgid:") ?? { fail std.os.Errno { code: 3 } }
+    if parent != own { fail std.os.Errno { code: 3 } }
+    if job_number(current, true) != job_number(child, true) { fail std.os.Errno { code: 1 } }
+}
+
+priv fn application_target(table: TaskIdentities, r: Request, docker: bool)
+    needs { Linux } fails { std.os.Errno } {
+    let tid = r.tid.to_i32()
+    let nr = r.nr
+    let a = (r.a & 0xffffffff).to_u32()
+    let b = (r.b & 0xffffffff).to_u32()
+    if nr == 424 { signal_handle(r, docker)?; return }
     let pair = nr == 234 || nr == 297
+    let sig = if pair { (r.c & 0xffffffff).to_u32() } else { b }
+    let self_only = (nr == 129 || nr == 297) && queued_sender_only(tid, if pair { r.d } else { r.c }, .None)?
     if nr == 200 || pair {
         if a == 0 || a > 0x7fffffff || (pair && (b == 0 || b > 0x7fffffff)) { fail std.os.Errno { code: 22 } }
-    }
-    if nr == 62 || nr == 200 || nr == 234 {
-        if (if pair { c } else { b }) > 64 { fail std.os.Errno { code: 22 } }
     }
     // Zero, -1 and negative kill operands are selectors, not task
     // numbers. Let the sender's kernel apply the selection atomically.
     if nr == 62 && (a == 0 || a > 0x7fffffff) { return }
     let target = if pair { b } else { a }
+    if self_only {
+        let ids = table.members.lookup(tid) ?? task_numbers(tid)?
+        if target != ids.tid { fail std.os.Errno { code: 1 } }
+    }
+    let signal = nr != 121 && nr != 124
     if table.members.lookup(tid) is .Some(ids) {
         if target == ids.tid || target == ids.pid {
             if pair && a != ids.pid { fail std.os.Errno { code: 3 } }
+            if signal && sig > 64 { fail std.os.Errno { code: 22 } }
             return
         }
     }
@@ -148,31 +232,109 @@ priv fn application_target(table: TaskIdentities, tid: i32, nr: u32, a: u32, b: 
     defer close(ns)
     let host = task_target(ns, target)?
     if pair && (Linux.ioctl_arg(ns, 0x8004b709, host) ?? 0) != a.to_i32() { fail std.os.Errno { code: 3 } }
+    if signal && sig > 64 { fail std.os.Errno { code: 22 } }
+    if signal && docker { signal_permission(tid, host, sig)? }
 }
 
-// Only immutable scalar operands participate in a decision here.
 // Positive signal targets must resolve in the sender's PID view and
 // tgkill requires a matching thread group. The final delivery remains
 // in the calling thread to preserve its real credentials, LSM checks,
 // si_pid, masks, PID 1 rules and queued signal payloads.
 fn application_task_stop(table: TaskIdentities, mut k: Kernel, tid: i32, nr: u32, mut regs: std.bytes.Bytes)
     needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let r = Request { fd: -1, id: 0, tid: tid.to_u32(), nr, a: std.bytes.load_u64_le(regs, 112),
+        b: std.bytes.load_u64_le(regs, 104), c: std.bytes.load_u64_le(regs, 96), d: std.bytes.load_u64_le(regs, 56),
+        e: std.bytes.load_u64_le(regs, 72), flags6: std.bytes.load_u32_le(regs, 64) }
+    observe_call(mut k, r, false)
     let a = std.bytes.load_u32_le(regs, 112)
-    let b = std.bytes.load_u32_le(regs, 104)
-    let c = std.bytes.load_u32_le(regs, 96)
-    let d = std.bytes.load_u32_le(regs, 56)
-    observe_call(mut k, Request { fd: -1, id: 0, tid: tid.to_u32(), nr,
-        a: a.to_u64(), b: b.to_u64(), c: c.to_u64(), d: d.to_u64() }, false)
     let answer = 0u64
-    if nr == 111 || ((nr == 121 || nr == 124) && a == 0) {
-        answer = job_number(proc_numeric("/proc/$tid/status"), nr == 124) ?? { return }
-    } else {
-        try {
-            application_target(table, tid, nr, a, b, c, d)?
+    try {
+        if nr == 14 { application_mask(r)? }
+        else if nr == 61 || nr == 247 {
+            wait_child(table, r)?
             return
-        } catch { std.os.Errno { code } => answer = 0xffffffffffffffff - code.to_u64() + 1 }
-    }
+        }
+        else if nr == 109 || nr == 112 { job_change(table, r)?; return }
+        else if nr == 127 { application_pending(r)? }
+        else if nr == 128 { application_signal_wait(r)?; return }
+        else if nr == 282 || nr == 289 {
+            // Updates must wake the caller's signal wait queue.
+            let _ = signalfd_flags(r)?
+            return
+        }
+        else if nr == 310 || nr == 311 {
+            answer = application_transfer(table, r, std.bytes.load_u64_le(regs, 64))? ?? { return }
+        }
+        else if nr == 111 || ((nr == 121 || nr == 124) && a == 0) {
+            answer = job_number(guest_credential_status(r.tid), nr == 124) ?? { return }
+        } else {
+            application_target(table, r, k.docker)?
+            return
+        }
+    } catch { std.os.Errno { code } => {
+        let err = if nr == 247 { wait_error(r, code.to_u32()) } else { code.to_u32() }
+        answer = 0xffffffffffffffff - err.to_u64() + 1
+    } }
     regs.put_u64_le(120, 0xffffffffffffffff)
     regs.put_u64_le(80, answer)
     platform_set(tid, mut regs)?
+}
+
+test "regular workloads trap process and signal calls including Docker" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for docker in [false, true] {
+        for backend in [TrapPlatform.Systrap, TrapPlatform.Ptrace, TrapPlatform.SystrapSlow] {
+            let policy = workload_filter(FilterConfig { backend, docker })
+            for nr in [39u32, 110, 186, 434] {
+                data.put_u32_le(0, nr)
+                assert evaluate(policy, data)? == NOTIFY
+            }
+            for nr in [282u32, 289] {
+                data.put_u32_le(0, nr)
+                data.put_u32_le(16, 0xffffffff)
+                assert evaluate(policy, data)? == NOTIFY
+                data.put_u32_le(16, 0)
+                assert evaluate(policy, data)? == (TRACE_SCALAR | nr)
+            }
+            for nr in [14u32, 61, 62, 109, 111, 112, 121, 124, 127, 128, 129, 200, 234, 247, 297, 310, 311, 424] {
+                data.put_u32_le(0, nr)
+                assert application_task_call(nr.to_u64())
+                assert evaluate(policy, data)? == (TRACE_SCALAR | nr)
+            }
+        }
+    }
+    let peer = workload_filter(FilterConfig { backend: .Systrap, peer_signals: true })
+    for nr in [62u32, 200, 234] {
+        data.put_u32_le(0, nr)
+        data.put_u32_le(16, 1)
+        data.put_u32_le(24, 1)
+        assert evaluate(peer, data)? == NOTIFY
+        data.put_u32_le(16, 2)
+        assert evaluate(peer, data)? == (TRACE_SCALAR | nr)
+    }
+}
+
+test "job control IDs respect nested PID namespaces and partial status reads" {
+    let status = "NSpgid:\t12111\t5\t2\nNSsid:\t12000\t4\t1\nThreads:\t1\n"
+    assert job_number(status, false) == .Some(2)
+    assert job_number(status, true) == .Some(1)
+    assert job_number("NSpgid:\t12000\t2", false).is_none()
+    assert job_number("NSsid:\t12000\nThreads:\t1\n", true).is_none()
+}
+
+test "birth records expire on exec, task exit and host ID reuse" {
+    let tasks = TaskIdentities {}
+    tasks.born(101, 102)
+    tasks.born(102, 103)
+    assert tasks.created(101, 102) && tasks.created(102, 103) && !tasks.created(101, 103)
+    tasks.members.insert(102, TaskNumbers { pid: 2, tid: 2 })
+    tasks.forget(102)
+    tasks.born(101, 102)
+    assert tasks.created(101, 102) && !tasks.created(102, 103)
+    assert !tasks.members.contains(102)
+    tasks.forget(101)
+    tasks.forget(102)
+    tasks.forget(103)
+    assert tasks.members.is_empty() && tasks.births.is_empty()
 }

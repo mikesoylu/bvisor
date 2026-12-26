@@ -1,0 +1,170 @@
+namespace bvisor
+
+// The local transport is a private sequenced-packet queue. One record
+// contains the IP endpoints, traffic class, hop limit and payload. No
+// host UDP socket, control buffer or guest pointer is involved.
+fn udp_io(r: Request, sixth: u64) -> RouteIO needs { Linux } fails { std.os.Errno } {
+    if r.nr != 0 && r.nr != 1 && r.nr != 19 && r.nr != 20 { return snapshot_io(r, sixth)? }
+    let io = RouteIO { flags: 0 }
+    if r.nr == 0 || r.nr == 1 {
+        io.buffers.push(AioSlice { address: r.b, size: r.c })
+        return io
+    }
+    let count = r.c & 0xffffffff
+    if count > 1024 { fail std.os.Errno { code: 22 } }
+    if count != 0 {
+        let v = r.input(r.b, count * 16)?
+        for i in 0..count {
+            io.buffers.push(AioSlice { address: std.bytes.load_u64_le(v, i * 16),
+                size: std.bytes.load_u64_le(v, i * 16 + 8) })
+        }
+    }
+    io
+}
+
+priv fn UdpEndpoint.subscribed(ep: UdpEndpoint, dst: UdpAddress) -> bool {
+    for group in ep.groups { if group.same_ip(dst) { return true } }
+    false
+}
+
+priv fn UdpEndpoint.matches(ep: UdpEndpoint, src: UdpAddress, dst: UdpAddress) -> bool {
+    if ep.local.port != dst.port || !ep.accepts(dst) { return false }
+    !ep.connected || (src.port == ep.peer.port && ep.peer.same_ip(src))
+}
+
+priv fn UdpEndpoint.enqueue(mut ep: UdpEndpoint, packet: [u8]) needs { Linux } {
+    if (ep.closed & 1) != 0 { return }
+    // A full receive queue drops the datagram. The sending socket is
+    // never blocked by a slow receiver, even for loopback or multicast.
+    if (Linux.send(ep.writer, packet, 0x4040) ?? -1) != packet.len().to_i64() {
+        ep.drops = ep.drops + 1
+    }
+}
+
+priv fn UdpDomain.deliver(mut d: UdpDomain, index: u64, src: UdpAddress, dst: UdpAddress, frame: [u8])
+    needs { Linux } {
+    let group = dst.multicast()
+    if group {
+        let loopback = if dst.ipv4() { d.endpoints[index].setting(0, 34) } else { d.endpoints[index].setting(41, 19) }
+        if loopback == 0 { return }
+        let joined = for ep in d.endpoints { if ep.subscribed(dst) { break true } } else { false }
+        if !joined { return }
+    }
+    // Account for IP and UDP headers once per transmission. Reusing
+    // the packet on multiple local subscribers does not add traffic.
+    d.packets = d.packets + 1
+    d.bytes = d.bytes + (frame.len() - UDP_WIRE) + (if dst.ipv4() { 28 } else { 48 })
+    let best = d.endpoints.len()
+    let score = 0u32
+    for i in 0..d.endpoints.len() {
+        if !d.endpoints[i].matches(src, dst) { continue }
+        if group || dst.broadcast() {
+            if group {
+                let all = if dst.ipv4() { d.endpoints[i].setting(0, 49) } else { d.endpoints[i].setting(41, 29) }
+                if all == 0 && !d.endpoints[i].subscribed(dst) { continue }
+            }
+            d.endpoints[i].enqueue(frame)
+            continue
+        }
+        let rank = if d.endpoints[i].connected { 4u32 } else { 0u32 }
+        if !d.endpoints[i].local.wild() { rank = rank + 2 }
+        if d.endpoints[i].family == 2 { rank = rank + 1 }
+        if best == d.endpoints.len() || rank >= score { best = i; score = rank }
+    }
+    if best < d.endpoints.len() { d.endpoints[best].enqueue(frame) }
+    else if !group && !dst.broadcast() && d.endpoints[index].connected {
+        d.endpoints[index].error = 111
+    }
+}
+
+priv fn udp_sender(ep: UdpEndpoint, r: Request, io: RouteIO, dest: UdpAddress) -> UdpAddress
+    needs { Linux } fails { std.os.Errno } {
+    let src = ep.source(dest)
+    if io.control_size == 0 { return src }
+    if io.control_size > 80 { fail std.os.Errno { code: 22 } }
+    let data = r.input(io.control, io.control_size)?
+    let (kind, _) = message_control(data, ep.family)?
+    if kind == 8 {
+        let link = std.bytes.load_u32_le(data, 16)
+        let ip = std.bytes.load_u32_be(data, 20)
+        if link > 1 { fail std.os.Errno { code: 19 } }
+        if ip != 0 {
+            if ip >> 24 != 127 { fail std.os.Errno { code: 99 } }
+            src.low = UDP_MAPPED | ip.to_u64()
+        }
+    } else if kind != 7 { fail std.os.Errno { code: 1 } }
+    src
+}
+
+priv fn udp_target(ep: UdpEndpoint, io: RouteIO, r: Request) -> UdpAddress needs { Linux } fails { std.os.Errno } {
+    if io.name == 0 || io.capacity == 0 {
+        if !ep.connected { fail std.os.Errno { code: 89 } }
+        return ep.peer
+    }
+    if io.capacity > 128 { fail std.os.Errno { code: 22 } }
+    let addr = ep.address(r.input(io.name, io.capacity)?, false)?
+    if addr.port == 0 { fail std.os.Errno { code: 22 } }
+    ep.destination(addr)?
+}
+
+priv fn UdpDomain.send_one(mut d: UdpDomain, index: u64, r: Request, sixth: u64)
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    let io = udp_io(r, sixth)?
+    if (io.flags & 0xffffbebf) != 0 { fail std.os.Errno { code: 95 } }
+    if (d.endpoints[index].closed & 2) != 0 { fail std.os.Errno { code: 32 } }
+    if d.endpoints[index].error != 0 {
+        let code = d.endpoints[index].error
+        d.endpoints[index].error = 0
+        fail std.os.Errno { code: code.to_i32() }
+    }
+    // A local port is allocated even if the destination is missing.
+    if d.endpoints[index].local.port == 0 {
+        if !r.valid() { fail std.os.Errno { code: 2 } }
+        let family = d.endpoints[index].family
+        d.assign(index, udp_any(family), false)?
+    }
+    let dst = udp_target(d.endpoints[index], io, r)?
+    let src = udp_sender(d.endpoints[index], r, io, dst)?
+    let max_size = if dst.ipv4() { 65507u64 } else { 65527u64 }
+    let frame = std.bytes.Bytes.zeroed(UDP_WIRE)
+    for part in io.buffers {
+        if part.size == 0 { continue }
+        if part.size > max_size + UDP_WIRE - frame.len() { fail std.os.Errno { code: 90 } }
+        frame.push_bytes(r.input(part.address, part.size)?)
+    }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    frame.put_u64_be(0, src.high)
+    frame.put_u64_be(8, src.low)
+    frame.put_u64_be(16, dst.high)
+    frame.put_u64_be(24, dst.low)
+    frame.put_u16_be(32, src.port)
+    frame.put_u16_be(34, dst.port)
+    let hops = if dst.ipv4() { d.endpoints[index].setting(0, if dst.multicast() { 33 } else { 2 }) }
+        else { d.endpoints[index].setting(41, if dst.multicast() { 18 } else { 16 }) }
+    let class = if dst.ipv4() { d.endpoints[index].setting(0, 1) } else { d.endpoints[index].setting(41, 67) }
+    frame.set(36, hops.to_u8())
+    frame.set(37, class.to_u8())
+    d.deliver(index, src, dst, frame)
+    frame.len() - UDP_WIRE
+}
+
+fn UdpDomain.send_packets(mut d: UdpDomain, index: u64, r: Request, sixth: u64)
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    if r.nr != 307 { return d.send_one(index, r, sixth)? }
+    let limit = mmsg_limit(r)?
+    let pins = SubmissionPins {}
+    defer release_pins(pins)
+    for i in 0..limit {
+        try {
+            let entry = mmsg_entry(r, i)?
+            let n = d.send_one(index, entry, 0)?
+            route_length(mut pins, entry, n)?
+        } catch {
+            std.os.Errno { code } => {
+                if i == 0 { fail std.os.Errno { code } }
+                return i
+            },
+        }
+    }
+    limit
+}

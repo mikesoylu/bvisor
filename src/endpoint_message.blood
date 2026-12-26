@@ -1,0 +1,76 @@
+namespace bvisor
+
+// The current iovec is snapped once, before sleeping. MSG_WAITALL may
+// fill several bounded chunks. Each chunk starts at the saved offset.
+priv fn endpoint_vectors(io: RouteIO, offset: u64) -> AioTransfer fails { std.os.Errno } {
+    let transfer = AioTransfer { offset: 0, write: false }
+    let skip = offset
+    for part in io.buffers {
+        if skip >= part.size { skip = skip - part.size; continue }
+        if part.address >= 0x8000000000000000 || skip >= 0x8000000000000000 - part.address {
+            fail std.os.Errno { code: 14 }
+        }
+        let n = std.num.min(part.size - skip, AIO_TRANSFER - transfer.size)
+        transfer.buffers.push(AioSlice { address: part.address + skip, size: n })
+        skip = 0
+        transfer.size = transfer.size + n
+        if transfer.size == AIO_TRANSFER { break }
+    }
+    transfer
+}
+
+fn endpoint_more(w: RouteWait) -> bool {
+    if w.request.nr == 45 { return w.progress < w.request.c }
+    if w.io.control_size != 0 { return false }
+    let done = w.progress
+    for part in w.io.buffers {
+        if done < part.size { return true }
+        done = done - part.size
+    }
+    false
+}
+
+fn endpoint_entry(w: RouteWait) -> Request fails { std.os.Errno } {
+    if w.request.nr == 299 { mmsg_entry(w.request, w.batch.done)? } else { w.request }
+}
+
+fn endpoint_message(w: RouteWait, ep: EndpointRead) -> u64 needs { Linux } fails { std.os.Errno } {
+    let io = w.io
+    let r = endpoint_entry(w)?
+    if io.name != 0 && io.capacity > 0x7fffffff { fail std.os.Errno { code: 22 } }
+    let message = DatagramHeader { address: r.b, peer: io.name, capacity: io.capacity,
+        control: ControlBuffer { ptr: io.control, capacity: io.control_size },
+        transfer: endpoint_vectors(io, w.progress)? }
+    let scratch = datagram_scratch(message.transfer.size)?
+    defer Linux.free(scratch.base)
+    let pins = SubmissionPins {}
+    defer release_pins(pins)
+    if ep.protocol == 6 && (io.flags & 0x2000) == 0 {
+        return endpoint_tcp_message(mut pins, r, w.reader, message, io.flags, scratch)?
+    }
+    if (io.flags & 1) != 0 { fail std.os.Errno { code: 95 } }
+    receive_message(mut pins, r, w.reader, message, io.flags, .None, 0, scratch)?.0.value
+}
+
+fn endpoint_shutdown(w: RouteWait) needs { Linux } fails { std.os.Errno } {
+    let pins = SubmissionPins {}
+    defer release_pins(pins)
+    let r = endpoint_entry(w)?
+    if w.io.name != 0 { socket_output(mut pins, r, w.io.size_ptr, [0, 0, 0, 0])? }
+    if r.nr == 47 {
+        let status = std.bytes.Bytes.zeroed(12)
+        status.put_u32_le(8, w.io.flags & 0x40000000)
+        socket_output(mut pins, r, r.b + 40, status)?
+    }
+}
+
+test "stream scatter resumes at the exact byte after the previous chunk" {
+    let io = RouteIO { flags: 256, buffers: [AioSlice { address: 1024, size: 4 },
+        AioSlice { address: 3, size: 0 }, AioSlice { address: 2000, size: 12 }] }
+    let t = endpoint_vectors(io, 7)?
+    assert t.size == 9 && t.buffers.len() == 1
+    assert t.buffers[0].address == 2003 && t.buffers[0].size == 9
+    assert endpoint_vectors(io, 16)?.size == 0
+    io.buffers.push(AioSlice { address: 0xffffffffffffffff, size: 65536 })
+    assert (try endpoint_vectors(io, 17)).is_err()
+}

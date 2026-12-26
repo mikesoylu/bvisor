@@ -9,13 +9,28 @@ fn descriptor_call(nr: u32) -> bool {
     }
 }
 
-fn application_descriptor_filter(mut b: std.bytes.Bytes) {
-    for nr in [5u32, 8, 32, 33, 78, 137, 138, 217, 292] { rule(mut b, nr, NOTIFY) }
+fn application_descriptor_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
+    for nr in [5u32, 8, 32, 78, 137, 138, 217] { rule(mut b, nr, NOTIFY) }
+    // A signal can cancel an ADDFD response while a shell restores its
+    // stdio. Keep ordinary fixed replacements at a register stop until
+    // Linux can atomically swap entries in the caller's table. Both
+    // operands must be below the virtual descriptor dispatch range.
+    for nr in [33u32, 292] {
+        if !config.backend.traced() { rule(mut b, nr, NOTIFY); continue }
+        let replace = std.bytes.Bytes.new()
+        for at in [16u32, 24] {
+            insn(mut replace, 0x20, 0, 0, at)
+            insn(mut replace, 0x35, 0, 1, FUSE_FIRST)
+            ret(mut replace, NOTIFY)
+        }
+        ret(mut replace, TRACE_SCALAR | nr)
+        guarded(mut b, nr, replace)
+    }
     // Descriptor allocation and open-description queries. The remaining
     // commands still have to satisfy the normal fcntl allowlist.
     let block = std.bytes.Bytes.new()
     insn(mut block, 0x20, 0, 0, 24)
-    for cmd in [0u32, 3, 1030, 1032, 1034] { rule(mut block, cmd, NOTIFY) }
+    for cmd in [0u32, 1, 3, 1027, 1028, 1030, 1032, 1034] { rule(mut block, cmd, NOTIFY) }
     insn(mut block, 0x20, 0, 0, 0)
     guarded(mut b, 72, block)
 }
@@ -33,7 +48,7 @@ fn application_file(tasks: Vec<Task>, r: Request) -> i32 needs { Linux } fails {
     r.duplicate_entry(task)?
 }
 
-priv fn application_dup(r: Request, file: i32) -> bool needs { Linux } fails { std.os.Errno } {
+priv fn application_dup(udp: UdpDomain, r: Request, file: i32) -> bool needs { Linux } fails { std.os.Errno } {
     let target = (r.b & 0xffffffff).to_u32()
     let fixed = r.nr == 33 || r.nr == 292
     if fixed && (r.a & 0xffffffff) == target.to_u64() {
@@ -41,13 +56,17 @@ priv fn application_dup(r: Request, file: i32) -> bool needs { Linux } fails { s
         r.respond(target.to_u64(), 0)
         return true
     }
+    let flags = if r.nr == 292 { (r.c & 0x80000).to_u32() }
+        else if r.nr == 72 && target == 1030 { 0x80000u32 } else { 0u32 }
+    if !udp.compat && udp.owns(file) {
+        if !fixed { r.virtual_inject(file, flags, udp.endpoints.len())?; return true }
+        if !virtual_slot(target) { fail std.os.Errno { code: 95 } }
+    }
     // ADDFD cannot transfer an O_PATH source. Its SETFD flag replaces
     // a slot and cannot implement F_DUPFD's atomic lower-bound search.
     if (Linux.fcntl(file, 3, 0)? & O_PATH) != 0 || (r.nr == 72 && (r.c & 0xffffffff) != 0) {
         return false
     }
-    let flags = if r.nr == 292 { (r.c & 0x80000).to_u32() }
-        else if r.nr == 72 && target == 1030 { 0x80000u32 } else { 0u32 }
     if fixed {
         if target > 0x7fffffff { fail std.os.Errno { code: 9 } }
         r.inject_at(file, target, flags)?
@@ -55,14 +74,25 @@ priv fn application_dup(r: Request, file: i32) -> bool needs { Linux } fails { s
     true
 }
 
-fn application_descriptor(mut v: ApplicationVfs, tasks: Vec<Task>, r: Request, mut window: InitMemory)
+fn application_descriptor(mut v: ApplicationVfs, udp: UdpDomain, tasks: Vec<Task>, r: Request, mut window: InitMemory)
     needs { Linux } fails { std.os.Errno } {
     if r.nr == 292 && ((r.c & 0xfff7ffff) != 0 || (r.a & 0xffffffff) == (r.b & 0xffffffff)) {
         fail std.os.Errno { code: 22 }
     }
+    let command = (r.b & 0xffffffff).to_u32()
+    if r.nr == 72 && command == 1 {
+        // The pin carries CLOEXEC regardless of the original slot. Read
+        // the slot flags from the notifying thread, including unshared
+        // tables. Do not infer them from an earlier open or a sibling.
+        if !r.valid() { return }
+        let slot = r.a & 0xffffffff
+        let flags = fork_flags(proc_numeric("/proc/${r.tid}/fdinfo/$slot")) ?? { r.direct(); return }
+        r.respond((flags >> 19) & 1, 0)
+        v.descriptors = v.descriptors + 1
+        return
+    }
     let file = application_file(tasks, r)?
     defer close(file)
-    let command = (r.b & 0xffffffff).to_u32()
     if r.nr == 5 { ordinary_metadata(r, tasks, mut window, file)? }
     else if r.nr == 8 {
         let whence = r.c & 0xffffffff
@@ -72,9 +102,21 @@ fn application_descriptor(mut v: ApplicationVfs, tasks: Vec<Task>, r: Request, m
         let position = Linux.seek_bits(file, r.b, whence.to_i32())?
         r.respond(position.to_u64(), 0)
     } else if r.nr == 72 && command != 0 && command != 1030 {
-        if command != 3 && command != 1032 && command != 1034 { fail std.os.Errno { code: 1 } }
-        r.respond(Linux.fcntl(file, command.to_i32(), 0)?.to_u64(), 0)
-    } else if !application_dup(r, file)? { r.direct(); return }
+        if command == 1027 {
+            // F_DUPFD_QUERY takes another slot in this same table.
+            // A guest number must never be interpreted as our own.
+            let second = r
+            second.a = r.c
+            let peer = application_file(tasks, second)?
+            defer close(peer)
+            r.respond(Linux.fcntl(file, 1027, peer)?.to_u64(), 0)
+        } else {
+            if command != 3 && command != 1028 && command != 1032 && command != 1034 {
+                fail std.os.Errno { code: 1 }
+            }
+            r.respond(Linux.fcntl(file, command.to_i32(), 0)?.to_u64(), 0)
+        }
+    } else if !application_dup(udp, r, file)? { r.direct(); return }
     v.descriptors = v.descriptors + 1
 }
 
@@ -97,6 +139,25 @@ fn application_directory(mut k: Kernel, tasks: Vec<Task>, r: Request, mut window
     k.vfs.descriptors = k.vfs.descriptors + 1
 }
 
+test "atomic replacement stops exclude virtual sources and destinations" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for backend in [TrapPlatform.Systrap, .SystrapSlow, .Ptrace] {
+        let policy = workload_filter(FilterConfig { backend, guest_fuse: true, virtual_udp: true })
+        for nr in [33u32, 292] {
+            data.put_u32_le(0, nr)
+            for old in [0u32, 3, FUSE_FIRST - 1, FUSE_FIRST, FUSE_END, 0xffffffff] {
+                data.put_u64_le(16, 0xff00000000 | old.to_u64())
+                for target in [1u32, 10, FUSE_FIRST - 1, FUSE_FIRST, FUSE_END, 0xffffffff] {
+                    data.put_u64_le(24, 0xff00000000 | target.to_u64())
+                    let trapped = old < FUSE_FIRST && target < FUSE_FIRST
+                    assert evaluate(policy, data)? == (if trapped { TRACE_SCALAR | nr } else { NOTIFY })
+                }
+            }
+        }
+    }
+}
+
 test "application descriptor traps also see low ordinary and inherited slots" {
     let data = std.bytes.Bytes.zeroed(64)
     data.put_u32_le(4, 0xc000003e)
@@ -111,7 +172,7 @@ test "application descriptor traps also see low ordinary and inherited slots" {
             }
         }
         data.put_u32_le(0, 72)
-        for op in [0u32, 3, 1030, 1032, 1034] {
+        for op in [0u32, 1, 3, 1027, 1028, 1030, 1032, 1034] {
             data.put_u32_le(24, op)
             assert evaluate(program, data)? == NOTIFY
         }

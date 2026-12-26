@@ -2,7 +2,8 @@ namespace bvisor
 
 // mq_open and mq_unlink select objects in the calling IPC namespace.
 // Once open, a descriptor carries its access mode and queue identity
-// across setns and SCM_RIGHTS. Data transfers stay on the native path.
+// across setns and SCM_RIGHTS. The dispatcher pins these descriptions
+// for data and attribute operations in all workload configurations.
 const MQ_HEADER: u64 = 56
 const MQ_OPEN_FLAGS: u32 = 0x808c3
 const MQ_WORKER_CAPS: u32 = 0x2000ca // SYS_ADMIN, SETUID/GID, DAC_OVERRIDE, FOWNER
@@ -13,35 +14,45 @@ priv fn mq_component(name: [u8]) fails { std.os.Errno } {
     for ch in name { if ch == 0 || ch == 47 { fail std.os.Errno { code: 13 } } }
 }
 
-priv fn mq_packet(r: Request) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+priv fn mq_packet(r: Request, fixed: bool) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
     let name = r.string_bytes(r.a, 256)?
     mq_component(name)?
     let opening = r.nr == 240
     let flags = if opening { (r.b & 0xffffffff).to_u32() } else { 0u32 }
     if (flags & MQ_OPEN_FLAGS) != flags || (flags & 3) == 3 { fail std.os.Errno { code: 22 } }
-    let status = proc_numeric("/proc/${r.tid}/status")
-    // Use the same checked credential snapshot as virtual filesystem
-    // requests. Never guess omitted groups or borrow the worker's UID.
-    if !status.contains("\nNStgid:") { fail std.os.Errno { code: 13 } }
-    let actor = fuse_actor_from(status) ?? { fail std.os.Errno { code: 13 } }
+    let create = (flags & 64) != 0
+    let status = if create || !fixed { guest_credential_status(r.tid) } else { "" }
+    // A standalone worker already has the caller's one mapped identity.
+    // No UID or GID switch is authorized by that protocol.
+    let actor = FuseActor {}
+    if !fixed {
+        if !status.contains("\nNStgid:") { fail std.os.Errno { code: 13 } }
+        actor = fuse_actor_from(status) ?? { fail std.os.Errno { code: 13 } }
+    } else if create {
+        let mask = descriptor_info(status, "Umask:") ?? { fail std.os.Errno { code: 13 } }
+        if mask.len() != 4 { fail std.os.Errno { code: 13 } }
+        let bits = read_oct(mask, 0, 4) ?? { fail std.os.Errno { code: 13 } }
+        if bits > 511 { fail std.os.Errno { code: 13 } }
+        actor.mask = bits.to_u32()
+    }
     if actor.groups.len() > ACTOR_GROUPS { fail std.os.Errno { code: 7 } }
-    let caps = if actor.uid == 0 {
+    let caps = if !fixed && actor.uid == 0 {
         let permitted = system_capabilities(status, "CapEff:") ?? 0
         let bound = system_capabilities(status, "CapBnd:") ?? 0
         (permitted & bound & 10).to_u32()
     } else { 0u32 }
     let limits: [u64; 2] = [0, 0]
-    let _ = Linux.read_limit(302, r.tid.to_i64(), 12, 0, mut limits)?
+    if create || !fixed { let _ = Linux.read_limit(302, r.tid.to_i64(), 12, 0, mut limits)? }
     let out = std.bytes.Bytes.zeroed(MQ_HEADER)
     out.put_u32_le(0, r.nr)
     out.put_u32_le(4, flags)
-    out.put_u32_le(8, (r.c & 511).to_u32() & (511 ^ actor.mask))
+    if create { out.put_u32_le(8, (r.c & 511).to_u32() & (511 ^ actor.mask)) }
     out.put_u32_le(12, actor.uid)
     out.put_u32_le(16, actor.gid)
     out.put_u32_le(20, actor.groups.len().to_u32())
     out.put_u32_le(24, caps)
     out.put_u64_le(32, limits[0])
-    if opening && r.d != 0 {
+    if create && r.d != 0 {
         let attr = r.input(r.d, 64)?
         out.put_u32_le(28, 1)
         out.put_u64_le(40, std.bytes.load_u64_le(attr, 8))
@@ -52,12 +63,28 @@ priv fn mq_packet(r: Request) -> std.bytes.Bytes needs { Linux } fails { std.os.
     out
 }
 
+fn application_mqueue(k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
+    if !application_paths(k) || k.vfs.worker < 0 || k.queue_root < 0 || k.restricted.contains(r.fd) {
+        fail std.os.Errno { code: 13 }
+    }
+    let packet = mq_packet(r, true)?
+    if !r.valid() { return }
+    let fd = application_exchange(k.vfs.worker, packet, [])?
+    defer close(fd)
+    if r.nr == 241 {
+        if fd != -1 { fail std.os.Errno { code: 5 } }
+        r.respond(0, 0)
+        return
+    }
+    mq_inject(r, fd, k.queue_root)?
+}
+
 fn system_mqueue(k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
     if !k.system_guest || k.mq_worker < 0 || !r.valid() { fail std.os.Errno { code: 1 } }
     let ns = k.system_ipc.descriptor(r.tid.to_i32(), "ipc")?
     defer close(ns)
     check_system_namespace(r, ns, 0x08000000)?
-    let packet = mq_packet(r)?
+    let packet = mq_packet(r, false)?
     if !r.valid() { return }
     // Pin the root of this namespace's internal mqueue filesystem.
     // This tree is used solely for a Landlock rule in the worker.
@@ -73,34 +100,71 @@ fn system_mqueue(k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
     let fd = context_result(k.mq_worker, r.nr == 240)?
     defer close(fd)
     if r.nr == 241 { r.respond(0, 0); return }
+    mq_inject(r, fd, tree)?
+}
+
+priv fn mq_inject(r: Request, fd: i32, tree: i32) needs { Linux } fails { std.os.Errno } {
     // A worker response cannot introduce an unrelated descriptor.
-    if fs_type(fd)? != MQUEUE_FS || stat_words(fd)?[0] != stat_words(tree)?[0] ||
-        (Linux.fcntl(fd, 3, 0)? & 3).to_u64() != (r.b & 3) {
+    if fd < 0 || fs_type(fd)? != MQUEUE_FS || stat_words(fd)?[0] != stat_words(tree)?[0] ||
+        node_kind(stat_words(fd)?) != 0x8000 || (Linux.fcntl(fd, 3, 0)? & 0x803).to_u64() != (r.b & 0x803) {
         fail std.os.Errno { code: 5 }
     }
     r.inject(fd, 0x80000)
 }
 
-// The child has one IPC handle and one reply socket. Establish the
-// caller's credentials, limits and umask before touching a queue.
-fn run_mqueue(data: [u8]) -> i32 needs { Linux } fails { std.os.Errno } {
+priv fn checked_mq_name(data: [u8], fixed: bool) -> std.bytes.Bytes fails { std.os.Errno } {
     if data.len() <= MQ_HEADER { fail std.os.Errno { code: 22 } }
     let nr = std.bytes.load_u32_le(data, 0)
     let flags = std.bytes.load_u32_le(data, 4)
     let mode = std.bytes.load_u32_le(data, 8)
     let groups = std.bytes.load_u32_le(data, 20).to_u64()
-    let caps = std.bytes.load_u32_le(data, 24)
     let has_attr = std.bytes.load_u32_le(data, 28)
-    let limit = std.bytes.load_u64_le(data, 32)
     let at = MQ_HEADER + groups * 4
     if (nr != 240 && nr != 241) || flags != (flags & MQ_OPEN_FLAGS) || (flags & 3) == 3 ||
-        mode > 511 || groups > ACTOR_GROUPS || at >= data.len() || has_attr > 1 {
+        mode > 511 || groups > ACTOR_GROUPS || at >= data.len() || has_attr > 1 ||
+        (nr == 241 && flags != 0) || ((flags & 64) == 0 && (mode != 0 || has_attr != 0)) {
         fail std.os.Errno { code: 22 }
+    }
+    if fixed {
+        for i in 12..28 { if data[i] != 0 { fail std.os.Errno { code: 22 } } }
     }
     mq_component(data[at..data.len()])?
     let name = std.bytes.Bytes.new()
     name.push_bytes(data[at..data.len()])
     name.push_byte(0)
+    name
+}
+
+// Only the unprivileged worker changes its own soft queue limit. Restore
+// it on every return path, including failure after the name lookup.
+fn application_queue_request(data: [u8]) -> i32 needs { Linux } fails { std.os.Errno } {
+    let name = checked_mq_name(data, true)?
+    if std.bytes.load_u32_le(data, 0) == 241 {
+        let _ = Linux.queue_unlink(241, name)?
+        return -1
+    }
+    let previous = [0u64, 0]
+    let restore = false
+    if (std.bytes.load_u32_le(data, 4) & 64) != 0 {
+        let _ = Linux.read_limit(302, 0, 12, 0, mut previous)?
+        let limit = std.bytes.load_u64_le(data, 32)
+        if limit > previous[1] { fail std.os.Errno { code: 1 } }
+        if limit != previous[0] {
+            let _ = Linux.limit(12, [limit, previous[1]])?
+            restore = true
+        }
+    }
+    defer { if restore && (Linux.limit(12, previous) ?? -1) != 0 { worker_exit(5) } }
+    open_checked_mq(data, name)?
+}
+
+// The system child has one IPC handle and one reply socket. Establish
+// the caller's credentials, limits and umask before touching a queue.
+fn run_mqueue(data: [u8]) -> i32 needs { Linux } fails { std.os.Errno } {
+    let name = checked_mq_name(data, false)?
+    let nr = std.bytes.load_u32_le(data, 0)
+    let caps = std.bytes.load_u32_le(data, 24)
+    let limit = std.bytes.load_u64_le(data, 32)
     let _ = Linux.setns(1, 0x08000000)?
     let rules = Linux.landlock_new(444, [FILE_RIGHTS], 8, 0)?
     permit_tree(rules, 2, FILE_READ | WRITE_DATA)?
@@ -111,8 +175,14 @@ fn run_mqueue(data: [u8]) -> i32 needs { Linux } fails { std.os.Errno } {
     let _ = Linux.limit(12, [limit, limit])?
     apply_actor(data, MQ_HEADER, caps)?
     if nr == 241 { return Linux.queue_unlink(241, name)?.to_i32() }
+    open_checked_mq(data, name)?
+}
+
+priv fn open_checked_mq(data: [u8], name: [u8]) -> i32 needs { Linux } fails { std.os.Errno } {
+    let flags = std.bytes.load_u32_le(data, 4)
+    let mode = std.bytes.load_u32_le(data, 8)
     let attr = 0u64
-    if has_attr == 1 {
+    if std.bytes.load_u32_le(data, 28) == 1 {
         let buf = std.bytes.Bytes.zeroed(64)
         buf.put_u64_le(8, std.bytes.load_u64_le(data, 40))
         buf.put_u64_le(16, std.bytes.load_u64_le(data, 48))
@@ -129,16 +199,34 @@ test "queue names are single byte components with no path traversal" {
     assert (try mq_component(std.bytes.Bytes.zeroed(256))).is_err()
 }
 
-test "system queue policy mediates only name operations and confines descriptor handoff" {
+test "fixed queue operations cannot switch IDs or name another filesystem" {
+    let data = std.bytes.Bytes.zeroed(MQ_HEADER)
+    data.put_u32_le(0, 240)
+    data.push_str("inbox")
+    assert checked_mq_name(data, true)?.view_of() == b"inbox\0"
+    for i in [12u64, 16, 20, 24, 28] {
+        data.put_u32_le(i, 1)
+        assert (try checked_mq_name(data, true)).is_err()
+        data.put_u32_le(i, 0)
+    }
+    data.put_u32_le(0, 241)
+    assert checked_mq_name(data, true)?.view_of() == b"inbox\0"
+    data.push_str("/file")
+    assert (try checked_mq_name(data, true)).is_err()
+}
+
+test "queue policy mediates data and confines descriptor handoff" {
     let data = std.bytes.Bytes.zeroed(64)
     data.put_u32_le(4, 0xc000003e)
     let system = workload_filter(FilterConfig { backend: .Systrap, system_guest: true })
     let app = workload_filter(FilterConfig { backend: .Systrap })
+    let fixed = workload_filter(FilterConfig { backend: .Systrap, file_worker: true })
     let worker = worker_policy(.MessageQueue)
     for nr in [240u32, 241, 242, 243, 245] {
         data.put_u32_le(0, nr)
-        assert evaluate(app, data)? == ALLOW
-        assert evaluate(system, data)? == (if nr < 242 { NOTIFY } else { ALLOW })
+        assert evaluate(app, data)? == (if nr < 242 { ALLOW } else { NOTIFY })
+        assert evaluate(fixed, data)? == NOTIFY
+        assert evaluate(system, data)? == NOTIFY
         assert evaluate(worker, data)? == (if nr < 242 { ALLOW } else { EPERM })
     }
     for nr in [2u32, 29, 30, 31, 41, 59, 101, 155, 165, 166, 257, 272, 430, 435, 437, 438] {

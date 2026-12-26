@@ -1,0 +1,322 @@
+namespace bvisor
+
+// Keep IP addresses in network order, with IPv4 in the IPv4-mapped
+// range. A dual-stack socket and its IPv4 peer then share one port table.
+const UDP_MAPPED: u64 = 0x0000ffff00000000
+const UDP_WIRE: u64 = 40
+const UDP_SLOTS: u64 = 256
+
+@derive(Copy)
+struct UdpAddress {
+    high: u64 = 0
+    low: u64 = 0
+    port: u16 = 0
+}
+
+fn UdpAddress.ipv4(a: UdpAddress) -> bool { a.high == 0 && (a.low >> 32) == 65535 }
+fn UdpAddress.wild(a: UdpAddress) -> bool { a.high == 0 && (a.low == 0 || a.low == UDP_MAPPED) }
+fn UdpAddress.loopback(a: UdpAddress) -> bool {
+    if a.ipv4() { ((a.low >> 24) & 255) == 127 } else { a.high == 0 && a.low == 1 }
+}
+fn UdpAddress.multicast(a: UdpAddress) -> bool {
+    if a.ipv4() { ((a.low >> 28) & 15) == 14 } else { (a.high >> 56) == 255 }
+}
+fn UdpAddress.broadcast(a: UdpAddress) -> bool {
+    a.ipv4() && ((a.low & 0xffffffff) == 0xffffffff || (a.low & 0xffffffff) == 0x7fffffff)
+}
+fn UdpAddress.same_ip(a: UdpAddress, b: UdpAddress) -> bool { a.high == b.high && a.low == b.low }
+fn UdpAddress.prohibited(a: UdpAddress) -> bool {
+    if a.ipv4() {
+        return match a.low & 0xffffffff {
+            0xa9fea9fe | 0xa9feaa02 | 0xa9feaa17 | 0x646464c8 => true,
+            _ => false,
+        }
+    }
+    (a.high == 0xfd000ec200000000 && (a.low == 0x254 || a.low == 0x23)) ||
+        (a.high == 0xfd2000ce00000000 && a.low == 0x254)
+}
+fn UdpAddress.sockaddr(a: UdpAddress, family: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.zeroed(if family == 2 { 16 } else { 28 })
+    out.put_u16_le(0, family.to_u16())
+    out.put_u16_be(2, a.port)
+    if family == 2 { out.put_u32_be(4, (a.low & 0xffffffff).to_u32()) }
+    else { out.put_u64_be(8, a.high); out.put_u64_be(16, a.low) }
+    out
+}
+
+fn udp_any(family: u32) -> UdpAddress {
+    UdpAddress { low: if family == 2 { UDP_MAPPED } else { 0 } }
+}
+
+fn UdpEndpoint.address(ep: UdpEndpoint, raw: [u8], binding: bool) -> UdpAddress fails { std.os.Errno } {
+    let addr = endpoint_destination(ep.family, raw)?
+    let port = std.bytes.load_u16_be(addr, 2)
+    if addr.len() == 16 {
+        if binding && ep.family != 2 { fail std.os.Errno { code: 22 } }
+        if ep.v6only { fail std.os.Errno { code: 101 } }
+        return UdpAddress { port, low: UDP_MAPPED | std.bytes.load_u32_be(addr, 4).to_u64() }
+    }
+    let ip = UdpAddress { port, high: std.bytes.load_u64_be(addr, 8), low: std.bytes.load_u64_be(addr, 16) }
+    if ip.ipv4() && ep.v6only { fail std.os.Errno { code: if binding { 22 } else { 101 } } }
+    if ip.multicast() && std.bytes.load_u32_le(addr, 24) > 1 { fail std.os.Errno { code: 19 } }
+    ip
+}
+
+struct UdpEndpoint {
+    cookie: u64
+    writer: i32
+    inode: u64
+    uid: u32
+    family: u32
+    local: UdpAddress
+    peer: UdpAddress = UdpAddress {}
+    bound: bool = false
+    connected: bool = false
+    closed: u32 = 0
+    error: u32 = 0
+    drops: u32 = 0
+    rcvbuf: u32 = 0
+    sndbuf: u32 = 0
+    reuse: bool = false
+    reuse_port: bool = false
+    broadcast: bool = false
+    v6only: bool = false
+    default_ttl: u32 = 64
+    options: Map<u64, u32> = Map.new<u64, u32>()
+    groups: Vec<UdpAddress> = []
+}
+
+struct UdpDomain {
+    enabled: bool = false
+    external: bool = false
+    compat: bool = false
+    endpoints: Vec<UdpEndpoint> = []
+    first: u64 = 0
+    last: u64 = 0
+    floor: u64 = 0
+    next: u64 = 0
+    reserved: Vec<(u64, u64)> = []
+    default_ttl: u32 = 64
+    v6only: bool = false
+    packets: u64 = 0
+    bytes: u64 = 0
+}
+
+// Docker selects the network after the launcher installs its filters.
+// Keep notifications active, but only claim the port table if the final
+// namespace has a single interface, lo. A bridge must retain its own DNS,
+// port publishing, egress rules and caller namespace for all IP sockets.
+priv fn isolated_loopback(table: str) -> bool {
+    if network_counters(table, "lo").is_none() { return false }
+    let found = false
+    for line in table.lines() {
+        if !line.contains(":") { continue }
+        if found || !line.trim().starts_with("lo:") { return false }
+        found = true
+    }
+    found
+}
+
+fn UdpDomain.engine_network(mut d: UdpDomain) needs { Linux } {
+    if d.enabled { d.external = !isolated_loopback(proc_text("/proc/self/net/dev")) }
+}
+
+fn UdpDomain.isolated(d: UdpDomain) -> bool { d.enabled && !d.external }
+
+fn UdpDomain.owns(d: UdpDomain, fd: i32) -> bool needs { Linux } {
+    if d.endpoints.is_empty() { return false }
+    let cookie = route_cookie(fd) ?? { return false }
+    for ep in d.endpoints { if ep.cookie == cookie { return true } }
+    false
+}
+
+priv fn UdpDomain.initialize(mut d: UdpDomain) needs { Linux } fails { Error } {
+    let floor = control_number(proc_text("/proc/sys/net/ipv4/ip_unprivileged_port_start").trim(), 0, 65535)?
+    let range = control_pair(proc_text("/proc/sys/net/ipv4/ip_local_port_range").trim(), 1, 65535)?
+    let reserved = proc_text("/proc/sys/net/ipv4/ip_local_reserved_ports").trim()
+    let ports = Vec.new<(u64, u64)>()
+    if !reserved.is_empty() {
+        for item in reserved.split(",") {
+            let parts = item.split("-")
+            ensure(parts.len() == 1 || parts.len() == 2, "invalid reserved port range")?
+            let low = control_number(parts[0], 1, 65535)?
+            let high = if parts.len() == 2 { control_number(parts[1], low, 65535)? } else { low }
+            ports.push((low, high))
+        }
+    }
+    d.first = std.num.max(range.0, floor)
+    d.last = range.1
+    d.floor = floor
+    d.reserved = ports
+    d.default_ttl = control_number(proc_text("/proc/sys/net/ipv4/ip_default_ttl").trim(), 1, 255)?.to_u32()
+    d.v6only = proc_text("/proc/sys/net/ipv6/bindv6only").trim() == "1"
+}
+
+fn UdpDomain.open(mut d: UdpDomain, r: Request) needs { Linux } fails { std.os.Errno } {
+    if !d.isolated() || !socket_allowed(r.a, r.b, r.c) || r.a == 1 || (r.b & 15) != 2 {
+        fail std.os.Errno { code: 97 }
+    }
+    if d.endpoints.len() >= UDP_SLOTS { fail std.os.Errno { code: 24 } }
+    if d.first == 0 { d.initialize() ?? { fail std.os.Errno { code: 5 } } }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let uid = descriptor_info(proc_numeric("/proc/${r.tid}/status"), "Uid:") ?? { fail std.os.Errno { code: 13 } }
+    let ids = uid.split("\t")
+    if ids.len() != 4 { fail std.os.Errno { code: 13 } }
+    let user = number(ids[3]) ?? { fail std.os.Errno { code: 13 } }
+    if user >= 0xffffffff { fail std.os.Errno { code: 13 } }
+    let pair = route_pair((r.b & 0x800).to_i32())?
+    defer close(pair.0)
+    errdefer close(pair.1)
+    let family = r.a.to_u32()
+    let ep = UdpEndpoint { cookie: route_cookie(pair.0)?, writer: pair.1, inode: stat_words(pair.0)?[1],
+        uid: user.to_u32(), family, local: udp_any(family), default_ttl: d.default_ttl, v6only: family == 10 && d.v6only,
+        rcvbuf: socket_scalar(pair.0, 8)?, sndbuf: socket_scalar(pair.0, 7)? }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let flags = (r.b & 0x80000).to_u32()
+    if d.compat { r.install_file(pair.0, flags)? }
+    else { r.virtual_inject(pair.0, flags, d.endpoints.len())? }
+    d.endpoints.push(ep)
+}
+
+test "late Docker network setup keeps bridge sockets on their configured network" {
+    let stats = " 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
+    let loopback = "Inter-|   Receive  | Transmit\n    lo:$stats"
+    assert isolated_loopback(loopback)
+    assert !isolated_loopback("${loopback} eth0:$stats")
+    assert !isolated_loopback("docker0:$stats$loopback")
+    assert !isolated_loopback("") && !isolated_loopback("    lo: 0")
+    assert !(UdpDomain { enabled: true, external: true }).isolated()
+}
+
+fn UdpEndpoint.accepts(ep: UdpEndpoint, dest: UdpAddress) -> bool {
+    if dest.ipv4() { if ep.v6only { return false } }
+    else if ep.family != 10 { return false }
+    ep.local.wild() || ep.local.same_ip(dest)
+}
+
+priv fn port_conflict(a: UdpEndpoint, b: UdpEndpoint, addr: UdpAddress) -> bool {
+    if b.local.port != addr.port || a.cookie == b.cookie { return false }
+    if (a.reuse && b.reuse) || (a.reuse_port && b.reuse_port && a.uid == b.uid) { return false }
+    if addr.wild() && !addr.ipv4() { return !a.v6only || !b.local.ipv4() }
+    if b.local.wild() && !b.local.ipv4() { return !b.v6only || !addr.ipv4() }
+    addr.ipv4() == b.local.ipv4() && (b.local.wild() || addr.wild() || b.local.same_ip(addr))
+}
+
+priv fn UdpDomain.free_port(d: UdpDomain, index: u64, addr: UdpAddress, ephemeral: bool) -> bool {
+    if ephemeral {
+        for range in d.reserved {
+            if addr.port.to_u64() >= range.0 && addr.port.to_u64() <= range.1 { return false }
+        }
+    }
+    for ep in d.endpoints { if port_conflict(d.endpoints[index], ep, addr) { return false } }
+    true
+}
+
+fn UdpDomain.assign(mut d: UdpDomain, index: u64, address: UdpAddress, explicit: bool) fails { std.os.Errno } {
+    let addr = address
+    if d.endpoints[index].local.port != 0 { fail std.os.Errno { code: 22 } }
+    if !addr.wild() && !addr.loopback() && !addr.multicast() && !addr.broadcast() { fail std.os.Errno { code: 99 } }
+    if addr.port != 0 {
+        if addr.port.to_u64() < d.floor { fail std.os.Errno { code: 13 } }
+        if !d.free_port(index, addr, false) { fail std.os.Errno { code: 98 } }
+    } else {
+        if d.last < d.first { fail std.os.Errno { code: 11 } }
+        let count = d.last - d.first + 1
+        if d.next == 0 { d.next = d.endpoints[index].cookie % count }
+        for _ in 0..count {
+            addr.port = (d.first + d.next).to_u16()
+            d.next = (d.next + 1) % count
+            if d.free_port(index, addr, true) { break }
+            addr.port = 0
+        }
+        if addr.port == 0 { fail std.os.Errno { code: if explicit { 98 } else { 11 } } }
+    }
+    d.endpoints[index].local = addr
+    d.endpoints[index].bound = explicit
+}
+
+fn UdpDomain.index(d: UdpDomain, cookie: u64) -> Option<u64> {
+    for i in 0..d.endpoints.len() { if d.endpoints[i].cookie == cookie { return .Some(i) } }
+    .None
+}
+
+fn UdpEndpoint.source(ep: UdpEndpoint, target: UdpAddress) -> UdpAddress {
+    if ep.local.loopback() && !ep.local.broadcast() { return ep.local }
+    let low = if target.ipv4() { UDP_MAPPED | 0x7f000001 } else { 1u64 }
+    UdpAddress { low, port: ep.local.port }
+}
+
+fn UdpEndpoint.destination(ep: UdpEndpoint, addr: UdpAddress) -> UdpAddress fails { std.os.Errno } {
+    let dest = addr
+    if dest.wild() { dest.low = if dest.ipv4() { UDP_MAPPED | 0x7f000001 } else { 1u64 } }
+    if dest.prohibited() { fail std.os.Errno { code: 13 } }
+    if dest.broadcast() && !ep.broadcast { fail std.os.Errno { code: 13 } }
+    if !dest.loopback() && !dest.broadcast() && !dest.multicast() { fail std.os.Errno { code: 101 } }
+    if !ep.local.wild() && ep.local.ipv4() != dest.ipv4() { fail std.os.Errno { code: 101 } }
+    dest
+}
+
+test "UDP prohibits every metadata address in the private network routing policy" {
+    provide { Linux } {
+        for ip in prohibited_destinations() {
+            let family = if ip.contains(":") { 10i32 } else { 2i32 }
+            let text = std.bytes.Bytes.new()
+            text.push_str(ip)
+            text.push_byte(0)
+            let data = std.bytes.Bytes.zeroed(16)
+            assert Linux.parse_ip(family, text, mut data.slice_mut(0, 16)) == 1
+            let address = if family == 2 {
+                UdpAddress { low: UDP_MAPPED | std.bytes.load_u32_be(data, 0).to_u64() }
+            } else {
+                UdpAddress { high: std.bytes.load_u64_be(data, 0), low: std.bytes.load_u64_be(data, 8) }
+            }
+            assert address.prohibited()
+        }
+    }
+}
+
+fn UdpDomain.change(mut d: UdpDomain, index: u64, r: Request) needs { Linux } fails { std.os.Errno } {
+    let n = r.c & 0xffffffff
+    if n < 2 || n > 128 { fail std.os.Errno { code: 22 } }
+    let raw = r.input(r.b, n)?
+    let family = d.endpoints[index].family
+    if r.nr == 42 && std.bytes.load_u16_le(raw, 0) == 0 {
+        d.endpoints[index].connected = false
+        d.endpoints[index].peer = udp_any(family)
+        if !d.endpoints[index].bound { d.endpoints[index].local = udp_any(family) }
+        return
+    }
+    let addr = d.endpoints[index].address(raw, r.nr == 49)?
+    if r.nr == 49 { d.assign(index, addr, true)?; return }
+    let peer = d.endpoints[index].destination(addr)?
+    if d.endpoints[index].local.port == 0 { d.assign(index, udp_any(family), false)? }
+    d.endpoints[index].connected = true
+    d.endpoints[index].peer = peer
+}
+
+fn UdpEndpoint.name(ep: UdpEndpoint, r: Request) needs { Linux } fails { std.os.Errno } {
+    if r.nr == 52 && !ep.connected { fail std.os.Errno { code: 107 } }
+    let addr = if r.nr == 52 { ep.peer } else if ep.connected { ep.source(ep.peer) } else { ep.local }
+    let size = std.bytes.load_u32_le(r.input(r.c, 4)?, 0).to_u64()
+    let pins = SubmissionPins {}
+    defer release_pins(pins)
+    socket_sized(mut pins, r, r.b, size, r.c, addr.sockaddr(ep.family))?
+}
+
+test "UDP dual stack and reserved ephemeral ports use one local port table" {
+    let d = UdpDomain { first: 10000, last: 10002, floor: 1024, reserved: [(10001, 10001)] }
+    for i in 0..4 {
+        let family = if i == 0 { 10u32 } else { 2u32 }
+        d.endpoints.push(UdpEndpoint { cookie: i+1, writer: -1, inode: 0, uid: 0, family, local: udp_any(family) })
+    }
+    d.assign(0, UdpAddress { port: 10000 }, true)?
+    let addr = UdpAddress { low: UDP_MAPPED | 0x7f000001, port: 10000 }
+    assert (try d.assign(1, addr, true)).is_err()
+    d.endpoints[0].v6only = true
+    d.assign(1, addr, true)?
+    d.assign(2, udp_any(2), false)?
+    assert d.endpoints[2].local.port == 10002
+    assert (try d.assign(3, udp_any(2), false)).is_err()
+    assert (try d.assign(3, UdpAddress { low: UDP_MAPPED, port: 80 }, true)).is_err()
+    assert (try d.endpoints[0].destination(UdpAddress { high: 1 })).is_err()
+}
