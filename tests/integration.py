@@ -17,6 +17,7 @@ import unittest
 
 from benchmark import bundle_at, install_binary
 import shim_cases
+import udp_relay
 import application_tasks
 
 
@@ -20321,6 +20322,30 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
         self.configure("python3", "-ISB", "-c", application_tasks.GUEST)
         self.call("run", "-b", self.bundle, "tasks")
 
+    def test_application_poll(self):
+        program = Path(__file__).with_name("application_poll.py").read_text()
+        for flags in ([], ["--fuse=false"]):
+            self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program), "readiness passed\n")
+        cfg = self.configure("python3", "-ISB", "-")
+        cfg["linux"]["namespaces"].append({"type": "time"})
+        cfg["linux"]["timeOffsets"] = {"monotonic": {"secs": 33, "nanosecs": 45}}
+        self.save(cfg)
+        self.assertEqual(self.call("run", "-b", self.bundle, "offset", stdin=program), "readiness passed\n")
+
+    def test_file_table(self):
+        program = Path(__file__).with_name("file_table.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"final{i}"
+                out = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "file table passed\n")
+                hits = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                            if row.startswith("bvisor_vfs_owned_total"))
+                if TRACED and not PROXY and i < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
+                    self.assertGreaterEqual(hits, 12)
+                else:
+                    self.assertEqual(hits, 0)
+
     def test_file_changes(self):
         program = Path(__file__).with_name("file_changes.py").read_text()
         for n, flags in enumerate(([], ["--fuse=false"])):
@@ -22922,6 +22947,10 @@ print(os.getpid())
             pid = int(self.call("exec", *opts, "test", "python3", "-c", source))
             self.assertEqual(pid == 1, bool(opts))
 
+    @unittest.skipUnless(os.access("/dev/net/tun", os.R_OK | os.W_OK), "requires TUN")
+    def test_udp_relay(self):
+        udp_relay.exercise(self)
+
     def test_udp_loopback(self):
         program = Path(__file__).with_name("udp_loopback.py").read_text()
         for flags in ([], ["--fuse=false"], ["--fuse=compat"]):
@@ -23116,13 +23145,19 @@ pause()
                 try:
                     before = counters()
                     resume()
-                    self.assertEqual(counters(), before)
+                    # Pread/pwrite and connected Unix traffic remain
+                    # direct. A traced prlimit reads the old value, and
+                    # tracked file tables also see the Unix socket close.
+                    tracked = TRACED and not PROXY
+                    middle = counters()
+                    self.assertEqual(middle, (before[0] + 64 * (int(TRACED) + int(tracked)), before[1]))
                     resume()
                     calls, sockets = counters()
-                    # Private networking allocates 16 virtual UDP endpoints
-                    # and traps their closes. Host networking mediates all
-                    # 32 opens and leaves their descriptor closes native.
-                    self.assertEqual(calls, before[0] + 32)
+                    # Private networking mediates UDP opens and closes.
+                    # The host network mediates all 32 opens. The file
+                    # table also sees closes of ordinary low descriptors.
+                    extra = (32 if network == "host" else 16) if tracked else 0
+                    self.assertEqual(calls, middle[0] + 32 + extra)
                     self.assertEqual(sockets, before[1] + (32 if network == "host" else 16))
                     resume()
                     self.assertEqual(counters(), (calls + 1, sockets))

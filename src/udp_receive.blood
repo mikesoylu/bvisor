@@ -1,20 +1,32 @@
 namespace bvisor
 
-// FIONREAD reports the first packet's payload, not the queue's framing
-// or the sum of all queued datagrams. Never take a packet off the queue.
-fn udp_available(fd: i32) -> u32 needs { Linux } fails { std.os.Errno } {
-    let byte: [u8; 1] = [0]
-    let n = try { Linux.recv(fd, mut byte, 0x62)?.to_u64() } catch {
-        std.os.Errno { code: 11 } => return 0,
-        _ => ?,
+priv fn udp_error_info(mut c: ControlBuffer, mut pins: SubmissionPins, r: Request, ep: UdpEndpoint,
+    dst: UdpAddress, error: u32) needs { Linux } fails { std.os.Errno } {
+    let info = std.bytes.Bytes.zeroed(16)
+    info.put_u32_le(0, error)
+    // sock_extended_err followed by the offender with a zero source port.
+    if dst.ipv4() {
+        info.set(4, 2)
+        info.set(5, 3)
+        info.set(6, match error { 101 => 0, 113 => 1, _ => 3 })
+    } else {
+        info.set(4, 3)
+        info.set(5, 1)
+        info.set(6, match error { 101 => 0, 113 => 3, _ => 4 })
     }
-    if n == 0 { return 0 }
-    if n < UDP_WIRE || n > UDP_WIRE + 65527 { fail std.os.Errno { code: 5 } }
-    (n - UDP_WIRE).to_u32()
+    let offender = dst
+    offender.port = 0
+    info.push_bytes(offender.sockaddr(ep.family))
+    if ep.family == 2 { c.append(mut pins, r, 0, 11, info)? }
+    else { c.append(mut pins, r, 41, 25, info)? }
 }
 
 priv fn udp_metadata(mut pins: SubmissionPins, r: Request, io: RouteIO, ep: UdpEndpoint,
-    dst: UdpAddress, hops: u8, class: u8, truncated: bool) needs { Linux } fails { std.os.Errno } {
+    packet: UdpPacket, truncated: bool) needs { Linux } fails { std.os.Errno } {
+    let dst = packet.dst
+    let hops = packet.hops
+    let class = packet.class
+    let iface = if packet.src.outbound() { 2u32 } else { 1u32 }
     let c = ControlBuffer { ptr: io.control, capacity: io.control_size }
     let v6 = ep.family == 10
     let level = if v6 { 41u32 } else { 0u32 }
@@ -23,9 +35,9 @@ priv fn udp_metadata(mut pins: SubmissionPins, r: Request, io: RouteIO, ep: UdpE
         let info = std.bytes.Bytes.new()
         if v6 {
             info.push_bytes(addr.view_range(8, 24))
-            info.push_u32_le(1)
+            info.push_u32_le(iface)
         } else {
-            info.push_u32_le(1)
+            info.push_u32_le(iface)
             if dst.broadcast() || dst.multicast() { info.push_u32_le(0x0100007f) }
             else { info.push_bytes(addr.view_range(4, 8)) }
             info.push_bytes(addr.view_range(4, 8))
@@ -42,73 +54,82 @@ priv fn udp_metadata(mut pins: SubmissionPins, r: Request, io: RouteIO, ep: UdpE
     if ep.setting(level, if v6 { 74 } else { 20 }) != 0 {
         c.append(mut pins, r, level, if v6 { 74 } else { 20 }, addr)?
     }
-    let flags = c.flags | (io.flags & 0x40000000) | if truncated { 32u32 } else { 0u32 }
+    if (io.flags & 0x2000) != 0 { udp_error_info(mut c, mut pins, r, ep, dst, packet.error)? }
+    let flags = c.flags | (io.flags & 0x40002000) | if truncated { 32u32 } else { 0u32 }
     let status = std.bytes.Bytes.new()
     status.push_u64_le(c.used)
     status.push_u32_le(flags)
     socket_output(mut pins, r, r.b + 40, status)?
 }
 
-priv fn udp_take(mut pins: SubmissionPins, ep: UdpEndpoint, w: RouteWait, r: Request)
+priv fn UdpEndpoint.next_packet(mut ep: UdpEndpoint, flags: u32) -> UdpPacket fails { std.os.Errno } {
+    let errors = (flags & 0x2000) != 0
+    let packet = if errors {
+        if !ep.errors.prepare() { fail std.os.Errno { code: 11 } }
+        let result = ep.errors.ready.pop() ?? { fail std.os.Errno { code: 11 } }
+        ep.error = if ep.errors.prepare() { ep.errors.ready[ep.errors.ready.len() - 1].error } else { 0 }
+        result
+    } else {
+        if ep.error != 0 {
+            let code = ep.error
+            ep.error = 0
+            fail std.os.Errno { code: code.to_i32() }
+        }
+        if !ep.queue.prepare() { fail std.os.Errno { code: 11 } }
+        if (flags & 2) != 0 { return ep.queue.ready[ep.queue.ready.len() - 1].clone() }
+        ep.queue.ready.pop() ?? { fail std.os.Errno { code: 11 } }
+    }
+    ep.charge = ep.charge - packet.charge()
+    packet
+}
+
+priv fn udp_take(mut pins: SubmissionPins, mut ep: UdpEndpoint, w: RouteWait, r: Request)
     -> u64 needs { Linux } fails { std.os.Errno } {
     let io = w.io
     if (io.flags & 1) != 0 { fail std.os.Errno { code: 95 } }
-    if (io.flags & 0x2000) != 0 { fail std.os.Errno { code: 11 } }
     let capacity = 0u64
     for part in io.buffers { capacity = capacity + std.num.min(65527 - capacity, part.size) }
     if capacity == 0 && (r.nr == 0 || r.nr == 19) { return 0 }
-    let size = UDP_WIRE + capacity
-    let frame = std.bytes.Bytes.zeroed(size)
     if !r.valid() { fail std.os.Errno { code: 2 } }
-    let n = Linux.recv(w.reader, mut frame.slice_mut(0, size), 0x60 | (io.flags & 2).to_i32())?.to_u64()
-    if n == 0 && (ep.closed & 1) != 0 {
-        if (io.flags & 64) != 0 || (Linux.fcntl(w.reader, 3, 0)? & 0x800) != 0 { fail std.os.Errno { code: 11 } }
-        endpoint_shutdown(w)?
-        return 0
-    }
-    if n < UDP_WIRE || n > UDP_WIRE + 65527 { fail std.os.Errno { code: 5 } }
-    let full = n - UDP_WIRE
+    let packet = ep.next_packet(io.flags)?
+    let full = packet.payload.len()
     let count = std.num.min(capacity, full)
     let offset = 0u64
     for part in io.buffers {
         if offset == count { break }
         let end = offset + std.num.min(part.size, count - offset)
-        socket_output(mut pins, r, part.address, frame.view_range(UDP_WIRE + offset, UDP_WIRE + end))?
+        socket_output(mut pins, r, part.address, packet.payload.view_range(offset, end))?
         offset = end
     }
     if io.name != 0 {
-        let src = UdpAddress { high: std.bytes.load_u64_be(frame, 0), low: std.bytes.load_u64_be(frame, 8),
-            port: std.bytes.load_u16_be(frame, 32) }
-        socket_sized(mut pins, r, io.name, io.capacity, io.size_ptr, src.sockaddr(ep.family))?
+        let address = if (io.flags & 0x2000) != 0 { packet.dst } else { packet.src }
+        socket_sized(mut pins, r, io.name, io.capacity, io.size_ptr, address.sockaddr(ep.family))?
     }
     if r.nr == 47 {
-        let dst = UdpAddress { high: std.bytes.load_u64_be(frame, 16), low: std.bytes.load_u64_be(frame, 24),
-            port: std.bytes.load_u16_be(frame, 34) }
-        udp_metadata(mut pins, r, io, ep, dst, frame.byte(36), frame.byte(37), full > count)?
+        udp_metadata(mut pins, r, io, ep, packet, full > count)?
     }
-    if (io.flags & 32) != 0 { full } else { count }
+    if (io.flags & 0x2020) == 32 { full } else { count }
 }
 
 priv fn udp_drain(mut w: RouteWait, mut ep: UdpEndpoint) -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     let pins = SubmissionPins {}
     defer release_pins(pins)
     while true {
-        if ep.error != 0 {
-            let code = ep.error
-            ep.error = 0
-            fail std.os.Errno { code: code.to_i32() }
-        }
         let r = endpoint_entry(w)?
-        let n = try { udp_take(mut pins, ep, w, r)? } catch {
+        let n = try { udp_take(mut pins, mut ep, w, r)? } catch {
             std.os.Errno { code: 11 } => {
                 if (w.io.flags & 0x2040) != 0 || (Linux.fcntl(w.reader, 3, 0)? & 0x800) != 0 {
                     fail std.os.Errno { code: 11 }
                 }
-                if w.deadline == 0 { w.deadline = route_deadline(w.reader)? }
-                return false
+                if (ep.closed & 1) != 0 { endpoint_shutdown(w)?; 0u64 }
+                else {
+                    if w.deadline == 0 { w.deadline = route_deadline(w.reader)? }
+                    return false
+                }
             },
             _ => ?,
         }
+        ep.quiet(w.reader)
         if w.request.nr != 299 { w.request.respond(n, 0); return true }
         route_length(mut pins, r, n)?
         if !w.batch.advance() { w.batch.finish(w.request); return true }
@@ -120,7 +141,7 @@ priv fn udp_drain(mut w: RouteWait, mut ep: UdpEndpoint) -> bool needs { Linux, 
 
 fn udp_read(mut w: RouteWait, mut ep: UdpEndpoint) -> bool needs { Linux, std.sys.Clock } {
     try { udp_drain(mut w, mut ep)? } catch {
-        std.os.Errno { code } => { endpoint_error(w, code.to_u32()); true },
+        std.os.Errno { code } => { ep.quiet(w.reader); endpoint_error(w, code.to_u32()); true },
     }
 }
 

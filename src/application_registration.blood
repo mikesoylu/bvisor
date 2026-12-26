@@ -1,0 +1,159 @@
+namespace bvisor
+
+// Reject invalid amd64 registration sizes in the filter. A disposition
+// change still reaches the checkpoint observer and delivery path.
+priv fn application_registration_filter(mut b: std.bytes.Bytes) {
+    for (nr, offset, size) in [(13u32, 40u32, 8u32), (130u32, 24u32, 8u32), (273u32, 24u32, 24u32)] {
+        let block = std.bytes.Bytes.new()
+        insn(mut block, 0x20, 0, 0, offset)
+        insn(mut block, 0x15, 1, 0, size)
+        ret(mut block, 0x50016)
+        insn(mut block, 0x20, 0, 0, offset + 4)
+        insn(mut block, 0x15, 1, 0, 0)
+        ret(mut block, 0x50016)
+        if nr == 13 { action_queries(mut block) }
+        else { ret(mut block, ALLOW) }
+        guarded(mut b, nr, block)
+    }
+}
+
+// A null new action cannot change dispositions. Validate the number,
+// answer a no-output probe inline and handle immutable dispositions
+// in Blood. A user handler, including SA_RESETHAND, must be read from
+// the current thread group's live signal table.
+priv fn action_queries(mut block: std.bytes.Bytes) {
+    for offset in [24u32, 28] {
+        insn(mut block, 0x20, 0, 0, offset)
+        insn(mut block, 0x15, 1, 0, 0)
+        ret(mut block, NOTIFY)
+    }
+    insn(mut block, 0x20, 0, 0, 16)
+    rule(mut block, 0, 0x50016)
+    insn(mut block, 0x25, 0, 1, 64)
+    ret(mut block, 0x50016)
+    insn(mut block, 0x20, 0, 0, 36)
+    insn(mut block, 0x15, 0, 3, 0)
+    insn(mut block, 0x20, 0, 0, 32)
+    rule(mut block, 0, 0x50000)
+    insn(mut block, 0x20, 0, 0, 16)
+    for number in [9u32, 19] { rule(mut block, number, TRACE_SCALAR | 13) }
+    ret(mut block, ALLOW)
+}
+
+// SIGKILL and SIGSTOP always use the default action. Neither can be
+// caught or ignored, even across fork, exec or restore.
+priv fn immutable_action(r: Request) needs { Linux } fails { std.os.Errno } {
+    let number = r.a & 0xffffffff
+    if r.b != 0 || r.d != 8 || (number != 9 && number != 19) { fail std.os.Errno { code: 22 } }
+    if r.c != 0 { stopped_output(r.tid.to_i32(), r.c, std.bytes.Bytes.zeroed(32))? }
+}
+
+// Both segment bases are part of the stopped amd64 register image.
+// Leave mutations and all other arch_prctl options to the base filter.
+priv fn application_segment_filter(mut b: std.bytes.Bytes) {
+    let block = std.bytes.Bytes.new()
+    insn(mut block, 0x20, 0, 0, 16)
+    for option in [0x1003u32, 0x1004] { rule(mut block, option, TRACE_SCALAR | 158) }
+    insn(mut block, 0x20, 0, 0, 0)
+    guarded(mut b, 158, block)
+}
+
+priv fn application_tls_base(r: Request, regs: [u8]) needs { Linux } fails { std.os.Errno } {
+    let offset = match r.a & 0xffffffff {
+        0x1003 => 168u64,
+        0x1004 => 176u64,
+        _ => fail std.os.Errno { code: 1 },
+    }
+    stopped_output(r.tid.to_i32(), r.b, regs[offset..offset + 8])?
+}
+
+// At a clone event the original clone3 structure, if any, has already
+// been translated to scalar clone registers. Remember the exact child
+// pointer without dereferencing it. Linux performs the exit futex wake.
+priv fn clone_clear_tid(regs: [u8]) -> u64 {
+    if std.bytes.load_u64_le(regs, 120) != 56 || (std.bytes.load_u32_le(regs, 112) & 0x200000) == 0 {
+        return 0
+    }
+    std.bytes.load_u64_le(regs, 56)
+}
+
+// The existing self-only policy never accepts a peer selector. Read
+// the head at the stop, including after exec or a restored task. The
+// two output stores have a defined order even when they alias.
+priv fn application_robust(r: Request) needs { Linux } fails { std.os.Errno } {
+    if (r.a & 0xffffffff) != 0 { fail std.os.Errno { code: 1 } }
+    let tid = r.tid.to_i32()
+    let head = [0u64]
+    let size = [0u64]
+    let _ = Linux.robust_list(274, tid.to_i64(), mut head, mut size)?
+    if size[0] != 24 { fail std.os.Errno { code: 5 } }
+    let result = std.bytes.Bytes.new()
+    result.push_u64_le(size[0])
+    stopped_output(tid, r.c, result)?
+    result.put_u64_le(0, head[0])
+    stopped_output(tid, r.b, result)?
+}
+
+test "thread registration ABI checks gate only exact amd64 sizes and self" {
+    let b = workload_filter(FilterConfig { backend: .Systrap })
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for (nr, offset, size) in [(13u32, 40u64, 8u64), (130u32, 24u64, 8u64), (273u32, 24u64, 24u64)] {
+        data.put_u32_le(0, nr)
+        for bad in [0u64, size - 1, size + 1, size + 0x100000000] {
+            data.put_u64_le(offset, bad)
+            assert evaluate(b, data)? == 0x50016
+        }
+        data.put_u64_le(offset, size)
+        if nr == 13 {
+            assert evaluate(b, data)? == 0x50016
+            data.put_u32_le(16, 10)
+            assert evaluate(b, data)? == 0x50000
+            data.put_u64_le(32, 0x100000000)
+            assert evaluate(b, data)? == ALLOW
+            data.put_u64_le(24, 0x100000000)
+            assert evaluate(b, data)? == NOTIFY
+            data.put_u32_le(16, 0)
+        } else { assert evaluate(b, data)? == ALLOW }
+    }
+    data.put_u32_le(0, 274)
+    assert evaluate(b, data)? == (TRACE_SCALAR | 274)
+    data.put_u32_le(16, 1)
+    assert evaluate(b, data)? == EPERM
+    let regs = std.bytes.Bytes.zeroed(REG_SIZE)
+    regs.put_u64_le(56, 0x10020)
+    regs.put_u64_le(120, 56)
+    assert clone_clear_tid(regs) == 0
+    regs.put_u32_le(112, 0x3d0f00)
+    assert clone_clear_tid(regs) == 0x10020
+    regs.put_u64_le(120, 57)
+    assert clone_clear_tid(regs) == 0
+}
+
+test "signal probes and segment reads only emulate exact getter arguments" {
+    let filter = workload_filter(FilterConfig { backend: .Systrap })
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 13)
+    data.put_u64_le(40, 8)
+    for number in 0..66 {
+        data.put_u64_le(16, number)
+        for value in [0u64, 8, 0x100000000] {
+            data.put_u64_le(32, value)
+            for input in [0u64, 8, 0x100000000] {
+                data.put_u64_le(24, input)
+                let expected = if input != 0 { NOTIFY } else if number == 0 || number > 64 { 0x50016 }
+                    else if value == 0 { 0x50000 }
+                    else if number == 9 || number == 19 { TRACE_SCALAR | 13 } else { ALLOW }
+                assert evaluate(filter, data)? == expected
+            }
+        }
+    }
+    data.put_u32_le(0, 158)
+    for op in [0x1001u32, 0x1002, 0x1011, 0x1003, 0x1004, 0x1012] {
+        data.put_u32_le(16, op)
+        let expected = if op == 0x1003 || op == 0x1004 { TRACE_SCALAR | 158 }
+            else if op == 0x1012 { EPERM } else { ALLOW }
+        assert evaluate(filter, data)? == expected
+    }
+}

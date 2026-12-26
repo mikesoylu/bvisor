@@ -1,0 +1,167 @@
+namespace bvisor
+
+// Single-queue sandbox links can carry datagrams between the Blood
+// port table and the existing confined transport worker. Other link
+// configurations depend on the packet scheduler or an external peer.
+fn sandbox_udp_relay(o: Options) -> bool {
+    o.sandbox_network && !o.host_network && !o.shim_cni && !o.shim_docker && !o.system_guest &&
+        !o.iouring && !o.detach && o.command != "create" && o.command != "restore" &&
+        o.network_queues == 1 && o.netgofer == "off" && o.execution.ports.is_empty() &&
+        o.passt.is_empty() && o.network_proxy.is_empty() && !o.log_packets && o.pcap_log.is_empty() &&
+        o.qdisc.rate == 0 && o.checksums.size() == 0 && !o.gro && !o.allow_connected
+}
+
+// Each worker record describes just the remote address, the UDP port
+// pair, the socket generation and the payload. Source addresses and
+// network credentials never cross the boundary. No ancillary data.
+const UDP_RELAY_HEADER: u64 = 32
+const UDP_RELAY_MAX: u64 = UDP_RELAY_HEADER + 65527
+
+@derive(Copy)
+struct UdpEnvelope {
+    cookie: u64
+    local: u16
+    remote: UdpAddress
+    error: u32 = 0
+}
+
+fn UdpEnvelope.encode(e: UdpEnvelope, data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(UDP_RELAY_HEADER + data.len())
+    out.resize(UDP_RELAY_HEADER, 0)
+    out.put_u64_le(0, e.cookie)
+    out.put_u64_be(8, e.remote.high)
+    out.put_u64_be(16, e.remote.low)
+    out.put_u16_be(24, e.local)
+    out.put_u16_be(26, e.remote.port)
+    out.put_u32_le(28, e.error)
+    out.push_bytes(data)
+    out
+}
+
+fn udp_envelope(data: [u8]) -> Option<UdpEnvelope> {
+    if data.len() < UDP_RELAY_HEADER || data.len() > UDP_RELAY_MAX { return .None }
+    let addr = UdpAddress { high: std.bytes.load_u64_be(data, 8), low: std.bytes.load_u64_be(data, 16),
+        port: std.bytes.load_u16_be(data, 26) }
+    if addr.port == 0 || addr.wild() || addr.loopback() || addr.broadcast() || addr.multicast() ||
+        addr.prohibited() || addr.on_link() { return .None }
+    if addr.ipv4() && data.len() > UDP_RELAY_HEADER + 65507 { return .None }
+    let local = std.bytes.load_u16_be(data, 24)
+    let cookie = std.bytes.load_u64_le(data, 0)
+    let error = std.bytes.load_u32_le(data, 28)
+    if local == 0 || cookie == 0 { return .None }
+    if error != 0 && (data.len() != UDP_RELAY_HEADER || (error != 101 && error != 111 && error != 113)) {
+        return .None
+    }
+    .Some(UdpEnvelope { cookie, local, remote: addr, error })
+}
+
+fn UdpEnvelope.tuple(e: UdpEnvelope) -> Tuple {
+    let k = Tuple { protocol: 17, local: e.local, remote: e.remote.port, v6: !e.remote.ipv4() }
+    if k.v6 { k.high = e.remote.high; k.low = e.remote.low }
+    else { k.ip = (e.remote.low & 0xffffffff).to_u32() }
+    k
+}
+
+priv fn udp_flow_envelope(f: Flow) -> UdpEnvelope {
+    let addr = if f.key.v6 { UdpAddress { high: f.key.high, low: f.key.low, port: f.key.remote } }
+        else { UdpAddress { low: UDP_MAPPED | f.key.ip.to_u64(), port: f.key.remote } }
+    UdpEnvelope { cookie: f.udp_cookie, local: f.key.local, remote: addr }
+}
+
+priv fn udp_relay_error(fd: i32, mut f: Flow, code: i32, now: u64, mut budget: IcmpBudget) needs { Linux } {
+    if !f.udp_sent || (code != 111 && code != 113 && code != 101) { return }
+    f.udp_sent = false
+    if !allow_icmp(mut budget, now) { return }
+    let msg = udp_flow_envelope(f)
+    msg.error = code.to_u32()
+    let _ = Linux.send(fd, msg.encode(b""), 0x4040) ?? -1
+}
+
+// Only the relay owns an external socket. It authenticates destinations
+// with the same policy and charges flows against the same ceiling as
+// TUN traffic. Reuse requires both an exact tuple and a live generation.
+priv fn udp_relay_send(fd: i32, mut flows: Vec<Flow>, data: [u8], policy: RelayPolicy, now: u64,
+    mut budget: IcmpBudget) needs { Linux } {
+    if data.len() == 8 {
+        let cookie = std.bytes.load_u64_le(data, 0)
+        if cookie == 0 { return }
+        for flow in mut flows { if flow.udp_cookie == cookie { flow.done = true } }
+        return
+    }
+    let e = udp_envelope(data) ?? { return }
+    if e.error != 0 { return }
+    let key = e.tuple()
+    let i = 0u64
+    while i < flows.len() && (flows[i].udp_cookie != e.cookie || !flows[i].matches(key)) { i = i + 1 }
+    if i == flows.len() {
+        if i >= policy.flow_limit { return }
+        let addr = upstream_address(key, policy)
+        if addr.is_empty() { return }
+        let flow = flow_open(Segment { key, offset: 0 }, addr, now) ?? { return }
+        flow.udp_cookie = e.cookie
+        flows.push(move flow)
+    }
+    if flows[i].done { return }
+    flows[i].seen = now
+    let body = data[UDP_RELAY_HEADER..data.len()]
+    let n = try { Linux.send(flows[i].fd, body, 0x4040)? } catch {
+        std.os.Errno { code } => { udp_relay_error(fd, mut flows[i], code, now, mut budget); return },
+    }
+    if n == body.len().to_i64() { flows[i].udp_sent = true }
+}
+
+fn udp_relay_requests(fd: i32, mut flows: Vec<Flow>, mut buf: std.bytes.Bytes, policy: RelayPolicy,
+    now: u64, mut budget: IcmpBudget) needs { Linux } fails { std.os.Errno } {
+    for _ in 0..8 {
+        let n = try { Linux.recv(fd, mut buf.slice_mut(0, UDP_RELAY_MAX), 0x60)?.to_u64() } catch {
+            std.os.Errno { code: 11 } | std.os.Errno { code: 4 } => return,
+            _ => ?,
+        }
+        if n == 0 { fail std.os.Errno { code: 5 } }
+        if n <= UDP_RELAY_MAX { udp_relay_send(fd, mut flows, buf.view_range(0, n), policy, now, mut budget) }
+    }
+}
+
+fn udp_relay_reply(fd: i32, mut f: Flow, mut buf: std.bytes.Bytes, now: u64, mut budget: IcmpBudget)
+    needs { Linux } {
+    let maximum = if f.key.v6 { 65527u64 } else { 65507u64 }
+    let n = try { Linux.recv(f.fd, mut buf.slice_mut(0, maximum), 0x60)?.to_u64() } catch {
+        std.os.Errno { code } => { udp_relay_error(fd, mut f, code, now, mut budget); return },
+    }
+    if n > maximum { return }
+    f.seen = now
+    let data = udp_flow_envelope(f).encode(buf.view_range(0, n))
+    let _ = Linux.send(fd, data, 0x4040) ?? -1
+}
+
+fn udp_relay_discard(fd: i32, mut buf: std.bytes.Bytes, count: u64) -> bool needs { Linux } fails { std.os.Errno } {
+    if fd < 0 { return true }
+    for _ in 0..count {
+        let n = try { Linux.recv(fd, mut buf.slice_mut(0, UDP_RELAY_MAX), 0x60)? } catch {
+            std.os.Errno { code: 11 } => return true,
+            std.os.Errno { code: 4 } => continue,
+            _ => ?,
+        }
+        if n == 0 { fail std.os.Errno { code: 5 } }
+    }
+    false
+}
+
+test "UDP relay frames require an exact generation, a bounded payload and numeric destinations" {
+    let msg = UdpEnvelope { cookie: 1, local: 40100, remote: UdpAddress { low: UDP_MAPPED | GATEWAY.to_u64(), port: 53 } }
+    let data = msg.encode(b"abc")
+    let got = udp_envelope(data) ?? { fail std.os.Errno { code: 22 } }
+    assert got.cookie == msg.cookie && got.tuple().same(msg.tuple())
+    for i in 0..UDP_RELAY_HEADER { assert udp_envelope(data.view_range(0, i)).is_none() }
+    assert upstream_address(got.tuple(), RelayPolicy {}).is_empty()
+    data.put_u32_le(28, 111)
+    assert udp_envelope(data).is_none()
+    data.resize(UDP_RELAY_HEADER, 0)
+    assert (udp_envelope(data) ?? { fail std.os.Errno { code: 22 } }).error == 111
+    data.put_u64_le(0, 0)
+    assert udp_envelope(data).is_none()
+    msg.remote.low = UDP_MAPPED | 0x7f000001
+    assert udp_envelope(msg.encode(b"")).is_none()
+    msg.remote.low = UDP_MAPPED | 0xa9fea9fe
+    assert udp_envelope(msg.encode(b"")).is_none()
+}

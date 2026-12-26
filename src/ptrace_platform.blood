@@ -7,6 +7,7 @@ const PLATFORM_OPTIONS: u64 = EXITKILL | 0x9f
 
 struct PendingTranslation {
     admin: u32 = 0
+    authority: DockerAuthority = DockerAuthority {}
     original: std.bytes.Bytes
     tid_output: u64
 }
@@ -70,6 +71,42 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32)
     let regs = platform_regs(tid)?
     ensure(event[0] <= 0xffff && std.bytes.load_u64_le(regs, 120) == event[0] &&
         !tracer.calls.contains(tid), "unexpected ptrace filter stop")?
+    if !kernel.system_guest && kernel.docker && (event[0] == 116 || event[0] == 126) {
+        let r = Request { fd: -1, id: 0, tid: tid.to_u32(), nr: event[0].to_u32(),
+            a: std.bytes.load_u64_le(regs, 112), b: std.bytes.load_u64_le(regs, 104), c: 0 }
+        observe_call(mut kernel, r, false)
+        let authority = try { docker_change_entry(r)? } catch {
+            std.os.Errno { code } => {
+                regs.put_u64_le(120, 0xffffffffffffffff)
+                regs.put_u64_le(80, 0xffffffffffffffff - code.to_u64() + 1)
+                platform_set(tid, mut regs)?
+                let _ = Linux.trace(101, 7, pid, 0, 0)?
+                return
+            },
+        }
+        tracer.calls.insert(tid, PendingTranslation { original: regs, tid_output: 0, authority })
+        let _ = Linux.trace(101, 24, pid, 0, 0)?
+        return
+    }
+    if !kernel.system_guest && (event[0] == 272 || event[0] == 436) {
+        let first = std.bytes.load_u32_le(regs, 112)
+        let last = std.bytes.load_u32_le(regs, 104)
+        let flags = std.bytes.load_u32_le(regs, 96)
+        let split = event[0] == 272 || (flags & 2) != 0
+        if event[0] == 272 {
+            let op = std.bytes.load_u64_le(regs, 112)
+            ensure(op == 0x400 || op == 0x600, "unexpected file table unshare")?
+        }
+        observe_call(mut kernel, Request { fd: -1, id: 0, tid: tid.to_u32(), nr: event[0].to_u32(),
+            a: first.to_u64(), b: last.to_u64(), c: flags.to_u64() }, false)
+        if split {
+            // Only a successful unshare may detach this caller from
+            // the siblings that still own its previous file table.
+            tracer.calls.insert(tid, PendingTranslation { original: regs, tid_output: 0 })
+        } else if flags == 0 { kernel.vfs.tables.remove_slots(tid, first, last) }
+        let _ = Linux.trace(101, if split { 24 } else { 7 }, pid, 0, 0)?
+        return
+    }
     if !kernel.system_guest && (event[0] == 33 || event[0] == 292) {
         let source = std.bytes.load_u32_le(regs, 112)
         let target = std.bytes.load_u32_le(regs, 104)
@@ -84,6 +121,8 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32)
             regs.put_u64_le(120, 0xffffffffffffffff)
             regs.put_u64_le(80, 0xffffffffffffffea)
             platform_set(tid, mut regs)?
+        } else if source != target {
+            kernel.vfs.tables.remove_slots(tid, target, target)
         }
         let _ = Linux.trace(101, 7, pid, 0, 0)?
         return
@@ -107,8 +146,10 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32)
     }
     if event[0] == 3 {
         let slot = std.bytes.load_u32_le(regs, 112)
-        ensure(kernel.fuse.enabled && !kernel.fuse.compat && (slot < FUSE_FIRST || slot >= FUSE_END),
+        ensure((!kernel.system_guest && slot < FUSE_FIRST && !kernel.fuse.compat) ||
+            (kernel.fuse.enabled && !kernel.fuse.compat && (slot < FUSE_FIRST || slot >= FUSE_END)),
             "unexpected close trace")?
+        kernel.vfs.tables.remove_slots(tid, slot, slot)
         observe_call(mut kernel, Request { fd: -1, id: 0, tid: tid.to_u32(), nr: 3, a: slot.to_u64(), b: 0, c: 0 }, false)
         let _ = Linux.trace(101, 7, pid, 0, 0)?
         return
@@ -353,12 +394,16 @@ priv fn store_clone_tid(parent: i32, child: i32, address: u64) needs { Linux } f
 priv fn traced_child(mut tracer: CloneTracer, mut kernel: Kernel, parent: i32, forked: bool) needs { Linux } fails { Error, std.os.Errno } {
     tracer.only_init = false
     let pid = trace_event_id(parent)?
-    if !kernel.system_guest { tracer.identities.born(parent, pid) }
-    if kernel.system_guest {
-        let regs = platform_regs(parent)?
-        if std.bytes.load_u64_le(regs, 120) == 56 && (std.bytes.load_u32_le(regs, 112) & SHARE_UNDO) != 0 {
-            kernel.sems.owners.share(parent, pid)
-        }
+    let regs = platform_regs(parent)?
+    if trace_undo(kernel) && std.bytes.load_u64_le(regs, 120) == 56 && (std.bytes.load_u32_le(regs, 112) & SHARE_UNDO) != 0 {
+        kernel.sems.owners.share(parent, pid)
+    }
+    if !kernel.system_guest {
+        tracer.identities.born(parent, pid, regular_wait_child(regs))
+        tracer.identities.clear_tid.insert(pid, clone_clear_tid(regs))
+        let shared = std.bytes.load_u64_le(regs, 120) == 56 && (std.bytes.load_u32_le(regs, 112) & 0x400) != 0
+        kernel.vfs.tables.born(parent, pid, shared)
+    } else {
         let thread = std.bytes.load_u64_le(regs, 120) == 56 && (std.bytes.load_u32_le(regs, 112) & 0x10000) != 0
         let rights = admin_rights(kernel, parent)
         set_rights(mut kernel, pid, rights)
@@ -451,9 +496,11 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, sta
                 }
                 set_rights(mut kernel, tid, rights)
             }
-            kernel.sems.owners.exec(old, tid)
         }
+        if trace_undo(kernel) { kernel.sems.owners.exec(old, tid) }
         if kernel.shm.managed() { let _ = kernel.shm.attaching.remove(old) }
+        kernel.vfs.tables.leave(old)
+        if old != tid { kernel.vfs.tables.leave(tid) }
         exec_policies(mut kernel, old, tid)?
         let inherited = tracer.grants.of_task(old)
         let issuer = tracer.indices.issuers.lookup(old) ?? 0
@@ -465,6 +512,20 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, sta
     } else if event == 0 && sig == 133 {
         let call = tracer.calls.remove(tid) ?? { fail Error { message: "unexpected syscall stop" } }
         let nr = std.bytes.load_u64_le(call.original, 120)
+        if !kernel.system_guest && kernel.docker && (nr == 116 || nr == 126) {
+            let regs = platform_regs(tid)?
+            if std.bytes.load_u64_le(regs, 80) == 0 {
+                ensure(docker_change_valid(tid, call), "invalid Docker credential transition")?
+            }
+            let _ = Linux.trace(101, 7, pid, 0, 0)?
+            return
+        }
+        if !kernel.system_guest && (nr == 272 || nr == 436) {
+            let regs = platform_regs(tid)?
+            if std.bytes.load_u64_le(regs, 80) == 0 { kernel.vfs.tables.leave(tid) }
+            let _ = Linux.trace(101, 7, pid, 0, 0)?
+            return
+        }
         if kernel.shm.managed() && nr == 30 {
             let _ = kernel.shm.attaching.remove(tid)
         } else if kernel.system_guest && (nr == 126 || nr == 157) {
@@ -598,10 +659,11 @@ fn service_tracer(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Task>)
                 kernel.pids.leave(tid)
                 set_rights(mut kernel, tid, 0)
                 discard_root_switch(mut kernel, tid)
-                kernel.sems.owners.leave(tid)
             }
+            if trace_undo(kernel) { kernel.sems.owners.leave(tid) }
             if kernel.shm.managed() { let _ = kernel.shm.attaching.remove(tid) }
             detach_ring_memory(mut kernel.io_rings, tid)
+            kernel.vfs.tables.leave(tid)
             forget_policies(mut kernel, tid)
             trace_forget(mut tracer, tid)
             for t in tasks {

@@ -1,0 +1,179 @@
+namespace bvisor
+
+// POSIX queue lookups use disposable children. The parent creates
+// anonymous shared memory under the real guest owner and stays alive to
+// preserve the IPC namespace's shm_rmid_forced behavior. No process in
+// the worker can attach a segment or open a filesystem pathname.
+const DOCKER_IPC_CAPS: u32 = 0xc0 // SETUID and SETGID for credential setup
+const APPARMOR_ABSENT: u8 = 1
+const APPARMOR_UNCONFINED: u8 = 2
+const APPARMOR_DOCKER: u8 = 3
+
+priv fn worker_profile_id(text: [u8]) -> u8 {
+    if text == b"unconfined" || text == b"unconfined\n" { return APPARMOR_UNCONFINED }
+    if text == b"docker-default (enforce)" || text == b"docker-default (enforce)\n" { return APPARMOR_DOCKER }
+    0
+}
+
+fn docker_worker_label(path: str) -> u8 needs { Linux } fails { std.os.Errno } {
+    let fd = try { open(path, CLOEXEC | NOFOLLOW, 0)? } catch {
+        std.os.Errno { code: 2 } | std.os.Errno { code: 19 } => return APPARMOR_ABSENT,
+        _ => ?,
+    }
+    defer close(fd)
+    let data = std.bytes.Bytes.zeroed(64)
+    let n = try { Linux.read(fd, mut data.slice_mut(0, 64))? } catch {
+        std.os.Errno { code: 22 } | std.os.Errno { code: 95 } => return APPARMOR_ABSENT,
+        _ => ?,
+    }
+    worker_profile_id(data.view_range(0, n.to_u64()))
+}
+
+// Change only from an unconfined task into Docker's configured profile.
+// A failed transition leaves queue names on the guest's native path.
+fn docker_worker_profile(required: bool) -> u8 needs { Linux } fails { std.os.Errno } {
+    let path = "/proc/thread-self/attr/apparmor/current"
+    let current = docker_worker_label(path)?
+    if !required {
+        if current == APPARMOR_ABSENT || current == APPARMOR_UNCONFINED { return current }
+        return 0
+    }
+    if current == APPARMOR_UNCONFINED {
+        write_file(path, "changeprofile docker-default")?
+        current = docker_worker_label(path)?
+    }
+    if current == APPARMOR_DOCKER { current } else { 0 }
+}
+
+// Verify the notifying thread as well as the worker. A later profile
+// transition must never let the worker perform an operation under a
+// different label. The caller checks liveness again before dispatch.
+fn verify_docker_ipc(k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
+    if k.mq_label == 0 || !r.valid() { fail std.os.Errno { code: 13 } }
+    if docker_worker_label("/proc/${r.tid}/attr/apparmor/current")? != k.mq_label {
+        fail std.os.Errno { code: 13 }
+    }
+}
+
+fn start_docker_ipc(process: Process, mut label: u8, mut queues: bool) -> Broker needs { Linux } fails { std.os.Errno } {
+    let pair = socket_pair()?
+    errdefer close(pair.0)
+    let pid = try { Linux.fork()? } catch {
+        std.os.Errno { code } => { close(pair.1); fail std.os.Errno { code } },
+    }
+    if pid == 0 {
+        close(pair.0)
+        try { docker_ipc_loop(pair.1, process)? } catch {
+            std.os.Errno { code } => worker_exit(code),
+        }
+        worker_exit(0)
+    }
+    close(pair.1)
+    errdefer terminate(pid)
+    if !readable(pair.0, 5000) { fail std.os.Errno { code: 110 } }
+    let ready = [0u8, 0]
+    if Linux.recv(pair.0, mut ready, 0x20)? != 2 || ready[0] > APPARMOR_DOCKER || ready[1] > 1 {
+        fail std.os.Errno { code: 5 }
+    }
+    label = ready[0]
+    queues = label != 0 && ready[1] == 1
+    if label == 0 {
+        close(pair.0)
+        terminate(pid)
+        return Broker { pid: -1, channel: -1 }
+    }
+    if (process.apparmorProfile == .Some("docker-default")) != (label == APPARMOR_DOCKER) {
+        fail std.os.Errno { code: 13 }
+    }
+    Broker { pid, channel: pair.0 }
+}
+
+priv fn docker_ipc_loop(channel: i32, process: Process) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let _ = Linux.prctl(15, c"rb-docker-ipc".as_ptr(), 0, 0, 0)?
+    let _ = Linux.dup(channel, 0)?
+    let _ = Linux.close_range(1, 0xffffffff, 0)?
+    let tree = queue_tree() ?? -1
+    let label = docker_worker_profile(process.apparmorProfile == .Some("docker-default")) ?? 0
+    if label == 0 {
+        let _ = Linux.send(0, [0u8, 0], 0x4000)?
+        return
+    }
+    let creator = Linux.pid()
+    let _ = Linux.mask(0)
+    let _ = Linux.prctl(38, 1, 0, 0, 0)?
+    let _ = Linux.prctl(28, 3, 0, 0, 0)?
+    for cap in 0..(LAST_CAPABILITY + 1) { let _ = Linux.prctl(24, cap, 0, 0, 0)? }
+    let caps = DOCKER_IPC_CAPS | (docker_caps(process) & 10)
+    let _ = Linux.caps([0x20080522, 0], [caps, caps, 0, 0, 0, 0])?
+    let abi = Linux.landlock_version(444, 0, 0, 1)?
+    let rules = if abi >= 6 { Linux.landlock_new(444, [FILE_RIGHTS, 0, 3], 24, 0)? }
+        else { Linux.landlock_new(444, [FILE_RIGHTS], 8, 0)? }
+    if tree >= 0 { permit_tree(rules, tree, FILE_READ | WRITE_DATA)? }
+    let _ = Linux.landlock_enter(446, rules, 0)?
+    close(rules.to_i32())
+    close(tree)
+    confine_worker(.DockerIpc)?
+    let _ = Linux.send(0, [label, if tree >= 0 { 1u8 } else { 0u8 }], 0x4000)?
+    while true {
+        let msg = receive_binary_fds(0, MQ_HEADER + ACTOR_GROUPS * 4 + 255 + 4)?
+        if !msg.fds.is_empty() { fail std.os.Errno { code: 22 } }
+        if msg.body.is_empty() { return }
+        if msg.body.len() == 28 {
+            docker_shm_reply(msg.body, creator)?
+            continue
+        }
+        if tree < 0 { fail std.os.Errno { code: 22 } }
+        let pid = try { Linux.fork_peer(56, 17, 0, 0, 0, 0)?.to_i32() } catch {
+            std.os.Errno { code } => { context_reply(0 - code)?; continue },
+        }
+        if pid == 0 {
+            let result = try { run_docker_queue(msg.body)? } catch {
+                std.os.Errno { code } => 0 - code,
+            }
+            try { context_reply(result)? } catch { std.os.Errno { .. } => worker_exit(1) }
+            worker_exit(0)
+        }
+        wait_namespace_child(pid)
+    }
+}
+
+test "Docker queue mediation accepts the exact enforcing profile or a matching inherited label" {
+    assert worker_profile_id(b"unconfined\n") == APPARMOR_UNCONFINED
+    assert worker_profile_id(b"docker-default (enforce)\n") == APPARMOR_DOCKER
+    for text in ["", "docker-default", "docker-default (complain)", "docker-default (enforce)\nextra",
+        "unconfined (enforce)", "unconfined\0", "other (enforce)"] {
+        assert worker_profile_id(text) == 0
+    }
+}
+
+test "Docker IPC worker has no filesystem opens, namespace changes, mounts or signal delivery" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    let policy = worker_policy(.DockerIpc)
+    for nr in [2u32, 41, 62, 101, 157, 165, 166, 242, 243, 244, 245, 257, 272, 308, 437, 444, 445, 446] {
+        data.put_u32_le(0, nr)
+        assert evaluate(policy, data)? == EPERM
+    }
+    for nr in [240u32, 241] {
+        data.put_u32_le(0, nr)
+        assert evaluate(policy, data)? == ALLOW
+        for active in [false, true] {
+            let filter = workload_filter(FilterConfig { docker: true, docker_queues: active })
+            assert evaluate(filter, data)? == (if active { NOTIFY } else { ALLOW })
+        }
+    }
+    data.put_u32_le(0, 29)
+    assert evaluate(policy, data)? == ALLOW
+    data.put_u32_le(32, 384)
+    assert evaluate(policy, data)? == EPERM
+    data.put_u32_le(32, 0)
+    data.put_u32_le(16, 1)
+    assert evaluate(policy, data)? == EPERM
+    data.put_u32_le(0, 157)
+    data.put_u32_le(24, 9)
+    assert evaluate(policy, data)? == ALLOW
+    data.put_u32_le(24, 0)
+    assert evaluate(policy, data)? == EPERM
+}

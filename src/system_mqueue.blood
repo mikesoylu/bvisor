@@ -14,7 +14,34 @@ priv fn mq_component(name: [u8]) fails { std.os.Errno } {
     for ch in name { if ch == 0 || ch == 47 { fail std.os.Errno { code: 13 } } }
 }
 
-priv fn mq_packet(r: Request, fixed: bool) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+@derive(Copy)
+enum QueueClient { Fixed, System, Docker }
+
+// prlimit64 on a thread with a different real, effective or saved UID
+// can require CAP_SYS_RESOURCE. Read the kernel's same limit record
+// through procfs in that case. Never substitute a supervisor limit.
+priv fn queue_limit_record(text: str) -> u64 fails { std.os.Errno } {
+    for line in text.lines() {
+        if !line.starts_with("Max msgqueue size ") { continue }
+        let fields = ipc_fields(line)
+        if fields.len() != 6 || fields[5] != "bytes" { break }
+        if fields[3] == "unlimited" { return 0xffffffffffffffff }
+        return std.num.parse_u64(fields[3]) ?? { fail std.os.Errno { code: 13 } }
+    }
+    fail std.os.Errno { code: 13 }
+}
+
+priv fn queue_limit(tid: u32) -> u64 needs { Linux } fails { std.os.Errno } {
+    let limits: [u64; 2] = [0, 0]
+    try { let _ = Linux.read_limit(302, tid.to_i64(), 12, 0, mut limits)? } catch {
+        std.os.Errno { code: 1 } | std.os.Errno { code: 13 } => return queue_limit_record(proc_text("/proc/$tid/limits"))?,
+        _ => ?,
+    }
+    limits[0]
+}
+
+priv fn mq_packet(r: Request, client: QueueClient) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    let fixed = client is .Fixed
     let name = r.string_bytes(r.a, 256)?
     mq_component(name)?
     let opening = r.nr == 240
@@ -25,10 +52,21 @@ priv fn mq_packet(r: Request, fixed: bool) -> std.bytes.Bytes needs { Linux } fa
     // A standalone worker already has the caller's one mapped identity.
     // No UID or GID switch is authorized by that protocol.
     let actor = FuseActor {}
-    if !fixed {
+    let real = 0u32
+    if client is .Docker {
+        let users = credential_ids(status, "Uid:")?
+        let gids = credential_ids(status, "Gid:")?
+        real = users[0]
+        actor.uid = users[3]
+        actor.gid = gids[3]
+        let groups = credential_groups(status)?
+        if groups.len() > 4 * ACTOR_GROUPS { fail std.os.Errno { code: 7 } }
+        for i in 0..groups.len() / 4 { actor.groups.push(std.bytes.load_u32_le(groups, 4 * i)) }
+    } else if !fixed {
         if !status.contains("\nNStgid:") { fail std.os.Errno { code: 13 } }
         actor = fuse_actor_from(status) ?? { fail std.os.Errno { code: 13 } }
-    } else if create {
+    }
+    if create && !(client is .System) {
         let mask = descriptor_info(status, "Umask:") ?? { fail std.os.Errno { code: 13 } }
         if mask.len() != 4 { fail std.os.Errno { code: 13 } }
         let bits = read_oct(mask, 0, 4) ?? { fail std.os.Errno { code: 13 } }
@@ -41,8 +79,7 @@ priv fn mq_packet(r: Request, fixed: bool) -> std.bytes.Bytes needs { Linux } fa
         let bound = system_capabilities(status, "CapBnd:") ?? 0
         (permitted & bound & 10).to_u32()
     } else { 0u32 }
-    let limits: [u64; 2] = [0, 0]
-    if create || !fixed { let _ = Linux.read_limit(302, r.tid.to_i64(), 12, 0, mut limits)? }
+    let limit = if create || !fixed { queue_limit(r.tid)? } else { 0u64 }
     let out = std.bytes.Bytes.zeroed(MQ_HEADER)
     out.put_u32_le(0, r.nr)
     out.put_u32_le(4, flags)
@@ -51,7 +88,7 @@ priv fn mq_packet(r: Request, fixed: bool) -> std.bytes.Bytes needs { Linux } fa
     out.put_u32_le(16, actor.gid)
     out.put_u32_le(20, actor.groups.len().to_u32())
     out.put_u32_le(24, caps)
-    out.put_u64_le(32, limits[0])
+    out.put_u64_le(32, limit)
     if create && r.d != 0 {
         let attr = r.input(r.d, 64)?
         out.put_u32_le(28, 1)
@@ -60,6 +97,9 @@ priv fn mq_packet(r: Request, fixed: bool) -> std.bytes.Bytes needs { Linux } fa
     }
     for gid in actor.groups { out.push_u32_le(gid) }
     out.push_bytes(name)
+    // Docker's one-shot worker also needs the accounting UID. The
+    // namespace worker and fixed-ID worker keep their existing packet.
+    if client is .Docker { out.push_u32_le(real) }
     out
 }
 
@@ -67,7 +107,7 @@ fn application_mqueue(k: Kernel, r: Request) needs { Linux } fails { std.os.Errn
     if !application_paths(k) || k.vfs.worker < 0 || k.queue_root < 0 || k.restricted.contains(r.fd) {
         fail std.os.Errno { code: 13 }
     }
-    let packet = mq_packet(r, true)?
+    let packet = mq_packet(r, .Fixed)?
     if !r.valid() { return }
     let fd = application_exchange(k.vfs.worker, packet, [])?
     defer close(fd)
@@ -84,7 +124,7 @@ fn system_mqueue(k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
     let ns = k.system_ipc.descriptor(r.tid.to_i32(), "ipc")?
     defer close(ns)
     check_system_namespace(r, ns, 0x08000000)?
-    let packet = mq_packet(r, false)?
+    let packet = mq_packet(r, .System)?
     if !r.valid() { return }
     // Pin the root of this namespace's internal mqueue filesystem.
     // This tree is used solely for a Landlock rule in the worker.
@@ -101,6 +141,19 @@ fn system_mqueue(k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
     defer close(fd)
     if r.nr == 241 { r.respond(0, 0); return }
     mq_inject(r, fd, tree)?
+}
+
+fn docker_mqueue(k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
+    if !k.docker || k.mq_worker < 0 || k.queue_root < 0 || k.restricted.contains(r.fd) {
+        fail std.os.Errno { code: 13 }
+    }
+    verify_docker_ipc(k, r)?
+    let packet = mq_packet(r, .Docker)?
+    if !r.valid() { return }
+    let fd = application_exchange(k.mq_worker, packet, [])?
+    defer close(fd)
+    if r.nr == 241 { r.respond(0, 0); return }
+    mq_inject(r, fd, k.queue_root)?
 }
 
 priv fn mq_inject(r: Request, fd: i32, tree: i32) needs { Linux } fails { std.os.Errno } {
@@ -178,6 +231,18 @@ fn run_mqueue(data: [u8]) -> i32 needs { Linux } fails { std.os.Errno } {
     open_checked_mq(data, name)?
 }
 
+fn run_docker_queue(packet: [u8]) -> i32 needs { Linux } fails { std.os.Errno } {
+    if packet.len() <= MQ_HEADER + 4 { fail std.os.Errno { code: 22 } }
+    let end = packet.len() - 4
+    let data = packet[0..end]
+    let name = checked_mq_name(data, false)?
+    let limit = std.bytes.load_u64_le(data, 32)
+    let _ = Linux.limit(12, [limit, limit])?
+    apply_actor_as(data, MQ_HEADER, std.bytes.load_u32_le(data, 24), std.bytes.load_u32_le(packet, end))?
+    if std.bytes.load_u32_le(data, 0) == 241 { return Linux.queue_unlink(241, name)?.to_i32() }
+    open_checked_mq(data, name)?
+}
+
 priv fn open_checked_mq(data: [u8], name: [u8]) -> i32 needs { Linux } fails { std.os.Errno } {
     let flags = std.bytes.load_u32_le(data, 4)
     let mode = std.bytes.load_u32_le(data, 8)
@@ -197,6 +262,15 @@ test "queue names are single byte components with no path traversal" {
     mq_component([255u8, 128, 1])?
     for bad in ["", ".", "..", "a/b", "bad\0name"] { assert (try mq_component(bad)).is_err() }
     assert (try mq_component(std.bytes.Bytes.zeroed(256))).is_err()
+}
+
+test "Docker queue limit accounting reads only complete per-process records" {
+    assert queue_limit_record("Max msgqueue size    0          819200     bytes   \n")? == 0
+    assert queue_limit_record("Max msgqueue size    42      unlimited      bytes\n")? == 42
+    assert queue_limit_record("Max msgqueue size unlimited unlimited bytes\n")? == 0xffffffffffffffff
+    for invalid in ["", "Max open files 7 8 files", "Max msgqueue size 7 8", "Max msgqueue size -1 8 bytes"] {
+        assert (try queue_limit_record(invalid)).is_err()
+    }
 }
 
 test "fixed queue operations cannot switch IDs or name another filesystem" {

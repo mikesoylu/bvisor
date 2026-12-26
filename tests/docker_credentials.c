@@ -2,15 +2,20 @@
 // unrelated user are different identities of the same process.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <grp.h>
 #include <linux/capability.h>
+#include <mqueue.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <sys/fsuid.h>
 #include <sys/msg.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/sem.h>
 #include <sys/shm.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -57,6 +62,43 @@ static void check_owner(struct ipc_perm *p, uid_t user, gid_t group) {
     CHECK(p->cuid == 123 && p->cgid == 456);
 }
 
+static void test_queues(int mixed) {
+    const char *name = "/docker-credentials";
+    struct mq_attr limits = { .mq_maxmsg = 2, .mq_msgsize = 16 };
+    int flags = O_CREAT | O_EXCL | O_RDWR;
+    struct rlimit limit, saved;
+    CHECK(getrlimit(RLIMIT_MSGQUEUE, &saved) == 0);
+    limit = saved;
+    limit.rlim_cur = 0;
+    CHECK(setrlimit(RLIMIT_MSGQUEUE, &limit) == 0);
+    CHECK(mq_open(name, flags, 0666, &limits) == -1 && errno == EMFILE);
+    CHECK(setrlimit(RLIMIT_MSGQUEUE, &saved) == 0);
+    mode_t previous = umask(0027);
+    mqd_t q = mq_open(name, flags, 0666, &limits);
+    umask(previous);
+    CHECK(q >= 0 && (fcntl(q, F_GETFD) & FD_CLOEXEC));
+    struct stat st;
+    CHECK(fstat(q, &st) == 0 && (st.st_mode & 0777) == 0640);
+    CHECK(st.st_uid == 123 && st.st_gid == 456);
+    CHECK(mq_send(q, "ready", 5, 9) == 0);
+    mqd_t reader = q;
+    if (mixed) {
+        change(124, 457, 1);
+        CHECK(mq_open(name, O_WRONLY) == -1 && errno == EACCES);
+        reader = mq_open(name, O_RDONLY);
+        CHECK(reader >= 0);
+        change(123, 456, 1);
+    }
+    CHECK(mq_unlink(name) == 0);
+    struct mq_attr state;
+    CHECK(mq_getattr(reader, &state) == 0 && state.mq_curmsgs == 1);
+    char buf[16];
+    unsigned rank = 0;
+    CHECK(mq_receive(reader, buf, sizeof(buf), &rank) == 5 && rank == 9 && buf[0] == 'r');
+    if (reader != q) CHECK(mq_close(reader) == 0);
+    CHECK(mq_close(q) == 0);
+}
+
 // Credentials are per-thread. Exercise mapped changes on a child and
 // ensure a permanent drop cannot be reversed through another setter.
 static void test_transitions(void) {
@@ -93,6 +135,87 @@ static void test_transitions(void) {
     int status;
     CHECK(waitpid(child, &status, 0) == child && status == 0);
     identity(0, 0, 0, 0);
+}
+
+static void test_group_and_capability_changes(void) {
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        // This list is longer than the supervisor's first status read.
+        gid_t groups[2048];
+        for (int i = 0; i < 2048; ++i) groups[i] = 65535 - i;
+        CHECK(setgroups(2048, groups) == 0);
+        CHECK(getgroups(2048, groups) == 2048);
+        for (int i = 0; i < 2048; ++i) CHECK(groups[i] == (gid_t)(65535 - 2047 + i));
+        groups[1] = 65536;
+        CHECK(setgroups(2, groups) == -1 && errno == EINVAL);
+        CHECK(syscall(SYS_setgroups, 65537, NULL) == -1 && errno == EINVAL);
+        CHECK(syscall(SYS_setgroups, 1, NULL) == -1 && errno == EFAULT);
+        CHECK(getgroups(0, NULL) == 2048);
+
+        struct __user_cap_header_struct h = {0};
+        struct __user_cap_data_struct caps[2];
+        CHECK(syscall(SYS_capset, &h, NULL) == -1 && errno == EINVAL);
+        CHECK(h.version == _LINUX_CAPABILITY_VERSION_3);
+        CHECK(syscall(SYS_capget, &h, caps) == 0);
+        h.pid = 0x7fffffff;
+        CHECK(syscall(SYS_capset, &h, caps) == -1 && errno == EPERM);
+        h.pid = syscall(SYS_gettid);
+        CHECK(syscall(SYS_capset, &h, NULL) == -1 && errno == EFAULT);
+        const unsigned int group = 1u << CAP_SETGID;
+        CHECK((caps[0].effective & group) && (caps[0].permitted & group));
+        caps[0].effective &= ~group;
+        CHECK(syscall(SYS_capset, &h, caps) == 0);
+        CHECK(setgroups(0, NULL) == -1 && errno == EPERM);
+        CHECK(getgroups(0, NULL) == 2048);
+        CHECK(syscall(SYS_capget, &h, caps) == 0);
+        CHECK(!(caps[0].effective & group) && (caps[0].permitted & group));
+        caps[0].effective |= group;
+        h.version = _LINUX_CAPABILITY_VERSION_1;
+        CHECK(syscall(SYS_capset, &h, caps) == 0);
+        CHECK(setgroups(0, NULL) == 0);
+        CHECK(getgroups(0, NULL) == 0);
+        h.version = _LINUX_CAPABILITY_VERSION_2;
+        caps[0].permitted &= ~group;
+        CHECK(syscall(SYS_capset, &h, caps) == -1 && errno == EPERM);
+        caps[0].effective &= ~group;
+        CHECK(syscall(SYS_capset, &h, caps) == 0);
+        caps[0].permitted |= group;
+        CHECK(syscall(SYS_capset, &h, caps) == -1 && errno == EPERM);
+        CHECK(setgroups(0, NULL) == -1 && errno == EPERM);
+        CHECK(syscall(SYS_capget, &h, caps) == 0);
+        CHECK(!(caps[0].effective & group) && !(caps[0].permitted & group));
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+}
+
+// A fork gets a fresh adjustment list. CLONE_SYSVSEM shares it even
+// across different process IDs, until the last participant exits.
+static void test_sem_undo(int semid) {
+    pid_t child = fork();
+    CHECK(child >= 0);
+    int status;
+    if (!child) {
+        struct sembuf adjust = {0, 1, SEM_UNDO};
+        CHECK(semop(semid, &adjust, 1) == 0);
+        pid_t peer = syscall(SYS_clone, CLONE_SYSVSEM | SIGCHLD, NULL, NULL, NULL, 0);
+        CHECK(peer >= 0);
+        if (!peer) {
+            adjust.sem_op = 2;
+            CHECK(semop(semid, &adjust, 1) == 0);
+            _exit(0);
+        }
+        CHECK(waitpid(peer, &status, 0) == peer && status == 0);
+        CHECK(semctl(semid, 0, GETVAL) == 3);
+        _exit(0);
+    }
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    struct sembuf empty = {0, 0, 0};
+    struct timespec limit = {.tv_sec = 2};
+    CHECK(semtimedop(semid, &empty, 1, &limit) == 0);
+    CHECK(semctl(semid, 0, GETVAL) == 0);
 }
 
 // A sender's real UID is visible to the recipient even when the
@@ -132,11 +255,13 @@ int main(int argc, char **argv) {
     (void)argv;
     if (argc == 2) {
         identity(123, 123, 456, 456);
+        test_queues(0);
         return 0;
     }
     identity(0, 0, 0, 0);
     test_signals();
     test_transitions();
+    test_group_and_capability_changes();
     gid_t groups[] = {789, 456, 456};
     CHECK(setgroups(3, groups) == 0);
     CHECK(getgroups(0, NULL) == 3);
@@ -144,10 +269,12 @@ int main(int argc, char **argv) {
     CHECK(getgroups(3, groups) == 3);
     CHECK(groups[0] == 456 && groups[1] == 456 && groups[2] == 789);
     change(123, 456, 1);
+    test_queues(1);
     int q = msgget(IPC_PRIVATE, 0640);
     int s = semget(IPC_PRIVATE, 1, 0640);
     int mem = shmget(IPC_PRIVATE, 4096, 0640);
     CHECK(q >= 0 && s >= 0 && mem >= 0);
+    test_sem_undo(s);
     struct msqid_ds queue;
     struct semid_ds sem;
     struct shmid_ds segment;
@@ -170,6 +297,11 @@ int main(int argc, char **argv) {
     CHECK(mapping != (void *)-1 && mapping[0] == 'b');
     CHECK(shmdt(mapping) == 0);
     CHECK(msgctl(q, IPC_SET, &queue) == -1 && errno == EPERM);
+    segment.shm_perm.uid = 124;
+    segment.shm_perm.gid = 457;
+    CHECK(shmctl(mem, IPC_SET, &segment) == -1 && errno == EPERM);
+    CHECK(shmctl(mem, IPC_STAT, &segment) == 0);
+    check_owner(&segment.shm_perm, 123, 456);
     CHECK(semctl(s, 0, SETVAL, 7) == -1 && errno == EACCES);
     CHECK(shmat(mem, NULL, 0) == (void *)-1 && errno == EACCES);
     change(124, 457, 0);
@@ -182,6 +314,10 @@ int main(int argc, char **argv) {
 
     // The owner can transfer to mapped IDs. Creator metadata survives.
     change(123, 456, 0);
+    segment.shm_perm.uid = 65536;
+    CHECK(shmctl(mem, IPC_SET, &segment) == -1 && errno == EINVAL);
+    CHECK(shmctl(mem, IPC_STAT, &segment) == 0);
+    check_owner(&segment.shm_perm, 123, 456);
     queue.msg_perm.uid = sem.sem_perm.uid = segment.shm_perm.uid = 125;
     queue.msg_perm.gid = sem.sem_perm.gid = segment.shm_perm.gid = 458;
     CHECK(msgctl(q, IPC_SET, &queue) == 0);
@@ -195,7 +331,17 @@ int main(int argc, char **argv) {
     check_owner(&sem.sem_perm, 125, 458);
     check_owner(&segment.shm_perm, 125, 458);
     CHECK(semctl(s, 0, SETVAL, 7) == 0);
+    mapping = shmat(mem, NULL, 0);
+    CHECK(mapping != (void *)-1 && mapping[0] == 'b');
+    mapping[0] = 'c';
+    CHECK(shmdt(mapping) == 0);
+    change(124, 457, 0);
+    CHECK(shmat(mem, NULL, SHM_RDONLY) == (void *)-1 && errno == EACCES);
+    // Creator rights remain effective after the owner and group change.
     change(123, 456, 0);
+    mapping = shmat(mem, NULL, 0);
+    CHECK(mapping != (void *)-1 && mapping[0] == 'c');
+    CHECK(shmdt(mapping) == 0);
     CHECK(semctl(s, 0, GETVAL) == 7);
     CHECK(msgctl(q, IPC_RMID, NULL) == 0);
     CHECK(semctl(s, 0, IPC_RMID) == 0);

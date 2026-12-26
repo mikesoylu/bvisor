@@ -1,0 +1,113 @@
+namespace bvisor
+
+struct UdpLink {
+    fd: i32 = -1
+    failed: bool = false
+    reserved: Set<str> = Set.new<str>()
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx_packets: u64 = 0
+    tx_bytes: u64 = 0
+    rx_packets: u64 = 0
+    rx_bytes: u64 = 0
+}
+
+fn UdpAddress.on_link(a: UdpAddress) -> bool {
+    if a.ipv4() { a.low == (UDP_MAPPED | GUEST_IP.to_u64()) }
+    else { a.high == LINK_PREFIX && a.low == 2 }
+}
+
+fn udp_link_address(v4: bool, port: u16) -> UdpAddress {
+    if v4 { UdpAddress { port, low: UDP_MAPPED | GUEST_IP.to_u64() } }
+    else { UdpAddress { port, high: LINK_PREFIX, low: 2 } }
+}
+
+fn UdpAddress.outbound(a: UdpAddress) -> bool {
+    !a.loopback() && !a.on_link() && !a.multicast() && !a.broadcast()
+}
+
+// Host-sourced destinations prohibited by local routes must also be
+// excluded from the private datagram channel, including mapped IPv4.
+fn UdpLink.allowed(link: UdpLink, dst: UdpAddress) -> bool {
+    if !dst.outbound() { return true }
+    if link.fd < 0 || dst.prohibited() { return false }
+    if link.reserved.is_empty() { return true }
+    let key = if dst.ipv4() { "${dst.low & 0xffffffff}" } else { "${dst.high}:${dst.low}" }
+    !link.reserved.contains(key)
+}
+
+fn UdpLink.send_packet(mut link: UdpLink, cookie: u64, packet: UdpPacket) needs { Linux } fails { std.os.Errno } {
+    if link.failed || link.fd < 0 { fail std.os.Errno { code: 100 } }
+    if !link.allowed(packet.dst) { fail std.os.Errno { code: 13 } }
+    // An explicitly selected loopback source cannot become the
+    // non-loopback source installed by the external worker.
+    if !packet.src.on_link() { fail std.os.Errno { code: 101 } }
+    let msg = UdpEnvelope { cookie, local: packet.src.port, remote: packet.dst }
+    let data = msg.encode(packet.payload)
+    let n = try { Linux.send(link.fd, data, 0x4040)? } catch {
+        std.os.Errno { code: 11 } => return,
+        _ => ?,
+    }
+    if n != data.len().to_i64() { fail std.os.Errno { code: 5 } }
+    link.tx_packets = link.tx_packets + 1
+    link.tx_bytes = link.tx_bytes + packet.payload.len() + (if packet.dst.ipv4() { 28 } else { 48 })
+}
+
+fn UdpLink.release(link: UdpLink, cookie: u64) needs { Linux } {
+    if link.fd < 0 || link.failed { return }
+    let data = std.bytes.Bytes.new()
+    data.push_u64_le(cookie)
+    let _ = Linux.send(link.fd, data, 0x4040) ?? -1
+}
+
+fn UdpLink.active(link: UdpLink) -> bool { link.fd >= 0 && !link.failed }
+
+// Keep transport workers out of the guest file table. The supervisor
+// receives only fixed-size metadata and a complete datagram, never rights.
+fn UdpDomain.receive_link(mut d: UdpDomain) needs { Linux } {
+    for _ in 0..8 {
+        let n = try { Linux.recv(d.link.fd, mut d.link.buf.slice_mut(0, UDP_RELAY_MAX), 0x60)?.to_u64() } catch {
+            std.os.Errno { code: 11 } | std.os.Errno { code: 4 } => return,
+            std.os.Errno { .. } => { d.link.failed = true; return },
+        }
+        if n == 0 { d.link.failed = true; return }
+        if n > UDP_RELAY_MAX { continue }
+        let msg = udp_envelope(d.link.buf.view_range(0, n)) ?? { continue }
+        let i = d.index(msg.cookie) ?? { continue }
+        let local = udp_link_address(msg.remote.ipv4(), msg.local)
+        if !d.endpoints[i].matches(msg.remote, local) || !d.link.allowed(msg.remote) { continue }
+        let payload = std.bytes.Bytes.with_capacity(n - UDP_RELAY_HEADER)
+        payload.push_bytes(d.link.buf.view_range(UDP_RELAY_HEADER, n))
+        let packet = UdpPacket { src: msg.remote, dst: local, hops: 64, class: 0, payload }
+        d.link.rx_packets = d.link.rx_packets + 1
+        d.link.rx_bytes = d.link.rx_bytes + packet.payload.len() + (if local.ipv4() { 28 } else { 48 })
+        if msg.error == 0 { d.endpoints[i].enqueue(move packet, false) }
+        else {
+            packet.dst = msg.remote
+            packet.src = local
+            packet.error = msg.error
+            d.endpoints[i].refused(move packet)
+        }
+    }
+}
+
+fn configure_udp_nic(mut d: RouteDomain, net: Vec<Broker>, mode: LinkChecksums)
+    needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
+    ensure(net.len() == 1, "expected one private datagram link")?
+    let pair = socket_pair()?
+    errdefer close(pair.0)
+    defer close(pair.1)
+    let _ = d.hidden.insert(stat_words(pair.0)?[1])
+    let _ = d.hidden.insert(stat_words(pair.1)?[1])
+    configure_link("/dev/net/tun", net, mode, pair.1)?
+    d.udp.link.fd = pair.0
+    d.udp.link.buf = std.bytes.Bytes.zeroed(UDP_RELAY_MAX)
+}
+
+test "virtual datagram routes exclude launcher addresses and metadata" {
+    let link = UdpLink { fd: 4 }
+    let dest = UdpAddress { low: UDP_MAPPED | 0x08080808, port: 53 }
+    let _ = link.reserved.insert("134744072")
+    assert !link.allowed(dest)
+    assert link.allowed(udp_link_address(true, 53))
+    assert !link.allowed(UdpAddress { low: UDP_MAPPED | 0xa9fea9fe, port: 80 })
+}

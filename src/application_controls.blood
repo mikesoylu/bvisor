@@ -1,0 +1,162 @@
+namespace bvisor
+
+// Intercept individual prctl options. Restore the syscall number for
+// the existing setup, capability and setter policy on a miss.
+priv fn application_control_filter(mut b: std.bytes.Bytes, docker: bool) {
+    let block = std.bytes.Bytes.new()
+    insn(mut block, 0x20, 0, 0, 16)
+    // KEEP_CAPS is always off. Reasserting no_new_privs is a scalar
+    // no-op. Neither needs to stop the thread or enter the listener.
+    rule(mut block, 7, 0x50000)
+    let locked = std.bytes.Bytes.new()
+    for offset in [24u32, 28, 32, 36, 40, 44, 48, 52] {
+        insn(mut locked, 0x20, 0, 0, offset)
+        insn(mut locked, 0x15, 1, 0, if offset == 24 { 1u32 } else { 0u32 })
+        ret(mut locked, 0x50016)
+    }
+    ret(mut locked, 0x50000)
+    guarded(mut block, 38, locked)
+    for option in [2u32, 16, 21, 27, 37, 39, 40, 42] {
+        if docker && (option == 2 || option == 27) { continue }
+        rule(mut block, option, TRACE_SCALAR | 157)
+    }
+    insn(mut block, 0x20, 0, 0, 0)
+    guarded(mut b, 157, block)
+}
+
+// A parent-death signal is thread-local and cleared at fork and on
+// credential changes. Only reuse a pinned observation of an ordinary
+// fixed-ID child in this lifetime. An exec by a sibling can replace
+// the leader's state, so an exec invalidates that proof of birth.
+// The subreaper flag, in contrast, is shared by the whole group.
+priv fn child_setting(table: TaskIdentities, k: Kernel, r: Request, reaper: bool) -> Option<u32> needs { Linux } {
+    if k.process_log.incomplete || k.process_log.owners.is_empty() { return .None }
+    let tid = r.tid.to_i32()
+    if !reaper {
+        if k.docker { return .None }
+        let birth = table.births.lookup(tid) ?? { return .None }
+        if birth.creator == 0 { return .None }
+    }
+    let pid = if reaper { request_group(r) } else { tid }
+    for owner in k.process_log.owners {
+        if owner.pid != pid || readable(owner.pin, 0) || (host_pidfd(owner.pin) ?? 0) != pid { continue }
+        if reaper && owner.controls.subreaper { return .Some(1) }
+        if !reaper && owner.controls.parent_signal != 0 { return .Some(owner.controls.parent_signal) }
+    }
+    .None
+}
+
+// Every application starts with a seccomp filter, no_new_privs and
+// KEEP_CAPS off. The filter denies changing the locked securebits and
+// transparent huge page policy. Docker can select different securebits.
+priv fn application_control(table: TaskIdentities, k: Kernel, r: Request) -> Option<u64>
+    needs { Linux } fails { std.os.Errno } {
+    let option = (r.a & 0xffffffff).to_u32()
+    match option {
+        2 | 37 => {
+            let value = child_setting(table, k, r, option == 37) ?? { return .None }
+            let result = std.bytes.Bytes.new()
+            result.push_u32_le(value)
+            stopped_output(r.tid.to_i32(), r.b, result)?
+            .Some(0)
+        },
+        16 => {
+            // comm can contain arbitrary bytes including newlines.
+            let name = task_name(r.tid.to_i32()) ?? { return .None }
+            let result = std.bytes.Bytes.zeroed(16)
+            for i in 0..name.len() { result.set(i, name[i]) }
+            stopped_output(r.tid.to_i32(), r.b, result)?
+            .Some(0)
+        },
+        21 => .Some(2),
+        27 => if k.docker { .None } else { .Some(3) },
+        40 => {
+            let address = table.clear_tid.lookup(r.tid.to_i32()) ?? { return .None }
+            let result = std.bytes.Bytes.new()
+            result.push_u64_le(address)
+            stopped_output(r.tid.to_i32(), r.b, result)?
+            .Some(0)
+        },
+        39 | 42 => {
+            if (r.b | r.c | r.d | r.e) != 0 { fail std.os.Errno { code: 22 } }
+            .Some(if option == 39 { 1u64 } else { k.thp_disable.to_u64() })
+        },
+        _ => fail std.os.Errno { code: 1 },
+    }
+}
+
+// Resolve only the immutable target in the caller's namespace. The
+// supervisor never passes a guest PID or guest pointer to prlimit64.
+// A peer query remains in the caller for its UID, GID and LSM checks.
+priv fn application_limit(table: TaskIdentities, r: Request) -> bool needs { Linux } fails { std.os.Errno } {
+    let tid = r.tid.to_i32()
+    let extended = r.nr == 302
+    let id = (if extended { r.b } else { r.a }) & 0xffffffff
+    let change = r.nr == 160 || (extended && r.c != 0)
+    let target = (r.a & 0xffffffff).to_u32()
+    if extended && target != 0 {
+        let ids = table.members.lookup(tid) ?? task_numbers(tid)?
+        if r.a != ids.pid.to_u64() && r.a != ids.tid.to_u64() {
+            if change { fail std.os.Errno { code: 1 } }
+            let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0)?
+            defer close(ns)
+            let _ = task_target(ns, target)?
+            return false
+        }
+    }
+    if change {
+        let data = stopped_bytes(tid, if extended { r.c } else { r.b }, 16) ?? { fail std.os.Errno { code: 14 } }
+        let hard = std.bytes.load_u64_le(data, 8)
+        if id >= LIMIT_COUNT || std.bytes.load_u64_le(data, 0) > hard { fail std.os.Errno { code: 22 } }
+        let old = task_limit(tid, id) ?? { return false }
+        if hard > old.hard { fail std.os.Errno { code: 1 } }
+        // Keep atomic fetch-and-update, CPU timers and hard ceilings
+        // under the caller's credentials. Linux checks the exact pair
+        // again even if a sibling changed the buffer or the limits.
+        return false
+    }
+    if id >= LIMIT_COUNT { fail std.os.Errno { code: 22 } }
+    if extended && r.d == 0 { return true }
+    // The supervisor lacks CAP_SYS_RESOURCE. A Docker credential
+    // transition can therefore require a self query in the caller.
+    let value = task_limit(tid, id) ?? { return false }
+    let limits = std.bytes.Bytes.new()
+    limits.push_u64_le(value.soft)
+    limits.push_u64_le(value.hard)
+    stopped_output(tid, if extended { r.d } else { r.b }, limits)?
+    true
+}
+
+test "application prctl queries preserve setter and privilege restrictions" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(0, 157)
+    data.put_u32_le(4, 0xc000003e)
+    for docker in [false, true] {
+        let policy = workload_filter(FilterConfig { backend: .Systrap, docker })
+        data.put_u32_le(16, 7)
+        assert evaluate(policy, data)? == 0x50000
+        data.put_u32_le(16, 38)
+        assert evaluate(policy, data)? == 0x50016
+        data.put_u32_le(24, 1)
+        assert evaluate(policy, data)? == 0x50000
+        for offset in [28u64, 32, 36, 40, 44, 48, 52] {
+            data.put_u32_le(offset, 1)
+            assert evaluate(policy, data)? == 0x50016
+            data.put_u32_le(offset, 0)
+        }
+        data.put_u32_le(24, 0)
+        for option in [2u32, 16, 21, 27, 37, 39, 40, 42] {
+            data.put_u32_le(16, option)
+            let native = docker && (option == 2 || option == 27)
+            assert evaluate(policy, data)? == (if native { ALLOW } else { TRACE_SCALAR | 157 })
+        }
+        for option in [1u32, 23, 36, 47, SET_VMA] {
+            data.put_u32_le(16, option)
+            assert evaluate(policy, data)? == NOTIFY
+        }
+        for option in [4u32, 8, 22, 28, 35, 41] {
+            data.put_u32_le(16, option)
+            assert evaluate(policy, data)? == EPERM
+        }
+    }
+}

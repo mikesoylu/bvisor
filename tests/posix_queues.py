@@ -29,7 +29,6 @@ replacement = lib.mq_open(name, create, 0o666, Attr(0, 1, 128))
 os.umask(mask)
 assert replacement >= 0 and stat.S_IMODE(os.fstat(replacement).st_mode) == 0o666
 assert lib.mq_unlink(name) == 0
-os.close(replacement)
 buf = c.create_string_buffer(128)
 priority = c.c_uint()
 
@@ -57,6 +56,13 @@ def send(value):
     assert lib.mq_send(alias, value, len(value), 11) == 0, c.get_errno()
 
 
+def send_and_exit():
+    # The replacement has the original name but a different queue ID.
+    # The parent's waiting receive can only match the original object.
+    assert lib.mq_send(replacement, b"other", 5, 13) == 0
+    send(b"first")
+
+
 try:
     original = Attr()
     assert lib.mq_setattr(alias, Attr(os.O_NONBLOCK), original) == 0
@@ -74,9 +80,14 @@ try:
 
     # The receive and then the send must each sleep while another task
     # continues to use the queue through the same open description.
-    child = delayed(lambda: send(b"first"))
-    receive(b"first", 11)
-    assert os.waitpid(child, 0) == (child, 0)
+    for _ in range(3):
+        # Exit immediately after delivery. SIGCHLD may arrive while the
+        # supervisor is still returning from the child's mq_send.
+        child = delayed(send_and_exit)
+        receive(b"first", 11)
+        assert os.waitpid(child, 0) == (child, 0)
+        assert lib.mq_receive(replacement, buf, 128, c.byref(priority)) == 5
+        assert buf.raw[:5] == b"other" and priority.value == 13
     send(b"second")
     child = delayed(lambda: receive(b"second", 11))
     send(b"")
@@ -101,6 +112,6 @@ try:
     send(b"uninterrupted")
     receive(b"uninterrupted", 11)
 finally:
-    for fd in (alias, other, queue):
+    for fd in (alias, other, queue, replacement):
         os.close(fd)
 print("POSIX queues passed")

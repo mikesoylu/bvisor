@@ -24,6 +24,8 @@ struct Flow {
     key: Tuple
     fd: i32
     seen: u64
+    udp_cookie: u64 = 0
+    udp_sent: bool = false
     connecting: bool = false
     tx: u64 = 0
     rx: u64 = 0
@@ -364,7 +366,7 @@ fn handle_packet(mut flows: Vec<Flow>, mut tun: Tunnel, mut frame: std.bytes.Byt
         return
     }
     let i = 0u64
-    while i < flows.len() && !flows[i].matches(s.key) { i = i + 1 }
+    while i < flows.len() && (flows[i].udp_cookie != 0 || !flows[i].matches(s.key)) { i = i + 1 }
     if i == flows.len() {
         if s.key.protocol == 6 && (s.flags & (SYN | ACK | RST | FIN)) != SYN { return }
         let addr = upstream_address(s.key, policy)
@@ -485,7 +487,11 @@ priv fn from_guest(mut flows: Vec<Flow>, mut tun: Tunnel, mut frame: std.bytes.B
 fn transport(control: i32, policy: RelayPolicy, qdisc: QueueDiscipline, capture: i32, binary: bool) needs { Linux, std.sys.Clock }
     fails { std.os.Errno, std.Malformed } {
     let msg = receive_fds(control, 16)?
-    if msg.fds.len() != 1 || msg.body != "link" { return }
+    let relay = if msg.fds.len() == 2 && msg.body == "udp-link" && capture < 0 && qdisc.rate == 0 &&
+        !policy.bridged && policy.checksums.size() == 0 && !policy.gro { msg.fds[1] }
+        else if msg.fds.len() == 1 && msg.body == "link" { -1 }
+        else { return }
+    let data = std.bytes.Bytes.zeroed(if relay >= 0 { UDP_RELAY_MAX } else { 0 })
     let tun = Tunnel { fd: msg.fds[0], checksums: policy.checksums, capture, binary }
     // PCAP and packet logging observe fully checksummed packets. Keep
     // framing enabled on an RX-only link even while calculating sums.
@@ -520,6 +526,8 @@ fn transport(control: i32, policy: RelayPolicy, qdisc: QueueDiscipline, capture:
             deadline = std.num.min(deadline, f.deadline())
         }
         for q in fragments { deadline = std.num.min(deadline, q.created + FRAGMENT_LIFETIME) }
+        let datagrams = poll.len()
+        if relay >= 0 { poll.push(watch(relay)) }
         let count = poll.len()
         if delayed {
             wait_packet(mut poll, std.num.min(deadline, bucket.due), std.sys.Clock.now())?
@@ -529,10 +537,13 @@ fn transport(control: i32, policy: RelayPolicy, qdisc: QueueDiscipline, capture:
             let _ = Linux.poll(mut poll, count, timeout)?
         }
         if ready(poll[0]) {
-            paused = relay_change(control, tun, mut buf, mut flows, mut fragments, mut bucket, true)? ?? { return }
+            let empty = udp_relay_discard(relay, mut data, 1024)?
+            paused = relay_change(control, tun, mut buf, mut flows, mut fragments, mut bucket, empty)? ?? { return }
             continue
         }
+        let queued = relay >= 0 && ready(poll[datagrams])
         if paused {
+            if queued { let _ = udp_relay_discard(relay, mut data, 16)? }
             if ready(poll[1]) { let _ = discard_link(tun.fd, mut buf, 16)? }
             continue
         }
@@ -546,7 +557,8 @@ fn transport(control: i32, policy: RelayPolicy, qdisc: QueueDiscipline, capture:
                 if !flows[i].upload.is_empty() && (events & 0x3c) != 0 { flush_stream(mut flows[i], mut tun, now) }
                 if !flows[i].done && (flows[i].connecting || flows[i].key.protocol == 17 ||
                     ((events & 0x39) != 0 && flows[i].allowance() > 0)) {
-                    handle_remote(mut flows[i], mut tun, mut buf, now, mut budget)
+                    if flows[i].udp_cookie != 0 { udp_relay_reply(relay, mut flows[i], mut data, now, mut budget) }
+                    else { handle_remote(mut flows[i], mut tun, mut buf, now, mut budget) }
                 }
             }
             if !flows[i].done { expire(mut flows[i], mut tun, now) }
@@ -555,6 +567,7 @@ fn transport(control: i32, policy: RelayPolicy, qdisc: QueueDiscipline, capture:
                 close(old.fd)
             }
         }
+        if queued { udp_relay_requests(relay, mut flows, mut data, policy, now, mut budget)? }
         if delayed && now >= bucket.due {
             let size = bucket.packet.len()
             if bucket.claim(policy.credit_page, size, now)? {

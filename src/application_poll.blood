@@ -1,0 +1,96 @@
+namespace bvisor
+
+// Backing objects preserve readiness, descriptor passing, and lifetime
+// across fork and exec. Only the new open description crosses into the
+// application. No guest pointer is passed through to a host operation.
+fn application_poll_file(docker: bool, r: Request) needs { Linux } fails { std.os.Errno } {
+    let flags = match r.nr {
+        283 | 290 => (r.b & 0xffffffff).to_u32(),
+        291 | 294 => (r.a & 0xffffffff).to_u32(),
+        _ => 0u32,
+    }
+    let allowed = match r.nr {
+        290 => 0x80801u32, // semaphore, nonblocking, close-on-exec
+        291 => 0x80000u32,
+        _ => 0x80800u32,
+    }
+    if (flags & allowed) != flags { fail std.os.Errno { code: 22 } }
+    let argument = (r.a & 0xffffffff).to_u32()
+    let local = flags.to_i32() | CLOEXEC
+    let fd = match r.nr {
+        284 | 290 => Linux.event(argument, local)?,
+        283 => {
+            if argument == 8 || argument == 9 { fail std.os.Errno { code: 1 } }
+            if argument != 0 && argument != 1 && argument != 7 { fail std.os.Errno { code: 22 } }
+            Linux.timer_new(argument.to_i32(), local)?
+        },
+        213 | 291 => {
+            if r.nr == 213 && (argument == 0 || argument > 0x7fffffff) { fail std.os.Errno { code: 22 } }
+            Linux.epoll_new(local)?
+        },
+        253 | 294 => {
+            // inotify charges the creator's user and namespace. Docker
+            // tasks can change their IDs, including between two opens.
+            if docker { r.direct(); return }
+            Linux.inotify_new(294, local.to_i64())?.to_i32()
+        },
+        _ => fail std.os.Errno { code: 38 },
+    }
+    defer close(fd)
+    r.install_file(fd, flags)?
+}
+
+// Timers are shared across aliases. Only absolute expiry is expressed
+// in the caller's time namespace. Keep disarm (zero) distinct from an
+// already-expired nonzero deadline that translates to host time zero.
+priv fn timer_deadline(offsets: RingOffsets, clock: u32, secs: u64, nanos: u64) -> (u64, u64) {
+    if clock == 0 || (secs == 0 && nanos == 0) { return (secs, nanos) }
+    let ns = timer_ns(secs, nanos) ?? RING_MAX_NS
+    let host = std.num.max(1u64, offsets.host(clock, ns))
+    (host / 1000000000, host % 1000000000)
+}
+
+fn application_timer(offsets: RingOffsets, r: Request, tasks: Vec<Task>, mut window: InitMemory)
+    needs { Linux } fails { std.os.Errno } {
+    let spec: [u64; 4] = [0, 0, 0, 0]
+    let setting = r.nr == 286
+    let flags = r.b & 0xffffffff
+    if setting {
+        if flags > 3 { fail std.os.Errno { code: 22 } }
+        let data = r.input(r.c, 32)?
+        for i in 0..4 { spec[i] = std.bytes.load_u64_le(data, 8 * i) }
+        for i in [0u64, 2] {
+            if spec[i] > RING_MAX_NS || spec[i + 1] >= 1000000000 { fail std.os.Errno { code: 22 } }
+        }
+    }
+    let fd = application_file(tasks, r)?
+    defer close(fd)
+    let prev: [u64; 4] = [0, 0, 0, 0]
+    if setting {
+        if (flags & 1) != 0 {
+            let id = descriptor_info(proc_text("/proc/self/fdinfo/$fd"), "clockid:") ?? { fail std.os.Errno { code: 22 } }
+            let clock = match id {
+                "0" => 0u32, "1" => 1u32, "7" => 7u32,
+                "8" | "9" => fail std.os.Errno { code: 1 },
+                _ => fail std.os.Errno { code: 22 },
+            }
+            let host = timer_deadline(offsets, clock, spec[2], spec[3])
+            spec[2] = host.0
+            spec[3] = host.1
+        }
+        if !r.valid() { return }
+        let _ = Linux.timer_swap(fd, flags.to_i32(), spec, mut prev)?
+        if r.d == 0 { r.respond(0, 0); return }
+    } else { let _ = Linux.timer_get(fd, mut prev)? }
+    let result = std.bytes.Bytes.with_capacity(32)
+    for value in prev { result.push_u64_le(value) }
+    r.respond(0, window.output(tasks, r, if setting { r.d } else { r.b }, result))
+}
+
+test "absolute timerfd translation preserves expiry, disarm and interval" {
+    let offsets = RingOffsets { mono: TimeOffset { secs: 5, nanosecs: 1 }, boot: TimeOffset { secs: -2 } }
+    assert timer_deadline(offsets, 1, 0, 0) == (0u64, 0u64)
+    assert timer_deadline(offsets, 1, 3, 0) == (0u64, 1u64)
+    assert timer_deadline(offsets, 7, 0, 1) == (2u64, 1u64)
+    assert timer_deadline(offsets, 0, 12, 40) == (12u64, 40u64)
+}

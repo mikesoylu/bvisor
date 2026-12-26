@@ -7,9 +7,10 @@ import tempfile
 
 
 GUEST = r"""
-import ctypes as c, errno, fcntl, mmap, os, select, signal as s, sys, threading
+import ctypes as c, errno, fcntl, mmap, os, resource, select, signal as s, sys, threading, time
 
 lib = c.CDLL(None, use_errno=True)
+lib.syscall.restype = c.c_long
 def error(expected, *args):
     result = lib.syscall(*args)
     assert result == -1 and c.get_errno() == expected, (args, result, c.get_errno())
@@ -76,6 +77,231 @@ copied = c.create_string_buffer(65537)
 assert lib.syscall(310, 1, iov(c.addressof(copied), 65537), 1, iov(c.addressof(big), 65537), 1, no_flags) == 65537
 assert copied.raw == big.value
 
+# Thread names are fixed-size byte arrays. Group controls are shared
+# by workers, while parent-death signals are local to one thread.
+for option, expected in ((7, 0), (21, 2), (27, 3), (39, 1)):
+    assert lib.prctl(option, 0, 0, 0, 0) == expected
+assert lib.prctl(38, 1, 0, 0, 0) == 0
+assert lib.prctl(42, 0, 0, 0, 0) in (0, 1, 3)
+for option in (38, 39, 42):
+    error(errno.EINVAL, 157, option, 0, 0, 0, 1)
+error(errno.EINVAL, 157, 38, 0, 0, 0, 0)
+for option in (2, 16, 37):
+    error(errno.EFAULT, 157, option, 1, 0, 0, 0)
+name = c.create_string_buffer(16)
+assert lib.prctl(16, name, 0, 0, 0) == 0
+original_name = name.value
+for data in (b'1234567890123456', b'x\n\xff\n', b'', original_name):
+    assert lib.prctl(15, data, 0, 0, 0) == 0
+    assert lib.prctl(16, name, 0, 0, 0) == 0
+    assert name.raw == data[:15].ljust(16, b'\0'), name.raw
+
+def control(option):
+    value = c.c_int(-1)
+    assert lib.prctl(option, c.byref(value), 0, 0, 0) == 0
+    return value.value
+
+assert control(2) == s.SIGKILL and control(37) == 0
+assert lib.prctl(36, 2, 0, 0, 0) == 0 and control(37) == 1
+child = os.fork()
+if not child:
+    assert control(2) == control(37) == 0
+    assert lib.prctl(1, s.SIGUSR1, 0, 0, 0) == 0
+    assert lib.prctl(36, 1, 0, 0, 0) == 0
+    states = []
+    def inspect_worker():
+        states.append((control(2), control(37)))
+        assert lib.prctl(1, s.SIGUSR2, 0, 0, 0) == 0
+        states.append((control(2), control(37)))
+    thread = threading.Thread(target=inspect_worker)
+    thread.start()
+    thread.join()
+    assert states == [(0, 1), (s.SIGUSR2, 1)], states
+    assert control(2) == s.SIGUSR1 and control(37) == 1
+    os._exit(0)
+assert os.waitpid(child, 0) == (child, 0)
+assert lib.prctl(36, 0, 0, 0, 0) == 0 and control(37) == 0
+
+# Both legacy limit calls and prlimit64 see the same process state.
+for kind in range(16):
+    old = iov(0, 0)
+    assert lib.syscall(97, kind, old) == 0
+    assert tuple(old) == tuple(c.c_ulong(n).value for n in resource.getrlimit(kind))
+    explicit = iov(0, 0)
+    assert lib.syscall(302, 1, kind, 0, explicit) == 0
+    assert explicit[:] == old[:]
+    assert lib.syscall(302, 0, kind, 0, 0) == 0
+kind = resource.RLIMIT_NOFILE
+error(errno.EINVAL, 97, 16, old)
+error(errno.EINVAL, 160, kind, iov(2, 1))
+error(errno.EINVAL, 302, 0, kind, iov(2, 1), 0)
+error(errno.EFAULT, 97, kind, 0)
+error(errno.EFAULT, 160, kind, 0)
+error(errno.EFAULT, 302, 1, kind, 0, 1)
+error(errno.ESRCH, 302, 0x7fffffff, kind, 0, old)
+limits = resource.getrlimit(kind)
+child = os.fork()
+if not child:
+    pair = iov(*limits)
+    assert lib.syscall(302, 0, kind, pair, pair) == 0
+    assert tuple(pair) == limits
+    target = min(limits[0], 64)
+    assert lib.syscall(160, kind, iov(target, target)) == 0
+    assert resource.getrlimit(kind) == (target, target)
+    if target < limits[1]:
+        error(errno.EPERM, 160, kind, pair)
+        error(errno.EPERM, 302, os.getpid(), kind, pair, 0)
+    os._exit(0)
+assert os.waitpid(child, 0) == (child, 0)
+assert resource.getrlimit(kind) == limits
+
+# Process elapsed time uses the sandbox boot clock. CPU counters
+# include completed work in other threads and reaped children.
+def uptime():
+    with open('/proc/uptime') as source:
+        return float(source.read().split()[0])
+def ticks():
+    with open('/proc/self/stat') as source:
+        return tuple(map(int, source.read().rsplit(') ', 1)[1].split()[11:15]))
+def burn():
+    end = time.process_time() + .035
+    while time.process_time() < end:
+        pass
+
+error(errno.EFAULT, 100, 1)
+before = uptime()
+start = os.times()
+assert before <= start.elapsed <= uptime(), start
+child = os.fork()
+if not child:
+    burn()
+    os._exit(0)
+assert os.waitpid(child, 0) == (child, 0)
+thread = threading.Thread(target=burn)
+thread.start()
+thread.join()
+fields = iov(0, 0, 0, 0)
+before = ticks()
+elapsed = lib.syscall(100, fields)
+assert elapsed >= 0 and elapsed <= lib.syscall(100, 0)
+assert all(a <= b <= d for a, b, d in zip(before, fields, ticks()))
+current = os.times()
+assert current.children_user + current.children_system > start.children_user + start.children_system
+assert current.user + current.system > start.user + start.system
+
+# Ordinary scheduling has only priority zero. FIFO and RR expose
+# their priority bounds without granting real-time permissions.
+for policy in (os.SCHED_OTHER, os.SCHED_BATCH, os.SCHED_IDLE, 6, 7):
+    assert os.sched_get_priority_min(policy) == os.sched_get_priority_max(policy) == 0
+for policy in (os.SCHED_FIFO, os.SCHED_RR):
+    assert os.sched_get_priority_min(policy) == 1
+    assert os.sched_get_priority_max(policy) == 99
+for nr in (146, 147):
+    for policy in (-1, 4, 8, 0x40000000):
+        error(errno.EINVAL, nr, policy)
+for pid in (0, 1):
+    assert os.sched_getparam(pid).sched_priority == 0
+    assert os.sched_getscheduler(pid) == os.sched_getscheduler(0)
+    assert os.getpriority(os.PRIO_PROCESS, pid) == os.getpriority(os.PRIO_PROCESS, 0)
+error(errno.EINVAL, 143, 1, 0)
+error(errno.EINVAL, 143, -1, 1)
+error(errno.EFAULT, 143, 0, 1)
+error(errno.ESRCH, 143, 0x7fffffff, 1)
+error(errno.EINVAL, 252, 0, 0)
+error(errno.EINVAL, 252, 4, 0)
+error(errno.ESRCH, 252, 1, 0x7fffffff)
+io = lib.syscall(252, 1, 0)
+assert io >= 0 and io == lib.syscall(252, 1, 1)
+assert lib.syscall(252, 2, 0) >= 0 and lib.syscall(252, 3, 0) >= 0
+
+# An explicit process ID selects the leader's CPU mask, even from
+# another thread with different affinity.
+cpus = os.sched_getaffinity(0)
+assert cpus == os.sched_getaffinity(1)
+error(errno.EINVAL, 204, 0, 0, 1)
+error(errno.EINVAL, 204, 1, 13, 1)
+error(errno.EFAULT, 204, 1, 4096, 1)
+error(errno.EPERM, 203, 0x7fffffff, 8, 1)
+observed = []
+def pinned():
+    tid = threading.get_native_id()
+    os.sched_setaffinity(tid, {min(cpus)})
+    assert all(os.sched_getparam(pid).sched_priority == 0 for pid in (0, tid, 1))
+    assert lib.syscall(251, 1, 0, 0x4007) == 0
+    assert lib.syscall(252, 1, 0) == lib.syscall(252, 1, tid) == 0x4007
+    assert lib.syscall(252, 1, 1) == io
+    observed.extend((os.sched_getaffinity(0), os.sched_getaffinity(tid), os.sched_getaffinity(1)))
+thread = threading.Thread(target=pinned)
+thread.start()
+thread.join()
+assert observed == [{min(cpus)}, {min(cpus)}, cpus], observed
+assert os.sched_getaffinity(0) == cpus
+
+# FS and GS getters read the stopped thread's segment bases. In
+# particular the worker's TLS base must differ from its parent's.
+def segments():
+    base = c.c_ulong()
+    result = []
+    for op in (0x1003, 0x1004):
+        error(errno.EFAULT, 158, op, 1)
+        assert lib.syscall(158, op, c.byref(base)) == 0
+        result.append(base.value)
+    return tuple(result)
+
+leader_segments = segments()
+assert leader_segments[0] and segments() == leader_segments
+worker_segments = []
+thread = threading.Thread(target=lambda: worker_segments.append(segments()))
+thread.start()
+thread.join()
+assert worker_segments[0][0] and worker_segments[0][0] != leader_segments[0]
+assert segments() == leader_segments
+error(errno.EPERM, 158, 0x1012, 1)
+
+# A robust list and clear_child_tid belong to one live thread.
+def registrations():
+    tid = threading.get_native_id()
+    head, size, clear = c.c_ulong(), c.c_ulong(), c.c_ulong()
+    assert lib.syscall(274, 0, c.byref(head), c.byref(size)) == 0
+    assert head.value and size.value == 24
+    assert lib.prctl(40, c.byref(clear), 0, 0, 0) == 0
+    assert clear.value and c.c_int.from_address(clear.value).value == tid
+    return head.value, clear.value
+
+head, clear = registrations()
+alternate = c.c_int(1)
+assert lib.syscall(218, c.byref(alternate)) == 1
+assert registrations() == (head, c.addressof(alternate))
+assert lib.syscall(218, c.c_ulong(clear)) == 1
+assert registrations() == (head, clear)
+one = c.c_ulong()
+error(errno.EFAULT, 157, 40, 1, 0, 0, 0)
+error(errno.EPERM, 274, 1, c.byref(one), c.byref(one))
+error(errno.EFAULT, 274, 0, 1, c.byref(one))
+assert one.value == 24
+error(errno.EFAULT, 274, 0, c.byref(one), 1)
+assert one.value == 24
+assert lib.syscall(274, 0, c.byref(one), c.byref(one)) == 0 and one.value == head
+for length in (0, 7, c.c_ulong(2**32 + 8)):
+    error(errno.EINVAL, 13, 1, 0, 0, length)
+    error(errno.EINVAL, 130, 0, length)
+for length in (0, 23, c.c_ulong(2**32 + 24)):
+    error(errno.EINVAL, 273, c.c_ulong(head), length)
+assert registrations() == (head, clear)
+
+# Only null, no-output queries can finish without reading mutable
+# handlers. SIGKILL and SIGSTOP always return a default disposition.
+for signo in (0, 65, -1):
+    error(errno.EINVAL, 13, signo, 0, 0, 8)
+for signo in (1, s.SIGKILL, s.SIGSTOP, 64):
+    assert lib.syscall(13, signo, 0, 0, 8) == 0
+for signo in (s.SIGKILL, s.SIGSTOP):
+    old = iov(1, 2, 3, 4)
+    assert lib.syscall(13, signo, 0, old, 8) == 0
+    assert list(old) == [0] * 4
+    error(errno.EINVAL, 13, signo, old, 0, 8)
+    error(errno.EFAULT, 13, signo, 0, 1, 8)
+
 # A mask change commits before oldset is written. The input may alias
 # the output, while SIGKILL and SIGSTOP always remain unblocked.
 def mask():
@@ -110,6 +336,16 @@ assert short.value == 0xffffffffffff0000 | bit
 assert s.sigpending() == {s.SIGUSR2}
 assert lib.syscall(128, c.byref(bits), 0, poll_time, 8) == s.SIGUSR2
 assert not s.sigpending()
+
+# A delivered signal interrupts the temporary suspend mask. Returning
+# from the handler must restore the blocked mask for this thread.
+received_signals = []
+previous = s.signal(s.SIGUSR2, lambda signo, frame: received_signals.append(signo))
+os.kill(1, s.SIGUSR2)
+error(errno.EINTR, 130, c.byref(c.c_ulong(0)), 8)
+assert received_signals == [s.SIGUSR2] and mask() == bit
+s.signal(s.SIGUSR2, previous)
+
 for nr in (282, 289):
     error(errno.EINVAL, nr, -1, c.byref(bits), 4, 0)
     error(errno.EFAULT, nr, -1, 1, 8, 0)
@@ -183,6 +419,19 @@ error(errno.EPERM, 297, child, child, signo, record)
 error(errno.EPERM, 424, fd, signo, record, 0)
 error(errno.EINVAL, 424, fd, s.SIGUSR2, record, 0)
 assert os.waitid(os.P_PID, child, os.WEXITED | os.WNOHANG) is None
+status = c.c_int(123)
+assert lib.syscall(61, child, c.byref(status), os.WNOHANG, 1) == 0 and status.value == 123
+for selector, target in ((os.P_PID, child), (os.P_PIDFD, fd)):
+    for observe in (0, os.WNOWAIT):
+        flags = os.WEXITED | os.WNOHANG | observe
+        blank = [0, 0, 0, 42, 0, 0, 0] + [42] * 25
+        info = (c.c_uint * 32)(*([42] * 32))
+        assert lib.syscall(247, selector, target, info, flags, 1) == 0
+        assert list(info) == blank
+        error(errno.EFAULT, 247, selector, target, 1, flags, 0)
+info = (c.c_uint * 32)(*([42] * 32))
+error(errno.EAGAIN, 247, os.P_PIDFD, fd, info, os.WEXITED, 0)
+assert list(info) == blank
 error(errno.EAGAIN, 247, os.P_PIDFD, fd, 0, os.WEXITED, 0)
 error(errno.ESRCH, 234, 1, child, 0)
 os.kill(child, signo)
@@ -238,6 +487,8 @@ def waiter():
     tid = threading.get_native_id()
     assert os.getpid() == 1 and os.getppid() == 0 and tid != 1
     assert lib.syscall(186) == tid
+    worker_head, worker_clear = registrations()
+    assert head != worker_head and clear != worker_clear
     ready.set()
     events.append(s.sigtimedwait({signo}, 2))
     received.set()

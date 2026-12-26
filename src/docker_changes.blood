@@ -1,0 +1,147 @@
+namespace bvisor
+
+// Reject malformed requests at the entry stop. Linux checks and
+// applies the live user buffers in the original thread, including its
+// LSM rules. Check the resulting authority again at syscall exit, before
+// returning to guest code. Never trust a pointer to describe the result.
+@derive(Copy)
+struct DockerAuthority {
+    effective: u64 = 0
+    permitted: u64 = 0
+    inheritable: u64 = 0
+    bound: u64 = 0
+}
+
+priv fn docker_authority(status: str) -> DockerAuthority fails { std.os.Errno } {
+    let now = DockerAuthority {
+        effective: system_capabilities(status, "CapEff:") ?? { fail std.os.Errno { code: 13 } },
+        permitted: system_capabilities(status, "CapPrm:") ?? { fail std.os.Errno { code: 13 } },
+        inheritable: system_capabilities(status, "CapInh:") ?? { fail std.os.Errno { code: 13 } },
+        bound: system_capabilities(status, "CapBnd:") ?? { fail std.os.Errno { code: 13 } },
+    }
+    if (now.bound & DOCKER_CAPS_MAX) != now.bound || (now.effective & now.permitted) != now.effective ||
+        ((now.permitted | now.inheritable) & ~now.bound) != 0 || (system_capabilities(status, "CapAmb:") ?? 1) != 0 {
+        fail std.os.Errno { code: 1 }
+    }
+    now
+}
+
+// CAP_SETPCAP is outside the Docker ceiling. A thread can retain
+// inheritable bits even after dropping them from its permitted set.
+priv fn DockerAuthority.admits(before: DockerAuthority, after: DockerAuthority) -> bool {
+    before.bound == after.bound && (after.effective & ~after.permitted) == 0 &&
+        (after.permitted & ~before.permitted) == 0 &&
+        (after.inheritable & ~(before.inheritable | (before.permitted & before.bound))) == 0
+}
+
+priv fn docker_cap_word(data: [u8], offset: u64) -> u64 {
+    let low = std.bytes.load_u32_le(data, offset).to_u64()
+    if data.len() == 12 { return low }
+    let high = std.bytes.load_u32_le(data, offset + 12).to_u64()
+    // Linux masks out undefined high capability bits in capset.
+    (low | (high << 32)) & ((1u64 << (LAST_CAPABILITY.to_u32() + 1)) - 1)
+}
+
+priv fn docker_capset(before: DockerAuthority, r: Request, status: str) needs { Linux } fails { std.os.Errno } {
+    let tid = r.tid.to_i32()
+    let magic = stopped_bytes(tid, r.a, 4) ?? { fail std.os.Errno { code: 14 } }
+    let size = match std.bytes.load_u32_le(magic, 0) {
+        0x19980330 => 12u64,
+        0x20071026 | 0x20080522 => 24u64,
+        _ => {
+            magic.put_u32_le(0, 0x20080522)
+            stopped_output(tid, r.a, magic)?
+            fail std.os.Errno { code: 22 }
+        },
+    }
+    let owner = stopped_bytes(tid, r.a + 4, 4) ?? { fail std.os.Errno { code: 14 } }
+    let pid = std.bytes.load_u32_le(owner, 0)
+    if pid != 0 {
+        let ids = caller_ids(status) ?? { fail std.os.Errno { code: 3 } }
+        if pid.to_u64() != ids.1 { fail std.os.Errno { code: 1 } }
+    }
+    let data = stopped_bytes(tid, r.b, size) ?? { fail std.os.Errno { code: 14 } }
+    let requested = DockerAuthority { effective: docker_cap_word(data, 0), permitted: docker_cap_word(data, 4),
+        inheritable: docker_cap_word(data, 8), bound: before.bound }
+    if !before.admits(requested) { fail std.os.Errno { code: 1 } }
+}
+
+priv fn docker_group_ids(count: u32, groups: [u8]) -> bool {
+    if count > 65536 || groups.len() != count.to_u64() * 4 { return false }
+    for i in 0..count.to_u64() {
+        if std.bytes.load_u32_le(groups, i * 4) >= DOCKER_ID_COUNT { return false }
+    }
+    true
+}
+
+fn docker_change_entry(r: Request) -> DockerAuthority needs { Linux } fails { std.os.Errno } {
+    let status = guest_credential_status(r.tid)
+    let before = docker_authority(status)?
+    if r.nr == 126 {
+        docker_capset(before, r, status)?
+        return before
+    }
+    if r.nr != 116 || (before.effective & 64) == 0 { fail std.os.Errno { code: 1 } }
+    let count = (r.a & 0xffffffff).to_u32()
+    if count > 65536 { fail std.os.Errno { code: 22 } }
+    if count != 0 {
+        let data = stopped_bytes(r.tid.to_i32(), r.b, count.to_u64() * 4) ?? { fail std.os.Errno { code: 14 } }
+        if !docker_group_ids(count, data) { fail std.os.Errno { code: 22 } }
+    }
+    before
+}
+
+fn docker_change_valid(tid: i32, call: PendingTranslation) -> bool needs { Linux } {
+    let status = guest_credential_status(tid.to_u32())
+    let after = docker_authority(status) ?? { return false }
+    if !call.authority.admits(after) { return false }
+    if std.bytes.load_u64_le(call.original, 120) == 126 { return true }
+    let groups = credential_groups(status) ?? { return false }
+    docker_group_ids(std.bytes.load_u32_le(call.original, 112), groups)
+}
+
+test "Docker capability changes cannot grow the permitted set or escape its bounding set" {
+    let status = "CapEff:\t40\nCapPrm:\tc0\nCapInh:\t1\nCapBnd:\tc1\nCapAmb:\t0\n"
+    let before = docker_authority(status)?
+    let next = DockerAuthority { effective: 128, permitted: 128, inheritable: 65, bound: 193 }
+    assert before.admits(next) && !next.admits(before)
+    next.permitted = 0
+    assert !before.admits(next)
+    next.effective = 0
+    assert before.admits(next)
+    next.inheritable = 2
+    assert !before.admits(next)
+    next.inheritable = 0
+    next.bound = 195
+    assert !before.admits(next)
+    assert (try docker_authority(status.replace("CapBnd:\tc1", "CapBnd:\t1c1"))).is_err()
+    assert (try docker_authority(status.replace("CapAmb:\t0", "CapAmb:\t1"))).is_err()
+    assert (try docker_authority(status.replace("CapEff:\t40", "CapEff:\t1"))).is_err()
+    let data = std.bytes.Bytes.zeroed(24)
+    data.put_u32_le(0, 0x80)
+    data.put_u32_le(12, 0xffffffff)
+    assert docker_cap_word(data.view_range(0, 12), 0) == 128
+    assert docker_cap_word(data, 0) == 0x1ff00000080
+}
+
+test "Docker group changes preserve duplicate mapped IDs and reject short records" {
+    let ids = std.bytes.Bytes.zeroed(12)
+    ids.put_u32_le(8, 65535)
+    assert docker_group_ids(3, ids)
+    assert !docker_group_ids(4, ids) && !docker_group_ids(2, ids)
+    ids.put_u32_le(0, DOCKER_ID_COUNT)
+    assert !docker_group_ids(3, ids)
+    assert docker_group_ids(0, b"")
+}
+
+test "Docker pointer credential changes require a tracing stop on every traced backend" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for backend in [TrapPlatform.Systrap, TrapPlatform.SystrapSlow, TrapPlatform.Ptrace] {
+        let filter = workload_filter(FilterConfig { backend, docker: true })
+        for nr in [116u32, 126] {
+            data.put_u32_le(0, nr)
+            assert evaluate(filter, data)? == (TRACE_SCALAR | nr)
+        }
+    }
+}

@@ -1,0 +1,99 @@
+namespace bvisor
+
+// Only FIFO and RR have a nonzero priority range. Zero answers and
+// invalid policy numbers need no supervisor stop.
+priv fn application_priority_filter(mut b: std.bytes.Bytes, nr: u32) {
+    let block = std.bytes.Bytes.new()
+    insn(mut block, 0x20, 0, 0, 16)
+    for policy in [0u32, 3, 5, 6, 7] { rule(mut block, policy, 0x50000) }
+    for policy in [1u32, 2] { rule(mut block, policy, TRACE_SCALAR | nr) }
+    ret(mut block, 0x50016)
+    guarded(mut b, nr, block)
+}
+
+// The selector zero always names this thread. A worker can explicitly
+// name its group leader, whose settings may differ. All other queries
+// stay with the sender to preserve peer credential and LSM checks.
+priv fn scheduling_owner(table: TaskIdentities, r: Request, selector: u64) -> Option<i32>
+    needs { Linux } fails { std.os.Errno } {
+    let tid = r.tid.to_i32()
+    let target = (selector & 0xffffffff).to_u32()
+    if target == 0 { return .Some(tid) }
+    let ids = table.members.lookup(tid) ?? task_numbers(tid)?
+    if target == ids.tid { return .Some(tid) }
+    if target != ids.pid { return .None }
+    let leader = request_group(r)
+    if leader <= 0 { fail std.os.Errno { code: 3 } }
+    .Some(leader)
+}
+
+// Virtual scheduling supports normal, batch and idle. A launch policy
+// can also supply a native real-time priority. Leave that read in the
+// caller unless a live virtual policy has superseded it.
+priv fn application_param(table: TaskIdentities, owners: Vec<ScheduleOwner>, r: Request) -> bool
+    needs { Linux } fails { std.os.Errno } {
+    if r.b == 0 || (r.a & 0x80000000) != 0 { fail std.os.Errno { code: 22 } }
+    let owner = scheduling_owner(table, r, r.a)? ?? { return false }
+    let i = schedule_index(owners, owner.to_u32())
+    if i == owners.len() || readable(owners[i].pin, 0) {
+        let policy = Linux.get_scheduler(145, owner.to_i64()) ?? { return false }
+        if !ordinary_policy(policy.to_u32() & 0xbfffffff) { return false }
+    }
+    stopped_output(r.tid.to_i32(), r.b, std.bytes.Bytes.zeroed(4))?
+    true
+}
+
+// Apply the quota view to both spellings of a task. Actual changes
+// are restricted to self and retain the caller's scheduler permissions.
+priv fn application_affinity(table: TaskIdentities, cpu: CpuView, r: Request) -> Option<u64>
+    needs { Linux } fails { std.os.Errno } {
+    let size = r.b & 0xffffffff
+    if r.nr == 204 && (size == 0 || (size & 7) != 0) { fail std.os.Errno { code: 22 } }
+    let target = scheduling_owner(table, r, r.a)?
+    if r.nr == 203 {
+        if target.is_none() || r.a > 0xffffffff { fail std.os.Errno { code: 1 } }
+        return .None
+    }
+    let owner = target ?? { return .None }
+    let mask = read_mask(owner)?
+    if size < mask.len() { fail std.os.Errno { code: 22 } }
+    if cpu.limit != 0 { let _ = limit_mask(mut mask, cpu.limit) }
+    stopped_output(r.tid.to_i32(), r.c, mask)?
+    .Some(mask.len())
+}
+
+// A process selector returns the raw priority of the named thread.
+// Group and user selectors compare effective priorities across tasks,
+// including the caller's nice level, under the caller's credentials.
+priv fn application_io_priority(table: TaskIdentities, r: Request) -> Option<u64>
+    needs { Linux } fails { std.os.Errno } {
+    let which = r.a & 0xffffffff
+    if which == 2 || which == 3 { return .None }
+    if which != 1 { fail std.os.Errno { code: 22 } }
+    let owner = scheduling_owner(table, r, r.b)? ?? { return .None }
+    let priority = Linux.task_priority(252, 1, owner.to_i64(), 0) ?? { return .None }
+    .Some(priority.to_u64())
+}
+
+test "application scheduler priority bounds use inline answers for ordinary policy" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for docker in [false, true] {
+        let filter = workload_filter(FilterConfig { backend: .Systrap, docker })
+        for nr in [146u32, 147] {
+            data.put_u32_le(0, nr)
+            for policy in [0u32, 3, 5, 6, 7] {
+                data.put_u32_le(16, policy)
+                assert evaluate(filter, data)? == 0x50000
+            }
+            for policy in [1u32, 2] {
+                data.put_u32_le(16, policy)
+                assert evaluate(filter, data)? == (TRACE_SCALAR | nr)
+            }
+            for policy in [4u32, 8, RESET_ON_FORK, 0xffffffff] {
+                data.put_u32_le(16, policy)
+                assert evaluate(filter, data)? == 0x50016
+            }
+        }
+    }
+}

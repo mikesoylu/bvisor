@@ -843,11 +843,14 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     defer stop_network(net)
     if o.host_network { kernel.network = net[0].channel }
     if !o.execution.ports.is_empty() { ports = bind_ports(o.execution.ports, 0, PodIPv6 {})? }
+    let udp_relay = sandbox_udp_relay(o) && sandbox.is_empty() && m.owner < 0 && resume.task.is_none() &&
+        config.hooks.prestart.is_empty() && config.hooks.createRuntime.is_empty()
     let binds = prepare_docker_binds(o, config, id)?
     errdefer close_all(binds)
     try {
         if m.owner < 0 {
             let host = if o.shim_docker || o.sandbox_network { host_addresses()? } else { HostAddresses {} }
+            if udp_relay { kernel.routes.udp.link.reserved = host.seen.clone() }
             isolate(c, o.shim_docker || o.system_guest, host)?
             if kernel.queues.shared && !c.linux.sysctl.is_empty() { configure_shared_ipc(c.linux.sysctl)? }
         } else { join_sandbox(m)? }
@@ -867,7 +870,8 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     let mode = o.checksums
     if capture.channel >= 0 || o.qdisc.rate != 0 { mode.gso = false }
     if o.sandbox_network && m.owner < 0 && !o.system_guest {
-        configure_nic("/dev/net/tun", net, mode)?
+        if udp_relay { configure_udp_nic(mut kernel.routes, net, mode)? }
+        else { configure_nic("/dev/net/tun", net, mode)? }
         if o.netgofer == "proxy-loopback" { route_loopback_aliases()? }
         for p in o.cni_ports {
             if !p.ipv6 { continue }
@@ -876,6 +880,8 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
             break
         }
     }
+    let udp_channel = kernel.routes.udp.link.fd
+    defer close(udp_channel)
     if o.netlink_route { kernel.routes.links = route_links(m.queues, m.vnet)? }
     kernel.routes.diagnostics = o.netlink_diag
     kernel.routes.uevent = o.netlink_uevent
@@ -928,6 +934,12 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     defer stop_broker(changes)
     kernel.vfs.worker = changes.channel
     if o.netlink_diag && changes.channel >= 0 { hide_channel(mut kernel.routes, changes.channel)? }
+    let docker_queues = false
+    let ipc_helper = if kernel.docker && !kernel.system_guest { start_docker_ipc(config.process, mut kernel.mq_label, mut docker_queues)? }
+        else { Broker { pid: -1, channel: -1 } }
+    defer stop_broker(ipc_helper)
+    if docker_queues { kernel.mq_worker = ipc_helper.channel }
+    if o.netlink_diag && ipc_helper.channel >= 0 { hide_channel(mut kernel.routes, ipc_helper.channel)? }
     if o.dcache is .Some(limit) { kernel.probes.limit = std.num.min(limit, 4096) }
     let sampler = start_sampler(o.sampling, mut kernel.routes)?
     close(o.sampling.fd)
@@ -970,7 +982,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         o.startup_trace.is_none() && c.linux.seccomp.is_none() && Linux.prctl(21, 0, 0, 0, 0)? == 0
     // A private loopback domain can own its datagram port table.
     // Shared networks and external relays need a common transport.
-    let virtual_udp = kernel.private_tcp_options && sandbox.is_empty() && !o.system_guest &&
+    let virtual_udp = (kernel.private_tcp_options || udp_relay) && sandbox.is_empty() && !o.system_guest &&
         !o.shim_cni && !o.iouring && o.execution.ports.is_empty() &&
         !late_trace && resume.task.is_none()
     let small = (o.guest_fuse || virtual_udp) && fuse_small_table(config.process, host_limits)?
@@ -981,9 +993,9 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     kernel.fuse = GuestFuse { enabled: o.guest_fuse, parser: if o.system_guest { -1 } else { decoder.channel },
         factory: if o.system_guest { decoder.channel } else { -1 }, compat: fuse_compat,
         uid: kernel.queues.uid, gid: kernel.queues.gid }
-    let replay_shm = if resume.task is .Some(saved) { !saved.segments.is_empty() } else { false }
     let policy = FilterConfig { install_flags: filter.install_flags, images: kernel.image_device != 0,
-        shared_ipc: kernel.queues.shared, replay_shm, file_worker: changes.channel >= 0,
+        shared_ipc: kernel.queues.shared, file_worker: changes.channel >= 0,
+        docker_queues,
         docker: o.shim_docker, system_guest: o.system_guest,
         guest_fuse: o.guest_fuse, fuse_compat, virtual_udp, udp_compat,
         lock_memory: memlock.hard != 0,
@@ -996,6 +1008,11 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         user_log: o.user_log_fd >= 0, netlink_route: o.netlink_route, netlink_diag: o.netlink_diag,
         netlink_uevent: o.netlink_uevent,
         setup: if resume.stack.is_some() { resume.setup } else { 0 } }
+    if policy.file_tables() {
+        kernel.vfs.tables.start()?
+        filter.closing = table_range_policy(filter.install_flags.is_some())
+        policy.install_flags = .Some(filter.install_flags ?? 0)
+    }
     filter.base = workload_filter(policy)
     ready_fuse_decoder(decoder)?
     let reader = start_system_helper(o.system_guest, .NetworkView)?
@@ -1016,6 +1033,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     let contexts = start_system_helper(o.system_guest, .MountContext)?
     defer stop_broker(contexts)
     kernel.shm.application = policy.application_shm()
+    if kernel.shm.application && kernel.docker { kernel.shm.channel = ipc_helper.channel }
     let shm = start_system_helper(o.system_guest, .SharedMemory)?
     defer stop_broker(shm)
     let allocators = start_system_helper(o.system_guest, .MemoryFactory)?

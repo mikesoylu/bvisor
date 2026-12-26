@@ -13,31 +13,35 @@ struct TaskNumbers {
 struct TaskBirth {
     serial: u64
     creator: u64 = 0
+    regular_child: bool = false
 }
 
 struct TaskIdentities {
     members: Map<i32, TaskNumbers> = Map.new<i32, TaskNumbers>()
     births: Map<i32, TaskBirth> = Map.new<i32, TaskBirth>()
+    clear_tid: Map<i32, u64> = Map.new<i32, u64>()
     serial: u64 = 0
 }
 
 // The tracer observes births before either task can resume. A serial
 // distinguishes creators across kernel TID reuse, including orphans.
 // Never use creation history as a substitute for the current PPid.
-fn TaskIdentities.born(mut table: TaskIdentities, parent: i32, child: i32) {
+fn TaskIdentities.born(mut table: TaskIdentities, parent: i32, child: i32, regular_child: bool) {
     if !table.births.contains(parent) {
         table.serial = table.serial + 1
         table.births.insert(parent, TaskBirth { serial: table.serial })
     }
     let creator = table.births.lookup(parent) ?? { return }
     table.serial = table.serial + 1
-    table.births.insert(child, TaskBirth { serial: table.serial, creator: creator.serial })
+    table.births.insert(child, TaskBirth { serial: table.serial, creator: creator.serial, regular_child })
     let _ = table.members.remove(child)
+    let _ = table.clear_tid.remove(child)
 }
 
 fn TaskIdentities.forget(mut table: TaskIdentities, tid: i32) {
     let _ = table.members.remove(tid)
     let _ = table.births.remove(tid)
+    let _ = table.clear_tid.remove(tid)
 }
 
 fn TaskIdentities.created(table: TaskIdentities, parent: i32, child: i32) -> bool {
@@ -47,12 +51,52 @@ fn TaskIdentities.created(table: TaskIdentities, parent: i32, child: i32) -> boo
 }
 
 fn application_task_calls() -> Vec<u32> {
-    [14, 39, 61, 62, 109, 110, 111, 112, 121, 124, 127, 128, 129, 186, 200, 234, 247, 282, 289, 297, 310, 311, 424, 434]
+    [3, 13, 14, 39, 61, 62, 97, 100, 109, 110, 111, 112, 121, 124, 127, 128, 129, 143, 146, 147, 157, 158, 160, 186, 200, 203, 204, 234, 247, 252, 272, 274, 282, 289, 297, 302, 310, 311, 424, 434, 436]
 }
 
 fn application_task_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
+    application_registration_filter(mut b)
     for nr in application_task_calls() {
+        // File table transitions have separate slot and launch rules.
+        if nr == 3 || nr == 272 || nr == 436 { continue }
+        if nr == 13 { continue } // handled by application_registration_filter
         if nr == 14 && config.peer_signals { continue }
+        if nr == 146 || nr == 147 { application_priority_filter(mut b, nr); continue }
+        if nr == 157 { application_control_filter(mut b, config.docker); continue }
+        if nr == 158 { application_segment_filter(mut b); continue }
+        if nr == 203 {
+            // The startContainer CPU mask is set on the launching
+            // thread itself, after listener installation.
+            let block = std.bytes.Bytes.new()
+            insn(mut block, 0x20, 0, 0, 16)
+            rule(mut block, 0, ALLOW)
+            ret(mut block, TRACE_SCALAR | nr)
+            guarded(mut b, nr, block)
+            continue
+        }
+        if nr == 302 {
+            // The trusted loader sets limits after installing the
+            // guest filter and before the first exec stop. Its libc
+            // uses prlimit64(0, kind, new, NULL). This shape can never
+            // select a peer or obtain data from the supervisor.
+            let block = std.bytes.Bytes.new()
+            for offset in [16u32, 20, 40, 44] {
+                insn(mut block, 0x20, 0, 0, offset)
+                insn(mut block, 0x15, 1, 0, 0)
+                ret(mut block, TRACE_SCALAR | nr)
+            }
+            ret(mut block, ALLOW)
+            guarded(mut b, nr, block)
+            continue
+        }
+        if nr == 274 {
+            let block = std.bytes.Bytes.new()
+            insn(mut block, 0x20, 0, 0, 16)
+            rule(mut block, 0, TRACE_SCALAR | nr)
+            ret(mut block, EPERM)
+            guarded(mut b, nr, block)
+            continue
+        }
         if !application_task_call(nr.to_u64()) { rule(mut b, nr, NOTIFY) }
         else if nr == 282 || nr == 289 {
             let block = std.bytes.Bytes.new()
@@ -68,7 +112,7 @@ fn application_task_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
 
 fn application_task_call(nr: u64) -> bool {
     match nr {
-        14 | 61 | 62 | 109 | 111 | 112 | 121 | 124 | 127 | 128 | 129 | 200 | 234 | 247 | 282 | 289 | 297 | 310 | 311 | 424 => true,
+        13 | 14 | 61 | 62 | 97 | 100 | 109 | 111 | 112 | 121 | 124 | 127 | 128 | 129 | 143 | 146 | 147 | 157 | 158 | 160 | 200 | 203 | 204 | 234 | 247 | 252 | 274 | 282 | 289 | 297 | 302 | 310 | 311 | 424 => true,
         _ => false,
     }
 }
@@ -249,14 +293,31 @@ fn application_task_stop(table: TaskIdentities, mut k: Kernel, tid: i32, nr: u32
     let a = std.bytes.load_u32_le(regs, 112)
     let answer = 0u64
     try {
-        if nr == 14 { application_mask(r)? }
+        if nr == 13 { immutable_action(r)? }
+        else if nr == 14 { application_mask(r)? }
         else if nr == 61 || nr == 247 {
-            wait_child(table, r)?
-            return
+            if !wait_child(table, r)? { return }
+            if wait_empty(r, 0) != 0 { answer = 0xfffffffffffffff2 } // EFAULT
         }
+        else if nr == 97 || nr == 160 || nr == 302 {
+            if !application_limit(table, r)? { return }
+        }
+        else if nr == 100 { answer = application_times(table, k.boot, r)? }
         else if nr == 109 || nr == 112 { job_change(table, r)?; return }
         else if nr == 127 { application_pending(r)? }
         else if nr == 128 { application_signal_wait(r)?; return }
+        else if nr == 143 {
+            if !application_param(table, k.schedules, r)? { return }
+        }
+        else if nr == 146 || nr == 147 {
+            if a != 1 && a != 2 { fail std.os.Errno { code: 22 } }
+            answer = if nr == 146 { 99 } else { 1 }
+        }
+        else if nr == 157 { answer = application_control(table, k, r)? ?? { return } }
+        else if nr == 158 { application_tls_base(r, regs)? }
+        else if nr == 203 || nr == 204 { answer = application_affinity(table, k.cpu, r)? ?? { return } }
+        else if nr == 252 { answer = application_io_priority(table, r)? ?? { return } }
+        else if nr == 274 { application_robust(r)? }
         else if nr == 282 || nr == 289 {
             // Updates must wake the caller's signal wait queue.
             let _ = signalfd_flags(r)?
@@ -272,7 +333,7 @@ fn application_task_stop(table: TaskIdentities, mut k: Kernel, tid: i32, nr: u32
             return
         }
     } catch { std.os.Errno { code } => {
-        let err = if nr == 247 { wait_error(r, code.to_u32()) } else { code.to_u32() }
+        let err = if nr == 247 { wait_empty(r, code.to_u32()) } else { code.to_u32() }
         answer = 0xffffffffffffffff - err.to_u64() + 1
     } }
     regs.put_u64_le(120, 0xffffffffffffffff)
@@ -297,7 +358,7 @@ test "regular workloads trap process and signal calls including Docker" {
                 data.put_u32_le(16, 0)
                 assert evaluate(policy, data)? == (TRACE_SCALAR | nr)
             }
-            for nr in [14u32, 61, 62, 109, 111, 112, 121, 124, 127, 128, 129, 200, 234, 247, 297, 310, 311, 424] {
+            for nr in [14u32, 61, 62, 97, 100, 109, 111, 112, 121, 124, 127, 128, 129, 143, 160, 200, 204, 234, 247, 252, 297, 310, 311, 424] {
                 data.put_u32_le(0, nr)
                 assert application_task_call(nr.to_u64())
                 assert evaluate(policy, data)? == (TRACE_SCALAR | nr)
@@ -325,14 +386,15 @@ test "job control IDs respect nested PID namespaces and partial status reads" {
 
 test "birth records expire on exec, task exit and host ID reuse" {
     let tasks = TaskIdentities {}
-    tasks.born(101, 102)
-    tasks.born(102, 103)
+    tasks.born(101, 102, true)
+    tasks.born(102, 103, false)
     assert tasks.created(101, 102) && tasks.created(102, 103) && !tasks.created(101, 103)
     tasks.members.insert(102, TaskNumbers { pid: 2, tid: 2 })
+    tasks.clear_tid.insert(102, 0x10000)
     tasks.forget(102)
-    tasks.born(101, 102)
+    tasks.born(101, 102, false)
     assert tasks.created(101, 102) && !tasks.created(102, 103)
-    assert !tasks.members.contains(102)
+    assert !tasks.members.contains(102) && !tasks.clear_tid.contains(102)
     tasks.forget(101)
     tasks.forget(102)
     tasks.forget(103)

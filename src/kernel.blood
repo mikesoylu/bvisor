@@ -19,6 +19,7 @@ struct Kernel {
     system_ipc: SystemSpace = SystemSpace { kind: IPC_NAMESPACE }
     cgroup_worker: i32 = -1
     mq_worker: i32 = -1
+    mq_label: u8 = 0
     shm: SystemMemory = SystemMemory {}
     system_groups: SystemSpace = SystemSpace { kind: CGROUP_NAMESPACE }
     system_names: SystemSpace = SystemSpace {}
@@ -282,10 +283,14 @@ fn Request.inject(r: Request, fd: i32, flags: u32) needs { Linux } {
 }
 
 fn Request.install_file(r: Request, fd: i32, flags: u32) needs { Linux } fails { std.os.Errno } {
+    let _ = r.place_file(fd, flags)?
+}
+
+fn Request.place_file(r: Request, fd: i32, flags: u32) -> u32 needs { Linux } fails { std.os.Errno } {
     // seccomp_notif_addfd pairs flags with srcfd and newfd with newfd_flags.
     let source = 2 | (fd.to_u64() << 32) // SECCOMP_ADDFD_FLAG_SEND
     let target = (flags & 0x80000).to_u64() << 32
-    let _ = Linux.ioctl_in(r.fd, 0x40182103, [r.id, source, target])?
+    Linux.ioctl_in(r.fd, 0x40182103, [r.id, source, target])?.to_u32()
 }
 
 fn Request.inject_at(r: Request, fd: i32, slot: u32, flags: u32) needs { Linux } fails { std.os.Errno } {
@@ -389,6 +394,12 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
     }
     observe_call(mut k, r, !tasks.is_empty() && fd != tasks[0].notify)
     if !k.system_guest && application_task_request(mut tracer.identities, r) { return }
+    if (r.nr == 33 || r.nr == 292) && (r.a & 0xffffffff) != (r.b & 0xffffffff) {
+        // Fixed replacement from an untracked or virtual slot can
+        // retire a low file even when a different handler installs it.
+        let slot = (r.b & 0xffffffff).to_u32()
+        k.vfs.tables.remove_slots(r.tid.to_i32(), slot, slot)
+    }
     if k.system_guest && (r.nr == 140 || r.nr == 141 || r.nr == 144 || r.nr == 145 ||
         r.nr == 204 || r.nr == 314 || r.nr == 315) && !schedule_visible(k.pids, r) {
         r.respond(0, 3)
@@ -435,7 +446,17 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
             if k.fuse.enabled && k.fuse.target.is_empty() { r.direct() }
             else { r.respond(0, 95) }
         },
-        0 | 1 | 17 | 18 | 22 | 57 | 253 | 283 | 284 | 290 | 293 | 294 => r.direct(),
+        213 | 253 | 283 | 284 | 286 | 287 | 290 | 291 | 294 => {
+            if k.system_guest { r.direct(); return }
+            try {
+                if r.nr == 286 || r.nr == 287 { application_timer(k.offsets, r, tasks, mut tracer.window)? }
+                else { application_poll_file(k.docker, r)? }
+                k.vfs.descriptors = k.vfs.descriptors + 1
+            } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        0 | 1 | 17 | 18 | 22 | 57 | 293 => r.direct(),
         9 | 11 | 25 => replace_mapping(mut k.numa, r),
         28 => {
             k.has_advice = true
@@ -450,7 +471,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
             if r.nr == 56 && (r.a & 0x10100) == 0x100 {
                 k.shared_vm = true
                 r.direct()
-            } else { observe_registration(mut tracer.siglog, r, tasks) }
+            } else { observe_registration(mut tracer.siglog, mut tracer.identities, r, tasks) }
         },
         58 => {
             k.shared_vm = true
@@ -552,6 +573,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
                 route_call(mut k.routes, r, buf[9], grant)
             } else { send_guest_message(mut k.routes, k.fuse, k.completions, r) }
         },
+        7 | 271 => udp_poll(mut k.routes.udp, r, k.completions),
         42 | 49 => route_call(mut k.routes, r, buf[9], 0),
         46 | 307 => send_guest_message(mut k.routes, k.fuse, k.completions, r),
         48 => observe_shutdown(mut k.shutdowns, r),
@@ -636,6 +658,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         240 | 241 => {
             try {
                 if k.system_guest { system_mqueue(k, r)? }
+                else if k.docker { docker_mqueue(k, r)? }
                 else { application_mqueue(k, r)? }
             } catch {
                 std.os.Errno { code } => r.respond(0, code.to_u32()),

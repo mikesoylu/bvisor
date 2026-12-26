@@ -1,0 +1,90 @@
+namespace bvisor
+
+// Charge headers as well as payload, including for an empty datagram.
+// The endpoint cap and domain slot limit bound retained guest data even
+// with many duplicate descriptors and unbounded SO_RCVBUF requests.
+const UDP_QUEUE_LIMIT: u64 = 262144
+const UDP_OVERHEAD: u64 = 768
+
+struct UdpPacket {
+    src: UdpAddress
+    dst: UdpAddress
+    hops: u8
+    class: u8
+    error: u32 = 111
+    payload: std.bytes.Bytes
+}
+
+fn UdpPacket.charge(p: UdpPacket) -> u64 { UDP_OVERHEAD + p.payload.len() }
+
+// The descriptor carries one empty readiness record. All datagrams,
+// including zero-length ones, and control data live exclusively in Blood.
+fn UdpEndpoint.wake(mut ep: UdpEndpoint) needs { Linux } {
+    if !ep.notified {
+        ep.notified = (Linux.send(ep.writer, b"", 0x4040) ?? -1) == 0
+    }
+}
+
+fn UdpEndpoint.quiet(mut ep: UdpEndpoint, reader: i32) needs { Linux } {
+    if !ep.notified || !ep.queue.is_empty() || ep.error != 0 || (ep.closed & 1) != 0 { return }
+    let byte: [u8; 1] = [0]
+    let _ = Linux.recv(reader, mut byte, 0x40) ?? -1
+    ep.notified = false
+}
+
+fn UdpEndpoint.can_queue(ep: UdpEndpoint, charge: u64) -> bool {
+    let total = ep.charge + charge
+    total <= UDP_QUEUE_LIMIT && (ep.charge == 0 || total <= ep.rcvbuf.to_u64())
+}
+
+fn UdpEndpoint.enqueue(mut ep: UdpEndpoint, move packet: UdpPacket, error: bool) needs { Linux } {
+    if !ep.can_queue(packet.charge()) {
+        if ep.drops < 0xffffffff { ep.drops = ep.drops + 1 }
+        return
+    }
+    ep.charge = ep.charge + packet.charge()
+    if error { ep.errors.push(move packet) }
+    else { ep.queue.push(move packet) }
+    ep.wake()
+}
+
+// A connected endpoint sees an asynchronous ECONNREFUSED even without
+// IP_RECVERR. With the option enabled, save the original datagram and
+// destination independently of the one-shot SO_ERROR value.
+fn UdpEndpoint.refused(mut ep: UdpEndpoint, move packet: UdpPacket) needs { Linux } {
+    let report = if ep.family == 2 { ep.setting(0, 11) != 0 } else { ep.setting(41, 25) != 0 }
+    if !ep.connected && !report { return }
+    ep.error = packet.error
+    if report { ep.enqueue(move packet, true) }
+    ep.wake()
+}
+
+fn UdpEndpoint.clear_errors(mut ep: UdpEndpoint) {
+    while ep.errors.prepare() {
+        let packet = ep.errors.ready.pop() ?? { break }
+        ep.charge = ep.charge - packet.charge()
+    }
+}
+
+fn UdpEndpoint.available(mut ep: UdpEndpoint) -> u32 {
+    if !ep.queue.prepare() { return 0 }
+    ep.queue.ready[ep.queue.ready.len() - 1].payload.len().to_u32()
+}
+
+test "datagram queue accounts for empty packets and both receive queues" {
+    let ep = UdpEndpoint { cookie: 1, writer: -1, family: 2, uid: 0, inode: 3, local: udp_any(2),
+        rcvbuf: 3 * UDP_OVERHEAD.to_u32() + 1, notified: true }
+    let empty = UdpPacket { src: udp_any(2), dst: udp_any(2), hops: 64, class: 0, payload: std.bytes.Bytes.new() }
+    let byte = empty.clone()
+    byte.payload.push_byte(9)
+    provide { Linux } {
+        ep.enqueue(byte.clone(), false)
+        ep.enqueue(empty.clone(), false)
+        ep.enqueue(empty.clone(), true)
+        ep.enqueue(empty.clone(), false)
+    }
+    assert ep.available() == 1 && ep.drops == 1 && ep.charge == 3*UDP_OVERHEAD + 1
+    ep.clear_errors()
+    assert ep.errors.is_empty() && ep.queue.len() == 2 && ep.charge == 2*UDP_OVERHEAD + 1
+    assert ep.can_queue(UDP_OVERHEAD) && !ep.can_queue(UDP_OVERHEAD + 1)
+}
