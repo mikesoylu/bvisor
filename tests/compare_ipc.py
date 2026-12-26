@@ -328,8 +328,8 @@ def linux_expectations(nonroot):
 def check_linux_baseline(left, right, args):
     linux = linux_expectations(args.nonroot)
     runb = dict(linux)
-    if args.platform == "notify" or args.nofile < 1024:
-        # Registration requires a traced file table. Keep the difference
+    if args.platform == "notify":
+        # Registration requires tracked closes, exec and exit. Keep the difference
         # visible in the comparison, and make --strict fail on it as usual.
         runb["mq_notify SIGEV_NONE"] = "EPERM"
     errors = 0
@@ -351,7 +351,7 @@ def main():
                            help="check only IPC against Linux in fresh namespaces and a fixed baseline")
     parser.add_argument("--platform", choices=["systrap", "ptrace", "notify"], help="runb backend")
     parser.add_argument("--nofile", type=int, choices=[512, 1024], default=512,
-                        help="use 1024 to include private descriptor lifetime tracking")
+                        help="use 512 for all-slot FUSE or 1024 for reserved FUSE descriptors")
     parser.add_argument("--nonroot", action="store_true", help="run the guest as UID 123 and GID 456")
     parser.add_argument("--strict", action="store_true", help="fail if any result differs")
     args = parser.parse_args()

@@ -1,0 +1,103 @@
+namespace bvisor
+
+fn application_statfs(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitMemory)
+    needs { Linux } fails { std.os.Errno } {
+    let held = if r.nr == 138 { k.vfs.tables.borrow(tasks, r)? }
+        else {
+            if !application_paths(k) { r.direct(); return }
+            let name = r.string_bytes(r.a, 4096)?
+            if name.is_empty() { fail std.os.Errno { code: 2 } }
+            statfs_pin(mut k.vfs, r, tasks, name, k.proc)?
+        }
+    if held.fd < 0 { r.direct(); return }
+    defer held.release()
+    let words = mount_info(held.fd)?
+    let data = application_fs_info(words)
+    r.respond(0, window.output(tasks, r, r.b, data))
+    k.vfs.descriptors = k.vfs.descriptors + 1
+}
+
+// Linux/amd64 struct statfs has eleven data words followed by four
+// spare words. Keep the filesystem type, counters, sizes and mount
+// flags. The backing filesystem ID has no guest meaning.
+priv fn application_fs_info(words: [u64]) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.zeroed(120)
+    for i in 0..11 {
+        if i != 7 { data.put_u64_le(i * 8, words[i]) }
+    }
+    data
+}
+
+priv fn statfs_pin(mut v: ApplicationVfs, r: Request, tasks: Vec<Task>, name: [u8], proc: bool)
+    -> FileBorrow needs { Linux } fails { std.os.Errno } {
+    let path = std.bytes.Bytes.new()
+    if proc && name.len() >= 10 && name[0..6] == b"/proc/" {
+        path.push_bytes(name)
+        let link = path.to_str() ?? ""
+        if link == "/proc/self" || link.starts_with("/proc/self/") ||
+            link == "/proc/thread-self" || link.starts_with("/proc/thread-self/") {
+            return statfs_self(mut v, r, tasks, link) ?? FileBorrow { fd: -1 }
+        }
+    }
+    let fd = v.pin(r, name, CHANGE_CWD, false, 0)?
+    if fd >= 0 || name[0] == 47 { return FileBorrow { fd, temporary: true } }
+    // A relative ".." or absolute symlink may leave the initial
+    // RESOLVE_BENEATH directory. Retry from a checked guest cwd,
+    // confined to the same guest root as an absolute lookup.
+    let absolute = checked_directory_name(mut v, r) ?? { return FileBorrow { fd: -1 } }
+    if absolute.len() + name.len() >= 4096 { return FileBorrow { fd: -1 } }
+    absolute.resize(absolute.len() - 1, 0)
+    absolute.push_byte(47)
+    absolute.push_bytes(name)
+    let result = v.pin(r, absolute, CHANGE_CWD, false, 0) ?? -1
+    FileBorrow { fd: result, temporary: true }
+}
+
+// The supervisor's /proc/self would refer to a different process.
+// Only use the calling thread for an exact self alias, after resolving
+// the corresponding numeric entry on the guest's own proc mount.
+// Never forward the supplied string to the supervisor's procfs.
+priv fn statfs_self(mut v: ApplicationVfs, r: Request, tasks: Vec<Task>, path: str)
+    -> FileBorrow needs { Linux } fails { std.os.Errno } {
+    let ids = caller_ids(proc_numeric("/proc/${r.tid}/status")) ?? { return FileBorrow { fd: -1 } }
+    let thread = path.starts_with("/proc/thread-self")
+    if !thread && ids.0 != ids.1 { return FileBorrow { fd: -1 } }
+    let start = if thread { 17u64 } else { 10u64 }
+    let suffix = path[start..path.len()]
+    let prefix = if thread { "/proc/${ids.0}/task/${ids.1}" } else { "/proc/${ids.0}" }
+    let numeric = "$prefix$suffix"
+    let target = v.pin(r, std.bytes.of_str(numeric), CHANGE_CWD, true, 4)?
+    if target < 0 { return FileBorrow { fd: -1 } }
+    let release = true
+    defer { if release { close(target) } }
+    if fs_type(target)? != 0x9fa0 { return FileBorrow { fd: -1 } }
+    if (stat_words(target)?[3] & 0xf000) != 0xa000 {
+        release = false
+        return FileBorrow { fd: target, temporary: true }
+    }
+    if suffix == "/cwd" { return v.directory_base(r, CHANGE_CWD)? }
+    if suffix == "/root" { return FileBorrow { fd: v.root(r)? } }
+    if suffix == "/exe" {
+        let executable = open("/proc/${r.tid}/exe", O_PATH | CLOEXEC, 0)?
+        if !r.valid() { close(executable); return FileBorrow { fd: -1 } }
+        return FileBorrow { fd: executable, temporary: true }
+    }
+    if suffix.starts_with("/fd/") {
+        let slot = id_number(suffix[4..suffix.len()]) ?? { return FileBorrow { fd: -1 } }
+        if suffix != "/fd/$slot" { return FileBorrow { fd: -1 } }
+        let q = r
+        q.a = slot.to_u64()
+        return v.tables.borrow(tasks, q)?
+    }
+    FileBorrow { fd: -1 }
+}
+
+test "guest filesystem statistics keep capacities and flags but omit the backing id and padding" {
+    let source: [u64; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let data = application_fs_info(source)
+    assert data.len() == 120
+    for i in 0..15 {
+        let expected = if i == 7 || i >= 11 { 0u64 } else { source[i] }
+        assert std.bytes.load_u64_le(data, i * 8) == expected
+    }
+}

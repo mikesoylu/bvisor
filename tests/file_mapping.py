@@ -17,6 +17,35 @@ def sync(address, length, flags, error=0):
     assert (ret, c.get_errno()) == (-int(bool(error)), error), (ret, c.get_errno(), flags, length, error)
 
 
+def hint(address, length, error=0):
+    for kind in (3, 20, 21, 0x100000015):
+        c.set_errno(0)
+        result = lib.syscall(28, c.c_void_p(address), c.c_size_t(length), c.c_ulong(kind))
+        assert (result, c.get_errno()) == (-int(bool(error)), error), (result, c.get_errno(), address, length, error)
+
+
+hint(0, 0)
+hint(1, 0, errno.EINVAL)
+hint(0, page, errno.ENOMEM)
+hint(0, -1, errno.EINVAL)
+hint(-page, page, errno.EINVAL)
+
+
+def unlock(address, length, error=0):
+    c.set_errno(0)
+    result = lib.munlock(c.c_void_p(address), c.c_size_t(length))
+    assert (result, c.get_errno()) == (-int(bool(error)), error), (result, c.get_errno(), address, length, error)
+
+
+unlock(0, 0)
+unlock(1, 0, errno.ENOMEM)
+unlock(-page, page, errno.EINVAL)
+unlock(0, -1)
+unlock(1, -1)
+unlock(2, -1, errno.ENOMEM)
+unlock(0, -page, errno.ENOMEM)
+unlock(page, -page, errno.EINVAL)
+assert lib.munlockall() == 0
 sync(0, 0, 4)
 sync(0, -1, 1)
 sync(-page, 1, 4, errno.ENOMEM)
@@ -47,7 +76,22 @@ for source in ("memfd", "tmpfs"):
     assert lib.mprotect(c.c_void_p(local + page), page, 0) == 0
     sync(local, page * 3, 1)
     sync(local, page * 3, 4)
+    hint(local, page * 3)
+    hint(base, page * 3)
+    assert shared[:4] == b"both" and private[:4] == b"mine"
+    unlock(local + 1, page * 3 - 1)
+    unlock(local + page - 1, 2)
     assert lib.munmap(c.c_void_p(local + page), page) == 0
+    unlock(local + 1, page - 1)
+    hint(local, page + 1, errno.ENOMEM)
+    hint(local, page * 3, errno.ENOMEM)
+    hint(local + 2 * page, 1)
+    unlock(local + 1, page, errno.ENOMEM)
+    unlock(local, page * 3, errno.ENOMEM)
+    unlock(local + page, 0)
+    unlock(local + page + 1, 0, errno.ENOMEM)
+    unlock(local + 2 * page, page)
+    assert lib.munlockall() == 0
     for kind in (0, 1, 4, 6):
         sync(local, page, kind)
         sync(local, page + 1, kind, errno.ENOMEM)
@@ -63,6 +107,7 @@ with mmap.mmap(-1, page, flags=mmap.MAP_PRIVATE) as anon:
     def worker():
         for i in range(32):
             sync(addr, page, 4)
+            unlock(addr, page)
         results.append(True)
 
     threads = [threading.Thread(target=worker) for _ in range(2)]

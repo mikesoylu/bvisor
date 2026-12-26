@@ -279,17 +279,19 @@ CHECKS = r"""
             done
             exit 1
         '
-        active=no
-        for comm in $(/bin/busybox grep -l '^rb-docker-ip$' /proc/[0-9]*/comm 2>/dev/null); do
-            if /bin/busybox awk '
-                $1 == "CapEff:" && $2 == "0000000000000000" { empty=1 }
-                $1 == "Seccomp:" && $2 == "2" { filtered=1 }
-                $1 == "NoNewPrivs:" && $2 == "1" { locked=1 }
-                END { exit !(empty && filtered && locked) }' "${comm%/*}/status"; then
-                active=yes
-            fi
+        for role in rb-docker-ip rb-docker-udp; do
+            active=no
+            for comm in $(/bin/busybox grep -l "^$role$" /proc/[0-9]*/comm 2>/dev/null); do
+                if /bin/busybox awk '
+                    $1 == "CapEff:" && $2 == "0000000000000000" { empty=1 }
+                    $1 == "Seccomp:" && $2 == "2" { filtered=1 }
+                    $1 == "NoNewPrivs:" && $2 == "1" { locked=1 }
+                    END { exit !(empty && filtered && locked) }' "${comm%/*}/status"; then
+                    active=yes
+                fi
+            done
+            test "$active" = yes || { echo "missing confined Docker worker $role"; exit 1; }
         done
-        test "$active" = yes || { echo "missing confined Docker address worker"; exit 1; }
         timeout 45 docker exec --user 0:0 "$net_task" /bin/network
         timeout 45 docker exec --user 123:456 "$net_task" /bin/network
         docker rm -f "$net_task"
@@ -490,7 +492,11 @@ CHECKS = r"""
     test "$(docker exec "$task" /bin/busybox id -G)" = "0 1 10"
     docker exec "$task" /bin/busybox grep -q '^CapEff:.*00000000000004fb' /proc/self/status
     test "$(docker exec --user 0:0 "$task" /bin/busybox id -G)" = "0"
-    docker exec --user 123:456 "$task" /bin/credentials identity
+    docker exec --user 123:456 "$task" /bin/credentials identity || {
+        status=$?
+        echo "Docker non-root exec credential check exited $status"
+        exit "$status"
+    }
     peer=$(start_server second)
     test "$(read_server "$task")" = first
     test "$(read_server "$peer")" = second

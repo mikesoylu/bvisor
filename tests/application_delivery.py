@@ -1,0 +1,228 @@
+"""Compare task-directed and process-wide signal consumption with runsc."""
+
+import inspect
+
+
+def observe_delivery():
+    import ctypes as c
+    import errno
+    import json
+    import os
+    import signal
+    import struct
+    import threading
+    import time
+
+    lib = c.CDLL(None, use_errno=True)
+    lib.syscall.restype = c.c_long
+    seen = {}
+    value = 0x17EA
+    sig = int(signal.SIGRTMIN) + 2
+    signals = {sig}
+    signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+    bits = c.c_uint64(1 << (sig-1))
+
+    def call(*args):
+        rc = lib.syscall(*args)
+        return errno.errorcode.get(c.get_errno(), "unknown") if rc == -1 else rc
+
+    def create(target=0):
+        event = struct.pack("Qiii", value, sig, 4 if target else 0, target).ljust(64, b"\0")
+        timer = c.c_int(-1)
+        result = call(222, 1, event, c.byref(timer))
+        return result or timer.value
+
+    def settime(timer, delay, period=0):
+        return call(223, timer, 0, (c.c_long * 4)(0, period, 0, delay), 0)
+
+    def poll(ms):
+        raw = (c.c_int * 32)()
+        limit = (c.c_long * 2)(ms // 1000, (ms % 1000) * 10**6)
+        result = call(128, c.byref(bits), raw, limit, 8)
+        if result != sig:
+            return result, 0, -1, 0, 0
+        return result, raw[2], raw[4], raw[5], raw[6]
+
+    def waited(timer, ms=500):
+        result, code, number, over, payload = poll(ms)
+        return [0 if result == sig else result, code, number == timer, over > 0, payload == value], over
+
+    def drain():
+        for _ in range(8):
+            if poll(0)[0] != sig:
+                break
+
+    fd = call(289, -1, c.byref(bits), 8, os.O_NONBLOCK | os.O_CLOEXEC)
+    seen["signalfd"] = 0 if isinstance(fd, int) else fd
+    # Reserve ID zero so a missing ssi_tid cannot look like a valid ID.
+    reserved = create()
+    timer = create()
+    seen["timer create"] = 0 if isinstance(timer, int) else timer
+    if isinstance(timer, int):
+        seen["initial overrun"] = call(225, timer)
+        seen["periodic arm"] = settime(timer, 1000000, 5000000)
+        time.sleep(.085)
+        seen["blocked pending"] = sig in signal.sigpending()
+        seen["before first read"] = call(225, timer)
+        seen["first wait"], over = waited(timer)
+        seen["last overrun"] = [call(225, timer) == over for _ in range(2)]
+        time.sleep(.055)
+        seen["still last overrun"] = call(225, timer) == over
+        if isinstance(fd, int):
+            try:
+                data = os.read(fd, 128)
+                words = struct.unpack("32i", data)
+                seen["fd timer ID"] = words[6] == timer and timer != 0
+                seen["fd receive"] = [words[0] == sig, words[2], words[8] > 0, words[11] == value]
+                seen["last fd overrun"] = call(225, timer) == words[8]
+            except OSError as exc:
+                seen["fd receive"] = errno.errorcode[exc.errno]
+        seen["disarm"] = settime(timer, 0)
+        seen["disarmed overrun"] = call(225, timer) == 0
+        drain()
+        seen["rearm"] = settime(timer, 1)
+        seen["one shot"], over = waited(timer)
+        seen["one shot overrun"] = call(225, timer)
+        seen["empty again"] = poll(0)[0]
+        seen["delete"] = call(226, timer)
+        seen["after delete"] = call(225, timer)
+
+    for label in ("process", "thread"):
+        barrier = threading.Barrier(3, timeout=3)
+        ready = threading.Barrier(3, timeout=3)
+        results, masks = {}, {}
+
+        def reader(i):
+            before = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+            barrier.wait()
+            ready.wait()
+            results[i] = poll(200)
+            masks[i] = signal.pthread_sigmask(signal.SIG_BLOCK, []) == before
+
+        workers = [threading.Thread(target=reader, args=(i,)) for i in range(2)]
+        for worker in workers:
+            worker.start()
+        barrier.wait()
+        timer = create(workers[1].native_id if label == "thread" else 0)
+        ready.wait()
+        if isinstance(timer, int):
+            seen[label + " arm"] = settime(timer, 10000000)
+        else:
+            seen[label + " arm"] = timer
+        for worker in workers:
+            worker.join(1)
+        winning = [i for i, event in results.items() if event[0] == sig]
+        seen[label + " one waiter"] = len(winning) == 1
+        if label == "thread":
+            seen[label + " target"] = winning == [1]
+        seen[label + " masks"] = all(masks.values()) and len(masks) == 2
+        if len(winning) == 1:
+            i = winning[0]
+            seen[label + " event"] = results[i] == (sig, -2, timer, 0, value)
+            seen[label + " losing waiter"] = results[1 - i][0] in ("EINTR", "EAGAIN")
+        if isinstance(timer, int):
+            call(226, timer)
+        drain()
+    if isinstance(fd, int):
+        # Both readers use the process queue. After the first dequeue,
+        # the other nonblocking reader must see an empty queue.
+        # The timer ID comparison is separate so this result does not
+        # depend on which API won the race.
+        timer = create()
+        if isinstance(timer, int):
+            barrier = threading.Barrier(3, timeout=3)
+            contenders = {}
+
+            def consume_fd():
+                barrier.wait()
+                try:
+                    words = struct.unpack("32i", os.read(fd, 128))
+                    contenders["fd"] = words[0], words[2], words[8], words[11]
+                except BlockingIOError:
+                    contenders["fd"] = "EAGAIN"
+
+            def consume_wait():
+                barrier.wait()
+                record = poll(0)
+                contenders["wait"] = record[:2] + record[3:] if record[0] == sig else record[0]
+
+            readers = [threading.Thread(target=fn) for fn in (consume_fd, consume_wait)]
+            for reader in readers:
+                reader.start()
+            seen["mixed arm"] = settime(timer, 1)
+            for _ in range(100):
+                if sig in signal.sigpending():
+                    break
+                time.sleep(.001)
+            seen["mixed pending"] = sig in signal.sigpending()
+            barrier.wait()
+            for reader in readers:
+                reader.join(1)
+            events = list(contenders.values())
+            seen["mixed event"] = events.count((sig, -2, 0, value)) == 1
+            seen["mixed loser"] = events.count("EAGAIN") == 1
+            seen["mixed consumed"] = poll(0)[0] == "EAGAIN"
+            call(226, timer)
+        os.close(fd)
+    if isinstance(reserved, int):
+        call(226, reserved)
+    print(json.dumps(seen, sort_keys=True))
+
+
+GUEST = inspect.getsource(observe_delivery) + "\nobserve_delivery()\n"
+
+
+COUNTER = r"""
+import ctypes, errno, os, signal, threading
+lib = ctypes.CDLL(None, use_errno=True)
+sig = signal.SIGUSR2
+signal.pthread_sigmask(signal.SIG_BLOCK, [sig])
+
+def consume(count):
+    for _ in range(count):
+        assert signal.sigtimedwait([sig], 0) is None
+        assert lib.syscall(234, os.getpid(), threading.get_native_id(), sig) == 0
+        assert signal.sigtimedwait([sig], 0).si_signo == sig
+
+consume(3)
+workers = [threading.Thread(target=consume, args=(20,)) for _ in range(2)]
+for worker in workers:
+    worker.start()
+for worker in workers:
+    worker.join()
+pid = os.fork()
+if pid == 0:
+    consume(4)
+    os._exit(0)
+assert os.waitpid(pid, 0) == (pid, 0)
+bits = ctypes.c_ulong(1 << (sig - 1))
+# Linux removes the event before copying out. EFAULT is not a
+# successful receipt even though the queue becomes empty.
+os.kill(os.getpid(), sig)
+assert lib.syscall(128, ctypes.byref(bits), 1, (ctypes.c_long * 2)(), 8) == -1
+assert ctypes.get_errno() == errno.EFAULT
+assert signal.sigtimedwait([sig], 0) is None
+fd = lib.syscall(289, -1, ctypes.byref(bits), 8, os.O_NONBLOCK)
+assert fd >= 0
+os.kill(os.getpid(), sig)
+assert len(os.read(fd, 128)) == 128
+os.close(fd)
+"""
+
+
+WORKER_WAIT = r"""
+import threading
+blocked = {signal.SIGUSR1, signal.SIGUSR2}
+signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+done = []
+def worker():
+    event = signal.sigwaitinfo([signal.SIGUSR2])
+    done.append((event.si_signo, signal.pthread_sigmask(signal.SIG_BLOCK, [])))
+t = threading.Thread(target=worker)
+t.start()
+barrier()
+os.kill(os.getpid(), signal.SIGUSR2)
+t.join()
+assert done == [(signal.SIGUSR2, blocked)], done
+os.write(1, b"worker received\n")
+"""

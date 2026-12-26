@@ -17,6 +17,7 @@ def observe_guest(samples):
     import os
     import select
     import socket
+    import struct
     import time
 
     seen = {}
@@ -98,6 +99,16 @@ def observe_guest(samples):
             writer.send(b"")
             seen[name + " empty datagram"] = reader.recv(1).hex()
             observe(name + " empty queue", lambda: reader.recv(1, socket.MSG_DONTWAIT).hex())
+            reader.setsockopt(socket.SOL_SOCKET, 29, 1)  # SO_TIMESTAMP on amd64
+            seen[name + " timestamp option"] = reader.getsockopt(socket.SOL_SOCKET, 29)
+            writer.send(b"stamp")
+            peek = reader.recvmsg(16, 64, socket.MSG_PEEK)
+            got = reader.recvmsg(16, 64)
+            stamps = [struct.unpack("=qq", data) for level, kind, data in got[1]
+                      if level == socket.SOL_SOCKET and kind == 29 and len(data) == 16]
+            seen[name + " timestamp record"] = (got == peek and got[0] == b"stamp" and len(stamps) == 1
+                                                and stamps[0][0] > 0 and 0 <= stamps[0][1] < 1_000_000)
+            reader.setsockopt(socket.SOL_SOCKET, 29, 0)
             if family == socket.AF_INET:
                 for size in (128, 4096, 32768):
                     bench("UDP", writer, reader, size, False)
@@ -105,6 +116,8 @@ def observe_guest(samples):
     def tcp(name, family, ip):
         with socket.socket(family) as listener, socket.socket(family) as client:
             listener.bind((ip, 0))
+            listener.setsockopt(socket.SOL_SOCKET, 29, 1)
+            seen[name + " timestamp option"] = listener.getsockopt(socket.SOL_SOCKET, 29)
             listener.listen(2)
             observe(name + " socket", lambda: options(listener))
             observe(name + " listening", lambda: listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
@@ -125,6 +138,7 @@ def observe_guest(samples):
                 seen[name + " accept epoll"] = [mask for _, mask in events.poll(1)]
             peer, addr = listener.accept()
             with peer:
+                seen[name + " timestamp inheritance"] = peer.getsockopt(socket.SOL_SOCKET, 29)
                 seen[name + " address"] = (peer.getpeername() == addr == client.getsockname()
                                            and client.getpeername() == peer.getsockname() == listener.getsockname())
                 with peer.dup() as alias:
@@ -149,7 +163,6 @@ def observe_guest(samples):
         # Use separate guest processes so the server must wake and run
         # before the client can validate each complete response.
         import signal
-        import struct
         import traceback
 
         loops = 48 if fresh else 128

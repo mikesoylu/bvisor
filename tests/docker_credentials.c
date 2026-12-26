@@ -12,13 +12,16 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/fsuid.h>
+#include <sys/mman.h>
 #include <sys/msg.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/sem.h>
 #include <sys/shm.h>
+#include <sys/signalfd.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -159,6 +162,26 @@ static void test_thread_credentials(void) {
     int status;
     CHECK(waitpid(child, &status, 0) == child && status == 0);
     identity(0, 0, 0, 0);
+}
+
+static void test_virtual_files(void) {
+    // Include an untouched, inaccessible middle page. Residency is a
+    // property of the guest mapping, independent of backing pages.
+    char *area = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(area != MAP_FAILED);
+    CHECK(mprotect(area + 4096, 4096, PROT_NONE) == 0);
+    unsigned char vec[3] = {0};
+    CHECK(mincore(area, 3 * 4096, vec) == 0);
+    CHECK(vec[0] == 1 && vec[1] == 1 && vec[2] == 1);
+    CHECK(munlock(area + 17, 4096) == 0);
+    CHECK(munmap(area, 3 * 4096) == 0);
+
+    struct statfs fs;
+    int fd = open("/tmp", O_DIRECTORY | O_PATH | O_CLOEXEC);
+    CHECK(fd >= 0 && fstatfs(fd, &fs) == 0);
+    CHECK(fs.f_bsize > 0 && fs.f_fsid.__val[0] == 0 && fs.f_fsid.__val[1] == 0);
+    CHECK(close(fd) == 0);
 }
 
 static void test_files(void) {
@@ -495,6 +518,71 @@ static void test_cap_transitions(void) {
     CHECK(waitpid(child, &status, 0) == child && status == 0);
 }
 
+struct ipc_access {
+    key_t key;
+    int queue, inverse, sem, shm;
+};
+
+static void check_ipc_access(struct ipc_access a, int member) {
+    struct msqid_ds q;
+    struct shmid_ds s;
+    CHECK(geteuid() == 124 && getegid() == 457);
+    if (member) {
+        CHECK(msgget(a.key, 0400) == a.queue);
+        CHECK(msgctl(a.queue, IPC_STAT, &q) == 0 && q.msg_perm.gid == 456);
+        CHECK(msgctl(a.inverse, IPC_STAT, &q) == -1 && errno == EACCES);
+        CHECK(semget(a.key, 1, 0400) == a.sem && semctl(a.sem, 0, GETVAL) == 0);
+        CHECK(shmget(a.key, 0, 0400) == a.shm);
+        CHECK(shmctl(a.shm, IPC_STAT, &s) == 0 && s.shm_perm.gid == 456);
+    } else {
+        CHECK(msgget(a.key, 0400) == -1 && errno == EACCES);
+        CHECK(msgctl(a.queue, IPC_STAT, &q) == -1 && errno == EACCES);
+        CHECK(msgctl(a.inverse, IPC_STAT, &q) == 0);
+        CHECK(semget(a.key, 1, 0400) == -1 && errno == EACCES);
+        CHECK(semctl(a.sem, 0, GETVAL) == -1 && errno == EACCES);
+        CHECK(shmget(a.key, 0, 0400) == -1 && errno == EACCES);
+        CHECK(shmctl(a.shm, IPC_STAT, &s) == -1 && errno == EACCES);
+    }
+}
+
+static void test_ipc_membership(void) {
+    // A restrictive group mode must override a more permissive other
+    // mode. Change only the filesystem GID, then only the group list.
+    struct ipc_access a = { .key = 4749 };
+    change(123, 456, 0);
+    a.queue = msgget(a.key, IPC_CREAT | IPC_EXCL | 0640);
+    a.inverse = msgget(IPC_PRIVATE, 0604);
+    a.sem = semget(a.key, 1, IPC_CREAT | IPC_EXCL | 0640);
+    a.shm = shmget(a.key, 4096, IPC_CREAT | IPC_EXCL | 0640);
+    CHECK(a.queue >= 0 && a.inverse >= 0 && a.sem >= 0 && a.shm >= 0);
+    change(124, 457, 0);
+    check_ipc_access(a, 0);
+    CHECK(seteuid(0) == 0 && setfsgid(456) == 457 && seteuid(124) == 0);
+    CHECK(setfsgid(-1) == 456);
+    check_ipc_access(a, 1);
+    CHECK(setfsgid(457) == 456);
+    check_ipc_access(a, 0);
+
+    gid_t groups[] = {456, 6, 456};
+    CHECK(seteuid(0) == 0 && setgroups(3, groups) == 0 && seteuid(124) == 0);
+    check_ipc_access(a, 1);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        check_ipc_access(a, 1);
+        change(124, 457, 0);
+        check_ipc_access(a, 0);
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    check_ipc_access(a, 1);
+    change(123, 456, 0);
+    CHECK(msgctl(a.queue, IPC_RMID, NULL) == 0 && msgctl(a.inverse, IPC_RMID, NULL) == 0);
+    CHECK(semctl(a.sem, 0, IPC_RMID) == 0 && shmctl(a.shm, IPC_RMID, NULL) == 0);
+    change(0, 0, 0);
+}
+
 static void test_group_and_capability_changes(void) {
     pid_t child = fork();
     CHECK(child >= 0);
@@ -596,6 +684,45 @@ static void test_timers(void) {
     CHECK(syscall(SYS_timer_getoverrun, timer) == 0);
     CHECK(syscall(SYS_timer_delete, timer) == 0);
     CHECK(syscall(SYS_timer_gettime, timer, &old) == -1 && errno == EINVAL);
+
+    // Delayed readers must get the timer ID, payload and overrun
+    // from the same event, through either signal consumption API.
+    int sig = SIGRTMIN + 2;
+    sigset_t mask, saved;
+    sigemptyset(&mask);
+    sigaddset(&mask, sig);
+    CHECK(sigprocmask(SIG_BLOCK, &mask, &saved) == 0);
+    int fd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
+    CHECK(fd >= 0);
+    struct sigevent event = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = sig,
+                              .sigev_value.sival_int = 0x54ab};
+    struct itimerspec periodic = {.it_interval.tv_nsec = 1000000, .it_value.tv_nsec = 1};
+    CHECK(syscall(SYS_timer_create, CLOCK_MONOTONIC, &event, &timer) == 0 && timer > 0);
+    CHECK(syscall(SYS_timer_settime, timer, 0, &periodic, NULL) == 0);
+    CHECK(usleep(30000) == 0);
+    CHECK(syscall(SYS_timer_getoverrun, timer) == 0);
+    siginfo_t info;
+    CHECK(sigtimedwait(&mask, &info, &(struct timespec){.tv_sec = 1}) == sig);
+    CHECK(info.si_code == SI_TIMER && info.si_timerid == timer && info.si_value.sival_int == 0x54ab);
+    CHECK(info.si_overrun > 0 && syscall(SYS_timer_getoverrun, timer) == info.si_overrun);
+    CHECK(usleep(30000) == 0);
+    struct signalfd_siginfo record;
+    CHECK(read(fd, &record, sizeof(record)) == sizeof(record));
+    CHECK(record.ssi_signo == (unsigned)sig && record.ssi_code == SI_TIMER);
+    CHECK(record.ssi_tid == (unsigned)timer && record.ssi_int == 0x54ab);
+    CHECK(record.ssi_overrun > 0 && syscall(SYS_timer_getoverrun, timer) == record.ssi_overrun);
+    // A further expiration can arrive before deletion. Its pending
+    // signal would terminate a docker exec task on mask restoration.
+    CHECK(syscall(SYS_timer_delete, timer) == 0);
+    ssize_t n = read(fd, &record, sizeof(record));
+    if (n == sizeof(record)) {
+        CHECK(record.ssi_signo == (unsigned)sig && record.ssi_code == SI_TIMER);
+        CHECK(record.ssi_tid == (unsigned)timer && record.ssi_int == 0x54ab);
+        n = read(fd, &record, sizeof(record));
+    }
+    CHECK(n == -1 && errno == EAGAIN);
+    CHECK(close(fd) == 0);
+    CHECK(sigprocmask(SIG_SETMASK, &saved, NULL) == 0);
 }
 
 // WNOWAIT reports the child's real UID, including after a change in
@@ -724,6 +851,7 @@ int main(int argc, char **argv) {
         unchanged_credentials(123, 456);
         CHECK(prctl(PR_GET_SECUREBITS, 0, 0, 0, 0) == 3);
         CHECK(prctl(PR_CAPBSET_READ, CAP_SETUID, 0, 0, 0) == 0);
+        test_virtual_files();
         test_timers();
         test_wait_uid();
         test_queues(0);
@@ -732,6 +860,7 @@ int main(int argc, char **argv) {
     identity(0, 0, 0, 0);
     CHECK(prctl(PR_GET_SECUREBITS, 0, 0, 0, 0) == 2);
     unchanged_credentials(0, 0);
+    test_virtual_files();
     test_timers();
     test_wait_uid();
     test_thread_credentials();
@@ -739,6 +868,7 @@ int main(int argc, char **argv) {
     test_signals();
     test_transitions();
     test_cap_transitions();
+    test_ipc_membership();
     test_group_and_capability_changes();
     gid_t groups[] = {789, 456, 456};
     CHECK(setgroups(3, groups) == 0);

@@ -74,11 +74,11 @@ priv fn validate_address_identity(data: [u8], ceiling: u32) fails { std.os.Errno
     validate_actor_groups(std.bytes.load_u32_le(data, 20), data[NET_SOCKET_HEADER..data.len()])?
 }
 
-priv fn network_cookie(fd: i32) -> u64 needs { Linux } fails { std.os.Errno } {
+fn network_cookie(fd: i32) -> u64 needs { Linux } fails { std.os.Errno } {
     net_cookie(fd) ?? { fail std.os.Errno { code: 13 } }
 }
 
-priv fn DockerAddresses.reset(mut d: DockerAddresses) needs { Linux } {
+fn DockerAddresses.reset(mut d: DockerAddresses) needs { Linux } {
     if d.idle is .Some(port) { close(port.channel); d.idle = .None }
     d.generation = d.generation + 1
     close(d.channel)
@@ -99,16 +99,14 @@ priv fn DockerAddresses.credentials(mut d: DockerAddresses, r: Request) -> bool 
     true
 }
 
-priv fn DockerAddresses.spawn(d: DockerAddresses, stream: bool) -> BridgePort needs { Linux } fails { std.os.Errno } {
+priv fn DockerAddresses.spawn(d: DockerAddresses, role: Worker) -> BridgePort needs { Linux } fails { std.os.Errno } {
     let pair = socket_pair()?
     errdefer close(pair.0)
     defer close(pair.1)
     let port = BridgePort { channel: pair.0, local: stat_words(pair.0)?[1], peer: stat_words(pair.1)?[1] }
     let identity = d.identity.clone()
-    if stream {
-        identity.put_u32_le(4, 0)
-        identity.put_u32_le(8, 1)
-    }
+    if role is .DockerConnect || role is .DockerDatagram { identity.put_u32_le(4, 0) }
+    if role is .DockerConnect { identity.put_u32_le(8, 1) }
     transfer_binary_rights(d.factory, identity, [pair.1], 0x4040)?
     port
 }
@@ -174,7 +172,7 @@ priv fn DockerAddresses.dispatch(mut d: DockerAddresses, r: Request, mut log: Sh
     }
     errdefer d.reset()
     if d.channel < 0 {
-        let port = d.spawn(false)?
+        let port = d.spawn(.DockerAddress)?
         d.channel = port.channel
         d.inodes = [port.local, port.peer]
         let _ = descriptor_result(d.channel, 0)?
@@ -186,6 +184,24 @@ priv fn DockerAddresses.dispatch(mut d: DockerAddresses, r: Request, mut log: Sh
     if record && (code == 0 || code == 107) { log.record(inode) }
     r.respond(0, code)
     true
+}
+
+// A sender is bound to this caller's current identity and profile.
+// Regenerate it before the next use if either changes. Only the
+// capability-free child receives the socket and sanitized packet.
+fn DockerAddresses.datagram_writer(mut d: DockerAddresses, r: Request, fd: i32)
+    -> i32 needs { Linux } fails { std.os.Errno } {
+    if !d.credentials(r)? { fail std.os.Errno { code: 13 } }
+    let _ = bridge_datagram(fd, network_cookie(d.factory)?)?
+    if d.channel < 0 {
+        errdefer d.reset()
+        let port = d.spawn(.DockerDatagram)?
+        d.channel = port.channel
+        d.inodes = [port.local, port.peer]
+        let _ = descriptor_result(d.channel, 0)?
+    }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    d.channel
 }
 
 priv fn address_operation(data: [u8], net: u64, stream: bool) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
@@ -202,13 +218,14 @@ priv fn address_operation(data: [u8], net: u64, stream: bool) -> std.bytes.Bytes
     bridge_response(0)
 }
 
-priv fn address_actor(identity: [u8]) needs { Linux } fails { std.os.Errno } {
+priv fn address_actor(identity: [u8], role: Worker) needs { Linux } fails { std.os.Errno } {
     let _ = Linux.dup(1, 0)?
     close(1)
     install_actor_ids(identity, NET_SOCKET_HEADER, std.bytes.load_u32_le(identity, 4),
-        std.bytes.load_u32_le(identity, 0), BIND_SERVICE)?
+        std.bytes.load_u32_le(identity, 0), if role is .DockerDatagramSetup { 0u32 } else { BIND_SERVICE })?
     let _ = Linux.prctl(1, 9, 0, 0, 0)?
     let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    if role is .DockerDatagramSetup { datagram_actor()?; return }
     let stream = std.bytes.load_u32_le(identity, 8) == 1
     confine_worker(if stream { .DockerConnect } else { .DockerAddress })?
     let net = network_cookie(0)?
@@ -225,10 +242,12 @@ priv fn address_actor(identity: [u8]) needs { Linux } fails { std.os.Errno } {
     }
 }
 
-priv fn docker_address_loop(channel: i32, profile: bool, ceiling: u32) needs { Linux } fails { std.os.Errno } {
+priv fn docker_address_loop(channel: i32, profile: bool, ceiling: u32, role: Worker) needs { Linux } fails { std.os.Errno } {
     let _ = Linux.prctl(1, 9, 0, 0, 0)?
     let _ = Linux.prctl(4, 0, 0, 0, 0)?
-    let _ = Linux.prctl(15, c"rb-docker-ip".as_ptr(), 0, 0, 0)?
+    let packets = role is .DockerDatagramSetup
+    let name = if packets { c"rb-docker-udp".as_ptr() } else { c"rb-docker-ip".as_ptr() }
+    let _ = Linux.prctl(15, name, 0, 0, 0)?
     let _ = Linux.dup(channel, 0)?
     let _ = Linux.close_range(1, 0xffffffff, 0)?
     let label = docker_worker_profile(profile) ?? 0
@@ -246,7 +265,7 @@ priv fn docker_address_loop(channel: i32, profile: bool, ceiling: u32) needs { L
         else { Linux.landlock_new(444, [FILE_RIGHTS], 8, 0)? }
     let _ = Linux.landlock_enter(446, rules, 0)?
     close(rules.to_i32())
-    confine_worker(.DockerAddressSetup)?
+    confine_worker(role)?
     let _ = Linux.send(0, [label], 0x4000)?
     let active = 0u64
     let status: [i32; 1] = [0]
@@ -255,6 +274,7 @@ priv fn docker_address_loop(channel: i32, profile: bool, ceiling: u32) needs { L
         if msg.body.is_empty() { return }
         if msg.fds.len() != 1 || msg.fds[0] != 1 { fail std.os.Errno { code: 22 } }
         validate_address_identity(msg.body, ceiling)?
+        if packets && std.bytes.load_u32_le(msg.body, 8) != 0 { fail std.os.Errno { code: 22 } }
         // The cached datagram/bind actor and a small, fixed number of
         // connecting streams may be alive concurrently. A canceled
         // notification does not refund a slot until the child exits.
@@ -267,10 +287,11 @@ priv fn docker_address_loop(channel: i32, profile: bool, ceiling: u32) needs { L
             if reaped == 0 { break }
             active = active - 1
         }
-        if active >= BRIDGE_CONNECT_LIMIT + 2 { close(1); continue }
+        let limit = if packets { 2u64 } else { BRIDGE_CONNECT_LIMIT + 2 }
+        if active >= limit { close(1); continue }
         let child = Linux.fork_peer(56, 17, 0, 0, 0, 0) ?? { close(1); continue }
         if child == 0 {
-            try { address_actor(msg.body)? } catch {
+            try { address_actor(msg.body, role)? } catch {
                 std.os.Errno { code } => worker_exit(code),
             }
             worker_exit(0)
@@ -280,7 +301,7 @@ priv fn docker_address_loop(channel: i32, profile: bool, ceiling: u32) needs { L
     }
 }
 
-fn start_docker_addresses(mut d: DockerAddresses, process: Process) -> Broker needs { Linux } fails { std.os.Errno } {
+fn start_docker_addresses(mut d: DockerAddresses, process: Process, role: Worker) -> Broker needs { Linux } fails { std.os.Errno } {
     let pair = socket_pair()?
     errdefer close(pair.0)
     let local = stat_words(pair.0)?[1]
@@ -292,7 +313,8 @@ fn start_docker_addresses(mut d: DockerAddresses, process: Process) -> Broker ne
     }
     if pid == 0 {
         close(pair.0)
-        try { docker_address_loop(pair.1, profile, d.ceiling)? } catch {
+        let caps = if role is .DockerDatagramSetup { 0u32 } else { d.ceiling }
+        try { docker_address_loop(pair.1, profile, caps, role)? } catch {
             std.os.Errno { code } => worker_exit(code),
         }
         worker_exit(0)
@@ -360,7 +382,7 @@ test "Docker IP address requests normalize IPv4 padding and reject foreign addre
 priv fn DockerAddresses.connect(mut d: DockerAddresses, r: Request, fd: i32, data: [u8])
     needs { Linux } fails { std.os.Errno } {
     if d.pending.len() >= BRIDGE_CONNECT_LIMIT { fail std.os.Errno { code: 11 } }
-    let port = if d.idle is .Some(cached) { d.idle = .None; cached } else { d.spawn(true)? }
+    let port = if d.idle is .Some(cached) { d.idle = .None; cached } else { d.spawn(.DockerConnect)? }
     errdefer close(port.channel)
     if !r.valid() { fail std.os.Errno { code: 2 } }
     transfer_binary_rights(port.channel, data, [fd], 0x4040)?
@@ -386,5 +408,56 @@ fn DockerAddresses.finish(mut d: DockerAddresses, fds: Vec<u64>, start: u64) nee
         if pending.generation == d.generation && d.idle.is_none() { d.idle = .Some(pending.port) }
         else { close(fd) }
         pending.request.respond(0, code)
+    }
+}
+
+// A Docker bridge owns the interface and publishes service ports on
+// Linux sockets created by the workload. Use the same Blood receive
+// queue for selected connected UDP requests and named receives.
+// A non-UDP recv() remains a native call in the task's own context.
+fn bridge_receive(mut d: RouteDomain, r: Request, tasks: Vec<Task>) needs { Linux, std.sys.Clock } {
+    let fd = output_access(tasks, r).hold(r) ?? { r.direct(); return }
+    let protocol = socket_scalar(fd, 38) ?? 0
+    let retained = false
+    defer {
+        if !retained {
+            if protocol == 6 { release_tcp(d.bridge.completions, fd) }
+            else { close(fd) }
+        }
+    }
+    if protocol != 17 { r.direct(); return }
+    try {
+        let family = bridge_ip(fd)?
+        if family == 0 || network_cookie(fd)? != network_cookie(d.bridge.factory)? {
+            fail std.os.Errno { code: 13 }
+        }
+        let ep = EndpointRead { family, kind: 2, protocol, closer: -1 }
+        retained = queue_endpoint_read(mut d, ep, fd, r, 0)?
+    } catch {
+        std.os.Errno { code } => r.respond(0, code.to_u32()),
+    }
+}
+
+test "Docker UDP packet length and error queue requests stay mediated" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(0, 45)
+    data.put_u32_le(4, 0xc000003e)
+    for docker in [false, true] {
+        for limited in [false, true] {
+            let config = FilterConfig { docker, virtual_udp: true, virtual_tcp: true, landlock: limited }
+            let filter = workload_filter(config)
+            for fd in [3u32, FUSE_FIRST, FUSE_END] {
+                data.put_u32_le(16, fd)
+                data.put_u64_le(48, 0)
+                for flags in [0u32, 2, 32, 34, 64, 256, 0x2000, 0x2060] {
+                    data.put_u32_le(40, flags)
+                    let mediated = virtual_slot(fd) || (docker && !limited && (flags & 0x2020) != 0)
+                    assert evaluate(filter, data)? == (if mediated { NOTIFY } else { ALLOW })
+                }
+                data.put_u32_le(40, 0)
+                data.put_u64_le(48, 0x100000000)
+                assert evaluate(filter, data)? == NOTIFY
+            }
+        }
     }
 }

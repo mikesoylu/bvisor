@@ -12,6 +12,10 @@ struct IpcScope {
     pin: i32 = -1
     uid: u32 = 0xffffffff
     gid: u32 = 0xffffffff
+    // Only a current traced Docker caller carries this field. Never
+    // persist its filesystem identity on an IPC object.
+    fsgid: u32 = 0xffffffff
+    process: Option<IpcProcess> = .None
     cuid: u32 = 0xffffffff
     cgid: u32 = 0xffffffff
 }
@@ -62,8 +66,41 @@ fn ipc_identity(status: str, field: str, column: u64) -> u32 fails { std.os.Errn
     ids[column]
 }
 
-fn IpcScope.shift(owner: IpcScope, caller: IpcScope, r: Request) -> u32 needs { Linux } fails { std.os.Errno } {
+priv fn ipc_membership(owner: IpcScope, raw: [u8]) -> u32 fails { std.os.Errno } {
+    if raw.len() > 65536 * 4 || raw.len() % 4 != 0 { fail std.os.Errno { code: 13 } }
+    let shift = 0u32
+    for i in 0..(raw.len() / 4) {
+        let group = std.bytes.load_u32_le(raw, i * 4)
+        if group >= DOCKER_ID_COUNT { fail std.os.Errno { code: 13 } }
+        if owner.gid == group || owner.cgid == group { shift = 3 }
+    }
+    shift
+}
+
+// The same thread snapshots back getgroups, clone and successful
+// setgroups stops. Cache a cold list only after validating the complete
+// status record and notification. If the storage budget is full, the
+// current request still uses that list and the next one samples again.
+priv fn TaskCredentials.ipc_groups(mut d: TaskCredentials, owner: IpcScope, r: Request)
+    -> u32 needs { Linux } fails { std.os.Errno } {
+    let tid = r.tid.to_i32()
+    if d.versions.lookup(tid) is .Some(key) {
+        if d.groups.get_view(key) is .Some(list) { return ipc_membership(owner, list.bytes)? }
+    }
+    let groups = credential_groups(guest_credential_status(r.tid))?
+    let shift = ipc_membership(owner, groups)?
+    if !r.valid() { fail std.os.Errno { code: 13 } }
+    d.set_groups(tid, move groups)
+    shift
+}
+
+fn IpcScope.shift(owner: IpcScope, caller: IpcScope, r: Request, mut d: TaskCredentials)
+    -> u32 needs { Linux } fails { std.os.Errno } {
     if owner.owns(caller.uid) { return 6 }
+    if caller.fsgid != 0xffffffff {
+        if owner.gid == caller.fsgid || owner.cgid == caller.fsgid { return 3 }
+        return d.ipc_groups(owner, r)?
+    }
     let status = guest_credential_status(r.tid)
     if !r.valid() { fail std.os.Errno { code: 13 } }
     ipc_group_shift(owner, status)?
@@ -132,8 +169,15 @@ fn IpcScope.transfer(scope: IpcScope, data: [u8], uid: u32, gid: u32) -> IpcScop
 
 // The dispatcher borrows the membership pin. Only an object that
 // outlives this request takes an owned copy with retain().
-fn ipc_scope(k: Kernel, r: Request) -> IpcScope needs { Linux } fails { std.os.Errno } {
+fn ipc_scope(k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapPlatform)
+    -> IpcScope needs { Linux } fails { std.os.Errno } {
     if !k.system_guest && !k.docker { return IpcScope {} }
+    if k.docker && !k.system_guest && platform.traced() {
+        let ids = d.primary(r)?
+        // Unlike a pure getuid reply, this can precede a mutation.
+        if !r.valid() { fail std.os.Errno { code: 3 } }
+        return IpcScope { uid: ids.users[1], gid: ids.gids[1], fsgid: ids.gids[3] }
+    }
     if !r.valid() { fail std.os.Errno { code: 3 } }
     let status = guest_credential_status(r.tid)
     let uid = ipc_identity(status, "Uid:", 1)?
@@ -148,8 +192,10 @@ fn ipc_scope(k: Kernel, r: Request) -> IpcScope needs { Linux } fails { std.os.E
 }
 
 fn IpcScope.retain(scope: IpcScope) -> IpcScope needs { Linux } fails { std.os.Errno } {
-    if scope.pin < 0 { return scope }
     let held = scope
+    held.fsgid = 0xffffffff
+    held.process = .None
+    if scope.pin < 0 { return held }
     held.pin = Linux.fcntl(scope.pin, 1030, 3)?
     held
 }
@@ -161,16 +207,97 @@ fn ipc_view(k: Kernel, request: Option<Request>) -> Option<u64> needs { Linux } 
     .Some(k.system_ipc.group(r.tid.to_i32()))
 }
 
-fn ipc_dispatch(mut k: Kernel, r: Request) needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+// IPC reports IDs in the sandbox's original PID namespace. An exec
+// job with its own namespace can have a different innermost getpid().
+// Never derive this pair from a guest-supplied PID.
+@derive(Copy)
+struct IpcProcess { host: i32, guest: u32 }
+
+fn ipc_process_ids(status: str) -> Option<IpcProcess> {
+    let ids = (descriptor_info(status, "NStgid:") ?? "").split("\t")
+    if ids.len() < 2 { return .None }
+    let host = id_number(ids[0]) ?? 0
+    let guest = id_number(ids[1]) ?? 0
+    if host <= 0 || guest <= 0 { return .None }
+    .Some(IpcProcess { host, guest: guest.to_u32() })
+}
+
+// Only a traced, existing group generation can retain a process ID.
+// CLONE_THREAD siblings share it. Fork, exec and TID reuse get fresh
+// groups. The caller still confirms the reply before modifying data.
+priv fn TaskIdentities.ipc_sender(mut table: TaskIdentities, r: Request) -> Option<IpcProcess> needs { Linux } {
+    let birth = table.births.lookup(r.tid.to_i32()) ?? { return .None }
+    let state = table.groups.lookup(birth.group) ?? { return .None }
+    if state.ipc_process.is_some() { return state.ipc_process }
+    if !r.valid() { return .None }
+    let who = ipc_process_ids(guest_credential_status(r.tid)) ?? { return .None }
+    if !r.valid() { return .None }
+    state.ipc_process = .Some(who)
+    table.groups.insert(birth.group, state)
+    .Some(who)
+}
+
+priv fn reports_ipc_process(r: Request) -> bool {
+    if r.nr == 66 {
+        let cmd = r.c & 0xfffffeff
+        return cmd == 16 || cmd == 17
+    }
+    r.nr == 65 || r.nr == 69 || r.nr == 70 || r.nr == 220
+}
+
+fn ipc_dispatch(mut k: Kernel, r: Request, mut tracer: CloneTracer)
+    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     if k.queues.shared { r.direct(); return }
-    let scope = ipc_scope(k, r)?
-    if r.nr >= 68 && r.nr <= 71 { queue_call(mut k.queues, scope, r) }
+    let scope = ipc_scope(k, r, mut tracer.credentials, tracer.backend)?
+    if !k.system_guest && tracer.backend.traced() && trace_undo(k) && reports_ipc_process(r) {
+        scope.process = tracer.identities.ipc_sender(r)
+    }
+    if r.nr >= 68 && r.nr <= 71 { queue_call(mut k.queues, scope, r, mut tracer.credentials) }
     else {
         let owner = if trace_undo(k) && (r.nr == 65 || r.nr == 220) {
             k.sems.owners.of_task(r.tid.to_i32())
         } else { 0u64 }
-        sem_call(mut k.sems, scope, r, k.queues.uid, k.queues.gid, owner)
+        sem_call(mut k.sems, scope, r, k.queues.uid, k.queues.gid, owner, mut tracer.credentials)
     }
+}
+
+test "SysV sender PIDs use the first sandbox namespace and follow only one thread group" {
+    for invalid in ["", "NStgid:\t7\n", "NStgid:\t14\t0\n", "NStgid:\tbad\t22\n"] {
+        assert ipc_process_ids(invalid).is_none()
+    }
+    let sender = ipc_process_ids("NStgid:\t1234\t32\t1\n") ?? { assert false; return }
+    assert sender.host == 1234 && sender.guest == 32
+    let table = TaskIdentities {}
+    table.new_group(1234, TaskGroup {})
+    let birth = table.births.lookup(1234) ?? { assert false; return }
+    table.groups.insert(birth.group, TaskGroup { ipc_process: .Some(sender) })
+    table.born(1234, 7000, .Worker)
+    table.born(7000, 7001, .Process)
+    let sibling = table.group_state(7000) ?? { assert false; return }
+    let forked = table.group_state(7001) ?? { assert false; return }
+    assert sibling.ipc_process.is_some() && forked.ipc_process.is_none()
+    table.forget(7000)
+    table.executed(1234, sibling, .None)
+    table.born(1234, 7000, .Worker)
+    let replaced = table.group_state(7000) ?? { assert false; return }
+    assert replaced.ipc_process.is_none()
+}
+
+test "IPC membership checks include both owner and creator with bounded mapped groups" {
+    let owner = IpcScope { uid: 101, gid: 900, cuid: 102, cgid: 42 }
+    let data = std.bytes.Bytes.new()
+    assert ipc_membership(owner, data)? == 0
+    data.push_u32_le(65535)
+    data.push_u32_le(7)
+    data.push_u32_le(7)
+    assert ipc_membership(owner, data)? == 0
+    data.push_u32_le(42)
+    assert ipc_membership(owner, data)? == 3
+    data.put_u32_le(12, 900)
+    assert ipc_membership(owner, data)? == 3
+    data.push_u32_le(65536)
+    assert (try ipc_membership(owner, data)).is_err()
+    assert (try ipc_membership(owner, data.view_range(0, 17))).is_err()
 }
 
 test "nested IPC generations and budgets are independent of the controller" {

@@ -19,6 +19,7 @@ from benchmark import bundle_at, install_binary
 import shim_cases
 import udp_relay
 import tcp_relay
+import application_delivery
 import application_parent
 import application_jobs
 import application_tasks
@@ -20761,6 +20762,66 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
         self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target, "back",
                                    stdin="r"), "restored timer groups\n")
 
+    def test_signal_delivery(self):
+        seen = json.loads(self.call("do", "python3", "-ISB", "-c", application_delivery.GUEST))
+        for name in ("timer create", "signalfd", "initial overrun", "periodic arm", "before first read",
+                     "disarm", "rearm", "one shot overrun", "delete", "process arm", "thread arm", "mixed arm"):
+            self.assertEqual(seen[name], 0, name)
+        for name in ("blocked pending", "disarmed overrun", "still last overrun", "last fd overrun",
+                     "process one waiter", "thread one waiter", "thread target", "process masks", "thread masks",
+                     "process event", "thread event", "process losing waiter", "thread losing waiter",
+                     "mixed pending", "mixed event", "mixed loser", "mixed consumed"):
+            self.assertIs(seen[name], True, name)
+        self.assertEqual(seen["first wait"], [0, -2, True, True, True])
+        self.assertEqual(seen["last overrun"], [True, True])
+        self.assertTrue(seen["fd timer ID"])
+        self.assertEqual(seen["fd receive"], [True, -2, True, True])
+        self.assertEqual(seen["one shot"], [0, -2, True, False, True])
+        self.assertEqual(seen["empty again"], "EAGAIN")
+        self.assertEqual(seen["after delete"], "EINVAL")
+
+    @unittest.skipUnless(TRACED, "requires traced signal waits")
+    def test_signal_wait_receipts(self):
+        path = self.dir / "receipts"
+        self.call("--final-metrics-log", path, "do", "python3", "-ISB", "-c", application_delivery.COUNTER)
+        receipts = next(int(row.split()[-1]) for row in path.read_text().splitlines()
+                        if row.startswith("bvisor_signal_wait_receipts_total"))
+        # Empty polls, failed copy-out and signalfd reads do not count.
+        self.assertEqual(receipts, 3 + 2 * 20 + 4)
+
+    @unittest.skipUnless(TRACED, "requires traced signal waits")
+    def test_checkpoint_worker_signal_wait(self):
+        source = self.checkpoint_guest(application_delivery.WORKER_WAIT)
+        pid = self.state("source")["pid"]
+        task = Path(f"/proc/{pid}/task")
+        deadline = time.monotonic() + 3
+        while not any((tid / "syscall").read_text().startswith("128 ") for tid in task.iterdir()):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.005)
+        target = self.dir / "worker-wait"
+        self.call("checkpoint", "--leave-running", "--image-path", target, "source")
+        source.stdin.write("r")
+        source.stdin.flush()
+        self.assertTrue(select.select([source.stdout], [], [], 3)[0])
+        self.assertEqual(source.stdout.readline(), "worker received\n")
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target, "back",
+                                   stdin="r"), "worker received\n")
+
+    @unittest.skipUnless(TRACED, "requires traced POSIX timers")
+    def test_checkpoint_signal_timer_receipts(self):
+        self.checkpoint_guest(self.pending_timer_helpers() + application_timers.RESTORED_SIGNALS)
+        target = self.dir / "timers"
+        self.call("checkpoint", "--image-path", target, "source")
+        self.call("delete", "-f", "source")
+        path = self.dir / "receipts"
+        self.assertEqual(self.call("--final-metrics-log", path, "restore", "-b", self.bundle,
+                                   "--image-path", target, "back", stdin="r"), "signal timers\n")
+        entries = path.read_text().splitlines()
+        counts = next(int(row.split()[-1]) for row in entries if row.startswith("bvisor_task_completions_total"))
+        self.assertGreaterEqual(counts, 48 * 3)
+        receipts = next(int(row.split()[-1]) for row in entries if row.startswith("bvisor_signal_wait_receipts_total"))
+        self.assertEqual(receipts, 2)
+
     def test_application_timers(self):
         spec = self.configure("python3", "-ISB", "-c", application_timers.GUEST)
         spec["linux"]["namespaces"].append({"type": "time"})
@@ -20825,9 +20886,9 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
                       application_waits.COUNTER, str(repeats))
             counts.append(next(int(row.split()[-1]) for row in path.read_text().splitlines()
                                if row.startswith("bvisor_task_completions_total")))
-        # Four exit peeks, two polls, then eight observations across
-        # several jobs, including a subreaper and a leaderless group.
-        self.assertGreaterEqual(counts[1] - counts[0], 48 * 14 - 4, counts)
+        # Four main-thread and two sibling exit peeks, two polls, then
+        # eight observations across jobs and a leaderless process group.
+        self.assertGreaterEqual(counts[1] - counts[0], 48 * 16 - 4, counts)
 
     def test_application_tasks(self):
         self.configure("python3", "-ISB", "-c", application_tasks.GUEST, "traced" if TRACED else "notify")
@@ -21007,6 +21068,30 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                     tracked = TRACED and n < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024
                     self.assertGreaterEqual(count, 37 + int(tracked))
 
+    def test_file_statfs(self):
+        program = Path(__file__).with_name("file_statfs.py").read_text()
+        for flags in ([], ["--fuse=false"], ["--fuse=compat"]):
+            with self.subTest(flags=flags):
+                output = self.call(*flags, "do", "python3", "-ISB", "-", *(["proxy"] if PROXY else []), stdin=program)
+                self.assertEqual(output, "filesystem metadata passed\n")
+
+    def test_file_dirfd(self):
+        program = Path(__file__).with_name("file_dirfd.py").read_text()
+        for n, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"dirfd{n}"
+                result = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(result, "directory descriptors passed\n")
+                imports = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                               if row.startswith("bvisor_vfs_directory_imports_total"))
+                if TRACED and not PROXY and n < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
+                    # The original, a native duplicate and its replacement.
+                    # Repeated use, fork, and shared-table swaps must not
+                    # keep importing copies of the same description.
+                    self.assertEqual(imports, 3)
+                else:
+                    self.assertEqual(imports, 0)
+
     def test_file_cwd(self):
         program = Path(__file__).with_name("file_cwd.py").read_text()
         for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
@@ -21023,6 +21108,23 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 else:
                     self.assertEqual(hits, 0)
 
+    def test_file_send(self):
+        program = Path(__file__).with_name("file_send.py").read_text()
+        modes = ([], ["--ignore-cgroups"], ["--ignore-cgroups", "--fuse=false"],
+                 ["--ignore-cgroups", "--fuse=compat"])
+        for n, flags in enumerate(modes):
+            with self.subTest(flags=flags):
+                final = self.dir / f"send{n}"
+                result = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(result, "file sends passed\n")
+                count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                             if row.startswith("bvisor_vfs_copies_total"))
+                if not TRACED or PROXY or n == 3:
+                    self.assertEqual(count, 0)
+                elif n and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
+                    # Four completed sends, including EOF, for both backing types.
+                    self.assertEqual(count, 8)
+
     def test_file_copy(self):
         program = Path(__file__).with_name("file_copy.py").read_text()
         modes = ([], ["--ignore-cgroups"], ["--ignore-cgroups", "--fuse=compat"],
@@ -21038,6 +21140,13 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                     self.assertEqual(count, 0)
                 elif n:
                     self.assertEqual(count, 16)
+
+    def test_file_residency(self):
+        program = Path(__file__).with_name("file_residency.py").read_text()
+        for flags in ([], ["--fuse=false"], ["--fuse=compat"]):
+            with self.subTest(flags=flags):
+                result = self.call(*flags, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(result, "mapped page residency passed\n")
 
     def test_file_mapping(self):
         program = Path(__file__).with_name("file_mapping.py").read_text()
@@ -21383,7 +21492,11 @@ assert Path('/proc/sys/net/ipv4/ip_unprivileged_port_start').read_text().strip()
     def test_memlock_denied_without_limits(self):
         self.call("--allow-mlock", "--ignore-cgroups", "do", "true", code=1)
         policy = self.call("--allow-mlock", "help", "syscalls")
-        for row in ("149\tmlock\tLinux", "151\tmlockall\tconditional", "325\tmlock2\tconditional"):
+        for row in ("149\tmlock\tLinux", "151\tmlockall\tconditional", "325\tmlock2\tconditional",
+                    "150\tmunlock\tLinux", "152\tmunlockall\tLinux"):
+            self.assertIn(row, policy)
+        policy = self.call("help", "syscalls")
+        for row in ("27\tmincore\tsupervisor", "150\tmunlock\tsupervisor", "152\tmunlockall\tsupervisor"):
             self.assertIn(row, policy)
 
     @unittest.skipUnless(os.environ.get("RB_CGROUP_ROOT"), "provide delegated RB_CGROUP_ROOT")
@@ -23880,6 +23993,12 @@ print(os.getpid())
         self.save(config)
         self.assertEqual(self.call("run", "-b", self.bundle, "low", stdin=program), "TCP loopback passed\n")
 
+    def test_reuse_ports(self):
+        source = Path(__file__).with_name("reuse_ports.py").read_text()
+        for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
+            self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=source),
+                             "Reuseport checks passed\n")
+
     def test_datagram_controls(self):
         source = Path(__file__).with_name("datagram_fields.py").read_text()
         for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
@@ -24217,6 +24336,43 @@ os.write(1, b"alias waits passed\n")
         self.assertEqual(self.call("do", "python3", "-ISB", "-", mode, stdin=program),
                          f"Queue notifications {outcome}\n")
 
+    def test_posix_queue_small_table(self):
+        program = Path(__file__).with_name("posix_notify.py").read_text()
+        mode = "enabled" if TRACED and not PROXY else "disabled"
+        outcome = "passed" if mode == "enabled" else "unavailable"
+        config = self.configure("python3", "-ISB", "-c", program, mode)
+        config["process"]["rlimits"] = [dict(type="RLIMIT_NOFILE", soft=512, hard=1024)]
+        self.save(config)
+        self.assertEqual(self.call("run", "-b", self.bundle, "small"), f"Queue notifications {outcome}\n")
+        config["process"]["args"] = ["python3", "-ISB", "-c", r"""
+import ctypes as c, errno
+lib = c.CDLL(None, use_errno=True)
+assert lib.syscall(244, -1, None) == -1 and c.get_errno() == errno.EACCES
+"""]
+        config["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=["mq_notify"], action="SCMP_ACT_ERRNO", errnoRet=13)])
+        self.save(config)
+        self.call("run", "-b", self.bundle, "restricted")
+
+    @unittest.skipUnless(TRACED and not PROXY, "requires private tracked queue registrations")
+    def test_posix_queue_notify_namespaces(self):
+        self.configure("sleep", "30")
+        self.launch()
+        local = Path(__file__).with_name("posix_notify.py").read_text()
+        self.assertEqual(self.call("exec", "--new-pidns", "test", "python3", "-ISB", "-c", local, "enabled"),
+                         "Queue notifications passed\n")
+        program = Path(__file__).with_name("posix_namespaces.py").read_text()
+        run = ["test", "python3", "-ISB", "-c", program]
+        for listener, sender in [(["--new-pidns"], []), ([], ["--new-pidns"]),
+                                 (["--new-pidns"], ["--new-pidns"])]:
+            with subprocess.Popen(self.cmd + ["exec", *listener, *run, "register"],
+                                  stdout=subprocess.PIPE, text=True) as proc:
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                self.assertEqual(proc.stdout.readline(), "armed\n")
+                self.call("exec", *sender, *run, "send")
+                self.assertEqual(proc.wait(timeout=8), 0)
+            self.call("exec", *run, "rearm")
+
     @unittest.skipUnless(TRACED and not PROXY, "requires private tracked queue registrations")
     def test_posix_queue_metadata(self):
         program = Path(__file__).with_name("posix_metadata.py").read_text()
@@ -24257,6 +24413,23 @@ os.write(1, b'restored queue metadata\n')
         program = Path(__file__).with_name("semaphore_waiters.py").read_text()
         self.assertEqual(self.call("do", "python3", "-ISB", "-", stdin=program),
                          "semaphore waiter checks passed\n")
+
+    def test_ipc_sender_namespaces(self):
+        self.configure("sleep", "30")
+        self.launch()
+        program = Path(__file__).with_name("ipc_senders.py").read_text()
+        for flags in ([], ["--new-pidns"]):
+            pid = self.dir / ("nested" if flags else "regular")
+            report = self.call("exec", *flags, "--internal-pid-file", pid, "test",
+                               "python3", "-ISB", "-c", program)
+            caller, own, child, peer = json.loads(report)
+            self.assertEqual(own, int(pid.read_text()))
+            if flags:
+                self.assertEqual(caller, 1)
+                self.assertNotEqual(own, caller)
+                self.assertNotEqual(peer, child)
+            else:
+                self.assertEqual([caller, child], [own, peer])
 
     def test_sysv_ipc(self):
         program = Path(__file__).with_name("sysv.py").read_text()

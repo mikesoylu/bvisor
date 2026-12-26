@@ -71,22 +71,77 @@ assert lib.syscall(61, child, c.byref(status), 0x80000000, 0) == child
 assert status.value == 23 << 8
 os.close(fd)
 
-# Even when another thread does the wait, the original parent is the
-# only process that can consume the status.
-child = os.fork()
-if not child:
-    os._exit(69)
-assert os.waitid(os.P_PID, child, peek).si_status == 69
-observed = []
-def sibling():
-    error(errno.ECHILD, 247, os.P_PID, child, 0, flags | 0x20000000, 0)
-    observed.append(os.waitid(os.P_PID, child, flags).si_status)
-    observed.append(os.waitpid(child, 0))
-worker = threading.Thread(target=sibling)
-worker.start()
-worker.join()
-assert observed == [69, (child, 69 << 8)]
-error(errno.ECHILD, 247, os.P_PID, child, 0, flags, 0)
+# A thread in the parent's group can observe by either selector.
+# Another thread reaps the same zombie exactly once. The held pidfd
+# cannot keep an already consumed status visible to the observer.
+for consume_fd in (False, True):
+    child = os.fork()
+    if not child:
+        os._exit(69)
+    fd = os.pidfd_open(child)
+    assert os.waitid(os.P_PID, child, peek).si_status == 69
+    observed = []
+    ready, reaped = threading.Event(), threading.Event()
+
+    def sibling():
+        for kind, target in ((os.P_PID, child), (os.P_PIDFD, fd)):
+            error(errno.ECHILD, 247, kind, target, 0, flags | 0x20000000, 0)
+            event = os.waitid(kind, target, flags)
+            assert event.si_pid == child and event.si_uid == os.getuid()
+            observed.append(event.si_status)
+        ready.set()
+        assert reaped.wait(3)
+        for kind, target in ((os.P_PID, child), (os.P_PIDFD, fd)):
+            error(errno.ECHILD, 247, kind, target, 0, flags, 0)
+        observed.append("gone")
+
+    def reap():
+        assert ready.wait(3)
+        if consume_fd:
+            event = os.waitid(os.P_PIDFD, fd, os.WEXITED)
+            observed.append((event.si_pid, event.si_status << 8))
+        else:
+            observed.append(os.waitpid(child, 0))
+        reaped.set()
+
+    workers = [threading.Thread(target=fn) for fn in (sibling, reap)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    assert observed == [69, 69, (child, 69 << 8), "gone"], observed
+    error(errno.ECHILD, 247, os.P_PID, child, 0, flags, 0)
+    os.close(fd)
+
+# A concurrent observer can see the original exit or ECHILD. After
+# the consuming wait returns, the same pidfd must always give ECHILD.
+for turn in range(8):
+    child = os.fork()
+    if child == 0:
+        os._exit(42 + turn)
+    fd = os.pidfd_open(child)
+    assert os.waitid(os.P_PID, child, peek).si_status == 42 + turn
+    start = threading.Barrier(2, timeout=3)
+    seen = []
+
+    def observe():
+        kind, target = (os.P_PIDFD, fd) if turn & 1 else (os.P_PID, child)
+        start.wait()
+        try:
+            result = os.waitid(kind, target, flags)
+        except ChildProcessError:
+            seen.append("consumed")
+        else:
+            seen.append((result.si_pid, result.si_uid, result.si_status))
+
+    worker = threading.Thread(target=observe)
+    worker.start()
+    start.wait()
+    assert os.waitpid(child, 0) == (child, (42 + turn) << 8)
+    worker.join()
+    assert seen in (["consumed"], [(child, os.getuid(), 42 + turn)]), seen
+    error(errno.ECHILD, 247, os.P_PIDFD, fd, 0, flags, 0)
+    os.close(fd)
 
 # A new subreaper inherits a grandchild in a different process group.
 # The last PID of a dead group leader is still a valid job selector.
@@ -127,7 +182,7 @@ error(errno.ECHILD, 247, os.P_PID, child, 0, peek, 0)
 
 
 COUNTER = r"""
-import ctypes as c, os, sys
+import ctypes as c, os, sys, threading
 lib = c.CDLL(None)
 rounds = int(sys.argv[1])
 child = os.fork()
@@ -142,6 +197,18 @@ for i in range(rounds):
     for kind, target in selectors:
         assert lib.syscall(247, kind, target, out, os.WEXITED | os.WNOWAIT, 0) == 0
         assert out[4] == child and out[6] == 83
+observed = []
+def sibling():
+    status = (c.c_uint * 32)()
+    for _ in range(rounds):
+        for kind, target in selectors[:2]:
+            assert lib.syscall(247, kind, target, status, os.WEXITED | os.WNOWAIT, 0) == 0
+            assert status[4] == child and status[6] == 83
+    observed.append(True)
+worker = threading.Thread(target=sibling)
+worker.start()
+worker.join()
+assert observed == [True]
 assert os.waitpid(child, 0) == (child, 83 << 8)
 os.close(fd)
 read, write = os.pipe()

@@ -5,6 +5,16 @@ namespace bvisor
 // destination. No guest address or guest-selected PID survives register.
 const MQ_NOTICES: u64 = 128
 
+// The all-slot FUSE filter already notifies every close. Fixed
+// replacements stop at TRACE or on that same listener, and the late
+// close_range rule plus exec and exit stops complete the lifetime.
+// No VFS file mirror or additional ordinary read/close rule is needed.
+fn FilterConfig.queue_lifetime(config: FilterConfig) -> bool {
+    if config.shared_ipc || config.system_guest || !config.backend.traced() { return false }
+    if config.file_tables() { return true }
+    (config.file_worker || config.docker) && config.guest_fuse && config.fuse_compat
+}
+
 @derive(Copy)
 struct MqEvent {
     signal: u32 = 0
@@ -18,6 +28,7 @@ struct MqNotice {
     listener: i32
     owner: i32
     pin: i32
+    receiver_ns: i32 = -1
     queue: i32
     device: u64
     inode: u64
@@ -45,6 +56,7 @@ priv fn queue_event(data: [u8]) -> MqEvent fails { std.os.Errno } {
 fn PosixQueues.withdraw(mut q: PosixQueues, i: u64) needs { Linux } {
     let notice = q.notices.swap_remove(i) ?? { return }
     close(notice.pin)
+    close(notice.receiver_ns)
     close(notice.queue)
 }
 
@@ -83,9 +95,7 @@ fn register_queue(mut q: PosixQueues, r: Request, root: i32) needs { Linux } fai
     let _ = Linux.mq_info(245, fd.to_i64(), 0, mut attr)?
     let status = guest_credential_status(r.tid)
     let groups = (descriptor_info(status, "NStgid:") ?? "").split("\t")
-    // Sender PIDs are projected into this guest's first PID namespace.
-    // A task in a further nested namespace needs a different projection.
-    if groups.len() != 2 { fail std.os.Errno { code: 1 } }
+    if groups.len() < 2 { fail std.os.Errno { code: 1 } }
     let owner = id_number(groups[0]) ?? { fail std.os.Errno { code: 3 } }
     if owner <= 0 { fail std.os.Errno { code: 3 } }
     if !r.valid() { return }
@@ -98,11 +108,22 @@ fn register_queue(mut q: PosixQueues, r: Request, root: i32) needs { Linux } fai
     if found.is_some() { fail std.os.Errno { code: 16 } }
     if q.notices.len() >= MQ_NOTICES { fail std.os.Errno { code: 12 } }
     let pin = Linux.pidfd(434, owner.to_i64(), 0)?.to_i32()
-    defer { if !keep { close(pin) } }
+    let receiver_ns = -1i32
+    defer { if !keep { close(pin); close(receiver_ns) } }
+    // A separate exec PID namespace needs its own projection for
+    // sender metadata. Pin the live caller's namespace now, and check
+    // that it sees the process we just pinned under its innermost PID.
+    if groups.len() > 2 {
+        receiver_ns = ipc_reader(0, .Some(r)) ?? { fail std.os.Errno { code: 1 } }
+        let inner = id_number(groups[groups.len() - 1]) ?? 0
+        if inner <= 0 || Linux.ioctl_arg(receiver_ns, 0x8004b709, owner)? != inner {
+            fail std.os.Errno { code: 3 }
+        }
+    }
     if readable(pin, 0) || !r.valid() { fail std.os.Errno { code: 3 } }
     if !r.complete(0, 0) { return }
     q.serial = q.serial + 1
-    q.notices.push(MqNotice { serial: q.serial, listener: r.fd, owner, pin, queue: fd,
+    q.notices.push(MqNotice { serial: q.serial, listener: r.fd, owner, pin, receiver_ns, queue: fd,
         device: st[0], inode: st[1], event })
     keep = true
 }
@@ -122,7 +143,13 @@ fn queue_delivery(q: PosixQueues, op: PosixQueueOp) -> MqDelivery needs { Linux 
     if groups.len() < 2 || users.len() != 4 { fail std.os.Errno { code: 3 } }
     let pid = id_number(groups[1]) ?? { fail std.os.Errno { code: 3 } }
     let uid = std.num.parse_u64(users[0]) ?? { fail std.os.Errno { code: 3 } }
-    if pid <= 0 || uid >= 0xffffffff || !op.request.valid() { fail std.os.Errno { code: 3 } }
+    if pid <= 0 || uid >= 0xffffffff { fail std.os.Errno { code: 3 } }
+    if notice.receiver_ns >= 0 {
+        // An ancestor or a sibling PID namespace may be invisible.
+        // Never substitute an outer PID when translation fails.
+        pid = std.num.max(Linux.ioctl_arg(notice.receiver_ns, 0x8004b709, op.request.tid.to_i32()) ?? 0, 0)
+    }
+    if !op.request.valid() { fail std.os.Errno { code: 3 } }
     MqDelivery { serial: notice.serial, pid: pid.to_u32(), uid: uid.to_u32() }
 }
 
@@ -184,9 +211,26 @@ test "queue registrations require file lifetime tracking and a private IPC names
             assert evaluate(workload_filter(config), data)? == (if platform.traced() { NOTIFY } else { EPERM })
             if platform.traced() { assert strace_filter("mq_notify", platform, true)?.contains(244) }
             config.fuse_compat = true
-            assert evaluate(workload_filter(config), data)? == EPERM
-            config.fuse_compat = false
+            let compat = workload_filter(config)
+            assert !config.file_tables() && config.queue_lifetime() == platform.traced()
+            assert evaluate(compat, data)? == (if platform.traced() { NOTIFY } else { EPERM })
+            if platform.traced() {
+                data.put_u32_le(0, 3)
+                assert evaluate(compat, data)? == NOTIFY
+                for nr in [33u32, 292] {
+                    data.put_u32_le(0, nr)
+                    assert evaluate(compat, data)? == (TRACE_SCALAR | nr)
+                    data.put_u32_le(24, 513)
+                    assert evaluate(compat, data)? == NOTIFY
+                    data.put_u32_le(24, 0)
+                }
+                data.put_u32_le(0, 436)
+                assert evaluate(table_range_policy(false), data)? == (TRACE_SCALAR | 436)
+                data.put_u32_le(0, 244)
+            }
             config.shared_ipc = true
+            assert !config.queue_lifetime() && evaluate(workload_filter(config), data)? == EPERM
+            config.fuse_compat = false
             assert evaluate(workload_filter(config), data)? == EPERM
         }
     }

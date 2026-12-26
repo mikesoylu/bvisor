@@ -295,3 +295,36 @@ check(parent, 90)
 check(arm(100), 100)
 os.write(1, b"restored timer groups\n")
 """
+
+
+
+RESTORED_SIGNALS = r"""
+# The pending timer has already expired at replay. The other one-shot
+# stays armed. Both report zero overruns until the guest changes them.
+pending = arm(10, False)
+event = struct.pack("Qiii", 0x54ab, 12, 0, 0).ljust(64, b"\0")
+active = c.c_int(-1)
+assert lib.syscall(222, 1, event, c.byref(active)) == 0
+Spec = c.c_long * 4
+assert lib.syscall(223, active, 0, Spec(0, 0, 60, 0), 0) == 0
+barrier()
+for _ in range(48):
+    spec = Spec(1, 2, 3, 4)
+    assert lib.syscall(224, pending, spec) == 0 and not any(spec)
+    assert lib.syscall(225, pending) == 0
+    assert lib.syscall(225, active) == 0
+spec = Spec()
+assert lib.syscall(224, active, spec) == 0 and 30 < spec[2] <= 60, spec[:]
+verify(10, pending)
+# A native timer_settime invalidates the sealed one-shot knowledge.
+assert lib.syscall(223, active, 0, Spec(0, 1000000, 0, 1), 0) == 0
+time.sleep(.045)
+mask = c.c_ulong(1 << 11)
+info = c.create_string_buffer(128)
+assert lib.syscall(128, c.byref(mask), info, (c.c_long * 2)(1, 0), 8) == 12, c.get_errno()
+sig, error, code, timer, over, value = struct.unpack_from("iii4xiiQ", info.raw)
+assert (sig, error, code, timer, value) == (12, 0, -2, active.value, 0x54ab)
+assert over > 0 and lib.syscall(225, active) == over
+assert lib.syscall(226, active) == 0
+os.write(1, b"signal timers\n")
+"""

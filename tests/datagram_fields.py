@@ -2,6 +2,7 @@
 import errno
 import socket
 import struct
+import time
 
 
 def invalid(sender, fields, code):
@@ -55,4 +56,64 @@ def exercise(family, host, level):
 
 exercise(socket.AF_INET, "127.0.0.1", socket.IPPROTO_IP)
 exercise(socket.AF_INET6, "::1", socket.IPPROTO_IPV6)
+
+def timestamps(family, host):
+    level = socket.SOL_SOCKET
+    with socket.socket(family, socket.SOCK_DGRAM) as sender, socket.socket(family, socket.SOCK_DGRAM) as reader:
+        reader.bind((host, 0))
+        sender.connect(reader.getsockname())
+        reader.settimeout(3)
+        with reader.dup() as alias:
+            for key, scale in ((29, 1_000), (35, 1)):
+                alias.setsockopt(level, key, 1)
+                assert reader.getsockopt(level, key) == 1
+                assert reader.getsockopt(level, 35 if key == 29 else 29) == 0
+                start = time.time_ns()
+                sender.send(b"timestamp")
+                end = time.time_ns()
+                data, controls, flags, _ = alias.recvmsg(64, 128, socket.MSG_PEEK)
+                assert not flags and data == b"timestamp"
+                assert len(controls) == 1 and controls[0][:2] == (level, key)
+                sec, part = struct.unpack("=QQ", controls[0][2])
+                stamp = sec * 1_000_000_000 + part * scale
+                assert start - scale <= stamp <= end + scale, (start, stamp, end)
+                time.sleep(0.002)
+                assert reader.recvmsg(64, 128)[1] == controls
+                sender.send(b"truncate")
+                assert reader.recvmsg(64, 1)[2] & socket.MSG_CTRUNC
+            reader.setsockopt(level, 35, 0)
+            sender.send(b"off")
+            assert reader.recvmsg(64, 128)[1] == []
+        reader.setsockopt(level, 40, 1)
+        reader.setsockopt(level, socket.SO_RCVBUF, 1024)
+        count = 32
+        for i in range(count):
+            sender.send(bytes([i]))
+        accepted = 0
+        reader.setblocking(False)
+        while True:
+            try:
+                data, controls, _, _ = reader.recvmsg(8, 128)
+            except BlockingIOError:
+                break
+            assert data == bytes([accepted]) and not controls
+            accepted += 1
+        assert 0 < accepted < count
+        sender.send(b"next")
+        data, controls, _, _ = reader.recvmsg(8, 128)
+        assert data == b"next" and controls == [(level, 40, number(count - accepted))], (controls, accepted)
+        reader.setsockopt(level, 40, 0)
+        sender.send(b"end")
+        assert not reader.recvmsg(8, 128)[1]
+
+
+timestamps(socket.AF_INET, "127.0.0.1")
+timestamps(socket.AF_INET6, "::1")
+
+for family in (socket.AF_INET, socket.AF_INET6):
+    with socket.socket(family) as stream:
+        stream.setsockopt(socket.SOL_SOCKET, 29, 1)
+        assert stream.getsockopt(socket.SOL_SOCKET, 29) == 1
+        stream.setsockopt(socket.SOL_SOCKET, 29, 0)
+        assert stream.getsockopt(socket.SOL_SOCKET, 29) == 0
 print("Datagram controls passed")

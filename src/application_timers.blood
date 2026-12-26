@@ -8,7 +8,7 @@ namespace bvisor
 // Never use a mutable preflight copy of sigevent or a continued setter
 // as the result of a Linux operation.
 @derive(Copy)
-enum TaskTimerKind { Unarmed, Silent, Native, Deleted }
+enum TaskTimerKind { Unarmed, Silent, OneShot, Native, Deleted }
 
 @derive(Copy)
 struct TaskTimer {
@@ -218,7 +218,7 @@ fn timer_query(table: TaskIdentities, r: Request) -> Option<TaskTimer>
     let group = timer_owner(table, tid) ?? { return .None }
     let timer = current_timer(table, group, tid, id)
     if timer.kind is .Deleted { fail std.os.Errno { code: 22 } }
-    if timer.kind is .Native { return .None }
+    if timer.kind is .Native || (timer.kind is .OneShot && r.nr != 225) { return .None }
     .Some(timer)
 }
 
@@ -310,20 +310,28 @@ test "timer slot exhaustion retains known timers and keeps untracked setters nat
 
 // The sealed loader created every replay timer and checked each return
 // value before any guest thread could run. The recorded start samples
-// are authoritative here only. Keep armed signal timers native, and
-// never infer a deadline from a missing or inconsistent replay record.
+// are authoritative here only. One-shot signals can never overrun.
+// If the loader also verified a pending expiration, the one-shot
+// deadline has already passed. Leave queue delivery, all periodic
+// overruns and uncertain arms with Linux.
 fn restored_timers(mut table: TaskIdentities, pid: i32, records: Vec<PosixTimer>, log: PosixLog) {
     let group = timer_owner(table, pid) ?? { return }
     for t in records {
         if t.value() == 0 { continue }
         let id = t.id.to_u64()
         let timer = TaskTimer { id, kind: .Native }
-        if t.notify == 1 {
+        if t.notify == 1 || t.period == 0 {
             for owner in log.owners {
                 if owner.pid != pid || id >= owner.arms.len() { continue }
                 let arm = owner.arms[id]
                 if arm.known && arm.value == t.value() && arm.period == t.period && arm.absolute == (t.flags() != 0) {
-                    timer = TaskTimer { id, kind: .Silent, clock: t.clock, arm }
+                    if t.notify == 1 {
+                        timer = TaskTimer { id, kind: .Silent, clock: t.clock, arm }
+                    } else if t.pending {
+                        timer = TaskTimer { id, kind: .Unarmed }
+                    } else {
+                        timer = TaskTimer { id, kind: .OneShot }
+                    }
                 }
                 break
             }
@@ -332,7 +340,7 @@ fn restored_timers(mut table: TaskIdentities, pid: i32, records: Vec<PosixTimer>
     }
 }
 
-test "only matched sealed replay arms become silent task timers" {
+test "replayed timer queries require a matching arm and known expiration behavior" {
     let table = TaskIdentities {}
     let base = PosixTimer { id: 0, clock: 7, notify: 1, signal: 0, payload: 0, remaining: 50 }
     let signal = base
@@ -342,13 +350,24 @@ test "only matched sealed replay arms become silent task timers" {
     let mismatch = base
     mismatch.id = 2
     let arm = TimerArm { value: 50, boot: 100 }
-    let log = PosixLog { owners: [PosixOwner { pid: 91, pin: -1, arms: [arm, arm, TimerArm {}] }] }
-    let task = TaskImage { cwd: "/", umask: 18, posix: [base, signal, mismatch] }
+    let pending = signal
+    pending.id = 3
+    pending.remaining = 0
+    pending.pending = true
+    let periodic = signal
+    periodic.id = 4
+    periodic.period = 10
+    let arms: Vec<TimerArm> = [arm, arm, TimerArm {}, TimerArm { value: 1 }, TimerArm { value: 50, period: 10 }]
+    let log = PosixLog { owners: [PosixOwner { pid: 91, pin: -1, arms }] }
+    let task = TaskImage { cwd: "/", umask: 18, posix: [base, signal, mismatch, pending, periodic] }
     resume_identities(mut table, 91, task, [], log)
     let group = timer_owner(table, 91) ?? { assert false; return }
     let silent = table.timers.get(group, 0) ?? { assert false; return }
     assert silent.kind is .Silent && silent.arm.boot == 100 && silent.clock == 7
-    for id in [1u64, 2] {
+    let active = table.timers.get(group, 1) ?? { assert false; return }
+    let expired = table.timers.get(group, 3) ?? { assert false; return }
+    assert active.kind is .OneShot && expired.kind is .Unarmed
+    for id in [2u64, 4] {
         let native = table.timers.get(group, id) ?? { assert false; return }
         assert native.kind is .Native
     }

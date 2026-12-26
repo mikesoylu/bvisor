@@ -1,5 +1,115 @@
 namespace bvisor
 
+// mincore exposes an advisory vector of one byte per mapped page.
+// Give the guest a consistent all-resident view like runsc. Never
+// inspect a host page table or ask the backing file about residency.
+const RESIDENT_PAGES: u64 = 16777216 // 64 GiB of guest address space
+const APPLICATION_TOP: u64 = 0x100000000000000
+
+priv fn residency_size(start: u64, length: u64, vector: u64) -> u64 fails { std.os.Errno } {
+    if (start & 4095) != 0 { fail std.os.Errno { code: 22 } }
+    if start >= APPLICATION_TOP || length > APPLICATION_TOP - start { fail std.os.Errno { code: 12 } }
+    let count = (length + 4095) / 4096
+    if vector >= APPLICATION_TOP || count > APPLICATION_TOP - vector { fail std.os.Errno { code: 14 } }
+    count
+}
+
+priv fn mapped_pages(r: Request, count: u64) -> u32 needs { Linux } {
+    // Each query sees one VMA, including PROT_NONE. Bound the work
+    // even for a fragmented address space. Check the entire extent
+    // before touching the result, as a hole invalidates the request.
+    let maps = open("/proc/${r.tid}/maps", CLOEXEC, 0) ?? { return 11 }
+    defer close(maps)
+    if !r.valid() { return 2 }
+    let end = r.a + 4096 * count
+    let at = r.a
+    for _ in 0..4096 {
+        let q: [u64; 13] = [104, 0, at, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let result = try { Linux.ioctl_words(maps, 0xc0686611, mut q)? } catch {
+            std.os.Errno { code } => { return if code == 2 { 12u32 } else { 11u32 } },
+        }
+        if result != 0 || q[3] > at || q[4] <= at { return 12 }
+        if q[4] >= end { return 0 }
+        at = q[4]
+    }
+    11
+}
+
+fn application_mincore(r: Request, tasks: Vec<Task>, mut window: InitMemory) -> u32 needs { Linux } {
+    let count = try { residency_size(r.a, r.b, r.c)? } catch {
+        std.os.Errno { code } => { return code.to_u32() },
+    }
+    if count == 0 { return 0 }
+    let err = mapped_pages(r, count)
+    if err != 0 { return err }
+    if count > RESIDENT_PAGES { return 11 }
+    let out = std.bytes.Bytes.new()
+    out.resize(std.num.min(16384, count), 1)
+    let done = 0u64
+    while done < count {
+        let n = std.num.min(out.len(), count - done)
+        let fault = window.output(tasks, r, r.c + done, out.view_range(0, n))
+        if fault != 0 { return fault }
+        done = done + n
+    }
+    0
+}
+
+test "mincore checks alignment before lengths and rounds partial pages" {
+    assert residency_size(4096, 0, 0)? == 0
+    assert residency_size(4096, 4097, 1)? == 2
+    assert residency_size(0, RESIDENT_PAGES * 4096, 1)? == RESIDENT_PAGES
+    assert (try residency_size(1, 0, 0)).is_err()
+    assert (try residency_size(0, 0xffffffffffffffff, 1)).is_err()
+    assert (try residency_size(APPLICATION_TOP - 4096, 4097, 1)).is_err()
+    assert (try residency_size(0, 4097, APPLICATION_TOP - 1)).is_err()
+    assert (try residency_size(0, 0, 0xffffffffffffffff)).is_err()
+}
+
+// Cache advice is optional. Validate a snapshot of the guest's
+// mapped extent without fetching or evicting pages from host files.
+// An overflowing nonempty length is invalid here, unlike msync.
+fn application_cache_hint(r: Request) -> u32 needs { Linux } {
+    if (r.a & 4095) != 0 || r.b > 0xfffffffffffff000 { return 22 }
+    if r.b == 0 { return 0 }
+    let span = (r.b + 4095) & 0xfffffffffffff000
+    if r.a > ~span { return 22 }
+    if r.a >= APPLICATION_TOP || span > APPLICATION_TOP - r.a { return 12 }
+    mapped_pages(r, span / 4096)
+}
+
+// A regular application without a memory-lock budget cannot acquire a
+// lock. Respect the actual map and Linux unsigned page rounding even
+// for zero-length unaligned calls. Explicit locking budgets keep Linux
+// accounting and release the caller's real page locks there.
+priv fn unlock_length(start: u64, length: u64) -> u64 {
+    let offset = start & 4095
+    let span = if length > ~offset { length - ~offset - 1 } else { length + offset }
+    if span > 0xfffffffffffff000 { return 0 }
+    (span + 4095) & 0xfffffffffffff000
+}
+
+fn application_munlock(r: Request) -> u32 needs { Linux } {
+    if r.nr == 152 { return 0 }
+    let span = unlock_length(r.a, r.b)
+    if span == 0 { return 0 }
+    let range = r
+    range.a = r.a & 0xfffffffffffff000
+    if range.a > ~span { return 22 }
+    if range.a >= APPLICATION_TOP || span > APPLICATION_TOP - range.a { return 12 }
+    mapped_pages(range, span / 4096)
+}
+
+test "munlock rounds across a page and preserves unsigned wrap" {
+    assert unlock_length(0, 0) == 0
+    assert unlock_length(4095, 0) == 4096
+    assert unlock_length(4095, 1) == 4096
+    assert unlock_length(4095, 2) == 8192
+    assert unlock_length(0, 0xffffffffffffffff) == 0
+    assert unlock_length(1, 0xffffffffffffffff) == 0
+    assert unlock_length(2, 0xffffffffffffffff) == 4096
+}
+
 // Linux rounds len up to pages in unsigned arithmetic before checking
 // the sum for wrap. A length that rounds all the way to zero is empty.
 priv fn msync_end(start: u64, length: u64, flags: u32) -> u64 fails { std.os.Errno } {

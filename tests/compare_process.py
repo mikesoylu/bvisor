@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from application_delivery import observe_delivery
 from compare import fixture
 
 
@@ -183,8 +184,8 @@ def observe_guest():
     print(json.dumps(seen, sort_keys=True))
 
 
-def probe(runtime=None, platform=None):
-    program = inspect.getsource(observe_guest) + "\nobserve_guest()\n"
+def probe(runtime=None, platform=None, *, program_fn=observe_guest):
+    program = inspect.getsource(program_fn) + f"\n{program_fn.__name__}()\n"
     command = ["/usr/bin/python3", "-ISB", "-c", program]
     opts = dict(stdin=subprocess.DEVNULL, text=True, timeout=30)
     if runtime is None:
@@ -208,11 +209,15 @@ def main():
     parser.add_argument("--runtime", default="./runb")
     parser.add_argument("--runsc", default="runsc")
     parser.add_argument("--platform", choices=["systrap", "ptrace", "notify"])
+    parser.add_argument("--delivery", action="store_true", help="exercise POSIX timer delivery and concurrent readers")
     parser.add_argument("--strict", action="store_true", help="fail on runb differences from Linux")
     args = parser.parse_args()
     for runtime in (args.runtime, args.runsc):
         print(subprocess.check_output([runtime, "--version"], text=True).splitlines()[0], flush=True)
-    linux, runb, runsc = probe(), probe(args.runtime, args.platform), probe(args.runsc)
+    fn = observe_delivery if args.delivery else observe_guest
+    linux = probe(program_fn=fn)
+    runb = probe(args.runtime, args.platform, program_fn=fn)
+    runsc = probe(args.runsc, program_fn=fn)
     names = sorted(linux.keys() | runb.keys() | runsc.keys())
     matched = [0, 0, 0]
     for name in names:

@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 /* No bind or connect happens here. The host-side check verifies that
@@ -53,8 +54,35 @@ static void socket_controls(int family, int type) {
         assert(getsockopt(client, IPPROTO_TCP, TCP_INFO, info, &len) == 0);
         assert(info[0] == TCP_CLOSE && len == 1 && info[1] == 0xA5);
     }
+    if (type == SOCK_DGRAM) {
+        /* No bind or connect yet. A missing destination must still
+         * reach the credential-bound sender and report its error. */
+        struct iovec v = {"probe", 5};
+        struct msghdr msg = {.msg_iov=&v, .msg_iovlen=1};
+        assert(sendmsg(alias, &msg, 0) == -1 && errno == EDESTADDRREQ);
+    }
     close(alias);
     close(client);
+}
+
+/* Exercise a named send, scatter/gather, a two-message batch and an
+ * empty datagram. The receiver never depends on a public network. */
+static void named_packets(int sender, int reader, const struct sockaddr *target, socklen_t len) {
+    char data[8];
+    assert(sendto(sender, "", 0, 0, target, len) == 0);
+    assert(recv(reader, data, sizeof(data), 0) == 0);
+    struct iovec vec[] = {{"one", 3}, {"-two", 4}};
+    struct msghdr msg = {.msg_name=(void *)target, .msg_namelen=len, .msg_iov=vec, .msg_iovlen=2};
+    assert(sendmsg(sender, &msg, 0) == 7);
+    assert(recv(reader, data, sizeof(data), 0) == 7 && !memcmp(data, "one-two", 7));
+    struct mmsghdr batch[] = {{.msg_hdr=msg}, {.msg_hdr=msg}};
+    batch[1].msg_hdr.msg_name = NULL;
+    batch[1].msg_hdr.msg_namelen = 0;
+    batch[1].msg_hdr.msg_iovlen = 1;
+    assert(sendmmsg(sender, batch, 2, MSG_DONTWAIT) == 2);
+    assert(batch[0].msg_len == 7 && batch[1].msg_len == 3);
+    assert(recv(reader, data, sizeof(data), 0) == 7 && !memcmp(data, "one-two", 7));
+    assert(recv(reader, data, sizeof(data), 0) == 3 && !memcmp(data, "one", 3));
 }
 
 static void local_exchange(int family, int type) {
@@ -96,6 +124,7 @@ static void local_exchange(int family, int type) {
     socklen_t length = sizeof(peer);
     assert(getpeername(client, (struct sockaddr *)&peer, &length) == 0);
     assert(length == size && !memcmp(&target, &peer, size));
+    if (type == SOCK_DGRAM) named_packets(client, srv, (void *)&target, size);
     assert(send(client, "hello", 5, 0) == 5);
     int receiver = type == SOCK_STREAM ? accept(srv, NULL, NULL) : srv;
     char data[5];
@@ -133,6 +162,56 @@ static void local_exchange(int family, int type) {
     close(srv);
 }
 
+/* A connected datagram receive carries no peer pointer. Exercise both
+ * immediate and blocked deliveries while another descriptor stays open. */
+static void bridge_datagrams(void) {
+    int reader = socket(AF_INET, SOCK_DGRAM, 0);
+    int peer = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in addr = {.sin_family=AF_INET, .sin_addr={htonl(INADDR_LOOPBACK)}};
+    int sockets[] = {reader, peer};
+    struct sockaddr_in pair[2];
+    for (size_t i = 0; i < 2; ++i) {
+        socklen_t n = sizeof(pair[i]);
+        assert(sockets[i] >= 0 && !bind(sockets[i], (void *)&addr, sizeof(addr)));
+        assert(!getsockname(sockets[i], (void *)&pair[i], &n) && n == sizeof(addr));
+    }
+    assert(!connect(peer, (void *)&pair[0], sizeof(addr)));
+    assert(!connect(reader, (void *)&pair[1], sizeof(addr)));
+    int alias = dup(reader);
+    assert(alias >= 0);
+    char bytes[8192];
+    assert(recv(alias, bytes, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    assert(send(peer, "response", 8, 0) == 8);
+    assert(recv(alias, bytes, 2, MSG_TRUNC | MSG_PEEK) == 8 && !memcmp(bytes, "re", 2));
+    assert(recv(reader, bytes, sizeof(bytes), 0) == 8 && !memcmp(bytes, "response", 8));
+    assert(!send(peer, "", 0, 0));
+    assert(!recv(alias, bytes, 1, 0));
+    assert(recv(reader, bytes, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    struct timeval timeout = {.tv_usec = 20000};
+    assert(!setsockopt(reader, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+    assert(recv(alias, bytes, sizeof(bytes), 0) == -1 && errno == EAGAIN);
+    timeout = (struct timeval){.tv_sec = 2};
+    assert(!setsockopt(reader, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        close(reader);
+        close(alias);
+        usleep(25000);
+        memset(bytes, 0x4A, sizeof(bytes));
+        _exit(send(peer, bytes, sizeof(bytes), 0) == sizeof(bytes) ? 0 : 1);
+    }
+    close(peer);
+    assert(recv(alias, bytes, sizeof(bytes), 0) == sizeof(bytes));
+    for (size_t i = 0; i < sizeof(bytes); ++i) assert(bytes[i] == 0x4A);
+    int status = 1;
+    assert(waitpid(child, &status, 0) == child && !status);
+    assert(!shutdown(reader, SHUT_RD));
+    assert(!recv(alias, bytes, sizeof(bytes), 0));
+    close(alias);
+    close(reader);
+}
+
 int main(int argc, char **argv) {
     alarm(20);
     int hold = argc == 2 && !strcmp(argv[1], "hold");
@@ -144,6 +223,7 @@ int main(int argc, char **argv) {
             local_exchange(family, SOCK_DGRAM);
         }
     }
+    if (!hold) bridge_datagrams();
     puts("Docker socket checks passed");
     if (hold) {
         int fd = open("/tmp/addresses-ready", O_WRONLY | O_CREAT | O_EXCL, 0600);

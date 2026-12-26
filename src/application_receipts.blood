@@ -1,0 +1,76 @@
+namespace bvisor
+
+// Linux temporarily removes selected signals from SigBlk during
+// rt_sigtimedwait. Preserve the pre-wait mask independently of the
+// mutable request, and bind completion to the thread's generation.
+// The caller's Linux queue arbitrates against handlers, signalfd
+// readers and concurrent waiters under the actual credentials.
+@derive(Copy)
+struct SignalWait {
+    serial: u64
+    blocked: u64
+}
+
+fn TaskIdentities.begin_wait(mut table: TaskIdentities, tid: i32, mask: u64) {
+    let task = table.births.lookup(tid) ?? { return }
+    table.waits.insert(tid, SignalWait { serial: task.serial, blocked: mask & MASKABLE_SIGNALS })
+}
+
+fn TaskIdentities.at_wait(table: TaskIdentities, tid: i32) -> bool {
+    !table.waits.is_empty() && table.waits.contains(tid)
+}
+
+fn TaskIdentities.cancel_wait(mut table: TaskIdentities, tid: i32) {
+    if !table.waits.is_empty() { let _ = table.waits.remove(tid) }
+}
+
+// A zero, timeout, interrupted return, failed copy or stale TID cannot
+// serve as a receipt. Never learn a signal number, sender, payload or
+// timer overrun from guest memory after the call.
+fn TaskIdentities.receipt(mut table: TaskIdentities, tid: i32, result: u64) -> Option<SignalWait> {
+    let wait = table.waits.remove(tid) ?? { return .None }
+    if result > 64 || !user_signal(result.to_u32()) { return .None }
+    let task = table.births.lookup(tid) ?? { return .None }
+    if wait.serial != task.serial { return .None }
+    .Some(wait)
+}
+
+fn finish_signal_wait(mut table: TaskIdentities, mut k: Kernel, tid: i32, result: u64) needs { Linux, std.sys.Clock } {
+    if tid == k.init_pid { k.init_wait = 0 }
+    let wait = table.receipt(tid, result) ?? { return }
+    k.signal_wait_receipts = k.signal_wait_receipts + 1
+    if tid != k.init_pid || k.peer_pending == 0 { return }
+    let bit = action_bit(result.to_u32())
+    if (wait.blocked & k.peer_pending & bit) == 0 || std.sys.Clock.now() < k.peer_send_until { return }
+    // A competing send can still be pending after a successful wait.
+    // Keep the unmask observation until both queues are clear.
+    let pending = queued_mask(guest_credential_status(tid.to_u32())) ?? { return }
+    if (pending & bit) == 0 { k.peer_pending = k.peer_pending & ~bit }
+}
+
+test "signal waits retire only once and belong to the receiving thread generation" {
+    let table = TaskIdentities {}
+    table.new_group(30, fresh_group())
+    table.born(30, 31, .Worker)
+    table.begin_wait(30, 0xffffffffffffffff)
+    table.begin_wait(31, 0)
+    assert table.at_wait(30) && table.at_wait(31)
+    let done = table.receipt(31, 64) ?? { assert false; return }
+    assert done.blocked == 0 && !table.at_wait(31) && table.at_wait(30)
+    assert table.receipt(31, 64).is_none()
+    let lead = table.receipt(30, 15) ?? { assert false; return }
+    assert lead.blocked == MASKABLE_SIGNALS && lead.serial != done.serial
+    for result in [0u64, 9, 19, 65, 0xfffffffffffffff5, 0xfffffffffffffffc, 0xfffffffffffffff2] {
+        table.begin_wait(31, 12)
+        assert table.receipt(31, result).is_none() && !table.at_wait(31)
+    }
+    table.begin_wait(31, 123)
+    table.forget(31)
+    table.born(30, 31, .Process)
+    assert !table.at_wait(31) && table.receipt(31, 15).is_none()
+    table.begin_wait(31, 10)
+    table.executed(31, fresh_group(), .None)
+    assert !table.at_wait(31)
+    table.waits.insert(31, done)
+    assert table.receipt(31, 10).is_none() && table.waits.is_empty()
+}

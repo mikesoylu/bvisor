@@ -42,15 +42,8 @@ fn application_copy(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: Ini
     // committing any operation. No guest pointer crosses the channel.
     let a = copy_offset(r, r.b) ?? { r.direct(); return }
     let b = copy_offset(r, r.d) ?? { r.direct(); return }
-    let packet = std.bytes.Bytes.with_capacity(24)
-    packet.push_u32_le(326)
-    packet.push_u32_le(r.e.to_u32())
-    packet.push_u64_le(a)
-    packet.push_u64_le(b)
     if !r.valid() { return }
-    let reply = file_pins_reply(k.vfs.worker, [input.fd, output.fd], packet, 4, true)?
-    let n = std.bytes.load_u32_le(reply, 4).to_u64()
-    if n > r.e { fail std.os.Errno { code: 5 } }
+    let n = transfer_files(k.vfs.worker, input.fd, output.fd, a, b, r.e)?
     if n > 0 {
         // Update in argument order even if one store faults or the two
         // output pointers alias. A completed copy must never be retried.
@@ -60,6 +53,77 @@ fn application_copy(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: Ini
     }
     k.vfs.copies = k.vfs.copies + 1
     r.respond(n, 0)
+}
+
+priv fn transfer_files(worker: i32, input: i32, output: i32, a: u64, b: u64, count: u64)
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    let packet = std.bytes.Bytes.with_capacity(24)
+    packet.push_u32_le(326)
+    packet.push_u32_le(count.to_u32())
+    packet.push_u64_le(a)
+    packet.push_u64_le(b)
+    let reply = file_pins_reply(worker, [input, output], packet, 4, true)?
+    let n = std.bytes.load_u32_le(reply, 4).to_u64()
+    if n > count { fail std.os.Errno { code: 5 } }
+    n
+}
+
+// A regular-file send has one optional input position. Reuse the
+// worker's existing range operation for distinct private shmem files.
+// Neither a socket nor a pipe is eligible. Return false only before a
+// transfer, so socket policy always runs on any remaining operation.
+fn application_sendfile(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitMemory) -> bool needs { Linux } {
+    let tid = r.tid.to_i32()
+    if r.d == 0 || r.d > COPY_LIMIT || !k.vfs.tables.tracked(tid, (r.a & 0xffffffff).to_u32()) ||
+        !k.vfs.tables.tracked(tid, (r.b & 0xffffffff).to_u32()) || !shared_charge_domain(k.group) ||
+        (io_file_limit(r) ?? 0) != COPY_CURRENT { return false }
+    let source = r
+    source.a = r.b
+    let input = k.vfs.tables.verified_slot(source) ?? -1
+    let output = k.vfs.tables.verified_slot(r) ?? -1
+    if input < 0 || output < 0 || input == output { return false }
+    let a = stat_words(input) ?? { return false }
+    let b = stat_words(output) ?? { return false }
+    if a[0] != b[0] || a[1] == b[1] || (a[3] & 0xf000) != 0x8000 || (b[3] & 0xf000) != 0x8000 ||
+        !private_memory_file(k.filesystems, input, a, fs_type(input) ?? 0) ||
+        !private_memory_file(k.filesystems, output, b, fs_type(output) ?? 0) { return false }
+    // Retain native error precedence on append, direct I/O, invalid
+    // access modes and unusual offsets. Only copy the pointer once.
+    let read_flags = Linux.fcntl(input, 3, 0) ?? { return false }
+    let write_flags = Linux.fcntl(output, 3, 0) ?? { return false }
+    if (read_flags & 0x204001) != 0 || (write_flags & 0x204400) != 0 || (write_flags & 3) == 0 ||
+        !(k.vfs.file_actor(r) ?? false) { return false }
+    let start = copy_offset(r, r.c) ?? { return false }
+    if r.c != 0 && start > 0x7fffffffffffffff - r.d { return false }
+    if !r.valid() { return true }
+    let error = 0u32
+    let n = try { transfer_files(k.vfs.worker, input, output, start, COPY_CURRENT, r.d)? } catch {
+        std.os.Errno { code } => { error = code.to_u32(); 0u64 },
+    }
+    // sendfile stores the input position even at EOF and on failure.
+    // An output fault takes precedence and never repeats transferred data.
+    let fault = copy_advance(mut window, tasks, r, r.c, start, n)
+    if fault != 0 { r.respond(0, 14); return true }
+    if error == 0 { k.vfs.copies = k.vfs.copies + 1 }
+    r.respond(n, error)
+    true
+}
+
+// Large transfers and either high slot still pass through the existing
+// network and FUSE rules. The worker gains no sendfile permission.
+fn file_send_filter(mut b: std.bytes.Bytes) {
+    let op = std.bytes.Bytes.new()
+    for at in [16u32, 24] {
+        insn(mut op, 0x20, 0, 0, at)
+        insn(mut op, 0x35, if at == 16 { 7u8 } else { 5u8 }, 0, FUSE_FIRST)
+    }
+    insn(mut op, 0x20, 0, 0, 44)
+    insn(mut op, 0x15, 0, 3, 0)
+    insn(mut op, 0x20, 0, 0, 40)
+    insn(mut op, 0x25, 1, 0, COPY_LIMIT.to_u32())
+    ret(mut op, NOTIFY)
+    insn(mut op, 0x20, 0, 0, 0)
+    guarded(mut b, 40, op)
 }
 
 fn worker_copy(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
@@ -120,6 +184,30 @@ test "a file copy requires two ordered pins, no flags and a bounded byte count" 
                         assert evaluate(guest, data)? == (if flags == 0 { NOTIFY } else { EPERM })
                     }
                 }
+            }
+        }
+    }
+}
+
+test "only bounded sends between low slots enter the file transfer service" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 40)
+    let normal = workload_filter(FilterConfig { file_worker: true, file_sends: true, backend: .Systrap })
+    let sockets = workload_filter(FilterConfig { file_worker: true, file_sends: true, backend: .Systrap,
+        virtual_udp: true, virtual_tcp: true })
+    let separate = workload_filter(FilterConfig { file_worker: true, file_sends: false, backend: .Systrap })
+    for output in [3u32, FUSE_FIRST - 1, FUSE_FIRST, FUSE_END] {
+        data.put_u32_le(16, output)
+        for input in [4u32, FUSE_FIRST - 1, FUSE_FIRST, FUSE_END] {
+            data.put_u32_le(24, input)
+            for size in [0u64, COPY_LIMIT, COPY_LIMIT + 1, 1u64 << 32] {
+                data.put_u64_le(40, size)
+                let file = input < FUSE_FIRST && output < FUSE_FIRST && size <= COPY_LIMIT
+                let socket = virtual_slot(input) || virtual_slot(output)
+                assert evaluate(normal, data)? == (if file { NOTIFY } else { ALLOW })
+                assert evaluate(sockets, data)? == (if file || socket { NOTIFY } else { ALLOW })
+                assert evaluate(separate, data)? == ALLOW
             }
         }
     }

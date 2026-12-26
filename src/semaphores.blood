@@ -232,7 +232,7 @@ fn service_sem(mut domain: SemDomain, poll: Vec<u64>, base: u64) needs { Linux, 
     }
 }
 
-fn sem_get(mut domain: SemDomain, scope: IpcScope, r: Request) needs { Linux } {
+fn sem_get(mut domain: SemDomain, scope: IpcScope, r: Request, mut d: TaskCredentials) needs { Linux } {
     let key = (r.a & 0xffffffff).to_u32()
     let n = r.b & 0xffffffff
     let mode = (r.c & 511).to_u32()
@@ -242,7 +242,7 @@ fn sem_get(mut domain: SemDomain, scope: IpcScope, r: Request) needs { Linux } {
             if s.scope.id != scope.id || s.key != key { continue }
             if (r.c & (IPC_CREATE | IPC_EXCLUSIVE)) == (IPC_CREATE | IPC_EXCLUSIVE) { r.respond(0, 17); return }
             let want = (mode | (mode >> 3) | (mode >> 6)) & 7
-            let shift = s.scope.shift(scope, r) ?? { r.respond(0, 13); return }
+            let shift = s.scope.shift(scope, r, mut d) ?? { r.respond(0, 13); return }
             if ((s.mode >> shift) & want) != want { r.respond(0, 13); return }
             if n > s.values.len() { r.respond(0, 22); return }
             r.respond(s.id, 0)
@@ -273,17 +273,12 @@ fn sem_get(mut domain: SemDomain, scope: IpcScope, r: Request) needs { Linux } {
     domain.sets.push(s)
 }
 
-fn sem_op(mut d: SemDomain, index: u64, r: Request, access: u32, now: u64, undo_id: u64) needs { Linux } {
+fn sem_op(mut d: SemDomain, index: u64, r: Request, access: u32, now: u64, undo_id: u64, process: Option<IpcProcess>)
+    needs { Linux } {
     if r.c == 0 { r.respond(0, 22); return }
     let data = r.input(r.b, r.c * 6) ?? { r.respond(0, 14); return }
-    // The first two NStgid values come from the same status read.
-    // They identify the pidfd target and the IPC namespace's GETPID.
-    let ids = (descriptor_info(guest_credential_status(r.tid), "NStgid:") ?? "").split("\t")
-    if ids.len() < 2 { r.respond(0, 3); return }
-    let host = id_number(ids[0]) ?? 0
-    let guest = id_number(ids[1]) ?? 0
-    if host <= 0 || guest <= 0 { r.respond(0, 3); return }
-    let batch = SemBatch { request: r, host, guest: guest.to_u32(), undo_id }
+    let ids = process ?? (ipc_process_ids(guest_credential_status(r.tid)) ?? { r.respond(0, 3); return })
+    let batch = SemBatch { request: r, host: ids.host, guest: ids.guest, undo_id }
     if r.nr == 220 && r.d != 0 {
         let spec = r.input(r.d, 16) ?? { r.respond(0, 14); return }
         let sec = std.bytes.load_u64_le(spec, 0)
@@ -366,7 +361,8 @@ priv fn blocked_on(batches: Vec<SemBatch>, index: u64, cmd: u64) -> u64 needs { 
     count
 }
 
-fn sem_control(mut s: SemSet, r: Request, cmd: u64, access: u32, uid: u32, gid: u32, now: u64) needs { Linux } {
+fn sem_control(mut s: SemSet, r: Request, cmd: u64, access: u32, uid: u32, gid: u32, now: u64, process: Option<IpcProcess>)
+    needs { Linux } {
     let num = r.b & 0xffffffff
     if (cmd == 11 || cmd == 12 || cmd == 14 || cmd == 15 || cmd == 16) && num >= s.values.len() {
         r.respond(0, 22)
@@ -402,7 +398,7 @@ fn sem_control(mut s: SemSet, r: Request, cmd: u64, access: u32, uid: u32, gid: 
         16 => {
             let value = r.d & 0xffffffff
             if value > 32767 { r.respond(0, 34); return }
-            let pid = queue_pid(r)
+            let pid = if process is .Some(ids) { ids.guest } else { queue_pid(r) }
             if pid == 0 { r.respond(0, 3); return }
             if !r.complete(0, 0) { return }
             s.values[num] = value.to_i32()
@@ -426,7 +422,7 @@ fn sem_control(mut s: SemSet, r: Request, cmd: u64, access: u32, uid: u32, gid: 
             for i in 0..s.values.len() {
                 if std.bytes.load_u16_le(data, i * 2) > 32767 { r.respond(0, 34); return }
             }
-            let pid = queue_pid(r)
+            let pid = if process is .Some(ids) { ids.guest } else { queue_pid(r) }
             if pid == 0 { r.respond(0, 3); return }
             if !r.complete(0, 0) { return }
             for i in 0..s.values.len() {
@@ -442,8 +438,9 @@ fn sem_control(mut s: SemSet, r: Request, cmd: u64, access: u32, uid: u32, gid: 
     }
 }
 
-fn sem_call(mut domain: SemDomain, scope: IpcScope, r: Request, uid: u32, gid: u32, undo_id: u64) needs { Linux, std.sys.Clock } {
-    if r.nr == 64 { sem_get(mut domain, scope, r); return }
+fn sem_call(mut domain: SemDomain, scope: IpcScope, r: Request, uid: u32, gid: u32, undo_id: u64, mut d: TaskCredentials)
+    needs { Linux, std.sys.Clock } {
+    if r.nr == 64 { sem_get(mut domain, scope, r, mut d); return }
     if r.nr != 66 && r.c > domain.limits.batch { r.respond(0, 7); return }
     let cmd = if r.nr == 66 { r.c & 0xfffffeff } else { 0xffffffffu64 }
     if cmd == 3 || cmd == 19 { sem_info(domain, scope, r, cmd == 19); return }
@@ -456,17 +453,17 @@ fn sem_call(mut domain: SemDomain, scope: IpcScope, r: Request, uid: u32, gid: u
         let owner = domain.sets[i].scope
         if (cmd == 0 || cmd == 1) && !owner.controls(scope, r) { r.respond(0, 1); return }
         let shift = if cmd == 0 || cmd == 1 || cmd == 20 { 0u32 }
-            else { owner.shift(scope, r) ?? { r.respond(0, 13); return } }
+            else { owner.shift(scope, r, mut d) ?? { r.respond(0, 13); return } }
         let access = (domain.sets[i].mode >> shift) & 7
         if r.nr != 66 {
-            sem_op(mut domain, i, r, access, now, undo_id)
+            sem_op(mut domain, i, r, access, now, undo_id, scope.process)
             return
         }
         if cmd == 0 {
             if r.complete(0, 0) { remove_semaphore_set(mut domain, i) }
         } else {
             let (user, group) = owner.owner(uid, gid)
-            sem_control(mut domain.sets[i], r, cmd, access, user, group, now)
+            sem_control(mut domain.sets[i], r, cmd, access, user, group, now, scope.process)
         }
         return
     }

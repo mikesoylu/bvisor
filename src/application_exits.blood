@@ -6,6 +6,12 @@ namespace bvisor
 // previous use of the same host TID before the task can run.
 const RECENT_EXITS: u64 = 256
 
+@derive(Copy)
+struct ChildExit {
+    value: u32
+    parent_group: u64 = 0
+}
+
 fn TaskIdentities.record_exit(mut table: TaskIdentities, tid: i32, value: i32) {
     let child = table.births.lookup(tid) ?? { return }
     if !(child.wait_class is .Process || child.wait_class is .Alternate) { return }
@@ -14,7 +20,11 @@ fn TaskIdentities.record_exit(mut table: TaskIdentities, tid: i32, value: i32) {
         let removed = table.exits.keys_view()[0]
         let _ = table.exits.remove(removed)
     }
-    table.exits.insert(tid, value.to_u32())
+    let record = ChildExit { value: value.to_u32() }
+    if table.births.lookup(child.creator_tid) is .Some(creator) && creator.serial == child.creator {
+        record.parent_group = creator.group
+    }
+    table.exits.insert(tid, record)
 }
 
 // Six public siginfo fields are written for waitid. A zero PID is an
@@ -53,37 +63,55 @@ priv fn observing_exit(r: Request) -> bool {
     r.nr == 247 && r.e == 0 && (r.d & 0x01000000) != 0 && exit_poll(r)
 }
 
-// Only a single-threaded, stopped parent can inspect an already
-// released zombie here. Recheck ancestry after adoption, the live
-// wait class, the precise caller's PID namespace and the pinned task.
-// For an ordinary application the supervisor shares the caller's UID
-// mapping, including the Docker range. No host IDs go in siginfo.
-// Linux retains ownership of consumption, rusage and stopped events.
+// A multithreaded waiter can name a particular zombie by PID or
+// pidfd. Require an exact creator generation, agreement between
+// caller and live group leader, and a wait across all threads.
+// The caller cannot choose a host group ID. Selection across jobs,
+// __WNOTHREAD or a lost creator still goes to Linux.
+priv fn sibling_parent(table: TaskIdentities, r: Request, record: ChildExit, leader: i32) -> bool {
+    let selector = r.a & 0xffffffff
+    if (selector != 1 && selector != 3) || (r.d & 0x20000000) != 0 || leader <= 0 || record.parent_group == 0 {
+        return false
+    }
+    let caller = table.births.lookup(r.tid.to_i32()) ?? { return false }
+    let owner = table.births.lookup(leader) ?? { return false }
+    owner.group == record.parent_group && owner.serial == owner.group && caller.group == owner.group
+}
+
+// Recheck ancestry after adoption, the live wait class, the precise
+// caller's PID namespace and the pinned zombie after reading its
+// status. Another waiter may reap it at any time. These observations
+// never consume a status or alter Linux rusage or stop state.
 priv fn retained_exit(table: TaskIdentities, r: Request, child: i32, borrowed: i32) -> Option<WaitEvent> needs { Linux } {
     if !observing_exit(r) { return .None }
-    let value = table.exits.lookup(child) ?? { return .None }
+    let record = table.exits.lookup(child) ?? { return .None }
     let tid = r.tid.to_i32()
     let group = table.group_state(tid) ?? { return .None }
-    if group.users != 1 || table.births.contains(child) { return .None }
+    if table.births.contains(child) { return .None }
+    let parent = tid
+    if group.users != 1 {
+        parent = request_group(r)
+        if !sibling_parent(table, r, record, parent) { return .None }
+    }
     let fd = if borrowed >= 0 { borrowed } else { (Linux.pidfd(434, child.to_i64(), 0) ?? -1).to_i32() }
     if fd < 0 { return .None }
     defer { if borrowed < 0 { close(fd) } }
     if !readable(fd, 0) { return .None }
     let name = "/proc/$child"
     let status = proc_numeric("$name/status")
-    if (descriptor_info(status, "PPid:") ?? "") != "$tid" ||
+    if (descriptor_info(status, "PPid:") ?? "") != "$parent" ||
         (descriptor_info(status, "Tgid:") ?? "") != "$child" ||
         (descriptor_info(status, "TracerPid:") ?? "") != "0" ||
         (descriptor_info(status, "Threads:") ?? "") != "1" { return .None }
     let uid = credential_ids(status, "Uid:") ?? { return .None }
-    let kind = final_wait_class(proc_numeric("$name/stat"), value) ?? { return .None }
+    let kind = final_wait_class(proc_numeric("$name/stat"), record.value) ?? { return .None }
     if !matches_wait(kind, r.d) { return .None }
     let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0) ?? { return .None }
     defer close(ns)
     let pid = Linux.ioctl_arg(ns, 0x8004b708, child) ?? 0
     if pid <= 0 || pid > 0x7fffffff || (host_pidfd(fd) ?? 0) != child { return .None }
     if (r.a & 0xffffffff) == 1 && (r.b & 0xffffffff) != pid.to_u64() { return .None }
-    child_event(value, pid.to_u32(), uid[0])
+    child_event(record.value, pid.to_u32(), uid[0])
 }
 
 test "terminal child wait reports distinguish normal, signaled and core exits" {
@@ -115,7 +143,8 @@ test "exit history never confuses workers, reused TIDs and exec leaders" {
     table.born(301, 303, .Process)
     table.record_exit(303, 256)
     table.forget(303)
-    assert table.exits.lookup(303) == .Some(256)
+    let retained = table.exits.lookup(303) ?? { assert false; return }
+    assert retained.value == 256 && retained.parent_group != 0
     table.born(301, 303, .Alternate)
     assert !table.exits.contains(303)
     table.record_exit(303, 9)
@@ -129,4 +158,42 @@ test "exit history never confuses workers, reused TIDs and exec leaders" {
         table.forget(tid)
     }
     assert table.exits.len() == RECENT_EXITS
+}
+
+test "sibling exit observations require a live matching parent generation" {
+    let table = TaskIdentities {}
+    table.new_group(90, fresh_group())
+    table.born(90, 91, .Worker)
+    table.born(90, 92, .Worker)
+    table.born(91, 100, .Process)
+    table.record_exit(100, 0)
+    table.forget(100)
+    let record = table.exits.lookup(100) ?? { assert false; return }
+    let r = Request { fd: -1, id: 0, tid: 92, nr: 247, a: 1, b: 11, c: 0, d: 0x01000004 }
+    assert sibling_parent(table, r, record, 90)
+    assert !sibling_parent(table, r, record, 91)
+    assert !sibling_parent(table, r, record, 0)
+    r.a = 3
+    assert sibling_parent(table, r, record, 90)
+    r.d = 0x21000004
+    assert !sibling_parent(table, r, record, 90)
+    r.d = 0x01000004
+    for selector in [0u64, 2] {
+        r.a = selector
+        assert !sibling_parent(table, r, record, 90)
+    }
+    table.born(91, 101, .Process)
+    table.forget(91)
+    table.born(90, 91, .Worker)
+    table.record_exit(101, 0)
+    let orphan = table.exits.lookup(101) ?? { assert false; return }
+    r.a = 1
+    assert orphan.parent_group == 0 && !sibling_parent(table, r, orphan, 90)
+    table.forget(92)
+    table.born(90, 92, .Process)
+    assert !sibling_parent(table, r, record, 90)
+    table.forget(90)
+    table.new_group(90, fresh_group())
+    r.tid = 90
+    assert !sibling_parent(table, r, record, 90)
 }

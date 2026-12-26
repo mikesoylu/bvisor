@@ -97,19 +97,40 @@ priv fn snapshot_message(d: GuestFuse, r: Request, family: u32, mut fds: Vec<i32
     packet
 }
 
-priv fn send_snapshot(d: GuestFuse, channel: i32, fd: i32, family: u32, r: Request)
+@derive(Copy)
+struct MessageWriter {
+    completion: i32
+    datagram: i32 = -1
+    failed: bool = false
+}
+
+// The Docker sender sees one UDP pin and no control bytes. Keep
+// auxiliary operations on the separate bounded completion path.
+// Poison a failed channel, never a well-formed application error.
+priv fn MessageWriter.exchange(mut w: MessageWriter, packet: std.bytes.Bytes, fds: Vec<i32>)
+    -> u32 needs { Linux } fails { std.os.Errno } {
+    if w.datagram < 0 || packet.byte(2) != 0 || packet.byte(3) != 0 || packet.byte(4) != 0 {
+        return exchange_message(w.completion, packet, fds)?
+    }
+    if fds.len() != 1 { fail std.os.Errno { code: 22 } }
+    if packet.len() > 5 + packet.byte(1).to_u64() + 65535 { fail std.os.Errno { code: 90 } }
+    errdefer { w.failed = true }
+    exchange_message(w.datagram, packet, fds)?
+}
+
+priv fn send_snapshot(d: GuestFuse, mut writer: MessageWriter, fd: i32, family: u32, r: Request)
     -> u64 needs { Linux } fails { std.os.Errno } {
     let fds: Vec<i32> = [fd]
     defer { for i in 1..fds.len() { close(fds[i]) } }
     let packet = snapshot_message(d, r, family, mut fds)?
     if !r.valid() { fail std.os.Errno { code: 2 } }
-    let code = exchange_message(channel, packet, fds)?.to_u64()
+    let code = writer.exchange(packet, fds)?.to_u64()
     if code >= 0xfffff001 { fail std.os.Errno { code: (0x100000000 - code).to_i32() } }
     if code > MESSAGE_PAYLOAD { fail std.os.Errno { code: 5 } }
     code
 }
 
-fn send_messages(d: GuestFuse, channel: i32, fd: i32, cookie: u64, r: Request)
+fn send_messages(d: GuestFuse, mut writer: MessageWriter, fd: i32, cookie: u64, r: Request)
     -> u64 needs { Linux } fails { std.os.Errno } {
     let family = socket_scalar(fd, 39)?
     if family == 1 {
@@ -124,14 +145,14 @@ fn send_messages(d: GuestFuse, channel: i32, fd: i32, cookie: u64, r: Request)
         }
     } else if family != 2 && family != 10 { fail std.os.Errno { code: 97 } }
     if r.nr == 44 && r.c > AIO_TRANSFER { fail std.os.Errno { code: 90 } }
-    if r.nr == 44 || r.nr == 46 { return send_snapshot(d, channel, fd, family, r)? }
+    if r.nr == 44 || r.nr == 46 { return send_snapshot(d, mut writer, fd, family, r)? }
     let limit = mmsg_limit(r)?
     let pins = SubmissionPins {}
     defer { release_pins(pins) }
     for i in 0..limit {
         try {
             let entry = mmsg_entry(r, i)?
-            let n = send_snapshot(d, channel, fd, family, entry)?
+            let n = send_snapshot(d, mut writer, fd, family, entry)?
             route_length(mut pins, entry, n)?
         } catch {
             std.os.Errno { code } => {
@@ -143,7 +164,7 @@ fn send_messages(d: GuestFuse, channel: i32, fd: i32, cookie: u64, r: Request)
     limit
 }
 
-// Only the capability-free completion worker touches the sending ABI.
+// The completion worker handles Unix grants and permitted ancillary data.
 // Every control descriptor comes from recvmsg on its private fd 0.
 // Neither fd 0 nor the destination fd 1 can be placed in SCM_RIGHTS.
 fn complete_message(msg: BinaryMessage) -> u32 needs { Linux } fails { std.os.Errno } {

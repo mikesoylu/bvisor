@@ -30,6 +30,7 @@ def exercise():
     os.umask(0o027)
     os.mkdir("work", 0o777)
     work = os.open("work", os.O_RDONLY | os.O_DIRECTORY)
+    anchor = os.open("work", os.O_PATH | os.O_DIRECTORY)
     os.fchdir(work)
     record("directory mode", stat.S_IMODE, os.fstat(work).st_mode)
     name = b"renamed-\xff (deleted)"
@@ -37,6 +38,17 @@ def exercise():
     record("cwd after rename", lambda: os.getcwdb() == root + b"/" + name)
     fd = os.open("first", os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o666, dir_fd=work)
     record("open mode", stat.S_IMODE, os.fstat(fd).st_mode)
+    record("renamed directory anchor", lambda: os.stat("first", dir_fd=anchor).st_ino == os.fstat(fd).st_ino)
+    record("path-only seek", os.lseek, anchor, 0, os.SEEK_SET)
+    record("path-only read", lambda: os.read(anchor, 1).hex())
+    record("path-only flags", lambda: fcntl.fcntl(anchor, fcntl.F_GETFL) & (os.O_PATH | os.O_DIRECTORY))
+    record("path-only mount", lambda: os.fstatvfs(anchor).f_bsize == os.fstatvfs(fd).f_bsize)
+    anchor_copy = os.dup(anchor)
+    os.dup2(parent, anchor)
+    record("changed base", lambda: os.stat(name, dir_fd=anchor).st_ino == os.fstat(anchor_copy).st_ino)
+    record("retained base", lambda: os.stat("first", dir_fd=anchor_copy).st_ino == os.fstat(fd).st_ino)
+    os.close(anchor_copy)
+    os.close(anchor)
     record("exclusive", os.open, "first", os.O_CREAT | os.O_EXCL | os.O_RDWR)
     record("directory only", os.open, "first", os.O_RDONLY | os.O_DIRECTORY)
     record("writev", os.writev, fd, [b"abcd", b"efgh"])
@@ -175,6 +187,13 @@ def exercise():
     record("range data", lambda: os.pread(dest, 8, 0).hex())
     record("range EOF", os.copy_file_range, source, dest, 1, 8, 0)
     record("overlapping range error", os.copy_file_range, source, source, 3, 0, 1)
+    os.lseek(source, 1, 0)
+    os.lseek(dest, 0, 0)
+    record("sendfile cursor", os.sendfile, dest, source, None, 4)
+    record("sendfile explicit", os.sendfile, dest, source, 6, 5)
+    record("sendfile positions", lambda: [os.lseek(n, 0, 1) for n in (source, dest)])
+    record("sendfile data", lambda: os.pread(dest, 6, 0).hex())
+    record("sendfile EOF", os.sendfile, dest, source, 8, 3)
     os.close(source)
     os.close(dest)
 
@@ -187,6 +206,17 @@ def exercise():
         if libc.msync(c.c_void_p(address), c.c_size_t(length), flags):
             raise OSError(c.get_errno(), "msync")
         return 0
+
+    def unlock(address, length):
+        if libc.munlock(c.c_void_p(address), c.c_size_t(length)):
+            raise OSError(c.get_errno(), "munlock")
+        return 0
+
+    def residency(address, length):
+        out = (c.c_ubyte * 3)(7, 7, 7)
+        if libc.mincore(c.c_void_p(address), c.c_size_t(length), out):
+            raise OSError(c.get_errno(), "mincore")
+        return list(out)
 
     fd = os.open("sync", os.O_RDWR | os.O_CREAT, 0o600)
     os.ftruncate(fd, 8192)
@@ -203,12 +233,60 @@ def exercise():
         record("empty memory sync", msync, second, 0, 4)
         record("unaligned memory sync", msync, first + 1, 1, 4)
         record("conflicting memory sync flags", msync, first, 1, 5)
+        private[4096] = 42
+        record("residency of touched pages", residency, second, 4097)
+        record("residency empty", residency, 0, 0)
+        record("residency inaccessible", residency, 0, 1)
+        record("residency alignment", residency, first + 1, 1)
+        record("unlock misaligned pages", unlock, second + 4094, 4)
+        record("unlock empty", unlock, 0, 0)
+        record("unlock hole", unlock, 0, 4096)
+        record("unlock all", libc.munlockall)
         record("independent mappings", lambda: shared[:4] == b"data" and private[:4] == b"copy")
     print(json.dumps(results, sort_keys=True))
 
 
-def collect(runtime=None, platform=None):
-    script = inspect.getsource(exercise) + "\nexercise()\n"
+def virtual_view():
+    """Compare observations that intentionally hide backing details."""
+    import ctypes as c
+    import json
+    import mmap
+    import os
+
+    results = {}
+    libc = c.CDLL(None, use_errno=True)
+    fd = os.open(".", os.O_PATH)
+    for path in ("/", ".", "/dev", "/proc", "/proc/self", "/proc/thread-self/exe", "/proc/self/fd/" + str(fd), fd):
+        out = (c.c_ulong * 15)()
+        if isinstance(path, int):
+            name = "directory descriptor"
+            ret = libc.fstatfs(path, out)
+        else:
+            name = "/proc/self/fd/N" if path.startswith("/proc/self/fd/") else path
+            ret = libc.statfs(os.fsencode(path), out)
+        results["filesystem ID " + name] = ("hidden" if not out[7] else "visible") if not ret else c.get_errno()
+    os.close(fd)
+
+    page = mmap.PAGESIZE
+    with mmap.mmap(-1, 3 * page, flags=mmap.MAP_PRIVATE) as area:
+        base = c.addressof(c.c_char.from_buffer(area))
+
+        def observe(label):
+            vec = (c.c_ubyte * 3)(7, 7, 7)
+            c.set_errno(0)
+            ret = libc.mincore(c.c_void_p(base), c.c_size_t(3 * page), vec)
+            results[label] = [ret, c.get_errno(), list(vec)]
+
+        observe("untouched pages")
+        assert libc.mprotect(c.c_void_p(base + page), page, 0) == 0
+        observe("protected middle page")
+        assert libc.munmap(c.c_void_p(base + page), page) == 0
+        observe("missing middle page")
+    print(json.dumps(results, sort_keys=True))
+
+
+def collect(runtime=None, platform=None, probe=exercise):
+    script = inspect.getsource(probe) + f"\n{probe.__name__}()\n"
     python = ["/usr/bin/python3", "-ISB", "-c", script]
     if not runtime:
         with tempfile.TemporaryDirectory(dir="/dev/shm") as tmpfs:
@@ -232,8 +310,23 @@ def main():
     parser.add_argument("--runtime", default="./runb")
     parser.add_argument("--runsc", default="runsc")
     parser.add_argument("--platform", choices=["systrap", "ptrace", "notify"])
-    parser.add_argument("--strict", action="store_true", help="require runb to match Linux")
+    parser.add_argument("--strict", action="store_true", help="fail on differences with the selected reference")
+    parser.add_argument("--virtual", action="store_true", help="compare virtual filesystem IDs and page residency with runsc")
     args = parser.parse_args()
+    if args.virtual:
+        runb = collect(args.runtime, args.platform, virtual_view)
+        runsc = collect(args.runsc, probe=virtual_view)
+        assert runb.keys() == runsc.keys()
+        count = 0
+        for name, value in runsc.items():
+            if runb[name] == value:
+                count += 1
+            else:
+                print(f"{name}: runb {runb[name]!r}, runsc {value!r}")
+        print(f"runb matches runsc on {count}/{len(runsc)} virtual filesystem observations")
+        if args.strict and runb != runsc:
+            raise SystemExit(1)
+        return
     linux = collect()
     runb = collect(args.runtime, args.platform)
     runsc = collect(args.runsc)

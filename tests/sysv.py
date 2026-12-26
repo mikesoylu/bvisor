@@ -51,6 +51,9 @@ try:
     expect_error(errno.EINVAL, send, 0, b"")
     assert send(3, b"first") == send(2, b"second") == send(2, b"third") == 0
     expect_error(errno.E2BIG, receive, 0, 1, NOWAIT)
+    expect_error(errno.E2BIG, receive, 1, 2, COPY | NOWAIT)
+    expect_error(errno.EINVAL, receive, 1, 2, COPY | NOERROR | NOWAIT)
+    assert receive(1, 6, COPY | NOERROR | NOWAIT) == (2, b"second")
     assert receive(1, 64, COPY | NOWAIT) == (2, b"second")
     assert receive(-3) == (2, b"second")
     assert receive(3, 64, EXCEPT) == (2, b"third")
