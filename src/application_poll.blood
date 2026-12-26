@@ -40,6 +40,39 @@ fn application_poll_file(docker: bool, r: Request) needs { Linux } fails { std.o
     r.install_file(fd, flags)?
 }
 
+// The caller has already checked exclusive address space ownership
+// and holds a temporary pidfd duplicate. Never retain a readiness
+// object after the operation or change its shared nonblocking flag.
+priv fn stopped_counter(mut v: ApplicationVfs, tasks: Vec<Task>, r: Request, fd: i32,
+    request: FileOperation, mut window: InitMemory) -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    if !event_counter(fd)? && !anonymous_kind(fd, "anon_inode:[timerfd]")? { return .None }
+    let t = synchronous_transfer(r, request, false) ?? { return .None }
+    if t.size < 8 || !v.file_actor(r)? { return .None }
+    let pins = SubmissionPins { access: output_access(tasks, r) }
+    defer release_pins(pins)
+    if !sequential_outputs(r, t, mut pins, mut window, tasks[0].notify == r.file_listener()) { return .None }
+    let packet = std.bytes.Bytes.with_capacity(16)
+    packet.push_u32_le(327)
+    packet.push_u32_le(8)
+    packet.push_u64_le(0xffffffffffffffff)
+    if !r.valid() { fail std.os.Errno { code: 3 } }
+    let reply = file_reply(v.worker, fd, packet, 9, false)?
+    // A definite no-progress result is the only point where the
+    // original caller may take over a blocking or unsupported read.
+    if reply.len() == 5 && reply.byte(4) == 1 { return .None }
+    if (reply.len() != 13 && reply.len() != 5) || reply.byte(4) != 0 {
+        fail std.os.Errno { code: 5 }
+    }
+    let count = reply.len() - 5
+    if count > 0 {
+        let n = copy_read(mut pins, r, reply.view_range(5, reply.len()), position_outputs(t.buffers))?
+        if n != count { fail std.os.Errno { code: 14 } }
+    }
+    v.counter_reads = v.counter_reads + 1
+    v.descriptors = v.descriptors + 1
+    .Some(count)
+}
+
 // Timers are shared across aliases. Only absolute expiry is expressed
 // in the caller's time namespace. Keep disarm (zero) distinct from an
 // already-expired nonzero deadline that translates to host time zero.
@@ -50,12 +83,16 @@ priv fn timer_deadline(offsets: RingOffsets, clock: u32, secs: u64, nanos: u64) 
     (host / 1000000000, host % 1000000000)
 }
 
+// An update returns the previous setting. Repeating a successful
+// swap after an interrupted reply would return the new interval as
+// the previous one. Only change the timer at a synchronous stop.
 fn application_timer(offsets: RingOffsets, r: Request, tasks: Vec<Task>, mut window: InitMemory)
-    needs { Linux } fails { std.os.Errno } {
+    -> u32 needs { Linux } fails { std.os.Errno } {
     let spec: [u64; 4] = [0, 0, 0, 0]
     let setting = r.nr == 286
     let flags = r.b & 0xffffffff
     if setting {
+        if !r.at_transfer_stop() { fail std.os.Errno { code: 1 } }
         if flags > 3 { fail std.os.Errno { code: 22 } }
         let data = r.input(r.c, 32)?
         for i in 0..4 { spec[i] = std.bytes.load_u64_le(data, 8 * i) }
@@ -78,13 +115,31 @@ fn application_timer(offsets: RingOffsets, r: Request, tasks: Vec<Task>, mut win
             spec[2] = host.0
             spec[3] = host.1
         }
-        if !r.valid() { return }
+        if !r.valid() { fail std.os.Errno { code: 3 } }
         let _ = Linux.timer_swap(fd, flags.to_i32(), spec, mut prev)?
-        if r.d == 0 { r.respond(0, 0); return }
+        if r.d == 0 { return 0 }
     } else { let _ = Linux.timer_get(fd, mut prev)? }
     let result = std.bytes.Bytes.with_capacity(32)
     for value in prev { result.push_u64_le(value) }
-    r.respond(0, window.output(tasks, r, if setting { r.d } else { r.b }, result))
+    window.output(tasks, r, if setting { r.d } else { r.b }, result)
+}
+
+test "timerfd swaps stop on traced applications in every descriptor range" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for backend in [TrapPlatform.Systrap, .Ptrace, .Notify] {
+        for compat in [false, true] {
+            let config = FilterConfig { backend, file_worker: true, guest_fuse: true, fuse_compat: compat }
+            let policy = workload_filter(config)
+            for slot in [0u32, FUSE_FIRST, FUSE_END] {
+                data.put_u32_le(16, slot)
+                data.put_u32_le(0, 286)
+                assert evaluate(policy, data)? == (if backend.traced() { TRACE_SCALAR | 286 } else { NOTIFY })
+                data.put_u32_le(0, 287)
+                assert evaluate(policy, data)? == NOTIFY
+            }
+        }
+    }
 }
 
 test "absolute timerfd translation preserves expiry, disarm and interval" {

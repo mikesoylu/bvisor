@@ -305,8 +305,14 @@ CHECKS = r"""
         done
         sleep 0.1
     done
-    docker rm -f "$actor"
     test "$active" = yes || { echo "missing grouped Docker filesystem worker"; exit 1; }
+    timeout 45 docker exec "$actor" /bin/credentials metadata
+    bundle="${XDG_RUNTIME_DIR:-/run}/docker/containerd/daemon/io.containerd.runtime.v2.task/moby/$actor"
+    runb --root "$bundle/.bvisor/tasks" export-metrics "$actor" >/tmp/queue-metrics
+    awk '/^bvisor_mqueue_owned_messages_total[{]/ && $NF >= 2 { seen=1 }
+         /^bvisor_vfs_masks_total[{]/ && $NF >= 2 { reused=1 }
+         END { exit !(seen && reused) }' /tmp/queue-metrics || { cat /tmp/queue-metrics; exit 1; }
+    docker rm -f "$actor"
     # First taskset runs in a child targeting the shell. The second
     # replaces that same shell, so its explicit PID now selects itself.
     # Reapply the existing mask so neither path changes the allocation.
@@ -355,11 +361,19 @@ CHECKS = r"""
             # only nonblocking operations.
             /^bvisor_bridge_vector_reads_total[{]/ && $NF >= 27 { reads=1 }
             /^bvisor_bridge_vector_writes_total[{]/ && $NF >= 17 { writes=1 }
+            # IPv4 alone sends both scalar and vectored TCP writes through
+            # client duplicates and the accepted stream at both identities.
+            /^bvisor_bridge_tcp_writes_total[{]/ && $NF >= 8 { tcp_writes=1 }
+            /^bvisor_bridge_tcp_vectors_total[{]/ && $NF >= 6 { tcp_vectors=1 }
+            /^bvisor_bridge_tcp_sendmsg_total[{]/ && $NF >= 16 { tcp_sendmsg=1 }
+            /^bvisor_bridge_udp_sendmsg_total[{]/ && $NF >= 16 { udp_sendmsg=1 }
+            /^bvisor_bridge_udp_sendto_total[{]/ && $NF >= 16 { udp_sendto=1 }
+            /^bvisor_bridge_udp_recvfrom_total[{]/ && $NF >= 32 { udp_recvfrom=1 }
             /^bvisor_bridge_unread_total[{]/ && $NF >= 12 { unread=1 }
             # Three of the five UDP writes exceed the filesystem worker limit.
             /^bvisor_bridge_scalar_reads_total[{]/ && $NF >= 16 { scalar_in=1 }
             /^bvisor_bridge_scalar_writes_total[{]/ && $NF >= 10 { scalar_out=1 }
-            END { exit !(adopted && queries && connected && reads && writes && unread && scalar_in && scalar_out) }
+            END { exit !(adopted && queries && connected && reads && writes && tcp_writes && tcp_vectors && tcp_sendmsg && udp_sendmsg && udp_sendto && udp_recvfrom && unread && scalar_in && scalar_out) }
         ' /tmp/net-metrics || { cat /tmp/net-metrics; exit 1; }
         docker rm -f "$net_task"
         echo "Docker IP identity changes passed"

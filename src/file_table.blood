@@ -7,11 +7,22 @@ namespace bvisor
 // Descriptor flags belong to the slot. The dependency on the open
 // description's identity is checked separately before each reply.
 @derive(Copy)
-struct FileSlot { pin: i32, cloexec: Option<u32> = .None }
+struct FileSlot { pin: i32, cloexec: Option<u32> = .None, epoch: u64 = 0 }
 
 struct FileTable {
     members: u64 = 1
+    // Set only at an observed CLONE_FILES from a known private
+    // table. Starting to track a slot is no proof of membership.
+    tracked_sharing: bool = false
+    // Each return to one member invalidates every cached descriptor
+    // flag. Do this in constant time even for large file tables.
+    epoch: u64 = 0
     slots: Map<u32, FileSlot> = Map.new<u32, FileSlot>()
+}
+
+priv fn FileTable.depart(mut table: FileTable) {
+    table.members = table.members - 1
+    if table.members == 1 && table.tracked_sharing { table.epoch = table.epoch + 1 }
 }
 
 // One solitary task can have at most one pending stdio replacement.
@@ -36,6 +47,7 @@ struct FileTables {
     hits: u64 = 0
     high_hits: u64 = 0
     flag_hits: u64 = 0
+    recovered_flags: u64 = 0
     retained: u64 = 0
     directory_imports: u64 = 0
     directory_stream_imports: u64 = 0
@@ -104,7 +116,7 @@ priv fn FileTables.record(mut t: FileTables, tid: i32, slot: u32, pin: i32, cloe
     let id = t.owner(tid)
     let table = t.tables.remove(id) ?? FileTable {}
     let old = table.slots.lookup(slot) ?? FileSlot { pin: -1 }
-    table.slots.insert(slot, FileSlot { pin, cloexec })
+    table.slots.insert(slot, FileSlot { pin, cloexec, epoch: table.epoch })
     if old.pin != pin {
         if old.pin >= 0 { t.drop_pin(old.pin) }
         t.refs.insert(pin, (t.refs.lookup(pin) ?? 0) + 1)
@@ -133,7 +145,9 @@ fn FileTables.alias(mut t: FileTables, tid: i32, slot: u32, file: i32, flags: u3
 priv fn FileTables.entry(t: FileTables, tid: i32, slot: u32) -> Option<FileSlot> {
     let .Some(id) = t.owners.lookup(tid) else { return .None }
     let .Some(table) = t.tables.get_view(id) else { return .None }
-    table.slots.lookup(slot)
+    let .Some(item) = table.slots.lookup(slot) else { return .None }
+    if item.epoch != table.epoch { return .Some(FileSlot { pin: item.pin }) }
+    .Some(item)
 }
 
 priv fn FileTables.pin(t: FileTables, tid: i32, slot: u32) -> i32 {
@@ -173,9 +187,14 @@ fn FileTables.borrow(mut t: FileTables, tasks: Vec<Task>, r: Request)
     -> FileBorrow needs { Linux } fails { std.os.Errno } {
     let pin = t.verified_slot(r)?
     if pin >= 0 { return FileBorrow { fd: pin } }
+    t.adopt_file(r, application_file(tasks, r)?)
+}
+
+// The caller owns the pidfd duplicate until this operation accepts it.
+// Socket classification and file dispatch can share one checked pin.
+fn FileTables.adopt_file(mut t: FileTables, r: Request, file: i32) -> FileBorrow needs { Linux } {
     let slot = (r.a & 0xffffffff).to_u32()
     let tid = r.tid.to_i32()
-    let file = application_file(tasks, r)?
     // Files opened with task-specific credentials (including Docker)
     // may enter through a native open, exec inheritance, or SCM_RIGHTS.
     // Keep ordinary linked files and private directory streams.
@@ -268,7 +287,7 @@ fn FileTables.remember_pipe(mut t: FileTables, r: Request, flags: u64) needs { L
     let slot = (r.a & 0xffffffff).to_u32()
     let tid = r.tid.to_i32()
     if t.refs.len() >= t.limit || t.used >= FILE_SLOTS || slot > 0x7fffffff ||
-        (flags & 0x200000) != 0 || !t.exclusive.contains(tid) || !r.valid() { return }
+        (flags & 0x200000) != 0 || !t.flag_reader(r) || !r.valid() { return }
     let (fd, id) = pipe_reference(tid, slot) ?? { return }
     if !r.valid() { close(fd); return }
     t.pipe_marks.insert(fd, id)
@@ -353,19 +372,27 @@ fn FileTables.pipe_attributes(mut t: FileTables, r: Request) -> Option<std.bytes
     .Some(data)
 }
 
+fn FileTables.flag_reader(t: FileTables, r: Request) -> bool {
+    let tid = r.tid.to_i32()
+    if t.exclusive.contains(tid) { return true }
+    r.at_transfer_stop() && r.nr == 72 && (r.b & 0xffffffff) == 1 && t.sole_stopped_task(tid)
+}
+
 // A traced task with a private table cannot race another slot setter.
 // If that proof no longer holds, read the task's actual descriptor
 // state instead. A pin's own FD_CLOEXEC is unrelated to its guest slot.
 fn FileTables.cached_flag(mut t: FileTables, r: Request) -> Option<u32> needs { Linux } fails { std.os.Errno } {
     let slot = (r.a & 0xffffffff).to_u32()
-    if t.used == 0 || !t.exclusive.contains(r.tid.to_i32()) { return .None }
-    let .Some(item) = t.entry(r.tid.to_i32(), slot) else { return .None }
+    let tid = r.tid.to_i32()
+    if t.used == 0 || !t.flag_reader(r) { return .None }
+    let .Some(item) = t.entry(tid, slot) else { return .None }
     let .Some(bit) = item.cloexec else { return .None }
     if t.pipe_marks.lookup(item.pin) is .Some(id) {
         if !t.live_pipe_mark(r, id)? { return .None }
         t.pipe_flags = t.pipe_flags + 1
     } else if t.verified_slot(r)? < 0 { return .None }
     t.flag_hits = t.flag_hits + 1
+    if !t.exclusive.contains(tid) { t.recovered_flags = t.recovered_flags + 1 }
     .Some(bit)
 }
 
@@ -389,7 +416,7 @@ fn FileTables.set_flag(mut t: FileTables, tid: i32, slot: u32, bit: Option<u32>)
     let .Some(id) = t.owners.lookup(tid) else { return }
     let .Some(table) = t.tables.remove(id) else { return }
     if table.slots.lookup(slot) is .Some(item) {
-        table.slots.insert(slot, FileSlot { pin: item.pin, cloexec: bit })
+        table.slots.insert(slot, FileSlot { pin: item.pin, cloexec: bit, epoch: table.epoch })
     }
     t.tables.insert(id, table)
 }
@@ -432,16 +459,17 @@ fn FileTables.created_memory(mut t: FileTables, tid: i32, result: u64, flags: u3
 fn FileTables.born(mut t: FileTables, parent: i32, child: i32, share: bool) needs { Linux } {
     if t.limit == 0 { return }
     t.leave(child)
+    let private_parent = t.exclusive.contains(parent)
     if share { let _ = t.exclusive.remove(parent) }
     else { let _ = t.exclusive.insert(child) }
     if !share && !t.owners.contains(parent) { return }
     let id = t.owner(parent)
     let .Some(table) = t.tables.remove(id) else { return }
     if share {
+        if private_parent { table.tracked_sharing = table.members == 1 }
         table.members = table.members + 1
         t.owners.insert(child, id)
     } else if t.used + table.slots.len() <= FILE_SLOTS {
-        let private_parent = t.exclusive.contains(parent)
         for slot in table.slots.keys_view() {
             if table.slots.lookup(slot) is .Some(entry) {
                 let flag = if private_parent { entry.cloexec } else { Option<u32>.None }
@@ -450,6 +478,19 @@ fn FileTables.born(mut t: FileTables, parent: i32, child: i32, share: bool) need
         }
     }
     t.tables.insert(id, table)
+}
+
+// Only for a fresh pin in a ptrace stop. The last observed peer has
+// either exited, reached exec or completed a file-table unshare. A
+// delayed exit leaves members high and keeps the conservative path.
+// This is independent of the slot's flag epoch. Only a fresh
+// observation after the last departure can establish that bit.
+fn FileTables.sole_stopped_task(t: FileTables, tid: i32) -> bool {
+    if t.limit == 0 || tid <= 0 { return false }
+    if t.exclusive.contains(tid) { return true }
+    let .Some(id) = t.owners.lookup(tid) else { return false }
+    let .Some(table) = t.tables.get_view(id) else { return false }
+    table.tracked_sharing && table.members == 1
 }
 
 // Use these checks only for a task held in a verified ptrace stop.
@@ -508,7 +549,7 @@ fn FileTables.detach(mut t: FileTables, old: i32, tid: i32, exec: bool) needs { 
     let survivor = if exec { Option<u32>.Some(0) } else { Option<u32>.None }
     let .Some(table) = t.tables.remove(id) else { return }
     if table.members > 1 {
-        table.members = table.members - 1
+        table.depart()
         for slot in table.slots.keys_view() {
             if t.used >= FILE_SLOTS { break }
             let .Some(entry) = table.slots.lookup(slot) else { continue }
@@ -534,7 +575,7 @@ fn FileTables.detach(mut t: FileTables, old: i32, tid: i32, exec: bool) needs { 
             for slot in table.slots.keys_view() { slots.push(slot) }
             for slot in slots {
                 if table.slots.lookup(slot) is .Some(entry) {
-                    table.slots.insert(slot, FileSlot { pin: entry.pin, cloexec: survivor })
+                    table.slots.insert(slot, FileSlot { pin: entry.pin, cloexec: survivor, epoch: table.epoch })
                 }
             }
         }
@@ -549,7 +590,7 @@ fn FileTables.leave(mut t: FileTables, tid: i32) needs { Linux } {
     let .Some(id) = t.owners.remove(tid) else { return }
     let .Some(table) = t.tables.remove(id) else { return }
     if table.members > 1 {
-        table.members = table.members - 1
+        table.depart()
         t.tables.insert(id, table)
         return
     }
@@ -741,6 +782,42 @@ test "sparse aliases share descriptions and invalidate independent range flags" 
     }
 }
 
+test "only a tracked private origin proves sole use after a sharing lifetime" {
+    provide { Linux } {
+        let t = FileTables { limit: 3 }
+        defer t.release()
+        // Materializing an unknown table, even with only one tracked
+        // owner and a valid pin, cannot establish exclusivity.
+        t.record(9, 5, open("/dev/null", CLOEXEC, 0)?, .Some(1))
+        assert !t.sole_stopped_task(9)
+        t.born(9, 10, true)
+        t.leave(10)
+        assert !t.sole_stopped_task(9)
+        t.leave(9)
+        t.detach(11, 11, true)
+        assert t.sole_stopped_task(11)
+        t.born(11, 12, true)
+        t.born(12, 13, true)
+        t.leave(12)
+        assert !t.sole_stopped_task(11) && !t.sole_stopped_task(13)
+        t.detach(13, 13, false)
+        assert t.sole_stopped_task(11) && t.sole_stopped_task(13)
+        assert !t.exclusive.contains(11)
+        t.born(11, 14, true)
+        t.born(14, 15, true)
+        t.born(11, 16, true)
+        // A nonleader exec retires two members from the original
+        // table. A separate peer still owns it.
+        t.detach(15, 14, true)
+        assert t.sole_stopped_task(14) && !t.sole_stopped_task(15)
+        assert !t.sole_stopped_task(11) && !t.sole_stopped_task(16)
+        t.leave(16)
+        assert t.sole_stopped_task(11) && !t.exclusive.contains(11)
+        t.leave(11)
+        assert !t.sole_stopped_task(11)
+    }
+}
+
 test "fork copies references and CLONE_FILES shares the slot map" {
     provide { Linux } {
         let t = FileTables { limit: 4 }
@@ -776,5 +853,36 @@ test "fork copies references and CLONE_FILES shares the slot map" {
         assert t.refs.lookup(one) == .Some(2u64)
         t.leave(13)
         assert t.used == 0 && t.refs.is_empty() && t.owners.is_empty() && t.tables.is_empty() && t.exclusive.is_empty()
+    }
+}
+
+test "slot flags have a fresh lifetime after the final sharing peer leaves" {
+    provide { Linux } {
+        let t = FileTables { limit: 4 }
+        defer t.release()
+        t.detach(20, 20, true)
+        let pin = open("/dev/null", CLOEXEC, 0)?
+        t.record(20, 3, pin, .Some(1))
+        let r = Request { fd: -4, id: 20u64 << 32, tid: 20, nr: 72, a: 3, b: 1, c: 0 }
+        assert t.flag_reader(r)
+        for i in 0..3 {
+            t.born(20, 21, true)
+            t.born(21, 22, true)
+            t.leave(21)
+            assert !t.flag_reader(r)
+            if i == 1 { t.detach(22, 22, false) }
+            t.leave(22)
+            assert !t.exclusive.contains(20) && t.flag_reader(r)
+            let item = t.entry(20, 3) ?? { assert false; return }
+            assert item.pin == pin && item.cloexec.is_none()
+            t.set_flag(20, 3, .Some(0))
+            let seen = t.entry(20, 3) ?? { assert false; return }
+            assert seen.cloexec == .Some(0u32)
+            r.fd = 1
+            assert !t.flag_reader(r)
+            r.fd = -4
+        }
+        t.leave(20)
+        assert t.refs.is_empty() && t.used == 0
     }
 }

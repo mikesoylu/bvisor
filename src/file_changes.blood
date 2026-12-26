@@ -43,20 +43,69 @@ fn mutation_call(nr: u32) -> bool {
     }
 }
 
-fn mutation_filter(mut b: std.bytes.Bytes) {
-    for nr in 82..453 {
-        if mutation_call(nr.to_u32()) { rule(mut b, nr.to_u32(), NOTIFY) }
+// Keep the task stopped through both parent walks and the final
+// change. A signal must never replay a committed name operation.
+fn name_change(nr: u32) -> bool {
+    match nr {
+        82 | 83 | 84 | 86 | 87 | 88 | 258 | 263 | 264 | 265 | 266 | 316 => true,
+        _ => false,
     }
 }
 
-fn application_change(mut v: ApplicationVfs, r: Request) needs { Linux } fails { std.os.Errno } {
+fn resize_call(nr: u32) -> bool { nr == 76 || nr == 77 || nr == 285 }
+
+// creat also needs to deliver a descriptor. It uses the open path.
+fn file_mutation(nr: u32) -> bool { resize_call(nr) || (nr != 85 && mutation_call(nr)) }
+
+fn change_call(nr: u32) -> bool { nr == 133 || nr == 259 || file_mutation(nr) }
+
+// None of these operations uses the sixth argument. During a virtual
+// mount the tracer can request normal listener dispatch at the
+// seccomp recheck. A guest passing the same value reaches the same
+// listener, with no authority to skip any checks.
+const NAME_LISTENER: u32 = 0x52424e4d
+
+fn name_recheck(profile: Option<Profile>) -> bool {
+    let .Some(p) = profile else { return true }
+    for sc in p.syscalls {
+        for arg in sc.args {
+            if arg.index != 5 { continue }
+            for name in ["rename", "mkdir", "rmdir", "link", "unlink", "symlink",
+                "mkdirat", "unlinkat", "renameat", "linkat", "symlinkat", "renameat2",
+                "truncate", "ftruncate", "fallocate", "chmod", "fchmod", "chown", "fchown",
+                "lchown", "utime", "utimes", "fchownat", "futimesat", "fchmodat", "utimensat", "fchmodat2"] {
+                if sc.names.contains(name) { return false }
+            }
+        }
+    }
+    true
+}
+
+fn mutation_filter(mut b: std.bytes.Bytes, config: FilterConfig, recheck: bool) {
+    let trace = !config.system_guest && config.backend.traced()
+    for nr in 76..453 {
+        let op = nr.to_u32()
+        if !mutation_call(op) && !resize_call(op) { continue }
+        if !config.guest_fuse {
+            rule(mut b, op, if trace && file_mutation(op) { TRACE_SCALAR | op } else { NOTIFY })
+        } else if trace && recheck && file_mutation(op) {
+            let block = std.bytes.Bytes.new()
+            insn(mut block, 0x20, 0, 0, 56)
+            rule(mut block, NAME_LISTENER, NOTIFY)
+            ret(mut block, TRACE_SCALAR | op)
+            guarded(mut b, op, block)
+        } else if resize_call(op) { rule(mut b, op, NOTIFY) }
+    }
+}
+
+fn application_change(mut v: ApplicationVfs, r: Request) -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    if !r.at_transfer_stop() || (!name_change(r.nr) && r.nr != 133 && r.nr != 259) { fail std.os.Errno { code: 22 } }
     let nr = r.nr
     let legacy = nr < 258
     let symlink = nr == 88 || nr == 266
     let slot = if legacy { CHANGE_CWD } else if symlink { r.b & 0xffffffff } else { r.a & 0xffffffff }
     let address = if symlink { if legacy { r.b } else { r.c } } else if legacy { r.a } else { r.b }
     let path = r.string_bytes(address, 4096)?
-    if nr == 85 { application_write(mut v, r, path, 0x241, r.b, 0)?; return }
     let op = match nr {
         83 | 258 => 258u32,
         133 | 259 => 259u32,
@@ -73,11 +122,11 @@ fn application_change(mut v: ApplicationVfs, r: Request) needs { Linux } fails {
         _ => 0u32,
     }
     if (op == 265 && flags != 0) || (op == 316 && flags > 2) ||
-        (op == 263 && flags != 0 && flags != 512) { r.direct(); return }
+        (op == 263 && flags != 0 && flags != 512) { return .None }
     let index = change_leaf(path)
-    if index == path.len() { r.direct(); return }
+    if index == path.len() { return .None }
     let parent = change_parent(mut v, r, slot, path, index, 0)?
-    if parent < 0 { r.direct(); return }
+    if parent < 0 { return .None }
     defer close(parent)
     let mode = if op == 258 || op == 259 { ((if legacy { r.b } else { r.c }) & 4095).to_u32() } else { 0u32 }
     let mask = if op == 258 || op == 259 { v.masks.creation(r)? } else { 0u32 }
@@ -89,16 +138,17 @@ fn application_change(mut v: ApplicationVfs, r: Request) needs { Linux } fails {
     else if op == 265 || op == 316 {
         let target = r.string_bytes(if legacy { r.b } else { r.d }, 4096)?
         let at = change_leaf(target)
-        if at == target.len() { r.direct(); return }
+        if at == target.len() { return .None }
         dest = change_parent(mut v, r, if legacy { CHANGE_CWD } else { r.c & 0xffffffff }, target, at, 0)?
-        if dest < 0 { r.direct(); return }
+        if dest < 0 { return .None }
         pins.push(dest)
         packet.push_bytes(target.view_range(at, target.len()))
     }
-    if !r.valid() { return }
+    if !r.valid() { fail std.os.Errno { code: 3 } }
     let _ = application_exchange(v.worker, packet, pins)?
     v.changes = v.changes + 1
-    r.respond(0, 0)
+    v.name_changes = v.name_changes + 1
+    .Some(0)
 }
 
 priv fn change_create(mut v: ApplicationVfs, r: Request, slot: u64, path: [u8], flags: u32, mode: u64, resolve: u64)
@@ -215,4 +265,45 @@ test "file changes separate raw directory and leaf components" {
     assert change_leaf(b"../tree//node") == 9
     assert change_leaf(b"x/..") == 4
     assert change_leaf(b"/dir/") == 5
+}
+
+test "file mutations trace once and preserve the mount listener and OCI profile" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    let p = Profile { defaultAction: "SCMP_ACT_ALLOW", syscalls: [
+        Syscall { names: ["renameat2"], action: "SCMP_ACT_ERRNO",
+            args: [Argument { index: 5, op: "SCMP_CMP_EQ", value: 1 }] }] }
+    assert !name_recheck(.Some(p.clone()))
+    let names = syscall_table()
+    for op in 0..453 {
+        if !file_mutation(op.to_u32()) { continue }
+        p.syscalls[0].names = [names[op].clone()]
+        assert !name_recheck(.Some(p.clone()))
+    }
+    p.syscalls[0].args[0].index = 4
+    assert name_recheck(.Some(p)) && name_recheck(.None)
+    for backend in [TrapPlatform.Systrap, .Ptrace, .Notify] {
+        let cfg = FilterConfig { backend, guest_fuse: true, file_worker: true }
+        let policy = workload_filter(cfg)
+        let opaque = workload_filter(cfg, false)
+        for nr in 0..453 {
+            let op = nr.to_u32()
+            if !file_mutation(op) { continue }
+            data.put_u32_le(0, op)
+            data.put_u64_le(56, 0)
+            assert evaluate(policy, data)? == (if backend.traced() { TRACE_SCALAR | op } else { NOTIFY })
+            assert evaluate(opaque, data)? == NOTIFY
+            data.put_u64_le(56, NAME_LISTENER.to_u64())
+            assert evaluate(policy, data)? == NOTIFY
+        }
+        for nr in [133u32, 259] {
+            data.put_u32_le(0, nr)
+            let offset = if nr == 133 { 24u64 } else { 32u64 }
+            for n in 0..16 {
+                data.put_u64_le(offset, (n << 12) | 0x1b6)
+                let allowed = if backend.traced() { TRACE_SCALAR | nr } else { NOTIFY }
+                assert evaluate(policy, data)? == (if n == 0 || n == 1 || n == 8 { allowed } else { EPERM })
+            }
+        }
+    }
 }

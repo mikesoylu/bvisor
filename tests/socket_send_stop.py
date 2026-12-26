@@ -10,7 +10,7 @@ import time
 records = [i.to_bytes(2, 'little') + bytes([i]) * 93 for i in range(72)]
 
 
-def burst(sock, target=None):
+def burst(sock, target=None, *, messages=False, packets=records):
     limit = time.monotonic() + 3
 
     def alarm(*_):
@@ -20,8 +20,12 @@ def burst(sock, target=None):
     signal.signal(signal.SIGALRM, alarm)
     signal.setitimer(signal.ITIMER_REAL, .001, .001)
     try:
-        for packet in records:
-            sent = sock.send(packet) if target is None else sock.sendto(packet, target)
+        for packet in packets:
+            if messages:
+                parts = [packet[:1], packet[1:15], packet[15:]]
+                sent = sock.sendmsg(parts) if target is None else sock.sendmsg(parts, [], 0, target)
+            else:
+                sent = sock.send(packet) if target is None else sock.sendto(packet, target)
             assert sent == len(packet)
     finally:
         while True:
@@ -42,14 +46,50 @@ def thread_prefix(writer, reader):
     assert reader.recv(6) == b'worker'
 
 
+def parked_messages(sender, receiver, packets):
+    # This buffer holds only a few records. Give the sender time to
+    # fill it, then let the waiting listener make progress under signals.
+    sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+    result = bytearray()
+
+    def drain():
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+        time.sleep(.012)
+        while part := receiver.recv(4096):
+            result.extend(part)
+            time.sleep(.0004)
+
+    reader = threading.Thread(target=drain)
+    reader.start()
+    try:
+        burst(sender, messages=True, packets=packets)
+    finally:
+        sender.shutdown(socket.SHUT_WR)
+        reader.join(3)
+    assert not reader.is_alive()
+    assert result == b"".join(packets), len(result)
+
+
 def stream(left, right):
     thread_prefix(left, right)
     burst(left)
-    left.shutdown(socket.SHUT_WR)
-    data = bytearray()
-    while part := right.recv(4096):
-        data.extend(part)
-    assert data == b''.join(records), len(data)
+    expected = b"".join(records)
+    if 512 <= left.fileno() < 1024:
+        assert right.recv(len(expected), socket.MSG_WAITALL) == expected
+        # POLLOUT can disappear before the first EAGAIN. Force the
+        # remaining bursts into that gap while a real write still fits.
+        left.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 106496)
+        probes = [i.to_bytes(2, "little") + bytes([i]) * 93 for i in range(144)]
+        expected = b"".join(probes)
+        burst(left, messages=True, packets=probes)
+        assert right.recv(len(expected), socket.MSG_WAITALL) == expected
+        parked_messages(left, right, probes)
+    else:
+        left.shutdown(socket.SHUT_WR)
+        data = bytearray()
+        while part := right.recv(4096):
+            data.extend(part)
+        assert data == expected, len(data)
     try:
         left.send(b'closed', socket.MSG_NOSIGNAL)
         raise AssertionError('missing EPIPE')
@@ -70,8 +110,11 @@ for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
         receiver.setblocking(False)
         thread_prefix(sender, receiver)
         target = receiver.getsockname()
-        for address in (None, target, None):
-            burst(sender, address)
+        attempts = [(None, False), (target, False), (None, False)]
+        if 512 <= sender.fileno() < 1024:
+            attempts.extend([(None, True), (target, True)])
+        for address, messages in attempts:
+            burst(sender, address, messages=messages)
             for packet in records:
                 assert receiver.recv(256) == packet
             try:

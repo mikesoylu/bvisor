@@ -23,8 +23,10 @@ priv fn transfer_action(mut b: std.bytes.Bytes, config: FilterConfig, nr: u32) -
 }
 
 // Ordinary descriptors can carry the same private descriptions as
-// virtual-range aliases. Leave stdio, zero and oversized operations
-// to the later dispatch rules, including full-table FUSE or tracing.
+// virtual-range aliases. A traced stdio descriptor can be a redirected
+// private file or a pipe. Only enter this path for those numbers when
+// the result can be committed at the original register stop. Leave
+// zero and oversized operations to the later dispatch rules.
 // Current-position reads need a traced address space. File writes
 // need a shared charge domain. The Docker IP sender can independently
 // handle UDP payloads. It rechecks the endpoint and sender on each call.
@@ -36,14 +38,16 @@ priv fn scalar_io_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
         let limit = if !config.docker { FILE_TRANSFER_LIMIT }
             else if nr == 0 { AIO_TRANSFER } else if ip_sender { 65535u64 } else { WORKER_WRITE }
         let span = std.bytes.Bytes.new()
-        insn(mut span, 0x20, 0, 0, 16)
-        insn(mut span, 0x35, 0, 6, 3)
+        let action = transfer_action(mut b, config, nr)
+        if action == NOTIFY {
+            insn(mut span, 0x20, 0, 0, 16)
+            insn(mut span, 0x35, 0, 6, 3)
+        }
         insn(mut span, 0x20, 0, 0, 36)
         insn(mut span, 0x15, 0, 4, 0)
         insn(mut span, 0x20, 0, 0, 32)
         insn(mut span, 0x15, 2, 0, 0)
         insn(mut span, 0x25, 1, 0, limit.to_u32())
-        let action = transfer_action(mut b, config, nr)
         ret(mut span, action)
         insn(mut span, 0x20, 0, 0, 0)
         guarded(mut b, nr, span)
@@ -68,14 +72,16 @@ fn position_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
     }
     for nr in [19u32, 20] {
         let vectors = std.bytes.Bytes.new()
-        insn(mut vectors, 0x20, 0, 0, 16)
-        insn(mut vectors, 0x35, 0, 4, 3)
+        let action = transfer_action(mut b, config, nr)
+        if action == NOTIFY {
+            insn(mut vectors, 0x20, 0, 0, 16)
+            insn(mut vectors, 0x35, 0, 4, 3)
+        }
         insn(mut vectors, 0x20, 0, 0, 32)
         // A synchronous list may span the full Linux IOV_MAX. The
         // worker still sees a single bounded scratch buffer.
         insn(mut vectors, 0x35, 0, 2, 1)
         insn(mut vectors, 0x25, 1, 0, FILE_IOV_MAX.to_u32())
-        let action = transfer_action(mut b, config, nr)
         ret(mut vectors, action)
         // Keep the remaining FUSE, queue and socket filters in force.
         insn(mut vectors, 0x20, 0, 0, 0)
@@ -97,7 +103,7 @@ fn position_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
     }
 }
 
-priv fn positioned_request(r: Request) -> Option<FileOperation> {
+fn positioned_request(r: Request) -> Option<FileOperation> {
     let op = match r.nr {
         0 | 17 => 0u16,
         1 | 18 => 1u16,
@@ -282,8 +288,8 @@ test "only a writable open can establish upper-layer data" {
 // Release temporary file references before either reply. In particular,
 // a pipe may occupy a slot in the virtual descriptor range. Never keep
 // a pipe end alive while the caller resumes a blocking read or write.
-priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: TaskSpaces, mut window: InitMemory)
-    -> Option<u64> needs { Linux } fails { std.os.Errno } {
+priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: TaskSpaces, mut window: InitMemory,
+    borrowed: Option<FileBorrow> = .None) -> Option<u64> needs { Linux } fails { std.os.Errno } {
     let request = positioned_request(r) ?? { return .None }
     let write = request.op == 1 || request.op == 8
     let local_write = write && !k.docker
@@ -291,9 +297,14 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
         return .None
     }
     if request.current && !write && !spaces.alone(r.tid.to_i32()) { return .None }
-    let holder = k.vfs.tables.borrow(tasks, r) ?? { return .None }
+    // A high-slot caller has already classified this exact description.
+    // It owns the pin through the whole transfer, including early returns.
+    let holder = if borrowed is .Some(pinned) { pinned } else { k.vfs.tables.borrow(tasks, r) ?? { return .None } }
     let closer = -1i32
-    defer { if closer >= 0 { release_tcp(closer, holder.fd) } else { holder.release() } }
+    defer {
+        if closer >= 0 { release_tcp(closer, holder.fd) }
+        else if borrowed is .None { holder.release() }
+    }
     let fd = holder.fd
     let pipe = false
     let readonly = false
@@ -317,6 +328,10 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
             return bridge_vector(mut k.routes, fd, protocol, r, request, tasks, mut window)?
         }
         let kind = st[3] & 0xf000
+        if kind == 0 && !write && request.current && holder.temporary && r.at_transfer_stop() &&
+            (r.nr == 0 || r.nr == 19) {
+            return stopped_counter(mut k.vfs, tasks, r, fd, request, mut window)?
+        }
         // A cancelled notification can restart after a worker has
         // consumed a pipe byte (or committed a write). There is no
         // seekable offset to recover. Keep the original Linux operation
@@ -427,7 +442,7 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
         return .Some(amount)
     }
     if cached { k.vfs.cached_reads = k.vfs.cached_reads + 1 }
-    if r.nr <= 1 && request.target >= 3 && !virtual_slot(request.target) {
+    if r.nr <= 1 && request.target >= 3 {
         k.vfs.scalar_files = k.vfs.scalar_files + 1
     }
     if t.current { k.vfs.sequential = k.vfs.sequential + 1 }
@@ -571,7 +586,7 @@ test "ordinary scalar dispatch checks the full count, charging domain and stdio"
                         data.put_u64_le(16, 0x100000000 | slot.to_u64())
                         for count in [0u64, 1, limit, limit + 1, 0x100000001] {
                             data.put_u64_le(32, count)
-                            let routed = virtual_slot(slot) || (enabled && slot >= 3 && count != 0 && count <= limit)
+                            let routed = virtual_slot(slot) || (enabled && (slot >= 3 || backend.traced()) && count != 0 && count <= limit)
                             let action = if backend.traced() && !virtual_slot(slot) { TRACE_SCALAR | nr } else { NOTIFY }
                             assert evaluate(policy, data)? == (if routed { action } else { ALLOW })
                         }
@@ -597,7 +612,7 @@ test "the Docker IP sender intercepts scalar writes independently of file chargi
                         data.put_u64_le(32, count)
                         let sender = !limited && count <= 65535
                         let file = shared && count <= WORKER_WRITE
-                        let selected = fd >= 3 && count != 0 && (sender || file)
+                        let selected = (fd >= 3 || backend.traced()) && count != 0 && (sender || file)
                         let action = if virtual_slot(fd) { NOTIFY } else if !selected { ALLOW }
                             else if backend.traced() { TRACE_SCALAR | 1 } else { NOTIFY }
                         assert evaluate(policy, data)? == action
@@ -627,6 +642,25 @@ test "shared offset transfers hold a register stop except for virtual and compat
     }
 }
 
+test "traced standard streams support redirected files and pipes without changing compatibility routing" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for backend in [TrapPlatform.Systrap, .Ptrace] {
+        for compat in [true, false] {
+            let config = FilterConfig { backend, file_worker: true, file_sends: true, guest_fuse: true, fuse_compat: compat }
+            let policy = workload_filter(config)
+            for nr in [0u32, 1, 19, 20] {
+                data.put_u32_le(0, nr)
+                for fd in [0u32, 1, 2] {
+                    data.put_u32_le(16, fd)
+                    data.put_u64_le(32, 1)
+                    assert evaluate(policy, data)? == (if compat { NOTIFY } else { TRACE_SCALAR | nr })
+                }
+            }
+        }
+    }
+}
+
 test "launcher errors reach the gate monitor before the first exec" {
     let data = std.bytes.Bytes.zeroed(64)
     data.put_u32_le(4, 0xc000003e)
@@ -648,7 +682,7 @@ test "launcher errors reach the gate monitor before the first exec" {
     }
 }
 
-test "ordinary vectors cover IOV_MAX and preserve stdio and virtual dispatch" {
+test "notification vectors cover IOV_MAX and preserve stdio and virtual dispatch" {
     let policy = workload_filter(FilterConfig { file_worker: true, guest_fuse: true })
     let data = std.bytes.Bytes.zeroed(64)
     data.put_u32_le(4, 0xc000003e)

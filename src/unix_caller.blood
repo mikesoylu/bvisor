@@ -13,25 +13,46 @@ fn unfiltered_interface(profile: Profile, name: str) -> bool {
     allowed
 }
 
-fn unix_call_profile(profile: Option<Profile>) -> bool {
-    let .Some(p) = profile else { return true }
-    unfiltered_interface(p, "sendmsg") && unfiltered_interface(p, "sendto")
-}
+// The shared sendmsg bit requires both sendmsg and sendto to be
+// unconditional. Use one OCI decision for both descriptor ranges.
+const PROFILE_SENDMSG: u8 = 32
 
 fn FilterConfig.caller_messages(config: FilterConfig) -> bool {
-    config.unix_caller && config.file_tables() && !config.udp_compat && !config.iouring &&
+    (config.high_socket_mask & PROFILE_SENDMSG) != 0 && config.file_tables() && !config.udp_compat && !config.iouring &&
         !config.netlink_route && !config.netlink_diag && !config.netlink_uevent
 }
 
 // The checked fields are copied to registers. Never resume a native
 // sendmsg: the message header and iovec may live in shared memory.
 priv fn unix_iovec(data: [u8]) -> Option<u64> {
-    if data.len() != 56 || std.bytes.load_u64_le(data, 24) != 1 ||
+    if data.len() != 56 ||
         std.bytes.load_u64_le(data, 0) != 0 || std.bytes.load_u32_le(data, 8) != 0 ||
         std.bytes.load_u64_le(data, 32) != 0 || std.bytes.load_u64_le(data, 40) != 0 { return .None }
     let address = std.bytes.load_u64_le(data, 16)
-    if address == 0 || address > 0x8000000000000000 - 16 { return .None }
+    let count = std.bytes.load_u64_le(data, 24)
+    if address == 0 || count == 0 || count > FILE_IOV_MAX ||
+        address > 0x8000000000000000 - count * 16 { return .None }
     .Some(address)
+}
+
+// A byte sequence split across adjacent iovecs can be represented by
+// one immutable address and length. Never ask Linux to reread an iovec
+// array after this proof. A gap, an overlap or a reversed element needs
+// the ordinary bounded copy so that no other guest bytes are sent.
+priv fn unix_span(raw: [u8]) -> Option<AioSlice> {
+    if raw.is_empty() || raw.len() > FILE_IOV_MAX * 16 || raw.len() % 16 != 0 { return .None }
+    let address = 0u64
+    let size = 0u64
+    for i in 0..(raw.len() / 16) {
+        let base = std.bytes.load_u64_le(raw, i * 16)
+        let count = std.bytes.load_u64_le(raw, i * 16 + 8)
+        if count > UNIX_SNAPSHOT - size || base > 0x8000000000000000 - count { return .None }
+        if count == 0 { continue }
+        if size == 0 { address = base }
+        else if base != address + size { return .None }
+        size = size + count
+    }
+    .Some(AioSlice { address, size })
 }
 
 priv fn caller_unix_part(k: Kernel, ids: TaskCredentials, r: Request)
@@ -41,15 +62,12 @@ priv fn caller_unix_part(k: Kernel, ids: TaskCredentials, r: Request)
     // for descendants of an independently launched exec. Keep it
     // whenever a session is recording that information.
     if !k.sessions.is_empty() && k.init_pid != tid { fail std.os.Errno { code: 95 } }
-    if !k.vfs.tables.exclusive.contains(tid) || r.a > 0x7fffffff || virtual_slot(r.a.to_u32()) ||
+    if !k.vfs.tables.sole_stopped_task(tid) || r.a > 0x7fffffff || virtual_slot(r.a.to_u32()) ||
         (r.c & 0x4040) != r.c { fail std.os.Errno { code: 95 } }
     let header = change_input(r, r.b, 56)?
     let position = unix_iovec(header) ?? { fail std.os.Errno { code: 95 } }
-    let raw = change_input(r, position, 16)?
-    let part = AioSlice { address: std.bytes.load_u64_le(raw, 0), size: std.bytes.load_u64_le(raw, 8) }
-    if part.size > UNIX_SNAPSHOT || part.address > 0x8000000000000000 - part.size {
-        fail std.os.Errno { code: 95 }
-    }
+    let raw = change_input(r, position, std.bytes.load_u64_le(header, 24) * 16)?
+    let part = unix_span(raw) ?? { fail std.os.Errno { code: 95 } }
     if k.docker {
         let caller = ids.ids.lookup(tid) ?? { primary_ids(proc_numeric("/proc/$tid/status"))? }
         if !uniform_sender(caller) || part.size > UNIX_PACKET - 5 { fail std.os.Errno { code: 95 } }
@@ -76,7 +94,7 @@ priv fn caller_unix_part(k: Kernel, ids: TaskCredentials, r: Request)
 }
 
 fn stopped_unix_send(mut tracer: CloneTracer, mut k: Kernel, tid: i32,
-    move original: std.bytes.Bytes) needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    move original: std.bytes.Bytes) needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
     let r = docker_change_request(tid, original)
     let regs = original.clone()
     let part: Option<AioSlice> = try caller_unix_part(k, tracer.credentials, r)
@@ -89,6 +107,12 @@ fn stopped_unix_send(mut tracer: CloneTracer, mut k: Kernel, tid: i32,
         regs.put_u64_le(72, 0)
         regs.put_u64_le(64, 0)
     } else {
+        if k.docker && k.routes.udp.external && complete_bridge_message(mut k, r, original, mut regs)? {
+            observe_call(mut k, r, false)
+            platform_set(tid, mut regs)?
+            let _ = Linux.trace(101, 7, tid.to_i64(), 0, 0)?
+            return
+        }
         redirect_to_listener(mut regs)
     }
     tracer.calls.insert(tid, PendingTranslation { original, tid_output: 0, redirected: part.is_none() })
@@ -106,34 +130,60 @@ test "connected Unix send translation refuses every name and control pointer" {
         assert unix_iovec(header).is_none()
         header.put_u64_le(i, 0)
     }
-    header.put_u64_le(24, 2)
+    header.put_u64_le(24, FILE_IOV_MAX)
+    assert unix_iovec(header) == .Some(0x1000u64)
+    header.put_u64_le(24, FILE_IOV_MAX + 1)
+    assert unix_iovec(header).is_none()
+    header.put_u64_le(24, 0)
     assert unix_iovec(header).is_none()
 }
 
+test "Unix spans preserve exact byte order across empty and adjacent vectors" {
+    let raw = std.bytes.Bytes.zeroed(FILE_IOV_MAX * 16)
+    let last = raw.len() - 16
+    raw.put_u64_le(16, 8192)
+    raw.put_u64_le(24, 128)
+    raw.put_u64_le(last, 8320)
+    raw.put_u64_le(last + 8, UNIX_SNAPSHOT - 128)
+    let .Some(span) = unix_span(raw) else { assert false; return }
+    assert span.address == 8192 && span.size == UNIX_SNAPSHOT
+    raw.put_u64_le(last + 8, UNIX_SNAPSHOT - 127)
+    assert unix_span(raw).is_none()
+    raw.put_u64_le(last + 8, 1)
+    for address in [8192u64, 8319, 8321, 0xffffffffffffffff] {
+        raw.put_u64_le(last, address)
+        assert unix_span(raw).is_none()
+    }
+    raw.put_u64_le(last, 8320)
+    raw.put_u64_le(last + 8, 0xffffffffffffffff)
+    assert unix_span(raw).is_none()
+    assert unix_span(raw.view_range(0, last - 1)).is_none()
+}
+
 test "OCI send translations require both unrestricted interfaces" {
-    assert unix_call_profile(.None)
+    assert (high_socket_profile(.None) & PROFILE_SENDMSG) != 0
     for name in ["sendmsg", "sendto"] {
         let p = Profile { defaultAction: "SCMP_ACT_ALLOW", syscalls: [
             Syscall { names: [name.clone()], action: "SCMP_ACT_ERRNO", errnoRet: 13 }] }
-        assert !unix_call_profile(.Some(p.clone()))
+        assert (high_socket_profile(.Some(p.clone())) & PROFILE_SENDMSG) == 0
         p.syscalls[0].action = "SCMP_ACT_ALLOW"
-        assert unix_call_profile(.Some(p.clone()))
+        assert (high_socket_profile(.Some(p.clone())) & PROFILE_SENDMSG) != 0
         p.syscalls[0].args = [Argument { index: 0, op: "SCMP_CMP_EQ", value: 3 }]
-        assert !unix_call_profile(.Some(p))
+        assert (high_socket_profile(.Some(p)) & PROFILE_SENDMSG) == 0
     }
     let p = Profile { defaultAction: "SCMP_ACT_ERRNO", syscalls: [
         Syscall { names: ["sendto"], action: "SCMP_ACT_ALLOW" }] }
-    assert !unix_call_profile(.Some(p.clone()))
+    assert (high_socket_profile(.Some(p.clone())) & PROFILE_SENDMSG) == 0
     p.syscalls[0].names.push("sendmsg")
-    assert unix_call_profile(.Some(p))
+    assert (high_socket_profile(.Some(p)) & PROFILE_SENDMSG) != 0
 }
 
 test "sendmsg stops never permit raw mutable headers and redirects always notify" {
-    for config in [FilterConfig { backend: .Systrap, unix_caller: true, file_worker: true },
-        FilterConfig { backend: .Ptrace, unix_caller: true, docker: true },
-        FilterConfig { backend: .Notify, unix_caller: true, docker: true },
-        FilterConfig { backend: .Systrap, unix_caller: true, file_worker: true, udp_compat: true },
-        FilterConfig { backend: .Systrap, unix_caller: true, file_worker: true, netlink_route: true },
+    for config in [FilterConfig { backend: .Systrap, high_socket_mask: PROFILE_SENDMSG, file_worker: true },
+        FilterConfig { backend: .Ptrace, high_socket_mask: PROFILE_SENDMSG, docker: true },
+        FilterConfig { backend: .Notify, high_socket_mask: PROFILE_SENDMSG, docker: true },
+        FilterConfig { backend: .Systrap, high_socket_mask: PROFILE_SENDMSG, file_worker: true, udp_compat: true },
+        FilterConfig { backend: .Systrap, high_socket_mask: PROFILE_SENDMSG, file_worker: true, netlink_route: true },
         FilterConfig { backend: .Systrap, file_worker: true }] {
         let program = workload_filter(config)
         let data = std.bytes.Bytes.zeroed(64)

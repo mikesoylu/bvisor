@@ -53,10 +53,17 @@ def observe_unix(ipc_only=True):
             if method == "explicit":
                 info = struct.pack("=iII", os.getpid(), os.getuid(), os.getgid())
                 ancillary = [(level, creds, info)]
-            vectors = [b"", b"x"] if method == "gather" else [b"x"]
+            span = memoryview(b"xx")
+            if method == "gather":
+                vectors = [span[:1], b"", span[1:]]
+            elif method == "fragmented":
+                vectors = [span[:1], span[:1]]
+            else:
+                vectors = [b"x"]
             sender.sendmsg(vectors, ancillary, now)
         data, control, _, _ = receiver.recvmsg(16, socket.CMSG_SPACE(12), now)
-        return [data == b"x", [identity(p) for l, t, p in control if (l, t) == (level, creds)]]
+        expected = b"xx" if method in ("gather", "fragmented") else b"x"
+        return [data == expected, [identity(p) for l, t, p in control if (l, t) == (level, creds)]]
 
     def vectors(sender, receiver, count):
         n = sender.sendmsg([b"x"] * count, [], now)
@@ -145,7 +152,7 @@ def observe_unix(ipc_only=True):
     for kind, label in kinds:
         observe("peer", lambda a, b: identity(b.getsockopt(level, socket.SO_PEERCRED, 12)))
         observe("peer groups match", groups)
-        for method in ("send", "sendmsg", "explicit", "gather"):
+        for method in ("send", "sendmsg", "explicit", "gather", "fragmented"):
             observe("credentials " + method, credentials, method)
         for n in (64, 65, 1024, 1025):
             observe("vectors " + str(n), vectors, n)
@@ -180,7 +187,7 @@ def main():
     options = dict(nofile=1024, nonroot=args.nonroot, observer=observe_unix)
     left = probe(args.runtime, args.platform, ipc_only=True, **options)
     right = probe(args.runsc, None, ipc_only=True, **options) if args.runsc else linux_probe(**options)
-    if len(left) != 72 or left.keys() != right.keys():
+    if len(left) != 75 or left.keys() != right.keys():
         raise SystemExit("incomplete Unix comparison")
     differences = [key for key in left if left[key] != right[key]]
     for key in differences:

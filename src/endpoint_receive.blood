@@ -146,22 +146,74 @@ priv fn start_endpoint_read(mut d: RouteDomain, channel: i32, r: Request, sixth:
 }
 
 // The caller retains its reference unless the request is parked.
+// The stopped path and a parked call parse exactly the same vector,
+// address, control and low-water fields.
+priv fn endpoint_wait(ep: EndpointRead, fd: i32, r: Request, sixth: u64, batch: RouteBatch, thresholds: bool)
+    -> RouteWait needs { Linux } fails { std.os.Errno } {
+    let entry = if r.nr == 299 { mmsg_entry(r, 0)? } else { r }
+    let io = if r.nr == 45 { RouteIO { name: r.e, size_ptr: sixth, flags: (r.d & 0xffffffff).to_u32() } }
+        else { snapshot_vectors(entry, 0, ip_iov_limit(ep.family))? }
+    let w = RouteWait { request: r, io, batch, reader: fd, cookie: 0, deadline: 0, endpoint: .Some(ep) }
+    if ep.protocol == 6 && (!ep.local_stream || thresholds) && (w.io.flags & 0x2041) == 0 {
+        w.lowat = socket_scalar(fd, 18)?.to_u64()
+    }
+    w
+}
+
+// A named bridge datagram has no stream threshold and never
+// partially completes. An empty blocking queue consumes no packet.
+fn ready_address(ep: EndpointRead, fd: i32, r: Request, sixth: u64, access: InlineAccess)
+    -> Option<u64> needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if !r.high_transfer() || r.nr != 45 || r.e == 0 || !ep.accepted() || ep.protocol != 17 { return .None }
+    let w = endpoint_wait(ep, fd, r, sixth, RouteBatch {}, false)?
+    ready_endpoint(mut w, ep, access)?
+}
+
+// Only a single, immediately satisfiable message can complete within
+// the register stop. A blocked attempt has consumed no stream bytes.
+// Keep wait-all and timed batches on their existing queue from entry.
+fn ready_tcp_message(ep: EndpointRead, thresholds: bool, fd: i32, r: Request, sixth: u64, access: InlineAccess)
+    -> Option<u64> needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if !r.high_transfer() || !ep.local_stream || ep.protocol != 6 ||
+        (r.nr != 45 && r.nr != 47 && r.nr != 299) { return .None }
+    let flags = if r.nr == 47 { r.c } else { r.d }
+    if (flags & 256) != 0 { return .None }
+    let batch = RouteBatch {}
+    if r.nr == 299 {
+        if r.e != 0 { return .None }
+        batch.limit = mmsg_limit(r)?
+        if batch.limit != 1 { return .None }
+    }
+    let w = endpoint_wait(ep, fd, r, sixth, batch, thresholds)?
+    ready_endpoint(mut w, ep, access)?
+}
+
+priv fn ready_endpoint(mut w: RouteWait, ep: EndpointRead, access: InlineAccess)
+    -> Option<u64> needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let r = w.request
+    defer { close(w.read_watch) }
+    let pins = SubmissionPins { access }
+    defer release_pins(pins)
+    if !endpoint_attempt(mut w, ep, mut pins)? {
+        if w.progress != 0 { fail std.os.Errno { code: 5 } }
+        return .None
+    }
+    if r.nr == 299 {
+        route_length(mut pins, endpoint_entry(w)?, w.progress)?
+        return .Some(1)
+    }
+    .Some(w.progress)
+}
+
 fn queue_endpoint_read(mut d: RouteDomain, ep: EndpointRead, fd: i32, r: Request, sixth: u64, access: InlineAccess)
     -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     let batch = RouteBatch {}
-    let entry = r
     if r.nr == 299 {
         batch.limit = mmsg_limit(r)?
         batch.end = relative_deadline(r, r.e)?
         if batch.limit == 0 { r.respond(0, 0); return false }
-        entry = mmsg_entry(r, 0)?
     }
-    let io = if r.nr == 45 { RouteIO { name: r.e, size_ptr: sixth, flags: (r.d & 0xffffffff).to_u32() } }
-        else { snapshot_vectors(entry, 0, ip_iov_limit(ep.family))? }
-    let w = RouteWait { request: r, io, batch, reader: fd, cookie: 0, deadline: 0, endpoint: .Some(ep) }
-    if ep.protocol == 6 && (!ep.local_stream || d.udp.tcp.thresholds) && (w.io.flags & 0x2041) == 0 {
-        w.lowat = socket_scalar(fd, 18)?.to_u64()
-    }
+    let w = endpoint_wait(ep, fd, r, sixth, batch, d.udp.tcp.thresholds)?
     if endpoint_read(mut w, ep, access) { close(w.read_watch); return false }
     if d.waiting.len() >= 128 { close(w.read_watch); endpoint_error(w, 11); return false }
     d.waiting.push(w)

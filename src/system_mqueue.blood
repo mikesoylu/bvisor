@@ -102,23 +102,30 @@ priv fn system_queue_packet(r: Request) -> std.bytes.Bytes needs { Linux } fails
 
 // Name permissions follow the filesystem IDs. Linux charges new
 // queues to the real UID, which is deliberately sent separately.
-priv fn docker_queue_actor(mut data: std.bytes.Bytes, name: [u8], ids: PrimaryIds,
-    caps: DockerAuthority, groups: [u8]) fails { std.os.Errno } {
+priv fn docker_queue_actor(mut data: std.bytes.Bytes, name: [u8], ids: PrimaryIds, caps: DockerAuthority) {
     data.put_u32_le(12, ids.users[3])
     data.put_u32_le(16, ids.gids[3])
     if ids.users[3] == 0 { data.put_u32_le(24, (caps.effective & caps.bound & 10).to_u32()) }
-    append_docker_groups(mut data, groups)?
     data.push_bytes(name)
     data.push_u32_le(ids.users[0])
 }
 
-priv fn TaskCredentials.queue_actor(d: TaskCredentials, tid: i32, mut data: std.bytes.Bytes, name: [u8])
+priv fn TaskCredentials.queue_actor(d: TaskCredentials, tid: i32, mut data: std.bytes.Bytes, name: [u8],
+    mut masks: FileMasks, creation: Option<u32>)
     -> bool fails { std.os.Errno } {
     let .Some(ids) = d.ids.lookup(tid) else { return false }
     let .Some(caps) = d.authorities.lookup(tid) else { return false }
     let .Some(key) = d.versions.lookup(tid) else { return false }
     let .Some(list) = d.groups.get_view(key) else { return false }
-    docker_queue_actor(mut data, name, ids, caps, list.bytes)?
+    if creation is .Some(mode) {
+        let .Some(mask) = masks.recall(tid) else { return false }
+        data.put_u32_le(8, mode & (511 ^ mask))
+    }
+    if !d.group_indices.is_empty() && d.group_indices.get_view(key) is .Some(index) {
+        data.put_u32_le(20, index.code)
+        data.push_bytes(index.bits)
+    } else { append_docker_groups(mut data, list.bytes)? }
+    docker_queue_actor(mut data, name, ids, caps)
     true
 }
 
@@ -170,7 +177,7 @@ fn system_mqueue(k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
     mq_inject(r, fd, tree)?
 }
 
-fn docker_mqueue(k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapPlatform)
+fn docker_mqueue(mut k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapPlatform)
     needs { Linux } fails { std.os.Errno } {
     if !k.docker || k.mq_worker < 0 || k.queue_root < 0 || k.restricted.contains(r.fd) {
         fail std.os.Errno { code: 13 }
@@ -178,25 +185,31 @@ fn docker_mqueue(k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapPl
     verify_docker_ipc(k, r)?
     let tid = r.tid.to_i32()
     let (packet, name, create) = queue_header(r, .Docker)?
-    // Only a non-creating request can omit the live creation mask.
-    // Incomplete snapshots, including group storage misses, use one
-    // status record. Never substitute the group leader's identity.
-    if create || !platform.traced() || !d.queue_actor(tid, mut packet, name)? {
+    // Creation also requires the same thread's verified umask. Every
+    // traced writer, including one sharing CLONE_FS, invalidates it
+    // before entering Linux. An incomplete snapshot uses one live
+    // status record. The caller's label and limit above are always live.
+    let creation: Option<u32> = if create { .Some((r.c & 511).to_u32()) } else { .None }
+    if !platform.traced() || !d.queue_actor(tid, mut packet, name, mut k.vfs.masks, creation)? {
         if !r.valid() { return }
         let status = guest_credential_status(r.tid)
         let ids = primary_ids(status)?
         let caps = docker_authority(status)?
         let groups = credential_groups(status)?
-        if create {
+        let observed = 0u32
+        if creation is .Some(mode) {
             let field = descriptor_info(status, "Umask:") ?? { fail std.os.Errno { code: 13 } }
             if field.len() != 4 { fail std.os.Errno { code: 13 } }
             let mask = read_oct(field, 0, 4) ?? { fail std.os.Errno { code: 13 } }
             if mask > 511 { fail std.os.Errno { code: 13 } }
-            packet.put_u32_le(8, (r.c & 511).to_u32() & (511 ^ mask.to_u32()))
+            observed = mask.to_u32()
+            packet.put_u32_le(8, mode & (511 ^ observed))
         }
-        docker_queue_actor(mut packet, name, ids, caps, groups)?
+        append_docker_groups(mut packet, groups)?
+        docker_queue_actor(mut packet, name, ids, caps)
         if !r.valid() { return }
         if platform.traced() {
+            if create { k.vfs.masks.save(tid, observed) }
             d.ids.insert(tid, ids)
             d.authorities.insert(tid, caps)
             if !d.versions.contains(tid) { d.set_groups(tid, move groups) }
@@ -333,16 +346,17 @@ test "Docker queue names require complete calling thread state and distinguish r
     let ids = PrimaryIds { users: [123, 0, 0, 125], gids: [456, 457, 457, 458] }
     let data = std.bytes.Bytes.zeroed(MQ_HEADER)
     let name = b"events"
+    let masks = FileMasks { enabled: true }
     d.ids.insert(1, ids)
-    assert !d.queue_actor(1, mut data, name)?
+    assert !d.queue_actor(1, mut data, name, mut masks, .None)?
     d.authorities.insert(1, DockerAuthority { effective: 10, permitted: 10, bound: 10 })
-    assert !d.queue_actor(1, mut data, name)?
+    assert !d.queue_actor(1, mut data, name, mut masks, .None)?
     assert data.len() == MQ_HEADER
     let groups = std.bytes.Bytes.new()
     groups.push_u32_le(99)
     d.set_groups(1, move groups)
     d.born(1, 2)
-    assert d.queue_actor(2, mut data, name)?
+    assert d.queue_actor(2, mut data, name, mut masks, .None)?
     assert std.bytes.load_u32_le(data, 12) == 125
     assert std.bytes.load_u32_le(data, 16) == 458
     assert std.bytes.load_u32_le(data, 24) == 0
@@ -350,11 +364,60 @@ test "Docker queue names require complete calling thread state and distinguish r
     assert std.bytes.load_u32_le(data, data.len() - 4) == 123
     d.forget(2)
     let next = std.bytes.Bytes.zeroed(MQ_HEADER)
-    assert !d.queue_actor(2, mut next, name)?
+    assert !d.queue_actor(2, mut next, name, mut masks, .None)?
     ids.users[3] = 0
     d.ids.insert(1, ids)
-    assert d.queue_actor(1, mut next, name)?
+    masks.save(2, 63)
+    assert !d.queue_actor(1, mut next, name, mut masks, .Some(438u32))?
+    masks.save(1, 23)
+    masks.begin(2)
+    assert !d.queue_actor(1, mut next, name, mut masks, .Some(438u32))?
+    masks.finish(2, 63, true)
+    assert !d.queue_actor(1, mut next, name, mut masks, .Some(438u32))?
+    assert next.len() == MQ_HEADER && std.bytes.load_u32_le(next, 8) == 0
+    masks.save(1, 23)
+    assert d.queue_actor(1, mut next, name, mut masks, .Some(438u32))?
+    assert masks.hits == 1 && std.bytes.load_u32_le(next, 8) == 416
     assert std.bytes.load_u32_le(next, 24) == 10
+}
+
+test "large Docker IPC memberships follow a group version and preserve raw duplicates" {
+    let d = TaskCredentials {}
+    d.ids.insert(1, PrimaryIds { users: [123, 124, 123, 124], gids: [46, 47, 46, 47] })
+    d.authorities.insert(1, DockerAuthority {})
+    let owner = IpcScope { uid: 14, gid: 42, cuid: 15, cgid: 65535 }
+    let raw = std.bytes.Bytes.zeroed(2048 * 4)
+    raw.put_u32_le(0, 65535)
+    raw.put_u32_le(4, 65535)
+    raw.put_u32_le(8, 32)
+    let plain = std.bytes.Bytes.zeroed(MQ_HEADER)
+    append_docker_groups(mut plain, raw)?
+    d.set_groups(1, move raw)
+    d.born(1, 2)
+    assert d.group_indices.len() == 1 && d.bytes == 2048 * 4
+    assert d.stopped_ipc_shift(owner, 2)? == .Some(3u32)
+    let packet = std.bytes.Bytes.zeroed(MQ_HEADER)
+    let masks = FileMasks { enabled: true }
+    assert d.queue_actor(2, mut packet, b"inbox", mut masks, .None)?
+    let code = std.bytes.load_u32_le(packet, 20)
+    assert code == (ACTOR_BITMAP | 3)
+    let words = packet.view_range(MQ_HEADER, MQ_HEADER + ACTOR_BITMAP_BYTES)
+    validate_actor_groups(code, words)?
+    assert words == plain.view_range(MQ_HEADER, plain.len())
+    d.set_groups(2, std.bytes.Bytes.zeroed(2048 * 4))
+    assert d.group_indices.len() == 2
+    assert d.stopped_ipc_shift(owner, 2)? == .Some(0u32)
+    assert d.stopped_ipc_shift(owner, 1)? == .Some(3u32)
+    d.forget(1)
+    assert d.group_indices.len() == 1
+    let invalid = std.bytes.Bytes.zeroed(2048 * 4)
+    invalid.put_u32_le(0, 42)
+    invalid.put_u32_le(invalid.len() - 4, 65536)
+    d.set_groups(2, move invalid)
+    assert d.group_indices.is_empty()
+    assert (try d.stopped_ipc_shift(owner, 2)).is_err()
+    let rejected = std.bytes.Bytes.zeroed(MQ_HEADER)
+    assert (try d.queue_actor(2, mut rejected, b"inbox", mut masks, .None)).is_err()
 }
 
 test "fixed queue operations cannot switch IDs or name another filesystem" {

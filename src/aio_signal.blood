@@ -8,7 +8,9 @@ namespace bvisor
 priv fn TaskActions.local_poll_bits(actions: TaskActions, tid: i32) -> u64 {
     let id = actions.owners.lookup(tid) ?? { return 0 }
     let state = actions.tables.lookup(id) ?? { return 0 }
-    ~state.changed & MASKABLE_SIGNALS
+    // A persistent action confirmed on the sole issuer before any
+    // threads existed remains stable until the next attempted setter.
+    (~state.changed | state.installed) & MASKABLE_SIGNALS
 }
 
 priv fn local_blocked(status: str) -> u64 fails { Error } {
@@ -22,7 +24,7 @@ priv fn lone_issuer(tid: u32, status: str) -> bool fails { Error } {
 
 // Stop and continue signals can cancel one another even while the
 // issuer is stopped. A multithreaded issuer can prove only its own
-// blocked, private signals whose dispositions haven't been touched.
+// blocked, private signals with an unchanged or verified disposition.
 priv fn ready_signal_mask(tid: u32, status: str, info: str, stable: u64 = 0) -> u64 fails { Error } {
     if descriptor_info(status, "Pid:")? != "$tid" { return 0 }
     let selector = image_number(descriptor_info(info, "sigmask:")?)?
@@ -68,6 +70,28 @@ test "a worker can observe only a private signal with stable shared disposition"
     assert actions.local_poll_bits(34) == 0
 }
 
+test "verified actions permit private polls until the first attempted change" {
+    let actions = TaskActions {}
+    actions.start(31, DispositionTable {})
+    let owner = actions.owners.lookup(31) ?? { assert false; return }
+    let handler = SavedAction { number: 10, handler: 0x10000, flags: 0x14000004, restorer: 0x20000, mask: 0x80 }
+    actions.change(31, 10)
+    assert (actions.local_poll_bits(31) & 0x200) == 0
+    actions.installed_action(31, owner, handler)
+    handler.number = 12
+    handler.flags = handler.flags | 0x80000000
+    actions.change(31, 12)
+    actions.installed_action(31, owner, handler)
+    actions.born(31, 34, true)
+    actions.born(34, 42, false)
+    assert (actions.local_poll_bits(34) & 0xa00) == 0x200
+    actions.change(34, 10)
+    assert (actions.local_poll_bits(31) & 0xa00) == 0
+    assert (actions.local_poll_bits(42) & 0xa00) == 0x200
+    actions.leave(34)
+    assert actions.local_poll_bits(34) == 0
+}
+
 test "an immediate signal poll uses only the blocked queues of its sole issuer" {
     let ids = "Pid:\t34\nTgid:\t34\nThreads:\t1\n"
     let status = "\nSigPnd:\t00000000003e0200\nShdPnd:\t8000000000000800\nSigBlk:\t80000000003e0200\n"
@@ -84,32 +108,43 @@ test "an immediate signal poll uses only the blocked queues of its sole issuer" 
     assert (try ready_signal_mask(34, ids, selected)).is_err()
 }
 
-// A submitted mask can include the two unmaskable signals. Linux
-// strips them before comparing or installing it. Only accept a mask
-// equal to this exact caller's live mask. Changing a task's mask by
-// notification would leave a race between delivery and the wait.
-priv fn same_wait_mask(tid: u32, status: str, requested: u64) -> bool fails { Error } {
-    if descriptor_info(status, "Pid:")? != "$tid" { return false }
+// A temporary mask that unblocks anything can dispatch a queued
+// signal, even on a zero-timeout poll. Additional blocks are usable
+// only while completing the request synchronously. Never enqueue a
+// waiter whose requested mask differs from the issuer's live mask.
+@derive(Copy)
+enum WaitMask { Same, Additional, Unsupported }
+
+priv fn wait_mask(tid: u32, status: str, requested: u64) -> WaitMask fails { Error } {
+    if descriptor_info(status, "Pid:")? != "$tid" { return .Unsupported }
     let blocked = image_number(descriptor_info(status, "SigBlk:")?)?
-    blocked == (requested & MASKABLE_SIGNALS)
+    let next = requested & MASKABLE_SIGNALS
+    if next == blocked { return .Same }
+    if (blocked & next) == blocked { .Additional } else { .Unsupported }
 }
 
-fn explicit_wait_mask(r: Request, pointer: u64, size: u64) needs { Linux } fails { std.os.Errno } {
-    if pointer == 0 { return }
+fn additional_wait_mask(r: Request, pointer: u64, size: u64) -> bool needs { Linux } fails { std.os.Errno } {
+    if pointer == 0 { return false }
     if size != 8 { fail std.os.Errno { code: 22 } }
     let requested = std.bytes.load_u64_le(r.input(pointer, 8)?, 0)
     let status = guest_credential_status(r.tid)
     if !r.valid() { fail std.os.Errno { code: 2 } }
-    if !(same_wait_mask(r.tid, status, requested) ?? false) { fail std.os.Errno { code: 95 } }
+    let change = wait_mask(r.tid, status, requested) ?? WaitMask.Unsupported
+    match change {
+        .Same => false,
+        .Additional => true,
+        .Unsupported => fail std.os.Errno { code: 95 },
+    }
 }
 
-test "explicit wait masks must preserve the calling thread's actual mask" {
+test "wait masks distinguish immediate extra blocks and unblocking a signal" {
     let task = "Tgid:\t17\nPid:\t18\nSigBlk:\t8000000000000200\n"
     let mask = 0x8000000000000200u64
-    assert same_wait_mask(18, task, mask)?
-    assert same_wait_mask(18, task, mask | action_bit(9) | action_bit(19))?
-    assert !same_wait_mask(18, task, mask | action_bit(12))?
-    assert !same_wait_mask(18, task, 0x200)?
-    assert !same_wait_mask(17, task, mask)?
-    assert (try same_wait_mask(18, "Pid:\t18\n", mask)).is_err()
+    assert wait_mask(18, task, mask)? is .Same
+    assert wait_mask(18, task, mask | action_bit(9) | action_bit(19))? is .Same
+    assert wait_mask(18, task, mask | action_bit(12))? is .Additional
+    assert wait_mask(18, task, 0x200)? is .Unsupported
+    assert wait_mask(18, task, action_bit(12))? is .Unsupported
+    assert wait_mask(17, task, mask)? is .Unsupported
+    assert (try wait_mask(18, "Pid:\t18\n", mask)).is_err()
 }

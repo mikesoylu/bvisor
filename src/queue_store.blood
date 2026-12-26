@@ -1,8 +1,8 @@
 namespace bvisor
 
-// A private queue keeps the send buffer it already owns. Linux still
+// Keep complete histories for private application queues. Linux still
 // enforces RLIMIT_MSGQUEUE, poll/epoll readiness, file status and queue
-// limits. Preserve the full interoperable message in the backing queue,
+// limits. The backing queue carries the full interoperable message,
 // including when a descriptor leaves the supervisor's control.
 const QUEUE_STORE_BYTES: u64 = 131072
 const QUEUE_STORE_COUNT: u64 = 512
@@ -14,18 +14,45 @@ struct QueuePayload {
     body: Vec<u8>
 }
 
+// Keep insertion order for replay. The first highest-priority entry
+// is the next message, including when several priorities are equal.
+struct PrivateMessages {
+    list: Vec<QueuePayload> = []
+    bytes: u64 = 0
+    first: u64 = 0
+}
+
+fn PrivateMessages.append(mut q: PrivateMessages, move item: QueuePayload) {
+    if !q.list.is_empty() && item.priority > q.list[q.first].priority { q.first = q.list.len() }
+    q.bytes = q.bytes + item.body.len()
+    q.list.push(move item)
+}
+
+priv fn PrivateMessages.take(mut q: PrivateMessages) -> Option<QueuePayload> {
+    let item = q.list.remove(q.first) ?? { return .None }
+    q.bytes = q.bytes - item.body.len()
+    q.first = 0
+    for i in 1..q.list.len() {
+        if q.list[i].priority > q.list[q.first].priority { q.first = i }
+    }
+    .Some(move item)
+}
+
 struct QueueStore {
     device: u64 = 0
     total: u64 = 0
     count: u64 = 0
-    entries: Map<u64, Vec<QueuePayload>> = Map.new<u64, Vec<QueuePayload>>()
+    selected: u64 = 0
+    queries: u64 = 0
+    pinned: Map<u64, QueueDepth> = Map.new<u64, QueueDepth>()
+    entries: Map<u64, PrivateMessages> = Map.new<u64, PrivateMessages>()
     exported: Set<u64> = Set.new<u64>()
 }
 
 fn setup_queue_history(mut k: Kernel) needs { Linux } fails { std.os.Errno } {
     if !k.posix.tracked || k.queue_root < 0 { return }
     k.posix.device = stat_words(k.queue_root)?[0]
-    if !k.docker && !k.system_guest && !k.queues.shared {
+    if !k.system_guest && !k.queues.shared {
         k.posix.contents.device = k.posix.device
     }
 }
@@ -35,24 +62,46 @@ fn QueueStore.eligible(s: QueueStore, device: u64, inode: u64) -> bool {
 }
 
 fn QueueStore.retire(mut s: QueueStore, inode: u64) {
-    let .Some(list) = s.entries.remove(inode) else { return }
-    s.count = s.count - list.len()
-    for item in list { s.total = s.total - item.body.len() }
+    let .Some(q) = s.entries.remove(inode) else { return }
+    s.count = s.count - q.list.len()
+    s.total = s.total - q.bytes
 }
 
 fn QueueStore.clear_messages(mut s: QueueStore) {
     s.total = 0
     s.count = 0
-    s.entries = Map.new<u64, Vec<QueuePayload>>()
+    s.entries = Map.new<u64, PrivateMessages>()
+}
+
+// Evict whole histories until both bounds hold. Never remove a
+// partial prefix, which would let a later post act as the first
+// message. Keep the generation being extended if it can fit by itself.
+fn QueueStore.trim(mut s: QueueStore, keep: u64, bytes: u64, count: u64) {
+    if s.total <= bytes && s.count <= count { return }
+    let remaining = s.total
+    let messages = s.count
+    let victims = Vec.new<u64>()
+    for inode in s.entries.keys_view() {
+        if inode == keep { continue }
+        let .Some(queue) = s.entries.get_view(inode) else { continue }
+        if queue.bytes == 0 && messages <= count { continue }
+        victims.push(inode)
+        remaining = remaining - queue.bytes
+        messages = messages - queue.list.len()
+        if remaining <= bytes && messages <= count { break }
+    }
+    for inode in victims { s.retire(inode) }
 }
 
 fn QueueStore.expose(mut s: QueueStore, inode: u64) {
     if s.device == 0 { return }
+    let _ = s.pinned.remove(inode)
     s.retire(inode)
     if s.exported.len() >= QUEUE_STORE_COUNT {
         // Do not forget an export and risk treating that object as
         // private. Message I/O continues on the Linux descriptions.
         s.device = 0
+        s.pinned = Map.new<u64, QueueDepth>()
         s.clear_messages()
         s.exported = Set.new<u64>()
         return
@@ -62,30 +111,51 @@ fn QueueStore.expose(mut s: QueueStore, inode: u64) {
 
 fn QueueStore.observe(mut s: QueueStore, device: u64, inode: u64, count: u64) {
     if !s.eligible(device, inode) { return }
-    if s.entries.get_view(inode) is .Some(list) && list.len() != count {
+    if !s.pinned.is_empty() && s.pinned.lookup(inode) is .Some(shape) && shape.current != count {
+        s.expose(inode)
+        return
+    }
+    if s.entries.get_view(inode) is .Some(q) && q.list.len() != count {
         // This also retires an old unlinked queue when its inode is
         // reused. Capture always requires a complete live count.
         s.retire(inode)
     }
 }
 
-fn QueueStore.post(mut s: QueueStore, mut op: PosixQueueOp) {
+// Bind the byte count and depth to the queue already pinned by a
+// registration. An absent list is unknown unless the pinned queue is
+// demonstrably empty, including after a payload history was evicted.
+fn QueueStore.load(s: QueueStore, notice: MqNotice) -> Option<(u64, u64)> {
+    if !s.eligible(notice.device, notice.inode) { return .None }
+    if s.pinned.lookup(notice.inode) is .Some(shape) && shape.current == 0 { return .Some((0, 0)) }
+    let .Some(q) = s.entries.get_view(notice.inode) else { return .None }
+    .Some((q.list.len(), q.bytes))
+}
+
+fn QueueStore.post(mut s: QueueStore, mut op: PosixQueueOp, prior: u64) {
     if op.request.nr != 242 || !s.eligible(op.device, op.inode) { return }
+    if !s.pinned.is_empty() {
+        s.posted(op.inode, prior)
+        if !s.eligible(op.device, op.inode) { return }
+    }
     let size = op.payload.len()
     if size > QUEUE_STORE_BYTES { s.retire(op.inode); return }
-    if s.count >= QUEUE_STORE_COUNT || size > QUEUE_STORE_BYTES - s.total {
-        // Even unlinked messages with no final close observation
-        // cannot retain more than this global bound.
-        s.clear_messages()
-    }
-    if s.entries.get_view(op.inode) is .Some(current) && current.len() >= QUEUE_STORE_DEPTH {
+    // Require the whole queue as observed immediately before the
+    // successful post. A later message can never seed a partial list.
+    let (count, used) = if s.entries.get_view(op.inode) is .Some(current) {
+        (current.list.len(), current.bytes)
+    } else { (0u64, 0u64) }
+    if count != prior || count >= QUEUE_STORE_DEPTH || used > QUEUE_STORE_BYTES - size {
         s.retire(op.inode)
         return
     }
-    let list = s.entries.remove(op.inode) ?? Vec.new<QueuePayload>()
+    // Inodes left over from unlinked queues without an observed last
+    // close cannot consume the budget indefinitely.
+    s.trim(op.inode, QUEUE_STORE_BYTES - size, QUEUE_STORE_COUNT - 1)
+    let queue = s.entries.remove(op.inode) ?? PrivateMessages {}
     let data = std.mem.replace(mut op.payload, std.bytes.Bytes.new())
-    list.push(QueuePayload { priority: (op.request.d & 0xffffffff).to_u32(), body: std.bytes.Bytes.into_vec(data) })
-    s.entries.insert(op.inode, move list)
+    queue.append(QueuePayload { priority: (op.request.d & 0xffffffff).to_u32(), body: std.bytes.Bytes.into_vec(data) })
+    s.entries.insert(op.inode, move queue)
     s.total = s.total + size
     s.count = s.count + 1
 }
@@ -96,20 +166,18 @@ fn QueueStore.post(mut s: QueueStore, mut op: PosixQueueOp) {
 fn QueueStore.receive(mut s: QueueStore, op: PosixQueueOp, actual: [u8], priority: u32)
     -> Option<QueuePayload> needs { Linux } {
     if !s.eligible(op.device, op.inode) { return .None }
-    let .Some(list) = s.entries.remove(op.inode) else { return .None }
-    let best = 0u64
-    for i in 1..list.len() {
-        if list[i].priority > list[best].priority { best = i }
-    }
-    let item = list.remove(best) ?? { return .None }
+    s.consumed(op.inode)
+    let .Some(queue) = s.entries.remove(op.inode) else { return .None }
+    let item = queue.take() ?? { return .None }
     s.total = s.total - item.body.len()
     s.count = s.count - 1
-    if !list.is_empty() { s.entries.insert(op.inode, move list) }
+    if !queue.list.is_empty() { s.entries.insert(op.inode, move queue) }
     if item.priority != priority || item.body.len() != actual.len() ||
         (!actual.is_empty() && Linux.compare(item.body.view_of(), actual, actual.len()) != 0) {
-        s.retire(op.inode)
+        s.expose(op.inode)
         return .None
     }
+    s.selected = s.selected + 1
     .Some(move item)
 }
 
@@ -117,11 +185,11 @@ test "queue payloads preserve priority and FIFO ties, including empty messages" 
     let s = QueueStore { device: 11 }
     let request = Request { fd: -1, id: 0, tid: 1, nr: 242, a: 3, b: 0, c: 0 }
     let op = PosixQueueOp { request, fd: 4, deadline: MQ_FOREVER, size: 40, device: 11, inode: 2 }
-    s.post(mut op)
+    s.post(mut op, 0)
     op.request.d = 32767
     for i in 1u64..3 {
         op.payload.push_byte(i.to_u8())
-        s.post(mut op)
+        s.post(mut op, i)
         assert op.payload.is_empty()
     }
     assert s.total == 2 && s.count == 3
@@ -133,35 +201,66 @@ test "queue payloads preserve priority and FIFO ties, including empty messages" 
         assert s.receive(op, [2], 32767).is_some()
         assert s.receive(op, [], 0).is_some()
     }
-    assert s.total == 0 && s.count == 0 && s.entries.is_empty()
+    assert s.total == 0 && s.count == 0 && s.entries.is_empty() && s.selected == 3
 }
 
 test "queue history retires mismatches, exported descriptions and over-budget data" {
     let s = QueueStore { device: 11 }
     let request = Request { fd: -1, id: 0, tid: 1, nr: 242, a: 3, b: 0, c: 0 }
     let op = PosixQueueOp { request, fd: 4, deadline: MQ_FOREVER, size: 40, device: 11, inode: 2 }
-    s.post(mut op)
+    s.post(mut op, 0)
     s.observe(11, 2, 0)
     assert s.count == 0
-    s.post(mut op)
-    s.post(mut op)
+    s.post(mut op, 0)
+    s.post(mut op, 1)
     provide { Linux } {
         assert s.receive(op, [1], 0).is_none() && s.count == 0
         op.payload.push_byte(2)
-        s.post(mut op)
-        s.post(mut op)
+        s.post(mut op, 0)
+        s.post(mut op, 1)
         assert s.receive(op, [3], 0).is_none() && s.count == 0 && s.total == 0
     }
-    for _ in 0..(QUEUE_STORE_DEPTH + 1) { s.post(mut op) }
-    assert s.count == 0
+    for prior in 0..(QUEUE_STORE_DEPTH + 1) { s.post(mut op, prior) }
+    s.post(mut op, QUEUE_STORE_DEPTH + 1)
+    assert s.count == 0 && s.selected == 0
     op.payload = std.bytes.Bytes.zeroed(QUEUE_STORE_BYTES + 1)
-    s.post(mut op)
+    s.post(mut op, 0)
     assert s.total == 0 && s.count == 0
     op.payload = std.bytes.Bytes.zeroed(1)
-    s.post(mut op)
+    s.post(mut op, 0)
     s.expose(2)
-    s.post(mut op)
+    s.post(mut op, 0)
     assert s.count == 0 && !s.eligible(11, 2) && s.eligible(11, 3)
     for i in 3..(QUEUE_STORE_COUNT + 4) { s.expose(i) }
     assert s.device == 0 && !s.eligible(11, 4) && s.exported.is_empty()
+}
+
+test "queue budget pressure preserves usable history and retires only full generations" {
+    let s = QueueStore { device: 7 }
+    let request = Request { fd: -1, id: 0, tid: 1, nr: 242, a: 3, b: 0, c: 0 }
+    let op = PosixQueueOp { request, fd: 4, deadline: MQ_FOREVER, size: QUEUE_STORE_BYTES, device: 7, inode: 1 }
+    s.post(mut op, 0)
+    for inode in 2..4 {
+        op.inode = inode
+        op.payload = std.bytes.Bytes.zeroed(QUEUE_STORE_BYTES / 2)
+        s.post(mut op, 0)
+    }
+    assert s.count == 3 && s.total == QUEUE_STORE_BYTES
+    op.payload.push_byte(3)
+    s.post(mut op, 1)
+    assert s.count == 3 && s.total == QUEUE_STORE_BYTES / 2 + 1
+    assert s.entries.contains(1) && !s.entries.contains(2) && s.snapshot(7, 3, 2)?.len() == 2
+    // This generation alone would be larger than the entire bound.
+    op.payload = std.bytes.Bytes.zeroed(QUEUE_STORE_BYTES / 2)
+    s.post(mut op, 2)
+    assert s.count == 1 && s.total == 0 && s.entries.contains(1)
+    // Zero-byte messages still consume count slots.
+    op.payload = std.bytes.Bytes.new()
+    for inode in 2..(QUEUE_STORE_COUNT + 2) {
+        op.inode = inode
+        s.post(mut op, 0)
+    }
+    assert s.count == QUEUE_STORE_COUNT && s.total == 0 && s.entries.contains(QUEUE_STORE_COUNT + 1)
+    s.trim(0, 0, 3)
+    assert s.count == 3 && s.total == 0
 }

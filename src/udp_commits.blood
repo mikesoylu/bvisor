@@ -1,0 +1,141 @@
+namespace bvisor
+
+// Redirected UDP reads and blocked TCP sends pass through the listener.
+// Linux can accept the reply while the task is leaving its interruptible
+// wait. Keep only the scalar result until that same syscall's exit stop.
+// The original arguments already belong to PendingTranslation.
+@derive(Copy)
+struct DatagramCommit {
+    listener: i32
+    id: u64
+    nr: u32
+    slot: u64
+    pc: u64
+    accepted: bool = false
+    value: u64 = 0
+}
+
+struct DatagramReplies {
+    pending: Map<i32, DatagramCommit> = Map.new<i32, DatagramCommit>()
+}
+
+// Called only after verifying the inert sendto marker, original call,
+// instruction pointer and pending redirect for this TID. Each traced
+// thread can have at most one operation in this state.
+fn DatagramReplies.arm(mut d: DatagramReplies, r: Request, pc: u64) {
+    if r.fd < 0 || r.tid == 0 || !high_socket_call(r.nr.to_u64(), r.a) { return }
+    match r.nr {
+        0 | 19 | 45 | 46 | 47 | 299 => d.pending.insert(r.tid.to_i32(), DatagramCommit {
+            listener: r.fd, id: r.id, nr: r.nr, slot: r.a, pc }),
+        _ => {},
+    }
+}
+
+fn DatagramReplies.accept(mut d: DatagramReplies, r: Request, value: u64, code: u32) {
+    if d.pending.is_empty() { return }
+    let t = r.tid.to_i32()
+    let p = d.pending.remove(t) ?? { return }
+    if !p.accepted && p.listener == r.fd && p.id == r.id && p.nr == r.nr && p.slot == r.a {
+        p.accepted = true
+        p.value = if code == 0 { value } else { 0xffffffffffffffff - code.to_u64() + 1 }
+    }
+    d.pending.insert(t, p)
+}
+
+fn DatagramReplies.finish(mut d: DatagramReplies, tid: i32, original: [u8]) -> Option<u64> {
+    if d.pending.is_empty() { return .None }
+    let p = d.pending.remove(tid) ?? { return .None }
+    if !p.accepted || original.len() != REG_SIZE ||
+        std.bytes.load_u64_le(original, 120) != p.nr.to_u64() ||
+        std.bytes.load_u64_le(original, 112) != p.slot ||
+        std.bytes.load_u64_le(original, 128) != p.pc { return .None }
+    .Some(p.value)
+}
+
+// An ordinary return, including a native partial success, is final.
+// Only an interrupted inert marker may have lost an accepted result.
+fn reconcile_datagram(mut regs: std.bytes.Bytes, committed: Option<u64>) {
+    let .Some(value) = committed else { return }
+    if regs.len() != REG_SIZE || std.bytes.load_u64_le(regs, 120) != 44 ||
+        std.bytes.load_u64_le(regs, 112) != REDIRECT_INVALID ||
+        std.bytes.load_u64_le(regs, 104) != 0 || std.bytes.load_u64_le(regs, 96) != 0 ||
+        std.bytes.load_u64_le(regs, 56) != 0 || std.bytes.load_u64_le(regs, 72) != REDIRECT_INVALID ||
+        std.bytes.load_u64_le(regs, 64) != REDIRECT_INVALID { return }
+    let result = std.bytes.load_u64_le(regs, 80)
+    if result == 0xfffffffffffffffc || result == 0xfffffffffffffe00 { regs.put_u64_le(80, value) }
+}
+
+test "datagram commit follows one marker, one notification and one stopped syscall" {
+    let d = DatagramReplies {}
+    let r = Request { fd: 34, id: 90, tid: 40, nr: 45, a: 512, b: 1, c: 32 }
+    let original = std.bytes.Bytes.zeroed(REG_SIZE)
+    original.put_u64_le(128, 4000)
+    original.put_u64_le(112, r.a)
+    original.put_u64_le(120, r.nr.to_u64())
+    for i in 0..7 {
+        d.arm(r, 4000)
+        let other = r
+        if i == 0 { other.fd = 35 }
+        if i == 1 { other.id = 91 }
+        if i == 2 { other.tid = 41 }
+        if i == 3 { other.nr = 47 }
+        if i == 4 { other.a = 513 }
+        if i == 5 { original.put_u64_le(128, 4001) }
+        if i != 6 { d.accept(other, 4, 0) }
+        assert d.finish(40, original).is_none()
+        original.put_u64_le(128, 4000)
+    }
+    for value in [0u64, 13, 4096] {
+        d.arm(r, 4000)
+        d.accept(r, value, 0)
+        d.accept(r, value + 1, 0)
+        let committed = d.finish(40, original)
+        assert (committed ?? 17) == value && d.finish(40, original).is_none()
+        let regs = original.clone()
+        redirect_to_listener(mut regs)
+        for code in [0xfffffffffffffffcu64, 0xfffffffffffffe00] {
+            regs.put_u64_le(80, code)
+            reconcile_datagram(mut regs, committed)
+            assert std.bytes.load_u64_le(regs, 80) == value
+        }
+        regs.put_u64_le(80, 2)
+        reconcile_datagram(mut regs, committed)
+        assert std.bytes.load_u64_le(regs, 80) == 2
+        regs.put_u64_le(80, 0xfffffffffffffe00)
+        regs.put_u64_le(112, 512)
+        reconcile_datagram(mut regs, committed)
+        assert std.bytes.load_u64_le(regs, 80) == 0xfffffffffffffe00
+    }
+}
+
+test "a committed stream prefix survives one interruption on its own redirect" {
+    let d = DatagramReplies {}
+    let r = Request { fd: 34, id: 90, tid: 40, nr: 46, a: 512, b: 0x1000, c: 0 }
+    let original = std.bytes.Bytes.zeroed(REG_SIZE)
+    original.put_u64_le(128, 4000)
+    original.put_u64_le(112, r.a)
+    original.put_u64_le(120, r.nr.to_u64())
+    for op in [46u32, 47, 307] {
+        for slot in [3u64, 512, 1024] {
+            let pending = r
+            pending.nr = op
+            pending.a = slot
+            d.arm(pending, 4000)
+            d.accept(r, 93, 0)
+            let committed = d.finish(40, original)
+            let target = op == 46 && slot == r.a
+            assert committed.is_some() == target
+            assert d.finish(40, original).is_none()
+            if target {
+                let regs = original.clone()
+                redirect_to_listener(mut regs)
+                regs.put_u64_le(80, 0xfffffffffffffe00)
+                reconcile_datagram(mut regs, committed)
+                assert std.bytes.load_u64_le(regs, 80) == 93
+                regs.put_u64_le(80, 7)
+                reconcile_datagram(mut regs, committed)
+                assert std.bytes.load_u64_le(regs, 80) == 7
+            }
+        }
+    }
+}

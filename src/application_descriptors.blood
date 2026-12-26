@@ -51,17 +51,15 @@ fn application_descriptor_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
     let block = std.bytes.Bytes.new()
     insn(mut block, 0x20, 0, 0, 24)
     if config.file_worker {
-        rule(mut block, 4, NOTIFY)
-        rule(mut block, 1033, NOTIFY)
-    }
-    // A query on any alias must follow release of a temporary pin,
-    // including when the proxy makes the task perform the lock itself.
-    if config.file_worker {
+        let setter = if config.backend.traced() { TRACE_SCALAR | 72 } else { NOTIFY }
+        rule(mut block, 4, setter)
+        rule(mut block, 1033, setter)
+        rule(mut block, OFD_WAIT, setter)
+        rule(mut block, OFD_CHANGE, setter)
         rule(mut block, PROCESS_LOCK_QUERY, NOTIFY)
-        rule(mut block, OFD_WAIT, NOTIFY)
-    }
+    } else { rule(mut block, OFD_CHANGE, NOTIFY) }
+    // Queries on aliases must follow release of temporary pins.
     rule(mut block, OFD_QUERY, NOTIFY)
-    rule(mut block, OFD_CHANGE, NOTIFY)
     if config.file_tables() && !config.udp_compat {
         // F_DUPFD with a nonzero lower bound requires an atomic search
         // of the real table. Only the source slot can identify a
@@ -81,7 +79,8 @@ fn application_descriptor_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
         rule(mut block, 0, NOTIFY)
         rule(mut block, 1030, NOTIFY)
     }
-    for cmd in [1u32, 3, 1027, 1028, 1032, 1034] { rule(mut block, cmd, NOTIFY) }
+    rule(mut block, 1, if config.file_tables() { TRACE_SCALAR | 72 } else { NOTIFY })
+    for cmd in [3u32, 1027, 1028, 1032, 1034] { rule(mut block, cmd, NOTIFY) }
     insn(mut block, 0x20, 0, 0, 0)
     guarded(mut b, 72, block)
 }
@@ -141,6 +140,27 @@ priv fn ambiguous_cloexec(tasks: Vec<Task>, r: Request) -> bool needs { Linux } 
     (flags & 0x80000) != 0
 }
 
+fn slot_flag(mut v: ApplicationVfs, tasks: Vec<Task>, r: Request)
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    if v.tables.cached_flag(r)? is .Some(bit) {
+        v.descriptors = v.descriptors + 1
+        return .Some(bit.to_u64())
+    }
+    // The first sample after CLONE_FILES must come from the actual
+    // slot. The retained pin always has its own close-on-exec flag.
+    if !r.valid() { fail std.os.Errno { code: 3 } }
+    let slot = r.a & 0xffffffff
+    let flags = fork_flags(proc_numeric("/proc/${r.tid}/fdinfo/$slot")) ?? { return .None }
+    let bit = ((flags >> 19) & 1).to_u32()
+    if v.queue_cloexec && bit != 0 && ambiguous_cloexec(tasks, r) { return .None }
+    if v.tables.flag_reader(r) {
+        if v.tables.verified_slot(r)? >= 0 { v.tables.set_flag(r.tid.to_i32(), slot.to_u32(), .Some(bit)) }
+        else { v.tables.remember_pipe(r, flags) }
+    }
+    v.descriptors = v.descriptors + 1
+    .Some(bit.to_u64())
+}
+
 fn application_descriptor(mut v: ApplicationVfs, udp: UdpDomain, tasks: Vec<Task>, r: Request, mut window: InitMemory)
     needs { Linux } fails { std.os.Errno } {
     if r.nr == 292 && ((r.c & 0xfff7ffff) != 0 || (r.a & 0xffffffff) == (r.b & 0xffffffff)) {
@@ -148,24 +168,8 @@ fn application_descriptor(mut v: ApplicationVfs, udp: UdpDomain, tasks: Vec<Task
     }
     let command = (r.b & 0xffffffff).to_u32()
     if r.nr == 72 && command == 1 {
-        if v.tables.cached_flag(r)? is .Some(bit) {
-            r.respond(bit.to_u64(), 0)
-            v.descriptors = v.descriptors + 1
-            return
-        }
-        // Untracked and shared tables use the notifying thread's slot
-        // flags. Never substitute the pin's own close-on-exec bit.
-        if !r.valid() { return }
-        let slot = r.a & 0xffffffff
-        let flags = fork_flags(proc_numeric("/proc/${r.tid}/fdinfo/$slot")) ?? { r.direct(); return }
-        let bit = ((flags >> 19) & 1).to_u32()
-        if v.queue_cloexec && bit != 0 && ambiguous_cloexec(tasks, r) { r.direct(); return }
-        if v.tables.exclusive.contains(r.tid.to_i32()) {
-            if v.tables.verified_slot(r)? >= 0 { v.tables.set_flag(r.tid.to_i32(), slot.to_u32(), .Some(bit)) }
-            else { v.tables.remember_pipe(r, flags) }
-        }
-        r.respond(bit.to_u64(), 0)
-        v.descriptors = v.descriptors + 1
+        let bit = slot_flag(mut v, tasks, r)? ?? { r.direct(); return }
+        r.respond(bit, 0)
         return
     }
     // A notification can safely query an offset. Leave changes in
@@ -397,8 +401,8 @@ test "nonzero duplicate searches trace ordinary sources at every minimum" {
                 data.put_u64_le(16, 0xff00000000 | source.to_u64())
                 for low in [0u32, 1, FUSE_FIRST - 1, FUSE_FIRST, FUSE_END, 0xffffffff] {
                     data.put_u64_le(32, 0xff00000000 | low.to_u64())
-                    let stop = config.file_tables() && !config.udp_compat && (cmd == 0 || cmd == 1030) &&
-                        !virtual_slot(source) && low != 0
+                    let search = !config.udp_compat && (cmd == 0 || cmd == 1030) && !virtual_slot(source) && low != 0
+                    let stop = config.file_tables() && (cmd == 1 || search)
                     assert evaluate(policy, data)? == (if stop { TRACE_SCALAR | 72 } else { NOTIFY })
                 }
             }

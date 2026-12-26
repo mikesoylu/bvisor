@@ -9,7 +9,7 @@ import time
 
 
 libc = ct.CDLL(None, use_errno=True)
-assert sys.argv[1:] in ([], ['--stress'], ['--raw'])
+assert sys.argv[1:] in ([], ['--stress'], ['--raw'], ['--parked'])
 stress = sys.argv[1:] == ['--stress']
 
 
@@ -75,6 +75,89 @@ class Msg(ct.Structure):
 
 
 assert ct.sizeof(Msg) == 64 and Msg.length.offset == 56
+
+
+def blocking_interruptions():
+    """Deliver one packet per wait while SIGALRM repeatedly interrupts the caller."""
+    import threading
+    wake = threading.Event()
+    done = threading.Event()
+    n = 240
+
+    def payload(i):
+        return i.to_bytes(2, 'little') * 17
+
+    def feed():
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+        for i in range(n):
+            assert wake.wait(2)
+            wake.clear()
+            if done.is_set():
+                return
+            time.sleep(.008 if not i else .0003 + (i % 5) * .00015)
+            assert sender.send(payload(i)) == 34
+
+    with socket.socket(type=socket.SOCK_DGRAM) as sender, socket.socket(type=socket.SOCK_DGRAM) as receiver:
+        receiver.bind(('127.0.0.1', 0))
+        sender.connect(receiver.getsockname())
+        fd = receiver.fileno()
+        assert 512 <= fd < 1024
+        buf = ct.create_string_buffer(64)
+        iov = Iov(ct.addressof(buf), len(buf))
+        address = ct.create_string_buffer(128)
+        marker = 0
+        signal.signal(signal.SIGALRM, lambda *_: None)
+        signal.siginterrupt(signal.SIGALRM, True)
+        worker = threading.Thread(target=feed, daemon=True)
+        worker.start()
+        signal.setitimer(signal.ITIMER_REAL, .0009, .0009)
+        try:
+            for i in range(n):
+                # Exercise handler-only and restartable waits.
+                if i == n // 2:
+                    signal.siginterrupt(signal.SIGALRM, False)
+                until = time.monotonic() + 2
+                wake.set()
+                while True:
+                    assert time.monotonic() < until, ('lost reply', i)
+                    ct.memset(buf, 0xff, len(buf))
+                    method = i % 6
+                    if method == 0:
+                        size = libc.recv(fd, buf, len(buf), 0)
+                    elif method == 1:
+                        size = libc.read(fd, buf, len(buf))
+                    elif method == 2:
+                        size = libc.readv(fd, ct.byref(iov), 1)
+                    elif method == 3:
+                        length = ct.c_uint(len(address))
+                        size = libc.recvfrom(fd, buf, len(buf), 0, address, ct.byref(length))
+                        if size >= 0:
+                            assert length.value == 16
+                    else:
+                        msg = Msg(iov=ct.pointer(iov), iovlen=1)
+                        if method == 4:
+                            size = libc.recvmsg(fd, ct.byref(msg), 0)
+                        else:
+                            count = libc.recvmmsg(fd, ct.byref(msg), 1, 0, None)
+                            size = msg.length if count == 1 else count
+                    if size < 0 and ct.get_errno() == errno.EINTR:
+                        marker += 1
+                        continue
+                    assert size == 34 and buf.raw[:size] == payload(i), (i, size, ct.get_errno(), buf.raw[:6])
+                    break
+        finally:
+            disarm()
+            done.set()
+            wake.set()
+            worker.join(2)
+        assert not worker.is_alive() and marker > 0
+        assert libc.recv(fd, buf, len(buf), socket.MSG_DONTWAIT) == -1 and ct.get_errno() == errno.EAGAIN
+
+
+if sys.argv[1:] == ['--parked']:
+    blocking_interruptions()
+    print('Interrupted blocking receives passed')
+    sys.exit(0)
 
 
 def batch(receiver, want):

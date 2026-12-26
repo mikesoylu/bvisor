@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
@@ -200,6 +201,8 @@ static void *credential_thread(void *unused) {
     CHECK(0);
 }
 
+static void test_unix_caller(pid_t expected);
+
 static void test_thread_credentials(void) {
     pid_t child = fork();
     CHECK(child >= 0);
@@ -213,6 +216,9 @@ static void test_thread_credentials(void) {
         pthread_barrier_wait(&changed);
         identity(0, 0, 0, 0);
         CHECK(getgroups(2, groups) == 2 && groups[0] == 456 && groups[1] == 789);
+        // The sibling has a different identity and still shares the
+        // descriptor table. Keep the pinned completion path.
+        test_unix_caller(0);
         pthread_barrier_wait(&changed);
         CHECK(pthread_join(worker, NULL) == 0);
         CHECK(0);
@@ -409,6 +415,23 @@ static void test_queues(int mixed) {
     CHECK(mq_unlink(name) == 0 && mq_close(metadata) == 0);
 }
 
+static void queue_mode(mode_t mode) {
+    const char *name = "/credential-mask";
+    struct mq_attr limits = { .mq_maxmsg = 2, .mq_msgsize = 16 };
+    mqd_t queue = mq_open(name, O_CREAT | O_EXCL | O_RDWR, 0666, &limits);
+    CHECK(queue >= 0 && mq_unlink(name) == 0);
+    struct stat st;
+    CHECK(fstat(queue, &st) == 0 && (st.st_mode & 0777) == mode);
+    CHECK(st.st_uid == geteuid() && st.st_gid == getegid());
+    CHECK(mq_close(queue) == 0);
+}
+
+static void *queue_mask_writer(void *unused) {
+    (void)unused;
+    CHECK(umask(0077) == 0027);
+    return NULL;
+}
+
 static void test_queue_metadata(void) {
     const char *name = "/credential-status";
     const char *path = "/dev/mqueue/credential-status";
@@ -433,9 +456,43 @@ static void test_queue_metadata(void) {
     CHECK(read(alias, buf + 7, sizeof(buf) - 7) == n - 7 && !memcmp(buf, expected, (size_t)n));
     CHECK(pread(queue, buf, sizeof(buf), 0) == n && !memcmp(buf, expected, (size_t)n));
     CHECK(close(alias) == 0 && mq_notify(queue, &none) == 0);
-    CHECK(close(fd) == 0 && mq_close(queue) == 0);
     change(123, 456, 0);
     CHECK(mq_unlink(name) == 0);
+    change(124, 457, 0);
+    struct iovec iov[] = {{buf, 7}, {buf + 7, sizeof(buf) - 7}};
+    memset(buf, 0, sizeof(buf));
+    CHECK(syscall(SYS_preadv2, queue, iov, 2, 0L, 1L, RWF_HIPRI) == n);
+    CHECK(!memcmp(buf, expected, (size_t)n));
+    CHECK(mq_send(queue, "old", 3, 1) == 0);
+    CHECK(mq_send(queue, "urgent", 6, 8) == 0);
+    CHECK(mq_notify(queue, &none) == 0);
+    change(123, 456, 0);
+    struct mq_attr state;
+    CHECK(mq_getattr(queue, &state) == 0 && state.mq_curmsgs == 2);
+    CHECK(state.mq_msgsize == 16 && state.mq_maxmsg == 2 && state.mq_flags == 0);
+    expected[6] = '9';
+    CHECK(pread(fd, buf, sizeof(buf), 0) == n && !memcmp(buf, expected, (size_t)n));
+    unsigned rank = 0;
+    CHECK(mq_receive(queue, buf, 16, &rank) == 6 && rank == 8 && !memcmp(buf, "urgent", 6));
+    CHECK(mq_getattr(queue, &state) == 0 && state.mq_curmsgs == 1);
+    expected[6] = '3';
+    CHECK(pread(fd, buf, sizeof(buf), 0) == n && !memcmp(buf, expected, (size_t)n));
+    CHECK(mq_receive(queue, buf, 16, &rank) == 3 && rank == 1 && !memcmp(buf, "old", 3));
+    CHECK(mq_getattr(queue, &state) == 0 && state.mq_curmsgs == 0);
+    CHECK(close(fd) == 0 && mq_close(queue) == 0);
+    mode_t previous = umask(0027);
+    queue_mode(0640);
+    queue_mode(0640);
+    // pthreads share CLONE_FS. The creating thread must forget its
+    // prior mask even when a different thread made the change.
+    pthread_t writer;
+    CHECK(pthread_create(&writer, NULL, queue_mask_writer, NULL) == 0);
+    CHECK(pthread_join(writer, NULL) == 0);
+    queue_mode(0600);
+    queue_mode(0600);
+    change(124, 457, 0);
+    queue_mode(0600);
+    CHECK(umask(previous) == 0077);
     change(0, 0, 0);
 }
 
@@ -657,6 +714,28 @@ static void test_large_group_access(gid_t *groups) {
     CHECK(mq_open(name, O_WRONLY) == -1 && errno == EACCES);
     CHECK(semctl(sem, 0, GETVAL) == 7);
     CHECK(semctl(sem, 0, IPC_RMID) == -1 && errno == EPERM);
+
+    // A child replacing the last group with a duplicate loses access.
+    // Its parent retains the original list and the queue permission.
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        change(0, 0, 1);
+        groups[2047] = groups[2046];
+        CHECK(setgroups(2048, groups) == 0);
+        change(124, 457, 1);
+        CHECK(getgroups(2048, groups) == 2048);
+        CHECK(groups[2046] == 65534 && groups[2047] == 65534);
+        CHECK(semctl(sem, 0, GETVAL) == -1 && errno == EACCES);
+        CHECK(mq_open(name, O_RDONLY) == -1 && errno == EACCES);
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    CHECK(semctl(sem, 0, GETVAL) == 7);
+    q = mq_open(name, O_RDONLY);
+    CHECK(q >= 0 && mq_close(q) == 0);
+    CHECK(getgroups(2048, groups) == 2048 && groups[2047] == 65535);
 
     change(0, 0, 1);
     CHECK(groups[2047] == 65535);
@@ -1283,6 +1362,12 @@ static void test_unix_caller(pid_t expected) {
         struct msghdr msg = { .msg_iov = &part, .msg_iovlen = 1 };
         CHECK(sendmsg(pair[0], &msg, MSG_NOSIGNAL) == 6);
         check_unix_sender(pair[1], expected);
+        char body[] = "theirs";
+        struct iovec parts[] = { { body, 2 }, { NULL, 0 }, { body + 2, 4 } };
+        msg.msg_iov = parts;
+        msg.msg_iovlen = 3;
+        CHECK(sendmsg(pair[0], &msg, MSG_DONTWAIT) == 6);
+        check_unix_sender(pair[1], expected);
         CHECK(close(pair[0]) == 0 && close(pair[1]) == 0);
     }
 }
@@ -1609,6 +1694,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && strcmp(argv[1], "after-thread-exec") == 0) {
         thread_ids(123, 456);
+        test_unix_caller(getpid());
         puts("Docker thread credentials passed");
         return 0;
     }

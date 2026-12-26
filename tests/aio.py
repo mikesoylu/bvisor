@@ -171,7 +171,7 @@ def polling(fd, guest):
         call(333, ctx, 0, 1, addr(out), 0, 1, error=errno.EFAULT)
         if guest:
             sig[0] = addr(out)
-            call(333, ctx, 0, 1, addr(out), 0, addr(sig), error=errno.EOPNOTSUPP)
+            call(333, ctx, 1, 1, addr(out), addr(timeout), addr(sig), error=errno.EOPNOTSUPP)
             sig[1] = 4
             call(333, ctx, 0, 1, addr(out), 0, addr(sig), error=errno.EINVAL)
         # Destroy a context with a pending poll. All pins must be released.

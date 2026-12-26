@@ -32,15 +32,16 @@ priv fn queue_column(value: u64, width: u64) -> str {
     text
 }
 
-// Get QSIZE from the real queue, including zero-length messages and
-// direct handoffs. Only substitute the Blood registration. Expose the
-// owner relative to the reader's PID namespace, never a supervisor PID.
-priv fn queue_record(raw: [u8], event: MqEvent, owner: u32) -> std.bytes.Bytes fails { std.os.Errno } {
+// An exported or over-budget queue needs the live byte count.
+priv fn queue_size(raw: [u8]) -> u64 fails { std.os.Errno } {
     if raw.len() < 17 || raw[0..6] != b"QSIZE:" { fail std.os.Errno { code: 5 } }
     let end = std.bytes.find_byte(raw, 6, raw.len(), 32)
     if end < 7 || end > 26 { fail std.os.Errno { code: 5 } }
     let value = std.text.from_utf8_slice(raw[6..end]) ?? { fail std.os.Errno { code: 5 } }
-    let size = std.num.parse_u64(value) ?? { fail std.os.Errno { code: 5 } }
+    std.num.parse_u64(value) ?? { fail std.os.Errno { code: 5 } }
+}
+
+priv fn queue_record(size: u64, event: MqEvent, owner: u32) -> std.bytes.Bytes {
     let kind = if event.signal == 0 && !event.signal_zero { 1u64 } else { 0u64 }
     let data = std.bytes.Bytes.new()
     data.push_str("QSIZE:${queue_column(size, 10)} NOTIFY:${queue_column(kind, 5)} ")
@@ -71,22 +72,42 @@ priv fn queue_buffers(r: Request) -> Vec<AioSlice> needs { Linux } fails { std.o
     parts
 }
 
+// The registration pins the process and the task's original TGID is
+// constant for that lifetime. A nested exec's listener generation
+// determines whether the caller sees the inner number or no owner.
+// A stop without a proven listener still needs a live namespace.
+priv fn queue_owner(notice: MqNotice, domain: QueueDomain, r: Request) -> Option<u32> needs { Linux } {
+    let listener = r.file_listener()
+    if listener >= 0 {
+        let reader = domain.readers.lookup(listener) ?? 0
+        return .Some(notice.view.visible(reader, notice.guest))
+    }
+    let ns = ipc_reader(0, .Some(r)) ?? { return .None }
+    defer close(ns)
+    let owner = ipc_guest_pid(ns, "${notice.owner}") ?? { return .None }
+    .Some(owner.to_u32())
+}
+
 // Read the metadata through a pinned, open queue only. A name can be
 // reused immediately after unlink. Neither that name nor the slot is
 // a valid substitute for comparing the live generation.
-fn queue_metadata(q: PosixQueues, r: Request, tasks: Vec<Task>) -> bool needs { Linux } fails { std.os.Errno } {
-    let .Some(count) = queue_transfer(q, r, tasks)? else { return false }
+fn queue_metadata(q: PosixQueues, domain: QueueDomain, r: Request, tasks: Vec<Task>) -> bool needs { Linux } fails { std.os.Errno } {
+    let .Some(count) = queue_transfer(q, domain, r, tasks)? else { return false }
     // Duplication already answered through atomic descriptor installation.
     if r.nr != 32 && r.nr != 72 { r.respond(count, 0) }
     true
 }
 
-fn queue_transfer(q: PosixQueues, r: Request, tasks: Vec<Task>) -> Option<u64> needs { Linux } fails { std.os.Errno } {
+fn queue_transfer(q: PosixQueues, domain: QueueDomain, r: Request, tasks: Vec<Task>) -> Option<u64>
+    needs { Linux } fails { std.os.Errno } {
     let duplicate = r.nr == 32 || (r.nr == 72 && ((r.b & 0xffffffff) == 0 || (r.b & 0xffffffff) == 1030))
     if duplicate {
         if !virtual_slot((r.a & 0xffffffff).to_u32()) { return .None }
     } else if r.nr != 0 && r.nr != 17 && r.nr != 19 && r.nr != 295 && r.nr != 327 { return .None }
-    if (r.nr == 295 || r.nr == 327) && (r.e != 0 || (r.nr == 327 && r.flags6 != 0)) { return .None }
+    // Linux/amd64 takes the entire preadv offset from the fourth
+    // argument. The compatibility high word is ignored, including
+    // for preadv2(-1). RWF_HIPRI has no effect on a queue status read.
+    if r.nr == 327 && r.flags6 > 1 { return .None }
     let fd = application_file(tasks, r)?
     defer close(fd)
     let .Some(i) = q.index(fd)? else { return .None }
@@ -100,19 +121,20 @@ fn queue_transfer(q: PosixQueues, r: Request, tasks: Vec<Task>) -> Option<u64> n
         if (try r.dispatch_inject(fd, if cloexec { 0x80000 } else { 0 }, .None)).is_err() { return .None }
         return .Some(0)
     }
-    if (flags & 3) == 1 { fail std.os.Errno { code: 9 } }
+    if (flags & 1) != 0 { fail std.os.Errno { code: 9 } }
     let current = r.nr == 0 || r.nr == 19 || (r.nr == 327 && r.d == 0xffffffffffffffff)
     let offset = if current { Linux.seek(fd, 0, 1)?.to_u64() } else { r.d }
     if offset > 0x7fffffffffffffff { fail std.os.Errno { code: 22 } }
     let parts = queue_buffers(r)?
     if offset >= 80 || parts.is_empty() { return .Some(0) }
-    let ns = ipc_reader(0, .Some(r)) ?? { return .None }
-    defer close(ns)
-    let owner = ipc_guest_pid(ns, "${notice.owner}") ?? { return .None }
+    let owner = queue_owner(notice, domain, r) ?? { return .None }
     if readable(notice.pin, 0) || !r.valid() { return .None }
-    let raw = std.bytes.Bytes.zeroed(80)
-    let n = Linux.pread(fd, mut raw.slice_mut(0, 80), 0)?.to_u64()
-    let data = queue_record(raw.view_range(0, n), notice.event, owner.to_u32())?
+    let size = if q.contents.load(notice) is .Some(load) { load.1 } else {
+        let raw = std.bytes.Bytes.zeroed(80)
+        let n = Linux.pread(fd, mut raw.slice_mut(0, 80), 0)?.to_u64()
+        queue_size(raw.view_range(0, n))?
+    }
+    let data = queue_record(size, notice.event, owner)
     if offset >= data.len() { return .Some(0) }
     let pins = SubmissionPins { access: output_access(tasks, r) }
     defer release_pins(pins)
@@ -121,16 +143,36 @@ fn queue_transfer(q: PosixQueues, r: Request, tasks: Vec<Task>) -> Option<u64> n
     .Some(count)
 }
 
+test "POSIX registration owners use listener generations even after descriptor reuse" {
+    provide { Linux } {
+        let domain = QueueDomain {}
+        let request = Request { fd: 5, id: 8, tid: 100, nr: 327, a: 7, b: 4096, c: 1 }
+        domain.new_reader(5)?
+        let view = IpcPidView { reader: domain.reader(.Some(request)), inner: 3 }
+        let notice = MqNotice { serial: 9, listener: 5, owner: 1345, guest: 20, view, pin: 10,
+            queue: 11, device: 9, inode: 1, event: MqEvent {} }
+        assert queue_owner(notice, domain, request) == .Some(3u32)
+        request.fd = -8
+        assert queue_owner(notice, domain, request) == .Some(3u32)
+        request.fd = 4
+        assert queue_owner(notice, domain, request) == .Some(20u32)
+        let _ = domain.readers.remove(5)
+        domain.new_reader(5)?
+        request.fd = 5
+        assert queue_owner(notice, domain, request) == .Some(0u32)
+    }
+}
+
 test "POSIX queue metadata projects a registration into the exact Linux record layout" {
     let raw = b"QSIZE:146        NOTIFY:0     SIGNO:0     NOTIFY_PID:0     \n"
-    let none = queue_record(raw, MqEvent {}, 3)?
+    let none = queue_record(queue_size(raw)?, MqEvent {}, 3)
     assert none.view_of() == b"QSIZE:146        NOTIFY:1     SIGNO:0     NOTIFY_PID:3     \n"
-    let signal = queue_record(raw, MqEvent { signal: 10 }, 1234567)?
+    let signal = queue_record(146, MqEvent { signal: 10 }, 1234567)
     assert signal.view_of() == b"QSIZE:146        NOTIFY:0     SIGNO:10    NOTIFY_PID:1234567\n"
-    let zero = queue_record(raw, MqEvent { signal_zero: true }, 4)?
+    let zero = queue_record(146, MqEvent { signal_zero: true }, 4)
     assert zero.view_of() == b"QSIZE:146        NOTIFY:0     SIGNO:0     NOTIFY_PID:4     \n"
-    assert (try queue_record(b"QSIZE:22", MqEvent {}, 4)).is_err()
-    assert (try queue_record(b"QSIZE:wrong       NOTIFY:", MqEvent {}, 4)).is_err()
+    assert (try queue_size(b"QSIZE:22")).is_err()
+    assert (try queue_size(b"QSIZE:wrong       NOTIFY:")).is_err()
     assert queue_metadata_flags(0x88800)
     for invalid in [1u64, 2, 64, 512, 65536, 131072, 0x200000] { assert !queue_metadata_flags(invalid) }
 }

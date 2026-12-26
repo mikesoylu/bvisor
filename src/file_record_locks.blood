@@ -12,14 +12,26 @@ fn record_command(cmd: u32) -> bool {
     cmd == PROCESS_LOCK_QUERY || cmd == OFD_QUERY || cmd == OFD_CHANGE || cmd == OFD_WAIT
 }
 
+// A channel error is never permission to issue a second operation.
+// Only an explicit conflict in a complete reply can defer to a waiter.
+fn lock_acquired(reply: [u8], wait: bool) -> bool fails { std.os.Errno } {
+    if reply.len() != 8 || std.bytes.load_u32_le(reply, 0) != 0 { fail std.os.Errno { code: 5 } }
+    let error = std.bytes.load_u32_le(reply, 4)
+    if error == 0 { return true }
+    if error != 11 && error != 13 { fail std.os.Errno { code: 5 } }
+    if !wait { fail std.os.Errno { code: error.to_i32() } }
+    false
+}
+
 fn application_record_lock(mut k: Kernel, tasks: Vec<Task>, r: Request, mut window: InitMemory)
-    needs { Linux } fails { std.os.Errno } {
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
     let cmd = (r.b & 0xffffffff).to_u32()
     if !record_command(cmd) { fail std.os.Errno { code: 22 } }
-    if !k.vfs.file_actor(r)? { r.direct(); return }
+    let query = cmd == OFD_QUERY || cmd == PROCESS_LOCK_QUERY
+    if (!query && !r.at_transfer_stop()) || !k.vfs.file_actor(r)? { return .None }
     let held = k.vfs.tables.borrow(tasks, r)?
     defer held.release()
-    if !k.vfs.private_control(k.filesystems, r, held.fd)? { r.direct(); return }
+    if !k.vfs.private_control(k.filesystems, r, held.fd)? { return .None }
     let packet = std.bytes.Bytes.with_capacity(40)
     packet.push_u32_le(72)
     packet.push_u32_le(if cmd == OFD_WAIT { OFD_CHANGE } else { cmd })
@@ -28,16 +40,9 @@ fn application_record_lock(mut k: Kernel, tasks: Vec<Task>, r: Request, mut wind
     // F_GETLK ignores the supplied PID. The worker receives zero
     // and returns only the sentinel for a description-owned conflict.
     if cmd == PROCESS_LOCK_QUERY { packet.put_u32_le(32, 0) }
-    if !r.valid() { return }
-    let query = cmd == OFD_QUERY || cmd == PROCESS_LOCK_QUERY
-    let reply = try {
-        file_reply(k.vfs.worker, held.fd, packet, if query { 32u64 } else { 0u64 }, true)?
-    } catch {
-        // The nonblocking attempt made no change on conflict. Only
-        // the caller can sleep on a lock and handle an interrupt.
-        std.os.Errno { code: 11 } | std.os.Errno { code: 13 } if cmd == OFD_WAIT => { r.direct(); return },
-        _ => ?,
-    }
+    if !r.valid() { fail std.os.Errno { code: 3 } }
+    let reply = file_reply(k.vfs.worker, held.fd, packet, if query { 32u64 } else { 4u64 }, true)?
+    if !query && !lock_acquired(reply, cmd == OFD_WAIT)? { return .None }
     let error = 0u32
     if query {
         let kind = std.bytes.load_u16_le(reply, 4)
@@ -49,15 +54,15 @@ fn application_record_lock(mut k: Kernel, tasks: Vec<Task>, r: Request, mut wind
             if std.bytes.load_u32_le(reply, 28) != 0xffffffff {
                 // A POSIX conflict may even be owned by the caller.
                 // Only its table and PID namespace can decide.
-                r.direct()
-                return
+                return .None
             }
             error = window.output(tasks, r, r.c, reply.view_range(4, 36))
         }
     }
     k.vfs.watches = k.vfs.watches + 1
     k.vfs.descriptors = k.vfs.descriptors + 1
-    r.respond(0, error)
+    if error != 0 { fail std.os.Errno { code: error.to_i32() } }
+    .Some(0)
 }
 
 fn worker_record_lock(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
@@ -69,14 +74,19 @@ fn worker_record_lock(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Lin
     if !worker_regular_control(true)? { fail std.os.Errno { code: 13 } }
     let record = std.bytes.Bytes.with_capacity(32)
     record.push_bytes(data[8..40])
-    let _ = Linux.record_lock(72, 2, cmd.to_i64(), mut record.slice_mut(0, 32))?
     let reply = std.bytes.Bytes.zeroed(4)
-    if cmd == OFD_QUERY || cmd == PROCESS_LOCK_QUERY {
-        // The worker runs outside the application's PID namespace.
-        // Signal a POSIX conflict with a zero owner, never a host PID.
-        if std.bytes.load_u32_le(record, 24) != 0xffffffff { record.put_u32_le(24, 0) }
-        reply.push_bytes(record)
+    try { let _ = Linux.record_lock(72, 2, cmd.to_i64(), mut record.slice_mut(0, 32))? } catch {
+        std.os.Errno { code } if cmd == OFD_CHANGE && (code == 11 || code == 13) => {
+            reply.push_u32_le(code.to_u32())
+            return reply
+        },
+        _ => ?,
     }
+    if cmd == OFD_CHANGE { reply.push_u32_le(0); return reply }
+    // The worker runs outside the application's PID namespace.
+    // Signal a POSIX conflict with a zero owner, never a host PID.
+    if std.bytes.load_u32_le(record, 24) != 0xffffffff { record.put_u32_le(24, 0) }
+    reply.push_bytes(record)
     reply
 }
 
@@ -91,6 +101,46 @@ test "file workers can query locks but never block or set process-owned locks" {
             for cmd in [5u32, 6, 7, 36, 37, 38] {
                 data.put_u32_le(24, cmd)
                 assert (evaluate(program, data)? == ALLOW) == (fd == 2 && (cmd == 5 || cmd == 36 || cmd == 37))
+            }
+        }
+    }
+}
+
+test "only explicit lock conflicts can hand a blocking call back to the application" {
+    let reply = std.bytes.Bytes.zeroed(8)
+    assert lock_acquired(reply, true)? && lock_acquired(reply, false)?
+    for code in [4u32, 5, 11, 13, 22, 0xffffffff] {
+        reply.put_u32_le(4, code)
+        if code == 11 || code == 13 { assert !lock_acquired(reply, true)? }
+        else { assert (try lock_acquired(reply, true)).is_err() }
+        assert (try lock_acquired(reply, false)).is_err()
+    }
+    reply.put_u32_le(0, 11)
+    reply.put_u32_le(4, 11)
+    assert (try lock_acquired(reply, true)).is_err()
+    assert (try lock_acquired(reply.view_range(0, 4), true)).is_err()
+}
+
+test "only OFD and whole file lock mutations use file stops at every slot" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for backend in [TrapPlatform.Systrap, .Ptrace, .Notify] {
+        let policy = workload_filter(FilterConfig { backend, file_worker: true, guest_fuse: true })
+        for fd in [0u32, 3, FUSE_FIRST, FUSE_END - 1, FUSE_END, 0xffffffff] {
+            data.put_u64_le(16, 0xff00000000 | fd.to_u64())
+            for nr in [72u32, 73] {
+                data.put_u32_le(0, nr)
+                for cmd in [2u32, 5, 6, 7, 8, 12, 36, 37, 38] {
+                    let value = 0xff00000000 | cmd.to_u64()
+                    data.put_u64_le(24, value)
+                    let change = nr == 73 || cmd == OFD_CHANGE || cmd == OFD_WAIT
+                    assert transfer_call(nr, value) == change
+                    let action = evaluate(policy, data)?
+                    if cmd != 2 { assert (action == (TRACE_SCALAR | nr)) == (change && backend.traced()) }
+                    if change || cmd == OFD_QUERY || cmd == PROCESS_LOCK_QUERY {
+                        assert action == (if change && backend.traced() { TRACE_SCALAR | nr } else { NOTIFY })
+                    }
+                }
             }
         }
     }

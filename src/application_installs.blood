@@ -2,8 +2,8 @@ namespace bvisor
 
 // A traced setter runs in the stopped thread under its own credentials.
 // Snapshot the input before Linux can overwrite an overlapping old-value
-// buffer. The sample is used only for checkpoint observation. Live
-// disposition queries stay native after any attempted modification.
+// buffer. A mutable source can inform checkpoint observation only.
+// A verified private source has stricter requirements below.
 @derive(Copy)
 enum SignalSample {
     Listener,
@@ -25,14 +25,46 @@ priv fn sample_signal(r: Request) -> SignalSample needs { Linux } {
         return .Stack(stack)
     }
     let data = stopped_bytes(tid, r.b, 32) ?? { return .Fault }
-    .Action(parse_action(data, (r.a & 0xffffffff).to_u32()))
+    .Action(Option.Some(action_record(data, (r.a & 0xffffffff).to_u32())))
 }
 
 struct SignalInstall {
     serial: u64
     owner: u64
+    epoch: u64 = 0
     request: Request
     sample: SignalSample
+}
+
+// A new setter can provide fresh evidence after the last worker or
+// child exited. Require agreement between trace events, task identity
+// and address-space ownership. The last clone may have shared memory
+// without joining the thread group or the shared disposition table.
+priv fn CloneTracer.sole_signal_task(tracer: CloneTracer, tid: i32) -> bool {
+    tracer.identities.births.len() == 1 && tracer.identities.births.contains(tid) &&
+        tracer.spaces.owners.len() == 1 && tracer.spaces.alone(tid) &&
+        tracer.active.len() == 1 && tracer.active.contains(tid) &&
+        tracer.early.is_empty() && tracer.newborn.is_empty() && tracer.calls.is_empty()
+}
+
+fn CloneTracer.signal_candidate(tracer: CloneTracer, k: Kernel, tasks: Vec<Task>, tid: i32) -> bool {
+    if tid != k.init_pid || tasks.len() != 1 || tasks[0].pid != tid ||
+        !k.aio.is_empty() || !k.io_rings.is_empty() { return false }
+    if tracer.only_init { return tracer.spaces.alone(tid) }
+    !k.shared_vm && tracer.sole_signal_task(tid)
+}
+
+// A worker exiting while the kernel copies the new disposition
+// cannot make a previously shared input private retroactively. A
+// birth or exec between the two stops also changes the epoch.
+fn TaskIdentities.mark_action_entry(mut table: TaskIdentities, tid: i32) {
+    if table.installs.len() != 1 || table.installs[0].request.nr != 13 ||
+        table.installs[0].request.tid != tid.to_u32() { return }
+    table.installs[0].epoch = table.serial
+}
+
+priv fn SignalInstall.sole_install(item: SignalInstall, table: TaskIdentities, single: bool) -> bool {
+    single && item.epoch != 0 && item.epoch == table.serial
 }
 
 fn TaskIdentities.installing(table: TaskIdentities, tid: i32) -> u64 {
@@ -105,7 +137,25 @@ priv fn SignalInstall.committed(item: SignalInstall, result: u64) -> Option<Sign
     .None
 }
 
-fn TaskIdentities.finish_install(mut table: TaskIdentities, mut family: ForkLog, tid: i32, result: u64) needs { Linux } {
+// Linux can reset SA_RESETHAND during delivery. Unknown flags can
+// be masked on installation. Restrict the record to stable amd64 bits.
+fn stable_action(action: SavedAction) -> bool {
+    user_signal(action.number) && (action.flags & 0x5c000007) == action.flags
+}
+
+// Called at a confirmed syscall exit, before signal frame construction.
+// Only a single private anonymous read/write VMA can establish that
+// the input seen on entry was not backed by an external writer.
+// Live address-space and async I/O checks are made by the tracer.
+priv fn private_action_input(maps: i32, address: u64) -> bool needs { Linux } {
+    if maps < 0 || address == 0 || address > 0x8000000000000000 - 32 { return false }
+    let q: [u64; 13] = [104, 3, address, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if (Linux.ioctl_words(maps, 0xc0686611, mut q) ?? -1) != 0 { return false }
+    q[3] <= address && q[4] >= address + 32 && (q[5] & 11) == 3 && q[8] == 0 && q[9] == 0
+}
+
+fn TaskIdentities.finish_install(mut table: TaskIdentities, mut family: ForkLog, tid: i32, result: u64,
+    single: bool) needs { Linux } {
     let item = table.take_install(tid) ?? { return }
     let leader = family.init
     if leader <= 0 { return }
@@ -113,6 +163,11 @@ fn TaskIdentities.finish_install(mut table: TaskIdentities, mut family: ForkLog,
     if birth.serial != item.serial { return }
     let sample = item.committed(result) ?? { return }
     observe_record(mut family, item.request, leader, sample)
+    if !item.sole_install(table, single) || result != 0 || tid != leader || item.request.nr != 13 { return }
+    if sample is .Action(saved) && saved is .Some(action) && stable_action(action) &&
+        private_action_input(family.leader.maps, item.request.b) {
+        table.actions.installed_action(tid, item.owner, action)
+    }
 }
 
 test "registration results follow the updating thread and the shared disposition owner" {
@@ -165,4 +220,39 @@ test "traced signal registrations preserve alternate stack queries and trap inpu
             }
         }
     }
+}
+
+test "signal installation needs exclusive ownership at both stops and no intervening birth" {
+    let tracer = CloneTracer {}
+    tracer.identities.executed(40, fresh_group(), .None)
+    tracer.spaces.start(40)
+    assert !tracer.sole_signal_task(40)
+    tracer.active.insert(40, true)
+    assert tracer.sole_signal_task(40) && !tracer.sole_signal_task(41)
+    tracer.early.insert(41, 0)
+    assert !tracer.sole_signal_task(40)
+    let _ = tracer.early.remove(41)
+    tracer.newborn.insert(41, std.bytes.Bytes.new())
+    assert !tracer.sole_signal_task(40)
+    let _ = tracer.newborn.remove(41)
+    let r = Request { tid: 40, fd: -1, id: 0, nr: 13, a: 10, b: 1000, c: 0, d: 8 }
+    tracer.identities.stage_install(40, r, .Fault)
+    tracer.identities.mark_action_entry(41)
+    assert !tracer.identities.installs[0].sole_install(tracer.identities, true)
+    tracer.identities.mark_action_entry(40)
+    let sample = tracer.identities.take_install(40) ?? { assert false; return }
+    assert sample.sole_install(tracer.identities, true)
+    assert !sample.sole_install(tracer.identities, false)
+    tracer.spaces.born(40, 41, 56, 0x111)
+    assert !tracer.sole_signal_task(40)
+    tracer.identities.born(40, 41, .Process)
+    tracer.spaces.leave(41)
+    assert !tracer.sole_signal_task(40)
+    tracer.identities.forget(41)
+    assert tracer.sole_signal_task(40)
+    assert !sample.sole_install(tracer.identities, true)
+    tracer.identities.stage_install(40, r, .Fault)
+    tracer.identities.mark_action_entry(40)
+    let fresh = tracer.identities.take_install(40) ?? { assert false; return }
+    assert fresh.sole_install(tracer.identities, true)
 }

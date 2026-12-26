@@ -35,7 +35,15 @@ def identities(want_direct):
             for flags in (0, nosig, socket.MSG_DONTWAIT, now):
                 assert tx.sendmsg([b"one"], [], flags) == 3
                 check(rx, b"one", os.getpid() if want_direct else 0)
-            # Multiple iovecs and grants still use the bounded worker.
+            body = memoryview(b"joined")
+            assert tx.sendmsg([b"", body[:2], b"", body[2:]], [], now) == 6
+            check(rx, b"joined", os.getpid() if want_direct else 0)
+            # A gap, overlap or reversed range needs the bounded copy.
+            for first, second, want in ((body[:2], body[3:], b"joned"),
+                                        (body[:3], body[2:], b"joiined"),
+                                        (body[4:], body[:2], b"edjo")):
+                assert tx.sendmsg([first, second], [], now) == len(want)
+                check(rx, want, 0 if sandbox else os.getpid())
             assert tx.sendmsg([b"spl", b"it"], [], now) == 5
             check(rx, b"split", 0 if sandbox else os.getpid())
             if sandbox:
@@ -51,6 +59,52 @@ def identities(want_direct):
             check(rx, b"next", os.getpid() if want_direct else 0)
 
 
+def reconnect():
+    # Aliases name the same socket. A previous send cannot fix the
+    # receiver of the next send after connect changes the destination.
+    sender, a, b = [socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) for _ in range(3)]
+    with sender, sender.dup() as alias, a, b:
+        for rx in (a, b):
+            rx.bind(b"")
+            rx.setsockopt(level, socket.SO_PASSCRED, 1)
+        for tx, rx, other in ((sender, a, b), (alias, b, a), (sender, a, b)):
+            tx.connect(rx.getsockname())
+            assert sender.sendmsg([b"r"], [], now) == 1
+            check(rx, b"r", os.getpid() if direct else 0)
+            assert not select.select([other], [], [], .01)[0]
+        if "barrier" not in globals():
+            return
+        sender.setsockopt(level, socket.SO_SNDBUF, 4096)
+        for count in range(64):
+            try:
+                sender.send(b"f" * 1024, now)
+            except BlockingIOError:
+                break
+        else:
+            raise AssertionError("queue did not fill")
+        reader, writer = os.pipe()
+        pid = os.fork()
+        if not pid:
+            os.close(reader)
+            os.write(writer, b"r")
+            assert sender.sendmsg([b"pending"], [], nosig) == 7
+            os._exit(0)
+        os.close(writer)
+        assert os.read(reader, 1) == b"r"
+        os.close(reader)
+        barrier()
+        alias.connect(b.getsockname())
+        for _ in range(count):
+            assert a.recv(1024, now) == b"f" * 1024
+        assert os.waitpid(pid, 0) == (pid, 0)
+        # The in-flight write sampled the original peer. A later
+        # write on the same description observes the new one.
+        check(a, b"pending", pid)
+        assert sender.sendmsg([b"next"], [], now) == 4
+        check(b, b"next", os.getpid())
+        assert not select.select([a, b], [], [], .01)[0]
+
+
 def epipe():
     tx, rx = socket.socketpair()
     with tx, rx:
@@ -59,9 +113,11 @@ def epipe():
         old = signal.signal(signal.SIGPIPE, signal.SIG_DFL)
         try:
             rx.close()
-            for flags in (nosig, 0):
+            span = memoryview(b"broken")
+            for flags, buffers in ((nosig, [b"x"]), (0, [b"x"]),
+                                   (nosig, [span[:3], span[3:]]), (0, [span[:3], span[3:]])):
                 try:
-                    tx.sendmsg([b"x"], [], flags)
+                    tx.sendmsg(buffers, [], flags)
                 except BrokenPipeError as error:
                     assert error.errno == errno.EPIPE
                 else:
@@ -76,7 +132,7 @@ def epipe():
             signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
 
-def interrupted(restart):
+def interrupted(restart, split):
     tx, rx = socket.socketpair(type=socket.SOCK_DGRAM)
     with tx, rx:
         rx.setsockopt(level, socket.SO_PASSCRED, 1)
@@ -101,8 +157,10 @@ def interrupted(restart):
             signal.signal(signal.SIGUSR1, lambda *_: None)
             signal.siginterrupt(signal.SIGUSR1, not restart)
             body = c.create_string_buffer(b"sent")
-            vector = (c.c_uint64 * 2)(c.addressof(body), 4)
-            header = (c.c_uint64 * 7)(0, 0, c.addressof(vector), 1, 0, 0, 0)
+            address = c.addressof(body)
+            parts = (address, 1, 0, 0, address + 1, 3) if split else (address, 4)
+            vector = (c.c_uint64 * len(parts))(*parts)
+            header = (c.c_uint64 * 7)(0, 0, c.addressof(vector), len(parts) // 2, 0, 0, 0)
             os.write(writer, b"r")
             n = lib.sendmsg(tx.fileno(), header, nosig)
             if restart:
@@ -124,7 +182,9 @@ def interrupted(restart):
         assert not select.select([rx], [], [], .01)[0]
 
 
-if mode == "blocked":
+if "barrier" in globals():
+    reconnect()
+elif mode == "blocked":
     tx, rx = socket.socketpair(type=socket.SOCK_DGRAM)
     with tx, rx:
         try:
@@ -136,10 +196,12 @@ if mode == "blocked":
         assert not select.select([rx], [], [], .01)[0]
 else:
     identities(direct)
+    reconnect()
     if direct:
         epipe()
-        interrupted(False)
-        interrupted(True)
+        for split in (False, True):
+            interrupted(False, split)
+            interrupted(True, split)
         if sandbox:
             # A shared table cannot authorize a checked slot. The same
             # calls use the worker even if the peer thread is idle.

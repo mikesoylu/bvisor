@@ -18,7 +18,7 @@ fn Request.transfer_pin(r: Request) -> i32 {
 
 fn Request.live_transfer(r: Request) -> bool needs { Linux } {
     if !r.at_transfer_stop() || r.tid == 0 || (r.id >> 32) != r.tid.to_u64() ||
-        !transfer_call(r.nr) || !transfer_slot(r.nr, r.a) { return false }
+        (!r.high_transfer() && !r.bridge_message_stop() && (!transfer_call(r.nr, r.b) || !transfer_slot(r.nr, r.a))) { return false }
     // The supervisor is the sole reaper of direct task leaders.
     // Every other stop holds a private, thread-specific pidfd.
     if (r.id & 0xffffffff) == 0 { return r.file_listener() >= 0 }
@@ -30,9 +30,23 @@ fn Request.live_transfer(r: Request) -> bool needs { Linux } {
 // A notification can be cancelled by SIGCHLD after the file offset
 // has advanced. Complete ordinary transfers inside the original stop.
 // The sole tracer cannot reap or resume this thread during that call.
-fn transfer_call(nr: u32) -> bool {
+// The descriptor tracer also handles fcntl and ioctl. Only these
+// exact commands affect the open description through a file worker.
+fn description_change(nr: u32, argument: u64) -> bool {
+    let cmd = argument & 0xffffffff
+    (nr == 72 && (cmd == 4 || cmd == 1033)) || (nr == 16 && cmd == 0x5421)
+}
+
+fn description_control(nr: u32, argument: u64) -> bool {
+    let cmd = (argument & 0xffffffff).to_u32()
+    (nr == 72 && (cmd == 1 || cmd == OFD_CHANGE || cmd == OFD_WAIT)) || description_change(nr, argument)
+}
+
+fn transfer_call(nr: u32, argument: u64) -> bool {
+    if description_control(nr, argument) { return true }
+    if change_call(nr) { return true }
     match nr {
-        0 | 1 | 8 | 18 | 19 | 20 | 40 | 44 | 78 | 217 | 233 | 254 | 255 | 275 | 276 | 296 | 326 | 327 | 328 => true,
+        0 | 1 | 8 | 18 | 19 | 20 | 40 | 44 | 73 | 78 | 217 | 233 | 254 | 255 | 275 | 276 | 286 | 296 | 326 | 327 | 328 => true,
         _ => false,
     }
 }
@@ -41,17 +55,47 @@ fn transfer_call(nr: u32) -> bool {
 // precedes the file filter and intercepts either operand when needed.
 // tee and copy_file_range cannot operate on network endpoints.
 priv fn transfer_slot(nr: u32, slot: u64) -> bool {
-    nr == 233 || nr == 254 || nr == 255 || nr == 40 || nr == 44 || nr == 275 || nr == 276 || nr == 326 || !virtual_slot((slot & 0xffffffff).to_u32())
+    nr == 16 || nr == 72 || nr == 73 || change_call(nr) || nr == 233 || nr == 254 || nr == 255 || nr == 286 || nr == 40 || nr == 44 || nr == 275 || nr == 276 || nr == 326 || !virtual_slot((slot & 0xffffffff).to_u32())
 }
 
 priv fn stopped_transfer(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Task>, r: Request)
     -> Option<u64> needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if r.nr == 72 && (r.b & 0xffffffff) == 1 { return slot_flag(mut kernel.vfs, tasks, r)? }
     if r.nr == 44 { return stopped_socket_send(mut kernel, r, tasks, mut tracer.window)? }
+    if r.nr == 286 {
+        let error = application_timer(kernel.offsets, r, tasks, mut tracer.window)?
+        if error != 0 { fail std.os.Errno { code: error.to_i32() } }
+        kernel.vfs.timer_updates = kernel.vfs.timer_updates + 1
+        kernel.vfs.descriptors = kernel.vfs.descriptors + 1
+        return .Some(0)
+    }
     // A descendant may have a different filesystem policy. Never
     // assume it belongs to the main listener based on its numeric ID.
     let listener = r.file_listener()
     if !kernel.vfs.can_change() || (listener < 0 && !kernel.restricted.is_empty()) ||
         kernel.restricted.contains(listener) { return .None }
+    if description_change(r.nr, r.b) {
+        if r.nr == 72 && (r.b & 0xffffffff) == 1033 {
+            return application_seals(mut kernel, tasks, r)?
+        }
+        if !apply_stream_control(mut kernel, tasks, r, mut tracer.window)? { return .None }
+        kernel.vfs.streams = kernel.vfs.streams + 1
+        kernel.vfs.status_changes = kernel.vfs.status_changes + 1
+        kernel.vfs.descriptors = kernel.vfs.descriptors + 1
+        return .Some(0)
+    }
+    if r.nr == 73 { return stopped_lock(mut kernel.vfs, kernel.filesystems, r, tasks)? }
+    if r.nr == 72 { return application_record_lock(mut kernel, tasks, r, mut tracer.window)? }
+    if change_call(r.nr) {
+        if listener < 0 { return .None }
+        if resize_call(r.nr) {
+            return application_resize(mut kernel.vfs, kernel.filesystems, kernel.group, r, tasks)?
+        }
+        if mutation_call(r.nr) && !name_change(r.nr) {
+            return application_attributes(mut kernel.vfs, r, tasks)?
+        }
+        return application_change(mut kernel.vfs, r)?
+    }
     if r.nr == 233 { return stopped_watch(mut kernel.vfs, r, tasks)? }
     if r.nr == 254 || r.nr == 255 { return stopped_inotify(mut kernel, r, tasks)? }
     if r.nr == 78 || r.nr == 217 {
@@ -68,16 +112,20 @@ priv fn stopped_transfer(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
         return .Some(result.0)
     }
     if !kernel.posix.notices.is_empty() {
-        if queue_transfer(kernel.posix, r, tasks)? is .Some(count) { return .Some(count) }
+        if queue_transfer(kernel.posix, kernel.queues, r, tasks)? is .Some(count) { return .Some(count) }
     }
-    private_transfer(mut kernel, r, tasks, tracer.spaces, mut tracer.window)?
+    let result = private_transfer(mut kernel, r, tasks, tracer.spaces, mut tracer.window)?
+    if result.is_some() && (r.a & 0xffffffff) <= 2 && (r.nr <= 1 || r.nr == 19 || r.nr == 20) {
+        kernel.vfs.stdio_transfers = kernel.vfs.stdio_transfers + 1
+    }
+    result
 }
 
 // Seccomp listeners are inherited at clone. A creator record survives
 // reparenting and carries a unique serial, even when TIDs are reused.
 // Follow only an unbroken chain to an unreaped launch leader. Missing
 // records and deep process trees retain the unbound transfer path.
-priv fn TaskIdentities.transfer_listener(table: TaskIdentities, tasks: Vec<Task>, tid: i32) -> i32 {
+fn TaskIdentities.transfer_listener(table: TaskIdentities, tasks: Vec<Task>, tid: i32) -> i32 {
     let child = table.births.lookup(tid) ?? { return -1 }
     for _ in 0..8 {
         if child.creator == 0 || child.creator_tid <= 1 { return -1 }
@@ -126,7 +174,7 @@ test "file stops inherit only the listener of an unbroken launch generation" {
 // with the caller's own credentials, blocking and signal semantics.
 fn transfer_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Task>, tid: i32,
     info: [u64], move frame: std.bytes.Bytes) needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
-    ensure(tid > 0 && info.len() == 11 && info[3] <= 328 && transfer_call(info[3].to_u32()) &&
+    ensure(tid > 0 && info.len() == 11 && info[3] <= 452 && transfer_call(info[3].to_u32(), info[5]) &&
         transfer_slot(info[3].to_u32(), info[4]), "unexpected file transfer stop")?
     let listener = -1i32
     let direct = false

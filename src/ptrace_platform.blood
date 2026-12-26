@@ -107,7 +107,7 @@ priv fn descriptor_stop(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, i
         if slot_setter(nr, command, arg) is .Some(bit) {
             observe_call(mut kernel, Request { fd: -1, id: 0, tid: tid.to_u32(), nr,
                 a: fd.to_u64(), b: command.to_u64(), c: arg.to_u64() }, false)
-            if kernel.vfs.tables.exclusive.contains(tid) && kernel.vfs.tables.tracked_flag(tid, fd) {
+            if kernel.vfs.tables.sole_stopped_task(tid) && kernel.vfs.tables.tracked_flag(tid, fd) {
                 if kernel.vfs.tables.same_flag(tid, fd, bit, nr == 16) {
                     if regs.is_empty() { regs = platform_regs(tid)? }
                     regs.put_u64_le(120, 0xffffffffffffffff)
@@ -233,11 +233,34 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
         info[9] = std.bytes.load_u64_le(regs, 64)
     }
     if kernel.vfs.tables.stdio.tid == tid { kernel.vfs.tables.verify_stdio(tid, .None) }
-    if event[0] == 3 || (!kernel.system_guest && (event[0] == 16 || event[0] == 33 || event[0] == 72 || event[0] == 292)) {
+    if event[0] == 3 || (!kernel.system_guest && (event[0] == 16 || event[0] == 33 || event[0] == 72 || event[0] == 292) &&
+        !description_control(event[0].to_u32(), info[5])) {
         descriptor_stop(mut tracer, mut kernel, tid, info, move regs)?
         return
     }
-    if !kernel.system_guest && transfer_call(event[0].to_u32()) {
+    if !kernel.system_guest && stopped_socket_call(event[0], info[4], info[8]) {
+        high_socket_stop(mut tracer, mut kernel, tasks, tid, info)?
+        return
+    }
+    if !kernel.system_guest && !kernel.fuse.target.is_empty() && change_call(event[0].to_u32()) {
+        // Keep FUSE mount routing asynchronous. Device creation is
+        // forbidden for every path while the virtual mount is live.
+        task_frame(tid, event[0], mut regs)?
+        if !file_mutation(event[0].to_u32()) {
+            regs.put_u64_le(120, 0xffffffffffffffff)
+            regs.put_u64_le(80, 0xffffffffffffffa1)
+            platform_set(tid, mut regs)?
+            let _ = Linux.trace(101, 7, pid, 0, 0)?
+            return
+        }
+        let previous = regs.clone()
+        regs.put_u64_le(64, NAME_LISTENER.to_u64())
+        platform_set(tid, mut regs)?
+        tracer.calls.insert(tid, PendingTranslation { original: previous, tid_output: 0, redirected: true })
+        let _ = Linux.trace(101, 24, pid, 0, 0)?
+        return
+    }
+    if !kernel.system_guest && transfer_call(event[0].to_u32(), info[5]) {
         transfer_stop(mut tracer, mut kernel, tasks, tid, info, move regs)?
         return
     }
@@ -269,10 +292,18 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
         let _ = Linux.trace(101, 24, pid, 0, 0)?
         return
     }
-    if !kernel.system_guest && event[0] == 272 && std.bytes.load_u64_le(regs, 112) == SHARE_UNDO.to_u64() {
+    if !kernel.system_guest && event[0] == 272 && undo_components(std.bytes.load_u64_le(regs, 112)) is .Some(parts) {
         ensure(trace_undo(kernel), "unexpected semaphore list detachment")?
         observe_call(mut kernel, Request { fd: -1, id: 0, tid: tid.to_u32(), nr: 272,
-            a: SHARE_UNDO.to_u64(), b: 0, c: 0 }, false)
+            a: (SHARE_UNDO | parts).to_u64(), b: 0, c: 0 }, false)
+        if parts != 0 {
+            let reduced = regs.clone()
+            reduced.put_u64_le(112, parts.to_u64())
+            platform_set(tid, mut reduced)?
+            tracer.calls.insert(tid, PendingTranslation { original: regs, tid_output: 0 })
+            let _ = Linux.trace(101, 24, pid, 0, 0)?
+            return
+        }
         regs.put_u64_le(120, 0xffffffffffffffff)
         regs.put_u64_le(80, 0)
         platform_set(tid, mut regs)?
@@ -351,6 +382,9 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
         application_task_stop(mut tracer.identities, tracer.credentials, tracer.calls, tracer.only_init,
             tasks, mut kernel, tid, info, mut regs)?
         if regs.is_empty() { kernel.task_fast_stops = kernel.task_fast_stops + 1 }
+        if event[0] == 13 && info[5] != 0 && tracer.signal_candidate(kernel, tasks, tid) {
+            tracer.identities.mark_action_entry(tid)
+        }
         if (event[0] == 109 || event[0] == 112) && tracer.identities.jobs.pending.contains(tid) {
             tracer.calls.insert(tid, PendingTranslation { original: regs, tid_output: 0 })
             let _ = Linux.trace(101, 24, pid, 0, 0)?
@@ -684,7 +718,7 @@ priv fn traced_child(mut tracer: CloneTracer, mut kernel: Kernel, parent: i32, f
     }
 }
 
-priv fn trace_forget(mut tracer: CloneTracer, tid: i32) needs { Linux } {
+priv fn trace_forget(mut tracer: CloneTracer, mut replies: DatagramReplies, tid: i32) needs { Linux } {
     tracer.identities.forget_child_poll(tid)
     tracer.spaces.leave(tid)
     tracer.identities.forget(tid)
@@ -697,6 +731,7 @@ priv fn trace_forget(mut tracer: CloneTracer, tid: i32) needs { Linux } {
     let _ = tracer.held.remove(tid)
     let _ = tracer.active.remove(tid)
     let _ = tracer.calls.remove(tid)
+    let _ = replies.pending.remove(tid)
     let _ = tracer.early.remove(tid)
     let _ = tracer.newborn.remove(tid)
 }
@@ -773,8 +808,8 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Ta
         let group = tracer.identities.group_state(old) ?? {
             if old == tid && !tracer.active.contains(tid) { fresh_group() } else { TaskGroup {} }
         }
-        trace_forget(mut tracer, old)
-        if old != tid { trace_forget(mut tracer, tid) }
+        trace_forget(mut tracer, mut kernel.routes.udp.replies, old)
+        if old != tid { trace_forget(mut tracer, mut kernel.routes.udp.replies, tid) }
         if !kernel.system_guest {
             tracer.spaces.start(tid)
             tracer.identities.executed(tid, group, origin, separate)
@@ -806,7 +841,8 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Ta
             ensure(!tracer.calls.contains(tid), "signal registration overlaps a syscall translation")?
             let regs = platform_regs(tid)?
             ensure(std.bytes.load_u64_le(regs, 120) == install, "unexpected signal registration result")?
-            tracer.identities.finish_install(mut tracer.siglog, tid, std.bytes.load_u64_le(regs, 80))
+            let single = install == 13 && tracer.signal_candidate(kernel, tasks, tid)
+            tracer.identities.finish_install(mut tracer.siglog, tid, std.bytes.load_u64_le(regs, 80), single)
             let _ = Linux.trace(101, 7, pid, 0, 0)?
             return
         }
@@ -842,8 +878,15 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Ta
         }
         let call = tracer.calls.remove(tid) ?? { fail Error { message: "unexpected syscall stop" } }
         let nr = std.bytes.load_u64_le(call.original, 120)
-        if nr == 46 && !kernel.system_guest {
-            restore_redirect(tid, call.original)?
+        if !kernel.system_guest && call.redirected && nr <= 452 && file_mutation(nr.to_u32()) {
+            restore_redirect(tid, call.original, .None)?
+            let _ = Linux.trace(101, 7, pid, 0, 0)?
+            return
+        }
+        if !kernel.system_guest && (nr == 46 || (call.redirected &&
+            redirected_socket_call(nr, call.original))) {
+            let committed = kernel.routes.udp.replies.finish(tid, call.original)
+            restore_redirect(tid, call.original, committed)?
             let _ = Linux.trace(101, 7, pid, 0, 0)?
             return
         }
@@ -904,9 +947,20 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Ta
         }
         if !kernel.system_guest && (nr == 33 || nr == 292 || nr == 72 || nr == 272 || nr == 436 || !call.queue_closes.is_empty()) {
             let regs = platform_regs(tid)?
+            // A compound unshare commits its virtual step only on
+            // Linux success. Restore the caller's exact flags even on
+            // failure. CLONE_FS alone preserves a shared file table.
+            let unshare = if nr == 272 { std.bytes.load_u64_le(call.original, 112) } else { 0u64 }
+            if undo_components(unshare) is .Some(parts) {
+                ensure(parts != 0 && std.bytes.load_u64_le(regs, 128) == std.bytes.load_u64_le(call.original, 128),
+                    "unexpected combined unshare return")?
+                regs.put_u64_le(112, unshare)
+                platform_set(tid, mut regs)?
+                if std.bytes.load_u64_le(regs, 80) == 0 { leave_undo(mut kernel.sems, tid) }
+            }
             if std.bytes.load_u64_le(regs, 80) <= 0x7fffffff {
                 kernel.posix.closed(call.queue_closes)
-                if nr == 272 || (nr == 436 && (std.bytes.load_u32_le(call.original, 96) & 2) != 0) {
+                if (unshare & 0x400) != 0 || (nr == 436 && (std.bytes.load_u32_le(call.original, 96) & 2) != 0) {
                     kernel.vfs.tables.detach(tid, tid, false)
                 } else if nr == 33 || nr == 292 || nr == 72 {
                     let source = std.bytes.load_u32_le(call.original, 112)
@@ -1068,7 +1122,7 @@ fn service_tracer(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Task>)
             kernel.vfs.tables.leave(tid)
             forget_policies(mut kernel, tid)
             if !kernel.system_guest { tracer.identities.record_exit(tid, status[0]) }
-            trace_forget(mut tracer, tid)
+            trace_forget(mut tracer, mut kernel.routes.udp.replies, tid)
             for t in tasks {
                 if t.runner == tid { tracer.reaped.insert(tid, status[0]); break }
             }

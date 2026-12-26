@@ -1,6 +1,6 @@
 namespace bvisor
 
-// Stop scalar sends only in the existing virtual socket range.
+// Stop private scalar sends and Docker sends with a destination.
 // A named send keeps its address parser. Optional netlink sockets,
 // system mode and guest Landlock keep their original paths.
 fn socket_send_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
@@ -12,6 +12,17 @@ fn socket_send_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
         // The invalid descriptor used by caller-message reentry
         // must always reach its separate notification handler.
         insn(mut span, 0x15, 1, 0, 0xffffffff)
+    } else if config.docker && config.high_socket_slots() {
+        // Keep the invalid re-entry descriptor on the listener. The
+        // virtual range always stops. Check all 64 address bits before
+        // selecting any additional slot, including a stdio alias.
+        insn(mut span, 0x15, 7, 0, 0xffffffff)
+        insn(mut span, 0x35, 0, 1, FUSE_FIRST)
+        insn(mut span, 0x35, 0, 4, FUSE_END)
+        insn(mut span, 0x20, 0, 0, 52)
+        insn(mut span, 0x15, 0, 2, 0)
+        insn(mut span, 0x20, 0, 0, 48)
+        insn(mut span, 0x15, 1, 0, 0)
     } else {
         insn(mut span, 0x35, 0, 2, FUSE_FIRST)
         insn(mut span, 0x35, 1, 0, FUSE_END)
@@ -30,7 +41,11 @@ priv fn stopped_destination(mut k: Kernel, r: Request, fd: i32, cookie: u64, pro
     // worker. Linux sees the original call with the caller's identity.
     if writer.family == 1 { return .None }
     defer { if writer.failed { k.routes.datagrams.reset() } }
-    .Some(scalar_ip_snapshot(k.fuse, mut writer, fd, r, mut k.posix.contents)?)
+    let n = scalar_ip_snapshot(k.fuse, mut writer, fd, r, mut k.posix.contents)?
+    if writer.datagram >= 0 {
+        k.routes.bridge.descriptions.named_sends = k.routes.bridge.descriptions.named_sends + 1
+    }
+    .Some(n)
 }
 
 // Unlike mutable message headers, the scalar sendto argument list is
@@ -42,7 +57,7 @@ fn stopped_socket_send(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: 
         !k.routes.udp.enabled || !k.routes.sockets.is_empty() || !r.valid() {
         fail std.os.Errno { code: 1 }
     }
-    if !k.routes.udp.compat && !virtual_slot((r.a & 0xffffffff).to_u32()) {
+    if !k.routes.udp.compat && !virtual_slot((r.a & 0xffffffff).to_u32()) && !(k.docker && r.e != 0) {
         fail std.os.Errno { code: 1 }
     }
     let access = output_access(tasks, r)
@@ -138,5 +153,27 @@ test "unresolved virtual sends do not fall back to an unverified marker" {
         request.e = 0
         request.id = 0
         assert (try stopped_socket_send(mut k, request, [], mut window)).is_err()
+    }
+}
+
+test "Docker named sends stop on either address half and preserve redirected markers" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(0, 44)
+    data.put_u32_le(4, 0xc000003e)
+    for mode in 0..5 {
+        let config = FilterConfig { backend: .Systrap, docker: mode != 1, virtual_udp: true,
+            high_socket_mask: if mode == 2 { 0 } else { 255 }, landlock: mode == 3, netlink_diag: mode == 4 }
+        let program = workload_filter(config)
+        for slot in [0u32, 3, 511, 512, 1023, 1024, 0xffffffff] {
+            data.put_u64_le(16, slot.to_u64())
+            for address in [0u64, 1, 0x100000000, REDIRECT_INVALID] {
+                data.put_u64_le(48, address)
+                let old = virtual_slot(slot) && mode < 3
+                let covered = mode == 0 && slot != 0xffffffff && address != 0
+                let action = evaluate(program, data)?
+                assert (action == (TRACE_SCALAR | 44)) == (old || covered)
+                if slot == 0xffffffff && address != 0 { assert action == NOTIFY }
+            }
+        }
     }
 }

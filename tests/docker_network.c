@@ -130,12 +130,49 @@ static void socket_controls(int family, int type) {
 
 /* Exercise a named send, scatter/gather, a two-message batch and an
  * empty datagram. The receiver never depends on a public network. */
+static void named_receives(int sender, int reader, const struct sockaddr *target, socklen_t len) {
+    char data[8];
+    struct sockaddr_storage self = {0}, source;
+    socklen_t self_len = sizeof(self);
+    assert(!getsockname(sender, (struct sockaddr *)&self, &self_len));
+    assert(self_len == len);
+    int high = fcntl(reader, F_DUPFD_CLOEXEC, 512);
+    assert(high >= 512 && high < 1024);
+    for (int i = 0; i < 8; ++i) {
+        int fd = (i & 1) ? high : reader;
+        int flags = (i & 2) ? MSG_DONTWAIT : 0;
+        assert(sendto(sender, "abcd", 4, flags, target, len) == 4);
+        socklen_t n = (i & 4) ? 0 : 2;
+        memset(&source, 0xA5, sizeof(source));
+        assert(recvfrom(fd, data, 1, flags | MSG_TRUNC | MSG_PEEK, (void *)&source, &n) == 4);
+        assert(data[0] == 'a' && n == self_len);
+        if (!(i & 4)) assert(source.ss_family == target->sa_family);
+        assert(((unsigned char *)&source)[(i & 4) ? 0 : 2] == 0xA5);
+        n = sizeof(source);
+        assert(recvfrom(fd, data, sizeof(data), flags, (void *)&source, &n) == 4);
+        assert(n == self_len && !memcmp(data, "abcd", 4) && !memcmp(&source, &self, n));
+        assert(recvfrom(fd, data, 1, MSG_DONTWAIT, (void *)&source, &n) == -1 && errno == EAGAIN);
+    }
+    assert(sendto(sender, "", 0, 0, target, len) == 0);
+    socklen_t n = sizeof(source);
+    assert(recvfrom(high, data, sizeof(data), 0, (void *)&source, &n) == 0);
+    assert(n == self_len && !memcmp(&source, &self, n));
+    close(high);
+}
+
 static void named_packets(int sender, int reader, const struct sockaddr *target, socklen_t len) {
     char data[8];
     /* A real bridge socket can share a numeric range with a private
      * endpoint. A high alias still uses the same caller-bound sender. */
     int high = fcntl(sender, F_DUPFD_CLOEXEC, 512);
     assert(high >= 512 && high < 1024);
+    for (int i = 0; i < 8; ++i) {
+        int source = i % 2 ? high : sender;
+        int flags = (i & 2) ? MSG_DONTWAIT : 0;
+        char value = (char)('a' + i);
+        assert(sendto(source, &value, 1, flags, target, len) == 1);
+        assert(recv(reader, data, sizeof(data), 0) == 1 && data[0] == value);
+    }
     assert(sendto(high, "addr", 4, 0, target, len) == 4);
     assert(recv(reader, data, sizeof(data), 0) == 4 && !memcmp(data, "addr", 4));
     assert(sendto(high, "bad", 3, 0, target, 3) == -1 && errno == EINVAL);
@@ -409,6 +446,50 @@ static void socket_readwrite(int writer, int reader, int type) {
     assert(recv(reader, rx, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
 }
 
+/* A traced IP send can use both an ordinary descriptor and an alias
+ * in the virtual range. Exercise explicit and inherited nonblocking mode. */
+static void stopped_messages(int writer, int reader) {
+    int high = fcntl(writer, F_DUPFD_CLOEXEC, 512);
+    assert(high >= 512 && high < 1024);
+    int flags = fcntl(writer, F_GETFL);
+    assert(flags >= 0);
+    unsigned char tx[97], rx[128];
+    struct iovec parts[] = {{tx, 1}, {tx + 1, 31}, {tx + 32, sizeof(tx) - 32}};
+    struct msghdr msg = {.msg_iov = parts, .msg_iovlen = 3};
+    for (int i = 0; i < 8; ++i) {
+        int inherited = i >= 4;
+        assert(!fcntl(high, F_SETFL, flags | (inherited ? O_NONBLOCK : 0)));
+        memset(tx, 'a' + i, sizeof(tx));
+        int mode = MSG_NOSIGNAL | (inherited ? 0 : MSG_DONTWAIT);
+        assert(sendmsg(i % 2 ? high : writer, &msg, mode) == sizeof(tx));
+        assert(recv(reader, rx, sizeof(tx), MSG_WAITALL) == sizeof(tx));
+        assert(!memcmp(tx, rx, sizeof(tx)));
+    }
+    msg.msg_iovlen = 1025;
+    assert(sendmsg(high, &msg, MSG_DONTWAIT) == -1 && errno == EMSGSIZE);
+    assert(recv(reader, rx, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    assert(!fcntl(writer, F_SETFL, flags));
+    close(high);
+}
+
+/* Both a client alias and an accepted description can write. A bad
+ * first buffer must leave the stream untouched for the next call. */
+static void stream_vectors(int writer, int reader) {
+    unsigned char tx[12289], rx[sizeof(tx)];
+    for (size_t i = 0; i < sizeof(tx); ++i) tx[i] = (unsigned char)(i * 23);
+    struct iovec parts[] = {{tx, 3072}, {NULL, 0}, {tx + 3072, sizeof(tx) - 3072}};
+    struct iovec bad[] = {{NULL, 1}, {tx, 16}};
+    assert(writev(writer, bad, 2) == -1 && errno == EFAULT);
+    assert(recv(reader, rx, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    for (int vector = 0; vector < 2; ++vector) {
+        ssize_t sent = vector ? writev(writer, parts, 3) : write(writer, tx, sizeof(tx));
+        assert(sent > 0 && sent <= (ssize_t)sizeof(tx));
+        assert(recv(reader, rx, sent, MSG_WAITALL) == sent);
+        assert(!memcmp(tx, rx, sent));
+        assert(recv(reader, rx, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    }
+}
+
 /* The first and last bytes of this scatter lie outside the payload.
  * Aliases share O_NONBLOCK, even if a different fd set it. */
 static void socket_vectors(int sender, int receiver, int type) {
@@ -454,7 +535,12 @@ static void socket_vectors(int sender, int receiver, int type) {
     wide_messages(writer, reader, type);
     socket_readwrite(writer, reader, type);
     connected_scalar(writer, reader, type);
-    if (type == SOCK_STREAM) stream_prefix(writer, reader);
+    stopped_messages(writer, reader);
+    if (type == SOCK_STREAM) {
+        stream_vectors(writer, reader);
+        stream_vectors(reader, writer);
+        stream_prefix(writer, reader);
+    }
     if (type == SOCK_DGRAM) {
         /* Ready blocking vectors must deliver one packet on a connected
          * alias. A bad final fragment cannot deliver a partial packet. */
@@ -525,7 +611,10 @@ static void local_exchange(int family, int type) {
     socklen_t length = sizeof(peer);
     assert(getpeername(client, (struct sockaddr *)&peer, &length) == 0);
     assert(length == size && !memcmp(&target, &peer, size));
-    if (type == SOCK_DGRAM) named_packets(client, srv, (void *)&target, size);
+    if (type == SOCK_DGRAM) {
+        named_packets(client, srv, (void *)&target, size);
+        named_receives(client, srv, (void *)&target, size);
+    }
     assert(send(client, "hello", 5, 0) == 5);
     int receiver = type == SOCK_STREAM ? accept(srv, NULL, NULL) : srv;
     char data[5];
@@ -818,6 +907,16 @@ static void stream_messages(void) {
     assert(pipe_signals == 1);
     assert(write(client, "x", 1) == -1 && errno == EPIPE);
     assert(pipe_signals == 2);
+    sigset_t pipe_mask, before;
+    sigemptyset(&pipe_mask);
+    sigaddset(&pipe_mask, SIGPIPE);
+    assert(!sigprocmask(SIG_BLOCK, &pipe_mask, &before));
+    struct iovec broken[] = {{"x", 1}, {"y", 1}};
+    assert(writev(client, broken, 2) == -1 && errno == EPIPE);
+    struct timespec immediate = {0};
+    assert(sigtimedwait(&pipe_mask, NULL, &immediate) == SIGPIPE);
+    assert(sigtimedwait(&pipe_mask, NULL, &immediate) == -1 && errno == EAGAIN);
+    assert(!sigprocmask(SIG_SETMASK, &before, NULL) && pipe_signals == 2);
     assert(!sigaction(SIGPIPE, &old, NULL));
     close(client);
     close(peer);

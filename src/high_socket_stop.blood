@@ -1,0 +1,189 @@
+namespace bvisor
+
+// A caller result keeps the *original* registers. A listener result
+// uses an inert descriptor and always needs a supervisor response.
+// Never hand a mutable sendmsg to the caller.
+@derive(Copy)
+enum HighTransfer { Complete(u64), Caller, Listener }
+
+priv fn high_bytes(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, r: Request, fd: i32,
+    protocol: u32) -> HighTransfer needs { Linux } fails { std.os.Errno } {
+    if (r.nr == 0 || r.nr == 19) && !tracer.spaces.alone(r.tid.to_i32()) { return .Caller }
+    let request = positioned_request(r) ?? { return .Caller }
+    if k.routes.udp.isolated() {
+        let n = local_vector(mut k.routes.udp, fd, r, request, tasks, mut tracer.window)? ?? { return .Caller }
+        return .Complete(n)
+    }
+    if k.docker && k.routes.udp.external && k.routes.bridge.factory >= 0 && (protocol == 6 || protocol == 17) {
+        let n = bridge_vector(mut k.routes, fd, protocol, r, request, tasks, mut tracer.window)? ?? { return .Caller }
+        return .Complete(n)
+    }
+    .Caller
+}
+
+// A retained table entry can name only a file, never a socket or a
+// virtual device. For other slots, classify the live pidfd duplicate once.
+// Never close and reacquire the numeric slot after socket classification.
+priv fn high_file(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, r: Request, holder: FileBorrow)
+    -> HighTransfer needs { Linux } fails { std.os.Errno } {
+    let n = private_transfer(mut k, r, tasks, tracer.spaces, mut tracer.window, .Some(holder))? ?? { return .Caller }
+    k.vfs.high_transfers = k.vfs.high_transfers + 1
+    .Complete(n)
+}
+
+priv fn high_transfer(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, r: Request, sixth: u64)
+    -> HighTransfer needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if !r.high_transfer() || k.system_guest || !k.routes.udp.enabled || k.routes.udp.compat ||
+        !k.routes.sockets.is_empty() || !r.valid() { fail std.os.Errno { code: 11 } }
+    let bytes = r.nr <= 20
+    if bytes && !k.posix.notices.is_empty() && !k.restricted.contains(r.file_listener()) {
+        if queue_transfer(k.posix, k.queues, r, tasks)? is .Some(n) { return .Complete(n) }
+    }
+    let listener = r.file_listener()
+    let file = bytes && k.vfs.can_change() && (listener >= 0 || k.restricted.is_empty()) &&
+        !k.restricted.contains(listener)
+    if file && k.vfs.tables.used > 0 {
+        let pin = k.vfs.tables.verified_slot(r)?
+        if pin >= 0 { return high_file(mut tracer, mut k, tasks, r, FileBorrow { fd: pin })? }
+    }
+    let fd = r.held_by(r.transfer_pin().to_i64())?
+    let completion = k.completions
+    let tcp = false
+    let temporary = true
+    defer { if tcp { release_tcp(completion, fd) } else if temporary { close(fd) } }
+    let cookie = try { route_cookie(fd)? } catch {
+        std.os.Errno { code: 88 } if bytes => {
+            if !file { return .Caller }
+            let holder = k.vfs.tables.adopt_file(r, fd)
+            temporary = holder.temporary
+            return high_file(mut tracer, mut k, tasks, r, holder)?
+        },
+        _ => ?,
+    }
+    if cookie == 0 { fail std.os.Errno { code: 5 } }
+    if k.routes.udp.index(cookie) is .Some(i) {
+        if i >= k.routes.udp.endpoints.len() || k.routes.udp.endpoints[i].cookie != cookie {
+            fail std.os.Errno { code: 5 }
+        }
+        return high_datagram(mut k.routes, i, r, fd, sixth, tasks, mut tracer.window)?
+    }
+    let protocol = socket_scalar(fd, 38)?
+    tcp = protocol == 6
+    if k.routes.udp.tcp.by_cookie.lookup(cookie) is .Some(i) {
+        if i >= k.routes.udp.tcp.sockets.len() || k.routes.udp.tcp.sockets[i].ip.cookie != cookie {
+            fail std.os.Errno { code: 5 }
+        }
+        if r.nr == 46 {
+            if !k.routes.udp.tcp.sockets[i].ip.connected { return .Listener }
+            let n = ready_stream_send(fd, r)? ?? { return .Listener }
+            k.routes.udp.stream_sent(i, n)
+            return .Complete(n)
+        }
+        if !k.routes.udp.tcp.sockets[i].ip.connected {
+            if k.routes.udp.tcp.sockets[i].relay.pin >= 0 { fail std.os.Errno { code: 11 } }
+            if r.nr == 1 || r.nr == 20 { fail std.os.Errno { code: 32 } }
+            fail std.os.Errno { code: 107 }
+        }
+        if bytes { return high_bytes(mut tracer, mut k, tasks, r, fd, protocol)? }
+        if r.nr == 45 && !tcp_packet_read(r) {
+            if scalar_stream_receive(r) && k.routes.udp.isolated() && tracer.spaces.alone(r.tid.to_i32()) {
+                let request = FileOperation { target: (r.a & 0xffffffff).to_u32(), op: 0, address: r.b,
+                    count: r.c, offset: 0, current: true }
+                if k.routes.udp.tcp.read_vector(fd, r, request, tasks, mut tracer.window)? is .Some(n) {
+                    return .Complete(n)
+                }
+            }
+            return .Caller
+        }
+        if tracer.spaces.alone(r.tid.to_i32()) {
+            let ep = EndpointRead { family: k.routes.udp.tcp.sockets[i].ip.family, kind: 1, protocol: 6,
+                closer: -1, local_stream: true, inq: k.routes.udp.tcp.sockets[i].ip.setting(6, 36) != 0 }
+            let access = output_access(tasks, r)
+            if ready_tcp_message(ep, k.routes.udp.tcp.thresholds, fd, r, sixth, access)? is .Some(n) {
+                k.routes.udp.tcp.message_reads = k.routes.udp.tcp.message_reads + 1
+                return .Complete(n)
+            }
+        }
+        return .Listener
+    }
+    if r.nr == 46 {
+        if stopped_ip_message(mut k, r, fd, protocol)? is .Some(n) { return .Complete(n) }
+        return .Listener
+    }
+    if k.fuse.enabled && (cookie == k.fuse.cookie || cookie == k.fuse.detached ||
+        fuse_file_index(k.fuse, cookie).is_some()) {
+        if !bytes { fail std.os.Errno { code: 88 } }
+        // The daemon writes replies to its own carrier. Device reads
+        // and virtual file operations need the FUSE listener.
+        if cookie == k.fuse.cookie && (r.nr == 1 || r.nr == 20) { return .Caller }
+        return .Listener
+    }
+    if bytes {
+        if !k.routes.udp.external { return .Caller }
+        return high_bytes(mut tracer, mut k, tasks, r, fd, protocol)?
+    }
+    // Unix message receives install rights and translate peer IDs in
+    // the caller. A named recvfrom already has a bounded listener.
+    if r.nr != 45 {
+        if socket_scalar(fd, 39)? == 1 { return .Caller }
+        return .Listener
+    }
+    if r.e != 0 {
+        if k.docker && protocol == 17 && k.routes.udp.external && k.routes.bridge.factory >= 0 {
+            let address = k.routes.bridge.descriptions.endpoint(fd, protocol, k.routes.bridge.factory)?
+            let ep = EndpointRead { family: address.family, kind: address.kind(), protocol, closer: -1 }
+            if ready_address(ep, fd, r, sixth, output_access(tasks, r))? is .Some(n) {
+                k.routes.bridge.descriptions.named_receives = k.routes.bridge.descriptions.named_receives + 1
+                return .Complete(n)
+            }
+        }
+        return .Listener
+    }
+    if k.routes.udp.external && k.routes.bridge.factory >= 0 &&
+        (protocol == 17 || (tcp && (r.d & 0xffffde9c) == 0 && tcp_packet_read(r))) { return .Listener }
+    .Caller
+}
+
+// Read the registers *after* obtaining the thread pin. A stale
+// notification or a previous generation of this TID is insufficient.
+// This stop is consumed exactly once by completion or redirection.
+fn high_socket_stop(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, tid: i32, info: [u64])
+    needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    ensure(tid > 0 && info.len() == 11 && stopped_socket_call(info[3], info[4], info[8]), "invalid high descriptor stop")?
+    let pin = (Linux.pidfd(434, tid.to_i64(), 128) ?? -1).to_i32()
+    defer { if pin >= 0 { close(pin) } }
+    let frame = platform_regs(tid)?
+    ensure(std.bytes.load_u64_le(frame, 120) == info[3], "unexpected high descriptor syscall")?
+    let offsets = [112u64, 104, 96, 56, 72, 64]
+    for i in 0..6 {
+        ensure(std.bytes.load_u64_le(frame, offsets[i]) == info[i + 4], "changed high descriptor arguments")?
+    }
+    let listener = -1i32
+    for task in tasks {
+        if task.pid == tid { listener = task.notify; break }
+    }
+    if listener < 0 { listener = tracer.identities.transfer_listener(tasks, tid) }
+    ensure(listener >= -1 && listener <= 0x7ffffffd, "invalid high descriptor listener")?
+    let ticket = (tid.to_u64() << 32) | (pin.to_i64() + 1).to_u64()
+    let r = Request { fd: -3 - listener, id: ticket, tid: tid.to_u32(),
+        nr: info[3].to_u32(), a: info[4], b: info[5], c: info[6], d: info[7], e: info[8],
+        flags6: (info[9] & 0xffffffff).to_u32() }
+    let action = try { high_transfer(mut tracer, mut k, tasks, r, info[9])? } catch {
+        std.os.Errno { code } => HighTransfer.Complete(0xffffffffffffffff - code.to_u64() + 1),
+    }
+    if action is .Listener {
+        let regs = frame.clone()
+        redirect_to_listener(mut regs)
+        tracer.calls.insert(tid, PendingTranslation { original: frame, tid_output: 0, redirected: true })
+        platform_set(tid, mut regs)?
+        let _ = Linux.trace(101, 24, tid.to_i64(), 0, 0)?
+        return
+    }
+    observe_call(mut k, r, listener >= 0 && !tasks.is_empty() && listener != tasks[0].notify)
+    if action is .Complete(n) {
+        frame.put_u64_le(120, 0xffffffffffffffff)
+        frame.put_u64_le(80, n)
+        platform_set(tid, mut frame)?
+    } else { ensure(r.nr != 46, "unexpected native message send")? }
+    let _ = Linux.trace(101, 7, tid.to_i64(), 0, 0)?
+}

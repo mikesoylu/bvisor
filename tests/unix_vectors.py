@@ -72,6 +72,9 @@ for kind in (socket.SOCK_STREAM, socket.SOCK_SEQPACKET, socket.SOCK_DGRAM):
         vectors = [body[i:i + 1] for i in range(1024)]
         assert tx.sendmsg(vectors, [], now) == 1024
         received(rx, body[:1024])
+        contiguous = memoryview(body)
+        assert tx.sendmsg([contiguous[i:i + 1] for i in range(1024)], [], now) == 1024
+        received(rx, body[:1024])
         assert attempt(tx, *((base, 1) for _ in range(1025))) == -errno.EMSGSIZE
         assert libc.sendmsg(tx.fileno(), None, now) == -1 and c.get_errno() == errno.EFAULT
         assert attempt(tx, (base, 2), (0, 1)) == -errno.EFAULT

@@ -93,11 +93,13 @@ fn flag_mask(mut b: std.bytes.Bytes, nr: u32, offset: u32, allowed: u32, denied:
 
 // Linux decodes the type from mode & S_IFMT. Allow only regular files
 // (including the implicit type) and FIFOs in the guest's writable trees.
-fn node_filter(mut b: std.bytes.Bytes, nr: u32, offset: u32, fuse: bool) {
+fn node_filter(mut b: std.bytes.Bytes, nr: u32, offset: u32, config: FilterConfig) {
     let block = std.bytes.Bytes.new()
     insn(mut block, 0x20, 0, 0, offset)
     insn(mut block, 0x54, 0, 0, 0xf000)
-    for kind in [0u32, 0x8000u32, 0x1000u32] { rule(mut block, kind, if fuse { NOTIFY } else { ALLOW }) }
+    let action = if config.file_worker && config.backend.traced() && !config.system_guest { TRACE_SCALAR | nr }
+        else if config.guest_fuse || config.file_worker { NOTIFY } else { ALLOW }
+    for kind in [0u32, 0x8000u32, 0x1000u32] { rule(mut block, kind, action) }
     ret(mut block, EPERM)
     guarded(mut b, nr, block)
 }
@@ -110,13 +112,17 @@ fn require_scalar(mut block: std.bytes.Bytes, offset: u32, expected: u32) {
 
 // A null pointer to the selected argument keeps the call in Linux.
 fn notify_pointer(mut b: std.bytes.Bytes, nr: u32, offset: u32) {
+    pointer_rule(mut b, nr, offset, ALLOW)
+}
+
+priv fn pointer_rule(mut b: std.bytes.Bytes, nr: u32, offset: u32, absent: u32) {
     let block = std.bytes.Bytes.new()
     insn(mut block, 0x20, 0, 0, offset + 4)
     insn(mut block, 0x15, 0, 2, 0)
     insn(mut block, 0x20, 0, 0, offset)
     insn(mut block, 0x15, 1, 0, 0)
     ret(mut block, NOTIFY)
-    ret(mut block, ALLOW)
+    ret(mut block, absent)
     guarded(mut b, nr, block)
 }
 
@@ -137,12 +143,17 @@ fn file_context_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
         ret(mut block, EPERM)
         guarded(mut b, nr, block)
     }
-    // The exact CLONE_SYSVSEM call detaches a Blood adjustment list.
-    // Linux may only receive CLONE_FS and CLONE_FILES.
+    // CLONE_SYSVSEM detaches a Blood adjustment list. Linux may
+    // receive only the CLONE_FS and CLONE_FILES parts.
     let split = std.bytes.Bytes.new()
     require_scalar(mut split, 20, 0)
     insn(mut split, 0x20, 0, 0, 16)
-    if config.backend.traced() && config.application_shm() { rule(mut split, SHARE_UNDO, TRACE_SCALAR | 272) }
+    if config.backend.traced() && config.application_shm() {
+        rule(mut split, SHARE_UNDO, TRACE_SCALAR | 272)
+        if config.combined_undo {
+            for op in [0x200u32, 0x400, 0x600] { rule(mut split, SHARE_UNDO | op, TRACE_SCALAR | 272) }
+        }
+    }
     insn(mut split, 0x45, 0, 1, 0xfffff9ff)
     ret(mut split, EPERM)
     if config.file_tables() {
@@ -217,7 +228,6 @@ fn socket_family(mut block: std.bytes.Bytes, family: u32, pairs: Vec<(u32, u32)>
     guarded(mut block, family, choices)
 }
 
-@derive(Copy)
 enum SocketPolicy { Worker, PrivateNetwork, Guest(FilterConfig), Supervisor }
 
 // Match type once per family. CLOEXEC and NONBLOCK are the only
@@ -431,7 +441,6 @@ fn filter_header() -> std.bytes.Bytes {
     b
 }
 
-@derive(Copy)
 struct FilterConfig {
     system_guest: bool = false
     guest_fuse: bool = false
@@ -446,6 +455,7 @@ struct FilterConfig {
     fixed_ids: Option<(u32, u32)> = .None
     docker: bool = false
     user_log: bool = false
+    combined_undo: bool = false
     install_flags: Option<u32> = .None
     images: bool = false
     isolated: bool = false
@@ -455,7 +465,7 @@ struct FilterConfig {
     track_local: bool = false
     file_worker: bool = false
     file_sends: bool = false
-    unix_caller: bool = false
+    high_socket_mask: u8 = 0
     docker_queues: bool = false
     docker_shm: bool = false
     shared_ipc: bool = false
@@ -476,7 +486,7 @@ fn FilterConfig.application_shm(config: FilterConfig) -> bool {
         (!config.docker || config.backend.traced() || config.docker_shm)
 }
 
-fn workload_filter(config: FilterConfig) -> std.bytes.Bytes {
+fn workload_filter(config: FilterConfig, recheck_names: bool = true) -> std.bytes.Bytes {
     let b = filter_header()
     // Constant zero needs no argument checks. Answer these common
     // queries before testing unrelated process and descriptor rules.
@@ -504,9 +514,9 @@ fn workload_filter(config: FilterConfig) -> std.bytes.Bytes {
         if traced { for nr in [115u32, 118, 120, 125] { rule(mut b, nr, TRACE_SCALAR | nr) } }
     }
     // Always reject device creation before any FUSE dispatch.
-    let observe_nodes = config.guest_fuse || config.file_worker
-    node_filter(mut b, 133, 24, observe_nodes)
-    node_filter(mut b, 259, 32, observe_nodes)
+    node_filter(mut b, 133, 24, config)
+    node_filter(mut b, 259, 32, config)
+    high_socket_filter(mut b, config)
     if config.file_tables() { table_close_filter(mut b) }
     if config.queue_lifetime() {
         rule(mut b, 244, NOTIFY)
@@ -520,15 +530,15 @@ fn workload_filter(config: FilterConfig) -> std.bytes.Bytes {
     }
     if !config.system_guest { application_descriptor_filter(mut b, config) }
     if config.file_worker {
-        if !config.guest_fuse { mutation_filter(mut b) }
+        mutation_filter(mut b, config, recheck_names)
         position_filter(mut b, config)
         // A repeated watch update can turn a successful ADD into
         // EEXIST or a DEL into ENOENT. The watch key is independent
         // of descriptor dispatch ranges, including all-slot FUSE.
-        for nr in [233u32, 254, 255] {
+        for nr in [73u32, 233, 254, 255] {
             rule(mut b, nr, if config.backend.traced() && !config.system_guest { TRACE_SCALAR | nr } else { NOTIFY })
         }
-        for nr in [73u32, 74, 75, 76, 77, 79, 285] { rule(mut b, nr, NOTIFY) }
+        for nr in [74u32, 75, 79] { rule(mut b, nr, NOTIFY) }
         let range = std.bytes.Bytes.new()
         insn(mut range, 0x20, 0, 0, 40)
         insn(mut range, 0x45, 0, 1, 0xfffffff8)
@@ -551,7 +561,7 @@ fn workload_filter(config: FilterConfig) -> std.bytes.Bytes {
     if config.guest_fuse { fuse_filter(mut b, config) }
     // Keep the tuple policy next to the hot descriptor rules. An
     // allowed socket must still pass any stacked OCI filter.
-    socket_filter(mut b, .Guest(config))
+    socket_filter(mut b, .Guest(config.clone()))
     let setup = config.setup
     let netlink = config.netlink_route || config.netlink_diag || config.netlink_uevent
     // A separate task can keep an old mm alive past exec. With ptrace
@@ -562,6 +572,10 @@ fn workload_filter(config: FilterConfig) -> std.bytes.Bytes {
     // worker execs when an untraced leader has a parent signal.
     let watch_sharing = (config.iouring && !config.backend.traced()) || config.notify_parent()
     for nr in notified_calls() {
+        if nr == 286 && config.backend.traced() && !config.system_guest {
+            rule(mut b, nr, TRACE_SCALAR | nr)
+            continue
+        }
         if nr == 213 || nr == 291 || nr == 286 || nr == 287 ||
             nr == 253 || nr == 283 || nr == 284 || nr == 290 || nr == 294 {
             if !config.system_guest {
@@ -614,7 +628,12 @@ fn workload_filter(config: FilterConfig) -> std.bytes.Bytes {
             continue
         }
         if nr == 14 {
-            if config.peer_signals { notify_pointer(mut b, nr, 24) }
+            if config.peer_signals {
+                // A read cannot release pending signals. Only changes
+                // need the peer delivery policy at the listener.
+                let query = if config.backend.traced() && !config.system_guest { TRACE_SCALAR | nr } else { ALLOW }
+                pointer_rule(mut b, nr, 24, query)
+            }
             continue
         }
         if nr == 62 || nr == 200 || nr == 234 {

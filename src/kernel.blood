@@ -388,8 +388,10 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
     needs { Linux, std.sys.Fs, std.sys.Clock } {
     let buf: [u64; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     if (Linux.ioctl_words(fd, 0xc0502100, mut buf) ?? -1) != 0 { return }
-    if buf[4] == REDIRECT_INVALID { recover_redirect(tracer, mut buf) }
+    let marker = buf[4] == REDIRECT_INVALID && buf[2] == 0xc000003e0000002c
+    if marker { recover_redirect(tracer, mut buf) }
     let r = received_request(fd, buf)
+    if marker && r.nr != 44 { k.routes.udp.replies.arm(r, buf[3]) }
     if k.fuse.factory >= 0 {
         k.devices.select(mut k.fuse, k.pids.nested.group(r.tid.to_i32()))
     }
@@ -445,7 +447,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         return
     }
     if !k.posix.notices.is_empty() && !k.restricted.contains(r.fd) {
-        try { if queue_metadata(k.posix, r, tasks)? { return } } catch {
+        try { if queue_metadata(k.posix, k.queues, r, tasks)? { return } } catch {
             std.os.Errno { code } => { r.respond(0, code.to_u32()); return },
         }
     }
@@ -485,11 +487,13 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
             if k.system_guest { r.direct(); return }
             let cmd = (r.b & 0xffffffff).to_u32()
             if r.nr == 72 && (cmd == 4 || cmd == 1033 || record_command(cmd)) {
-                if !k.vfs.can_change() || k.restricted.contains(r.fd) { r.direct(); return }
+                // In particular, F_SEAL_SEAL makes repeating the same
+                // request return EPERM after a successful first change.
+                if (cmd != PROCESS_LOCK_QUERY && cmd != OFD_QUERY) ||
+                    !k.vfs.can_change() || k.restricted.contains(r.fd) { r.direct(); return }
                 try {
-                    if cmd == 4 { application_stream(mut k, tasks, r, mut tracer.window)? }
-                    else if cmd == 1033 { application_seals(mut k, tasks, r)? }
-                    else { application_record_lock(mut k, tasks, r, mut tracer.window)? }
+                    if application_record_lock(mut k, tasks, r, mut tracer.window)?.is_some() { r.respond(0, 0) }
+                    else { r.direct() }
                 } catch {
                     std.os.Errno { code } => r.respond(0, code.to_u32()),
                 }
@@ -499,17 +503,22 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
                 std.os.Errno { code } => r.respond(0, code.to_u32()),
             }
         },
-        82 | 83 | 84 | 85 | 86 | 87 | 88 | 258 | 263 | 264 | 265 | 266 | 316 => {
+        82 | 83 | 84 | 86 | 87 | 88 | 258 | 263 | 264 | 265 | 266 | 316 => {
+            // An interruptible notification can be lost after a change.
+            k.vfs.name_caller = k.vfs.name_caller + 1
+            r.direct()
+        },
+        85 => {
             if !k.vfs.can_change() || k.restricted.contains(r.fd) || !k.fuse.target.is_empty() { r.direct(); return }
-            try { application_change(mut k.vfs, r)? } catch {
+            try { application_write(mut k.vfs, r, r.string_bytes(r.a, 4096)?, 0x241, r.b, 0)? } catch {
                 std.os.Errno { code } => r.respond(0, code.to_u32()),
             }
         },
-        90 | 91 | 92 | 93 | 94 | 132 | 235 | 260 | 261 | 268 | 280 | 452 => {
-            if !k.vfs.can_change() || k.restricted.contains(r.fd) || !k.fuse.target.is_empty() { r.direct(); return }
-            try { application_attributes(mut k.vfs, r, tasks)? } catch {
-                std.os.Errno { code } => r.respond(0, code.to_u32()),
-            }
+        76 | 77 | 90 | 91 | 92 | 93 | 94 | 132 | 235 | 260 | 261 | 268 | 280 | 285 | 452 => {
+            // A repeated truncate, hole punch or attribute change can
+            // affect a different generation of the file.
+            k.vfs.attribute_caller = k.vfs.attribute_caller + 1
+            r.direct()
         },
         79 => {
             if !application_paths(k) || k.restricted.contains(r.fd) { r.direct(); return }
@@ -521,12 +530,9 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
             k.vfs.watch_caller = k.vfs.watch_caller + 1
             r.direct()
         },
-        73 => {
-            if !k.vfs.can_change() || k.restricted.contains(r.fd) || k.system_guest { r.direct(); return }
-            try { application_lock(mut k.vfs, k.filesystems, r, tasks)? } catch {
-                std.os.Errno { code } => r.respond(0, code.to_u32()),
-            }
-        },
+        // Only a stopped caller can change an advisory lock through
+        // the worker. Serialize proxy calls with temporary pin release.
+        73 => r.direct(),
         187 | 221 => {
             try {
                 application_file_hint(mut k.vfs, k.fuse, r, tasks)?
@@ -538,12 +544,6 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         74 | 75 | 277 => {
             if k.system_guest || k.restricted.contains(r.fd) { r.direct(); return }
             try { application_file_io(mut k.vfs, k.filesystems, r, tasks)? } catch {
-                std.os.Errno { code } => r.respond(0, code.to_u32()),
-            }
-        },
-        76 | 77 | 285 => {
-            if !k.vfs.can_change() || k.restricted.contains(r.fd) || !k.fuse.target.is_empty() { r.direct(); return }
-            try { application_resize(mut k.vfs, k.filesystems, k.group, r, tasks)? } catch {
                 std.os.Errno { code } => r.respond(0, code.to_u32()),
             }
         },
@@ -572,15 +572,21 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         // restricted listeners. Never resume based on a copied name.
         133 | 259 => {
             if !k.fuse.target.is_empty() { r.respond(0, 95); return }
-            if !k.vfs.can_change() || k.restricted.contains(r.fd) { r.direct(); return }
-            try { application_change(mut k.vfs, r)? } catch {
-                std.os.Errno { code } => r.respond(0, code.to_u32()),
-            }
+            k.vfs.name_caller = k.vfs.name_caller + 1
+            r.direct()
         },
         213 | 253 | 283 | 284 | 286 | 287 | 290 | 291 | 294 => {
             if k.system_guest { r.direct(); return }
             try {
-                if r.nr == 286 || r.nr == 287 { application_timer(k.offsets, r, tasks, mut tracer.window)? }
+                if r.nr == 286 {
+                    // Notify has no register stop. The caller can apply the
+                    // setting and return its previous value in one syscall,
+                    // including any native time namespace conversion.
+                    if (r.b & 0xffffffff) > 3 { r.respond(0, 22); return }
+                    r.direct()
+                    return
+                }
+                if r.nr == 287 { r.respond(0, application_timer(k.offsets, r, tasks, mut tracer.window)?) }
                 else { application_poll_file(k.docker, r)? }
                 k.vfs.descriptors = k.vfs.descriptors + 1
             } catch {
@@ -633,8 +639,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
                 return
             }
             if (r.b & 0xffffffff) == 0x541b || (r.b & 0xffffffff) == 0x5421 {
-                if k.system_guest || k.restricted.contains(r.fd) ||
-                    ((r.b & 0xffffffff) != 0x541b && !k.vfs.can_change()) { r.direct(); return }
+                if k.system_guest || k.restricted.contains(r.fd) || (r.b & 0xffffffff) != 0x541b { r.direct(); return }
                 try { application_stream(mut k, tasks, r, mut tracer.window)? } catch {
                     std.os.Errno { code } => r.respond(0, code.to_u32()),
                 }
@@ -874,7 +879,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         240 | 241 => {
             try {
                 if k.system_guest { system_mqueue(k, r)? }
-                else if k.docker { docker_mqueue(k, r, mut tracer.credentials, tracer.backend)? }
+                else if k.docker { docker_mqueue(mut k, r, mut tracer.credentials, tracer.backend)? }
                 else { application_mqueue(mut k, r)? }
                 if r.nr == 240 && (r.b & 0x80000) != 0 { k.vfs.queue_cloexec = true }
             } catch {
@@ -892,7 +897,8 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
                 r.respond(0, 1)
                 return
             }
-            try { register_queue(mut k.posix, r, k.queue_root)? } catch {
+            let reader = k.queues.reader(.Some(r))
+            try { register_queue(mut k.posix, r, k.queue_root, reader)? } catch {
                 std.os.Errno { code } => r.respond(0, code.to_u32()),
             }
         },

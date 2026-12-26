@@ -1,14 +1,13 @@
 namespace bvisor
 
-// Accept ordinary and vectored I/O only. Leave blocked calls and TCP
-// writes (including SIGPIPE) in the issuing thread.
+// Accept ordinary and vectored I/O only. A blocked transfer and
+// signal delivery on a broken stream belong to the issuing thread.
 priv fn bridge_vector_kind(r: Request, protocol: u32, flags: i32) -> bool {
-    if r.c == 0 || (flags & O_PATH) != 0 { return false }
-    if r.nr == 0 { return r.c <= AIO_TRANSFER && (protocol == 6 || protocol == 17) }
-    if r.nr == 1 { return r.c <= 65535 && protocol == 17 }
+    if r.c == 0 || (flags & O_PATH) != 0 || (protocol != 6 && protocol != 17) { return false }
+    if r.nr == 0 { return r.c <= AIO_TRANSFER }
+    if r.nr == 1 { return r.c <= 65535 }
     if r.c > FILE_IOV_MAX { return false }
-    if r.nr == 19 { return protocol == 6 || protocol == 17 }
-    r.nr == 20 && protocol == 17
+    r.nr == 19 || r.nr == 20
 }
 
 // The UDP actor rechecks the carrier and all credentials on every
@@ -33,6 +32,31 @@ priv fn write_bridge_vector(mut d: RouteDomain, fd: i32, r: Request, t: AioTrans
     .Some(code)
 }
 
+// A bridge stream uses the same credential-bound actor as sendmsg.
+// A partial or failed snapshot leaves the queue untouched. Never replay
+// a short send, a malformed reply or a lost acknowledgement.
+priv fn write_bridge_stream(mut d: RouteDomain, fd: i32, r: Request, t: AioTransfer, flags: i32)
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    let actor = d.datagrams.try_ip_writer(r, fd, 6, mut d.bridge.descriptions)? ?? { return .None }
+    let bytes = file_write_snapshot(r, t) ?? { return .None }
+    defer Linux.free(bytes)
+    let packet = std.bytes.Bytes.zeroed(5 + t.size)
+    packet.set(0, BRIDGE_STREAM)
+    let _ = Linux.get(mut packet.slice_mut(5, 5 + t.size), bytes, t.size)
+    let writer = MessageWriter { completion: -1, stream: actor.0, family: actor.1 }
+    defer { if writer.failed { d.datagrams.reset() } }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let code = writer.exchange(packet, [fd])?.to_u64()
+    // The actor suppresses SIGPIPE. A confirmed EPIPE with no progress
+    // must reach the original write with the caller's own signal mask.
+    if code == 0xffffffe0 || (code == 0xfffffff5 && (flags & 0x800) == 0) { return .None }
+    if code >= 0xfffff001 { fail std.os.Errno { code: (0x100000000 - code).to_i32() } }
+    if code > t.size { fail std.os.Errno { code: 5 } }
+    if r.nr == 1 { d.bridge.descriptions.stream_writes = d.bridge.descriptions.stream_writes + 1 }
+    else { d.bridge.descriptions.stream_vectors = d.bridge.descriptions.stream_vectors + 1 }
+    .Some(code)
+}
+
 // Called with a temporary file-table pin. The caller has checked that
 // a receiver is alone in its address space. Validate all destinations
 // before consuming bytes. Neither a pin nor a user pointer survives.
@@ -47,6 +71,7 @@ fn bridge_vector(mut d: RouteDomain, fd: i32, protocol: u32, r: Request, request
     if blocking && !ip_vector_ready(fd, r.nr)? { return .None }
     if t.write {
         if d.datagrams.factory < 0 || t.size > 65535 { return .None }
+        if protocol == 6 { return write_bridge_stream(mut d, fd, r, t, flags)? }
         return write_bridge_vector(mut d, fd, r, t, flags)?
     }
     let _ = d.bridge.descriptions.endpoint(fd, protocol, d.bridge.factory)?
@@ -56,7 +81,7 @@ fn bridge_vector(mut d: RouteDomain, fd: i32, protocol: u32, r: Request, request
     .Some(amount)
 }
 
-test "Docker IP transfers admit UDP writes and reads but keep stream writes in the caller" {
+test "Docker bridge transfers admit bounded TCP and UDP byte operations only" {
     let r = Request { fd: 0, id: 1, tid: 1, nr: 19, a: 3, b: 0, c: 2 }
     for nr in [0u32, 1, 19, 20, 295, 296] {
         r.nr = nr
@@ -66,11 +91,12 @@ test "Docker IP transfers admit UDP writes and reads but keep stream writes in t
             let read = (vector && nr == 19) || (nr == 0 && count >= 1 && count <= 65536)
             let write = (vector && nr == 20) || (nr == 1 && count >= 1 && count <= 65535)
             assert bridge_vector_kind(r, 17, 0x800) == (read || write)
-            assert bridge_vector_kind(r, 6, 0x800) == read
+            assert bridge_vector_kind(r, 6, 0x800) == (read || write)
             assert bridge_vector_kind(r, 17, 0) == (read || write)
-            assert bridge_vector_kind(r, 6, 0) == read
+            assert bridge_vector_kind(r, 6, 0) == (read || write)
             assert !bridge_vector_kind(r, 0, 0x800)
             assert !bridge_vector_kind(r, 17, O_PATH | 0x800)
+            assert !bridge_vector_kind(r, 6, O_PATH | 0x800)
         }
     }
 }

@@ -307,7 +307,60 @@ def exercise():
     record("memory file write seal", fcntl.fcntl, duplicate, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE)
     record("memory file refused write", os.pwrite, duplicate, b"x", 1)
     record("memory file readback", lambda: os.pread(duplicate, 7, 0).hex())
+    record("memory file final seal", fcntl.fcntl, duplicate, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SEAL)
+    record("memory file repeated seal", fcntl.fcntl, duplicate, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SEAL)
     os.close(duplicate)
+
+    # The slot number must not change the semantics of a file, pipe or
+    # counter. Restore the original streams even when an operation fails.
+    original = [os.dup(slot) for slot in range(3)]
+    output = os.memfd_create("redirect")
+    try:
+        for slot in range(3):
+            os.dup2(output, slot)
+        record("redirect write", os.write, 1, b"ab")
+        record("redirect vector", os.writev, 2, [b"cd", b"ef"])
+        record("redirect position", os.lseek, 0, 0, os.SEEK_CUR)
+        os.lseek(output, 0, os.SEEK_SET)
+        record("redirect read", lambda: os.read(0, 6).hex())
+        record("redirect EOF", lambda: os.read(0, 1).hex())
+    finally:
+        for slot, saved in enumerate(original):
+            os.dup2(saved, slot)
+            os.close(saved)
+        os.close(output)
+
+    def counter_value(fd):
+        before = bytearray(3)
+        after = bytearray(b"z" * 7)
+        amount = os.readv(fd, [before, after])
+        return [amount, int.from_bytes(before + after[:5], "little"), after[5:].hex()]
+
+    import select
+    import time
+    for name, flags in (("sum", 0), ("semaphore", os.EFD_SEMAPHORE)):
+        event = os.eventfd(2, os.EFD_NONBLOCK | flags)
+        twin = fcntl.fcntl(event, fcntl.F_DUPFD_CLOEXEC, 70)
+        record(name + " short read", lambda: os.read(event, 4).hex())
+        record(name + " scatter", counter_value, twin)
+        record(name + " remaining", os.eventfd_read, event)
+        record(name + " drained", os.eventfd_read, twin)
+        record(name + " blocking flag", os.get_blocking, event)
+        os.close(twin)
+        os.close(event)
+    timer = os.timerfd_create(time.CLOCK_MONOTONIC, flags=os.TFD_NONBLOCK)
+    twin = os.dup(timer)
+    record("timer empty", counter_value, timer)
+    os.timerfd_settime_ns(twin, initial=1_000_000)
+    poller = select.poll()
+    poller.register(timer, select.POLLIN)
+    record("timer ready", lambda: bool(poller.poll(2000)))
+    record("timer short read", lambda: os.read(twin, 7).hex())
+    record("timer scatter", counter_value, timer)
+    record("timer drained", counter_value, twin)
+    record("timer disarm", os.timerfd_settime_ns, timer)
+    os.close(twin)
+    os.close(timer)
     source = os.open("range-in", os.O_CREAT | os.O_RDWR, 0o600)
     dest = os.open("range-out", os.O_CREAT | os.O_RDWR, 0o600)
     os.write(source, b"abcdefgh")

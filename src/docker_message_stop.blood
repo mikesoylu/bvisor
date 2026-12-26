@@ -1,0 +1,96 @@
+namespace bvisor
+
+// The existing traced sendmsg filter can service Docker IP sockets
+// before redirecting to a listener. The synthesized request carries
+// a private PIDFD_THREAD ticket. It is never a response channel.
+fn Request.bridge_message_stop(r: Request) -> bool {
+    r.fd == -2 && r.nr == 46 && (r.id & 0xffffffff) != 0 &&
+        !virtual_slot((r.a & 0xffffffff).to_u32())
+}
+
+priv fn bridge_message_ready(r: Request, protocol: u32, flags: i32) -> bool {
+    if r.nr != 46 || (flags & O_PATH) != 0 { return false }
+    protocol == 17 || (protocol == 6 && ((r.c & 64) != 0 || (flags & 0x800) != 0))
+}
+
+// A TCP caller which might wait keeps the existing queue and its
+// immutable payload. A datagram and a nonblocking stream can finish
+// using the same sender and address checks while the task is stopped.
+fn stopped_ip_message(mut k: Kernel, r: Request, fd: i32, protocol: u32)
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    if !k.docker || k.system_guest || !k.routes.udp.external || k.routes.datagrams.factory < 0 ||
+        !k.routes.sockets.is_empty() || !k.restricted.is_empty() ||
+        (!r.high_transfer() && !r.bridge_message_stop()) ||
+        !bridge_message_ready(r, protocol, Linux.fcntl(fd, 3, 0)?) { return .None }
+    let writer = k.routes.message_writer(r, k.completions, fd, protocol)?
+    defer { if writer.failed { k.routes.datagrams.reset() } }
+    if (writer.family != 2 && writer.family != 10) || writer.unix >= 0 ||
+        (protocol == 6 && writer.stream < 0) || (protocol == 17 && writer.datagram < 0) {
+        fail std.os.Errno { code: 13 }
+    }
+    let n = send_snapshot(k.fuse, mut writer, fd, r, mut k.posix.contents)?
+    if protocol == 6 { k.routes.bridge.descriptions.tcp_messages = k.routes.bridge.descriptions.tcp_messages + 1 }
+    else { k.routes.bridge.descriptions.udp_messages = k.routes.bridge.descriptions.udp_messages + 1 }
+    .Some(n)
+}
+
+priv fn bridge_message_attempt(mut k: Kernel, r: Request, original: [u8])
+    -> Option<u64> needs { Linux } fails { Error, std.os.Errno } {
+    if r.nr != 46 || virtual_slot((r.a & 0xffffffff).to_u32()) || k.routes.datagrams.factory < 0 ||
+        (!k.sessions.is_empty() && k.init_pid != r.tid.to_i32()) || !k.restricted.is_empty() {
+        return .None
+    }
+    let pin = (Linux.pidfd(434, r.tid.to_i64(), 128) ?? -1).to_i32()
+    if pin < 0 { return .None }
+    defer close(pin)
+    let ticket = r
+    ticket.fd = -2
+    ticket.id = (r.tid.to_u64() << 32) | (pin.to_u64() + 1)
+    let fd = ticket.held_by(pin.to_i64()) ?? { return .None }
+    let protocol = socket_scalar(fd, 38) ?? 0
+    let closer = k.completions
+    defer { if protocol == 6 { release_tcp(closer, fd) } else { close(fd) } }
+    if protocol != 6 && protocol != 17 { return .None }
+    let live = platform_regs(r.tid.to_i32())?
+    for offset in [128u64, 120, 112, 104, 96] {
+        ensure(std.bytes.load_u64_le(live, offset) == std.bytes.load_u64_le(original, offset),
+            "changed IP message request")?
+    }
+    stopped_ip_message(mut k, ticket, fd, protocol)?
+}
+
+fn complete_bridge_message(mut k: Kernel, r: Request, original: [u8], mut regs: std.bytes.Bytes)
+    -> bool needs { Linux } fails { Error } {
+    let result = try { bridge_message_attempt(mut k, r, original)? } catch {
+        std.os.Errno { code } => Option<u64>.Some(0xffffffffffffffff - code.to_u64() + 1),
+        _ => ?,
+    }
+    let n = result ?? { return false }
+    regs.put_u64_le(120, 0xffffffffffffffff)
+    regs.put_u64_le(80, n)
+    true
+}
+
+test "stopped Docker IP messages require a thread pin and retain blocking stream waits" {
+    let r = Request { fd: -2, id: 0x100000005, tid: 1, nr: 46, a: 3, b: 0, c: 0 }
+    assert r.bridge_message_stop()
+    for flags in [0u64, 64, 0x4000, 0x4040] {
+        r.c = flags
+        assert bridge_message_ready(r, 17, 0) && bridge_message_ready(r, 17, 0x800)
+        assert bridge_message_ready(r, 6, 0) == ((flags & 64) != 0)
+        assert bridge_message_ready(r, 6, 0x800)
+        assert !bridge_message_ready(r, 0, 0x800)
+        assert !bridge_message_ready(r, 6, O_PATH | 0x800)
+    }
+    r.a = FUSE_FIRST.to_u64()
+    assert !r.bridge_message_stop()
+    r.a = 3
+    r.fd = 0
+    assert !r.bridge_message_stop()
+    r.fd = -2
+    r.nr = 307
+    assert !r.bridge_message_stop() && !bridge_message_ready(r, 17, 0)
+    r.nr = 46
+    r.id = 0x100000000
+    assert !r.bridge_message_stop()
+}

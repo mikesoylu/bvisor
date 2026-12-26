@@ -87,6 +87,12 @@ static void stop_continue(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "unchanged") == 0) {
+        uint64_t old = current(), bits = old ^ BIT(SIGUSR1);
+        CHECK(mask(SIG_SETMASK, &bits, NULL) == -1 && errno == EPERM);
+        CHECK(current() == old);
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "pending") == 0) {
         uint64_t pending = UINT64_MAX;
         replace(0);
@@ -95,6 +101,12 @@ int main(int argc, char **argv) {
         send_self(SIGUSR2);
         CHECK(syscall(SYS_rt_sigpending, &pending, 1) == 0 && !pending);
         CHECK(syscall(SYS_rt_sigpending, &pending, 8) == 0 && pending == BIT(SIGUSR2));
+        uint64_t selected = BIT(SIGUSR2);
+        CHECK(current() == selected);
+        siginfo_t info = {0};
+        CHECK(syscall(SYS_rt_sigtimedwait, &selected, &info, &(struct timespec){1, 0}, 8) == SIGUSR2);
+        CHECK(info.si_signo == SIGUSR2 && info.si_pid == getpid() && current() == selected);
+        CHECK(syscall(SYS_rt_sigpending, &pending, 8) == 0 && !pending);
         return 0;
     }
     struct sigaction action = {.sa_sigaction = handler, .sa_flags = SA_SIGINFO};

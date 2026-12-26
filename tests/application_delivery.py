@@ -731,10 +731,47 @@ os.write(1, b'old handler and stack preserved\n')
 
 SIGNAL_POLL = r"""
 import signal
-guest = sys.argv[1:] in (['guest'], ['notify'])
-tracked = sys.argv[1:] == ['guest']
+guest = sys.argv[1:2] in (['guest'], ['notify'])
+tracked = sys.argv[1:2] == ['guest']
 first, second = int(signal.SIGUSR1), int(signal.SIGRTMIN) + 2
 signal.pthread_sigmask(signal.SIG_BLOCK, {first, second})
+
+def unexpected(signum, frame):
+    raise AssertionError(f"blocked signal {signum} reached its handler")
+
+if sys.argv[2:]:
+    # An update that overlapped a sibling cannot become trustworthy
+    # merely because that sibling later exited.
+    mode = sys.argv[2]
+    if mode in ("settled", "overlap"):
+        hold = threading.Event()
+        sibling = threading.Thread(target=hold.wait)
+        sibling.start()
+        try:
+            if mode == "overlap":
+                signal.signal(second, unexpected)
+                tracked = False
+        finally:
+            hold.set()
+            sibling.join()
+        end = time.monotonic() + 5
+        while lib.syscall(234, os.getpid(), sibling.native_id, 0) == 0:
+            assert time.monotonic() < end
+            time.sleep(.002)
+        assert c.get_errno() == errno.ESRCH
+    if mode == "reaped":
+        old = os.fork()
+        if not old:
+            os._exit(0)
+        assert os.waitpid(old, 0) == (old, 0)
+    if mode != "overlap":
+        signal.signal(second, unexpected)
+    if mode == "reset":
+        record = (word * 4)()
+        assert call(13, second, 0, addr(record), 8) == 0
+        record[1] |= 0x80000000  # SA_RESETHAND
+        assert call(13, second, addr(record), 0, 8) == 0
+        tracked = False
 
 def selector(fd, sig):
     mask = word(1 << (sig - 1))
@@ -875,12 +912,87 @@ os.close(fd)
 """
 
 
+IMMEDIATE_MASK = r"""
+import signal
+guest = sys.argv[1:] == ["guest"]
+extra = int(signal.SIGUSR2)
+blocked = int(signal.SIGRTMAX)
+signal.pthread_sigmask(signal.SIG_BLOCK, {blocked})
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {extra})
+
+def current():
+    out = word()
+    assert call(14, 0, 0, addr(out), 8) == 0
+    return out.value
+
+def exercise():
+    old = current()
+    requested = word(old | (1 << (extra-1)) | (1 << 8) | (1 << 18))
+    short = (word * 2)()
+    later = (word * 2)(2, 0)
+    argument = (word * 3)(addr(requested), 8, addr(short))
+    events = (word * 8)()
+    ctx = setup()
+    ring = Ring(4)
+    fd = os.eventfd(1, os.EFD_NONBLOCK)
+    signal.pthread_kill(threading.get_ident(), blocked)
+    try:
+        # No sleep is required for an empty poll or a full batch.
+        assert call(333, ctx, 0, 2, addr(events), 0, addr(argument)) == 0
+        assert call(333, ctx, 1, 2, addr(events), addr(short), addr(argument)) == 0
+        call(426, ring.fd, 0, 1, 9, addr(argument), 24, error=errno.ETIME)
+        assert current() == old and blocked in signal.sigpending()
+        op = block(fd, 5, select.POLLIN)
+        assert submit(ctx, op) == 1
+        if guest:
+            # Output failure keeps the queued event. An unmet minimum
+            # with a future timeout must never park a changed mask.
+            call(333, ctx, 1, 2, 1, 0, addr(argument), error=errno.EFAULT)
+            call(333, ctx, 2, 2, addr(events), addr(later), addr(argument), error=errno.EOPNOTSUPP)
+        assert call(333, ctx, 1, 2, addr(events), addr(later), addr(argument)) == 1
+        assert events[:4] == [7, addr(op), select.POLLIN, 0]
+        assert submit(ctx, op) == 1
+        assert call(333, ctx, 2, 2, addr(events), addr(short), addr(argument)) == 1
+        assert events[:4] == [7, addr(op), select.POLLIN, 0]
+        ring.push(0, 92)
+        assert ring.submit(1) == 1
+        assert call(426, ring.fd, 0, 2, 9, addr(argument), 24) == 0
+        assert ring.pop() == (92, 0, 0)
+        if guest:
+            argument[2] = addr(later)
+            call(426, ring.fd, 0, 1, 9, addr(argument), 24, error=errno.EOPNOTSUPP)
+            call(426, ring.fd, 0, 1, 1, addr(requested), 8, error=errno.EOPNOTSUPP)
+            # Unblocking even one signal is never equivalent to a poll.
+            argument[2] = addr(short)
+            requested.value &= ~(1 << (blocked-1))
+            call(333, ctx, 0, 1, addr(events), 0, addr(argument), error=errno.EOPNOTSUPP)
+            call(426, ring.fd, 0, 1, 9, addr(argument), 24, error=errno.EOPNOTSUPP)
+        assert current() == old and blocked in signal.sigpending()
+        assert signal.sigwait({blocked}) == blocked
+    finally:
+        call(207, ctx)
+        os.close(fd)
+        ring.close()
+
+exercise()
+done = []
+def worker():
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+    exercise()
+    done.append(True)
+job = threading.Thread(target=worker)
+job.start()
+job.join()
+assert done == [True]
+"""
+
+
 EXPLICIT_MASK = r"""
 import signal
 guest = sys.argv[1:] == ['guest']
 high = int(signal.SIGRTMAX)
 first = int(signal.SIGUSR1)
-signal.pthread_sigmask(signal.SIG_BLOCK, {first, high})
+signal.pthread_sigmask(signal.SIG_BLOCK, {first, high, signal.SIGURG})
 def current():
     out = word()
     assert call(14, 0, 0, addr(out), 8) == 0
@@ -892,7 +1004,7 @@ def exercise(worker):
     assert bool(before & (1 << (first - 1))) != worker
     # SIGSTOP and SIGKILL are always excluded.
     same = word(before | (1 << 18) | (1 << 8))
-    changed = word(before ^ (1 << (first - 1)))
+    changed = word(before & ~(1 << (signal.SIGURG - 1)))
     immediate = (word * 2)()
     pair = (word * 3)(addr(same), 8, addr(immediate))
     context = setup()
@@ -973,4 +1085,100 @@ t.start()
 t.join()
 assert done == [True]
 assert current() & (1 << (first - 1))
+"""
+
+
+SIGNAL_RECORDS = r"""
+import ctypes as c, errno, mmap, os, signal, sys, threading
+lib = c.CDLL(None, use_errno=True)
+Action = c.c_uint64 * 4
+target = signal.SIGUSR2
+all_bits = 2**64 - 1
+allowed = all_bits & ~((1 << (signal.SIGKILL - 1)) | (1 << (signal.SIGSTOP - 1)))
+
+
+def change(data, old=None, number=target):
+    assert lib.syscall(13, number, data, old, 8) == 0, c.get_errno()
+
+
+def current(number=target):
+    output = Action()
+    change(None, output, number)
+    return output
+
+
+def record(flags, offset=0):
+    area = mmap.mmap(-1, mmap.PAGESIZE * 2, flags=flags | mmap.MAP_ANONYMOUS,
+                     prot=mmap.PROT_READ | mmap.PROT_WRITE)
+    contents = Action.from_buffer(area, offset)
+    contents[:] = [1, 0x10000004, 0, all_bits]
+    return contents
+
+
+private = record(mmap.MAP_PRIVATE, mmap.PAGESIZE - 16)
+expected = [1, 0x10000004, 0, allowed]
+change(private, private)
+assert private[0] == signal.SIG_DFL
+assert current()[:] == expected
+private[:] = [0, 0, 0, 0]
+assert current()[:] == expected
+
+if sys.argv[1] != "family":
+    if sys.argv[1] == "shared":
+        candidate = record(mmap.MAP_SHARED)
+        change(candidate)
+    if sys.argv[1] == "fault":
+        assert lib.syscall(13, target, c.c_void_p(1), None, 8) == -1 and c.get_errno() == errno.EFAULT
+    if sys.argv[1] == "copy":
+        assert lib.syscall(13, target, private, c.c_void_p(1), 8) == -1 and c.get_errno() == errno.EFAULT
+        expected = [0, 0, 0, 0]
+    for _ in range(int(sys.argv[2])):
+        assert current()[:] == expected
+    sys.exit(0)
+
+# An interrupted signal-handler frame may update an action itself.
+seen = []
+def caught(signum, frame):
+    seen.append(signum)
+    change(private)
+
+signal.signal(signal.SIGUSR1, caught)
+installed = current(signal.SIGUSR1)
+change(installed, number=signal.SIGUSR1)
+assert current(signal.SIGUSR1)[:] == installed[:]
+os.kill(os.getpid(), signal.SIGUSR1)
+assert seen == [signal.SIGUSR1] and current()[:] == [0, 0, 0, 0]
+# A one-shot handler resets on delivery without another setter.
+installed[1] |= 0x80000000
+change(installed, number=signal.SIGUSR1)
+os.kill(os.getpid(), signal.SIGUSR1)
+assert len(seen) == 2 and current(signal.SIGUSR1)[0] == signal.SIG_DFL
+
+private[:] = expected
+change(private)
+child = os.fork()
+if not child:
+    assert current()[:] == expected
+    change(Action())
+    assert current()[:] == [0, 0, 0, 0]
+    os._exit(0)
+assert os.waitpid(child, 0) == (child, 0)
+assert current()[:] == expected
+def update():
+    assert current()[:] == expected
+    change(Action())
+
+w = threading.Thread(target=update)
+w.start()
+w.join()
+assert current()[:] == [0, 0, 0, 0]
+
+# Ignore survives exec while flags, restorer and mask are reset.
+change(private)
+os.execl(sys.executable, sys.executable, "-ISB", "-c", '''
+import ctypes as c, signal
+after = (c.c_uint64 * 4)()
+assert c.CDLL(None).syscall(13, signal.SIGUSR2, None, after, 8) == 0
+assert after[:] == [1, 0, 0, 0], after[:]
+''')
 """

@@ -115,6 +115,28 @@ t = threading.Thread(target=edit)
 t.start()
 t.join()
 assert changed == [(0, 1, 0, 0)] and flags() == (0, 0, 0, 1)
+# The other task changed the flag of fd while sharing the table.
+# Its subsequent unshare leaves us alone in the old table. No setter
+# here should be necessary before a new F_GETFD observation is cached.
+for _ in range(16):
+    assert flags() == (0, 0, 0, 1)
+
+
+def last_setter():
+    os.set_inheritable(fd, False)
+    os.set_inheritable(high, True)
+    changed.append(flags())
+
+
+t = threading.Thread(target=last_setter)
+t.start()
+t.join()
+assert changed[-1] == (1, 0, 0, 0)
+for _ in range(16):
+    assert flags() == (1, 0, 0, 0)
+os.set_inheritable(fd, True)
+os.set_inheritable(high, False)
+assert flags() == (0, 0, 0, 1)
 # The last sibling left. Explicit unshare creates a fresh ownership
 # boundary even though Linux can reuse the one-member file table.
 assert call(272, 0x400) == 0
