@@ -55,6 +55,18 @@ with tempfile.TemporaryDirectory(dir="/tmp") as base:
     os.fchdir(alias)
     check(renamed, os.fsencode(a))
 
+    # The same descriptor table can be copied without sharing cwd.
+    # Alternate child lookups and parent lookups at the same relative name.
+    for _ in range(4):
+        child = os.fork()
+        if child == 0:
+            check(renamed, os.fsencode(a))
+            os.fchdir(second)
+            check(b, os.fsencode(b))
+            os._exit(0)
+        assert os.waitpid(child, 0) == (child, 0)
+        check(renamed, os.fsencode(a))
+
     # A sibling may update the directory without a call in the reader.
     turn = threading.Barrier(2, timeout=10)
 

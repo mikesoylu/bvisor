@@ -2,7 +2,7 @@ namespace bvisor
 
 // A CRI relay switches into the pinned pod network before dropping
 // capabilities. The supervisor and guest never enter the CNI namespace.
-fn host_sockets(fd: i32, o: Options, pod: i32, capture: i32, index: u64, credit: u64, passt: Passt) needs { Linux, std.sys.Clock } fails { Error, std.os.Errno, std.Malformed } {
+fn host_sockets(fd: i32, o: Options, pod: i32, capture: i32, index: u64, credit: u64, passt: Passt, socket_only: bool) needs { Linux, std.sys.Clock } fails { Error, std.os.Errno, std.Malformed } {
     if !o.network_proxy.is_empty() || passt.fd >= 0 { packet_worker(fd, o, capture, passt)?; return }
     let _ = Linux.prctl(1, 9, 0, 0, 0)?
     if o.netgofer != "off" { let _ = Linux.prctl(15, c"rb-netgofer".as_ptr(), 0, 0, 0)? }
@@ -22,7 +22,8 @@ fn host_sockets(fd: i32, o: Options, pod: i32, capture: i32, index: u64, credit:
         ensure(pod >= 0, "port forwarding requires a CNI network")?
         send_cni_ports(0, o.cni_ports)?
     }
-    let role: Worker = if !o.sandbox_network { .Factory } else if o.qdisc.rate != 0 { .ShapedTransport } else { .Transport }
+    let role: Worker = if !o.sandbox_network { .Factory } else if socket_only { .SocketTransport }
+        else if o.qdisc.rate != 0 { .ShapedTransport } else { .Transport }
     // System guests can reconfigure their own routing tables. Enforce
     // host exclusions at socket creation, outside their namespaces.
     let host = if o.system_guest || sandbox_udp_relay(o) { host_addresses()? } else { HostAddresses {} }
@@ -31,13 +32,14 @@ fn host_sockets(fd: i32, o: Options, pod: i32, capture: i32, index: u64, credit:
     send(0, "ready")?
     if o.sandbox_network {
         let extra = if index < 256 % o.network_queues { 1u64 } else { 0u64 }
-        transport(0, RelayPolicy { local_addresses: host.seen, bridged: o.system_guest, initial_pause: o.pause_network, loopback: o.host_loopback, delayed_ack: o.delayed_ack,
-            streams: sandbox_tcp_relay(o), loopback_aliases: o.netgofer == "proxy-loopback",
+        let policy = RelayPolicy { local_addresses: host.seen, bridged: o.system_guest, initial_pause: o.pause_network, loopback: o.host_loopback, delayed_ack: o.delayed_ack,
+            loopback_aliases: o.netgofer == "proxy-loopback",
             flow_limit: 256 / o.network_queues + extra, credit_page: credit,
             gro: o.gro, software_gso: o.software_gso,
             checksums: o.checksums,
-            dns: o.cni_dns.clone(), services: o.cni_services.clone() }, o.qdisc,
-            if capture >= 0 { 2 } else { -1 }, !o.pcap_log.is_empty())?
+            dns: o.cni_dns.clone(), services: o.cni_services.clone() }
+        if socket_only { socket_transport(0, policy)? }
+        else { transport(0, policy, o.qdisc, if capture >= 0 { 2 } else { -1 }, !o.pcap_log.is_empty())? }
         return
     }
     let packet = std.bytes.Bytes.zeroed(12)
@@ -57,7 +59,7 @@ fn host_sockets(fd: i32, o: Options, pod: i32, capture: i32, index: u64, credit:
     }
 }
 
-fn network_workers(o: Options, handle: str, mut ports: MappedPorts, capture: i32) -> Vec<Broker> needs { Linux, std.sys.Clock }
+fn network_workers(o: Options, handle: str, mut ports: MappedPorts, capture: i32, socket_only: bool) -> Vec<Broker> needs { Linux, std.sys.Clock }
     fails { std.os.Errno, Error, std.Malformed } {
     ensure(o.cni_ports.is_empty() || (o.shim_cni && ports.bindings.is_empty()), "conflicting CNI port mappings")?
     ensure(o.cni_dns.is_empty() || o.shim_cni, "private nameservers require CNI")?
@@ -72,7 +74,7 @@ fn network_workers(o: Options, handle: str, mut ports: MappedPorts, capture: i32
     // All processors use the same pinned CNI namespace. Only queue
     // zero installs published ports and donates them to the supervisor.
     for index in 0..o.network_queues {
-        workers.push(new_relay(o, pod, mut ports, capture, index, credit)?)
+        workers.push(new_relay(o, pod, mut ports, capture, index, credit, socket_only)?)
     }
     if credit != 0 { let _ = Linux.release_map(11, credit, 4096)? }
     workers
@@ -82,7 +84,7 @@ fn stop_network(workers: Vec<Broker>) needs { Linux } {
     for worker in workers { stop_broker(worker); terminate(worker.passt) }
 }
 
-priv fn new_relay(o: Options, pod: i32, mut ports: MappedPorts, capture: i32, index: u64, credit: u64)
+priv fn new_relay(o: Options, pod: i32, mut ports: MappedPorts, capture: i32, index: u64, credit: u64, socket_only: bool)
     -> Broker needs { Linux, std.sys.Clock } fails { std.os.Errno, Error, std.Malformed } {
     let sidecar = start_passt(o.passt)?
     defer close(sidecar.fd)
@@ -91,7 +93,7 @@ priv fn new_relay(o: Options, pod: i32, mut ports: MappedPorts, capture: i32, in
     errdefer close(pair.0)
     let pid = Linux.fork()?
     if pid == 0 {
-        try { host_sockets(pair.1, o, pod, capture, index, credit, sidecar)? } catch {
+        try { host_sockets(pair.1, o, pod, capture, index, credit, sidecar, socket_only)? } catch {
             Error { .. } | std.os.Errno { .. } | std.Malformed { .. } => worker_exit(1),
         }
         worker_exit(0)

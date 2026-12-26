@@ -3,6 +3,7 @@ import array
 import ctypes
 import errno
 import fcntl
+import mmap
 import os
 import select
 import socket
@@ -220,5 +221,55 @@ with udp(10) as receiver, udp(2) as sender:
     receiver.setsockopt(41, socket.IPV6_V6ONLY, 1)
     receiver.bind(("::", 0))
     sender.bind(("127.0.0.1", receiver.getsockname()[1]))
+
+# A synchronous datagram crossing a mapping boundary must honor both
+# VMAs. A failed peek preserves the datagram for the subsequent read.
+with udp(2) as receiver, udp(2) as sender, mmap.mmap(-1, 8192) as area:
+    receiver.bind(("127.0.0.1", 0))
+    sender.connect(receiver.getsockname())
+    payload = bytes(range(256)) * 19
+    sender.send(payload)
+    target = ctypes.addressof(ctypes.c_char.from_buffer(area)) + 123
+    native = ctypes.CDLL(None, use_errno=True)
+    assert native.mprotect(ctypes.c_void_p(target - 123 + 4096), 4096, mmap.PROT_READ) == 0
+    assert native.recv(receiver.fileno(), ctypes.c_void_p(target), len(payload), socket.MSG_PEEK) == -1
+    assert ctypes.get_errno() == errno.EFAULT
+    assert native.mprotect(ctypes.c_void_p(target - 123 + 4096), 4096, mmap.PROT_READ | mmap.PROT_WRITE) == 0
+    assert native.read(receiver.fileno(), ctypes.c_void_p(target), len(payload)) == len(payload)
+    assert area[123:123+len(payload)] == payload
+    assert not select.select([receiver], [], [], 0)[0]
+
+# A blocked reader's buffer can belong to a different address space.
+# Exchange empty, single-page and large records across aliases in both
+# directions. SO_RCVTIMEO bounds a missing reply on either side.
+with udp(2) as listener, udp(2) as client:
+    listener.bind(("127.0.0.1", 0))
+    client.connect(listener.getsockname())
+    for sock in (listener, client):
+        sock.setblocking(True)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, struct.pack("ll", 2, 0))
+    child = os.fork()
+    if child == 0:
+        status = 1
+        try:
+            client.close()
+            for i in range(96):
+                parts = bytearray(7), bytearray(8192)
+                n, _, flags, address = listener.recvmsg_into(parts)
+                assert not flags
+                body = bytes(parts[0] + parts[1])[:n]
+                assert body == bytes([i]) * (0, 31, 4096, 6001)[i % 4]
+                assert listener.sendto(body, address) == n
+            status = 0
+        finally:
+            os._exit(status)
+    listener.close()
+    with client.dup() as alias:
+        for i in range(96):
+            body = bytes([i]) * (0, 31, 4096, 6001)[i % 4]
+            assert client.send(body) == len(body)
+            assert alias.recv(8192, socket.MSG_PEEK) == body
+            assert client.recv(8192) == body
+    assert os.waitpid(child, 0)[1] == 0
 
 print("UDP loopback passed")

@@ -1,0 +1,117 @@
+namespace bvisor
+
+// Every peer is an endpoint, including ICMP. A frame, routing header or
+// device descriptor has no representation in this protocol. The only
+// received rights are the supervisor's private UDP channel at startup
+// and the pair of queue and completion descriptors for each TCP connect.
+fn socket_transport(control: i32, limits: RelayPolicy) needs { Linux, std.sys.Clock } fails { std.os.Errno, std.Malformed } {
+    let msg = receive_fds(control, 16)?
+    if msg.body != "endpoints" || msg.fds.len() != 1 || limits.bridged { return }
+    let relay = msg.fds[0]
+    let policy = limits.clone()
+    let data = std.bytes.Bytes.zeroed(UDP_RELAY_MAX)
+    let streams = Vec.new<RelayStream>()
+    let flows = Vec.new<Flow>()
+    let budget = IcmpBudget {}
+    let paused = policy.initial_pause
+    let poll = Vec.new<u64>()
+    send(control, "up")?
+    while true {
+        poll.clear()
+        poll.push(watch(control))
+        poll.push(watch(relay))
+        let deadline = 0xffffffffffffffffu64
+        for flow in flows {
+            poll.push(watch(flow.fd))
+            deadline = std.num.min(deadline, flow.deadline())
+        }
+        let first = poll.len()
+        for stream in streams {
+            stream.watch(mut poll)
+            deadline = std.num.min(deadline, stream.deadline())
+        }
+        let count = poll.len()
+        let timeout = if count == 2 { -1i32 } else { deadline_ms(deadline, std.sys.Clock.now(), -1) }
+        let _ = Linux.poll(mut poll, count, timeout)?
+        let now = std.sys.Clock.now()
+        let request = ready(poll[0])
+        if request {
+            let head: [u8; 1] = [0]
+            let size = Linux.recv(control, mut head, 0x62)?
+            if size == 1 {
+                if head[0] == 80 {
+                    for stream in streams { stream.drop_files() }
+                    streams.clear()
+                }
+                let empty = udp_relay_discard(relay, mut data, 1024)?
+                paused = socket_relay_change(control, mut flows, empty, head[0])? ?? { return }
+                continue
+            }
+            if size != UDP_RELAY_HEADER.to_i64() { return }
+        }
+        if !streams.is_empty() { service_streams(mut streams, poll, first, mut data, now) }
+        if request {
+            let slots = if paused { 0u64 } else { limits.flow_limit - flows.len() }
+            stream_relay_open(control, mut streams, slots, policy, now)?
+        }
+        if paused {
+            if ready(poll[1]) { let _ = udp_relay_discard(relay, mut data, 16)? }
+            continue
+        }
+        let i = flows.len()
+        while i > 0 {
+            i = i - 1
+            if !flows[i].done && ready(poll[i + 2]) {
+                udp_relay_reply(relay, mut flows[i], mut data, now, mut budget)
+            }
+            if flows[i].done || now >= flows[i].idle_limit() {
+                let old = flows.swap_remove(i) ?? { continue }
+                close(old.fd)
+            }
+        }
+        if ready(poll[1]) {
+            policy.flow_limit = limits.flow_limit - streams.len()
+            udp_relay_requests(relay, mut flows, mut data, policy, now, mut budget)?
+        }
+    }
+}
+
+// A pause retires every connection. Resume requires the supervisor's
+// two-phase drain on every channel, including packets queued while paused.
+priv fn socket_relay_change(control: i32, mut flows: Vec<Flow>, drained: bool, command: u8)
+    -> Option<bool> needs { Linux } fails { std.os.Errno } {
+    let byte: [u8; 1] = [0]
+    if Linux.recv(control, mut byte, 0x60)? != 1 || byte[0] != command { fail std.os.Errno { code: 5 } }
+    match command {
+        70 => {
+            // No packet writer or hardware offloads on this transport.
+            let _ = Linux.send(control, std.bytes.Bytes.zeroed(48), 0x4000)?
+            .None
+        },
+        80 => {
+            for f in flows { close(f.fd) }
+            flows.clear()
+            send(control, "paused")?
+            .Some(true)
+        },
+        68 | 82 => {
+            send(control, if !drained { "busy" } else if command == 68 { "ready" } else { "running" })?
+            .Some(!drained || command == 68)
+        },
+        _ => fail std.os.Errno { code: 22 },
+    }
+}
+
+test "socket-only transport cannot read or write a device or receive arbitrary rights" {
+    let filter = worker_policy(.SocketTransport)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for fd in [0u32, 1, 2] {
+        data.put_u32_le(16, fd)
+        for nr in [0u32, 1, 2, 16, 46, 47, 72, 257] {
+            data.put_u32_le(0, nr)
+            data.put_u32_le(24, 4)
+            assert evaluate(filter, data)? == (if nr == 47 && fd == 0 { ALLOW } else { EPERM })
+        }
+    }
+}

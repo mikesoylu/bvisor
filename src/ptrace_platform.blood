@@ -19,6 +19,7 @@ struct CloneTracer {
     // creation history can still establish that only PID 1 could have
     // initiated the connection. Any child or exec job ends that proof.
     only_init: bool = false
+    legacy_entry: bool = false
     indices: RingIndex = RingIndex {}
     siglog: ForkLog = ForkLog {}
     window: InitMemory = InitMemory {}
@@ -62,6 +63,136 @@ priv fn platform_set(pid: i32, mut regs: std.bytes.Bytes) needs { Linux } fails 
     let _ = Linux.trace_buf(101, 13, pid.to_i64(), 0, mut regs.slice_mut(0, REG_SIZE))?
 }
 
+// PTRACE_GET_SYSCALL_INFO returns the seccomp tag, original syscall
+// number and arguments together. A short or mismatched record cannot
+// authorize a continuation. The prefix ends with the 32-bit ret_data.
+const SYSCALL_INFO_SIZE: u64 = 84
+
+priv fn checked_seccomp_record(info: [u64], size: u64) -> bool {
+    size >= SYSCALL_INFO_SIZE && info.len() == 11 && (info[0] & 255) == 3 &&
+        (info[0] >> 32) == 0xc000003e && info[3] <= 0xffff && (info[10] & 0xffffffff) == info[3]
+}
+
+// Most file table operations only need the entry arguments. Obtain
+// the full register image lazily for emulation or a pending return.
+priv fn descriptor_stop(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, info: [u64], move frame: std.bytes.Bytes)
+    needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    let regs = frame
+    let nr = info[3].to_u32()
+    let pid = tid.to_i64()
+    if nr == 3 {
+        let slot = (info[4] & 0xffffffff).to_u32()
+        ensure((!kernel.system_guest || kernel.fuse.enabled) && !kernel.fuse.compat && !virtual_slot(slot),
+            "unexpected close trace")?
+        kernel.vfs.tables.remove_slots(tid, slot, slot)
+        observe_call(mut kernel, Request { fd: -1, id: 0, tid: tid.to_u32(), nr: 3, a: slot.to_u64(), b: 0, c: 0 }, false)
+        if !kernel.posix.notices.is_empty() {
+            let closing = kernel.posix.closing(tid, slot, slot)
+            if !closing.is_empty() {
+                if regs.is_empty() { regs = platform_regs(tid)? }
+                tracer.calls.insert(tid, PendingTranslation { original: regs, tid_output: 0, queue_closes: closing })
+                let _ = Linux.trace(101, 24, pid, 0, 0)?
+                return
+            }
+        }
+        if regs.is_empty() { kernel.vfs.fast_stops = kernel.vfs.fast_stops + 1 }
+        let _ = Linux.trace(101, 7, pid, 0, 0)?
+        return
+    }
+    if nr == 16 || nr == 72 {
+        let fd = (info[4] & 0xffffffff).to_u32()
+        let command = (info[5] & 0xffffffff).to_u32()
+        let arg = (info[6] & 0xffffffff).to_u32()
+        if slot_setter(nr, command, arg) is .Some(bit) {
+            ensure(fd < FUSE_FIRST, "unexpected descriptor flag stop")?
+            observe_call(mut kernel, Request { fd: -1, id: 0, tid: tid.to_u32(), nr,
+                a: fd.to_u64(), b: command.to_u64(), c: arg.to_u64() }, false)
+            if kernel.vfs.tables.exclusive.contains(tid) && kernel.vfs.tables.tracked(tid, fd) {
+                if kernel.vfs.tables.same_flag(tid, fd, bit) {
+                    if regs.is_empty() { regs = platform_regs(tid)? }
+                    regs.put_u64_le(120, 0xffffffffffffffff)
+                    regs.put_u64_le(80, 0)
+                    platform_set(tid, mut regs)?
+                } else {
+                    // Actual changes still reach the task's mirror.
+                    // Publish the new flag only at a successful return.
+                    kernel.vfs.tables.set_flag(tid, fd, .None)
+                    if regs.is_empty() { regs = platform_regs(tid)? }
+                    tracer.calls.insert(tid, PendingTranslation { original: regs, tid_output: 0 })
+                    let _ = Linux.trace(101, 24, pid, 0, 0)?
+                    return
+                }
+            }
+            if regs.is_empty() { kernel.vfs.fast_stops = kernel.vfs.fast_stops + 1 }
+            let _ = Linux.trace(101, 7, pid, 0, 0)?
+            return
+        }
+        ensure(nr == 72, "unexpected descriptor ioctl stop")?
+        ensure((command == 0 || command == 1030) && fd < FUSE_FIRST && arg > 0 && arg < FUSE_FIRST,
+            "unexpected descriptor search stop")?
+        observe_call(mut kernel, Request { fd: -1, id: 0, tid: tid.to_u32(), nr: 72,
+            a: fd.to_u64(), b: command.to_u64(), c: arg.to_u64() }, false)
+        let watch = kernel.vfs.tables.tracked(tid, fd)
+        if watch {
+            if regs.is_empty() { regs = platform_regs(tid)? }
+            tracer.calls.insert(tid, PendingTranslation { original: regs, tid_output: 0 })
+        } else if regs.is_empty() { kernel.vfs.fast_stops = kernel.vfs.fast_stops + 1 }
+        let _ = Linux.trace(101, if watch { 24 } else { 7 }, pid, 0, 0)?
+        return
+    }
+    if nr == 33 || nr == 292 {
+        let source = (info[4] & 0xffffffff).to_u32()
+        let target = (info[5] & 0xffffffff).to_u32()
+        let flags = (info[6] & 0xffffffff).to_u32()
+        ensure(source < FUSE_FIRST && target < FUSE_FIRST, "unexpected descriptor replacement stop")?
+        observe_call(mut kernel, Request { fd: -1, id: 0, tid: tid.to_u32(), nr,
+            a: source.to_u64(), b: target.to_u64(), c: flags.to_u64() }, false)
+        // A caller may share or unshare its table concurrently. The
+        // replacement uses the real table of the stopped task, without
+        // a second lookup by the supervisor or an interruptible reply.
+        if nr == 292 && (source == target || (flags & 0xfff7ffff) != 0) {
+            if regs.is_empty() { regs = platform_regs(tid)? }
+            regs.put_u64_le(120, 0xffffffffffffffff)
+            regs.put_u64_le(80, 0xffffffffffffffea)
+            platform_set(tid, mut regs)?
+        } else if source != target {
+            kernel.vfs.tables.remove_slots(tid, target, target)
+            let closing = if !kernel.posix.notices.is_empty() {
+                kernel.posix.closing(tid, target, target)
+            } else { Vec.new<u64>() }
+            let tracked = kernel.vfs.tables.tracked(tid, source)
+            if tracked && target <= 2 && closing.is_empty() && tracer.only_init && kernel.init_pid == tid {
+                kernel.vfs.tables.stdio = StdioReplacement { tid, source, target }
+            } else if !closing.is_empty() || tracked {
+                if regs.is_empty() { regs = platform_regs(tid)? }
+                tracer.calls.insert(tid, PendingTranslation { original: regs, tid_output: 0, queue_closes: closing })
+                let _ = Linux.trace(101, 24, pid, 0, 0)?
+                return
+            }
+        }
+        if regs.is_empty() { kernel.vfs.fast_stops = kernel.vfs.fast_stops + 1 }
+        let _ = Linux.trace(101, 7, pid, 0, 0)?
+        return
+    }
+    fail Error { message: "unexpected descriptor event" }
+}
+
+test "only complete native seccomp records with matching syscall tags can be used" {
+    let info: [u64; 11] = [0xc000003e00000003, 0, 0, 72, 6, 2, 1, 0, 0, 0, 72]
+    assert checked_seccomp_record(info, 84)
+    assert !checked_seccomp_record(info, 83)
+    info[10] = 16
+    assert !checked_seccomp_record(info, 84)
+    info[3] = 16
+    info[0] = 0xc000003e00000001
+    assert !checked_seccomp_record(info, 84)
+    info[0] = 0x4000000300000003
+    assert !checked_seccomp_record(info, 84)
+    info[0] = 0xc000003e00000003
+    info[3] = 0x100000010
+    assert !checked_seccomp_record(info, 84)
+}
+
 // Check a filtered call before deciding whether it may resume, needs
 // translation or must be skipped. The stop must match both the filter's
 // event data and the syscall number in the saved register set.
@@ -69,11 +200,35 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32)
     needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
     let pid = tid.to_i64()
     let event = [0u64]
-    let _ = Linux.trace_vec(101, 0x4201, pid, 0, mut event)?
-    let regs = platform_regs(tid)?
-    ensure(event[0] <= 0xffff && std.bytes.load_u64_le(regs, 120) == event[0] &&
-        !tracer.calls.contains(tid), "unexpected ptrace filter stop")?
+    let info: [u64; 11] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let regs = std.bytes.Bytes.new()
+    ensure(!tracer.calls.contains(tid), "overlapping ptrace filter stops")?
+    if !kernel.system_guest && !tracer.legacy_entry {
+        let size = Linux.trace_vec(101, 0x420e, pid, SYSCALL_INFO_SIZE, mut info) ?? -1
+        if size < 0 { tracer.legacy_entry = true }
+        else {
+            ensure(checked_seccomp_record(info, size.to_u64()), "unexpected ptrace syscall record")?
+            event[0] = info[3]
+        }
+    }
+    if kernel.system_guest || tracer.legacy_entry {
+        let _ = Linux.trace_vec(101, 0x4201, pid, 0, mut event)?
+        regs = platform_regs(tid)?
+        ensure(event[0] <= 0xffff && std.bytes.load_u64_le(regs, 120) == event[0], "unexpected ptrace filter stop")?
+        info[3] = event[0]
+        info[4] = std.bytes.load_u64_le(regs, 112)
+        info[5] = std.bytes.load_u64_le(regs, 104)
+        info[6] = std.bytes.load_u64_le(regs, 96)
+    }
     if kernel.vfs.tables.stdio.tid == tid { kernel.vfs.tables.verify_stdio(tid, .None) }
+    if event[0] == 3 || (!kernel.system_guest && (event[0] == 16 || event[0] == 33 || event[0] == 72 || event[0] == 292)) {
+        descriptor_stop(mut tracer, mut kernel, tid, info, move regs)?
+        return
+    }
+    if regs.is_empty() {
+        regs = platform_regs(tid)?
+        ensure(std.bytes.load_u64_le(regs, 120) == event[0], "unexpected ptrace filter stop")?
+    }
     if !kernel.system_guest && kernel.docker && docker_credential_call(event[0]) {
         let r = docker_change_request(tid, regs)
         observe_call(mut kernel, r, false)
@@ -159,77 +314,13 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32)
         let _ = Linux.trace(101, 24, pid, 0, 0)?
         return
     }
-    if !kernel.system_guest && (event[0] == 16 || event[0] == 72) {
-        let nr = event[0].to_u32()
-        let fd = std.bytes.load_u32_le(regs, 112)
-        let command = std.bytes.load_u32_le(regs, 104)
-        let arg = std.bytes.load_u32_le(regs, 96)
-        if slot_setter(nr, command, arg) is .Some(bit) {
-            ensure(fd < FUSE_FIRST, "unexpected descriptor flag stop")?
-            observe_call(mut kernel, Request { fd: -1, id: 0, tid: tid.to_u32(), nr,
-                a: fd.to_u64(), b: command.to_u64(), c: arg.to_u64() }, false)
-            if tracer.only_init && tid == kernel.init_pid && kernel.vfs.tables.tracked(tid, fd) {
-                if kernel.vfs.tables.same_flag(tid, fd, bit) {
-                    regs.put_u64_le(120, 0xffffffffffffffff)
-                    regs.put_u64_le(80, 0)
-                    platform_set(tid, mut regs)?
-                } else {
-                    // Actual changes still reach the task's mirror.
-                    // Publish the new flag only at a successful return.
-                    kernel.vfs.tables.set_flag(tid, fd, .None)
-                    tracer.calls.insert(tid, PendingTranslation { original: regs, tid_output: 0 })
-                    let _ = Linux.trace(101, 24, pid, 0, 0)?
-                    return
-                }
-            }
-            let _ = Linux.trace(101, 7, pid, 0, 0)?
-            return
-        }
-        ensure(nr == 72, "unexpected descriptor ioctl stop")?
-        ensure((command == 0 || command == 1030) && fd < FUSE_FIRST && arg > 0 && arg < FUSE_FIRST,
-            "unexpected descriptor search stop")?
-        observe_call(mut kernel, Request { fd: -1, id: 0, tid: tid.to_u32(), nr: 72,
-            a: fd.to_u64(), b: command.to_u64(), c: arg.to_u64() }, false)
-        let watch = kernel.vfs.tables.tracked(tid, fd)
-        if watch {
-            tracer.calls.insert(tid, PendingTranslation { original: regs, tid_output: 0 })
-        }
-        let _ = Linux.trace(101, if watch { 24 } else { 7 }, pid, 0, 0)?
-        return
-    }
-    if !kernel.system_guest && (event[0] == 33 || event[0] == 292) {
-        let source = std.bytes.load_u32_le(regs, 112)
-        let target = std.bytes.load_u32_le(regs, 104)
-        let flags = std.bytes.load_u32_le(regs, 96)
-        ensure(source < FUSE_FIRST && target < FUSE_FIRST, "unexpected descriptor replacement stop")?
-        observe_call(mut kernel, Request { fd: -1, id: 0, tid: tid.to_u32(), nr: event[0].to_u32(),
-            a: source.to_u64(), b: target.to_u64(), c: flags.to_u64() }, false)
-        // A caller may share or unshare its table concurrently. The
-        // replacement uses the real table of the stopped task, without
-        // a second lookup by the supervisor or an interruptible reply.
-        if event[0] == 292 && (source == target || (flags & 0xfff7ffff) != 0) {
-            regs.put_u64_le(120, 0xffffffffffffffff)
-            regs.put_u64_le(80, 0xffffffffffffffea)
-            platform_set(tid, mut regs)?
-        } else if source != target {
-            kernel.vfs.tables.remove_slots(tid, target, target)
-            let closing = if !kernel.posix.notices.is_empty() {
-                kernel.posix.closing(tid, target, target)
-            } else { Vec.new<u64>() }
-            let tracked = kernel.vfs.tables.tracked(tid, source)
-            if tracked && target <= 2 && closing.is_empty() && tracer.only_init && kernel.init_pid == tid {
-                kernel.vfs.tables.stdio = StdioReplacement { tid, source, target }
-            } else if !closing.is_empty() || tracked {
-                tracer.calls.insert(tid, PendingTranslation { original: regs, tid_output: 0, queue_closes: closing })
-                let _ = Linux.trace(101, 24, pid, 0, 0)?
-                return
-            }
-        }
-        let _ = Linux.trace(101, 7, pid, 0, 0)?
-        return
-    }
     if !kernel.system_guest && application_task_call(event[0]) {
         application_task_stop(mut tracer.identities, tracer.only_init, mut kernel, tid, event[0].to_u32(), mut regs)?
+        if (event[0] == 109 || event[0] == 112) && tracer.identities.jobs.pending.contains(tid) {
+            tracer.calls.insert(tid, PendingTranslation { original: regs, tid_output: 0 })
+            let _ = Linux.trace(101, 24, pid, 0, 0)?
+            return
+        }
         let waiting = event[0] == 128 && tid == kernel.init_pid && kernel.init_wait != 0
         if kernel.peer_init_pin >= 0 {
             let peer = observe_peer_send(kernel, tid, event[0].to_u32(), regs, tracer.only_init)
@@ -250,23 +341,6 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32)
             regs.put_u64_le(120, 0xffffffffffffffff)
             regs.put_u64_le(80, 0xffffffffffffffff)
             platform_set(tid, mut regs)?
-        }
-        let _ = Linux.trace(101, 7, pid, 0, 0)?
-        return
-    }
-    if event[0] == 3 {
-        let slot = std.bytes.load_u32_le(regs, 112)
-        ensure((!kernel.system_guest || kernel.fuse.enabled) && !kernel.fuse.compat && !virtual_slot(slot),
-            "unexpected close trace")?
-        kernel.vfs.tables.remove_slots(tid, slot, slot)
-        observe_call(mut kernel, Request { fd: -1, id: 0, tid: tid.to_u32(), nr: 3, a: slot.to_u64(), b: 0, c: 0 }, false)
-        if !kernel.posix.notices.is_empty() {
-            let closing = kernel.posix.closing(tid, slot, slot)
-            if !closing.is_empty() {
-                tracer.calls.insert(tid, PendingTranslation { original: regs, tid_output: 0, queue_closes: closing })
-                let _ = Linux.trace(101, 24, pid, 0, 0)?
-                return
-            }
         }
         let _ = Linux.trace(101, 7, pid, 0, 0)?
         return
@@ -524,6 +598,9 @@ priv fn traced_child(mut tracer: CloneTracer, mut kernel: Kernel, parent: i32, f
         tracer.identities.clear_tid.insert(pid, clone_clear_tid(regs))
         let shared = std.bytes.load_u64_le(regs, 120) == 56 && (std.bytes.load_u32_le(regs, 112) & 0x400) != 0
         kernel.vfs.masks.forget(pid)
+        if kernel.vfs.masks.enabled {
+            kernel.vfs.cwd.born(parent, pid, std.bytes.load_u64_le(regs, 120), std.bytes.load_u32_le(regs, 112))
+        }
         kernel.vfs.tables.verify_stdio(parent, .None)
         kernel.vfs.tables.born(parent, pid, shared)
     } else {
@@ -629,13 +706,18 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, sta
         if kernel.shm.managed() { let _ = kernel.shm.attaching.remove(old) }
         if !kernel.posix.notices.is_empty() { kernel.posix.expire(tid) }
         kernel.vfs.masks.forget(old)
-        if old != tid { kernel.vfs.masks.forget(tid) }
+        if old != tid {
+            kernel.vfs.masks.forget(tid)
+            kernel.vfs.cwd.leave(old)
+            kernel.vfs.cwd.leave(tid)
+        } else if kernel.vfs.cwd.owner == tid { kernel.vfs.cwd.discard() }
         if old == tid { kernel.vfs.tables.verify_stdio(tid, .None) }
-        kernel.vfs.tables.detach(old, tid)
+        kernel.vfs.tables.detach(old, tid, true)
         exec_policies(mut kernel, old, tid)?
         let inherited = tracer.grants.of_task(old)
         let issuer = tracer.indices.issuers.lookup(old) ?? 0
         let death = tracer.identities.death_signal(old)
+        let initial = tracer.identities.init_death(old)
         let origin = tracer.identities.exec_origin(old, tid)
         let group = tracer.identities.group_state(old) ?? {
             if old == tid && !tracer.active.contains(tid) { fresh_group() } else { TaskGroup {} }
@@ -644,6 +726,7 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, sta
         if old != tid { trace_forget(mut tracer, tid) }
         if !kernel.system_guest {
             tracer.identities.executed(tid, group, origin)
+            if tid == kernel.init_pid && initial is .Some(value) { tracer.identities.note_init_death(tid, value) }
         }
         if !kernel.system_guest && !kernel.docker {
             kernel.process_log.exec_death(old, tid, death)
@@ -661,6 +744,12 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, sta
         }
         let call = tracer.calls.remove(tid) ?? { fail Error { message: "unexpected syscall stop" } }
         let nr = std.bytes.load_u64_le(call.original, 120)
+        if !kernel.system_guest && (nr == 109 || nr == 112) {
+            let result = std.bytes.load_u64_le(platform_regs(tid)?, 80)
+            tracer.identities.finish_job(tid, result)
+            let _ = Linux.trace(101, 7, pid, 0, 0)?
+            return
+        }
         if call.peer.sig != 0 {
             if (nr != 424 || tracer.only_init) && std.bytes.load_u64_le(platform_regs(tid)?, 80) == 0 {
                 finish_peer_send(mut kernel, call.peer)
@@ -671,8 +760,10 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, sta
         if !kernel.system_guest && kernel.docker && docker_credential_call(nr) {
             let result = std.bytes.load_u64_le(platform_regs(tid)?, 80)
             if result < 0x8000000000000000 {
+                let prior = tracer.credentials.ids.lookup(tid)
                 ensure(docker_change_valid(mut tracer.credentials, tid, call, result), "invalid Docker credential transition")?
                 tracer.identities.credentials_changed(tid)
+                tracer.identities.init_death_ids(tid, prior, tracer.credentials.ids.lookup(tid))
             } else { tracer.credentials.forget(tid) }
             let _ = Linux.trace(101, 7, pid, 0, 0)?
             return
@@ -706,7 +797,7 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, sta
             if std.bytes.load_u64_le(regs, 80) <= 0x7fffffff {
                 kernel.posix.closed(call.queue_closes)
                 if nr == 272 || (nr == 436 && (std.bytes.load_u32_le(call.original, 96) & 2) != 0) {
-                    kernel.vfs.tables.detach(tid, tid)
+                    kernel.vfs.tables.detach(tid, tid, false)
                 } else if nr == 33 || nr == 292 || nr == 72 {
                     let source = std.bytes.load_u32_le(call.original, 112)
                     let cloexec = if nr == 292 { (std.bytes.load_u32_le(call.original, 96) >> 19) & 1 }
@@ -859,8 +950,10 @@ fn service_tracer(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Task>)
             if kernel.shm.managed() { let _ = kernel.shm.attaching.remove(tid) }
             detach_ring_memory(mut kernel.io_rings, tid)
             kernel.vfs.masks.forget(tid)
+            kernel.vfs.cwd.leave(tid)
             kernel.vfs.tables.leave(tid)
             forget_policies(mut kernel, tid)
+            if !kernel.system_guest { tracer.identities.record_exit(tid, status[0]) }
             trace_forget(mut tracer, tid)
             for t in tasks {
                 if t.runner == tid { tracer.reaped.insert(tid, status[0]); break }

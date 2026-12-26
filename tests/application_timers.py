@@ -49,13 +49,18 @@ def deleted(timer):
 
 deleted(-1)
 deleted(123456)
+for missing in (-1, 123456):
+    call(223, missing, 0, 0, 0, error=errno.EINVAL)
+    call(223, missing, 0, 1, 0, error=errno.EFAULT)
+    call(223, missing, 0, setting(1), 1, error=errno.EINVAL)
 for bad_clock in (2, 3, 8, 9):
     call(222, bad_clock, none, c.byref(c.c_int()), error=errno.EPERM)
-for clock in (0, 1, 7):
+for clock in (0, 1, 7, 11):
     timer = create(clock)
     assert state(timer) == (0, 0)
     call(225, timer)
     call(224, timer, 0, error=errno.EFAULT)
+    call(223, timer, 0, 0, 0, error=errno.EINVAL)
     call(223, timer, 0, 1, 0, error=errno.EFAULT)
     for bad in (Spec(0, ns, 0, 1), Spec(0, 0, -1, 0), Spec(0, 0, 1, -1)):
         call(223, timer, 0, bad, 0, error=errno.EINVAL)
@@ -118,6 +123,32 @@ assert 20*ns < state(parent)[0] <= 40*ns
 call(226, parent)
 deleted(parent)
 
+# One thread can create an ID while another is still deleting one.
+# Each worker owns one live timer, all sharing the same group table.
+start = threading.Barrier(3)
+finished = []
+def churn(period):
+    timer = create(1)
+    for _ in range(12):
+        start.wait(timeout=3)
+        call(223, timer, 0, setting(60*ns, period), 0)
+        left, interval = state(timer)
+        assert 40*ns < left <= 60*ns and interval == period
+        call(225, timer)
+        call(226, timer)
+        call(224, timer, Spec(), error=errno.EINVAL)
+        timer = create(1)
+    call(226, timer)
+    finished.append(period)
+
+threads = [threading.Thread(target=churn, args=(i,)) for i in (21, 22, 23)]
+for worker in threads:
+    worker.start()
+for worker in threads:
+    worker.join()
+assert sorted(finished) == [21, 22, 23]
+assert not open("/proc/self/timers").read()
+
 # An actual signal timer must deliver the kernel's SI_TIMER payload.
 sig = signal.SIGUSR1
 signal.pthread_sigmask(signal.SIG_BLOCK, [sig])
@@ -133,6 +164,60 @@ assert state(loud) == (0, 0)
 call(226, loud)
 deleted(loud)
 assert not open("/proc/self/timers").read()
+
+# Native active periodic timers preserve queued overruns and the
+# last-delivered count across repeated reads. Use the raw ABI because
+# Python's sigwaitinfo wrapper omits the timer fields.
+periodic = create(1, event)
+call(223, periodic, 0, setting(1000000, 1000000), 0)
+time.sleep(.045)
+raw = (c.c_int * 32)()
+mask = c.c_uint64(1 << (sig - 1))
+timeout = (c.c_long * 2)(3, 0)
+assert lib.syscall(128, c.byref(mask), raw, timeout, 8) == sig
+assert (raw[0], raw[2], raw[4], raw[6]) == (sig, -2, periodic, 123), raw[:]
+assert raw[5] > 0
+for _ in range(8):
+    assert lib.syscall(225, periodic) == raw[5]
+    remaining, interval = state(periodic)
+    assert remaining > 0 and interval == 1000000
+call(226, periodic)
+deleted(periodic)
+assert not open("/proc/self/timers").read()
+
+# Results can cross a page boundary. A read-only second page makes
+# the destination invalid. The timer itself must remain unchanged.
+import mmap
+protected = mmap.mmap(-1, 8192, flags=mmap.MAP_PRIVATE, prot=3)
+ptr = c.addressof(c.c_char.from_buffer(protected))
+crossing = c.c_void_p(ptr+4080)
+quiet = create(1)
+call(223, quiet, 0, setting(60*ns, 17), 0)
+call(224, quiet, crossing)
+left, interval = value(Spec.from_address(crossing.value))
+assert 40*ns < left <= 60*ns and interval == 17
+assert lib.mprotect(c.c_void_p(ptr+4096), 4096, 1) == 0
+call(224, quiet, crossing, error=errno.EFAULT)
+call(224, quiet, c.c_void_p(ptr+4100), error=errno.EFAULT)
+assert lib.mprotect(c.c_void_p(ptr+4096), 4096, 3) == 0
+call(224, quiet, crossing)
+left, interval = value(Spec.from_address(crossing.value))
+assert 40*ns < left <= 60*ns and interval == 17
+call(226, quiet)
+protected.close()
+
+# A nonzero CPU sleep waits in the caller. A real-time interval signal
+# must interrupt it and preserve the remaining CPU duration.
+events = []
+previous = signal.signal(signal.SIGALRM, lambda n, frame: events.append(n))
+rest = (c.c_long * 2)()
+signal.setitimer(signal.ITIMER_REAL, .04, .04)
+try:
+    call(230, -6, 0, (c.c_long * 2)(10, 0), rest, error=errno.EINTR)
+finally:
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    signal.signal(signal.SIGALRM, previous)
+assert events and rest[0] >= 9 and 0 <= rest[1] < 10**9, rest[:]
 """
 
 
@@ -173,4 +258,40 @@ for nr in (224, 225, 226):
     assert lib.syscall(nr, timer, spec) == -1 and c.get_errno() == errno.EACCES
 before = (c.c_long * 4)()
 assert lib.syscall(223, timer, 0, spec, before) == 0 and before[2] > 0
+"""
+
+
+RESTORED = r"""
+import ctypes as c, struct
+lib = c.CDLL(None)
+event = struct.pack("Qiii", 0, 0, 1, 0).ljust(64, b"\0")
+Spec = c.c_long * 4
+
+def arm(seconds):
+    timer = c.c_int(-1)
+    assert lib.syscall(222, 1, event, c.byref(timer)) == 0
+    assert lib.syscall(223, timer, 0, Spec(7, 19, seconds, 0), 0) == 0
+    return timer.value
+
+def check(timer, seconds):
+    spec = Spec()
+    assert lib.syscall(223, timer, 0, Spec(), spec) == 0
+    assert spec[0:2] == [7, 19] and seconds-15 <= spec[2] <= seconds, spec[:]
+    assert lib.syscall(224, timer, spec) == 0 and spec[:] == [0] * 4
+    assert lib.syscall(225, timer) == 0
+    assert lib.syscall(226, timer) == 0
+
+parent = arm(90)
+child = os.fork()
+if not child:
+    mine = arm(60)
+    assert mine == parent
+    barrier()
+    check(mine, 60)
+    check(arm(80), 80)
+    os._exit(23)
+assert os.waitpid(child, 0) == (child, 23 << 8)
+check(parent, 90)
+check(arm(100), 100)
+os.write(1, b"restored timer groups\n")
 """

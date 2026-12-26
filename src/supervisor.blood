@@ -281,7 +281,7 @@ fn handle(mut s: Supervisor, fd: i32, r: Control, fds: Vec<i32>) -> bool
             apply_limits(s.group, limits)?
             s.check_memory = limits.check_memory ?? false
             refresh_cpu(mut s.kernel)?
-            if !limits.memory.is_empty() { s.kernel.memory = group_memory(s.group) }
+            if !limits.memory.is_empty() { s.kernel.memory_limit(group_memory(s.group)) }
         },
         "checkpoint" => {
             ensure(fds.len() == 1, "missing process image descriptor")?
@@ -348,7 +348,7 @@ fn handle(mut s: Supervisor, fd: i32, r: Control, fds: Vec<i32>) -> bool
             ensure(r.args.len() == 1, "expected one memory limit")?
             s.memlock.check_update("", r.args[0])?
             apply_limits(s.group, Limits { memory: checked_memory_value(r.args[0])?, check_memory: .Some(true) })?
-            s.kernel.memory = group_memory(s.group)
+            s.kernel.memory_limit(group_memory(s.group))
         },
         "write-control" if r.path == "io.max" || r.path == "io.weight" => {
             ensure(r.args.len() == 1, "expected one IO controller value")?
@@ -368,7 +368,7 @@ fn handle(mut s: Supervisor, fd: i32, r: Control, fds: Vec<i32>) -> bool
                 write_file("${s.group}/${r.path}", value)?
             } else { write_file("${s.group}/${r.path}", r.args[0])? }
             if r.path == "cpu.max" || r.path == "cpuset.cpus" { refresh_cpu(mut s.kernel)? }
-            if r.path == "memory.max" { s.kernel.memory = group_memory(s.group) }
+            if r.path == "memory.max" { s.kernel.memory_limit(group_memory(s.group)) }
         },
         "read-control" => result.output = group_control(s.group, r.path)?,
         "subscribe" => {
@@ -704,6 +704,7 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
             } else if events != 0 {
                 let fd = s.listeners.swap_remove(i) ?? { continue }
                 forget_requests(mut s.kernel.queues, fd)
+                forget_sem_requests(mut s.kernel.sems, fd)
                 forget_posix_queues(mut s.kernel.posix, fd)
                 forget_aio(mut s.kernel.aio, fd)
                 forget_io_rings(mut s.kernel.io_rings, fd, s.kernel.completions)?
@@ -853,13 +854,14 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     if o.log_packets && !o.trace { close(o.logs.debug.fd) }
     defer stop_broker(capture)
     ensure(m.owner < 0 || o.network_queues == 1, "only the sandbox owner may configure network queues")?
-    let net = if m.owner < 0 || o.host_network { network_workers(o, c.linux.cni_handle, mut ports, capture.channel)? }
+    let udp_relay = sandbox_udp_relay(o) && sandbox.is_empty() && m.owner < 0 && resume.task.is_none() &&
+        config.hooks.prestart.is_empty() && config.hooks.createRuntime.is_empty()
+    let socket_only = udp_relay && sandbox_tcp_relay(o)
+    let net = if m.owner < 0 || o.host_network { network_workers(o, c.linux.cni_handle, mut ports, capture.channel, socket_only)? }
         else { Vec.new<Broker>() }
     defer stop_network(net)
     if o.host_network { kernel.network = net[0].channel }
     if !o.execution.ports.is_empty() { ports = bind_ports(o.execution.ports, 0, PodIPv6 {})? }
-    let udp_relay = sandbox_udp_relay(o) && sandbox.is_empty() && m.owner < 0 && resume.task.is_none() &&
-        config.hooks.prestart.is_empty() && config.hooks.createRuntime.is_empty()
     let binds = prepare_docker_binds(o, config, id)?
     errdefer close_all(binds)
     try {
@@ -885,6 +887,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     let mode = o.checksums
     if capture.channel >= 0 || o.qdisc.rate != 0 { mode.gso = false }
     if o.sandbox_network && m.owner < 0 && !o.system_guest {
+        if socket_only { kernel.routes.udp.link.nic = .Some(socket_interface(m.queues)?) }
         if udp_relay { configure_udp_nic(mut kernel.routes, net, mode)? }
         else { configure_nic("/dev/net/tun", net, mode)? }
         if o.netgofer == "proxy-loopback" { route_loopback_aliases()? }
@@ -895,9 +898,13 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
             break
         }
     }
-    let udp_channel = kernel.routes.udp.link.fd
-    defer close(udp_channel)
-    if o.netlink_route { kernel.routes.links = route_links(m.queues, m.vnet)? }
+    let udp_channels = kernel.routes.udp.link.channels.clone()
+    defer close_all(udp_channels)
+    let nic = kernel.routes.udp.link.nic
+    if o.netlink_route {
+        kernel.routes.links = route_links(m.queues, m.vnet)?
+        if nic is .Some(link) { kernel.routes.links.push(link) }
+    }
     kernel.routes.diagnostics = o.netlink_diag
     kernel.routes.uevent = o.netlink_uevent
     let host_limits = cap_host_files(o.fdlimit)?
@@ -923,7 +930,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     defer close(proxy.worker_net)
     if !o.erofs.is_empty() || !o.erofs_mounts.is_empty() { kernel.image_device = image_device(dir)? }
     filesystem(root, o, config, mut mounts, mut kernel.attrs)?
-    let next = mount_segment(root, o, config, kernel.cpu, mut mounts, mut kernel.devpts, mut binds, 0)?
+    let next = mount_segment(root, o, config, kernel.cpu, nic, mut mounts, mut kernel.devpts, mut binds, 0)?
     let staged = next < config.mounts.len()
     if !staged {
         kernel.filesystems = sync_domain(root, o, config, mounts)?
@@ -1011,6 +1018,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     let virtual_tcp = virtual_udp && o.guest_landlock < 4 && (!udp_relay || sandbox_tcp_relay(o))
     kernel.routes.udp.tcp.enabled = virtual_tcp
     kernel.routes.udp.enabled = virtual_udp
+    kernel.routes.udp.link.paused = o.pause_network
     kernel.routes.udp.compat = udp_compat
     kernel.fuse = GuestFuse { enabled: o.guest_fuse, parser: if o.system_guest { -1 } else { decoder.channel },
         factory: if o.system_guest { decoder.channel } else { -1 }, compat: fuse_compat,
@@ -1019,7 +1027,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         shared_ipc: kernel.queues.shared, file_worker: changes.channel >= 0,
         docker_queues,
         docker: o.shim_docker, system_guest: o.system_guest,
-        guest_fuse: o.guest_fuse, fuse_compat, virtual_udp, virtual_tcp, udp_compat,
+        guest_fuse: o.guest_fuse, fuse_compat, virtual_udp, virtual_tcp, udp_compat, socket_only,
         lock_memory: memlock.hard != 0,
         fixed_ids: if inline_ids { .Some((kernel.queues.uid, kernel.queues.gid)) } else { .None },
         trace_io, trace_calls, native_sockets, host_factory: kernel.network >= 0,
@@ -1064,6 +1072,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     let contexts = start_system_helper(o.system_guest, .MountContext)?
     defer stop_broker(contexts)
     kernel.shm.application = policy.application_shm()
+    if kernel.shm.application { kernel.shm.ceilings = private_shm_limits() }
     if kernel.shm.application && kernel.docker { kernel.shm.channel = ipc_helper.channel }
     let shm = start_system_helper(o.system_guest, .SharedMemory)?
     defer stop_broker(shm)
@@ -1143,6 +1152,9 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     close_all(files.route_inputs)
     files.route_inputs.clear()
     kernel.init_pid = task.pid
+    if kernel.vfs.masks.enabled && files.saved_task.is_none() {
+        let _ = kernel.vfs.cwd.private_fs.insert(task.pid)
+    }
     task.peer_signals = o.peer_signals
     // Keep ownership on the initial task. The trace loop ends before
     // that task's pidfd is closed, even when PID 1 exits first.
@@ -1152,12 +1164,13 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     // Keep these supervisor-only descriptors out of the launch stub.
     if kernel.proc && !files.saved_task.is_some() { kernel.proc_tree = build_proc_tree(kernel) ?? -1 }
     kernel.queue_root = queue_tree() ?? -2
+    if kernel.posix.tracked && kernel.queue_root >= 0 { kernel.posix.device = stat_words(kernel.queue_root)?[0] }
     if files.saved_task.is_some() { task.restore_traps = restore_traps(filter.base)? }
     while next < config.mounts.len() {
         ensure(readable(task.gate, 10000), "timed out waiting for procfs")?
         let result = recv(task.gate)?
         ensure(result == "proc", if result.is_empty() { "guest died mounting procfs" } else { result.clone() })?
-        next = mount_segment(root, o, config, kernel.cpu, mut mounts, mut kernel.devpts, mut binds, next)?
+        next = mount_segment(root, o, config, kernel.cpu, nic, mut mounts, mut kernel.devpts, mut binds, next)?
         if next == config.mounts.len() {
             kernel.filesystems = sync_domain(root, o, config, mounts)?
             restore_attributes(mut kernel.attrs, root, o.attribute_sources)?

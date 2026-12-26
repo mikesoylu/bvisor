@@ -6,6 +6,7 @@ namespace bvisor
 const MQ_DATA_MAX: u64 = 16777216
 const MQ_WAITERS: u64 = 1024
 const MQ_FOREVER: u64 = 0xffffffffffffffff
+const MQ_REAP_NS: u64 = 250000000
 
 struct PosixQueueOp {
     request: Request
@@ -13,6 +14,8 @@ struct PosixQueueOp {
     deadline: u64
     size: u64
     queued: bool = false
+    device: u64 = 0
+    inode: u64 = 0
     payload: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
@@ -22,6 +25,9 @@ struct PosixQueues {
     notices: Vec<MqNotice> = []
     serial: u64 = 0
     tracked: bool = false
+    device: u64 = 0
+    decisions: u64 = 0
+    next_reap: u64 = 0
 }
 
 @derive(Copy)
@@ -90,10 +96,16 @@ priv fn mq_attempt(q: PosixQueues, op: PosixQueueOp) -> QueueReply needs { Linux
     mq_copy(r, data.view_range(0, n), priority[0])
 }
 
+priv fn mq_expired(deadline: u64) -> bool needs { Linux } {
+    deadline != MQ_FOREVER && deadline <= (ring_clock_now(0) ?? MQ_FOREVER)
+}
+
 priv fn mq_complete(q: PosixQueues, op: PosixQueueOp) -> Option<QueueReply> needs { Linux } {
     try { .Some(mq_attempt(q, op)?) } catch {
-        std.os.Errno { code: 110 } => {
-            if op.deadline == MQ_FOREVER || op.deadline > (ring_clock_now(0) ?? MQ_FOREVER) { return .None }
+        std.os.Errno { code } if code == 110 || (code == 11 && op.queued) => {
+            // A late F_SETFL on an alias must not make an already
+            // blocked operation fail when another waiter wins a race.
+            if !mq_expired(op.deadline) { return .None }
             .Some(QueueReply { error: 110 })
         },
         std.os.Errno { code } => .Some(QueueReply { error: code.to_u32() }),
@@ -111,11 +123,10 @@ priv fn mq_handoff(mut q: PosixQueues, op: PosixQueueOp) -> bool needs { Linux }
     while i < q.waiting.len() {
         let other = q.waiting[i]
         if op.request.nr == other.request.nr { i = i + 1; continue }
-        let target = stat_words(other.fd) ?? { i = i + 1; continue }
-        if identity[0] != target[0] || identity[1] != target[1] { i = i + 1; continue }
+        if identity[0] != other.device || identity[1] != other.inode { i = i + 1; continue }
         let r = other.request
         if !r.valid() { mq_forget(mut q, i); continue }
-        if other.deadline != MQ_FOREVER && other.deadline <= (ring_clock_now(0) ?? MQ_FOREVER) {
+        if mq_expired(other.deadline) {
             r.respond(0, 110)
             mq_forget(mut q, i)
             continue
@@ -138,6 +149,38 @@ priv fn mq_handoff(mut q: PosixQueues, op: PosixQueueOp) -> bool needs { Linux }
     false
 }
 
+priv fn PosixQueueOp.identify(mut op: PosixQueueOp) needs { Linux } fails { std.os.Errno } {
+    let st = stat_words(op.fd)?
+    op.device = st[0]
+    op.inode = st[1]
+}
+
+// In a private IPC namespace the supervisor sees every producer and
+// consumer. A blocked request needs neither a speculative timed syscall
+// nor a message-sized receive buffer. The queue descriptor still drives
+// poll and epoll. Shared or donated queues keep their native atomic check.
+priv fn mq_blocked(attr: [u64], nr: u32) -> bool {
+    if nr == 242 { attr[3] >= attr[1] } else { attr[3] == 0 }
+}
+
+priv fn mq_park(mut q: PosixQueues, mut op: PosixQueueOp, attr: [u64]) -> bool needs { Linux } fails { std.os.Errno } {
+    if q.device == 0 || !mq_blocked(attr, op.request.nr) { return false }
+    op.identify()?
+    if op.device != q.device { return false }
+    q.decisions = q.decisions + 1
+    if (attr[0] & 2048) != 0 { fail std.os.Errno { code: 11 } }
+    if mq_expired(op.deadline) { fail std.os.Errno { code: 110 } }
+    true
+}
+
+priv fn PosixQueues.reclaim(mut q: PosixQueues) needs { Linux } {
+    let i = q.waiting.len()
+    while i > 0 {
+        i = i - 1
+        if q.waiting[i].request.ipc_interrupted() { mq_forget(mut q, i) }
+    }
+}
+
 fn posix_queue_call(mut q: PosixQueues, r: Request) needs { Linux } fails { std.os.Errno } {
     let sending = r.nr == 242
     if sending && (r.d & 0xffffffff) >= 32768 { fail std.os.Errno { code: 22 } }
@@ -152,10 +195,11 @@ fn posix_queue_call(mut q: PosixQueues, r: Request) needs { Linux } fails { std.
     let attr: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
     let _ = Linux.mq_info(245, fd.to_i64(), 0, mut attr)?
     let size = attr[2]
-    if size == 0 || size > MQ_DATA_MAX { fail std.os.Errno { code: 5 } }
+    if attr[1] == 0 || attr[3] > attr[1] || size == 0 || size > MQ_DATA_MAX { fail std.os.Errno { code: 5 } }
     if (sending && r.c > size) || (!sending && r.c < size) { fail std.os.Errno { code: 90 } }
     let op = PosixQueueOp { request: r, fd, deadline, size }
     if sending {
+        if r.c > MQ_DATA_MAX - q.bytes { q.reclaim() }
         if r.c > MQ_DATA_MAX - q.bytes { fail std.os.Errno { code: 11 } }
         while op.payload.len() < r.c {
             let at = op.payload.len()
@@ -163,12 +207,17 @@ fn posix_queue_call(mut q: PosixQueues, r: Request) needs { Linux } fails { std.
         }
     }
     if sending && attr[3] == 0 && !q.waiting.is_empty() && mq_handoff(mut q, op) { return }
-    if mq_complete(q, op) is .Some(reply) {
-        if !sending && reply.changed && !q.waiting.is_empty() { let _ = mq_handoff(mut q, op) }
-        r.respond(reply.value, reply.error)
-        q.deliver(reply.delivery)
-        return
+    if !mq_park(mut q, mut op, attr)? {
+        if mq_complete(q, op) is .Some(reply) {
+            if !sending && reply.changed && !q.waiting.is_empty() { let _ = mq_handoff(mut q, op) }
+            r.respond(reply.value, reply.error)
+            q.deliver(reply.delivery)
+            return
+        }
     }
+    if op.device == 0 { op.identify()? }
+    if !r.valid() { return }
+    if q.waiting.len() >= MQ_WAITERS { q.reclaim() }
     if q.waiting.len() >= MQ_WAITERS { fail std.os.Errno { code: 11 } }
     q.bytes = q.bytes + op.payload.len()
     op.queued = true
@@ -196,7 +245,11 @@ priv fn mq_forget(mut q: PosixQueues, i: u64) needs { Linux } {
     close(op.fd)
 }
 
-fn service_posix_queues(mut q: PosixQueues, fds: Vec<u64>, base: u64) needs { Linux } {
+fn service_posix_queues(mut q: PosixQueues, fds: Vec<u64>, base: u64) needs { Linux, std.sys.Clock } {
+    if q.waiting.is_empty() { return }
+    let tick = std.sys.Clock.now()
+    let sweep = tick == 0 || tick >= q.next_reap
+    if sweep { q.next_reap = tick + MQ_REAP_NS }
     let i = 0u64
     let slot = base
     let now = 0u64
@@ -204,7 +257,7 @@ fn service_posix_queues(mut q: PosixQueues, fds: Vec<u64>, base: u64) needs { Li
         let op = q.waiting[i]
         let wake = ready(fds[slot])
         slot = slot + 1
-        if !op.request.valid() { mq_forget(mut q, i); continue }
+        if !wake && sweep && op.request.ipc_interrupted() { mq_forget(mut q, i); continue }
         if op.deadline != MQ_FOREVER && now == 0 { now = ring_clock_now(0) ?? MQ_FOREVER }
         if wake {
             if mq_complete(q, op) is .Some(reply) {
@@ -248,4 +301,16 @@ test "message queue timeouts preserve the epoch and reject invalid timespecs" {
     buf.put_u64_le(0, 0xffffffffffffffff)
     buf.put_u64_le(8, 0)
     assert (try mq_deadline(buf)).is_err()
+}
+
+test "private queue readiness covers empty, partial and full queues" {
+    let attr = [0u64, 2, 128, 0]
+    for flags in [0u64, 2048] {
+        attr[0] = flags
+        for depth in 0..3 {
+            attr[3] = depth
+            assert mq_blocked(attr, 243) == (depth == 0)
+            assert mq_blocked(attr, 242) == (depth == 2)
+        }
+    }
 }

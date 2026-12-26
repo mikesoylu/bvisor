@@ -145,6 +145,89 @@ def observe_guest(samples):
                 peer.sendall(b"ok")
                 seen[name + " half-close"] = [peer.recv(1).hex(), client.recv(2, socket.MSG_WAITALL).decode()]
 
+    def exchange(name, size, *, stream, fresh=False):
+        # Use separate guest processes so the server must wake and run
+        # before the client can validate each complete response.
+        import signal
+        import struct
+        import traceback
+
+        loops = 48 if fresh else 128
+        body = b"x" * size
+        if stream:
+            request = b"GET /data HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            response = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + body
+        else:
+            request = response = body
+        kind = socket.SOCK_STREAM if stream else socket.SOCK_DGRAM
+        with socket.socket(socket.AF_INET, kind) as server:
+            server.bind(("127.0.0.1", 0))
+            address = server.getsockname()
+            if stream:
+                server.listen()
+            else:
+                # Bound both ends even when a peer exits before replying.
+                timeout = struct.pack("ll", 3, 0)
+                server.setsockopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, timeout)
+            child = os.fork()
+            if not child:
+                status = 1
+                try:
+                    signal.alarm(10 + 2 * samples)
+                    peer = None
+                    for _ in range((samples + 1) * loops):
+                        if not stream:
+                            data, source = server.recvfrom(size + 1)
+                            if data != request or server.sendto(data, source) != size:
+                                raise ValueError("bad echo request")
+                            continue
+                        if peer is None:
+                            peer, _ = server.accept()
+                        if peer.recv(len(request), socket.MSG_WAITALL) != request:
+                            raise ValueError("bad HTTP request")
+                        peer.sendall(response)
+                        if fresh:
+                            peer.close()
+                            peer = None
+                    status = 0
+                except Exception:
+                    traceback.print_exc()
+                finally:
+                    os._exit(status)
+            server.close()
+            elapsed = []
+            client = None
+            try:
+                for step in range(samples + 1):
+                    start = time.perf_counter_ns()
+                    for _ in range(loops):
+                        if client is None:
+                            client = socket.socket(socket.AF_INET, kind)
+                            client.connect(address)
+                            if not stream:
+                                client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, timeout)
+                        client.sendall(request)
+                        data = client.recv(len(response), socket.MSG_WAITALL if stream else 0)
+                        if data != response:
+                            raise ValueError(f"{name} response mismatch")
+                        if fresh:
+                            client.close()
+                            client = None
+                    if step:
+                        elapsed.append((time.perf_counter_ns() - start) / (loops * 1000))
+            finally:
+                if client is not None:
+                    client.close()
+            if os.waitpid(child, 0)[1] != 0:
+                raise ValueError(f"{name} server failed")
+            timings[name] = elapsed
+
+    if samples:
+        exchange("GET reuse 4K", 4096, stream=True)
+        exchange("GET fresh 4K", 4096, stream=True, fresh=True)
+        exchange("UDP echo 128", 128, stream=False)
+        exchange("UDP echo 4K", 4096, stream=False)
+
     for ipv, family, ip in ((4, socket.AF_INET, "127.0.0.1"), (6, socket.AF_INET6, "::1")):
         for protocol, exercise in (("UDP", udp), ("TCP", tcp)):
             name = f"{protocol} IPv{ipv}"
@@ -195,7 +278,7 @@ def main():
             print("DIFFERENCE", name, left.get(name), "vs", right.get(name))
     print(f"{len(names) - mismatches}/{len(names)} matching observations")
     if args.samples:
-        print(f"Median send and receive in μs across {args.samples} samples")
+        print(f"Median transfer or request and reply in μs across {args.samples} samples")
         print(f"{'payload':12} {'runb':>10} {'runsc':>10}")
         for name in sorted(left_times.keys() & right_times.keys()):
             print(f"{name:12} {statistics.median(left_times[name]):10.2f} {statistics.median(right_times[name]):10.2f}")

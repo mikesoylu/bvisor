@@ -1,27 +1,71 @@
 namespace bvisor
 
-// Read limits from the private IPC namespace using the native
-// shminfo64 layout. Do not resolve a guest-provided sysctl path.
-fn application_shm_limits(budget: u64) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+// An application cannot change its private IPC sysctls after namespace
+// setup. Record these ceilings separately from the mutable cgroup
+// budget so raising memory.max never exceeds the original limits.
+@derive(Copy)
+struct ShmLimits {
+    maximum: u64
+    minimum: u64
+    slots: u64
+    attaches: u64
+    pages: u64
+}
+
+fn private_shm_limits() -> Option<ShmLimits> needs { Linux } {
     let data = std.bytes.Bytes.zeroed(112)
-    let _ = Linux.shm_info(31, 0, 3, mut data.slice_mut(0, 112))?
-    data.put_u64_le(0, std.num.min(std.bytes.load_u64_le(data, 0), budget))
-    for offset in [16u64, 24] {
-        data.put_u64_le(offset, std.num.min(std.bytes.load_u64_le(data, offset), SYSTEM_SHM_MAX))
-    }
-    data.put_u64_le(32, std.num.min(std.bytes.load_u64_le(data, 32), budget / 4096))
-    data.resize(72, 0)
+    let _ = Linux.shm_info(31, 0, 3, mut data.slice_mut(0, 112)) ?? { return .None }
+    .Some(ShmLimits {
+        maximum: std.bytes.load_u64_le(data, 0), minimum: std.bytes.load_u64_le(data, 8),
+        slots: std.bytes.load_u64_le(data, 16), attaches: std.bytes.load_u64_le(data, 24),
+        pages: std.bytes.load_u64_le(data, 32),
+    })
+}
+
+fn ShmLimits.clamp(limits: ShmLimits, budget: u64) -> ShmLimits {
+    ShmLimits { maximum: std.num.min(limits.maximum, budget), minimum: limits.minimum,
+        slots: std.num.min(limits.slots, SYSTEM_SHM_MAX), attaches: std.num.min(limits.attaches, SYSTEM_SHM_MAX),
+        pages: std.num.min(limits.pages, budget / 4096) }
+}
+
+fn ShmLimits.info(limits: ShmLimits) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.zeroed(72)
+    data.put_u64_le(0, limits.maximum)
+    data.put_u64_le(8, limits.minimum)
+    data.put_u64_le(16, limits.slots)
+    data.put_u64_le(24, limits.attaches)
+    data.put_u64_le(32, limits.pages)
     data
 }
 
 fn shm_limit(k: Kernel, offset: u64) -> Option<str> needs { Linux } {
-    if k.shm.application {
-        let data = application_shm_limits(k.memory) ?? { return .None }
-        return .Some("${std.bytes.load_u64_le(data, offset)}\n")
+    let native = k.shm.ceilings ?? (private_shm_limits() ?? { return .None })
+    let limits = if k.shm.application { native.clamp(k.memory) } else { native }
+    let value = match offset { 0 => limits.maximum, 16 => limits.slots, 32 => limits.pages, _ => return .None }
+    .Some("$value\n")
+}
+
+// Existing readers keep their sealed snapshot. Invalidate only the two
+// names whose contents depend on the current memory limit.
+fn Kernel.memory_limit(mut k: Kernel, bytes: u64) needs { Linux } {
+    if k.memory == bytes { return }
+    k.memory = bytes
+    if !k.shm.application { return }
+    for name in ["/proc/sys/kernel/shmmax", "/proc/sys/kernel/shmall"] {
+        if k.static_files.remove(name) is .Some(item) { close(item.fd) }
     }
-    let data = std.bytes.Bytes.zeroed(112)
-    let _ = Linux.shm_info(31, 0, 3, mut data.slice_mut(0, 112)) ?? { return .None }
-    .Some("${std.bytes.load_u64_le(data, offset)}\n")
+}
+
+test "private SHM reports exact byte limits and whole pages across budget changes" {
+    let base = ShmLimits { maximum: 8193, minimum: 1, slots: 4096, attaches: 4096, pages: 5 }
+    let small = base.clamp(4097)
+    assert small.maximum == 4097 && small.pages == 1 && small.slots == SYSTEM_SHM_MAX
+    let large = base.clamp(65536).info()
+    assert large.len() == 72 && std.bytes.load_u64_le(large, 0) == 8193
+    assert std.bytes.load_u64_le(large, 8) == 1 && std.bytes.load_u64_le(large, 32) == 5
+    assert std.bytes.load_u64_le(large, 24) == SYSTEM_SHM_MAX
+    let zero = base.clamp(0)
+    assert zero.maximum == 0 && zero.pages == 0
 }
 
 @derive(Copy)

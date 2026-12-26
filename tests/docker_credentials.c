@@ -60,6 +60,21 @@ static void change(uid_t user, gid_t group, int keep_groups) {
     identity(0, user, 0, group);
 }
 
+static void unchanged_credentials(uid_t user, gid_t group) {
+    struct __user_cap_header_struct header = { .version = _LINUX_CAPABILITY_VERSION_3 };
+    struct __user_cap_data_struct before[2], after[2];
+    CHECK(syscall(SYS_capget, &header, before) == 0);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(syscall(SYS_setresuid, user, -1, user) == 0);
+        CHECK(syscall(SYS_setresgid, -1, group, -1) == 0);
+        CHECK(setfsuid(user) == (int)user && setfsgid(group) == (int)group);
+        CHECK(syscall(SYS_capset, &header, before) == 0);
+    }
+    CHECK(syscall(SYS_capget, &header, after) == 0);
+    CHECK(memcmp(before, after, sizeof(before)) == 0);
+    identity(user, user, group, group);
+}
+
 static void thread_ids(uid_t saved, gid_t saved_group) {
     uid_t r, e, s;
     gid_t gr, ge, gs, groups[3];
@@ -433,6 +448,53 @@ static void test_large_group_access(gid_t *groups) {
     change(0, 0, 1);
 }
 
+static void expect_caps(unsigned effective, unsigned permitted, unsigned inheritable) {
+    struct __user_cap_header_struct h = { .version = _LINUX_CAPABILITY_VERSION_3 };
+    struct __user_cap_data_struct caps[2];
+    CHECK(syscall(SYS_capget, &h, caps) == 0);
+    CHECK(caps[0].effective == effective && caps[0].permitted == permitted);
+    CHECK(caps[0].inheritable == inheritable);
+    CHECK(!caps[1].effective && !caps[1].permitted && !caps[1].inheritable);
+}
+
+static void test_cap_transitions(void) {
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        struct __user_cap_header_struct h = { .version = _LINUX_CAPABILITY_VERSION_3 };
+        struct __user_cap_data_struct caps[2];
+        CHECK(syscall(SYS_capget, &h, caps) == 0);
+        unsigned all = caps[0].permitted;
+        unsigned fs = all & ((1u << CAP_CHOWN) | (1u << CAP_DAC_OVERRIDE) |
+                             (1u << CAP_FOWNER) | (1u << CAP_FSETID));
+        CHECK(fs && (all & (1u << CAP_SETUID)));
+        expect_caps(all, all, 0);
+        CHECK(setfsuid(123) == 0 && setfsgid(456) == 0);
+        expect_caps(all & ~fs, all, 0);
+        CHECK(setfsgid(0) == 456 && setegid(456) == 0);
+        expect_caps(all & ~fs, all, 0);
+        CHECK(setfsuid(0) == 123);
+        expect_caps(all, all, 0);
+
+        // Retain a saved root ID, then recover only the filesystem bits.
+        CHECK(setresuid(123, 123, 0) == 0);
+        expect_caps(0, all, 0);
+        CHECK(setfsuid(0) == 123 && setfsuid(-1) == 0);
+        expect_caps(fs, all, 0);
+        CHECK(setfsuid(123) == 0 && seteuid(0) == 0);
+        expect_caps(all, all, 0);
+        CHECK(seteuid(123) == 0);
+        expect_caps(0, all, 0);
+        CHECK(setresuid(-1, -1, 123) == 0);
+        expect_caps(0, 0, 0);
+        CHECK(seteuid(0) == -1 && errno == EPERM);
+        expect_caps(0, 0, 0);
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+}
+
 static void test_group_and_capability_changes(void) {
     pid_t child = fork();
     CHECK(child >= 0);
@@ -536,9 +598,53 @@ static void test_timers(void) {
     CHECK(syscall(SYS_timer_gettime, timer, &old) == -1 && errno == EINVAL);
 }
 
+// WNOWAIT reports the child's real UID, including after a change in
+// Docker's mapped range. Repeated observations must leave it reapable.
+static void test_wait_uid(void) {
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        if (!getuid()) CHECK(setresuid(123, 0, 0) == 0);
+        _exit(39);
+    }
+    for (int i = 0; i < 3; ++i) {
+        siginfo_t info = {0};
+        int flags = WNOWAIT | WEXITED | (i ? WNOHANG : 0);
+        CHECK(waitid(P_PID, child, &info, flags) == 0);
+        CHECK(info.si_signo == SIGCHLD && info.si_code == CLD_EXITED && info.si_status == 39);
+        CHECK(info.si_pid == child && info.si_uid == 123);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == (39 << 8));
+}
+
+// A worker changes only its own IDs and virtual parent signal.
+static void *init_parent_worker(void *unused) {
+    (void)unused;
+    check_death_signal(0);
+    CHECK(prctl(PR_SET_PDEATHSIG, SIGUSR2, 0, 0, 0) == 0);
+    CHECK(setfsuid(0) == 0);
+    check_death_signal(SIGUSR2);
+    CHECK(setfsuid(123) == 0);
+    check_death_signal(0);
+    CHECK(setfsuid(0) == 123);
+    CHECK(prctl(PR_SET_PDEATHSIG, SIGUSR2, 0, 0, 0) == 0);
+    CHECK(setfsgid(456) == 0);
+    check_death_signal(0);
+    CHECK(setfsgid(0) == 456);
+    return NULL;
+}
+
 // A sender's real UID is visible to the recipient even when the
 // effective UID authorizes the send. Dropping all three IDs revokes it.
 static void test_signals(void) {
+    CHECK(prctl(PR_SET_PDEATHSIG, SIGUSR1, 0, 0, 0) == 0);
+    pthread_t worker;
+    CHECK(pthread_create(&worker, NULL, init_parent_worker, NULL) == 0);
+    CHECK(pthread_join(worker, NULL) == 0);
+    check_death_signal(SIGUSR1);
+    CHECK(prctl(PR_SET_PDEATHSIG, 0, 0, 0, 0) == 0);
+    check_death_signal(0);
     sigset_t mask, old;
     sigemptyset(&mask);
     sigaddset(&mask, SIGUSR1);
@@ -615,19 +721,24 @@ int main(int argc, char **argv) {
     }
     if (argc == 2) {
         identity(123, 123, 456, 456);
+        unchanged_credentials(123, 456);
         CHECK(prctl(PR_GET_SECUREBITS, 0, 0, 0, 0) == 3);
         CHECK(prctl(PR_CAPBSET_READ, CAP_SETUID, 0, 0, 0) == 0);
         test_timers();
+        test_wait_uid();
         test_queues(0);
         return 0;
     }
     identity(0, 0, 0, 0);
     CHECK(prctl(PR_GET_SECUREBITS, 0, 0, 0, 0) == 2);
+    unchanged_credentials(0, 0);
     test_timers();
+    test_wait_uid();
     test_thread_credentials();
     test_files();
     test_signals();
     test_transitions();
+    test_cap_transitions();
     test_group_and_capability_changes();
     gid_t groups[] = {789, 456, 456};
     CHECK(setgroups(3, groups) == 0);

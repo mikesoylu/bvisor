@@ -70,11 +70,29 @@ for args in [(72, low, 2, 1), (16, low, 0x5450, 0), (16, low, 0x5451, 0)]:
 assert os.dup2(copy, low) == low and flags() == (1, 0, 0, 1)
 
 
+# Fork copies a private table. Changes, range setters and repeated
+# getters in the child cannot update the parent's slot flags.
+pid = os.fork()
+if not pid:
+    assert flags() == (1, 0, 0, 1)
+    os.set_inheritable(fd, True)
+    os.set_inheritable(copy, False)
+    assert call(436, low, high, 4) == 0
+    for _ in range(20):
+        assert flags() == (0, 1, 1, 1)
+    os._exit(0)
+assert os.waitpid(pid, 0) == (pid, 0)
+for _ in range(20):
+    assert flags() == (1, 0, 0, 1)
+
+
 def edit():
     os.set_inheritable(fd, True)
     assert call(272, 0x400) == 0
     os.set_inheritable(high, True)
     os.set_inheritable(copy, False)
+    for _ in range(20):
+        assert flags() == (0, 1, 0, 0)
     changed.append(flags())
 
 
@@ -83,10 +101,16 @@ t = threading.Thread(target=edit)
 t.start()
 t.join()
 assert changed == [(0, 1, 0, 0)] and flags() == (0, 0, 0, 1)
+# The last sibling left. Explicit unshare creates a fresh ownership
+# boundary even though Linux can reuse the one-member file table.
+assert call(272, 0x400) == 0
+for _ in range(20):
+    assert flags() == (0, 0, 0, 1)
 os.execv(sys.executable, [sys.executable, "-ISB", "-c", f"""
 import os
 for slot in ({fd}, {copy}, {low}):
-    assert os.get_inheritable(slot)
+    for _ in range(20):
+        assert os.get_inheritable(slot)
 try:
     os.fstat({high})
 except OSError as e:

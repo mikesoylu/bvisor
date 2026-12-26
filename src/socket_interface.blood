@@ -1,0 +1,88 @@
+namespace bvisor
+
+// A private point-to-point adapter with the same addresses, queue
+// layout and MTU as the packet transport. The namespace contains only
+// its own loopback device. No host network device or TUN handle exists.
+fn socket_interface(queues: u32) -> RouteLink needs { Linux } fails { Error } {
+    ensure(isolated_loopback(proc_text("/proc/self/net/dev")), "unexpected private network interfaces")?
+    let v6 = proc_text("/proc/self/net/if_inet6").contains("00000000000000000000000000000001 01 ") &&
+        proc_text("/proc/sys/net/ipv6/conf/default/disable_ipv6").trim() == "0"
+    RouteLink { synthetic: true, index: 2, queues, mtu: 65535, tx_queue: 500, hardware: 65534,
+        flags: 0x10d1, local: false, ipv6: v6 }
+}
+
+priv fn interface_id(data: [u8]) -> u32 {
+    if (data[2] == 0 || data[2] == 58) && data[0..2] == b"lo" { return 1 }
+    if (data[4] == 0 || data[4] == 58) && data[0..4] == b"eth0" { return 2 }
+    0
+}
+
+// SIOCGIFNAME and SIOCGIFINDEX are the only interface ioctls in the
+// ordinary workload policy. Copy the complete amd64 ifreq once and
+// leave its unused fields untouched.
+fn interface_query(r: Request) needs { Linux } fails { std.os.Errno } {
+    let fd = r.held_file()?
+    defer close(fd)
+    if (stat_words(fd)?[3] & 0xf000) != 0xc000 { fail std.os.Errno { code: 25 } }
+    let data = r.input(r.c, 40)?
+    data.set(15, 0)
+    if (r.b & 0xffffffff) == 0x8910 {
+        let index = std.bytes.load_u32_le(data, 16)
+        if index == 1 { data.copy_from_slice(0, b"lo\0", 0, 3) }
+        else if index == 2 { data.copy_from_slice(0, b"eth0\0", 0, 5) }
+        else { fail std.os.Errno { code: 19 } }
+    } else {
+        let index = interface_id(data)
+        if index == 0 { fail std.os.Errno { code: 19 } }
+        data.put_u32_le(16, index)
+    }
+    r.respond(0, r.copy_out(r.c, data))
+}
+
+const EMPTY_LINK_ROW: str = "  eth0: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
+
+priv fn socket_snmp6() -> Option<str> needs { Linux } {
+    let layout = network_records("/proc/net/dev_snmp6/lo") ?? { return .None }
+    let result = std.bytes.Bytes.new()
+    for line in layout.lines() {
+        let split = line.split("\t")
+        if split.len() != 2 { continue }
+        result.push_str(split[0])
+        result.push_str(if split[0].trim() == "ifIndex" { "\t2\n" } else { "\t0\n" })
+    }
+    .Some(result.to_str() ?? { return .None })
+}
+
+// Extend the private namespace's route listings. Retain prohibited
+// routes and loopback entries, with no external address discovery.
+fn interface_records(link: RouteLink, path: str) -> Option<str> needs { Linux } {
+    if path == "/proc/net/dev_snmp6/eth0" {
+        if !link.ipv6 { return .None }
+        return socket_snmp6()
+    }
+    let base = network_records(path) ?? { return .None }
+    if path == "/proc/net/route" {
+        return .Some("${base}eth0\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0\neth0\t000200C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n")
+    }
+    if path == "/proc/net/igmp" { return .Some("${base}2\teth0      :     1      V3\n\t\t\t\t010000E0     1 0:00000000\t\t0\n") }
+    if !link.ipv6 { return .Some(base) }
+    match path {
+        "/proc/net/if_inet6" => .Some("${base}20010db8000000000000000000000002 02 40 00 82     eth0\n"),
+        "/proc/net/igmp6" => .Some("${base}2    eth0            ff020000000000000000000000000001     1 0000000C 0\n2    eth0            ff010000000000000000000000000001     1 00000008 0\n"),
+        "/proc/net/ipv6_route" => {
+            let prefix = "20010db8000000000000000000000000 40"
+            let local = "20010db8000000000000000000000002 80"
+            let fallback = "00000000000000000000000000000000 00"
+            let fields = "00000000000000000000000000000000 00 00000000000000000000000000000000"
+            let forward = "00000001 00000000 00000001     eth0\n"
+            .Some("$base$prefix $fields 00000100 $forward$fallback $fields 00000400 $forward$local $fields 00000000 00000001 00000000 80200001     eth0\n")
+        },
+        _ => .Some(base),
+    }
+}
+
+test "the userspace point-to-point adapter answers only private interface names" {
+    assert interface_id(b"lo\0xxx") == 1 && interface_id(b"eth0\0") == 2
+    assert interface_id(b"eth0:dns\0") == 2 && interface_id(b"lo:0\0") == 1
+    assert interface_id(b"local\0") == 0 && interface_id(b"eth00\0") == 0 && interface_id(b"eth1\0") == 0
+}

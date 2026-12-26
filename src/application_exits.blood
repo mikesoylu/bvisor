@@ -1,0 +1,132 @@
+namespace bvisor
+
+// Retain only final wait statuses reported by this sandbox's tracer.
+// A guest parent may already have reaped its child. No descriptor or
+// zombie is kept alive by this bounded history. New births retire a
+// previous use of the same host TID before the task can run.
+const RECENT_EXITS: u64 = 256
+
+fn TaskIdentities.record_exit(mut table: TaskIdentities, tid: i32, value: i32) {
+    let child = table.births.lookup(tid) ?? { return }
+    if !(child.wait_class is .Process || child.wait_class is .Alternate) { return }
+    if value < 0 || value >= 65535 || (value & 255) == 127 { return }
+    if table.exits.len() >= RECENT_EXITS {
+        let removed = table.exits.keys_view()[0]
+        let _ = table.exits.remove(removed)
+    }
+    table.exits.insert(tid, value.to_u32())
+}
+
+// Six public siginfo fields are written for waitid. A zero PID is an
+// empty poll. Neither a raw host PID nor a host wait status is public.
+@derive(Copy)
+struct WaitEvent {
+    pid: u32 = 0
+    uid: u32 = 0
+    code: u32 = 0
+    status: u32 = 0
+}
+
+priv fn child_event(value: u32, pid: u32, uid: u32) -> Option<WaitEvent> {
+    if pid == 0 || pid > 0x7fffffff || value > 65535 { return .None }
+    if (value & 255) == 0 { return .Some(WaitEvent { pid, uid, code: 1, status: value >> 8 }) }
+    let sig = value & 127
+    if value > 255 || sig == 0 || sig > 64 { return .None }
+    let code = if (value & 128) != 0 { 3u32 } else { 2u32 }
+    .Some(WaitEvent { pid, uid, code, status: sig })
+}
+
+// Field 38 is the current exit signal. Exec and adoption can change
+// its wait class. Require field 52 to agree with our tracer rather
+// than infer a successful exit from a zeroed Linux procfs field.
+priv fn final_wait_class(line: str, value: u32) -> Option<WaitClass> {
+    let from = stat_start(std.bytes.of_str(line))
+    if from >= line.len() { return .None }
+    let fields = line[from..line.len()].trim().split(" ")
+    if fields.len() < 50 || fields[0] != "Z" || fields[49] != "$value" { return .None }
+    let signal = number(fields[35]) ?? { return .None }
+    if signal > 64 { return .None }
+    if signal == 17 { .Some(WaitClass.Process) } else { .Some(WaitClass.Alternate) }
+}
+
+priv fn observing_exit(r: Request) -> bool {
+    r.nr == 247 && r.e == 0 && (r.d & 0x01000000) != 0 && exit_poll(r)
+}
+
+// Only a single-threaded, stopped parent can inspect an already
+// released zombie here. Recheck ancestry after adoption, the live
+// wait class, the precise caller's PID namespace and the pinned task.
+// For an ordinary application the supervisor shares the caller's UID
+// mapping, including the Docker range. No host IDs go in siginfo.
+// Linux retains ownership of consumption, rusage and stopped events.
+priv fn retained_exit(table: TaskIdentities, r: Request, child: i32, borrowed: i32) -> Option<WaitEvent> needs { Linux } {
+    if !observing_exit(r) { return .None }
+    let value = table.exits.lookup(child) ?? { return .None }
+    let tid = r.tid.to_i32()
+    let group = table.group_state(tid) ?? { return .None }
+    if group.users != 1 || table.births.contains(child) { return .None }
+    let fd = if borrowed >= 0 { borrowed } else { (Linux.pidfd(434, child.to_i64(), 0) ?? -1).to_i32() }
+    if fd < 0 { return .None }
+    defer { if borrowed < 0 { close(fd) } }
+    if !readable(fd, 0) { return .None }
+    let name = "/proc/$child"
+    let status = proc_numeric("$name/status")
+    if (descriptor_info(status, "PPid:") ?? "") != "$tid" ||
+        (descriptor_info(status, "Tgid:") ?? "") != "$child" ||
+        (descriptor_info(status, "TracerPid:") ?? "") != "0" ||
+        (descriptor_info(status, "Threads:") ?? "") != "1" { return .None }
+    let uid = credential_ids(status, "Uid:") ?? { return .None }
+    let kind = final_wait_class(proc_numeric("$name/stat"), value) ?? { return .None }
+    if !matches_wait(kind, r.d) { return .None }
+    let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0) ?? { return .None }
+    defer close(ns)
+    let pid = Linux.ioctl_arg(ns, 0x8004b708, child) ?? 0
+    if pid <= 0 || pid > 0x7fffffff || (host_pidfd(fd) ?? 0) != child { return .None }
+    if (r.a & 0xffffffff) == 1 && (r.b & 0xffffffff) != pid.to_u64() { return .None }
+    child_event(value, pid.to_u32(), uid[0])
+}
+
+test "terminal child wait reports distinguish normal, signaled and core exits" {
+    let normal = child_event(0xff00, 2, 345) ?? { assert false; return }
+    assert normal.code == 1 && normal.pid == 2 && normal.uid == 345 && normal.status == 255
+    let killed = child_event(9, 3, 0) ?? { assert false; return }
+    assert killed.code == 2 && killed.pid == 3 && killed.status == 9
+    let dumped = child_event(139, 8, 12) ?? { assert false; return }
+    assert dumped.code == 3 && dumped.status == 11
+    for value in [127u32, 128, 255, 257, 0x137f, 0xffff, 65536] {
+        assert child_event(value, 7, 1).is_none()
+    }
+    assert child_event(0, 0, 1).is_none()
+    let stat = "31 (x) R ) Z 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 9984\n"
+    let process = final_wait_class(stat, 9984) ?? { assert false; return }
+    let clone = final_wait_class(stat.replace("17 ", "0 "), 9984) ?? { assert false; return }
+    assert process is .Process && clone is .Alternate
+    assert final_wait_class(stat, 0).is_none()
+    assert final_wait_class("31 (x) Z 1 ", 0).is_none()
+}
+
+test "exit history never confuses workers, reused TIDs and exec leaders" {
+    let table = TaskIdentities {}
+    table.new_group(301, fresh_group())
+    table.born(301, 302, .Worker)
+    table.record_exit(302, 0)
+    table.forget(302)
+    assert table.exits.is_empty()
+    table.born(301, 303, .Process)
+    table.record_exit(303, 256)
+    table.forget(303)
+    assert table.exits.lookup(303) == .Some(256)
+    table.born(301, 303, .Alternate)
+    assert !table.exits.contains(303)
+    table.record_exit(303, 9)
+    table.forget(303)
+    table.new_group(303, fresh_group())
+    assert table.exits.is_empty()
+    for i in 0..(RECENT_EXITS + 7) {
+        let tid = i.to_i32() + 400
+        table.born(301, tid, .Process)
+        table.record_exit(tid, 0)
+        table.forget(tid)
+    }
+    assert table.exits.len() == RECENT_EXITS
+}

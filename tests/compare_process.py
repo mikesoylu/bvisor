@@ -61,8 +61,8 @@ def observe_guest():
     seen["wait empty"] = siginfo(sig, me)
     seen["subreaper set"] = call(157, 36, 1, 0, 0, 0)
     seen["subreaper get"] = get_control(37)
-    # runb protects the launcher with SIGKILL. Compare that deliberate
-    # policy difference separately from a guest descendant below.
+    # The initial task has a virtual setting under traced backends.
+    # A guest descendant can also receive the selected signal.
     seen["initial parent death set"] = call(157, 1, sig, 0, 0, 0)
     seen["initial parent death get"] = get_control(2)
 
@@ -169,6 +169,17 @@ def observe_guest():
             old[0], old[1], bool(old[2] or old[3])]
         seen["silent timer delete"] = call(226, timer)
         seen["silent timer retired"] = [call(224, timer, old), call(225, timer), call(226, timer)]
+
+    # Compare result codes for encoded CPU clocks. A zero duration
+    # keeps the sleeps independent of scheduling and elapsed time.
+    stamp = (c.c_long * 2)()
+    for target, label in ((0, "self"), (me, "leader"), (0xffffff, "absent")):
+        for counter, kind in ((2, "process"), (6, "thread")):
+            clock = (~target << 3) | counter
+            name = f"{label} {kind} CPU clock"
+            seen[name + " read"] = call(228, clock, stamp)
+            seen[name + " resolution"] = call(229, clock, stamp)
+            seen[name + " sleep"] = call(230, clock, 0, (c.c_long * 2)(), 0)
     print(json.dumps(seen, sort_keys=True))
 
 

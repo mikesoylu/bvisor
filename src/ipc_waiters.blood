@@ -6,6 +6,52 @@ namespace bvisor
 // even when the interrupted request belongs to an otherwise idle object.
 const IPC_WAITERS: u64 = 1024
 
+// Notifications can be interrupted by a signal without another event
+// on the listener. Only ENOENT proves the caller is no longer waiting.
+// A different ioctl error must not silently discard a live operation.
+fn Request.ipc_interrupted(r: Request) -> bool needs { Linux } {
+    if r.fd < 0 { return true }
+    let expected: [u64; 1] = [r.id]
+    try {
+        let _ = Linux.ioctl_in(r.fd, 0x40082102, expected)?
+        false
+    } catch {
+        std.os.Errno { code } => code == 2,
+    }
+}
+
+priv fn Request.discard_ipc(r: Request, listener: Option<i32>) -> bool needs { Linux } {
+    if listener is .Some(fd) { return r.fd == fd }
+    r.ipc_interrupted()
+}
+
+priv fn MsgQueue.discard_waiters(mut q: MsgQueue, listener: Option<i32>) -> u64 needs { Linux } {
+    let count = q.waiting.len()
+    for _ in 0..count {
+        let op = q.waiting.pop() ?? { break }
+        if !op.request.discard_ipc(listener) { q.waiting.push(move op) }
+    }
+    count - q.waiting.len()
+}
+
+priv fn SemSet.discard_waiters(mut s: SemSet, listener: Option<i32>) -> u64 needs { Linux } {
+    let count = s.pending.len()
+    s.next_deadline = 0
+    for _ in 0..count {
+        let batch = s.pending.pop() ?? { break }
+        if !batch.request.discard_ipc(listener) { s.park(move batch) }
+    }
+    count - s.pending.len()
+}
+
+fn forget_requests(mut domain: QueueDomain, fd: i32) needs { Linux } {
+    for q in mut domain.queues { let _ = q.discard_waiters(.Some(fd)) }
+}
+
+fn forget_sem_requests(mut domain: SemDomain, fd: i32) needs { Linux } {
+    for s in mut domain.sets { let _ = s.discard_waiters(.Some(fd)) }
+}
+
 priv fn QueueDomain.waiters(d: QueueDomain) -> u64 {
     let total = 0u64
     for q in d.queues { total = total + q.waiting.len() }
@@ -16,13 +62,7 @@ fn QueueDomain.may_wait(mut d: QueueDomain) -> bool needs { Linux } {
     let total = d.waiters()
     if total < IPC_WAITERS { return true }
     for q in mut d.queues {
-        let stale = Vec.new<u64>()
-        for key in q.waiting.keys_view() {
-            if q.waiting.get_view(key) is .Some(op) && !op.request.valid() { stale.push(key) }
-        }
-        // Preserve the FIFO order of live senders and receivers.
-        for key in stale { let _ = q.waiting.shift_remove(key) }
-        total = total - stale.len()
+        total = total - q.discard_waiters(.None)
         if total < IPC_WAITERS { return true }
     }
     false
@@ -38,12 +78,7 @@ fn SemDomain.may_wait(mut d: SemDomain) -> bool needs { Linux } {
     let total = d.waiters()
     if total < IPC_WAITERS { return true }
     for s in mut d.sets {
-        let stale = Vec.new<u64>()
-        for key in s.pending.keys_view() {
-            if s.pending.get_view(key) is .Some(batch) && !batch.request.valid() { stale.push(key) }
-        }
-        for key in stale { let _ = s.pending.shift_remove(key) }
-        total = total - stale.len()
+        total = total - s.discard_waiters(.None)
         if total < IPC_WAITERS { return true }
     }
     false
@@ -57,9 +92,9 @@ test "SysV wait budgets aggregate across objects and reclaim interrupted request
         for slot in 0..2 {
             let q = MsgQueue { id: slot, key: 0, mode: 384, changed: 0 }
             let s = SemSet { id: slot, key: 0, mode: 384, changed: 0 }
-            for i in 0..(IPC_WAITERS / 2) {
-                q.waiting.insert(i, Delivery { request: canceled })
-                s.pending.insert(i, SemBatch { request: canceled, guest: 1, host: 2 })
+            for _ in 0..(IPC_WAITERS / 2) {
+                q.waiting.push(Delivery { request: canceled })
+                s.park(SemBatch { request: canceled, guest: 1, host: 2 })
             }
             messages.queues.push(q)
             sems.sets.push(s)
@@ -72,5 +107,39 @@ test "SysV wait budgets aggregate across objects and reclaim interrupted request
         assert messages.may_wait() && sems.may_wait()
         assert messages.queues[0].waiting.is_empty() && sems.sets[0].pending.is_empty()
         assert messages.waiters() == IPC_WAITERS / 2 && sems.waiters() == IPC_WAITERS / 2
+    }
+}
+
+test "closing an IPC listener keeps other waiters in FIFO order and updates the deadline" {
+    provide { Linux, std.sys.Clock.Fixed } {
+        let d = SemDomain {}
+        let messages = QueueDomain {}
+        let s = SemSet { id: 1, key: 0, mode: 384, changed: 0 }
+        let q = MsgQueue { id: 1, key: 0, mode: 384, changed: 0 }
+        let now = std.sys.Clock.now()
+        for i in 0..7 {
+            let fd = -1 - (i % 2).to_i32()
+            let r = Request { fd, id: i, tid: 1, nr: 65, a: 0, b: 0, c: 0 }
+            let deadline = if i == 3 { now + 1000000 } else if i == 4 { now + 20000000 } else { 0u64 }
+            s.park(SemBatch { request: r, host: 2, guest: 1, deadline })
+            q.waiting.push(Delivery { request: r })
+        }
+        d.sets.push(s)
+        messages.queues.push(q)
+        let poll = Vec.new<u64>()
+        assert wait_sem(d, mut poll, 50) == 1
+        // An unrelated poll (even for interrupted requests) never
+        // reevaluates an unchanged set before the next deadline.
+        service_sem(mut d, poll, 0)
+        assert d.waiters() == 7
+        forget_sem_requests(mut d, -2)
+        forget_requests(mut messages, -2)
+        assert wait_sem(d, mut poll, 50) == 20
+        assert d.waiters() == 4 && messages.waiters() == 4
+        for i in 0..4 {
+            let batch = d.sets[0].pending.pop() ?? { fail Error { message: "missing semaphore waiter" } }
+            let op = messages.queues[0].waiting.pop() ?? { fail Error { message: "missing queue waiter" } }
+            assert batch.request.id == i * 2 && op.request.id == i * 2
+        }
     }
 }

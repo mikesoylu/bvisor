@@ -1,0 +1,158 @@
+namespace bvisor
+
+// Datagram ICMP has a private identifier space. It does not share
+// privilege checks or ports with TCP/UDP. Match the current group list
+// against the configured range at open time, even after a UID transition.
+priv fn echo_permission(status: str, lower: u32, upper: u32) -> bool fails { std.os.Errno } {
+    if lower > upper { return false }
+    let fields = descriptor_info(status, "Gid:") ?? { fail std.os.Errno { code: 13 } }
+    let ids = fields.split("\t")
+    if ids.len() != 4 { fail std.os.Errno { code: 13 } }
+    let effective = std.num.parse_u64(ids[1]) ?? { fail std.os.Errno { code: 13 } }
+    if effective >= lower.to_u64() && effective <= upper.to_u64() { return true }
+    let groups = credential_groups(status)?
+    for i in 0..groups.len()/4 {
+        let gid = std.bytes.load_u32_le(groups, i*4)
+        if gid >= lower && gid <= upper { return true }
+    }
+    false
+}
+
+fn allow_echo(r: Request) needs { Linux } fails { std.os.Errno } {
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let raw = proc_text("/proc/sys/net/ipv4/ping_group_range")
+    let range = control_pair(raw.trim(), 0, 4294967294) ?? { fail std.os.Errno { code: 13 } }
+    if !echo_permission(guest_credential_status(r.tid), range.0.to_u32(), range.1.to_u32())? {
+        fail std.os.Errno { code: 13 }
+    }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+}
+
+fn UdpDomain.echo_bind(mut d: UdpDomain, index: u64, address: UdpAddress, mode: IpBind) fails { std.os.Errno } {
+    let addr = address
+    if !addr.wild() && !addr.loopback() && !(!d.link.channels.is_empty() && addr.on_link()) { fail std.os.Errno { code: 99 } }
+    if (d.endpoints[index].family == 2) != addr.ipv4() { fail std.os.Errno { code: 22 } }
+    if addr.port == 0 {
+        if d.echo_id == 0 { d.echo_id = d.endpoints[index].cookie % 65535 }
+        for _ in 0..(d.endpoints.len()+1) {
+            d.echo_id = d.echo_id % 65535 + 1
+            let used = for ep in d.endpoints {
+                if ep.echo && ep.local.port.to_u64() == d.echo_id { break true }
+            } else { false }
+            if !used { addr.port = d.echo_id.to_u16(); break }
+        }
+        if addr.port == 0 { fail std.os.Errno { code: 99 } }
+    } else {
+        for ep in d.endpoints {
+            if ep.echo && ep.local.port == addr.port && (!ep.reuse || !d.endpoints[index].reuse) {
+                fail std.os.Errno { code: 98 }
+            }
+        }
+    }
+    d.echo_order = d.echo_order + 1
+    d.endpoints[index].echo_order = d.echo_order
+    d.endpoints[index].bound_address(addr, mode)
+}
+
+priv fn echo_destination(a: UdpAddress) -> bool {
+    if a.ipv4() { a.low == (UDP_MAPPED | 0xc0000201) }
+    else { a.high == LINK_PREFIX && a.low == 1 }
+}
+
+priv fn echo_initial(src: UdpAddress, dst: UdpAddress, n: u64) -> u32 {
+    if src.ipv4() { return 0 }
+    let ip = std.bytes.Bytes.zeroed(40)
+    ip.put_u64_be(0, src.high)
+    ip.put_u64_be(8, src.low)
+    ip.put_u64_be(16, dst.high)
+    ip.put_u64_be(24, dst.low)
+    ip.put_u32_be(32, n.to_u32())
+    ip.set(39, 58)
+    65535 - internet_checksum(ip, 0).to_u32()
+}
+
+// Keep both directions inside the private network. In particular, an
+// ICMP request can never open an upstream socket or contact a host
+// loopback service. Only the assigned addresses and gateway can answer.
+fn UdpDomain.echo_packet(mut d: UdpDomain, src: UdpAddress, dst: UdpAddress, move body: std.bytes.Bytes)
+    needs { Linux } fails { std.os.Errno } {
+    let v4 = src.ipv4()
+    if v4 != dst.ipv4() { fail std.os.Errno { code: 22 } }
+    if body.len() < 8 || body.byte(0) != (if v4 { 8u8 } else { 128u8 }) || body.byte(1) != 0 {
+        fail std.os.Errno { code: 22 }
+    }
+    if !d.link.allowed(dst) { fail std.os.Errno { code: 13 } }
+    let bytes = body.len() + (if v4 { 20u64 } else { 40u64 })
+    if dst.outbound() {
+        if !src.on_link() { fail std.os.Errno { code: 101 } }
+        d.link.tx_packets = d.link.tx_packets + 1
+        d.link.tx_bytes = d.link.tx_bytes + bytes
+        if !echo_destination(dst) || d.link.paused || !d.link.active() { return }
+        d.link.rx_packets = d.link.rx_packets + 1
+        d.link.rx_bytes = d.link.rx_bytes + bytes
+    } else {
+        if !dst.loopback() && !dst.on_link() { return }
+        d.packets = d.packets + 2
+        d.bytes = d.bytes + bytes*2
+    }
+    let sender = dst
+    sender.port = 0
+    let index = d.endpoints.len()
+    let order = 0u64
+    for i in 0..d.endpoints.len() {
+        let ep = d.endpoints[i]
+        if !ep.echo || ep.local.port != src.port || ep.echo_order <= order || (ep.family == 2) != v4 { continue }
+        if !ep.local.wild() && !ep.local.same_ip(src) { continue }
+        if ep.connected && !ep.peer.same_ip(sender) { continue }
+        index = i
+        order = ep.echo_order
+    }
+    if index == d.endpoints.len() { return }
+    body.set(0, if v4 { 0u8 } else { 129u8 })
+    body.put_u16_be(2, 0)
+    body.put_u16_be(4, src.port)
+    let checksum = internet_checksum(body, echo_initial(sender, src, body.len()))
+    body.put_u16_be(2, checksum)
+    let packet = UdpPacket { src: sender, dst: src, payload: body, hops: d.default_ttl.to_u8(), class: 0 }
+    d.endpoints[index].enqueue(move packet, false)
+}
+
+test "echo permissions follow effective and supplementary groups only" {
+    let status = "\nGid:\t10\t11\t12\t13\nGroups:\t12 14 15\nNStgid:\t1\n"
+    assert echo_permission(status, 11, 11)? && echo_permission(status, 14, 15)?
+    assert !echo_permission(status, 10, 10)? && !echo_permission(status, 13, 13)?
+    assert !echo_permission(status, 2, 1)?
+}
+
+test "echo IDs and packets cannot alias UDP or leave a paused private network" {
+    provide { Linux } {
+        let d = UdpDomain { enabled: true }
+        let src = udp_link_address(true, 19)
+        let gateway = UdpAddress { low: UDP_MAPPED | 0xc0000201 }
+        let ep = UdpEndpoint { cookie: 1, writer: -1, family: 2, local: src, inode: 1, uid: 0, notified: true }
+        d.endpoints.push(ep.clone())
+        ep.cookie = 2
+        ep.echo = true
+        ep.local = udp_any(2)
+        d.endpoints.push(ep)
+        d.link.channels = [9]
+        d.link.paused = true
+        d.echo_bind(1, src, .Explicit)?
+        let request = std.bytes.Bytes.zeroed(9)
+        request.set(0, 8)
+        request.set(8, 97)
+        d.echo_packet(src, gateway, request.clone())?
+        assert d.endpoints[1].queue.is_empty()
+        d.link.paused = false
+        d.echo_packet(src, UdpAddress { low: UDP_MAPPED | 0xc0000204 }, request.clone())?
+        assert d.endpoints[1].queue.is_empty()
+        d.echo_packet(src, gateway, request.clone())?
+        assert d.endpoints[0].queue.is_empty()
+        assert d.endpoints[1].queue.prepare()
+        let packet = d.endpoints[1].queue.ready[0]
+        assert packet.payload.byte(0) == 0 && std.bytes.load_u16_be(packet.payload, 4) == 19
+        assert internet_checksum(packet.payload, 0) == 0 && packet.src.port == 0
+        request.set(0, 0)
+        assert (try d.echo_packet(src, gateway, request)).is_err()
+    }
+}

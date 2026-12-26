@@ -1,14 +1,26 @@
 namespace bvisor
 
 struct UdpLink {
-    fd: i32 = -1
+    channels: Vec<i32> = []
+    nic: Option<RouteLink> = .None
     failed: bool = false
+    paused: bool = false
     reserved: Set<str> = Set.new<str>()
     buf: std.bytes.Bytes = std.bytes.Bytes.new()
     tx_packets: u64 = 0
     tx_bytes: u64 = 0
     rx_packets: u64 = 0
     rx_bytes: u64 = 0
+}
+
+// The description cookie survives dup, fork, disconnect and rebinding.
+// Pin every message for the same socket, including its final release,
+// to one worker so responses cannot migrate between private flow tables.
+fn transport_channel(channels: Vec<i32>, cookie: u64) -> i32 {
+    if channels.is_empty() { return -1 }
+    if channels.len() == 1 { return channels[0] }
+    let key = cookie ^ (cookie >> 7) ^ (cookie >> 17)
+    channels[key % channels.len()]
 }
 
 fn UdpAddress.on_link(a: UdpAddress) -> bool {
@@ -29,21 +41,21 @@ fn UdpAddress.outbound(a: UdpAddress) -> bool {
 // excluded from the private datagram channel, including mapped IPv4.
 fn UdpLink.allowed(link: UdpLink, dst: UdpAddress) -> bool {
     if !dst.outbound() { return true }
-    if link.fd < 0 || dst.prohibited() { return false }
+    if link.channels.is_empty() || dst.prohibited() { return false }
     if link.reserved.is_empty() { return true }
     let key = if dst.ipv4() { "${dst.low & 0xffffffff}" } else { "${dst.high}:${dst.low}" }
     !link.reserved.contains(key)
 }
 
 fn UdpLink.send_packet(mut link: UdpLink, cookie: u64, packet: UdpPacket) needs { Linux } fails { std.os.Errno } {
-    if link.failed || link.fd < 0 { fail std.os.Errno { code: 100 } }
+    if link.failed || link.channels.is_empty() { fail std.os.Errno { code: 100 } }
     if !link.allowed(packet.dst) { fail std.os.Errno { code: 13 } }
     // An explicitly selected loopback source cannot become the
     // non-loopback source installed by the external worker.
     if !packet.src.on_link() { fail std.os.Errno { code: 101 } }
     let msg = UdpEnvelope { cookie, local: packet.src.port, remote: packet.dst }
     let data = msg.encode(packet.payload)
-    let n = try { Linux.send(link.fd, data, 0x4040)? } catch {
+    let n = try { Linux.send(transport_channel(link.channels, cookie), data, 0x4040)? } catch {
         std.os.Errno { code: 11 } => return,
         _ => ?,
     }
@@ -53,25 +65,26 @@ fn UdpLink.send_packet(mut link: UdpLink, cookie: u64, packet: UdpPacket) needs 
 }
 
 fn UdpLink.release(link: UdpLink, cookie: u64) needs { Linux } {
-    if link.fd < 0 || link.failed { return }
+    if link.channels.is_empty() || link.failed { return }
     let data = std.bytes.Bytes.new()
     data.push_u64_le(cookie)
-    let _ = Linux.send(link.fd, data, 0x4040) ?? -1
+    let _ = Linux.send(transport_channel(link.channels, cookie), data, 0x4040) ?? -1
 }
 
-fn UdpLink.active(link: UdpLink) -> bool { link.fd >= 0 && !link.failed }
+fn UdpLink.active(link: UdpLink) -> bool { !link.channels.is_empty() && !link.failed }
 
 // Keep transport workers out of the guest file table. The supervisor
 // receives only fixed-size metadata and a complete datagram, never rights.
-fn UdpDomain.receive_link(mut d: UdpDomain) needs { Linux } {
+fn UdpDomain.receive_link(mut d: UdpDomain, fd: i32) needs { Linux } {
     for _ in 0..8 {
-        let n = try { Linux.recv(d.link.fd, mut d.link.buf.slice_mut(0, UDP_RELAY_MAX), 0x60)?.to_u64() } catch {
+        let n = try { Linux.recv(fd, mut d.link.buf.slice_mut(0, UDP_RELAY_MAX), 0x60)?.to_u64() } catch {
             std.os.Errno { code: 11 } | std.os.Errno { code: 4 } => return,
             std.os.Errno { .. } => { d.link.failed = true; return },
         }
         if n == 0 { d.link.failed = true; return }
         if n > UDP_RELAY_MAX { continue }
         let msg = udp_envelope(d.link.buf.view_range(0, n)) ?? { continue }
+        if transport_channel(d.link.channels, msg.cookie) != fd { continue }
         let i = d.index(msg.cookie) ?? { continue }
         let local = udp_link_address(msg.remote.ipv4(), msg.local)
         if !d.endpoints[i].matches(msg.remote, local) || !d.link.allowed(msg.remote) { continue }
@@ -92,20 +105,45 @@ fn UdpDomain.receive_link(mut d: UdpDomain) needs { Linux } {
 
 fn configure_udp_nic(mut d: RouteDomain, net: Vec<Broker>, mode: LinkChecksums)
     needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
-    ensure(net.len() == 1, "expected one private datagram link")?
-    let pair = socket_pair()?
-    errdefer close(pair.0)
-    defer close(pair.1)
-    let _ = d.hidden.insert(stat_words(pair.0)?[1])
-    let _ = d.hidden.insert(stat_words(pair.1)?[1])
-    configure_link("/dev/net/tun", net, mode, pair.1)?
-    d.udp.tcp.relay = net[0].channel
-    d.udp.link.fd = pair.0
+    ensure(!net.is_empty() && net.len() <= 8, "invalid datagram link count")?
+    let workers = Vec.new<i32>()
+    defer close_all(workers)
+    let supervisor = Vec.new<i32>()
+    errdefer close_all(supervisor)
+    for peer in net {
+        let pair = socket_pair()?
+        supervisor.push(pair.0)
+        workers.push(pair.1)
+        let _ = d.hidden.insert(stat_words(pair.0)?[1])
+        let _ = d.hidden.insert(stat_words(pair.1)?[1])
+        d.udp.tcp.channels.push(peer.channel)
+    }
+    if d.udp.link.nic.is_some() {
+        for i in 0..net.len() {
+            let ch = net[i].channel
+            send_fds(ch, "endpoints", [workers[i]])?
+            ensure(readable(ch, 5000) && recv(ch)? == "up", "socket transport failed to start")?
+        }
+    } else { configure_link("/dev/net/tun", net, mode, workers)? }
+    d.udp.link.channels = supervisor
     d.udp.link.buf = std.bytes.Bytes.zeroed(UDP_RELAY_MAX)
 }
 
+test "flow ownership is stable across parallel transport channels" {
+    let channels: Vec<i32> = [4, 8, 12, 16]
+    let seen = Set.new<i32>()
+    for i in 0..256 {
+        let owner = transport_channel(channels, i)
+        assert channels.contains(owner)
+        let _ = seen.insert(owner)
+    }
+    assert seen.len() == channels.len()
+    assert transport_channel([], 1) == -1
+    assert transport_channel([8], 45) == 8
+}
+
 test "virtual datagram routes exclude launcher addresses and metadata" {
-    let link = UdpLink { fd: 4 }
+    let link = UdpLink { channels: [4] }
     let dest = UdpAddress { low: UDP_MAPPED | 0x08080808, port: 53 }
     let _ = link.reserved.insert("134744072")
     assert !link.allowed(dest)

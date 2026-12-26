@@ -18,9 +18,12 @@ struct TaskBirth {
     wait_class: WaitClass = .Unknown
     executed: bool = false
     parent_signal: Option<u32> = .None
+    init_parent_signal: Option<u32> = .None
 }
 
 struct TaskIdentities {
+    jobs: JobChanges = JobChanges {}
+    exits: Map<i32, u32> = Map.new<i32, u32>()
     timers: TaskTimers = TaskTimers {}
     actions: TaskActions = TaskActions {}
     members: Map<i32, TaskNumbers> = Map.new<i32, TaskNumbers>()
@@ -31,6 +34,7 @@ struct TaskIdentities {
 }
 
 fn TaskIdentities.forget(mut table: TaskIdentities, tid: i32) {
+    if !table.jobs.pending.is_empty() { let _ = table.jobs.pending.remove(tid) }
     table.actions.leave(tid)
     let _ = table.members.remove(tid)
     table.leave_group(tid)
@@ -66,7 +70,7 @@ fn TaskIdentities.credentials_changed(mut table: TaskIdentities, tid: i32) {
 }
 
 fn application_task_calls() -> Vec<u32> {
-    [3, 13, 14, 36, 39, 61, 62, 95, 97, 100, 109, 110, 111, 112, 121, 124, 127, 128, 129, 143, 146, 147, 148, 157, 158, 160, 186, 200, 203, 204, 224, 225, 226, 228, 229, 234, 247, 252, 272, 274, 282, 289, 297, 302, 310, 311, 424, 434, 436]
+    [3, 13, 14, 36, 39, 61, 62, 95, 97, 100, 109, 110, 111, 112, 121, 124, 127, 128, 129, 143, 146, 147, 148, 157, 158, 160, 186, 200, 203, 204, 224, 225, 226, 228, 229, 230, 234, 247, 252, 272, 274, 282, 289, 297, 302, 310, 311, 424, 434, 436]
 }
 
 fn application_task_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
@@ -76,6 +80,14 @@ fn application_task_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
         if nr == 3 || nr == 95 || nr == 272 || nr == 436 { continue }
         if nr == 13 { continue } // handled by application_registration_filter
         if nr == 14 && config.peer_signals { continue }
+        if nr == 121 || nr == 124 {
+            let block = std.bytes.Bytes.new()
+            insn(mut block, 0x20, 0, 0, 16)
+            rule(mut block, 0, NOTIFY)
+            ret(mut block, TRACE_SCALAR | nr)
+            guarded(mut b, nr, block)
+            continue
+        }
         if nr == 146 || nr == 147 { application_priority_filter(mut b, nr); continue }
         if nr == 157 { application_control_filter(mut b, config.docker); continue }
         if nr == 158 { application_segment_filter(mut b); continue }
@@ -89,7 +101,7 @@ fn application_task_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
             guarded(mut b, nr, block)
             continue
         }
-        if nr == 228 || nr == 229 { task_clock_filter(mut b, nr); continue }
+        if nr == 228 || nr == 229 || nr == 230 { task_clock_filter(mut b, nr); continue }
         if nr == 302 {
             // The trusted loader sets limits after installing the
             // guest filter and before the first exec stop. Its libc
@@ -113,7 +125,10 @@ fn application_task_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
             guarded(mut b, nr, block)
             continue
         }
-        if !application_task_call(nr.to_u64()) { rule(mut b, nr, NOTIFY) }
+        // Docker tasks may use identities that cannot expose a writable
+        // procfs mem file to the listener. Keep timer_gettime on the
+        // permission-checked stopped-task path for those workers.
+        if !application_task_call(nr.to_u64()) || (nr == 224 && !config.docker) { rule(mut b, nr, NOTIFY) }
         else if nr == 282 || nr == 289 {
             let block = std.bytes.Bytes.new()
             insn(mut block, 0x20, 0, 0, 16)
@@ -128,7 +143,7 @@ fn application_task_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
 
 fn application_task_call(nr: u64) -> bool {
     match nr {
-        13 | 14 | 36 | 61 | 62 | 97 | 100 | 109 | 111 | 112 | 121 | 124 | 127 | 128 | 129 | 143 | 146 | 147 | 148 | 157 | 158 | 160 | 200 | 203 | 204 | 224 | 225 | 226 | 228 | 229 | 234 | 247 | 252 | 274 | 282 | 289 | 297 | 302 | 310 | 311 | 424 => true,
+        13 | 14 | 36 | 61 | 62 | 97 | 100 | 109 | 112 | 121 | 124 | 127 | 128 | 129 | 143 | 146 | 147 | 148 | 157 | 158 | 160 | 200 | 203 | 204 | 224 | 226 | 228 | 229 | 230 | 234 | 247 | 252 | 274 | 282 | 289 | 297 | 302 | 310 | 311 | 424 => true,
         _ => false,
     }
 }
@@ -206,6 +221,9 @@ fn application_task_request(mut table: TaskIdentities, mut completed: u64, r: Re
             let pid = if init { 0u32 } else { task_parent(tid)? }
             if !r.complete(pid.to_u64(), 0) { return true }
         }
+        else if r.nr == 111 || ((r.nr == 121 || r.nr == 124) && (r.a & 0xffffffff) == 0) {
+            if !table.answer_job(r) { return true }
+        }
         else if r.nr == 434 { application_pidfd(r)? }
         else if r.nr == 282 || r.nr == 289 { application_signalfd(r)? }
         else { return false }
@@ -227,46 +245,12 @@ priv fn job_number(status: str, session: bool) -> Option<u64> {
     .Some(id.to_u64())
 }
 
-// A job can create a session only if it is not already a group
-// leader. Moving a different process requires a direct child in the
-// current session. Linux rechecks under its task-list lock and applies
-// the change to the real terminal. Group leaders can exit before the
-// last member, so a destination PGID need not name a live PID.
-priv fn job_change(table: TaskIdentities, r: Request) needs { Linux } fails { std.os.Errno } {
-    let tid = r.tid.to_i32()
-    let ids = table.members.lookup(tid) ?? task_numbers(tid)?
-    let current = guest_credential_status(r.tid)
-    if r.nr == 112 {
-        if job_number(current, false) == .Some(ids.pid.to_u64()) { fail std.os.Errno { code: 1 } }
-        return
-    }
-    let pid = (r.a & 0xffffffff).to_u32()
-    let group = (r.b & 0xffffffff).to_u32()
-    if group > 0x7fffffff || (group == 0 && pid > 0x7fffffff) { fail std.os.Errno { code: 22 } }
-    if pid == 0 || pid == ids.pid {
-        if job_number(current, true) == .Some(ids.pid.to_u64()) { fail std.os.Errno { code: 1 } }
-        return
-    }
-    let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0)?
-    defer close(ns)
-    let host = task_target(ns, pid)?
-    if Linux.ioctl_arg(ns, 0x8004b709, host)? != pid.to_i32() { fail std.os.Errno { code: 22 } }
-    let child = guest_credential_status(host.to_u32())
-    let parent = descriptor_info(child, "PPid:") ?? { fail std.os.Errno { code: 3 } }
-    let own = descriptor_info(current, "Tgid:") ?? { fail std.os.Errno { code: 3 } }
-    if parent != own { fail std.os.Errno { code: 3 } }
-    if job_number(current, true) != job_number(child, true) { fail std.os.Errno { code: 1 } }
-    // A successful exec closes the parent's setpgid window, even if a
-    // worker performed the exec and took over the leader's PID.
-    if table.births.lookup(host) is .Some(task) && task.executed { fail std.os.Errno { code: 13 } }
-}
-
 // All workers in the group share the same job and session. Accept
 // explicit self selectors and zero uniformly. A peer lookup must
 // remain in the caller for its security policy checks.
-priv fn job_query(table: TaskIdentities, r: Request) -> Option<u64> needs { Linux } fails { std.os.Errno } {
+priv fn job_query(mut table: TaskIdentities, r: Request) -> Option<u64> needs { Linux } fails { std.os.Errno } {
     let target = (r.a & 0xffffffff).to_u32()
-    if r.nr != 111 && target != 0 {
+    if target != 0 {
         let tid = r.tid.to_i32()
         let ids = table.members.lookup(tid) ?? task_numbers(tid)?
         if target != ids.pid && target != ids.tid {
@@ -276,7 +260,8 @@ priv fn job_query(table: TaskIdentities, r: Request) -> Option<u64> needs { Linu
             return .None
         }
     }
-    job_number(guest_credential_status(r.tid), r.nr == 124)
+    let job = table.own_job(r.tid.to_i32()) ?? { return .None }
+    .Some(if r.nr == 124 { job.sid } else { job.pgid })
 }
 
 priv fn application_target(table: TaskIdentities, r: Request, docker: bool, only_init: bool)
@@ -294,7 +279,7 @@ priv fn application_target(table: TaskIdentities, r: Request, docker: bool, only
     }
     if nr == 62 && (a == 0 || a > 0x7fffffff) {
         let job = if a == 0 || (only_init && a != 0xffffffff) {
-            job_number(guest_credential_status(r.tid), false)
+            table.pgid(tid)
         } else { Option<u64>.None }
         signal_group(a, sig, job, only_init)?
         return
@@ -341,15 +326,15 @@ fn application_task_stop(mut table: TaskIdentities, only_init: bool, mut k: Kern
             if !application_interval(table, r)? { return }
         }
         else if nr == 61 || nr == 247 {
-            if !wait_child(table, r, only_init)? { return }
-            if wait_empty(r, 0) != 0 { answer = 0xfffffffffffffff2 } // EFAULT
+            let event = wait_child(table, r, only_init)? ?? { return }
+            if wait_reply(r, event, 0) != 0 { answer = 0xfffffffffffffff2 } // EFAULT
         }
         else if nr == 97 || nr == 160 || nr == 302 {
             if !application_limit(table, r)? { return }
         }
         else if nr == 100 { answer = application_times(table, k.boot, r)? }
-        else if nr == 109 || nr == 112 { job_change(table, r)?; return }
-        else if nr == 111 || nr == 121 || nr == 124 { answer = job_query(table, r)? ?? { return } }
+        else if nr == 109 || nr == 112 { job_change(mut table, r)?; return }
+        else if nr == 121 || nr == 124 { answer = job_query(mut table, r)? ?? { return } }
         else if nr == 127 { application_pending(r)? }
         else if nr == 128 { begin_signal_wait(mut k, r)?; return }
         else if nr == 143 {
@@ -365,10 +350,12 @@ fn application_task_stop(mut table: TaskIdentities, only_init: bool, mut k: Kern
         else if nr == 157 { answer = application_control(table, k, r)? ?? { return } }
         else if nr == 158 { application_tls_base(r, regs)? }
         else if nr == 203 || nr == 204 { answer = application_affinity(table, k.cpu, r)? ?? { return } }
-        else if nr == 224 || nr == 225 || nr == 226 {
-            if !query_posix(mut table, k.offsets, r)? { return }
+        else if nr == 224 {
+            let timer = timer_query(table, r)? ?? { return }
+            stopped_output(tid, r.b, timer_status(timer, k.offsets)?)?
         }
-        else if nr == 228 || nr == 229 {
+        else if nr == 226 { retire_posix(mut table, r)?; return }
+        else if nr == 228 || nr == 229 || nr == 230 {
             if !task_clock(table, r)? { return }
         }
         else if nr == 252 { answer = application_io_priority(table, r)? ?? { return } }
@@ -386,7 +373,7 @@ fn application_task_stop(mut table: TaskIdentities, only_init: bool, mut k: Kern
             return
         }
     } catch { std.os.Errno { code } => {
-        let err = if nr == 247 { wait_empty(r, code.to_u32()) } else { code.to_u32() }
+        let err = if nr == 247 { wait_reply(r, WaitEvent {}, code.to_u32()) } else { code.to_u32() }
         answer = 0xffffffffffffffff - err.to_u64() + 1
     } }
     regs.put_u64_le(120, 0xffffffffffffffff)
@@ -401,10 +388,12 @@ test "regular workloads trap process and signal calls including Docker" {
     for docker in [false, true] {
         for backend in [TrapPlatform.Systrap, TrapPlatform.Ptrace, TrapPlatform.SystrapSlow] {
             let policy = workload_filter(FilterConfig { backend, docker })
-            for nr in [39u32, 110, 186, 434] {
+            for nr in [39u32, 110, 111, 186, 225, 434] {
                 data.put_u32_le(0, nr)
                 assert evaluate(policy, data)? == NOTIFY
             }
+            data.put_u32_le(0, 224)
+            assert evaluate(policy, data)? == (if docker { TRACE_SCALAR | 224 } else { NOTIFY })
             for nr in [282u32, 289] {
                 data.put_u32_le(0, nr)
                 data.put_u32_le(16, 0xffffffff)
@@ -412,7 +401,15 @@ test "regular workloads trap process and signal calls including Docker" {
                 data.put_u32_le(16, 0)
                 assert evaluate(policy, data)? == (TRACE_SCALAR | nr)
             }
-            for nr in [14u32, 36, 61, 62, 97, 100, 109, 111, 112, 121, 124, 127, 128, 129, 143, 148, 160, 200, 204, 224, 225, 226, 234, 247, 252, 297, 310, 311, 424] {
+            for nr in [121u32, 124] {
+                data.put_u32_le(0, nr)
+                data.put_u32_le(16, 1)
+                assert application_task_call(nr.to_u64())
+                assert evaluate(policy, data)? == (TRACE_SCALAR | nr)
+                data.put_u32_le(16, 0)
+                assert evaluate(policy, data)? == NOTIFY
+            }
+            for nr in [14u32, 36, 61, 62, 97, 100, 109, 112, 127, 128, 129, 143, 148, 160, 200, 204, 226, 234, 247, 252, 297, 310, 311, 424] {
                 data.put_u32_le(0, nr)
                 assert application_task_call(nr.to_u64())
                 assert evaluate(policy, data)? == (TRACE_SCALAR | nr)

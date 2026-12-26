@@ -32,7 +32,7 @@ struct MsgQueue {
     limit: u64 = QUEUE_BYTES
     next: u64 = 0
     inbox: Map<u64, std.bytes.Bytes> = Map.new<u64, std.bytes.Bytes>()
-    waiting: Map<u64, Delivery> = Map.new<u64, Delivery>()
+    waiting: PendingQueue<Delivery> = PendingQueue {}
 }
 
 struct QueueDomain {
@@ -72,8 +72,8 @@ fn get_queue(mut domain: QueueDomain, scope: IpcScope, r: Request) needs { Linux
     let held = scope.retain() ?? { r.respond(0, 24); return }
     let slot = std.bytes.find_byte(used, 0, QUEUE_COUNT, 0)
     let id = slot + (scope.serial(mut domain.generation, mut domain.serials) << 15)
+    if !r.complete(id, 0) { close(held.pin); return }
     domain.queues.push(MsgQueue { id, key, mode, scope: held, limit: domain.limits.bytes, changed: Linux.seconds(0).to_u64() })
-    r.respond(id, 0)
 }
 
 // msgrcv chooses by position, exact type, excluded type, or lowest
@@ -153,18 +153,17 @@ fn wake_queue(mut q: MsgQueue, transferred: bool) needs { Linux } {
     // A receive can make space for a sender earlier in FIFO order.
     let refresh = transferred
     while !q.waiting.is_empty() {
-        let keys = Vec.new<u64>()
-        for k in q.waiting.keys_view() { keys.push(k) }
         let progress = false
-        for k in keys {
-            let op = q.waiting.shift_remove(k) ?? { continue }
+        let count = q.waiting.len()
+        for _ in 0..count {
+            let op = q.waiting.pop() ?? { break }
             // A blocked sender or receiver can cease to be an owner on
             // IPC_SET. Reclassify before delivering any queued request.
             if refresh {
                 op.shift = q.scope.waiter(op.request) ?? { op.request.respond(0, 13); continue }
             }
             if deliver(mut q, op) { progress = true }
-            else { q.waiting.insert(k, op) }
+            else { q.waiting.push(move op) }
         }
         if !progress { break }
         refresh = false
@@ -235,8 +234,7 @@ fn queue_call(mut domain: QueueDomain, scope: IpcScope, r: Request) needs { Linu
     if r.nr == 71 {
         match cmd {
             0 => {
-                remove_message_queue(mut domain, index)
-                r.respond(0, 0)
+                if r.complete(0, 0) { remove_message_queue(mut domain, index) }
             },
             1 => {
                 let data = r.input(r.c, 120) ?? { r.respond(0, 14); return }
@@ -279,9 +277,7 @@ fn queue_call(mut domain: QueueDomain, scope: IpcScope, r: Request) needs { Linu
         wake_queue(mut domain.queues[index], false)
     } else {
         if !domain.may_wait() { r.respond(0, 11); return }
-        let k = domain.queues[index].next
-        domain.queues[index].next = k + 1
-        domain.queues[index].waiting.insert(k, op)
+        domain.queues[index].waiting.push(move op)
     }
 }
 
@@ -298,18 +294,6 @@ test "SysV selectors preserve FIFO order and lowest negative type" {
     assert find_message(q, 3, MSG_COPY) == .Some(3)
     assert find_message(q, 0xfffffffffffffffb, 0) == .Some(1)
     assert find_message(q, 0xffffffffffffffff, 0).is_none()
-}
-
-fn forget_requests(mut domain: QueueDomain, fd: i32) {
-    for i in 0..domain.queues.len() {
-        let stale = Vec.new<u64>()
-        for key in domain.queues[i].waiting.keys_view() {
-            if domain.queues[i].waiting.get_view(key) is .Some(op) {
-                if op.request.fd == fd { stale.push(key) }
-            }
-        }
-        for key in stale { let _ = domain.queues[i].waiting.shift_remove(key) }
-    }
 }
 
 fn queue_table(domain: QueueDomain, space: u64) -> str {
@@ -329,7 +313,8 @@ fn queue_table(domain: QueueDomain, space: u64) -> str {
 fn remove_message_queue(mut domain: QueueDomain, index: u64) needs { Linux } {
     let old = domain.queues.swap_remove(index) ?? { return }
     close(old.scope.pin)
-    for k in old.waiting.keys_view() {
-        if old.waiting.get_view(k) is .Some(op) { op.request.respond(0, 43) }
+    while !old.waiting.is_empty() {
+        let op = old.waiting.pop() ?? { break }
+        op.request.respond(0, 43)
     }
 }

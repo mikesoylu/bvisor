@@ -71,6 +71,8 @@ struct UdpEndpoint {
     local: UdpAddress
     peer: UdpAddress = UdpAddress {}
     sandbox: bool = false
+    echo: bool = false
+    echo_order: u64 = 0
     bound: bool = false
     connected: bool = false
     closed: u32 = 0
@@ -99,6 +101,8 @@ struct UdpDomain {
     by_cookie: Map<u64, u64> = Map.new<u64, u64>()
     polls: Vec<UdpPoll> = []
     clients: Vec<LoopSender> = []
+    echo_id: u64 = 0
+    echo_order: u64 = 0
     link: UdpLink = UdpLink {}
     tcp: LoopStreams = LoopStreams {}
     first: u64 = 0
@@ -116,7 +120,7 @@ struct UdpDomain {
 // Keep notifications active, but only claim the port table if the final
 // namespace has a single interface, lo. A bridge must retain its own DNS,
 // port publishing, egress rules and caller namespace for all IP sockets.
-priv fn isolated_loopback(table: str) -> bool {
+fn isolated_loopback(table: str) -> bool {
     if network_counters(table, "lo").is_none() { return false }
     let found = false
     for line in table.lines() {
@@ -128,7 +132,7 @@ priv fn isolated_loopback(table: str) -> bool {
 }
 
 fn UdpDomain.engine_network(mut d: UdpDomain) needs { Linux } {
-    if d.enabled && d.link.fd < 0 { d.external = !isolated_loopback(proc_text("/proc/self/net/dev")) }
+    if d.enabled && d.link.channels.is_empty() { d.external = !isolated_loopback(proc_text("/proc/self/net/dev")) }
 }
 
 fn UdpDomain.isolated(d: UdpDomain) -> bool { d.enabled && !d.external }
@@ -176,9 +180,11 @@ fn endpoint_user(r: Request) -> u32 needs { Linux } fails { std.os.Errno } {
 }
 
 fn UdpDomain.open(mut d: UdpDomain, r: Request) needs { Linux } fails { std.os.Errno } {
-    if !d.isolated() || !socket_allowed(r.a, r.b, r.c) || r.a == 1 || (r.b & 15) != 2 {
+    let echo = ping_socket(r.a, r.b, r.c)
+    if !d.isolated() || (!echo && !socket_allowed(r.a, r.b, r.c)) || r.a == 1 || (r.b & 15) != 2 {
         fail std.os.Errno { code: 97 }
     }
+    if echo { allow_echo(r)? }
     if d.endpoints.len() >= UDP_SLOTS { fail std.os.Errno { code: 24 } }
     if d.first == 0 { d.initialize() ?? { fail std.os.Errno { code: 5 } } }
     let user = endpoint_user(r)?
@@ -187,7 +193,7 @@ fn UdpDomain.open(mut d: UdpDomain, r: Request) needs { Linux } fails { std.os.E
     errdefer close(pair.1)
     let family = r.a.to_u32()
     let ep = UdpEndpoint { cookie: route_cookie(pair.0)?, writer: pair.1, inode: stat_words(pair.0)?[1],
-        uid: user, family, local: udp_any(family), sandbox: d.link.fd >= 0, default_ttl: d.default_ttl, v6only: family == 10 && d.v6only,
+        uid: user, family, echo, reuse: echo, local: udp_any(family), sandbox: !d.link.channels.is_empty(), default_ttl: d.default_ttl, v6only: family == 10 && d.v6only,
         rcvbuf: socket_scalar(pair.0, 8)?, sndbuf: socket_scalar(pair.1, 7)? }
     if !r.valid() { fail std.os.Errno { code: 2 } }
     let flags = (r.b & 0x80000).to_u32()
@@ -228,7 +234,7 @@ fn UdpEndpoint.accepts(ep: UdpEndpoint, dest: UdpAddress) -> bool {
 }
 
 priv fn port_conflict(a: UdpEndpoint, b: UdpEndpoint, addr: UdpAddress) -> bool {
-    if b.local.port != addr.port || a.cookie == b.cookie { return false }
+    if b.echo || b.local.port != addr.port || a.cookie == b.cookie { return false }
     if (a.reuse && b.reuse) || (a.reuse_port && b.reuse_port && a.uid == b.uid) { return false }
     if addr.wild() && !addr.ipv4() { return !a.v6only || !b.local.ipv4() }
     if b.local.wild() && !b.local.ipv4() { return !b.v6only || !addr.ipv4() }
@@ -288,8 +294,9 @@ fn UdpDomain.assign(mut d: UdpDomain, index: u64, address: UdpAddress, mode: IpB
     let explicit = !(mode is .Automatic)
     let addr = address
     if d.endpoints[index].local.port != 0 { fail std.os.Errno { code: 22 } }
+    if d.endpoints[index].echo { d.echo_bind(index, address, mode)?; return }
     if !addr.wild() && !addr.loopback() && !addr.multicast() && !addr.broadcast() &&
-        !(d.link.fd >= 0 && addr.on_link()) { fail std.os.Errno { code: 99 } }
+        !(!d.link.channels.is_empty() && addr.on_link()) { fail std.os.Errno { code: 99 } }
     if addr.port != 0 {
         if addr.port.to_u64() < d.floor && !(mode is .Service) { fail std.os.Errno { code: 13 } }
         if !d.free_port(index, addr, false) { fail std.os.Errno { code: 98 } }
@@ -361,11 +368,12 @@ fn UdpDomain.change(mut d: UdpDomain, index: u64, r: Request) needs { Linux } fa
     }
     let addr = d.endpoints[index].address(raw, r.nr == 49)?
     if r.nr == 49 {
-        let mode = ip_bind_mode(r, d.floor, addr.port)?
+        let mode = if d.endpoints[index].echo { IpBind.Explicit } else { ip_bind_mode(r, d.floor, addr.port)? }
         d.assign(index, addr, mode)?
         return
     }
     let peer = d.endpoints[index].destination(addr)?
+    if d.endpoints[index].echo && (family == 2) != peer.ipv4() { fail std.os.Errno { code: 22 } }
     if !d.link.allowed(peer) { fail std.os.Errno { code: 13 } }
     if d.endpoints[index].local.port == 0 { d.assign(index, udp_any(family), .Automatic)? }
     d.endpoints[index].connected = true

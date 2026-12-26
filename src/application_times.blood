@@ -10,17 +10,30 @@ priv fn task_clock_filter(mut b: std.bytes.Bytes, nr: u32) {
     ret(mut block, ALLOW)
     insn(mut block, 0x54, 0, 0, 7)
     rule(mut block, 3, ALLOW)
-    rule(mut block, 7, 0x50016)
+    if nr != 230 { rule(mut block, 7, 0x50016) }
     ret(mut block, TRACE_SCALAR | nr)
     guarded(mut b, nr, block)
 }
 
-// Process clocks name group leaders. Linux permits the caller's own
-// TID for clock_gettime, but not clock_getres. Per-thread clocks are
-// confined to the same thread group. Resolve every other nonzero ID
-// inside the stopped task's PID namespace before continuing a peer
-// read under the caller's credentials.
+// Linux reads the timespec before validating a dynamic CPU target.
+// A malformed clock with an inaccessible request therefore returns
+// EFAULT. No continued sleep relies on the contents staying unchanged.
+priv fn zero_cpu_sleep(r: Request) -> bool needs { Linux } fails { std.os.Errno } {
+    let spec = stopped_bytes(r.tid.to_i32(), r.c, 16) ?? { fail std.os.Errno { code: 14 } }
+    let sec = std.bytes.load_u64_le(spec, 0)
+    let ns = std.bytes.load_u64_le(spec, 8)
+    if sec > RING_MAX_NS || ns >= 1000000000 { fail std.os.Errno { code: 22 } }
+    sec == 0 && ns == 0
+}
+
+// Process clocks name group leaders. Only clock_gettime also accepts
+// the caller's own nonleader TID for its process clock. Per-thread
+// clocks are confined to the same group. Resolve every other nonzero
+// ID inside the stopped task's PID namespace before continuing a peer
+// read or sleep under the caller's credentials.
 priv fn task_clock(table: TaskIdentities, r: Request) -> bool needs { Linux } fails { std.os.Errno } {
+    let sleeping = r.nr == 230
+    let zero = sleeping && zero_cpu_sleep(r)?
     let raw = (r.a & 0xffffffff).to_u32()
     if (raw & 0x80000000) == 0 || (raw & 3) == 3 { fail std.os.Errno { code: 22 } }
     let resolution = r.nr == 229
@@ -28,7 +41,8 @@ priv fn task_clock(table: TaskIdentities, r: Request) -> bool needs { Linux } fa
     let local = (~raw) >> 3
     let tid = r.tid.to_i32()
     let ids = table.members.lookup(tid) ?? task_numbers(tid)?
-    if local != 0 && local != ids.pid && (local != ids.tid || (!thread && resolution)) {
+    if sleeping && thread && (local == 0 || local == ids.tid) { fail std.os.Errno { code: 22 } }
+    if local != 0 && local != ids.pid && (local != ids.tid || (!thread && (resolution || sleeping))) {
         let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0)?
         defer close(ns)
         let host = task_target(ns, local) ?? { fail std.os.Errno { code: 22 } }
@@ -38,6 +52,9 @@ priv fn task_clock(table: TaskIdentities, r: Request) -> bool needs { Linux } fa
         }
         if !thread { return false }
     }
+    // No guest pointer survives a completed zero-duration self sleep.
+    // Blocking, interruption and remainder copyout stay with the task.
+    if sleeping { return !thread && zero }
     if thread && !resolution { return false }
     // Resolution depends only on the CPU counter. For a time reading
     // construct the clock from the caller's known host group, never
@@ -59,7 +76,7 @@ test "dynamic CPU clocks check the target and leave static and file clocks direc
     let data = std.bytes.Bytes.zeroed(64)
     data.put_u32_le(4, 0xc000003e)
     let policy = workload_filter(FilterConfig { backend: .Systrap })
-    for nr in [228u32, 229] {
+    for nr in [228u32, 229, 230] {
         data.put_u32_le(0, nr)
         for clock in [0u32, 1, 2, 3, 6, 7, 11, 0x7fffffff, 0xfffffffb, 0xfffffaf3] {
             data.put_u32_le(16, clock)
@@ -67,7 +84,7 @@ test "dynamic CPU clocks check the target and leave static and file clocks direc
         }
         for kind in 0..8 {
             data.put_u32_le(16, 0xfffffff0 | kind.to_u32())
-            let expected = if kind == 3 { ALLOW } else if kind == 7 { 0x50016 } else { TRACE_SCALAR | nr }
+            let expected = if kind == 3 { ALLOW } else if kind == 7 && nr != 230 { 0x50016 } else { TRACE_SCALAR | nr }
             assert evaluate(policy, data)? == expected
         }
     }

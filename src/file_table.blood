@@ -27,6 +27,9 @@ struct FileTables {
     hits: u64 = 0
     flag_hits: u64 = 0
     retained: u64 = 0
+    // Only positive evidence of a private table permits cached slot flags.
+    // Losing the last sibling does not establish when a shared setter ran.
+    exclusive: Set<i32> = Set.new<i32>()
     owners: Map<i32, u64> = Map.new<i32, u64>()
     tables: Map<u64, FileTable> = Map.new<u64, FileTable>()
     refs: Map<i32, u64> = Map.new<i32, u64>()
@@ -167,12 +170,12 @@ priv fn importable_file(file: i32) -> bool needs { Linux } {
     !kernel_filesystem(fs_type(file) ?? { return false })
 }
 
-// A single traced task cannot race a flag update from CLONE_FILES.
+// A traced task with a private table cannot race another slot setter.
 // If that proof no longer holds, read the task's actual descriptor
 // state instead. A pin's own FD_CLOEXEC is unrelated to its guest slot.
 fn FileTables.cached_flag(mut t: FileTables, r: Request) -> Option<u32> needs { Linux } fails { std.os.Errno } {
     let slot = (r.a & 0xffffffff).to_u32()
-    if slot >= FUSE_FIRST || t.used == 0 { return .None }
+    if slot >= FUSE_FIRST || t.used == 0 || !t.exclusive.contains(r.tid.to_i32()) { return .None }
     let .Some(item) = t.entry(r.tid.to_i32(), slot) else { return .None }
     let .Some(bit) = item.cloexec else { return .None }
     if t.verified_slot(r)? < 0 { return .None }
@@ -234,6 +237,8 @@ fn FileTables.created_memory(mut t: FileTables, tid: i32, result: u64, flags: u3
 fn FileTables.born(mut t: FileTables, parent: i32, child: i32, share: bool) needs { Linux } {
     if t.limit == 0 { return }
     t.leave(child)
+    if share { let _ = t.exclusive.remove(parent) }
+    else { let _ = t.exclusive.insert(child) }
     if !share && !t.owners.contains(parent) { return }
     let id = t.owner(parent)
     let .Some(table) = t.tables.remove(id) else { return }
@@ -241,8 +246,12 @@ fn FileTables.born(mut t: FileTables, parent: i32, child: i32, share: bool) need
         table.members = table.members + 1
         t.owners.insert(child, id)
     } else if t.used + table.slots.len() <= FILE_SLOTS {
+        let private_parent = t.exclusive.contains(parent)
         for slot in table.slots.keys_view() {
-            if table.slots.lookup(slot) is .Some(entry) { t.record(child, slot, entry.pin, .None) }
+            if table.slots.lookup(slot) is .Some(entry) {
+                let flag = if private_parent { entry.cloexec } else { Option<u32>.None }
+                t.record(child, slot, entry.pin, flag)
+            }
         }
     }
     t.tables.insert(id, table)
@@ -287,9 +296,17 @@ fn FileTables.replaced(mut t: FileTables, tid: i32, source: u32, result: u64, cl
 // After exec or a successful unshare the task has a private table. Keep
 // only descriptions verified at this stop. The original table can still
 // serve unrelated threads, even when the old leader's TID is reused.
-fn FileTables.detach(mut t: FileTables, old: i32, tid: i32) needs { Linux } {
+fn FileTables.detach(mut t: FileTables, old: i32, tid: i32, exec: bool) needs { Linux } {
+    if t.limit == 0 { return }
     if old != tid { t.leave(tid) }
+    let known = t.exclusive.contains(old)
+    let _ = t.exclusive.remove(old)
+    let _ = t.exclusive.insert(tid)
     let .Some(id) = t.owners.remove(old) else { return }
+    // Exec closed every CLOEXEC descriptor, so all verified survivors
+    // have the bit clear. Unshare from a formerly shared table must
+    // relearn each flag even if every other member has since exited.
+    let survivor = if exec { Option<u32>.Some(0) } else { Option<u32>.None }
     let .Some(table) = t.tables.remove(id) else { return }
     if table.members > 1 {
         table.members = table.members - 1
@@ -298,7 +315,7 @@ fn FileTables.detach(mut t: FileTables, old: i32, tid: i32) needs { Linux } {
             let .Some(entry) = table.slots.lookup(slot) else { continue }
             let pin = entry.pin
             if !same_stopped_file(tid, slot, pin) { continue }
-            t.record(tid, slot, pin, .None)
+            t.record(tid, slot, pin, survivor)
             t.retained = t.retained + 1
         }
     } else {
@@ -313,12 +330,22 @@ fn FileTables.detach(mut t: FileTables, old: i32, tid: i32) needs { Linux } {
             if table.slots.remove(slot) is .Some(entry) { t.drop_pin(entry.pin) }
         }
         if table.slots.is_empty() { return }
+        if exec || !known {
+            let slots = Vec.new<u32>()
+            for slot in table.slots.keys_view() { slots.push(slot) }
+            for slot in slots {
+                if table.slots.lookup(slot) is .Some(entry) {
+                    table.slots.insert(slot, FileSlot { pin: entry.pin, cloexec: survivor })
+                }
+            }
+        }
         t.owners.insert(tid, id)
     }
     t.tables.insert(id, table)
 }
 
 fn FileTables.leave(mut t: FileTables, tid: i32) needs { Linux } {
+    let _ = t.exclusive.remove(tid)
     if tid == t.stdio.tid { t.stdio = StdioReplacement {} }
     let .Some(id) = t.owners.remove(tid) else { return }
     let .Some(table) = t.tables.remove(id) else { return }
@@ -467,8 +494,16 @@ test "fork copies references and CLONE_FILES shares the slot map" {
         let cleared = t.entry(11, 4) ?? { assert false; return }
         let kept = t.entry(11, 5) ?? { assert false; return }
         assert cleared.cloexec.is_none() && kept.cloexec == .Some(1u32)
+        let _ = t.exclusive.insert(11)
+        t.born(11, 14, false)
+        let copied = t.entry(14, 5) ?? { assert false; return }
+        assert t.exclusive.contains(14) && copied.cloexec == .Some(1u32)
+        t.leave(14)
         t.born(11, 12, true)
+        assert !t.exclusive.contains(11) && !t.exclusive.contains(12)
         t.born(12, 13, false)
+        let unknown = t.entry(13, 5) ?? { assert false; return }
+        assert t.exclusive.contains(13) && unknown.cloexec.is_none()
         assert t.used == 4 && t.refs.lookup(one) == .Some(4u64)
         t.record(12, 4, two, .None)
         assert t.pin(11, 4) == two && t.pin(13, 4) == one
@@ -478,6 +513,6 @@ test "fork copies references and CLONE_FILES shares the slot map" {
         t.leave(12)
         assert t.refs.lookup(one) == .Some(2u64)
         t.leave(13)
-        assert t.used == 0 && t.refs.is_empty() && t.owners.is_empty() && t.tables.is_empty()
+        assert t.used == 0 && t.refs.is_empty() && t.owners.is_empty() && t.tables.is_empty() && t.exclusive.is_empty()
     }
 }

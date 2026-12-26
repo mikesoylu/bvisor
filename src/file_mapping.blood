@@ -1,0 +1,77 @@
+namespace bvisor
+
+// Linux rounds len up to pages in unsigned arithmetic before checking
+// the sum for wrap. A length that rounds all the way to zero is empty.
+priv fn msync_end(start: u64, length: u64, flags: u32) -> u64 fails { std.os.Errno } {
+    if (start & 4095) != 0 || flags > 7 || (flags & 5) == 5 { fail std.os.Errno { code: 22 } }
+    if length > 0xfffffffffffff000 { return start }
+    let rounded = (length + 4095) & 0xfffffffffffff000
+    if start > ~rounded { fail std.os.Errno { code: 12 } }
+    start + rounded
+}
+
+// PROCMAP_QUERY reports major and minor as two u32 fields. Accept only
+// a known private tmpfs or the kernel shmem device of a worker memfd.
+// No pathname or descriptor is required, including after close or unlink.
+priv fn mapped_tmpfs(domain: SyncDomain, shmem: u64, numbers: u64) -> bool {
+    let major = numbers & 0xffffffff
+    let minor = numbers >> 32
+    if major != 0 || minor == 0 || minor > 0xfffff { return false }
+    let device = (minor & 255) | ((minor & 0xfff00) << 12)
+    device == shmem || domain.temporary.contains(device)
+}
+
+priv fn mapping_complete(domain: SyncDomain, shmem: u64, r: Request, end: u64, flags: u32, single: bool)
+    -> bool needs { Linux } {
+    if end == r.a { return true }
+    // MS_INVALIDATE needs VM_LOCKED, which PROCMAP_QUERY cannot report.
+    if (flags & 2) != 0 || !r.valid() { return false }
+    let maps = open("/proc/${r.tid}/maps", CLOEXEC, 0) ?? { return false }
+    defer close(maps)
+    let cursor = r.a
+    for _ in 0..64 {
+        let q: [u64; 13] = [104, 0, cursor, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        if (Linux.ioctl_words(maps, 0xc0686611, mut q) ?? -1) != 0 ||
+            q[3] > cursor || q[4] <= cursor { return false }
+        // MS_ASYNC and zero flags only check coverage. For MS_SYNC,
+        // preserve all writeback and errors on unknown shared mappings.
+        if (flags & 4) != 0 && (q[5] & 8) != 0 && !mapped_tmpfs(domain, shmem, q[9]) { return false }
+        if q[4] >= end { return true }
+        // One ioctl observes one VMA under the kernel's mmap lock. Never
+        // combine snapshots while another thread could edit this range.
+        if !single { return false }
+        cursor = q[4]
+    }
+    false
+}
+
+fn application_msync(mut k: Kernel, r: Request, single: bool) needs { Linux } {
+    let flags = (r.c & 0xffffffff).to_u32()
+    let end = try { msync_end(r.a, r.b, flags)? } catch {
+        std.os.Errno { code } => { r.respond(0, code.to_u32()); return },
+    }
+    if k.system_guest || k.restricted.contains(r.fd) ||
+        !mapping_complete(k.filesystems, k.vfs.shmem_device, r, end, flags, single) { r.direct(); return }
+    if r.complete(0, 0) { k.vfs.mapping_syncs = k.vfs.mapping_syncs + 1 }
+}
+
+test "msync checks aligned ranges and low flag bits before inspecting mappings" {
+    assert msync_end(4096, 0, 0)? == 4096
+    assert msync_end(4096, 4097, 6)? == 12288
+    assert msync_end(4096, 0xffffffffffffffff, 1)? == 4096
+    assert (try msync_end(1, 0, 1)).is_err()
+    assert (try msync_end(0, 4096, 8)).is_err()
+    assert (try msync_end(0, 4096, 5)).is_err()
+    assert (try msync_end(0xfffffffffffff000, 1, 4)).is_err()
+}
+
+test "msync identifies the full backing device and requires private provenance" {
+    let domain = SyncDomain {}
+    let _ = domain.temporary.insert(0x12300045)
+    assert mapped_tmpfs(domain, 0, 0x1234500000000)
+    assert mapped_tmpfs(domain, 1, 0x100000000)
+    assert !mapped_tmpfs(domain, 0, 0)
+    assert !mapped_tmpfs(domain, 1, 0x100000001)
+    assert !mapped_tmpfs(domain, 0, 0x4500000000)
+    assert !mapped_tmpfs(domain, 0, 0x11234500000000)
+}

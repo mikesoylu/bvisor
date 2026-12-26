@@ -165,6 +165,45 @@ def exercise():
     record("memory file refused write", os.pwrite, duplicate, b"x", 1)
     record("memory file readback", lambda: os.pread(duplicate, 7, 0).hex())
     os.close(duplicate)
+    source = os.open("range-in", os.O_CREAT | os.O_RDWR, 0o600)
+    dest = os.open("range-out", os.O_CREAT | os.O_RDWR, 0o600)
+    os.write(source, b"abcdefgh")
+    os.lseek(source, 1, 0)
+    record("bounded range copy", os.copy_file_range, source, dest, 3)
+    record("explicit range copy", os.copy_file_range, source, dest, 9, 6, 5)
+    record("copy file positions", lambda: [os.lseek(n, 0, 1) for n in (source, dest)])
+    record("range data", lambda: os.pread(dest, 8, 0).hex())
+    record("range EOF", os.copy_file_range, source, dest, 1, 8, 0)
+    record("overlapping range error", os.copy_file_range, source, source, 3, 0, 1)
+    os.close(source)
+    os.close(dest)
+
+    import ctypes as c
+    import mmap
+
+    libc = c.CDLL(None, use_errno=True)
+
+    def msync(address, length, flags):
+        if libc.msync(c.c_void_p(address), c.c_size_t(length), flags):
+            raise OSError(c.get_errno(), "msync")
+        return 0
+
+    fd = os.open("sync", os.O_RDWR | os.O_CREAT, 0o600)
+    os.ftruncate(fd, 8192)
+    with mmap.mmap(fd, 8192) as shared, mmap.mmap(fd, 8192, flags=mmap.MAP_PRIVATE) as private:
+        os.unlink("sync")
+        os.close(fd)
+        shared[:4] = b"data"
+        private[:4] = b"copy"
+        first = c.addressof(c.c_char.from_buffer(shared))
+        second = c.addressof(c.c_char.from_buffer(private))
+        record("shared memory sync", msync, first, 4097, 4)
+        record("private memory sync", msync, second, 8192, 4)
+        record("async memory sync", msync, second, 8192, 1)
+        record("empty memory sync", msync, second, 0, 4)
+        record("unaligned memory sync", msync, first + 1, 1, 4)
+        record("conflicting memory sync flags", msync, first, 1, 5)
+        record("independent mappings", lambda: shared[:4] == b"data" and private[:4] == b"copy")
     print(json.dumps(results, sort_keys=True))
 
 

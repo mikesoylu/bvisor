@@ -3,7 +3,8 @@ namespace bvisor
 // Linux allocates the process-local ID, accounts against SIGPENDING
 // and publishes the immutable notification mode in /proc/TID/timers.
 // A SIGEV_NONE timer needs no kernel expiry callback. Leave its backing
-// timer disarmed and advance its deadline only when the guest asks.
+// timer disarmed during ordinary operation and advance its deadline
+// only when the guest asks. Restored silent timers have no callbacks.
 // Never use a mutable preflight copy of sigevent or a continued setter
 // as the result of a Linux operation.
 @derive(Copy)
@@ -21,9 +22,9 @@ struct TaskTimers {
     groups: Map<u64, Vec<TaskTimer>> = Map.new<u64, Vec<TaskTimer>>()
 }
 
-priv fn TaskTimers.get(timers: TaskTimers, owner: u64, id: u64) -> Option<TaskTimer> {
+fn TaskTimers.get(timers: TaskTimers, owner: u64, id: u64) -> Option<TaskTimer> {
     let slots = timers.groups.get_view(owner) ?? { return .None }
-    let entries = slots.to_owned()
+    let entries = slots.view_of()
     for slot in entries { if slot.id == id { return .Some(slot) } }
     // The limit applies to simultaneous records. If a group reaches
     // capacity, leave all further IDs native for its entire lifetime.
@@ -49,13 +50,19 @@ priv fn TaskTimers.put(mut timers: TaskTimers, owner: u64, timer: TaskTimer) {
 // IDs keep advancing after deletion. Retire a deleted slot before
 // another creation can reuse its number. A saturated table keeps its
 // size and never starts emulating additional timer IDs.
-priv fn TaskTimers.creating(mut timers: TaskTimers, owner: u64) {
+priv fn TaskTimers.creating(mut timers: TaskTimers, owner: u64, live: str) {
     let slots = timers.groups.remove(owner) ?? { return }
     let full = slots.len() >= POSIX_TIMER_LIMIT
     let i = slots.len()
     while i > 0 {
         i = i - 1
         if slots[i].kind is .Deleted {
+            // A sibling may still be finishing the native deletion.
+            // Retain the marker while its backing ID is visible.
+            if !live.is_empty() {
+                let entry = lookup_timer(live, slots[i].id) ?? { continue }
+                if entry.is_some() { continue }
+            }
             if full { slots[i].kind = .Native }
             else { let _ = slots.swap_remove(i) ?? { continue } }
         }
@@ -76,7 +83,7 @@ priv fn lookup_timer(text: str, id: u64) -> Option<TaskTimer> fails { Error } {
             lines[i+2].starts_with("notify: ") && lines[i+3].starts_with("ClockID: "), "invalid process timer")?
         if number(lines[i][4..lines[i].len()])? != id { continue }
         let clock = number(lines[i+3][9..lines[i+3].len()])?
-        if lines[i+2].starts_with("notify: none/pid.") && (clock == 0 || clock == 1 || clock == 7) {
+        if lines[i+2].starts_with("notify: none/pid.") && (clock == 0 || clock == 1 || clock == 7 || clock == 11) {
             return .Some(TaskTimer { id, kind: .Silent, clock: clock.to_u32() })
         }
         return .Some(TaskTimer { id, kind: .Unarmed })
@@ -84,10 +91,10 @@ priv fn lookup_timer(text: str, id: u64) -> Option<TaskTimer> fails { Error } {
     .None
 }
 
-priv fn timer_owner(table: TaskIdentities, tid: i32) -> Option<u64> {
+fn timer_owner(table: TaskIdentities, tid: i32) -> Option<u64> {
     let birth = table.births.lookup(tid) ?? { return .None }
     let state = table.groups.lookup(birth.group) ?? { return .None }
-    if !state.posix_fresh { return .None }
+    if !state.posix_known { return .None }
     .Some(birth.group)
 }
 
@@ -106,18 +113,29 @@ priv fn backing_timer(tid: i32, id: u64) -> TaskTimer needs { Linux } {
 priv fn time_left(arm: TimerArm, clock: u32, offsets: RingOffsets, now: u64) -> u64 {
     if arm.value == 0 { return 0 }
     let start = if clock == 7 { arm.boot } else { arm.mono }
-    let deadline = if arm.absolute { offsets.host(clock, arm.value) }
-        else { std.num.min(RING_MAX_NS, start + arm.value) }
+    let deadline = if !arm.absolute { std.num.min(RING_MAX_NS, start + arm.value) }
+        else if clock == 11 { arm.value }
+        else { offsets.host(clock, arm.value) }
     if now < deadline { return deadline - now }
     if arm.period == 0 { return 0 }
     arm.period - ((now - deadline) % arm.period)
+}
+
+// CLOCK_TAI is a fixed clock already permitted for ordinary timer
+// creation. It has no time-namespace offset and remains excluded from
+// checkpoint images. Do not extend the io_uring clock selector.
+priv fn posix_clock_now(clock: u32) -> u64 needs { Linux } fails { std.os.Errno } {
+    if clock != 11 { return ring_clock_now(clock)? }
+    let stamp: [u64; 2] = [0, 0]
+    let _ = Linux.realtime(228, 11, mut stamp)?
+    timer_ns(stamp[0], stamp[1]) ?? RING_MAX_NS
 }
 
 priv fn timer_status(timer: TaskTimer, offsets: RingOffsets) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
     let spec = std.bytes.Bytes.zeroed(32)
     if timer.arm.value == 0 { return spec }
     let clock = ring_clock(timer.clock, timer.arm.absolute)
-    let remaining = time_left(timer.arm, clock, offsets, ring_clock_now(clock)?)
+    let remaining = time_left(timer.arm, clock, offsets, posix_clock_now(clock)?)
     spec.put_u64_le(0, timer.arm.period / 1000000000)
     spec.put_u64_le(8, timer.arm.period % 1000000000)
     spec.put_u64_le(16, remaining / 1000000000)
@@ -132,26 +150,43 @@ priv fn posix_duration(data: [u8], at: u64) -> u64 fails { std.os.Errno } {
     timer_ns(sec, ns) ?? RING_MAX_NS
 }
 
-priv fn new_setting(r: Request) -> TimerArm needs { Linux } fails { std.os.Errno } {
+priv fn new_setting(r: Request, clock: u32) -> TimerArm needs { Linux } fails { std.os.Errno } {
     let data = r.input(r.c, 32)?
     let interval = posix_duration(data, 0)?
     let value = posix_duration(data, 16)?
     if value == 0 { return TimerArm {} }
-    TimerArm { value, period: interval, absolute: (r.b & 1) != 0, mono: ring_clock_now(1)?, boot: ring_clock_now(7)? }
+    let arm = TimerArm { value, period: interval, absolute: (r.b & 1) != 0 }
+    if arm.absolute { return arm }
+    let start = posix_clock_now(ring_clock(clock, false))?
+    if clock == 7 { arm.boot = start } else { arm.mono = start }
+    arm
 }
 
-// The ordinary application owns a timer only when this group has been
-// observed from fork or exec. A restored, untracked or previously armed
-// native timer cannot be adopted from the checkpoint observer's copy.
-fn application_posix(mut table: TaskIdentities, mut k: Kernel, r: Request, tasks: Vec<Task>) -> bool needs { Linux } {
+// The ordinary application owns a timer only if the tracer observed
+// the group from birth, exec or sealed replay. Never use an observed
+// preflight copy to reconstruct a continued native timer.
+fn application_posix(mut table: TaskIdentities, mut k: Kernel, r: Request) -> bool needs { Linux } {
     let tid = r.tid.to_i32()
     let group = timer_owner(table, tid) ?? { return false }
     if !r.valid() { return true }
-    if r.nr == 222 { table.timers.creating(group); return false }
+    if r.nr == 222 {
+        if !table.timers.groups.contains(group) { return false }
+        let shared = table.groups.lookup(group) is .Some(state) && state.users > 1
+        let live = if shared { posix_timer_text(tid) ?? { return false } } else { "" }
+        table.timers.creating(group, live)
+        return false
+    }
+    // Linux rejects a missing setting, then reads a non-null setting
+    // before looking up the timer. An inaccessible input takes priority
+    // over an unknown timer ID. The old-value pointer is output only.
+    if r.c == 0 { r.respond(0, 22); return true }
     let id = r.a & 0xffffffff
-    if id > 0x7fffffff { r.respond(0, 22); return true }
-    let timer = current_timer(table, group, tid, id)
-    if timer.kind is .Deleted { r.respond(0, 22); return true }
+    let timer = if id > 0x7fffffff { TaskTimer { id, kind: .Deleted } } else { current_timer(table, group, tid, id) }
+    if timer.kind is .Deleted {
+        let _ = r.input(r.c, 32) ?? { r.respond(0, 14); return true }
+        r.respond(0, 22)
+        return true
+    }
     if !(timer.kind is .Silent) {
         // Invalidate before continuing. Even if Linux later rejects
         // the call we must not answer from a stale disarmed snapshot.
@@ -159,53 +194,56 @@ fn application_posix(mut table: TaskIdentities, mut k: Kernel, r: Request, tasks
         return false
     }
     try {
-        let arm = new_setting(r)?
+        let arm = new_setting(r, timer.clock)?
         // Snapshot the input before copying the old value, since both
         // pointers may alias. Linux installs the new setting even if
         // copying the old one subsequently returns EFAULT.
         let code = if r.d == 0 { 0u32 } else { r.copy_out(r.d, timer_status(timer, k.offsets)?) }
-        let capture = id < POSIX_TIMER_LIMIT && !tasks.is_empty() && r.fd == tasks[0].notify
-        let index = Option<u64>.None
-        if capture {
-            if !r.valid() { return true }
-            let pid = if tid == tasks[0].pid { tid } else { request_group(r) }
-            index = k.process_log.posix.owner(pid, true) ?? Option<u64>.None
-        }
         if !r.complete(0, code) { return true }
         timer.arm = arm
         table.timers.put(group, timer)
         if code == 0 { k.task_completions = k.task_completions + 1 }
-        if capture {
-            if index is .Some(i) { k.process_log.posix.owners[i].remember(id, arm) }
-            else { k.process_log.posix.incomplete = true }
-        }
     } catch { std.os.Errno { code } => r.respond(0, code.to_u32()) }
     true
 }
 
-// Validation precedes copyout. Deleting an owned deadline retires it
-// before the original task frees its kernel ID. Signal delivery and
-// overrun counts of armed signal timers stay with their native queue.
-priv fn query_posix(mut table: TaskIdentities, offsets: RingOffsets, r: Request) -> bool
+// Validate the ID before touching the output. A native timer may
+// already have a pending signal and a nonzero overrun count. Only
+// Linux can query that queue under the original caller's credentials.
+fn timer_query(table: TaskIdentities, r: Request) -> Option<TaskTimer>
     needs { Linux } fails { std.os.Errno } {
     let id = r.a & 0xffffffff
     if id > 0x7fffffff { fail std.os.Errno { code: 22 } }
     let tid = r.tid.to_i32()
-    let group = timer_owner(table, tid) ?? { return false }
+    let group = timer_owner(table, tid) ?? { return .None }
     let timer = current_timer(table, group, tid, id)
     if timer.kind is .Deleted { fail std.os.Errno { code: 22 } }
-    if r.nr == 226 {
-        if timer.kind is .Native {
-            let actual = backing_timer(tid, id)
-            if actual.kind is .Deleted { fail std.os.Errno { code: 22 } }
-            if actual.kind is .Native { return false }
-        }
-        table.timers.put(group, TaskTimer { id, kind: .Deleted })
-        return false
-    }
-    if timer.kind is .Native { return false }
-    if r.nr == 224 { stopped_output(tid, r.b, timer_status(timer, offsets)?)? }
-    true
+    if timer.kind is .Native { return .None }
+    .Some(timer)
+}
+
+fn serve_timer_query(table: TaskIdentities, mut k: Kernel, mut window: InitMemory, tasks: Vec<Task>, r: Request)
+    needs { Linux } {
+    if !r.valid() { return }
+    try {
+        let timer = timer_query(table, r)? ?? { r.direct(); return }
+        let code = if r.nr == 224 { window.output(tasks, r, r.b, timer_status(timer, k.offsets)?) } else { 0u32 }
+        if r.complete(0, code) && code == 0 { k.task_completions = k.task_completions + 1 }
+    } catch { std.os.Errno { code } => r.respond(0, code.to_u32()) }
+}
+
+// Retire the deadline in the trace stop, before the task itself
+// releases its process-local kernel ID.
+fn retire_posix(mut table: TaskIdentities, r: Request) needs { Linux } fails { std.os.Errno } {
+    let id = r.a & 0xffffffff
+    if id > 0x7fffffff { fail std.os.Errno { code: 22 } }
+    let tid = r.tid.to_i32()
+    let group = timer_owner(table, tid) ?? { return }
+    let timer = table.timers.get(group, id) ?? TaskTimer { id, kind: .Native }
+    if timer.kind is .Native { timer = backing_timer(tid, id) }
+    if timer.kind is .Deleted { fail std.os.Errno { code: 22 } }
+    if timer.kind is .Native { return }
+    table.timers.put(group, TaskTimer { id, kind: .Deleted })
 }
 
 test "timer metadata distinguishes silent clocks and unsupported records" {
@@ -218,7 +256,7 @@ test "timer metadata distinguishes silent clocks and unsupported records" {
     assert lookup_timer("", 2)?.is_none() && lookup_timer(first, 5)?.is_none()
     assert (try lookup_timer("ID: 1\n", 1)).is_err()
     let tai = lookup_timer(other.replace("ClockID: 7", "ClockID: 11"), 5)? ?? { assert false; return }
-    assert tai.kind is .Unarmed
+    assert tai.kind is .Silent && tai.clock == 11
 }
 
 test "silent timer deadlines preserve absolute phase and relative clock choice" {
@@ -232,6 +270,7 @@ test "silent timer deadlines preserve absolute phase and relative clock choice" 
     assert time_left(arm, 7, offsets, 95) == 20
     assert time_left(arm, 7, offsets, 122) == 13
     assert time_left(arm, 0, offsets, 122) == 18
+    assert time_left(arm, 11, RingOffsets { mono: TimeOffset { secs: 10 } }, 122) == 18
     assert time_left(TimerArm {}, 1, offsets, 13) == 0
 }
 
@@ -246,7 +285,9 @@ test "timer ownership follows thread group generations and ends at exec" {
     table.forget(1)
     assert table.timers.get(id, 2).is_some()
     table.timers.put(id, TaskTimer { id: 2, kind: .Deleted })
-    table.timers.creating(id)
+    table.timers.creating(id, "ID: 2\nsignal: 0/0000000000000000\nnotify: none/pid.7\nClockID: 7\n")
+    assert table.timers.get(id, 2).is_some()
+    table.timers.creating(id, "")
     assert table.timers.get(id, 2).is_none()
     table.timers.put(id, TaskTimer { id: 4096, kind: .Silent, clock: 1 })
     table.executed(2, fresh_group(), .None)
@@ -259,9 +300,56 @@ test "timer slot exhaustion retains known timers and keeps untracked setters nat
         timers.put(1, TaskTimer { id: 1000 + i, kind: .Silent, clock: 1 })
     }
     timers.put(1, TaskTimer { id: 1001, kind: .Deleted })
-    timers.creating(1)
+    timers.creating(1, "")
     let first = timers.get(1, 1000) ?? { assert false; return }
     let extra = timers.get(1, 12345) ?? { assert false; return }
     assert first.kind is .Silent && extra.kind is .Native
     assert timers.get(2, 1000).is_none()
+}
+
+
+// The sealed loader created every replay timer and checked each return
+// value before any guest thread could run. The recorded start samples
+// are authoritative here only. Keep armed signal timers native, and
+// never infer a deadline from a missing or inconsistent replay record.
+fn restored_timers(mut table: TaskIdentities, pid: i32, records: Vec<PosixTimer>, log: PosixLog) {
+    let group = timer_owner(table, pid) ?? { return }
+    for t in records {
+        if t.value() == 0 { continue }
+        let id = t.id.to_u64()
+        let timer = TaskTimer { id, kind: .Native }
+        if t.notify == 1 {
+            for owner in log.owners {
+                if owner.pid != pid || id >= owner.arms.len() { continue }
+                let arm = owner.arms[id]
+                if arm.known && arm.value == t.value() && arm.period == t.period && arm.absolute == (t.flags() != 0) {
+                    timer = TaskTimer { id, kind: .Silent, clock: t.clock, arm }
+                }
+                break
+            }
+        }
+        table.timers.put(group, timer)
+    }
+}
+
+test "only matched sealed replay arms become silent task timers" {
+    let table = TaskIdentities {}
+    let base = PosixTimer { id: 0, clock: 7, notify: 1, signal: 0, payload: 0, remaining: 50 }
+    let signal = base
+    signal.id = 1
+    signal.notify = 0
+    signal.signal = 14
+    let mismatch = base
+    mismatch.id = 2
+    let arm = TimerArm { value: 50, boot: 100 }
+    let log = PosixLog { owners: [PosixOwner { pid: 91, pin: -1, arms: [arm, arm, TimerArm {}] }] }
+    let task = TaskImage { cwd: "/", umask: 18, posix: [base, signal, mismatch] }
+    resume_identities(mut table, 91, task, [], log)
+    let group = timer_owner(table, 91) ?? { assert false; return }
+    let silent = table.timers.get(group, 0) ?? { assert false; return }
+    assert silent.kind is .Silent && silent.arm.boot == 100 && silent.clock == 7
+    for id in [1u64, 2] {
+        let native = table.timers.get(group, id) ?? { assert false; return }
+        assert native.kind is .Native
+    }
 }

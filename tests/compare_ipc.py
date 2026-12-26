@@ -1,4 +1,4 @@
-"""Compare credentials and private IPC in two disposable rootless OCI guests."""
+"""Compare runb credentials and IPC to runsc, or private IPC to an isolated Linux namespace."""
 
 import argparse
 import inspect
@@ -10,7 +10,7 @@ import tempfile
 from compare import fixture
 
 
-def observe_guest():
+def observe_guest(ipc_only=False):
     import ctypes as c
     import errno
     import json
@@ -38,93 +38,94 @@ def observe_guest():
             os._exit(0 if action() else 1)
         return os.waitpid(child, 0)[1]
 
-    def isolated(name, action):
-        # Changing IDs or dropping capabilities in this child must not
-        # affect any subsequent comparison in the base guest.
-        r, w = os.pipe()
-        child = os.fork()
-        if not child:
+    if not ipc_only:
+        def isolated(name, action):
+            # Changing IDs or dropping capabilities in this child must not
+            # affect any subsequent comparison in the base guest.
+            r, w = os.pipe()
+            child = os.fork()
+            if not child:
+                os.close(r)
+                os.write(w, json.dumps(action()).encode())
+                os._exit(0)
+            os.close(w)
+            value = os.read(r, 1024)
             os.close(r)
-            os.write(w, json.dumps(action()).encode())
-            os._exit(0)
-        os.close(w)
-        value = os.read(r, 1024)
-        os.close(r)
-        status = os.waitpid(child, 0)[1]
-        results[name] = json.loads(value) if value and not status else {"child status": status}
+            status = os.waitpid(child, 0)[1]
+            results[name] = json.loads(value) if value and not status else {"child status": status}
 
-    results["uid"] = os.getresuid()
-    results["gid"] = os.getresgid()
-    results["groups"] = os.getgroups()
-    with open("/proc/self/status", encoding="ascii") as status:
-        lines = dict(line.rstrip("\n").split(":", 1) for line in status if ":" in line)
-    for name, field in (("uid", "Uid"), ("gid", "Gid"), ("groups", "Groups")):
-        reported = [int(part) for part in lines.get(field, "").split()]
-        actual = reported if name == "groups" else reported[:3]
-        results[name + " matches proc"] = field in lines and list(results[name]) == actual
-    record("getgroups invalid size", libc.getgroups(-1, None))
-    record("setresuid", libc.setresuid(-1, os.geteuid(), -1))
-    record("setresgid", libc.setresgid(-1, os.getegid(), -1))
-    record("filesystem UID", libc.setfsuid(-1))
-    record("filesystem GID", libc.setfsgid(-1))
-    record("setgroups empty", libc.setgroups(0, None))
-    record("setuid self", libc.setuid(os.getuid()))
-    record("setgid self", libc.setgid(os.getgid()))
-    record("setreuid unchanged", libc.setreuid(-1, -1))
-    record("setregid unchanged", libc.setregid(-1, -1))
-    isolated("setresuid different", lambda: result(libc.setresuid(-1, 123 if os.getuid() == 0 else 0, -1)))
-    isolated("setresgid different", lambda: result(libc.setresgid(-1, 456 if os.getgid() == 0 else 0, -1)))
-    isolated("setgroups one", lambda: result(libc.setgroups(1, (c.c_uint32 * 1)(456))))
-    record("no new privileges", libc.prctl(39, 0, 0, 0, 0))
-    record("get keepcaps", libc.prctl(7, 0, 0, 0, 0))
-    isolated("clear keepcaps", lambda: result(libc.prctl(8, 0, 0, 0, 0)))
-    record("securebits", libc.prctl(27, 0, 0, 0, 0))
-    header = (c.c_uint32 * 2)()
-    record("capget version discovery", libc.syscall(125, header, None))
-    results["capability version"] = header[0]
-    for version in (0x19980330, 0x20071026, 0x20080522):
-        header[0] = version
-        caps = (c.c_uint32 * 6)()
-        rc = libc.syscall(125, header, caps)
-        results[f"capget {version:x}"] = list(caps) if rc == 0 else result(rc)
-    record("capset empty", libc.syscall(126, header, (c.c_uint32 * 6)()))
-    header[1] = os.getpid()
-    record("capget own TID", libc.syscall(125, header, caps))
-    header[1] = 0x7fffffff
-    record("capget absent task", libc.syscall(125, header, caps))
-    header[1] = 0
-    isolated("capset unprivileged SETUID",
-             lambda: result(libc.syscall(126, header, (c.c_uint32 * 6)(128, 128))))
-    record("bounding CAP_SETUID", libc.prctl(23, 7, 0, 0, 0))
-    record("ambient CAP_SETUID", libc.prctl(47, 1, 7, 0, 0))
-    record("ambient clear", libc.prctl(47, 4, 0, 0, 0))
+        results["uid"] = os.getresuid()
+        results["gid"] = os.getresgid()
+        results["groups"] = os.getgroups()
+        with open("/proc/self/status", encoding="ascii") as status:
+            lines = dict(line.rstrip("\n").split(":", 1) for line in status if ":" in line)
+        for name, field in (("uid", "Uid"), ("gid", "Gid"), ("groups", "Groups")):
+            reported = [int(part) for part in lines.get(field, "").split()]
+            actual = reported if name == "groups" else reported[:3]
+            results[name + " matches proc"] = field in lines and list(results[name]) == actual
+        record("getgroups invalid size", libc.getgroups(-1, None))
+        record("setresuid", libc.setresuid(-1, os.geteuid(), -1))
+        record("setresgid", libc.setresgid(-1, os.getegid(), -1))
+        record("filesystem UID", libc.setfsuid(-1))
+        record("filesystem GID", libc.setfsgid(-1))
+        record("setgroups empty", libc.setgroups(0, None))
+        record("setuid self", libc.setuid(os.getuid()))
+        record("setgid self", libc.setgid(os.getgid()))
+        record("setreuid unchanged", libc.setreuid(-1, -1))
+        record("setregid unchanged", libc.setregid(-1, -1))
+        isolated("setresuid different", lambda: result(libc.setresuid(-1, 123 if os.getuid() == 0 else 0, -1)))
+        isolated("setresgid different", lambda: result(libc.setresgid(-1, 456 if os.getgid() == 0 else 0, -1)))
+        isolated("setgroups one", lambda: result(libc.setgroups(1, (c.c_uint32 * 1)(456))))
+        record("no new privileges", libc.prctl(39, 0, 0, 0, 0))
+        record("get keepcaps", libc.prctl(7, 0, 0, 0, 0))
+        isolated("clear keepcaps", lambda: result(libc.prctl(8, 0, 0, 0, 0)))
+        record("securebits", libc.prctl(27, 0, 0, 0, 0))
+        header = (c.c_uint32 * 2)()
+        record("capget version discovery", libc.syscall(125, header, None))
+        results["capability version"] = header[0]
+        for version in (0x19980330, 0x20071026, 0x20080522):
+            header[0] = version
+            caps = (c.c_uint32 * 6)()
+            rc = libc.syscall(125, header, caps)
+            results[f"capget {version:x}"] = list(caps) if rc == 0 else result(rc)
+        record("capset empty", libc.syscall(126, header, (c.c_uint32 * 6)()))
+        header[1] = os.getpid()
+        record("capget own TID", libc.syscall(125, header, caps))
+        header[1] = 0x7fffffff
+        record("capget absent task", libc.syscall(125, header, caps))
+        header[1] = 0
+        isolated("capset unprivileged SETUID",
+                 lambda: result(libc.syscall(126, header, (c.c_uint32 * 6)(128, 128))))
+        record("bounding CAP_SETUID", libc.prctl(23, 7, 0, 0, 0))
+        record("ambient CAP_SETUID", libc.prctl(47, 1, 7, 0, 0))
+        record("ambient clear", libc.prctl(47, 4, 0, 0, 0))
 
-    def identity(data):
-        pid, uid, gid = struct.unpack("=iII", data)
-        return [pid == os.getpid(), uid, gid]
+        def identity(data):
+            pid, uid, gid = struct.unpack("=iII", data)
+            return [pid == os.getpid(), uid, gid]
 
-    try:
-        a, b = socket.socketpair(type=socket.SOCK_DGRAM)
-        with a, b:
-            results["peer credentials"] = identity(b.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-            b.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-            a.send(b"credentials")
-            _, ancillary, _, _ = b.recvmsg(32, socket.CMSG_SPACE(12))
-            results["message credentials"] = [identity(data) for level, kind, data in ancillary
-                                              if level == socket.SOL_SOCKET and kind == socket.SCM_CREDENTIALS]
-    except OSError as error:
-        results["message credentials"] = errno.errorcode[error.errno]
+        try:
+            a, b = socket.socketpair(type=socket.SOCK_DGRAM)
+            with a, b:
+                results["peer credentials"] = identity(b.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                b.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                a.send(b"credentials")
+                _, ancillary, _, _ = b.recvmsg(32, socket.CMSG_SPACE(12))
+                results["message credentials"] = [identity(data) for level, kind, data in ancillary
+                                                  if level == socket.SOL_SOCKET and kind == socket.SCM_CREDENTIALS]
+        except OSError as error:
+            results["message credentials"] = errno.errorcode[error.errno]
 
-    serial = libc.syscall(250, 1, b"ipc-test")
-    results["session ring"] = True if serial > 0 else result(serial)
-    if serial > 0:
-        buf = c.create_string_buffer(128)
-        if record("ring description size", libc.syscall(250, 6, serial, buf, 128)):
-            results["ring description"] = buf.value.decode()
-        record("ring read", libc.syscall(250, 11, serial, None, 0))
-        results["ring join by name"] = libc.syscall(250, 1, b"ipc-test") == serial
-        results["ring inherited"] = fork_and_wait(lambda: libc.syscall(250, 0, -3, 0) == serial)
-        record("ring owner permissions", libc.syscall(250, 5, serial, 0x3f3f0000))
+        serial = libc.syscall(250, 1, b"ipc-test")
+        results["session ring"] = True if serial > 0 else result(serial)
+        if serial > 0:
+            buf = c.create_string_buffer(128)
+            if record("ring description size", libc.syscall(250, 6, serial, buf, 128)):
+                results["ring description"] = buf.value.decode()
+            record("ring read", libc.syscall(250, 11, serial, None, 0))
+            results["ring join by name"] = libc.syscall(250, 1, b"ipc-test") == serial
+            results["ring inherited"] = fork_and_wait(lambda: libc.syscall(250, 0, -3, 0) == serial)
+            record("ring owner permissions", libc.syscall(250, 5, serial, 0x3f3f0000))
 
     # Compare observable metadata, excluding unstable identifiers and times.
     key = 424264
@@ -245,14 +246,14 @@ def observe_guest():
     print(json.dumps(results, sort_keys=True))
 
 
-def probe(runtime, platform, nofile, nonroot):
+def probe(runtime, platform, nofile, nonroot, ipc_only=False):
     with tempfile.TemporaryDirectory(prefix="rb-ipc-compare-") as directory:
         base = Path(directory)
         bundle, config = fixture(base)
         if nonroot:
             config["process"]["user"] = {"uid": 123, "gid": 456}
         config["process"]["rlimits"] = [{"type": "RLIMIT_NOFILE", "soft": nofile, "hard": 1024}]
-        program = inspect.getsource(observe_guest) + "\nobserve_guest()\n"
+        program = inspect.getsource(observe_guest) + f"\nobserve_guest(ipc_only={ipc_only!r})\n"
         config["process"]["args"] = ["/usr/bin/python3", "-ISB", "-c", program]
         (bundle / "config.json").write_text(json.dumps(config))
         state = base / "state"
@@ -267,20 +268,101 @@ def probe(runtime, platform, nofile, nonroot):
         return json.loads(completed.stdout)
 
 
+def linux_probe(nofile, nonroot):
+    """Run the IPC subset only after entering a disposable Linux IPC namespace."""
+    uid, gid = (123, 456) if nonroot else (0, 0)
+    ipc = Path("/proc/self/ns/ipc").stat().st_ino
+    program = f"""
+import os, resource
+if os.stat("/proc/self/ns/ipc").st_ino == {ipc} or (os.getuid(), os.getgid()) != ({uid}, {gid}):
+    raise RuntimeError("expected a private Linux IPC namespace and mapped caller")
+resource.setrlimit(resource.RLIMIT_NOFILE, ({nofile}, 1024))
+{inspect.getsource(observe_guest)}
+observe_guest(ipc_only=True)
+"""
+    completed = subprocess.run(
+        ["unshare", "--user", f"--map-user={uid}", f"--map-group={gid}", "--ipc", "--pid",
+         "--fork", "--kill-child=SIGKILL", "--mount", "--mount-proc", "--",
+         "/usr/bin/python3", "-ISB", "-c", program],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, timeout=20, check=True,
+    )
+    return json.loads(completed.stdout)
+
+
+def linux_expectations(nonroot):
+    # Check the names and values as well as comparing the two guests. Two
+    # identical early failures (for example, msgget) must not count as parity.
+    uid, gid = (123, 456) if nonroot else (0, 0)
+    owner = [424264, uid, gid, uid, gid, 0o600]
+    return {
+        "msgget": "created", "msgget exclusive": "EEXIST", "msgsnd": 0, "msgsnd empty": 0,
+        "msgctl IPC_STAT": 0, "msgctl IPC_SET": 0, "msgctl IPC_RMID": 0,
+        "msgctl MSG_INFO": 0, "msgctl MSG_STAT_ANY": True, "message owner": owner,
+        "message bytes and count": [5, 1], "message sender": True,
+        "message changed mode": 0o640, "message changed limit": 512,
+        "msgrcv": 5, "msgrcv MSG_COPY": 5, "msgrcv short buffer": "E2BIG",
+        "msgrcv negative selector": 0, "msgrcv empty": "ENOMSG",
+        "message bytes": "020000000000000068656c6c6f",
+
+        "semget": "created", "semget larger": "EINVAL", "semaphore owner": owner,
+        "semaphore count": 1, "semaphore array": 7, "semop": 0, "semtimedop deadline": "EAGAIN",
+        "semctl IPC_STAT": 0, "semctl IPC_SET": 0, "semctl IPC_RMID": 0, "semctl SEM_INFO": 0,
+        "semctl SEM_STAT_ANY": True, "semctl SETALL": 0, "semctl GETALL": 0, "semctl SETVAL": 0,
+        "semctl GETPID": True, "semctl GETNCNT": 0, "semctl GETZCNT": 0,
+        "SEM_UNDO child exit": 0, "value after SEM_UNDO": 2,
+
+        "shmget": "created", "shmget larger": "EINVAL", "segment owner": owner,
+        "segment size": 4097, "segment changed mode": 0o640, "segment marked": True,
+        "shmctl IPC_STAT": 0, "shmctl IPC_SET": 0, "shmctl IPC_RMID": 0, "shmctl SHM_INFO": 0,
+        "shmctl SHM_STAT_ANY": True, "shmctl attached": 0, "shmctl removed": 0,
+        "created by caller": True, "shmat": "attached", "shmat child exit": 0,
+        "attachment count": 1, "key cleared": True, "key after IPC_RMID": "ENOENT",
+        "data after IPC_RMID": 67, "shmdt": 0,
+
+        "mq_open": "created", "mq_getattr": 0, "queue attributes": [2048, 2, 16, 0],
+        "mq_notify SIGEV_NONE": 0, "mq_send": 0, "mq_receive": 5, "mq_receive empty": "EAGAIN",
+        "mq data": ["68656c6c6f", 7], "mq_unlink": 0,
+    }
+
+
+def check_linux_baseline(left, right, args):
+    linux = linux_expectations(args.nonroot)
+    runb = dict(linux)
+    if args.platform == "notify" or args.nofile < 1024:
+        # Registration requires a traced file table. Keep the difference
+        # visible in the comparison, and make --strict fail on it as usual.
+        runb["mq_notify SIGEV_NONE"] = "EPERM"
+    errors = 0
+    for target, actual, expected in [("Linux", right, linux), ("runb", left, runb)]:
+        for name in sorted(actual.keys() | expected.keys()):
+            if name not in actual or name not in expected or json.dumps(actual[name]) != json.dumps(expected[name]):
+                print("UNEXPECTED", target, name, actual.get(name), "expected", expected.get(name))
+                errors += 1
+    if errors:
+        raise SystemExit(f"{errors} unexpected IPC observations")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", default="./runb")
-    parser.add_argument("--runsc", default="runsc")
+    reference = parser.add_mutually_exclusive_group()
+    reference.add_argument("--runsc", default="runsc")
+    reference.add_argument("--linux", action="store_true",
+                           help="check only IPC against Linux in fresh namespaces and a fixed baseline")
     parser.add_argument("--platform", choices=["systrap", "ptrace", "notify"], help="runb backend")
     parser.add_argument("--nofile", type=int, choices=[512, 1024], default=512,
                         help="use 1024 to include private descriptor lifetime tracking")
     parser.add_argument("--nonroot", action="store_true", help="run the guest as UID 123 and GID 456")
     parser.add_argument("--strict", action="store_true", help="fail if any result differs")
     args = parser.parse_args()
-    for runtime in (args.runtime, args.runsc):
+    for runtime in ([args.runtime] if args.linux else [args.runtime, args.runsc]):
         print(subprocess.check_output([runtime, "--version"], text=True).splitlines()[0], flush=True)
-    left = probe(args.runtime, args.platform, args.nofile, args.nonroot)
-    right = probe(args.runsc, None, args.nofile, args.nonroot)
+    left = probe(args.runtime, args.platform, args.nofile, args.nonroot, ipc_only=args.linux)
+    if args.linux:
+        print("Linux", Path("/proc/sys/kernel/osrelease").read_text().strip(), flush=True)
+        right = linux_probe(args.nofile, args.nonroot)
+    else:
+        right = probe(args.runsc, None, args.nofile, args.nonroot)
     names = sorted(left.keys() | right.keys())
     matched = 0
     for name in names:
@@ -290,6 +372,8 @@ def main():
         else:
             print("DIFFERENCE", name, left.get(name), "vs", right.get(name))
     print(f"{matched}/{len(names)} matching observations")
+    if args.linux:
+        check_linux_baseline(left, right, args)
     if args.strict and matched != len(names):
         raise SystemExit(1)
 

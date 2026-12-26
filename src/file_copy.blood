@@ -1,0 +1,126 @@
+namespace bvisor
+
+const COPY_LIMIT: u64 = 1048576
+const COPY_CURRENT: u64 = 0xffffffffffffffff
+
+priv fn copy_offset(r: Request, address: u64) -> u64 needs { Linux } fails { std.os.Errno } {
+    if address == 0 { return COPY_CURRENT }
+    let offset = std.bytes.load_u64_le(r.input(address, 8)?, 0)
+    if offset > 0x7fffffffffffffff { fail std.os.Errno { code: 22 } }
+    offset
+}
+
+priv fn copy_advance(mut window: InitMemory, tasks: Vec<Task>, r: Request, address: u64, value: u64, n: u64)
+    -> u32 needs { Linux } {
+    if address == 0 { return 0 }
+    let data = std.bytes.Bytes.zeroed(8)
+    data.put_u64_le(0, value + n)
+    window.output(tasks, r, address, data)
+}
+
+// Take both references before reading user offsets. The pins name exact
+// open descriptions, not paths or descriptor numbers in the supervisor.
+// Use one bounded operation for shared offsets, seals and partial copies.
+fn application_copy(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitMemory)
+    needs { Linux } fails { std.os.Errno } {
+    if r.flags6 != 0 { fail std.os.Errno { code: 1 } }
+    if r.e > COPY_LIMIT || (r.a & 0xffffffff) == (r.c & 0xffffffff) || !shared_charge_domain(k.group) ||
+        (io_file_limit(r) ?? 0) != COPY_CURRENT { r.direct(); return }
+    let input = k.vfs.tables.borrow(tasks, r)?
+    defer input.release()
+    let target = r
+    target.a = r.c
+    let output = k.vfs.tables.borrow(tasks, target)?
+    defer output.release()
+    let source = stat_words(input.fd)?
+    let dest = stat_words(output.fd)?
+    if source[0] != dest[0] || (source[3] & 0xf000) != 0x8000 || (dest[3] & 0xf000) != 0x8000 ||
+        !private_memory_file(k.filesystems, input.fd, source, fs_type(input.fd)?) ||
+        !private_memory_file(k.filesystems, output.fd, dest, fs_type(output.fd)?) ||
+        !k.vfs.file_actor(r)? { r.direct(); return }
+    // Let the caller resolve exceptional addresses and offsets before
+    // committing any operation. No guest pointer crosses the channel.
+    let a = copy_offset(r, r.b) ?? { r.direct(); return }
+    let b = copy_offset(r, r.d) ?? { r.direct(); return }
+    let packet = std.bytes.Bytes.with_capacity(24)
+    packet.push_u32_le(326)
+    packet.push_u32_le(r.e.to_u32())
+    packet.push_u64_le(a)
+    packet.push_u64_le(b)
+    if !r.valid() { return }
+    let reply = file_pins_reply(k.vfs.worker, [input.fd, output.fd], packet, 4, true)?
+    let n = std.bytes.load_u32_le(reply, 4).to_u64()
+    if n > r.e { fail std.os.Errno { code: 5 } }
+    if n > 0 {
+        // Update in argument order even if one store faults or the two
+        // output pointers alias. A completed copy must never be retried.
+        let first = copy_advance(mut window, tasks, r, r.b, a, n)
+        let second = copy_advance(mut window, tasks, r, r.d, b, n)
+        if first != 0 || second != 0 { fail std.os.Errno { code: 14 } }
+    }
+    k.vfs.copies = k.vfs.copies + 1
+    r.respond(n, 0)
+}
+
+fn worker_copy(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    if data.len() != 24 || pins.len() != 2 || pins[0] != 2 || pins[1] != 3 { fail std.os.Errno { code: 22 } }
+    let count = std.bytes.load_u32_le(data, 4).to_u64()
+    let a = std.bytes.load_u64_le(data, 8)
+    let b = std.bytes.load_u64_le(data, 16)
+    if count > COPY_LIMIT || (a != COPY_CURRENT && a > 0x7fffffffffffffff) ||
+        (b != COPY_CURRENT && b > 0x7fffffffffffffff) { fail std.os.Errno { code: 22 } }
+    let st = stat_words(2)?
+    let device = st[0]
+    if (st[3] & 0xf000) != 0x8000 || fs_type(2)? != 0x01021994 { fail std.os.Errno { code: 13 } }
+    // fstat only. The worker has no path lookup permission on slot 3.
+    let _ = Linux.stat_pin(5, 3, mut st)?
+    if device != st[0] || (st[3] & 0xf000) != 0x8000 || fs_type(3)? != 0x01021994 {
+        fail std.os.Errno { code: 13 }
+    }
+    let local = copy_in(data[8..24])?
+    defer Linux.free(local)
+    let offset_in = if a == COPY_CURRENT { 0u64 } else { local }
+    let offset_out = if b == COPY_CURRENT { 0u64 } else { local + 8 }
+    let result = std.bytes.Bytes.zeroed(8)
+    let n = Linux.copy_files(326, 2, offset_in, 3, offset_out, count, 0)?
+    result.put_u32_le(4, n.to_u32())
+    result
+}
+
+fn worker_copy_filter(mut b: std.bytes.Bytes) {
+    let op = std.bytes.Bytes.new()
+    require_scalar(mut op, 16, 2)
+    require_scalar(mut op, 32, 3)
+    require_scalar(mut op, 56, 0)
+    require_scalar(mut op, 52, 0)
+    insn(mut op, 0x20, 0, 0, 48)
+    insn(mut op, 0x25, 0, 1, COPY_LIMIT.to_u32())
+    ret(mut op, EPERM)
+    ret(mut op, ALLOW)
+    guarded(mut b, 326, op)
+}
+
+test "a file copy requires two ordered pins, no flags and a bounded byte count" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 326)
+    let guest = workload_filter(FilterConfig { file_worker: true, guest_fuse: true })
+    for role in [Worker.FileChanges, Worker.DockerFileSetup, Worker.DockerFileAccess] {
+        let worker = worker_policy(role)
+        for input in 0..5 {
+            data.put_u64_le(16, input)
+            for output in 0..5 {
+                data.put_u64_le(32, output)
+                for flags in [0u32, 1, 0xffffffff] {
+                    data.put_u32_le(56, flags)
+                    for size in [0u64, COPY_LIMIT, COPY_LIMIT + 1, 1u64 << 32] {
+                        data.put_u64_le(48, size)
+                        let ok = input == 2 && output == 3 && flags == 0 && size <= COPY_LIMIT
+                        assert evaluate(worker, data)? == (if ok { ALLOW } else { EPERM })
+                        assert evaluate(guest, data)? == (if flags == 0 { NOTIFY } else { EPERM })
+                    }
+                }
+            }
+        }
+    }
+}

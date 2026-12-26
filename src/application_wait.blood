@@ -81,7 +81,20 @@ priv fn known_wait_child(table: TaskIdentities, r: Request, child: i32) -> bool 
     false
 }
 
-// Only an exit poll for a known creator can finish without asking
+// A child can outlive its creator. A stopped sole thread with a live
+// parent link can wait for an adopted SIGCHLD child, including after
+// a subreaper or the creating thread exits. An alternate exit signal
+// may have changed upon adoption, so keep that class native here.
+priv fn adopted_wait_child(table: TaskIdentities, tid: i32, child: i32) -> bool needs { Linux } {
+    let birth = table.births.lookup(child) ?? { return false }
+    if !(birth.wait_class is .Process) { return false }
+    let group = table.group_state(tid) ?? { return false }
+    if group.users != 1 { return false }
+    let status = proc_numeric("/proc/$child/status")
+    (descriptor_info(status, "PPid:") ?? "") == "$tid" && (descriptor_info(status, "Tgid:") ?? "") == "$child"
+}
+
+// Only an exit poll for a verified parent can finish without asking
 // Linux to run its wait selector. A pidfd which is not yet readable
 // proves no exit could have been consumed at that instant. Any event,
 // including a concurrent exit, goes through the caller's atomic wait.
@@ -111,36 +124,57 @@ priv fn wait_running(table: TaskIdentities, r: Request, child: i32, borrowed: i3
     true
 }
 
-// A common process supervisor polls its only child via waitpid(-1) or
-// its current job. With one thread stopped at the call, no sibling can
-// consume an event or create a child. Match a complete children record,
-// not the current group leader's PID, which may no longer exist. Never
-// synthesize a missing-group error from a snapshot of live membership.
-priv fn sole_wait_child(table: TaskIdentities, r: Request) -> bool needs { Linux } fails { std.os.Errno } {
-    if !exit_poll(r) || (r.nr == 247 && (r.d & 1) == 0) { return false }
+// Shells and process supervisors often poll every child in one job.
+// Read only a complete, bounded list for a stopped sole parent. For
+// empty polls each selected child must still be running. A blocking
+// peek may skip live siblings to find an already released exit but
+// must still block in Linux if none is ready.
+priv fn job_children(table: TaskIdentities, r: Request) -> Option<WaitEvent> needs { Linux } fails { std.os.Errno } {
+    if !exit_poll(r) { return .None }
+    let flags = if r.nr == 61 { r.c } else { r.d }
+    let peek = observing_exit(r)
+    if !peek && (flags & 1) == 0 { return .None }
     let tid = r.tid.to_i32()
-    let group = table.group_state(tid) ?? { return false }
-    if group.users != 1 { return false }
+    let group = table.group_state(tid) ?? { return .None }
+    if group.users != 1 { return .None }
     let children = proc_numeric("/proc/$tid/task/$tid/children")
-    if children.len() < 2 || children.len() > 11 || !children.ends_with(" ") { return false }
-    let child = id_number(children[0..children.len() - 1]) ?? { return false }
-    if !table.created(tid, child) { return false }
+    if children.len() < 2 || children.len() > 704 || !children.ends_with(" ") { return .None }
+    let members = children[0..children.len() - 1].clone().split(" ")
+    if members.is_empty() || members.len() > 64 { return .None }
+    let wanted = Option<u64>.None
     if wait_job(r) is .Some(requested) {
-        let wanted = if requested == 0 {
-            job_number(guest_credential_status(r.tid), false) ?? { return false }
+        if !table.jobs.pending.is_empty() { return .None }
+        let job = if requested == 0 {
+            table.pgid(tid) ?? { return .None }
         } else { requested.to_u64() }
-        if wanted == 0 || job_number(guest_credential_status(child.to_u32()), false) != .Some(wanted) {
-            return false
-        }
+        if job == 0 { return .None }
+        wanted = .Some(job)
     }
-    wait_running(table, r, child, -1)?
+    let matched = false
+    let probe = r
+    if peek { probe.d = flags | 1 }
+    for item in members {
+        let child = id_number(item) ?? { return .None }
+        if child <= 0 { return .None }
+        if wanted is .Some(id) {
+            let actual = table.pgid(child) ?? { return .None }
+            if actual != id { continue }
+        }
+        matched = true
+        if peek && table.exits.contains(child) { return retained_exit(table, r, child, -1) }
+        if !table.created(tid, child) && !adopted_wait_child(table, tid, child) { return .None }
+        let birth = table.births.lookup(child) ?? { return .None }
+        if !matches_wait(birth.wait_class, flags) || !wait_running(table, probe, child, -1)? { return .None }
+    }
+    if !matched || (flags & 1) == 0 { return .None }
+    .Some(WaitEvent {})
 }
 
 // Resolve positive task IDs in the actual caller's PID namespace.
-// Nonchildren cannot be reaped. Keep group selection, stop/continue
-// events, blocking, rusage and the atomic reap in the parent thread.
-// A true result denotes an empty nonblocking poll.
-priv fn wait_child(table: TaskIdentities, r: Request, only_init: bool) -> bool needs { Linux } fails { std.os.Errno } {
+// A successful observation reports a released child or a proven
+// empty poll. The original parent performs every consuming wait.
+priv fn wait_child(table: TaskIdentities, r: Request, only_init: bool) -> Option<WaitEvent>
+    needs { Linux } fails { std.os.Errno } {
     let selected = wait_selector(r)?
     let tid = r.tid.to_i32()
     let host = 0i32
@@ -149,12 +183,15 @@ priv fn wait_child(table: TaskIdentities, r: Request, only_init: bool) -> bool n
         defer close(fd)
         if fs_type(fd)? != 0x50494446 { fail std.os.Errno { code: 9 } }
         host = namespace_task(tid, fd) ?? { fail std.os.Errno { code: 10 } }
-        if known_wait_child(table, r, host)? { return wait_running(table, r, host, fd)? }
+        if known_wait_child(table, r, host)? || adopted_wait_child(table, tid, host) {
+            if wait_running(table, r, host, fd)? { return .Some(WaitEvent {}) }
+            return .None
+        }
+        if retained_exit(table, r, host, fd) is .Some(event) { return .Some(event) }
     } else {
         if selected == 0 {
-            // No child or exec job has ever existed in this sandbox.
             if only_init { fail std.os.Errno { code: 10 } }
-            return sole_wait_child(table, r)?
+            return job_children(table, r)?
         }
         if table.members.lookup(tid) is .Some(ids) {
             if selected == ids.pid || selected == ids.tid { fail std.os.Errno { code: 10 } }
@@ -162,25 +199,35 @@ priv fn wait_child(table: TaskIdentities, r: Request, only_init: bool) -> bool n
         let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0)?
         defer close(ns)
         host = task_target(ns, selected) ?? { fail std.os.Errno { code: 10 } }
-        if known_wait_child(table, r, host)? { return wait_running(table, r, host, -1)? }
+        if known_wait_child(table, r, host)? || adopted_wait_child(table, tid, host) {
+            if wait_running(table, r, host, -1)? { return .Some(WaitEvent {}) }
+            return .None
+        }
+        if retained_exit(table, r, host, -1) is .Some(event) { return .Some(event) }
     }
     // Unknown and adopted children need a fresh parent lookup.
     let status = proc_numeric("/proc/$host/status")
     let raw = descriptor_info(status, "PPid:") ?? { fail std.os.Errno { code: 10 } }
     let parent = id_number(raw) ?? { fail std.os.Errno { code: 10 } }
-    if parent == tid { return false }
-    if parent == 0 || parent != request_group(r) { fail std.os.Errno { code: 10 } }
-    false
+    if parent != tid && (parent == 0 || parent != request_group(r)) { fail std.os.Errno { code: 10 } }
+    .None
 }
 
-// Linux clears these six siginfo fields on empty waits and errors. Leave
-// the padding and the rest of the caller's buffer untouched. An invalid
-// destination takes precedence over the selection error.
-priv fn wait_empty(r: Request, error: u32) -> u32 needs { Linux } {
+// Linux writes only six siginfo fields, zeroing them on empty polls
+// and errors. An invalid destination takes precedence over selection
+// errors. Leave padding and the rest of the caller's buffer untouched.
+priv fn wait_reply(r: Request, event: WaitEvent, error: u32) -> u32 needs { Linux } {
     if r.nr != 247 || r.c == 0 { return error }
     if r.c > 0x8000000000000000 - 128 { return 14 }
-    let blank = std.bytes.Bytes.zeroed(24)
-    let local = copy_in(blank) ?? { return 14 }
+    let info = std.bytes.Bytes.zeroed(24)
+    if error == 0 && event.pid != 0 {
+        info.put_u32_le(0, 17)
+        info.put_u32_le(8, event.code)
+        info.put_u32_le(12, event.pid)
+        info.put_u32_le(16, event.uid)
+        info.put_u32_le(20, event.status)
+    }
+    let local = copy_in(info) ?? { return 14 }
     defer Linux.free(local)
     let written = Linux.write_init(r.tid.to_i32(), [local, 24], 1, [r.c, 12, r.c + 16, 12], 2, 0) ?? -1
     if written == 24 { error } else { 14 }

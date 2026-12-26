@@ -41,11 +41,11 @@ fn application_cwd(mut v: ApplicationVfs, r: Request, tasks: Vec<Task>, mut wind
     v.lookups = v.lookups + 1
 }
 
-// Only init with no peers can reuse a cwd pin. Every possible chdir
-// invalidates before entering Linux. Fork, clone and exec jobs end
-// reuse, including CLONE_FS with a separate descriptor table.
-@derive(Copy)
+// Keep at most one active directory handle across the supervisor.
+// CLONE_FS and CLONE_FILES are independent. A private file table alone
+// is insufficient to retain this handle across calls.
 struct CurrentDirectory {
+    private_fs: Set<i32> = Set.new<i32>()
     owner: i32 = 0
     pin: i32 = -1
     hits: u64 = 0
@@ -57,14 +57,20 @@ fn CurrentDirectory.discard(mut cwd: CurrentDirectory) needs { Linux } {
     cwd.owner = 0
 }
 
-fn CurrentDirectory.observe(mut cwd: CurrentDirectory, r: Request, init: i32, single: bool)
-    needs { Linux } {
-    let eligible = single && r.tid.to_i32() == init && init > 0 && r.nr != 80 && r.nr != 81
-    if !eligible {
-        if cwd.owner > 0 { cwd.discard() }
-        return
+fn CurrentDirectory.leave(mut cwd: CurrentDirectory, tid: i32) needs { Linux } {
+    if cwd.owner == tid { cwd.discard() }
+    let _ = cwd.private_fs.remove(tid)
+}
+
+fn CurrentDirectory.born(mut cwd: CurrentDirectory, parent: i32, child: i32, nr: u64, flags: u32) needs { Linux } {
+    cwd.leave(child)
+    if nr == 57 || nr == 58 || (nr == 56 && (flags & 0x200) == 0) {
+        let _ = cwd.private_fs.insert(child)
+    } else {
+        // The child can change the parent's directory without another
+        // stop in the parent. Unknown creation paths are conservative.
+        cwd.leave(parent)
     }
-    cwd.owner = init
 }
 
 fn ApplicationVfs.directory_base(mut v: ApplicationVfs, r: Request, slot: u64)
@@ -78,11 +84,14 @@ fn ApplicationVfs.directory_base(mut v: ApplicationVfs, r: Request, slot: u64)
         }
         return FileBorrow { fd: application_base(r, slot)?, temporary: true }
     }
-    if v.cwd.owner == 0 || v.cwd.owner != r.tid.to_i32() {
-        return FileBorrow { fd: application_base(r, slot)?, temporary: true }
-    }
-    if v.cwd.pin < 0 {
+    let tid = r.tid.to_i32()
+    if v.cwd.owner != tid || v.cwd.pin < 0 {
+        if !v.cwd.private_fs.contains(tid) {
+            return FileBorrow { fd: application_base(r, slot)?, temporary: true }
+        }
+        if v.cwd.pin >= 0 { v.cwd.discard() }
         v.cwd.pin = application_base(r, slot)?
+        v.cwd.owner = tid
     } else {
         if !r.valid() { fail std.os.Errno { code: 2 } }
         v.cwd.hits = v.cwd.hits + 1
@@ -103,22 +112,22 @@ fn application_fchdir(mut v: ApplicationVfs, r: Request, tasks: Vec<Task>)
     r.direct()
 }
 
-test "only an unshared initial task can reuse a working directory" {
+test "working directory ownership follows CLONE_FS independently of CLONE_FILES" {
     provide { Linux } {
-        let cwd = CurrentDirectory {}
-        let r = Request { fd: 0, id: 0, tid: 9, nr: 257, a: 0, b: 0, c: 0 }
-        for nr in [80u32, 81] {
-            r.nr = 257
-            cwd.observe(r, 9, true)
-            assert cwd.owner == 9
-            r.nr = nr
-            cwd.observe(r, 9, true)
-            assert cwd.owner == 0 && cwd.pin < 0
+        for nr in [56u64, 57, 58, 435] {
+            for flags in [0u32, 0x200, 0x400, 0x600] {
+                let cwd = CurrentDirectory { owner: 11 }
+                let _ = cwd.private_fs.insert(11)
+                cwd.born(11, 12, nr, flags)
+                let separate = nr == 57 || nr == 58 || (nr == 56 && (flags & 0x200) == 0)
+                assert cwd.private_fs.contains(11) == separate
+                assert cwd.private_fs.contains(12) == separate
+                assert (cwd.owner == 11) == separate
+                cwd.leave(12)
+                assert cwd.private_fs.contains(11) == separate
+                cwd.leave(11)
+                assert cwd.private_fs.is_empty() && cwd.owner == 0
+            }
         }
-        r.nr = 257
-        cwd.observe(r, 9, false)
-        assert cwd.owner == 0
-        cwd.observe(r, 8, true)
-        assert cwd.owner == 0
     }
 }

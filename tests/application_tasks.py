@@ -352,10 +352,21 @@ for counter in (0, 1, 2, 4, 5, 6):
     assert cpu_value(1, counter, 229) == cpu_value(0, counter, 229) > 0
     assert lib.syscall(229, cpu_id(1, counter), 0) == 0
     error(errno.EFAULT, 228, cpu_id(1, counter), 0)
+    for target in (0, 1):
+        if counter < 4:
+            assert lib.syscall(230, cpu_id(target, counter), 0, iov(0, 0), 0) == 0
+        else:
+            error(errno.EINVAL, 230, cpu_id(target, counter), 0, iov(0, 0), 0)
+    error(errno.EINVAL, 230, cpu_id(0xffffff, counter), 0, iov(0, 0), 0)
+    error(errno.EFAULT, 230, cpu_id(0xffffff, counter), 0, 0, 0)
+    error(errno.EINVAL, 230, cpu_id(1, counter), 0, iov(0, 10**9), 0)
     for nr in (228, 229):
         error(errno.EINVAL, nr, cpu_id(0xffffff, counter), 0)
 for nr in (228, 229):
     error(errno.EINVAL, nr, cpu_id(1, 7), 0)
+error(errno.EFAULT, 230, cpu_id(1, 7), 0, 0, 0)
+error(errno.EINVAL, 230, cpu_id(1, 7), 0, iov(0, 0), 0)
+error(errno.ENOTSUP, 230, cpu_id(1, 3), 0, 0, 0)
 
 # Ordinary scheduling has only priority zero. FIFO and RR expose
 # their priority bounds without granting real-time permissions.
@@ -630,6 +641,8 @@ assert f"Pid:\t{child}\n" in open(f"/proc/self/fdinfo/{fd}").read()
 assert os.read(r, 1) == b"s"
 assert os.getpgid(child) == os.getsid(child) == child
 assert cpu_value(child, 2) >= 0
+assert lib.syscall(230, cpu_id(child, 2), 0, iov(0, 0), 0) == 0
+error(errno.EINVAL, 230, cpu_id(child, 6), 0, iov(0, 0), 0)
 for nr in (228, 229):
     error(errno.EINVAL, nr, cpu_id(child, 6), iov(0, 0))
 error(errno.EPERM, 109, child, child)
@@ -775,6 +788,9 @@ def waiter():
     assert os.getsid(tid) == os.getsid(1) == os.getsid(0)
     assert cpu_value(tid, 2) > 0
     error(errno.EINVAL, 229, cpu_id(tid, 2), iov(0, 0))
+    error(errno.EINVAL, 230, cpu_id(tid, 2), 0, iov(0, 0), 0)
+    error(errno.EINVAL, 230, cpu_id(tid, 6), 0, iov(0, 0), 0)
+    assert lib.syscall(230, cpu_id(1, 6), 0, iov(0, 0), 0) == 0
     worker_head, worker_clear = registrations()
     assert head != worker_head and clear != worker_clear
     ready.set()
@@ -787,6 +803,7 @@ worker.start()
 assert ready.wait(2)
 tid = worker.native_id
 assert cpu_value(tid, 6) > 0
+assert lib.syscall(230, cpu_id(tid, 6), 0, iov(0, 0), 0) == 0
 error(errno.EINVAL, 228, cpu_id(tid, 2), iov(0, 0))
 error(errno.EINVAL, 109, tid, 0)
 error(errno.ESRCH, 234, tid, tid, 0)

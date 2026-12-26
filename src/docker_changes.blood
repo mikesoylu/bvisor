@@ -12,6 +12,66 @@ struct DockerAuthority {
     bound: u64 = 0
 }
 
+fn DockerAuthority.same(a: DockerAuthority, b: DockerAuthority) -> bool {
+    a.effective == b.effective && a.permitted == b.permitted &&
+        a.inheritable == b.inheritable && a.bound == b.bound
+}
+
+// Only pointer-based mutations need retained input between the two
+// ptrace stops. Scalar arguments remain in the original registers.
+// A setgroups comparison includes duplicate IDs. Sort both sides in
+// guest order because the kernel sorts its underlying mapped IDs.
+struct CredentialChange {
+    caps: DockerAuthority
+    groups: Option<Vec<u32>> = .None
+}
+
+struct CredentialChanges {
+    pending: Map<i32, CredentialChange> = Map.new<i32, CredentialChange>()
+    bytes: u64 = 0
+}
+
+priv fn CredentialChange.size(change: CredentialChange) -> u64 {
+    if change.groups is .Some(groups) { return groups.len() * 4 }
+    0
+}
+
+priv fn CredentialChanges.stage(mut d: CredentialChanges, tid: i32, move change: CredentialChange)
+    fails { std.os.Errno } {
+    if d.pending.contains(tid) { fail std.os.Errno { code: 16 } }
+    let bytes = change.size()
+    if bytes > GROUP_SNAPSHOT_BYTES - d.bytes { fail std.os.Errno { code: 12 } }
+    d.bytes = d.bytes + bytes
+    d.pending.insert(tid, change)
+}
+
+fn CredentialChanges.take(mut d: CredentialChanges, tid: i32) -> Option<CredentialChange> {
+    let change = d.pending.remove(tid) ?? { return .None }
+    d.bytes = d.bytes - change.size()
+    .Some(change)
+}
+
+priv fn group_order(data: [u8]) -> Vec<u32> {
+    let groups = Vec.with_capacity<u32>(data.len() / 4)
+    let ordered = true
+    for i in 0..data.len() / 4 {
+        let id = std.bytes.load_u32_le(data, i * 4)
+        if i > 0 && id < groups[i - 1] { ordered = false }
+        groups.push(id)
+    }
+    if !ordered { groups.sort() }
+    groups
+}
+
+priv fn CredentialChange.matches(change: CredentialChange, actual: DockerAuthority, groups: [u8]) -> bool {
+    if !change.caps.same(actual) { return false }
+    let .Some(want) = change.groups else { return groups.is_empty() }
+    if groups.len() != want.len() * 4 { return false }
+    let seen = group_order(groups)
+    for i in 0..want.len() { if seen[i] != want[i] { return false } }
+    true
+}
+
 fn docker_authority(status: str) -> DockerAuthority fails { std.os.Errno } {
     let now = DockerAuthority {
         effective: system_capabilities(status, "CapEff:") ?? { fail std.os.Errno { code: 13 } },
@@ -60,7 +120,7 @@ priv fn docker_cap_word(data: [u8], offset: u64) -> u64 {
     (low | (high << 32)) & ((1u64 << (LAST_CAPABILITY.to_u32() + 1)) - 1)
 }
 
-priv fn docker_capset(before: DockerAuthority, r: Request, status: str) needs { Linux } fails { std.os.Errno } {
+priv fn docker_capset(before: DockerAuthority, r: Request, status: str) -> DockerAuthority needs { Linux } fails { std.os.Errno } {
     let tid = r.tid.to_i32()
     let magic = stopped_bytes(tid, r.a, 4) ?? { fail std.os.Errno { code: 14 } }
     let size = match std.bytes.load_u32_le(magic, 0) {
@@ -82,6 +142,7 @@ priv fn docker_capset(before: DockerAuthority, r: Request, status: str) needs { 
     let requested = DockerAuthority { effective: docker_cap_word(data, 0), permitted: docker_cap_word(data, 4),
         inheritable: docker_cap_word(data, 8), bound: before.bound }
     if !before.admits(requested) { fail std.os.Errno { code: 1 } }
+    requested
 }
 
 priv fn docker_group_ids(count: u32, groups: [u8]) -> bool {
@@ -105,6 +166,34 @@ fn docker_change_request(tid: i32, regs: [u8]) -> Request {
 }
 
 priv fn user_transition(nr: u32) -> bool { nr == 105 || nr == 113 || nr == 117 || nr == 122 }
+
+// Of the filesystem capabilities affected by setfsuid, our Docker
+// ceiling admits only CHOWN, DAC_OVERRIDE, FOWNER and FSETID.
+const DOCKER_FS_CAPS: u64 = 0x1b
+
+// Docker fixes securebits at launch with KEEP_CAPS and NO_SETUID_FIXUP
+// clear. Predict the complete result from the admitted transition.
+// This also covers a refused setfsuid, which returns its prior ID.
+priv fn DockerAuthority.after_ids(before: DockerAuthority, nr: u32,
+    prior: [u32; 4], current: [u32; 4]) -> DockerAuthority {
+    if !user_transition(nr) { return before }
+    let next = before
+    if nr == 122 {
+        if prior[3] == 0 && current[3] != 0 { next.effective = before.effective & ~DOCKER_FS_CAPS }
+        if prior[3] != 0 && current[3] == 0 {
+            next.effective = before.effective | (before.permitted & DOCKER_FS_CAPS)
+        }
+        return next
+    }
+    if (prior[0] == 0 || prior[1] == 0 || prior[2] == 0) &&
+        current[0] != 0 && current[1] != 0 && current[2] != 0 {
+        next.effective = 0
+        next.permitted = 0
+    }
+    if prior[1] == 0 && current[1] != 0 { next.effective = 0 }
+    if prior[1] != 0 && current[1] == 0 { next.effective = before.permitted }
+    next
+}
 
 // Work from the original values throughout setre[ug]id: changing the
 // real ID or setting an effective ID distinct from the original real ID
@@ -140,6 +229,16 @@ priv fn confirmed_ids(r: Request, prior: [u32; 4], after: [u32; 4], effective: u
     after == prior && expected[0] == prior[0] && expected[1] == prior[1] && expected[2] == prior[2]
 }
 
+// No operation on the host is needed when all four IDs already have
+// the requested values. Never treat a different fsuid/fsgid as a no-op.
+// setre[ug]id can update the saved ID as a side effect.
+priv fn unchanged_id(r: Request, ids: [u32; 4]) -> Option<u64> {
+    if r.nr == 122 || r.nr == 123 {
+        if (r.a & 0xffffffff) == ids[3].to_u64() { return .Some(ids[3].to_u64()) }
+    } else if (r.nr == 117 || r.nr == 119) && predicted_ids(r, ids, 0) == ids { return .Some(0) }
+    .None
+}
+
 // A local result skips Linux completely. Only an admitted mutation
 // continues, and even that remains stopped until its result is checked.
 fn docker_change_entry(mut d: TaskCredentials, r: Request) -> Option<u64>
@@ -148,11 +247,12 @@ fn docker_change_entry(mut d: TaskCredentials, r: Request) -> Option<u64>
     let fs = r.nr == 122 || r.nr == 123
     let pointer = r.nr == 116 || r.nr == 126
     let mapped = docker_transition_mapped(r)
-    if !pointer && !mapped {
-        if !fs { fail std.os.Errno { code: 22 } }
+    if !pointer {
+        if !mapped && !fs { fail std.os.Errno { code: 22 } }
         if d.ids.lookup(tid) is .Some(ids) {
-            let previous = if r.nr == 122 { ids.users[3] } else { ids.gids[3] }
-            return .Some(previous.to_u64())
+            let current = if user_transition(r.nr) { ids.users } else { ids.gids }
+            if !mapped { return .Some(current[3].to_u64()) }
+            if unchanged_id(r, current) is .Some(value) { return .Some(value) }
         }
     }
     let status = guest_credential_status(r.tid)
@@ -166,19 +266,23 @@ fn docker_change_entry(mut d: TaskCredentials, r: Request) -> Option<u64>
             if fs { return .Some(current[3].to_u64()) }
             fail std.os.Errno { code: 1 }
         }
-        return .None
+        return unchanged_id(r, current)
     }
     if r.nr == 126 {
-        docker_capset(before, r, status)?
+        let caps = docker_capset(before, r, status)?
+        if caps.same(before) { return .Some(0) }
+        d.changes.stage(tid, CredentialChange { caps })?
         return .None
     }
     if r.nr != 116 || (before.effective & 64) == 0 { fail std.os.Errno { code: 1 } }
     let count = (r.a & 0xffffffff).to_u32()
     if count > 65536 { fail std.os.Errno { code: 22 } }
-    if count != 0 {
+    let groups = if count != 0 {
         let data = stopped_bytes(r.tid.to_i32(), r.b, count.to_u64() * 4) ?? { fail std.os.Errno { code: 14 } }
         if !docker_group_ids(count, data) { fail std.os.Errno { code: 22 } }
-    }
+        group_order(data)
+    } else { Vec.new<u32>() }
+    d.changes.stage(tid, CredentialChange { caps: before, groups: .Some(groups) })?
     .None
 }
 
@@ -192,11 +296,12 @@ fn docker_change_valid(mut d: TaskCredentials, tid: i32, call: PendingTranslatio
     let seen = primary_ids(status) ?? { return false }
     if r.nr == 116 || r.nr == 126 {
         if result != 0 || seen.users != prior.users || seen.gids != prior.gids { return false }
+        let change = d.changes.take(tid) ?? { return false }
         if r.nr == 116 {
             let groups = credential_groups(status) ?? { return false }
-            if !docker_group_ids((r.a & 0xffffffff).to_u32(), groups) { return false }
+            if change.groups.is_none() || !change.matches(after, groups) { return false }
             d.set_groups(tid, move groups)
-        }
+        } else if change.groups.is_some() || !change.matches(after, b"") { return false }
         d.authorities.insert(tid, after)
         return true
     }
@@ -205,9 +310,32 @@ fn docker_change_valid(mut d: TaskCredentials, tid: i32, call: PendingTranslatio
     } else if seen.users != prior.users || !confirmed_ids(r, prior.gids, seen.gids, before.effective, result) {
         return false
     }
+    let expected = before.after_ids(r.nr, prior.users, seen.users)
+    if !expected.same(after) { return false }
     d.ids.insert(tid, seen)
-    d.authorities.insert(tid, after)
+    d.authorities.insert(tid, expected)
     true
+}
+
+test "Docker set-ID transitions derive exactly the permitted and effective capability sets" {
+    let root = [0u32, 0, 0, 0]
+    let user = [123u32, 123, 123, 123]
+    let saved = [123u32, 123, 0, 123]
+    let filesystem = [123u32, 123, 0, 0]
+    let before = DockerAuthority { bound: DOCKER_CAPS_MAX, permitted: 0xda, effective: 0x8a, inheritable: 8 }
+    let dropped = before.after_ids(117, root, saved)
+    assert dropped.effective == 0 && dropped.permitted == 0xda
+    assert dropped.after_ids(117, saved, root).effective == 0xda
+    let regained = dropped.after_ids(122, saved, filesystem)
+    assert regained.effective == 0x1a && regained.permitted == 0xda
+    assert regained.after_ids(122, filesystem, saved).same(dropped)
+    assert before.after_ids(122, root, root).same(before)
+    for call in [106u32, 114, 119, 123] { assert before.after_ids(call, root, user).same(before) }
+    for call in [105u32, 113, 117] {
+        let final = regained.after_ids(call, filesystem, user)
+        assert final.effective == 0 && final.permitted == 0 && final.inheritable == 8
+        assert final.bound == DOCKER_CAPS_MAX
+    }
 }
 
 test "Docker capability changes cannot grow the permitted set or escape its bounding set" {
@@ -242,6 +370,65 @@ test "Docker group changes preserve duplicate mapped IDs and reject short record
     ids.put_u32_le(0, DOCKER_ID_COUNT)
     assert !docker_group_ids(3, ids)
     assert docker_group_ids(0, b"")
+}
+
+test "Docker pointer mutations require exact committed capabilities and groups" {
+    let table = TaskCredentials {}
+    let caps = DockerAuthority { effective: 64, permitted: 192, bound: 192 }
+    let other = DockerAuthority { effective: 128, permitted: 192, bound: 192 }
+    assert caps.admits(other) && !caps.same(other)
+    let group = std.bytes.Bytes.new()
+    for n in [22u32, 9, 65535, 22] { group.push_u32_le(n) }
+    table.changes.stage(5, CredentialChange { caps, groups: .Some(group_order(group)) })?
+    table.changes.stage(7, CredentialChange { caps: other })?
+    assert (try table.changes.stage(5, CredentialChange { caps })).is_err()
+    assert table.changes.bytes == 16
+    let expected = table.changes.take(5) ?? { fail Error { message: "missing group change" } }
+    assert table.changes.bytes == 0 && table.changes.take(5).is_none()
+    let observed = std.bytes.Bytes.new()
+    for n in [9u32, 22, 22, 65535] { observed.push_u32_le(n) }
+    assert expected.matches(caps, observed) && !expected.matches(other, observed)
+    observed.put_u32_le(8, 9)
+    assert !expected.matches(caps, observed) && !expected.matches(caps, observed.view_range(0, 12))
+    let requested = table.changes.take(7) ?? { fail Error { message: "missing capability change" } }
+    assert requested.matches(other, b"") && !requested.matches(caps, b"")
+    table.changes.stage(8, CredentialChange { caps, groups: .Some(group_order(group)) })?
+    table.born(8, 9)
+    assert !table.changes.pending.contains(9)
+    table.forget(8)
+    assert table.changes.bytes == 0 && table.changes.pending.is_empty()
+    table.changes.bytes = GROUP_SNAPSHOT_BYTES - 8
+    assert (try table.changes.stage(10, CredentialChange { caps, groups: .Some(group_order(group)) })).is_err()
+    assert table.changes.pending.is_empty()
+}
+
+test "only equivalent Docker setres and filesystem IDs are resolved locally" {
+    let d = TaskCredentials {}
+    d.ids.insert(1, PrimaryIds { users: [1, 2, 3, 2], gids: [4, 5, 6, 5] })
+    let r = Request { fd: -1, id: 0, tid: 1, nr: 117, a: 1, b: 2, c: 3 }
+    provide { Linux } {
+        assert docker_change_entry(mut d, r)? == .Some(0)
+        r.nr = 119
+        r.a = 0xffffffff
+        r.b = 5
+        r.c = 0xffffffff
+        assert docker_change_entry(mut d, r)? == .Some(0)
+        r.nr = 123
+        r.a = 5
+        assert docker_change_entry(mut d, r)? == .Some(5)
+        r.nr = 122
+        r.a = 2
+        assert docker_change_entry(mut d, r)? == .Some(2)
+    }
+    assert unchanged_id(r, [1, 2, 3, 4]).is_none()
+    r.nr = 117
+    r.a = 1
+    r.b = 2
+    assert unchanged_id(r, [1, 2, 3, 4]).is_none()
+    r.c = 0
+    assert unchanged_id(r, [1, 2, 3, 2]).is_none()
+    r.nr = 113
+    assert unchanged_id(r, [1, 2, 3, 2]).is_none()
 }
 
 test "Docker credential changes require paired stops on every traced backend" {

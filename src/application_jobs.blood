@@ -1,0 +1,215 @@
+namespace bvisor
+
+// Private generation keys belong to process leaders, independently
+// of their numeric job and session IDs. Both IDs can survive the task
+// that first led the job. Threads consult the same membership.
+@derive(Copy)
+struct TaskJob {
+    pgid: u64
+    sid: u64
+}
+
+@derive(Copy)
+struct JobChange {
+    group: u64 = 0
+    serial: u64 = 0
+    next: Option<TaskJob> = .None
+    expected: u64 = 0
+}
+
+struct JobChanges {
+    serial: u64 = 0
+    pending: Map<i32, JobChange> = Map.new<i32, JobChange>()
+}
+
+priv fn visible_job(status: str) -> Option<TaskJob> {
+    let pgid = job_number(status, false) ?? { return .None }
+    let sid = job_number(status, true) ?? { return .None }
+    .Some(TaskJob { pgid, sid })
+}
+
+fn TaskIdentities.membership(table: TaskIdentities, tid: i32) -> Option<TaskJob> {
+    if !table.jobs.pending.is_empty() { return .None }
+    let state = table.group_state(tid) ?? { return .None }
+    state.job
+}
+
+fn TaskIdentities.pgid(table: TaskIdentities, tid: i32) -> Option<u64> needs { Linux } {
+    if table.membership(tid) is .Some(job) { return .Some(job.pgid) }
+    job_number(guest_credential_status(tid.to_u32()), false)
+}
+
+// The caller is stopped while looking up its own job. A concurrent
+// parent can move an unexeced child. A sibling can change the entire
+// group's session. Never save an observation during a transition.
+fn TaskIdentities.own_job(mut table: TaskIdentities, tid: i32) -> Option<TaskJob> needs { Linux } {
+    if table.membership(tid) is .Some(job) { return .Some(job) }
+    let job = visible_job(guest_credential_status(tid.to_u32())) ?? { return .None }
+    table.remember_job(tid, job)
+    .Some(job)
+}
+
+fn TaskIdentities.remember_job(mut table: TaskIdentities, tid: i32, job: TaskJob) {
+    if !table.jobs.pending.is_empty() { return }
+    let task = table.births.lookup(tid) ?? { return }
+    let state = table.groups.lookup(task.group) ?? { return }
+    state.job = .Some(job)
+    table.groups.insert(task.group, state)
+}
+
+// A successful completion binds the sample to this task generation.
+// An incomplete or unavailable procfs view falls back to the same
+// caller's immutable self query. No peer selector reaches this path.
+fn TaskIdentities.answer_job(mut table: TaskIdentities, r: Request) -> bool needs { Linux } {
+    let tid = r.tid.to_i32()
+    if table.membership(tid) is .Some(job) {
+        return r.complete(if r.nr == 124 { job.sid } else { job.pgid }, 0)
+    }
+    if !r.valid() { return false }
+    let job = visible_job(guest_credential_status(r.tid)) ?? { r.direct(); return false }
+    if !r.complete(if r.nr == 124 { job.sid } else { job.pgid }, 0) { return false }
+    table.remember_job(tid, job)
+    true
+}
+
+// Only inherit from an execed creator with no worker since exec.
+// Its parent has lost the setpgid window. A worker could change jobs
+// and exit between fork and the tracer handling its birth event, so
+// a current thread count of one alone is insufficient. Other children
+// sample their actual IDs lazily. Thread births share state.
+fn TaskIdentities.inherit_job(table: TaskIdentities, creator: TaskBirth, kind: WaitClass) -> Option<TaskJob> {
+    if !creator.executed || kind is .Unknown || !table.jobs.pending.is_empty() { return .None }
+    let state = table.groups.lookup(creator.group) ?? { return .None }
+    if state.threaded || state.users != 1 { return .None }
+    state.job
+}
+
+// The caller or its parent can issue setpgid. An entry invalidates
+// the target's record before resuming Linux. Stop on return and
+// publish a new membership only if this operation committed in
+// isolation. Overlapping setters can commit in either order. Use
+// fresh kernel state on the next query in that case.
+fn TaskIdentities.begin_job(mut table: TaskIdentities, tid: i32, target: i32, next: Option<TaskJob>, expected: u64) {
+    table.jobs.serial = table.jobs.serial + 1
+    let serial = if table.jobs.pending.is_empty() { table.jobs.serial } else { 0u64 }
+    let operation = JobChange { serial, next, expected }
+    if table.births.lookup(target) is .Some(task) {
+        if table.groups.lookup(task.group) is .Some(state) {
+            state.job = .None
+            table.groups.insert(task.group, state)
+            operation.group = task.group
+        }
+    }
+    table.jobs.pending.insert(tid, operation)
+}
+
+fn TaskIdentities.finish_job(mut table: TaskIdentities, tid: i32, result: u64) {
+    let change = table.jobs.pending.remove(tid) ?? { return }
+    if change.serial == 0 || change.serial != table.jobs.serial || change.group == 0 ||
+        result != change.expected { return }
+    let state = table.groups.lookup(change.group) ?? { return }
+    state.job = change.next
+    table.groups.insert(change.group, state)
+}
+
+priv fn job_destination(pgid: u32, self_id: u32, session: Option<u64>) -> Option<TaskJob> {
+    let sid = session ?? { return .None }
+    .Some(TaskJob { pgid: if pgid == 0 { self_id.to_u64() } else { pgid.to_u64() }, sid })
+}
+
+// Making the change remains a Linux operation on the actual job,
+// session and controlling terminal. Cache only the successful result
+// of a scalar syscall in the stopped caller's PID namespace.
+fn job_change(mut table: TaskIdentities, r: Request) needs { Linux } fails { std.os.Errno } {
+    let tid = r.tid.to_i32()
+    let ids = table.members.lookup(tid) ?? task_numbers(tid)?
+    if r.nr == 112 {
+        let job = table.own_job(tid)
+        if job is .Some(current) && current.pgid == ids.pid.to_u64() { fail std.os.Errno { code: 1 } }
+        let next = TaskJob { pgid: ids.pid.to_u64(), sid: ids.pid.to_u64() }
+        table.begin_job(tid, tid, .Some(next), ids.pid.to_u64())
+        return
+    }
+    let pid = (r.a & 0xffffffff).to_u32()
+    let group = (r.b & 0xffffffff).to_u32()
+    if group > 0x7fffffff || (group == 0 && pid > 0x7fffffff) { fail std.os.Errno { code: 22 } }
+    if pid == 0 || pid == ids.pid {
+        let job = table.own_job(tid)
+        let sid = Option<u64>.None
+        if job is .Some(current) {
+            if current.sid == ids.pid.to_u64() { fail std.os.Errno { code: 1 } }
+            sid = .Some(current.sid)
+        }
+        table.begin_job(tid, tid, job_destination(group, ids.pid, sid), 0)
+        return
+    }
+    let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0)?
+    defer close(ns)
+    let host = task_target(ns, pid)?
+    if Linux.ioctl_arg(ns, 0x8004b709, host)? != pid.to_i32() { fail std.os.Errno { code: 22 } }
+    let current = guest_credential_status(r.tid)
+    let child = guest_credential_status(host.to_u32())
+    let parent = descriptor_info(child, "PPid:") ?? { fail std.os.Errno { code: 3 } }
+    let own = descriptor_info(current, "Tgid:") ?? { fail std.os.Errno { code: 3 } }
+    if parent != own { fail std.os.Errno { code: 3 } }
+    let sid = job_number(current, true)
+    if sid != job_number(child, true) { fail std.os.Errno { code: 1 } }
+    // A successful exec closes the parent's setpgid window, even if a
+    // worker performed the exec and took over the leader's PID.
+    if table.births.lookup(host) is .Some(task) && task.executed { fail std.os.Errno { code: 13 } }
+    table.begin_job(tid, host, job_destination(group, pid, sid), 0)
+}
+
+test "job membership is shared by workers and tracks a parent moving a child" {
+    let table = TaskIdentities {}
+    let start = TaskJob { pgid: 7, sid: 2 }
+    let other = TaskJob { pgid: 11, sid: 2 }
+    let owner = fresh_group()
+    owner.job = .Some(start)
+    table.executed(30, owner, .None)
+    table.born(30, 31, .Process)
+    let inherited = table.membership(31) ?? { assert false; return }
+    assert inherited.pgid == 7 && inherited.sid == 2
+    table.born(31, 32, .Worker)
+    table.begin_job(30, 31, .Some(other), 0)
+    assert table.membership(31).is_none() && table.membership(32).is_none()
+    table.finish_job(30, 0)
+    let changed = table.membership(32) ?? { assert false; return }
+    let original = table.membership(30) ?? { assert false; return }
+    assert changed.pgid == 11 && changed.sid == 2 && original.pgid == 7
+    table.born(31, 33, .Process)
+    assert table.membership(33).is_none()
+    table.born(30, 34, .Worker)
+    table.forget(34)
+    table.born(30, 35, .Process)
+    assert table.membership(35).is_none()
+    table.forget(30)
+    let kept = table.membership(31) ?? { assert false; return }
+    assert kept.pgid == 11
+}
+
+test "job transitions reject failed, concurrent and stale setter observations" {
+    let table = TaskIdentities {}
+    table.executed(30, fresh_group(), .None)
+    table.born(30, 31, .Process)
+    let first = TaskJob { pgid: 9, sid: 7 }
+    let second = TaskJob { pgid: 11, sid: 7 }
+    for last in [30i32, 31] {
+        table.begin_job(30, 31, .Some(first), 0)
+        table.begin_job(31, 31, .Some(second), 0)
+        table.finish_job(if last == 30 { 31 } else { 30 }, 0)
+        table.finish_job(last, 0)
+        assert table.membership(31).is_none() && table.jobs.pending.is_empty()
+    }
+    table.begin_job(31, 31, .Some(first), 0)
+    table.finish_job(31, 0xffffffffffffffff)
+    assert table.membership(31).is_none()
+    table.begin_job(30, 31, .Some(first), 0)
+    table.forget(31)
+    table.born(30, 31, .Process)
+    table.finish_job(30, 0)
+    assert table.membership(31).is_none()
+    table.begin_job(31, 31, .Some(second), 11)
+    table.forget(31)
+    assert table.jobs.pending.is_empty()
+}
