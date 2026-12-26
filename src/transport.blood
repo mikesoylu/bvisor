@@ -484,8 +484,9 @@ priv fn from_guest(mut flows: Vec<Flow>, mut tun: Tunnel, mut frame: std.bytes.B
     } else { handle_packet(mut flows, mut tun, mut frame, n, info, policy, now, mut budget, mut run) }
 }
 
-fn transport(control: i32, policy: RelayPolicy, qdisc: QueueDiscipline, capture: i32, binary: bool) needs { Linux, std.sys.Clock }
+fn transport(control: i32, limits: RelayPolicy, qdisc: QueueDiscipline, capture: i32, binary: bool) needs { Linux, std.sys.Clock }
     fails { std.os.Errno, std.Malformed } {
+    let policy = limits.clone()
     let msg = receive_fds(control, 16)?
     let relay = if msg.fds.len() == 2 && msg.body == "udp-link" && capture < 0 && qdisc.rate == 0 &&
         !policy.bridged && policy.checksums.size() == 0 && !policy.gro { msg.fds[1] }
@@ -500,6 +501,8 @@ fn transport(control: i32, policy: RelayPolicy, qdisc: QueueDiscipline, capture:
         tun.row = std.bytes.Bytes.with_capacity(17 + (if binary { LINK_MTU } else { MAX_PACKET_HEAD }))
     }
     let _ = Linux.fcntl(tun.fd, 4, 0x800)?
+    let limit_flows = policy.flow_limit
+    let streams = Vec.new<RelayStream>()
     let flows = Vec.new<Flow>()
     let fragments = Vec.new<Assembly>()
     let run = TcpReceiveRun {}
@@ -528,18 +531,43 @@ fn transport(control: i32, policy: RelayPolicy, qdisc: QueueDiscipline, capture:
         for q in fragments { deadline = std.num.min(deadline, q.created + FRAGMENT_LIFETIME) }
         let datagrams = poll.len()
         if relay >= 0 { poll.push(watch(relay)) }
+        let stream_start = poll.len()
+        for stream in streams {
+            stream.watch(mut poll)
+            deadline = std.num.min(deadline, stream.deadline())
+        }
         let count = poll.len()
         if delayed {
             wait_packet(mut poll, std.num.min(deadline, bucket.due), std.sys.Clock.now())?
         } else {
-            let timeout = if flows.is_empty() && fragments.is_empty() { -1i32 }
+            let timeout = if flows.is_empty() && fragments.is_empty() && streams.is_empty() { -1i32 }
                 else { deadline_ms(deadline, std.sys.Clock.now(), -1) }
             let _ = Linux.poll(mut poll, count, timeout)?
         }
-        if ready(poll[0]) {
+        let now = std.sys.Clock.now()
+        let new_stream = false
+        if policy.streams && relay >= 0 && ready(poll[0]) {
+            // Only the single-queue IP relay can accept a stream.
+            // A one-byte command always has its original lifecycle
+            // meaning, including draining the old generation on pause.
+            let head: [u8; 1] = [0]
+            let size = Linux.recv(control, mut head, 0x62)?
+            if size == UDP_RELAY_HEADER.to_i64() { new_stream = true }
+            else if size != 1 { return }
+            else if head[0] == 80 {
+                for stream in streams { stream.drop_files() }
+                streams.clear()
+            }
+        }
+        if !new_stream && ready(poll[0]) {
             let empty = udp_relay_discard(relay, mut data, 1024)?
             paused = relay_change(control, tun, mut buf, mut flows, mut fragments, mut bucket, empty)? ?? { return }
             continue
+        }
+        if !streams.is_empty() { service_streams(mut streams, poll, stream_start, mut buf, now) }
+        if new_stream {
+            let slots = if paused { 0u64 } else { limit_flows - flows.len() }
+            stream_relay_open(control, mut streams, slots, policy, now)?
         }
         let queued = relay >= 0 && ready(poll[datagrams])
         if paused {
@@ -547,7 +575,6 @@ fn transport(control: i32, policy: RelayPolicy, qdisc: QueueDiscipline, capture:
             if ready(poll[1]) { let _ = discard_link(tun.fd, mut buf, 16)? }
             continue
         }
-        let now = std.sys.Clock.now()
         if !fragments.is_empty() && now >= deadline { expire_fragments(mut fragments, now) }
         let i = flows.len()
         while i > 0 {
@@ -567,6 +594,7 @@ fn transport(control: i32, policy: RelayPolicy, qdisc: QueueDiscipline, capture:
                 close(old.fd)
             }
         }
+        policy.flow_limit = limit_flows - streams.len()
         if queued { udp_relay_requests(relay, mut flows, mut data, policy, now, mut budget)? }
         if delayed && now >= bucket.due {
             let size = bucket.packet.len()

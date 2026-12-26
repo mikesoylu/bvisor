@@ -1,0 +1,118 @@
+namespace bvisor
+
+// Volatile regular files have no disk writeback or read-ahead. Only
+// answer requests for the sandbox's own tmpfs or sealable shmem. A bind
+// mount on the host can also be tmpfs and must retain its own semantics.
+fn application_file_io(mut v: ApplicationVfs, domain: SyncDomain, r: Request, tasks: Vec<Task>)
+    needs { Linux } fails { std.os.Errno } {
+    let handle = v.tables.borrow(tasks, r)?
+    defer handle.release()
+    let file = handle.fd
+    let st = stat_words(file)?
+    if (st[3] & 0xf000) != 0x8000 || !private_memory_file(domain, file, st, fs_type(file)?) {
+        r.direct()
+        return
+    }
+    let flags = Linux.fcntl(file, 3, 0)?
+    if (flags & O_PATH) != 0 { fail std.os.Errno { code: 9 } }
+    match r.nr {
+        74 | 75 => {},
+        187 => {
+            if (flags & 3) == 1 { fail std.os.Errno { code: 9 } }
+            memory_hint(r.c, 3)?
+        },
+        221 => memory_hint(r.c, (r.d & 0xffffffff).to_u32())?,
+        277 => memory_sync_span(r.b, r.c, (r.d & 0xffffffff).to_u32())?,
+        _ => fail std.os.Errno { code: 22 },
+    }
+    v.descriptors = v.descriptors + 1
+    r.respond(0, 0)
+}
+
+fn memory_hint(length: u64, advice: u32) fails { std.os.Errno } {
+    if length > 0x7fffffffffffffff || advice > 5 { fail std.os.Errno { code: 22 } }
+}
+
+fn memory_sync_span(offset: u64, length: u64, flags: u32) fails { std.os.Errno } {
+    if flags > 7 || offset > 0x7fffffffffffffff || length > 0x7fffffffffffffff - offset {
+        fail std.os.Errno { code: 22 }
+    }
+}
+
+// Use the caller's actual file for fd-based changes. A pathname is
+// resolved once to an O_PATH pin and reopened by the confined worker.
+// Keep Linux's signal and memory charging paths when a limit is involved.
+fn application_resize(mut v: ApplicationVfs, domain: SyncDomain, r: Request, tasks: Vec<Task>)
+    needs { Linux } fails { std.os.Errno } {
+    let file = FileBorrow { fd: -1 }
+    defer file.release()
+    if r.nr == 76 {
+        let path = r.string_bytes(r.a, 4096)?
+        if path.is_empty() { fail std.os.Errno { code: 2 } }
+        let pin = v.pin(r, path, CHANGE_CWD, false, 0)?
+        if pin < 0 { r.direct(); return }
+        file = FileBorrow { fd: pin, temporary: true }
+    } else {
+        if !v.file_actor(r)? { r.direct(); return }
+        file = v.tables.borrow(tasks, r)?
+    }
+    let st = stat_words(file.fd)?
+    if (st[3] & 0xf000) != 0x8000 || !private_memory_file(domain, file.fd, st, fs_type(file.fd)?) {
+        r.direct()
+        return
+    }
+    let packet = std.bytes.Bytes.new()
+    packet.push_u32_le(r.nr)
+    if r.nr == 285 {
+        // Punching a hole only deallocates pages. Allocation and larger
+        // operations stay charged to the caller in its own memory cgroup.
+        if (r.b & 0xffffffff) != 3 || !punch_span(r.c, r.d) { r.direct(); return }
+        packet.push_u64_le(r.c)
+        packet.push_u64_le(r.d)
+    } else {
+        if r.b > 0x7fffffffffffffff { fail std.os.Errno { code: 22 } }
+        let maximum = io_file_limit(r) ?? { r.direct(); return }
+        if r.b > maximum { r.direct(); return }
+        packet.push_u64_le(r.b)
+    }
+    if !r.valid() { return }
+    let _ = application_exchange(v.worker, packet, [file.fd])?
+    v.changes = v.changes + 1
+    r.respond(0, 0)
+}
+
+priv fn punch_span(offset: u64, length: u64) -> bool {
+    length > 0 && length <= AIO_TRANSFER && offset <= 0x7fffffffffffffff - length
+}
+
+fn worker_resize(data: [u8], pins: Vec<i32>) needs { Linux } fails { std.os.Errno } {
+    if pins.len() != 1 || pins[0] != 2 || data.len() < 12 { fail std.os.Errno { code: 22 } }
+    let op = std.bytes.load_u32_le(data, 0)
+    let value = std.bytes.load_u64_le(data, 4)
+    if (stat_words(2)?[3] & 0xf000) != 0x8000 || fs_type(2)? != 0x01021994 {
+        fail std.os.Errno { code: 13 }
+    }
+    if op == 285 && data.len() == 20 {
+        let length = std.bytes.load_u64_le(data, 12)
+        if !punch_span(value, length) { fail std.os.Errno { code: 22 } }
+        let _ = Linux.allocate_range(285, 2, 3, value.to_i64(), length.to_i64())?
+        return
+    }
+    if (op != 76 && op != 77) || data.len() != 12 || value > 0x7fffffffffffffff {
+        fail std.os.Errno { code: 22 }
+    }
+    let fd = if op == 76 { Linux.openat(1, c"2", 1 | 0x800 | CLOEXEC, 0)? } else { 2i32 }
+    defer { if op == 76 { close(fd) } }
+    let _ = Linux.truncate(fd, value.to_i64())?
+}
+
+test "private shmem hints and range requests check full amd64 arguments" {
+    memory_hint(0, 5)?
+    assert (try memory_hint(1, 6)).is_err()
+    assert (try memory_hint(0x8000000000000000, 2)).is_err()
+    memory_sync_span(0, 0x7fffffffffffffff, 7)?
+    assert (try memory_sync_span(0xffffffffffffffff, 0, 0)).is_err()
+    assert (try memory_sync_span(1, 0x7fffffffffffffff, 0)).is_err()
+    assert punch_span(7, 65536) && !punch_span(0, 65537)
+    assert !punch_span(0, 0) && !punch_span(0x7fffffffffffffff, 1)
+}

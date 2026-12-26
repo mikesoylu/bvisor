@@ -5,6 +5,7 @@ namespace bvisor
 // across setns and SCM_RIGHTS. The dispatcher pins these descriptions
 // for data and attribute operations in all workload configurations.
 const MQ_HEADER: u64 = 56
+const DOCKER_QUEUE_PACKET: u64 = MQ_HEADER + ACTOR_BITMAP_BYTES + 255 + 4
 const MQ_OPEN_FLAGS: u32 = 0x808c3
 const MQ_WORKER_CAPS: u32 = 0x2000ca // SYS_ADMIN, SETUID/GID, DAC_OVERRIDE, FOWNER
 
@@ -59,9 +60,6 @@ priv fn mq_packet(r: Request, client: QueueClient) -> std.bytes.Bytes needs { Li
         real = users[0]
         actor.uid = users[3]
         actor.gid = gids[3]
-        let groups = credential_groups(status)?
-        if groups.len() > 4 * ACTOR_GROUPS { fail std.os.Errno { code: 7 } }
-        for i in 0..groups.len() / 4 { actor.groups.push(std.bytes.load_u32_le(groups, 4 * i)) }
     } else if !fixed {
         if !status.contains("\nNStgid:") { fail std.os.Errno { code: 13 } }
         actor = fuse_actor_from(status) ?? { fail std.os.Errno { code: 13 } }
@@ -86,7 +84,6 @@ priv fn mq_packet(r: Request, client: QueueClient) -> std.bytes.Bytes needs { Li
     if create { out.put_u32_le(8, (r.c & 511).to_u32() & (511 ^ actor.mask)) }
     out.put_u32_le(12, actor.uid)
     out.put_u32_le(16, actor.gid)
-    out.put_u32_le(20, actor.groups.len().to_u32())
     out.put_u32_le(24, caps)
     out.put_u64_le(32, limit)
     if create && r.d != 0 {
@@ -95,7 +92,12 @@ priv fn mq_packet(r: Request, client: QueueClient) -> std.bytes.Bytes needs { Li
         out.put_u64_le(40, std.bytes.load_u64_le(attr, 8))
         out.put_u64_le(48, std.bytes.load_u64_le(attr, 16))
     }
-    for gid in actor.groups { out.push_u32_le(gid) }
+    if client is .Docker {
+        append_docker_groups(mut out, credential_groups(status)?)?
+    } else {
+        out.put_u32_le(20, actor.groups.len().to_u32())
+        for gid in actor.groups { out.push_u32_le(gid) }
+    }
     out.push_bytes(name)
     // Docker's one-shot worker also needs the accounting UID. The
     // namespace worker and fixed-ID worker keep their existing packet.
@@ -165,20 +167,21 @@ priv fn mq_inject(r: Request, fd: i32, tree: i32) needs { Linux } fails { std.os
     r.inject(fd, 0x80000)
 }
 
-priv fn checked_mq_name(data: [u8], fixed: bool) -> std.bytes.Bytes fails { std.os.Errno } {
+priv fn checked_mq_name(data: [u8], client: QueueClient) -> std.bytes.Bytes fails { std.os.Errno } {
     if data.len() <= MQ_HEADER { fail std.os.Errno { code: 22 } }
     let nr = std.bytes.load_u32_le(data, 0)
     let flags = std.bytes.load_u32_le(data, 4)
     let mode = std.bytes.load_u32_le(data, 8)
-    let groups = std.bytes.load_u32_le(data, 20).to_u64()
+    let groups = std.bytes.load_u32_le(data, 20)
     let has_attr = std.bytes.load_u32_le(data, 28)
-    let at = MQ_HEADER + groups * 4
+    if !(client is .Docker) && groups.to_u64() > ACTOR_GROUPS { fail std.os.Errno { code: 22 } }
+    let at = MQ_HEADER + actor_group_bytes(groups)?
     if (nr != 240 && nr != 241) || flags != (flags & MQ_OPEN_FLAGS) || (flags & 3) == 3 ||
-        mode > 511 || groups > ACTOR_GROUPS || at >= data.len() || has_attr > 1 ||
+        mode > 511 || at >= data.len() || has_attr > 1 ||
         (nr == 241 && flags != 0) || ((flags & 64) == 0 && (mode != 0 || has_attr != 0)) {
         fail std.os.Errno { code: 22 }
     }
-    if fixed {
+    if client is .Fixed {
         for i in 12..28 { if data[i] != 0 { fail std.os.Errno { code: 22 } } }
     }
     mq_component(data[at..data.len()])?
@@ -191,7 +194,7 @@ priv fn checked_mq_name(data: [u8], fixed: bool) -> std.bytes.Bytes fails { std.
 // Only the unprivileged worker changes its own soft queue limit. Restore
 // it on every return path, including failure after the name lookup.
 fn application_queue_request(data: [u8]) -> i32 needs { Linux } fails { std.os.Errno } {
-    let name = checked_mq_name(data, true)?
+    let name = checked_mq_name(data, .Fixed)?
     if std.bytes.load_u32_le(data, 0) == 241 {
         let _ = Linux.queue_unlink(241, name)?
         return -1
@@ -214,7 +217,7 @@ fn application_queue_request(data: [u8]) -> i32 needs { Linux } fails { std.os.E
 // The system child has one IPC handle and one reply socket. Establish
 // the caller's credentials, limits and umask before touching a queue.
 fn run_mqueue(data: [u8]) -> i32 needs { Linux } fails { std.os.Errno } {
-    let name = checked_mq_name(data, false)?
+    let name = checked_mq_name(data, .System)?
     let nr = std.bytes.load_u32_le(data, 0)
     let caps = std.bytes.load_u32_le(data, 24)
     let limit = std.bytes.load_u64_le(data, 32)
@@ -235,7 +238,7 @@ fn run_docker_queue(packet: [u8]) -> i32 needs { Linux } fails { std.os.Errno } 
     if packet.len() <= MQ_HEADER + 4 { fail std.os.Errno { code: 22 } }
     let end = packet.len() - 4
     let data = packet[0..end]
-    let name = checked_mq_name(data, false)?
+    let name = checked_mq_name(data, .Docker)?
     let limit = std.bytes.load_u64_le(data, 32)
     let _ = Linux.limit(12, [limit, limit])?
     apply_actor_as(data, MQ_HEADER, std.bytes.load_u32_le(data, 24), std.bytes.load_u32_le(packet, end))?
@@ -277,16 +280,16 @@ test "fixed queue operations cannot switch IDs or name another filesystem" {
     let data = std.bytes.Bytes.zeroed(MQ_HEADER)
     data.put_u32_le(0, 240)
     data.push_str("inbox")
-    assert checked_mq_name(data, true)?.view_of() == b"inbox\0"
+    assert checked_mq_name(data, .Fixed)?.view_of() == b"inbox\0"
     for i in [12u64, 16, 20, 24, 28] {
         data.put_u32_le(i, 1)
-        assert (try checked_mq_name(data, true)).is_err()
+        assert (try checked_mq_name(data, .Fixed)).is_err()
         data.put_u32_le(i, 0)
     }
     data.put_u32_le(0, 241)
-    assert checked_mq_name(data, true)?.view_of() == b"inbox\0"
+    assert checked_mq_name(data, .Fixed)?.view_of() == b"inbox\0"
     data.push_str("/file")
-    assert (try checked_mq_name(data, true)).is_err()
+    assert (try checked_mq_name(data, .Fixed)).is_err()
 }
 
 test "queue policy mediates data and confines descriptor handoff" {

@@ -1,0 +1,262 @@
+namespace bvisor
+
+// The supervisor submits an immutable IP tuple and exactly two sockets
+// it created itself. One is a byte queue, the other carries only connect
+// completion and accounting. The transport worker alone owns the host
+// socket, and its only receiver for descriptor grants remains fd 0.
+fn sandbox_tcp_relay(o: Options) -> bool {
+    sandbox_udp_relay(o) && o.guest_landlock < 4 && o.delayed_ack && o.software_gso && o.qdisc.mode == "fifo"
+}
+
+struct RelayHalf {
+    queue: std.bytes.Bytes = std.bytes.Bytes.new()
+    offset: u64 = 0
+    closed: bool = false
+}
+
+struct RelayStream {
+    fd: i32
+    peer: i32
+    status: i32
+    seen: u64
+    connecting: bool = true
+    waiting: bool = false
+    tx: RelayHalf = RelayHalf {}
+    rx: RelayHalf = RelayHalf {}
+}
+
+fn RelayStream.drop_files(stream: RelayStream) needs { Linux } {
+    close(stream.fd)
+    close(stream.peer)
+    close(stream.status)
+}
+
+fn RelayStream.deadline(stream: RelayStream) -> u64 {
+    stream.seen + (if stream.connecting || stream.waiting { 15000000000 } else { 1800000000000 })
+}
+
+fn RelayHalf.wants(h: RelayHalf) -> bool { !h.closed && h.queue.is_empty() }
+
+priv fn stream_watch(fd: i32, input: RelayHalf, output: RelayHalf) -> u64 {
+    let mask = if input.wants() { 1u64 } else { 0u64 }
+    if !output.queue.is_empty() { mask = mask | 4 }
+    if mask == 0 { return 0xffffffff }
+    fd.to_u64() | (mask << 32)
+}
+
+fn RelayStream.watch(stream: RelayStream, mut fds: Vec<u64>) {
+    if stream.connecting {
+        fds.push(stream.fd.to_u64() | (4u64 << 32))
+        fds.push(stream.status.to_u64())
+    } else if stream.waiting {
+        fds.push(0xffffffff)
+        fds.push(stream.status.to_u64() | (1u64 << 32))
+    } else {
+        fds.push(stream_watch(stream.fd, stream.rx, stream.tx))
+        let peer = stream_watch(stream.peer, stream.tx, stream.rx)
+        fds.push(if stream.tx.closed && peer == 0xffffffff { stream.peer.to_u64() } else { peer })
+    }
+}
+
+priv fn stream_reply(fd: i32, code: u32) -> bool needs { Linux } {
+    let message = std.bytes.Bytes.new()
+    message.push_u32_le(code)
+    (Linux.send(fd, message, 0x4040) ?? -1) == 4
+}
+
+fn stream_upstream(data: [u8], policy: RelayPolicy) -> Option<(Tuple, std.bytes.Bytes)> {
+    if data.len() != UDP_RELAY_HEADER { return .None }
+    let msg = udp_envelope(data) ?? { return .None }
+    if msg.error != 0 { return .None }
+    let key = msg.tuple()
+    key.protocol = 6
+    let addr = upstream_address(key, policy)
+    if addr.is_empty() { return .None }
+    .Some((key, addr))
+}
+
+fn stream_relay_open(control: i32, mut streams: Vec<RelayStream>, slots: u64, policy: RelayPolicy, now: u64)
+    needs { Linux } fails { std.os.Errno } {
+    let message = receive_binary_fds(control, UDP_RELAY_HEADER)?
+    let accepted = false
+    defer { if !accepted { close_all(message.fds) } }
+    if message.fds.len() != 2 { return }
+    let status = message.fds[1]
+    if streams.len() >= slots { let _ = stream_reply(status, 111); return }
+    let request = stream_upstream(message.body, policy) ?? { let _ = stream_reply(status, 111); return }
+    let fd = Linux.socket(if request.0.v6 { 10 } else { 2 }, CLOEXEC | 0x801, 0) ?? {
+        let _ = stream_reply(status, 111)
+        return
+    }
+    let _ = try { Linux.connect(fd, request.1, request.1.len().to_u32())? } catch {
+        std.os.Errno { code: 115 } => 0i32,
+        std.os.Errno { .. } => {
+            close(fd)
+            let _ = stream_reply(status, 111)
+            return
+        },
+    }
+    streams.push(RelayStream { fd, peer: message.fds[0], status, seen: now })
+    accepted = true
+}
+
+priv fn RelayHalf.flush(mut h: RelayHalf, dst: i32) needs { Linux } fails { std.os.Errno } {
+    let remaining = h.queue.view_range(h.offset, h.queue.len())
+    h.offset = h.offset + push_upstream(dst, remaining)?
+    if h.offset == h.queue.len() { h.queue.clear(); h.offset = 0 }
+}
+
+// At most LINK_READ in each direction. Stop reading when a short write
+// leaves bytes in the queue, and propagate FIN only after draining it.
+priv fn RelayHalf.transfer(mut h: RelayHalf, src: i32, dst: i32, mut buf: std.bytes.Bytes)
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    let count = try { Linux.recv(src, mut buf.slice_mut(0, LINK_READ), 64)?.to_u64() } catch {
+        std.os.Errno { code: 11 } | std.os.Errno { code: 4 } => return 0,
+        _ => ?,
+    }
+    if count == 0 {
+        h.closed = true
+        let _ = Linux.shutdown(dst, 1)
+        return 0
+    }
+    let sent = push_upstream(dst, buf.view_range(0, count))?
+    if sent < count { h.queue.push_bytes(buf.view_range(sent, count)) }
+    count
+}
+
+priv fn RelayStream.progress(mut stream: RelayStream, net: u64, local: u64, mut buf: std.bytes.Bytes, now: u64)
+    -> bool needs { Linux } fails { std.os.Errno } {
+    if stream.connecting {
+        if local != 0 { return false }
+        if net == 0 { return true }
+        let code: [u32; 1] = [1]
+        let size: [u32; 1] = [4]
+        if (Linux.peer(stream.fd, 1, 4, mut code, mut size) ?? -1) != 0 || size[0] != 4 || code[0] != 0 {
+            let _ = stream_reply(stream.status, 111)
+            return false
+        }
+        stream.connecting = false
+        stream.waiting = true
+        stream.seen = now
+        return stream_reply(stream.status, 0)
+    }
+    if stream.waiting {
+        if local == 0 { return true }
+        // The peer queue contains a private readiness marker until
+        // acknowledged. Never forward it, even if the supervisor exits.
+        let marker: [u8; 1] = [0]
+        if (Linux.recv(stream.status, mut marker, 0x60) ?? -1) != 1 || marker[0] != 1 { return false }
+        stream.waiting = false
+        stream.seen = now
+        return true
+    }
+    if (net & 0x3c) != 0 && !stream.tx.queue.is_empty() { stream.tx.flush(stream.fd)? }
+    if (local & 0x3c) != 0 && !stream.rx.queue.is_empty() { stream.rx.flush(stream.peer)? }
+    let tx = 0u64
+    let rx = 0u64
+    if (local & 0x39) != 0 && stream.tx.wants() {
+        tx = stream.tx.transfer(stream.peer, stream.fd, mut buf)?
+    }
+    if (net & 0x39) != 0 && stream.rx.wants() {
+        rx = stream.rx.transfer(stream.fd, stream.peer, mut buf)?
+    }
+    if tx != 0 || rx != 0 {
+        stream.seen = now
+        let progress = std.bytes.Bytes.new()
+        progress.push_u32_le(tx.to_u32())
+        progress.push_u32_le(rx.to_u32())
+        let _ = Linux.send(stream.status, progress, 0x4040) ?? -1
+    }
+    !(stream.tx.closed && (stream.rx.closed || (local & 16) != 0))
+}
+
+fn service_streams(mut streams: Vec<RelayStream>, poll: Vec<u64>, start: u64, mut buf: std.bytes.Bytes, now: u64)
+    needs { Linux } {
+    let i = streams.len()
+    while i > 0 {
+        i = i - 1
+        if now >= streams[i].deadline() {
+            if streams[i].connecting { let _ = stream_reply(streams[i].status, 110) }
+        } else {
+            let net = poll[start + i*2] >> 48
+            let local = poll[start + i*2 + 1] >> 48
+            if (net == 0 && local == 0) || (streams[i].progress(net, local, mut buf, now) ?? false) { continue }
+        }
+        let expired = streams.swap_remove(i) ?? { continue }
+        expired.drop_files()
+    }
+}
+
+test "the stream relay rechecks every tuple and never accepts an address grant from UDP" {
+    let msg = UdpEnvelope { cookie: 1, local: 31415, remote: UdpAddress { port: 53, low: UDP_MAPPED | GATEWAY.to_u64() } }
+    let wire = msg.encode(b"")
+    assert stream_upstream(wire, RelayPolicy {}).is_none()
+    let policy = RelayPolicy { loopback: true }
+    let dest = stream_upstream(wire, policy) ?? { fail std.os.Errno { code: 22 } }
+    assert dest.0.protocol == 6 && dest.0.remote == 53
+    assert std.bytes.load_u32_be(dest.1, 4) == 0x7f000001
+    assert stream_upstream(msg.encode(b"x"), policy).is_none()
+    let _ = policy.local_addresses.insert("${GATEWAY}")
+    assert stream_upstream(wire, policy).is_none()
+    for ip in [0xa9fea9feu32, 0x7f000001, 0x0a010203] {
+        msg.remote.low = UDP_MAPPED | ip.to_u64()
+        assert stream_upstream(msg.encode(b""), policy).is_none()
+    }
+}
+
+test "the stream relay never forwards the readiness marker or writes before connect completion" {
+    provide { Linux } {
+        let net: [i32; 2] = [-1, -1]
+        let app: [i32; 2] = [-1, -1]
+        let _ = Linux.pair(1, 1 | CLOEXEC | 0x800, 0, mut net)?
+        defer { close(net[0]); close(net[1]) }
+        let _ = Linux.pair(1, 1 | CLOEXEC | 0x800, 0, mut app)?
+        defer { close(app[0]); close(app[1]) }
+        let pair = socket_pair()?
+        defer { close(pair.0); close(pair.1) }
+        let flow = RelayStream { fd: net[0], peer: app[0], status: pair.0, seen: 0 }
+        let buf = std.bytes.Bytes.zeroed(LINK_READ)
+        assert Linux.send(app[1], b"gate", 0x4040)? == 4
+        assert flow.progress(4, 0, mut buf, 1)?
+        assert flow.waiting && !flow.connecting
+        assert flow.progress(1, 0, mut buf, 2)?
+        assert !readable(net[1], 0)
+        let data: [u8; 4] = [0, 0, 0, 0]
+        assert Linux.recv(pair.1, mut data, 0x60)? == 4
+        assert std.bytes.load_u32_le(data, 0) == 0
+        assert Linux.recv(app[0], mut data, 0x40)? == 4
+        assert Linux.send(pair.1, [1u8], 0x4040)? == 1
+        assert flow.progress(0, 1, mut buf, 3)?
+        assert !flow.waiting && !readable(net[1], 0)
+        assert Linux.send(app[1], b"ping", 0x4040)? == 4
+        assert flow.progress(0, 1, mut buf, 4)?
+        assert Linux.recv(net[1], mut data, 0x40)? == 4
+        assert std.bytes.load_u32_be(data, 0) == 0x70696e67
+        let _ = Linux.shutdown(app[1], 1)
+        assert flow.progress(0, 1, mut buf, 5)?
+        assert flow.tx.closed && Linux.recv(net[1], mut data, 0x40)? == 0
+        assert Linux.send(net[1], b"pong", 0x4040)? == 4
+        assert flow.progress(1, 0, mut buf, 6)?
+        assert Linux.recv(app[1], mut data, 0x40)? == 4
+        assert std.bytes.load_u32_be(data, 0) == 0x706f6e67
+        let _ = Linux.shutdown(net[1], 1)
+        assert !flow.progress(1, 0, mut buf, 7)?
+        assert flow.rx.closed && Linux.recv(app[1], mut data, 0x40)? == 0
+    }
+}
+
+test "the stream relay preserves guest Landlock and packet transport choices" {
+    let o = options(["--network=sandbox", "do", "true"], "/tmp")?
+    assert sandbox_tcp_relay(o)
+    o.guest_landlock = 4
+    assert !sandbox_tcp_relay(o)
+    o.guest_landlock = 0
+    o.software_gso = false
+    assert !sandbox_tcp_relay(o)
+    o.software_gso = true
+    o.qdisc.mode = "none"
+    assert !sandbox_tcp_relay(o)
+    o.qdisc.mode = "fifo"
+    o.delayed_ack = false
+    assert !sandbox_tcp_relay(o)
+}

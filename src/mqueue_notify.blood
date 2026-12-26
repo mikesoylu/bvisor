@@ -1,0 +1,193 @@
+namespace bvisor
+
+// One registration per queue object. Keep both pins until completion
+// so a recycled PID, queue name or inode cannot select a different
+// destination. No guest address or guest-selected PID survives register.
+const MQ_NOTICES: u64 = 128
+
+@derive(Copy)
+struct MqEvent {
+    signal: u32 = 0
+    value: u64 = 0
+}
+
+@derive(Copy)
+struct MqNotice {
+    serial: u64
+    listener: i32
+    owner: i32
+    pin: i32
+    queue: i32
+    device: u64
+    inode: u64
+    event: MqEvent
+}
+
+@derive(Copy)
+struct MqDelivery {
+    serial: u64 = 0
+    pid: u32 = 0
+    uid: u32 = 0
+}
+
+priv fn queue_event(data: [u8]) -> MqEvent fails { std.os.Errno } {
+    if data.len() != 64 { fail std.os.Errno { code: 14 } }
+    let kind = std.bytes.load_u32_le(data, 12)
+    if kind == 1 { return MqEvent {} } // SIGEV_NONE
+    if kind == 2 { fail std.os.Errno { code: 1 } } // libc netlink callback
+    let signal = std.bytes.load_u32_le(data, 8)
+    if kind != 0 || signal > 64 { fail std.os.Errno { code: 22 } }
+    if signal == 0 { return MqEvent {} }
+    MqEvent { signal, value: std.bytes.load_u64_le(data, 0) }
+}
+
+fn PosixQueues.withdraw(mut q: PosixQueues, i: u64) needs { Linux } {
+    let notice = q.notices.swap_remove(i) ?? { return }
+    close(notice.pin)
+    close(notice.queue)
+}
+
+fn PosixQueues.expire(mut q: PosixQueues, exec: i32) needs { Linux } {
+    let i = q.notices.len()
+    while i > 0 {
+        i = i - 1
+        if q.notices[i].owner == exec || readable(q.notices[i].pin, 0) { q.withdraw(i) }
+    }
+}
+
+fn PosixQueues.index(q: PosixQueues, fd: i32) -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    if q.notices.is_empty() { return .None }
+    let st = stat_words(fd)?
+    for i in 0..q.notices.len() {
+        if q.notices[i].device == st[0] && q.notices[i].inode == st[1] { return .Some(i) }
+    }
+    .None
+}
+
+fn register_queue(mut q: PosixQueues, r: Request, root: i32) needs { Linux } fails { std.os.Errno } {
+    let adding = r.b != 0
+    let event = if adding { queue_event(r.input(r.b, 64)?)? } else { MqEvent {} }
+    let fd = r.held_file()?
+    let keep = false
+    defer { if !keep { close(fd) } }
+    if fs_type(fd)? != MQUEUE_FS { fail std.os.Errno { code: 9 } }
+    // A donated description from another IPC namespace could receive
+    // sends outside this supervisor. Only the pinned private tree has
+    // a complete history of producers and consumers.
+    let st = stat_words(fd)?
+    if st[0] != stat_words(root)?[0] { fail std.os.Errno { code: 1 } }
+    // mq_getsetattr validates that the descriptor actually refers to a
+    // queue, excluding the mount's root directory. Either mode can arm.
+    let attr: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let _ = Linux.mq_info(245, fd.to_i64(), 0, mut attr)?
+    let status = guest_credential_status(r.tid)
+    let groups = (descriptor_info(status, "NStgid:") ?? "").split("\t")
+    // Sender PIDs are projected into this guest's first PID namespace.
+    // A task in a further nested namespace needs a different projection.
+    if groups.len() != 2 { fail std.os.Errno { code: 1 } }
+    let owner = id_number(groups[0]) ?? { fail std.os.Errno { code: 3 } }
+    if owner <= 0 { fail std.os.Errno { code: 3 } }
+    if !r.valid() { return }
+    q.expire(0)
+    let found = q.index(fd)?
+    if !adding {
+        if r.complete(0, 0) && found is .Some(i) && q.notices[i].owner == owner { q.withdraw(i) }
+        return
+    }
+    if found.is_some() { fail std.os.Errno { code: 16 } }
+    if q.notices.len() >= MQ_NOTICES { fail std.os.Errno { code: 12 } }
+    let pin = Linux.pidfd(434, owner.to_i64(), 0)?.to_i32()
+    defer { if !keep { close(pin) } }
+    if readable(pin, 0) || !r.valid() { fail std.os.Errno { code: 3 } }
+    if !r.complete(0, 0) { return }
+    q.serial = q.serial + 1
+    q.notices.push(MqNotice { serial: q.serial, listener: r.fd, owner, pin, queue: fd,
+        device: st[0], inode: st[1], event })
+    keep = true
+}
+
+// Direct handoffs never call this function. A fresh sender can
+// consume the registration only if the queue is currently empty.
+fn queue_delivery(q: PosixQueues, op: PosixQueueOp) -> MqDelivery needs { Linux } fails { std.os.Errno } {
+    let .Some(i) = q.index(op.fd)? else { return MqDelivery {} }
+    let attr: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let _ = Linux.mq_info(245, op.fd.to_i64(), 0, mut attr)?
+    if attr[3] != 0 { return MqDelivery {} }
+    let notice = q.notices[i]
+    if notice.event.signal == 0 { return MqDelivery { serial: notice.serial } }
+    let status = guest_credential_status(op.request.tid)
+    let groups = (descriptor_info(status, "NStgid:") ?? "").split("\t")
+    let users = (descriptor_info(status, "Uid:") ?? "").split("\t")
+    if groups.len() < 2 || users.len() != 4 { fail std.os.Errno { code: 3 } }
+    let pid = id_number(groups[1]) ?? { fail std.os.Errno { code: 3 } }
+    let uid = std.num.parse_u64(users[0]) ?? { fail std.os.Errno { code: 3 } }
+    if pid <= 0 || uid >= 0xffffffff || !op.request.valid() { fail std.os.Errno { code: 3 } }
+    MqDelivery { serial: notice.serial, pid: pid.to_u32(), uid: uid.to_u32() }
+}
+
+priv fn queue_signal(event: MqEvent, sender: MqDelivery) -> std.bytes.Bytes {
+    // Populate the guest PID, too. Linux currently replaces it with
+    // zero on delivery from this ancestor PID namespace.
+    let info = std.bytes.Bytes.zeroed(128)
+    info.put_u32_le(0, event.signal)
+    info.put_u32_le(8, 0xfffffffd) // SI_MESGQ
+    info.put_u32_le(16, sender.pid)
+    info.put_u32_le(20, sender.uid)
+    info.put_u64_le(24, event.value)
+    info
+}
+
+// The message has already been enqueued. A failed signal delivery
+// consumes the registration and cannot make the sender retry its post.
+fn PosixQueues.deliver(mut q: PosixQueues, sender: MqDelivery) needs { Linux } {
+    if sender.serial == 0 { return }
+    for i in 0..q.notices.len() {
+        let notice = q.notices[i]
+        if notice.serial != sender.serial { continue }
+        defer q.withdraw(i)
+        if notice.event.signal == 0 || readable(notice.pin, 0) { return }
+        let ptr = copy_in(queue_signal(notice.event, sender)) ?? { return }
+        defer Linux.free(ptr)
+        let _ = Linux.signal_fd(424, notice.pin.to_i64(), notice.event.signal.to_i64(), ptr.to_i64(), 0) ?? -1
+        return
+    }
+}
+
+test "POSIX notification signals use the sender identity and only the registered value" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u64_le(0, 0x0123456789abcdef)
+    data.put_u32_le(8, 64)
+    data.put_u32_le(16, 12345)
+    let info = queue_signal(queue_event(data)?, MqDelivery { serial: 7, uid: 456, pid: 29 })
+    assert std.bytes.load_u32_le(info, 0) == 64 && std.bytes.load_u32_le(info, 8) == 0xfffffffd
+    assert std.bytes.load_u32_le(info, 16) == 29 && std.bytes.load_u32_le(info, 20) == 456
+    assert std.bytes.load_u64_le(info, 24) == 0x0123456789abcdef
+    assert std.bytes.load_u64_le(info, 32) == 0
+    data.put_u32_le(8, 65)
+    assert (try queue_event(data)).is_err()
+    data.put_u32_le(12, 1)
+    assert queue_event(data)?.signal == 0
+    for kind in [2u32, 4, 0xffffffff] {
+        data.put_u32_le(12, kind)
+        assert (try queue_event(data)).is_err()
+    }
+}
+
+test "queue registrations require file lifetime tracking and a private IPC namespace" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(0, 244)
+    data.put_u32_le(4, 0xc000003e)
+    for platform in [TrapPlatform.Systrap, .SystrapSlow, .Ptrace, .Notify] {
+        for docker in [true, false] {
+            let config = FilterConfig { backend: platform, guest_fuse: true, docker, file_worker: !docker }
+            assert evaluate(workload_filter(config), data)? == (if platform.traced() { NOTIFY } else { EPERM })
+            if platform.traced() { assert strace_filter("mq_notify", platform, true)?.contains(244) }
+            config.fuse_compat = true
+            assert evaluate(workload_filter(config), data)? == EPERM
+            config.fuse_compat = false
+            config.shared_ipc = true
+            assert evaluate(workload_filter(config), data)? == EPERM
+        }
+    }
+    assert !native_resume(Request { fd: -1, id: 0, tid: 1, nr: 244, a: 0, b: 0, c: 0 })
+}

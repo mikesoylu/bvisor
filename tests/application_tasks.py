@@ -6,6 +6,35 @@ import subprocess
 import tempfile
 
 
+PEER_WAIT = r"""
+import os, signal, time
+sig = signal.SIGTERM
+bit = 1 << (sig - 1)
+signal.pthread_sigmask(signal.SIG_BLOCK, [sig])
+child = os.fork()
+if child == 0:
+    # Wait for Linux to install the temporary wait mask. Sending
+    # earlier would exercise an already-pending signal instead.
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        status = open("/proc/1/status").read()
+        if not int(status.split("SigBlk:")[1].splitlines()[0], 16) & bit:
+            os.kill(1, sig)
+            os._exit(0)
+        time.sleep(.001)
+    os._exit(1)
+event = signal.sigtimedwait([sig], 3)
+assert event and event.si_pid == child and event.si_signo == sig, event
+assert os.waitpid(child, 0) == (child, 0)
+
+assert signal.sigtimedwait([sig], .005) is None
+signal.pthread_sigmask(signal.SIG_UNBLOCK, [sig])
+os.write(1, b"waited\n")
+os.kill(1, sig)
+raise AssertionError("wait mask survived timeout")
+"""
+
+
 GUEST = r"""
 import ctypes as c, errno, fcntl, mmap, os, resource, select, signal as s, sys, threading, time
 
@@ -14,6 +43,19 @@ lib.syscall.restype = c.c_long
 def error(expected, *args):
     result = lib.syscall(*args)
     assert result == -1 and c.get_errno() == expected, (args, result, c.get_errno())
+
+def wait_class(pid, fd, kind):
+    for classes in (0, 0x20000000, 0x40000000, 0x80000000, 0xc0000000):
+        flags = classes | os.WNOHANG
+        options = flags | os.WEXITED
+        for args in ((61, pid, 0, flags, 0),
+                     (247, os.P_PID, pid, 0, options, 0),
+                     (247, os.P_PIDFD, fd, 0, options, 0)):
+            if kind == "worker" or (kind == "process" and classes == 0x80000000) or (
+                    kind == "alternate" and classes < 0x40000000):
+                error(errno.ECHILD, *args)
+            else:
+                assert lib.syscall(*args) == 0, (kind, args, c.get_errno())
 
 assert os.getpid() == threading.get_native_id() == 1 and os.getppid() == 0
 assert os.getpgrp() == os.getpgid(0) == os.getpgid(1)
@@ -24,6 +66,11 @@ error(errno.EINVAL, 434, 0, 0)
 error(errno.EINVAL, 434, -1, 0)
 error(errno.EINVAL, 434, 1, 1)
 error(errno.EINVAL, 62, 1, 65)
+assert lib.syscall(62, 0, 0) == 0
+error(errno.EINVAL, 62, 0, 65)
+error(errno.ESRCH, 62, -1, 0)
+error(errno.ESRCH, 62, -0x80000000, 0)
+error(errno.ESRCH, 62, -0x7fffffff, 0)
 error(errno.EINVAL, 200, 0, 0)
 error(errno.EINVAL, 234, 1, 0, 0)
 error(errno.ESRCH, 234, 2, 1, 0)
@@ -36,6 +83,8 @@ error(errno.EINVAL, 424, -1, 0, 0, 3)
 error(errno.EINVAL, 61, 1, 0, os.WEXITED, 0)
 error(errno.ESRCH, 61, -0x80000000, 0, 0, 0)
 error(errno.ECHILD, 61, 1, 0, os.WNOHANG, 0)
+error(errno.ECHILD, 61, -1, 0, os.WNOHANG, 0)
+error(errno.ECHILD, 247, os.P_ALL, 0, 0, os.WEXITED | os.WNOHANG, 0)
 error(errno.EINVAL, 247, os.P_PID, 0, 0, os.WEXITED, 0)
 error(errno.EFAULT, 247, os.P_PID, 1, 1, os.WEXITED, 0)
 info = (c.c_uint * 32)(*([42] * 32))
@@ -120,6 +169,37 @@ if not child:
     assert control(2) == s.SIGUSR1 and control(37) == 1
     os._exit(0)
 assert os.waitpid(child, 0) == (child, 0)
+
+# Interval timers are shared by the group, cleared at fork and
+# preserved across exec, even when different workers arm them.
+for kind in (s.ITIMER_REAL, s.ITIMER_VIRTUAL, s.ITIMER_PROF):
+    assert s.getitimer(kind) == (0, 0)
+error(errno.EINVAL, 36, 3, iov(0, 0, 0, 0))
+error(errno.EFAULT, 36, 0, 1)
+child = os.fork()
+if child == 0:
+    assert lib.alarm(120) == 0
+    assert s.setitimer(s.ITIMER_PROF, 120, 20) == (0, 0)
+    def arm():
+        s.setitimer(s.ITIMER_VIRTUAL, 120, 10)
+    worker = threading.Thread(target=arm)
+    worker.start()
+    worker.join()
+    for kind in range(3):
+        left, period = s.getitimer(kind)
+        assert 60 < left < 125 and period == 10 * kind, (kind, left, period)
+    fork = os.fork()
+    if fork == 0:
+        assert all(s.getitimer(kind) == (0, 0) for kind in range(3))
+        os._exit(0)
+    assert os.waitpid(fork, 0) == (fork, 0)
+    os.execl(sys.executable, sys.executable, "-ISB", "-c", '''
+import signal as s
+for kind in range(3):
+    left, period = s.getitimer(kind)
+    assert 60 < left < 125 and period == 10 * kind, (kind, left, period)
+''')
+assert os.waitpid(child, 0) == (child, 0)
 assert lib.prctl(36, 0, 0, 0, 0) == 0 and control(37) == 0
 
 # Both legacy limit calls and prlimit64 see the same process state.
@@ -171,7 +251,8 @@ def burn():
 error(errno.EFAULT, 100, 1)
 before = uptime()
 start = os.times()
-assert before <= start.elapsed <= uptime(), start
+if sys.argv[1:] != ["notify"]:
+    assert before <= start.elapsed <= uptime(), start
 child = os.fork()
 if not child:
     burn()
@@ -186,6 +267,7 @@ elapsed = lib.syscall(100, fields)
 assert elapsed >= 0 and elapsed <= lib.syscall(100, 0)
 assert all(a <= b <= d for a, b, d in zip(before, fields, ticks()))
 current = os.times()
+assert current.elapsed >= start.elapsed >= 0
 assert current.children_user + current.children_system > start.children_user + start.children_system
 assert current.user + current.system > start.user + start.system
 
@@ -222,6 +304,9 @@ for nr in (146, 147):
         error(errno.EINVAL, nr, policy)
 for pid in (0, 1):
     assert os.sched_getparam(pid).sched_priority == 0
+    quantum = iov(0xffffffffffffffff, 0xffffffffffffffff, 123)
+    assert lib.syscall(148, pid, quantum) == 0
+    assert quantum[0] < 2**63 and quantum[1] < 10**9 and quantum[2] == 123
     assert os.sched_getscheduler(pid) == os.sched_getscheduler(0)
     assert os.getpriority(os.PRIO_PROCESS, pid) == os.getpriority(os.PRIO_PROCESS, 0)
     for size in (48, 49, 55, 56, 64, 4096):
@@ -239,6 +324,9 @@ error(errno.EINVAL, 143, 1, 0)
 error(errno.EINVAL, 143, -1, 1)
 error(errno.EFAULT, 143, 0, 1)
 error(errno.ESRCH, 143, 0x7fffffff, 1)
+error(errno.EINVAL, 148, -1, 0)
+error(errno.EFAULT, 148, 0, 0)
+error(errno.ESRCH, 148, 0x7fffffff, 1)
 error(errno.EINVAL, 252, 0, 0)
 error(errno.EINVAL, 252, 4, 0)
 error(errno.ESRCH, 252, 1, 0x7fffffff)
@@ -487,6 +575,20 @@ error(errno.EPERM, 297, child, child, signo, record)
 error(errno.EPERM, 424, fd, signo, record, 0)
 error(errno.EINVAL, 424, fd, s.SIGUSR2, record, 0)
 assert os.waitid(os.P_PID, child, os.WEXITED | os.WNOHANG) is None
+wait_class(child, fd, "process")
+sibling_waits = []
+def wait_as_sibling():
+    assert lib.syscall(61, child, 0, os.WNOHANG, 0) == 0
+    error(errno.ECHILD, 61, child, 0, os.WNOHANG | 0x20000000, 0)
+    for selector, target in ((os.P_PID, child), (os.P_PIDFD, fd)):
+        flags = os.WEXITED | os.WNOHANG
+        assert lib.syscall(247, selector, target, 0, flags, 0) == 0
+        error(errno.ECHILD, 247, selector, target, 0, flags | 0x20000000, 0)
+    sibling_waits.append(True)
+worker = threading.Thread(target=wait_as_sibling)
+worker.start()
+worker.join()
+assert sibling_waits == [True]
 status = c.c_int(123)
 assert lib.syscall(61, child, c.byref(status), os.WNOHANG, 1) == 0 and status.value == 123
 for selector, target in ((os.P_PID, child), (os.P_PIDFD, fd)):
@@ -527,6 +629,24 @@ error(errno.EINVAL, 228, cpu_id(child, 2), iov(0, 0))
 os.close(fd)
 os.close(r)
 
+# Non-SIGCHLD clone children require __WCLONE or __WALL. On exec
+# the same child becomes an ordinary process that waitpid can reap.
+r, w = os.pipe()
+child = lib.syscall(56, 0, 0, 0, 0, 0)
+assert child >= 0
+if child == 0:
+    os.close(w)
+    assert os.read(r, 1) == b"x"
+    os.execv("/bin/true", ["/bin/true"])
+os.close(r)
+fd = os.pidfd_open(child)
+wait_class(child, fd, "alternate")
+os.write(w, b"x")
+os.close(w)
+assert select.select([fd], [], [], 2)[0] == [fd]
+assert os.waitpid(child, 0) == (child, 0)
+os.close(fd)
+
 # Changing the job of a child that has not execed must update terminal
 # group numbering and the wait selectors used by a shell.
 r, w = os.pipe()
@@ -548,6 +668,29 @@ os.write(w, b"r")
 os.close(w)
 assert os.wait4(job, 0)[:2] == (job, 0)
 
+# The group still exists after its leader is reaped. A process-group
+# selector must continue to reach the adopted member in that session.
+r, w = os.pipe()
+job = os.fork()
+if job == 0:
+    os.close(r)
+    os.setsid()
+    member = os.fork()
+    if member:
+        os.write(w, member.to_bytes(4, "little"))
+        os._exit(0)
+    event = s.sigtimedwait({signo}, 3)
+    os._exit(0 if event and event.si_pid == 1 and os.getppid() == 1 else 1)
+os.close(w)
+member = int.from_bytes(os.read(r, 4), "little")
+os.close(r)
+assert os.waitpid(job, 0) == (job, 0)
+assert member > 1 and os.getpgid(member) == os.getsid(member) == job
+error(errno.ESRCH, 62, job, 0)
+os.killpg(job, 0)
+os.killpg(job, signo)
+assert os.waitpid(-job, 0) == (member, 0)
+
 # Verify the distinction between a target process and a nonleader TID.
 ready = threading.Event()
 received = threading.Event()
@@ -556,6 +699,8 @@ def waiter():
     tid = threading.get_native_id()
     assert os.getpid() == 1 and os.getppid() == 0 and tid != 1
     assert lib.syscall(186) == tid
+    for target in (0, 1, tid):
+        assert lib.syscall(148, target, iov(0, 0)) == 0
     assert os.getpgid(tid) == os.getpgid(1) == os.getpgrp()
     assert os.getsid(tid) == os.getsid(1) == os.getsid(0)
     assert cpu_value(tid, 2) > 0
@@ -576,6 +721,7 @@ error(errno.EINVAL, 228, cpu_id(tid, 2), iov(0, 0))
 error(errno.EINVAL, 109, tid, 0)
 error(errno.ESRCH, 234, tid, tid, 0)
 fd = os.pidfd_open(tid, 128)
+wait_class(tid, fd, "worker")
 assert lib.syscall(234, 1, tid, signo) == 0
 assert received.wait(2)
 s.pidfd_send_signal(fd, signo)
@@ -676,6 +822,10 @@ def main():
             status = subprocess.run(cmd, timeout=20).returncode
             if status:
                 raise SystemExit(f"{platform} task and signal checks exited {status}")
+            cmd[4:] = ["--signal-unkillable-policy=none", "do", "python3", "-ISB", "-c", PEER_WAIT]
+            process = subprocess.run(cmd, timeout=10, stdout=subprocess.PIPE)
+            if process.returncode != 143 or process.stdout != b"waited\n":
+                raise SystemExit(f"{platform} init signal wait failed with {process.returncode} and {process.stdout!r}")
             print(f"{platform} task and signal checks passed", flush=True)
 
 

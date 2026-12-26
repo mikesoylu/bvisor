@@ -1,0 +1,119 @@
+namespace bvisor
+
+// Bind each registration to an actual descriptor held by its process.
+// The queue number is the image's one-based generation index. Never
+// accept a pathname, a host PID or a descriptor from the old supervisor.
+@derive(std.Json, Copy)
+struct SavedQueueNotice {
+    owner: i32
+    slot: i32
+    queue: u64
+    signal: u32
+    value: u64
+}
+
+fn validate_queue_notices(entries: Vec<SavedQueueNotice>, task: TaskImage) fails { Error } {
+    if entries.is_empty() { return }
+    ensure(entries.len() <= MQ_NOTICES && entries.len() <= task.mqueues.len(), "too many POSIX queue registrations")?
+    let identities = Set.new<i32>()
+    let _ = identities.insert(1)
+    for f in task.forks { let _ = identities.insert(f.process.tid) }
+    let queues = Set.new<u64>()
+    for item in entries {
+        ensure(item.owner > 0 && identities.contains(item.owner) && item.slot >= 3 && item.slot < 1048575 &&
+            item.signal <= 64 && (item.signal != 0 || item.value == 0) && item.queue > 0 &&
+            item.queue <= task.mqueues.len() && queues.insert(item.queue), "invalid POSIX queue registration")?
+        let file = task.entries[stopped_description(task, item.owner, item.slot)?]
+        ensure(file.kind == "mqueue" && file.inode == item.queue, "stale POSIX queue registration")?
+    }
+}
+
+fn capture_queue_notices(q: PosixQueues, task: TaskImage, init: Task, forks: Vec<StoppedWorker>)
+    -> Vec<SavedQueueNotice> needs { Linux } fails { Error, std.os.Errno } {
+    let entries = Vec.new<SavedQueueNotice>()
+    for notice in q.notices {
+        if readable(notice.pin, 0) { continue }
+        let pid = if notice.owner == init.pid { 1i32 } else {
+            for child in forks {
+                if child.task.pid == notice.owner { break child.task.internal }
+            } else { fail Error { message: "POSIX queue owner outside checkpoint" } }
+        }
+        ensure(host_pidfd(notice.pin)? == notice.owner, "expired POSIX queue owner")?
+        let entry = for f in task.entries {
+            if f.kind != "mqueue" || !holds_description(task, pid, f.fd) { continue }
+            let slot = original_number(task.replacements, f.fd)
+            let fd = Linux.get_task_fd(438, notice.pin.to_i64(), slot.to_i64(), 0)?.to_i32()
+            defer close(fd)
+            let st = stat_words(fd)?
+            if st[0] == notice.device && st[1] == notice.inode {
+                break SavedQueueNotice { owner: pid, slot, queue: f.inode, signal: notice.event.signal, value: notice.event.value }
+            }
+        } else { fail Error { message: "missing registered POSIX queue descriptor" } }
+        entries.push(entry)
+    }
+    validate_queue_notices(entries, task)?
+    entries
+}
+
+priv fn restore_notice(mut q: PosixQueues, saved: SavedQueueNotice, task: TaskImage, owner: i32, listener: i32, device: u64)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let pin = Linux.pidfd(434, owner.to_i64(), 0)?.to_i32()
+    errdefer close(pin)
+    ensure(!readable(pin, 0) && host_pidfd(pin)? == owner, "invalid restored POSIX queue owner")?
+    let fd = Linux.get_task_fd(438, pin.to_i64(), saved.slot.to_i64(), 0)?.to_i32()
+    errdefer close(fd)
+    let st = stat_words(fd)?
+    ensure(st[0] == device && q.index(fd)?.is_none(), "unexpected restored POSIX queue identity")?
+    let expected = task.mqueues[saved.queue - 1]
+    let actual = inspect_mqueue(fd, st, expected.name, expected.removed)?
+    ensure(actual.mode == expected.mode && actual.length == expected.length && actual.size == expected.size,
+        "changed restored POSIX queue attributes")?
+    let event = MqEvent { signal: saved.signal, value: saved.value }
+    q.serial = q.serial + 1
+    q.notices.push(MqNotice { serial: q.serial, listener, owner, pin, queue: fd, device, inode: st[1], event })
+}
+
+// Every child is stopped and already verified by the restore loader.
+// Convert an image owner only through that family, then take new pins.
+fn restore_queue_notices(mut k: Kernel, entries: Vec<SavedQueueNotice>, task: TaskImage, init: Task,
+    children: Vec<i32>) needs { Linux } fails { Error, std.os.Errno } {
+    if entries.is_empty() { return }
+    ensure(k.posix.tracked && k.posix.notices.is_empty() && k.queue_root >= 0 && init.notify >= 0 &&
+        children.len() == task.workers.len() + task.forks.len(), "POSIX registrations need private tracked file tables")?
+    validate_queue_notices(entries, task)?
+    let device = stat_words(k.queue_root)?[0]
+    let groups = Map.new<i32, i32>()
+    groups.insert(1, init.pid)
+    for i in 0..task.forks.len() {
+        groups.insert(task.forks[i].process.tid, children[task.workers.len() + i])
+    }
+    errdefer { while !k.posix.notices.is_empty() { k.posix.withdraw(0) } }
+    for entry in entries {
+        let owner = groups.lookup(entry.owner) ?? { fail Error { message: "unknown POSIX queue owner" } }
+        restore_notice(mut k.posix, entry, task, owner, init.notify, device)?
+    }
+}
+
+test "POSIX queue registration images reject duplicate, stale and missing owner slots" {
+    let queue = QueueImage { name: "in", removed: false, mode: 384, length: 2, size: 16 }
+    let file = FileImage { fd: 4, path: "/in", kind: "mqueue", flags: 2, offset: 0, device: 0,
+        inode: 1, size: 0, seconds: 0, nanos: 0 }
+    let task = TaskImage { cwd: "/", umask: 0, mqueues: [queue], entries: [file] }
+    let item = SavedQueueNotice { owner: 1, slot: 4, queue: 1, signal: 10, value: 42 }
+    validate_queue_notices([item], task)?
+    assert (try validate_queue_notices([item, item], task)).is_err()
+    item.signal = 65
+    assert (try validate_queue_notices([item], task)).is_err()
+    item.signal = 0
+    assert (try validate_queue_notices([item], task)).is_err()
+    item.value = 0
+    validate_queue_notices([item], task)?
+    item.owner = 2
+    assert (try validate_queue_notices([item], task)).is_err()
+    item.owner = 1
+    task.entries[0].inode = 2
+    assert (try validate_queue_notices([item], task)).is_err()
+    task.entries[0].inode = 1
+    task.closes.push(ForkDescriptor { tid: 1, fd: 4 })
+    assert (try validate_queue_notices([item], task)).is_err()
+}

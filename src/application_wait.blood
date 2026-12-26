@@ -16,29 +16,74 @@ priv fn wait_selector(r: Request) -> u32 fails { std.os.Errno } {
     if first == 1 { id } else { 0 }
 }
 
-// At the creation stop clone3 is already a scalar clone. Require
-// SIGCHLD and exclude both CLONE_PARENT and CLONE_THREAD.
-priv fn regular_wait_child(regs: [u8]) -> bool {
+@derive(Copy)
+enum WaitClass { Unknown, Process, Alternate, Worker }
+
+// At the creation stop clone3 is already a scalar clone. A creator
+// cannot wait for members of its own thread group. CLONE_PARENT
+// (when permitted) would name a sibling, not a direct child.
+priv fn child_wait_class(regs: [u8]) -> WaitClass {
     match std.bytes.load_u64_le(regs, 120) {
-        57 | 58 => true,
-        56 => (std.bytes.load_u32_le(regs, 112) & 0x180ff) == 17,
-        _ => false,
+        57 | 58 => .Process,
+        56 => {
+            let flags = std.bytes.load_u32_le(regs, 112)
+            if (flags & 0x10000) != 0 { return .Worker }
+            if (flags & 0x8000) != 0 { return .Unknown }
+            if (flags & 0xff) == 17 { .Process } else { .Alternate }
+        },
+        _ => .Unknown,
     }
 }
 
-// Only an exit poll for this exact creator can finish without asking
+// __WALL overrides __WCLONE but neither makes a worker waitable.
+priv fn matches_wait(kind: WaitClass, flags: u64) -> bool {
+    if kind is .Worker || kind is .Unknown { return false }
+    (flags & 0x40000000) != 0 || ((flags & 0x80000000) != 0) == (kind is .Alternate)
+}
+
+// A sibling can normally wait for the creator's children. __WNOTHREAD
+// restricts that rule to the specific thread. Before denying a sibling,
+// confirm the child is still on the creator's list. Linux can reparent
+// it during thread exit, before the supervisor receives the exit stop.
+priv fn known_wait_child(table: TaskIdentities, r: Request, child: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    let tid = r.tid.to_i32()
+    if table.created(tid, child) { return true }
+    let task = table.births.lookup(tid) ?? { return false }
+    let target = table.births.lookup(child) ?? { return false }
+    if target.group == task.group { fail std.os.Errno { code: 10 } }
+    if target.creator_tid == 0 { return false }
+    let owner = table.births.lookup(target.creator_tid) ?? { return false }
+    if owner.serial != target.creator || owner.group != task.group { return false }
+    let flags = if r.nr == 61 { r.c } else { r.d }
+    if (flags & 0x20000000) == 0 { return true }
+    let id = target.creator_tid
+    let children = proc_numeric("/proc/$id/task/$id/children")
+    if children.starts_with("$child ") || children.contains(" $child ") { fail std.os.Errno { code: 10 } }
+    false
+}
+
+// Only an exit poll for a known creator can finish without asking
 // Linux to run its wait selector. A pidfd which is not yet readable
 // proves no exit could have been consumed at that instant. Any event,
 // including a concurrent exit, goes through the caller's atomic wait.
 priv fn wait_running(table: TaskIdentities, r: Request, child: i32, borrowed: i32) -> bool
     needs { Linux } fails { std.os.Errno } {
     let flags = (if r.nr == 61 { r.c } else { r.d }) & 0xffffffff
-    if r.nr == 61 && flags != 1 { return false }
-    if r.nr == 247 && (flags & 0xfefffffe) != 4 { return false }
+    let birth = table.births.lookup(child) ?? { return false }
+    if birth.wait_class is .Unknown { return false }
+    if birth.wait_class is .Alternate {
+        // An exec resets a nonstandard exit signal to SIGCHLD. The
+        // kernel may have committed that change before the tracer
+        // receives the exec event. Field 38 is the live exit_signal.
+        let parts = proc_numeric("/proc/$child/stat").split(") ")
+        let fields = parts[parts.len() - 1].split(" ")
+        if fields.len() <= 35 || fields[35] == "17" { return false }
+    }
+    if !matches_wait(birth.wait_class, flags) { fail std.os.Errno { code: 10 } }
+    if r.nr == 61 && (flags & 0x1fffffff) != 1 { return false }
+    if r.nr == 247 && (flags & 0x1efffffe) != 4 { return false }
     let nonblocking = (flags & 1) != 0
     if !nonblocking && (borrowed < 0 || ((Linux.fcntl(borrowed, 3, 0) ?? 0) & 0x800) == 0) { return false }
-    let birth = table.births.lookup(child) ?? { return false }
-    if !birth.regular_child { return false }
     let fd = if borrowed >= 0 { borrowed } else { (Linux.pidfd(434, child.to_i64(), 0) ?? -1).to_i32() }
     if fd < 0 { return false }
     defer { if borrowed < 0 { close(fd) } }
@@ -52,7 +97,7 @@ priv fn wait_running(table: TaskIdentities, r: Request, child: i32, borrowed: i3
 // Nonchildren cannot be reaped. Keep group selection, stop/continue
 // events, blocking, rusage and the atomic reap in the parent thread.
 // A true result denotes an empty nonblocking poll.
-priv fn wait_child(table: TaskIdentities, r: Request) -> bool needs { Linux } fails { std.os.Errno } {
+priv fn wait_child(table: TaskIdentities, r: Request, only_init: bool) -> bool needs { Linux } fails { std.os.Errno } {
     let selected = wait_selector(r)?
     let tid = r.tid.to_i32()
     let host = 0i32
@@ -61,19 +106,21 @@ priv fn wait_child(table: TaskIdentities, r: Request) -> bool needs { Linux } fa
         defer close(fd)
         if fs_type(fd)? != 0x50494446 { fail std.os.Errno { code: 9 } }
         host = namespace_task(tid, fd) ?? { fail std.os.Errno { code: 10 } }
-        if table.created(tid, host) { return wait_running(table, r, host, fd)? }
+        if known_wait_child(table, r, host)? { return wait_running(table, r, host, fd)? }
     } else {
-        if selected == 0 { return false }
+        if selected == 0 {
+            // No child or exec job has ever existed in this sandbox.
+            if only_init { fail std.os.Errno { code: 10 } }
+            return false
+        }
         if table.members.lookup(tid) is .Some(ids) {
             if selected == ids.pid || selected == ids.tid { fail std.os.Errno { code: 10 } }
         }
         let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0)?
         defer close(ns)
         host = task_target(ns, selected) ?? { fail std.os.Errno { code: 10 } }
-        if table.created(tid, host) { return wait_running(table, r, host, -1)? }
+        if known_wait_child(table, r, host)? { return wait_running(table, r, host, -1)? }
     }
-    // The common case is a direct wait on a child this thread just
-    // created. Linux still checks waitability (including CLONE_THREAD).
     // Unknown and adopted children need a fresh parent lookup.
     let status = proc_numeric("/proc/$host/status")
     let raw = descriptor_info(status, "PPid:") ?? { fail std.os.Errno { code: 10 } }
@@ -96,20 +143,31 @@ priv fn wait_empty(r: Request, error: u32) -> u32 needs { Linux } {
     if written == 24 { error } else { 14 }
 }
 
-test "only ordinary process births establish a direct SIGCHLD wait" {
+test "wait classes distinguish SIGCHLD, alternate signals, workers and siblings" {
     let regs = std.bytes.Bytes.zeroed(REG_SIZE)
     for nr in [57u64, 58] {
         regs.put_u64_le(120, nr)
-        assert regular_wait_child(regs)
+        assert child_wait_class(regs) is .Process
     }
     regs.put_u64_le(120, 56)
     for flags in [17u32, 0x1200011, 0x1011] {
         regs.put_u32_le(112, flags)
-        assert regular_wait_child(regs)
+        assert child_wait_class(regs) is .Process
     }
-    for flags in [0u32, 10, 0x8011, 0x10011, 0x3d0f00] {
+    for flags in [0u32, 10] {
         regs.put_u32_le(112, flags)
-        assert !regular_wait_child(regs)
+        assert child_wait_class(regs) is .Alternate
+    }
+    regs.put_u32_le(112, 0x8011)
+    assert child_wait_class(regs) is .Unknown
+    for flags in [0x10011u32, 0x3d0f00] {
+        regs.put_u32_le(112, flags)
+        assert child_wait_class(regs) is .Worker
+    }
+    for flags in [0u64, 0x20000000, 0x40000000, 0x80000000, 0xc0000000] {
+        assert !matches_wait(.Worker, flags)
+        assert matches_wait(.Process, flags) == (flags != 0x80000000)
+        assert matches_wait(.Alternate, flags) == (flags >= 0x40000000)
     }
 }
 

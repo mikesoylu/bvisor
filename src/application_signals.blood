@@ -4,6 +4,41 @@ namespace bvisor
 // never maskable, even when passed in a full replacement set.
 const MASKABLE_SIGNALS: u64 = 0xfffffffffffbfeff
 
+// Negative kill operands identify groups, not their leaders. A group
+// survives the leader's exit. Never constrain delivery to a single PID.
+// PID -1 excludes both init and the sender. A foreign inherited group
+// has number zero in the sender's namespace and must not be addressed
+// through kill(0). Native delivery rechecks membership under its lock.
+priv fn signal_group(selector: u32, sig: u32, current: Option<u64>, only_init: bool) fails { std.os.Errno } {
+    if selector == 0x80000000 { fail std.os.Errno { code: 3 } }
+    if selector == 0xffffffff {
+        if only_init { fail std.os.Errno { code: 3 } }
+        return
+    }
+    if selector == 0 {
+        let job = current ?? { fail std.os.Errno { code: 3 } }
+        if job == 0 { fail std.os.Errno { code: 3 } }
+        if sig > 64 { fail std.os.Errno { code: 22 } }
+        return
+    }
+    if only_init && current is .Some(job) {
+        if job != 0x100000000 - selector.to_u64() { fail std.os.Errno { code: 3 } }
+        if sig > 64 { fail std.os.Errno { code: 22 } }
+    }
+}
+
+test "signal selection recognizes hidden groups and allows leaderless jobs" {
+    signal_group(0, 0, .Some(1), true)?
+    signal_group(0xfffffffe, 10, .Some(2), true)?
+    signal_group(0xfffffffe, 10, .None, false)?
+    signal_group(0xffffffff, 0, .None, false)?
+    assert (try signal_group(0, 10, .Some(0), false)).is_err()
+    assert (try signal_group(0, 65, .Some(1), false)).is_err()
+    assert (try signal_group(0xfffffffe, 10, .Some(1), true)).is_err()
+    assert (try signal_group(0xffffffff, 10, .Some(1), true)).is_err()
+    assert (try signal_group(0x80000000, 0, .None, false)).is_err()
+}
+
 priv fn update_signal_mask(previous: u64, how: u32, requested: u64) -> u64 fails { std.os.Errno } {
     let next = match how {
         0 => previous | requested,
@@ -65,19 +100,35 @@ priv fn application_pending(r: Request) needs { Linux } fails { std.os.Errno } {
 // A poll with an empty intersection can finish in Blood. Blocking
 // and consuming a queued event must remain atomic with other waiters,
 // descriptor reads and signal delivery in the original task.
-priv fn application_signal_wait(r: Request) needs { Linux } fails { std.os.Errno } {
+priv fn application_signal_wait(r: Request) -> bool needs { Linux } fails { std.os.Errno } {
     if r.d != 8 { fail std.os.Errno { code: 22 } }
     let tid = r.tid.to_i32()
     let set = stopped_bytes(tid, r.a, 8) ?? { fail std.os.Errno { code: 14 } }
-    if r.c == 0 { return }
+    if r.c == 0 { return true }
     let limit = stopped_bytes(tid, r.c, 16) ?? { fail std.os.Errno { code: 14 } }
     let seconds = std.bytes.load_u64_le(limit, 0)
     let nanos = std.bytes.load_u64_le(limit, 8)
     if seconds > 0x7fffffffffffffff || nanos >= 1000000000 { fail std.os.Errno { code: 22 } }
-    if seconds != 0 || nanos != 0 { return }
+    if seconds != 0 || nanos != 0 { return true }
     let wanted = std.bytes.load_u64_le(set, 0) & MASKABLE_SIGNALS
     let queued = queued_mask(guest_credential_status(r.tid)) ?? { fail std.os.Errno { code: 5 } }
     if (queued & wanted) == 0 { fail std.os.Errno { code: 11 } }
+    false
+}
+
+// Linux removes the selected signals from SigBlk while sleeping in
+// rt_sigtimedwait. They are still blocked for delivery decisions. Save
+// the real pre-wait mask at entry, independent of the mutable selector.
+// The syscall exit stop retires it before init can execute another call.
+priv fn begin_signal_wait(mut k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
+    if !application_signal_wait(r)? || r.tid.to_i32() != k.init_pid { return }
+    let mask = [0u64]
+    let _ = Linux.trace_vec(101, 0x420a, k.init_pid.to_i64(), 8, mut mask)?
+    k.init_wait = mask[0] & MASKABLE_SIGNALS
+}
+
+fn waiting_signal(mask: u64, sig: i32) -> bool {
+    sig > 0 && sig <= 64 && (mask & action_bit(sig.to_u32())) != 0
 }
 
 // A queued send can carry a user payload. Refuse privileged or
@@ -109,7 +160,7 @@ priv fn application_signalfd(r: Request) needs { Linux } fails { std.os.Errno } 
     let mask = std.bytes.load_u64_le(r.input(r.b, 8)?, 0) & MASKABLE_SIGNALS
     let fd = Linux.signalfd(-1, [mask, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], flags.to_i32() | CLOEXEC)?
     defer close(fd)
-    r.inject(fd, flags)
+    r.install_file(fd, flags)?
 }
 
 test "signal mask operations keep SIGSTOP and SIGKILL deliverable" {

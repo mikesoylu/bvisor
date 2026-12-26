@@ -93,6 +93,19 @@ for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
                 assert os.read(target, 3) == b'GET'
                 assert os.write(target, b'ok') == 2
                 assert client.recv(2, socket.MSG_WAITALL) == b'ok'
+            # Clients use the same connected-stream rule. A passive
+            # socket still needs its dispatch slot for the accept marker.
+            target = os.open('/dev/null', os.O_RDWR)
+            if os.uname().release.endswith('-bvisor') and 512 <= server.fileno() < 1024:
+                error(lambda: os.dup2(server.fileno(), target), errno.EOPNOTSUPP)
+            os.dup2(client.fileno(), target, inheritable=False)
+            with socket.socket(fileno=target) as dup:
+                assert dup.family == family and dup.getpeername() == dest
+                assert not os.get_inheritable(target)
+                assert os.write(target, b'GET') == 3
+                assert child.recv(3, socket.MSG_WAITALL) == b'GET'
+                child.sendall(b'ok')
+                assert os.read(target, 2) == b'ok'
             child.setsockopt(6, 36, 1)
             client.sendall(b'abcdefg')
             data, extra, flags, source = child.recvmsg(4, 64)

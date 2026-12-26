@@ -1,0 +1,107 @@
+namespace bvisor
+
+// An ordinary list fits in a small actor packet. A Linux-sized list
+// of 65,536 IDs exceeds the default seqpacket buffer. Docker maps
+// precisely 65,536 GIDs, so a bitmap can represent every membership in
+// 8 KiB. Only permission checks use this representation. getgroups
+// continues to report the original list, including duplicate entries.
+const ACTOR_BITMAP_BYTES: u64 = 8192
+const ACTOR_BITMAP: u32 = 0x80000000
+
+fn append_docker_groups(mut packet: std.bytes.Bytes, groups: [u8]) fails { std.os.Errno } {
+    let entries = groups.len() / 4
+    if packet.len() < 24 || !docker_group_ids(entries.to_u32(), groups) {
+        fail std.os.Errno { code: 22 }
+    }
+    if entries <= ACTOR_GROUPS {
+        packet.put_u32_le(20, entries.to_u32())
+        packet.push_bytes(groups)
+        return
+    }
+    let base = packet.len()
+    packet.resize(base + ACTOR_BITMAP_BYTES, 0)
+    let members = 0u32
+    for i in 0..entries {
+        let gid = std.bytes.load_u32_le(groups, 4 * i)
+        let at = base + (gid / 32).to_u64() * 4
+        let mask = 1u32 << (gid & 31)
+        let bits = std.bytes.load_u32_le(packet, at)
+        if (bits & mask) == 0 {
+            packet.put_u32_le(at, bits | mask)
+            members = members + 1
+        }
+    }
+    packet.put_u32_le(20, ACTOR_BITMAP | members)
+}
+
+fn actor_group_bytes(code: u32) -> u64 fails { std.os.Errno } {
+    if code.to_u64() <= ACTOR_GROUPS { return code.to_u64() * 4 }
+    if code <= ACTOR_BITMAP || (code & ~ACTOR_BITMAP) > DOCKER_ID_COUNT { fail std.os.Errno { code: 22 } }
+    ACTOR_BITMAP_BYTES
+}
+
+// Check the complete membership count before allocating or changing
+// any worker credentials, including when the packet has a name suffix.
+fn validate_actor_groups(code: u32, groups: [u8]) fails { std.os.Errno } {
+    if actor_group_bytes(code)? != groups.len() { fail std.os.Errno { code: 22 } }
+    if (code & ACTOR_BITMAP) == 0 {
+        if !docker_group_ids(code, groups) { fail std.os.Errno { code: 22 } }
+        return
+    }
+    let members = 0u32
+    for i in 0..(ACTOR_BITMAP_BYTES / 4) {
+        let bits = std.bytes.load_u32_le(groups, i * 4)
+        while bits != 0 {
+            members = members + 1
+            bits = bits & (bits - 1)
+        }
+    }
+    if members != (code & ~ACTOR_BITMAP) { fail std.os.Errno { code: 22 } }
+}
+
+priv fn expand_members(groups: [u8]) -> std.bytes.Bytes {
+    let ids = std.bytes.Bytes.new()
+    for i in 0..(ACTOR_BITMAP_BYTES / 4) {
+        let bits = std.bytes.load_u32_le(groups, i * 4)
+        if bits == 0 { continue }
+        for bit in 0..32 {
+            if (bits & (1u32 << bit.to_u32())) != 0 { ids.push_u32_le((32 * i + bit).to_u32()) }
+        }
+    }
+    ids
+}
+
+fn apply_actor_groups(code: u32, groups: [u8]) needs { Linux } fails { std.os.Errno } {
+    validate_actor_groups(code, groups)?
+    if code == 0 { let _ = Linux.groups(0, 0)?; return }
+    let ptr = if (code & ACTOR_BITMAP) != 0 { copy_in(expand_members(groups))? } else { copy_in(groups)? }
+    defer Linux.free(ptr)
+    let _ = Linux.groups((code & ~ACTOR_BITMAP).to_u64(), ptr)?
+}
+
+test "large Docker actor sets encode high IDs, holes and duplicates without expanding the wire limit" {
+    assert DOCKER_ID_COUNT.to_u64() == ACTOR_BITMAP_BYTES * 8
+    let ids = std.bytes.Bytes.new()
+    for i in 0..ACTOR_GROUPS { ids.push_u32_le((i * 2).to_u32()) }
+    let packet = std.bytes.Bytes.zeroed(24)
+    append_docker_groups(mut packet, ids)?
+    assert packet.len() == 24 + 4 * ACTOR_GROUPS
+    assert packet.view_range(24, packet.len()) == ids.view_of()
+    ids.push_u32_le(65535)
+    ids.push_u32_le(0)
+    packet.resize(24, 0)
+    append_docker_groups(mut packet, ids)?
+    assert packet.len() == 24 + ACTOR_BITMAP_BYTES
+    let code = std.bytes.load_u32_le(packet, 20)
+    assert code == (ACTOR_BITMAP | (ACTOR_GROUPS + 1).to_u32())
+    let groups = packet.view_range(24, packet.len())
+    validate_actor_groups(code, groups)?
+    let decoded = expand_members(groups)
+    assert decoded.view_of() == ids.view_range(0, ids.len() - 4)
+    for invalid in [code + 1, ACTOR_BITMAP, ACTOR_BITMAP + 65537, 513, 0xffffffff] {
+        assert (try validate_actor_groups(invalid, groups)).is_err()
+    }
+    assert (try validate_actor_groups(code, groups[0..8191])).is_err()
+    ids.push_u32_le(65536)
+    assert (try append_docker_groups(mut packet, ids)).is_err()
+}

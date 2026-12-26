@@ -1,0 +1,116 @@
+namespace bvisor
+
+// Group identity follows CLONE_THREAD independently of CLONE_VM,
+// CLONE_SIGHAND and CLONE_FILES. Keys are private generations, never a
+// numeric PID that Linux could have reassigned. Unknown state stays
+// native until a scalar setter or a fresh fork establishes it.
+@derive(Copy)
+struct TaskGroup {
+    users: u64 = 1
+    untouched: u32 = 0
+    subreaper: Option<bool> = .None
+}
+
+priv fn fresh_group() -> TaskGroup {
+    TaskGroup { untouched: 7, subreaper: .Some(false) }
+}
+
+fn TaskIdentities.group_state(table: TaskIdentities, tid: i32) -> Option<TaskGroup> {
+    let birth = table.births.lookup(tid) ?? { return .None }
+    table.groups.lookup(birth.group)
+}
+
+fn TaskIdentities.new_group(mut table: TaskIdentities, leader: i32, state: TaskGroup) {
+    table.leave_group(leader)
+    table.serial = table.serial + 1
+    table.births.insert(leader, TaskBirth { serial: table.serial, group: table.serial })
+    table.groups.insert(table.serial, TaskGroup { untouched: state.untouched, subreaper: state.subreaper })
+}
+
+fn TaskIdentities.leave_group(mut table: TaskIdentities, tid: i32) {
+    let record = table.births.remove(tid) ?? { return }
+    let state = table.groups.lookup(record.group) ?? { return }
+    if state.users <= 1 { let _ = table.groups.remove(record.group); return }
+    state.users = state.users - 1
+    table.groups.insert(record.group, state)
+}
+
+// The tracer observes births before either task can resume. A serial
+// distinguishes creators across kernel TID reuse, including orphans.
+// Never use creation history as a substitute for the current PPid.
+fn TaskIdentities.born(mut table: TaskIdentities, parent: i32, child: i32, wait_class: WaitClass) {
+    if !table.births.contains(parent) { table.new_group(parent, TaskGroup {}) }
+    let creator = table.births.lookup(parent) ?? { return }
+    table.leave_group(child)
+    table.serial = table.serial + 1
+    let group = table.serial
+    if wait_class is .Worker {
+        group = creator.group
+        let state = table.groups.lookup(group) ?? { return }
+        state.users = state.users + 1
+        table.groups.insert(group, state)
+    } else { table.groups.insert(group, fresh_group()) }
+    table.births.insert(child, TaskBirth { serial: table.serial, group, creator: creator.serial, creator_tid: parent,
+        wait_class, parent_signal: .Some(0) })
+    let _ = table.members.remove(child)
+    let _ = table.clear_tid.remove(child)
+}
+
+// Single-threaded scalar changes are ordered before a later query.
+// Concurrent setters in different workers can commit in either order
+// after the listener replies. Never use an observation as their result.
+fn TaskIdentities.reaper(mut table: TaskIdentities, tid: i32, value: bool) {
+    let task = table.births.lookup(tid) ?? { return }
+    let state = table.groups.lookup(task.group) ?? { return }
+    state.subreaper = if state.users == 1 { .Some(value) } else { .None }
+    table.groups.insert(task.group, state)
+}
+
+// Fork drops all three interval timers. Exec preserves them. Invalidate
+// a selector before continuing any setter, including alarm, which shares
+// ITIMER_REAL. Never infer a new timer from mutable guest memory.
+fn TaskIdentities.arm(mut table: TaskIdentities, r: Request) {
+    let which = if r.nr == 37 { 0u32 } else { (r.a & 0xffffffff).to_u32() }
+    if which > 2 { return }
+    let task = table.births.lookup(r.tid.to_i32()) ?? { return }
+    let state = table.groups.lookup(task.group) ?? { return }
+    state.untouched = state.untouched & ~(1u32 << which)
+    table.groups.insert(task.group, state)
+}
+
+priv fn application_interval(table: TaskIdentities, r: Request) -> bool needs { Linux } fails { std.os.Errno } {
+    let which = (r.a & 0xffffffff).to_u32()
+    if which > 2 { fail std.os.Errno { code: 22 } }
+    let group = table.group_state(r.tid.to_i32()) ?? { return false }
+    if (group.untouched & (1u32 << which)) == 0 { return false }
+    stopped_output(r.tid.to_i32(), r.b, std.bytes.Bytes.zeroed(32))?
+    true
+}
+
+test "group timers and reaping are shared by workers, separate on fork and retained over exec" {
+    let tasks = TaskIdentities {}
+    tasks.new_group(101, fresh_group())
+    tasks.reaper(101, true)
+    tasks.born(101, 102, .Worker)
+    let r = Request { fd: -1, id: 0, tid: 102, nr: 37, a: 30, b: 0, c: 0 }
+    tasks.arm(r)
+    r.nr = 38
+    r.a = 2
+    tasks.arm(r)
+    let owner = tasks.group_state(101) ?? { assert false; return }
+    assert owner.users == 2 && owner.subreaper == .Some(true) && owner.untouched == 2
+    tasks.born(102, 103, .Alternate)
+    let forked = tasks.group_state(103) ?? { assert false; return }
+    assert forked.users == 1 && forked.subreaper == .Some(false) && forked.untouched == 7
+    tasks.reaper(102, false)
+    tasks.forget(101)
+    let current = tasks.group_state(102) ?? { assert false; return }
+    assert current.users == 1 && current.subreaper.is_none()
+    tasks.forget(102)
+    tasks.new_group(101, current)
+    let executed = tasks.group_state(101) ?? { assert false; return }
+    assert executed.users == 1 && executed.untouched == 2
+    tasks.forget(101)
+    tasks.forget(103)
+    assert tasks.groups.is_empty() && tasks.births.is_empty()
+}

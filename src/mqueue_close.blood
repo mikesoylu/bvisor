@@ -1,0 +1,87 @@
+namespace bvisor
+
+// Linux flushes the process registration on any close of that queue,
+// including an alias or an independent open. A different process
+// closing an inherited fd cannot cancel the original registration.
+// Retain serials, never vector positions, across a syscall exit stop.
+fn PosixQueues.closing(q: PosixQueues, tid: i32, first: u32, last: u32) -> Vec<u64> needs { Linux } {
+    if q.notices.is_empty() || first > last || first > 0x7fffffff { return [] }
+    let group = request_group(Request { fd: -1, id: 0, tid: tid.to_u32(), nr: 3, a: 0, b: 0, c: 0 })
+    let owned = Vec.new<u64>()
+    for notice in q.notices { if notice.owner == group { owned.push(notice.serial) } }
+    if owned.is_empty() { return [] }
+    // Bound work on very large tables. If a close range cannot be
+    // inspected completely, retire this caller's registrations rather
+    // than leave a signal armed across an unidentified replacement.
+    let slots: Vec<i32> = if first == last { [first.to_i32()] }
+        else { proc_ids("/proc/$tid/fd", 16384, "queue close range") ?? { return owned } }
+    let task = Linux.pidfd(434, tid.to_i64(), 128) ?? { return owned }
+    defer close(task.to_i32())
+    let selected = Vec.new<u64>()
+    for slot in slots {
+        if slot.to_u32() < first || slot.to_u32() > last { continue }
+        let file = try { Linux.get_task_fd(438, task, slot.to_i64(), 0)?.to_i32() } catch {
+            std.os.Errno { code: 9 } => continue,
+            std.os.Errno { .. } => return owned,
+        }
+        defer close(file)
+        if ((Linux.fcntl(file, 3, 0) ?? O_PATH) & O_PATH) != 0 { continue }
+        let index = q.index(file) ?? { return owned }
+        let .Some(i) = index else { continue }
+        let notice = q.notices[i]
+        if notice.owner == group && !selected.contains(notice.serial) { selected.push(notice.serial) }
+        if selected.len() == owned.len() { break }
+    }
+    selected
+}
+
+fn PosixQueues.closed(mut q: PosixQueues, serials: Vec<u64>) needs { Linux } {
+    if serials.is_empty() { return }
+    let i = q.notices.len()
+    while i > 0 {
+        i = i - 1
+        if serials.contains(q.notices[i].serial) { q.withdraw(i) }
+    }
+}
+
+// Operations in the FUSE/socket dispatch range may arrive at the
+// listener. Only take this branch for a validated queue destination.
+// Preserve the virtual source constraints before installing a fixed
+// replacement. A failed or interrupted install keeps the registration.
+fn queue_replacement(mut k: Kernel, r: Request) -> bool needs { Linux } fails { std.os.Errno } {
+    let slot = (if r.nr == 3 { r.a } else { r.b }) & 0xffffffff
+    if r.nr != 3 && (slot == (r.a & 0xffffffff) || (r.nr == 292 && (r.c & 0xfff7ffff) != 0)) {
+        return false
+    }
+    if !r.valid() { return true }
+    let target = slot.to_u32()
+    let closing = k.posix.closing(r.tid.to_i32(), target, target)
+    if closing.is_empty() { return false }
+    let task = Linux.pidfd(434, r.tid.to_i64(), 128)?
+    defer close(task.to_i32())
+    let dest = r
+    dest.a = slot
+    let queue = dest.held_by(task)?
+    defer close(queue)
+    if fs_type(queue)? != MQUEUE_FS || k.posix.index(queue)?.is_none() { return false }
+    if r.nr == 3 {
+        if r.continued() { k.posix.closed(closing) }
+        return true
+    }
+    let source = r.duplicate_entry(task)?
+    defer close(source)
+    if (Linux.fcntl(source, 3, 0)? & O_PATH) != 0 {
+        if r.continued() { k.posix.closed(closing) }
+        return true
+    }
+    if !virtual_slot(target) {
+        if !k.routes.udp.compat && k.routes.udp.requires_slot(source) { fail std.os.Errno { code: 95 } }
+        if !k.fuse.compat && !k.fuse.files.is_empty() {
+            let cookie = route_cookie(source) ?? 0
+            if cookie != 0 && fuse_file_index(k.fuse, cookie).is_some() { fail std.os.Errno { code: 95 } }
+        }
+    }
+    r.inject_at(source, target, if r.nr == 292 { (r.c & 0x80000).to_u32() } else { 0 })?
+    k.posix.closed(closing)
+    true
+}

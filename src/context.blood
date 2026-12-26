@@ -8,10 +8,10 @@ const DETACH: i64 = 17
 const EXITKILL: u64 = 0x100000
 
 fn stop_status(t: Task) -> i32 needs { Linux } fails { Error, std.os.Errno } {
-    wait_stop(t, false)?
+    wait_stop(t, false, false)?
 }
 
-priv fn wait_stop(t: Task, interrupt_only: bool) -> i32 needs { Linux } fails { Error, std.os.Errno } {
+priv fn wait_stop(t: Task, interrupt_only: bool, waiting: bool) -> i32 needs { Linux } fails { Error, std.os.Errno } {
     // Leave an unexpected exit waitable for the normal pidfd event loop.
     let info = std.bytes.Bytes.zeroed(128)
     let _ = Linux.wait_info(247, 1, t.pid.to_i64(), mut info.slice_mut(0, 128), 0x1000006, 0)?
@@ -19,7 +19,12 @@ priv fn wait_stop(t: Task, interrupt_only: bool) -> i32 needs { Linux } fails { 
     // Leave a competing seccomp, creation or signal event waitable
     // for the persistent tracer. Only its dispatcher may resume it.
     if interrupt_only {
-        ensure(std.bytes.load_u32_le(info, 24) == 0x8005, "tracer event during checkpoint, retry")?
+        // A PTRACE_INTERRUPT during a traced blocking wait can report
+        // the syscall return instead of PTRACE_EVENT_STOP. Only accept
+        // this for the tracked init wait after checking its syscall.
+        let event = std.bytes.load_u32_le(info, 24)
+        ensure(event == 0x8005 || (waiting && event == 0x85 && std.bytes.load_u64_le(platform_regs(t.pid)?, 120) == 128),
+            "tracer event during checkpoint, retry")?
     }
     let status: Vec<i32> = [0]
     let _ = Linux.wait(t.pid, mut status, 0)?
@@ -28,12 +33,17 @@ priv fn wait_stop(t: Task, interrupt_only: bool) -> i32 needs { Linux } fails { 
 }
 
 fn capture_stop(t: Task, tracer: CloneTracer, options: u64) needs { Linux } fails { Error, std.os.Errno } {
+    capture_task_stop(t, tracer, options, false)?
+}
+
+priv fn capture_task_stop(t: Task, tracer: CloneTracer, options: u64, waiting: bool)
+    needs { Linux } fails { Error, std.os.Errno } {
     let pid = t.pid.to_i64()
     if tracer.signals >= 0 {
         ensure(tracer.active.contains(t.pid) && !tracer.calls.contains(t.pid) && !tracer.listening.contains(t.pid),
             "task is not ready for checkpoint, retry")?
         let _ = Linux.trace(101, INTERRUPT, pid, 0, 0)?
-        let _ = wait_stop(t, true)?
+        let _ = wait_stop(t, true, waiting)?
         return
     }
     let _ = Linux.trace(101, SEIZE, pid, 0, options)?
@@ -603,6 +613,7 @@ fn save_process(mut s: Supervisor, t: Task, output: i32, r: Control, workers: Ve
         peer_signals: s.record.signalUnkillablePolicy == "none", seccomp: s.config.linux.seccomp.clone(),
         process: s.config.process.clone(), sysctls: .Some(s.config.linux.sysctl.clone()), xsize: extended.len(), regions }
     image.kernel.aio = capture_aio(s.kernel.aio, t.pid, image.task.entries)?
+    image.kernel.queue_notices = capture_queue_notices(s.kernel.posix, image.task, t, forks)?
     save_proc_order(mut image.kernel, s.kernel, image.task.entries)
     if s.tracer.grants.enabled {
         image.kernel.uts = .Some(capture_uts(s, image.task, workers, forks)?)
@@ -723,7 +734,8 @@ fn checkpoint_process(mut s: Supervisor, output: i32, client: i32, r: Control) n
         ensure(s.tracer.calls.is_empty() && s.tracer.early.is_empty() && s.tracer.newborn.is_empty(),
             "process creation during checkpoint, retry")?
     }
-    capture_stop(t, s.tracer, EXITKILL)?
+    capture_task_stop(t, s.tracer, EXITKILL, s.kernel.init_wait != 0)?
+    s.kernel.init_wait = 0
     defer { let _ = Linux.trace(101, release, pid, 0, 0) ?? -1 }
     let workers = Vec.new<StoppedWorker>()
     defer release_workers(workers, release)
@@ -830,6 +842,7 @@ fn resume_task(mut t: Task, mut image: Resume, mut kernel: Kernel, mut tracer: C
             resume_family_policies(mut kernel, task, saved, t.pid, children)?
             let tracked = trace_undo(kernel)
             restore_semaphores(mut kernel.sems, saved, task, t, children, tracked)?
+            restore_queue_notices(mut kernel, saved.queue_notices, task, t, children)?
         }
         resume_limits(t, task, children)?
     }

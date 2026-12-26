@@ -1,0 +1,143 @@
+namespace bvisor
+
+// A Docker file query carries one live description, never a name or a
+// user address. The same description holds the directory cursor across
+// calls. Replies contain errno followed by at most one bounded record set.
+fn file_query_call(nr: u32) -> bool {
+    match nr {
+        78 | 217 | 262 | 267 | 332 | 439 => true,
+        _ => false,
+    }
+}
+
+priv fn query_limit(nr: u32, arg: u32, flags: u32) -> u64 fails { std.os.Errno } {
+    match nr {
+        78 | 217 if arg <= 65536 && flags == 0 => arg.to_u64(),
+        267 if arg > 0 && arg <= 4096 && flags == 0 => arg.to_u64(),
+        262 if arg == 0 && flags == 0 => 144,
+        332 if (flags & 0xffff86ff) == 0 => 256,
+        439 if arg <= 7 && (flags & ~256u32) == 0 => 0,
+        _ => fail std.os.Errno { code: 22 },
+    }
+}
+
+fn file_query(channel: i32, pin: i32, nr: u32, arg: u32, flags: u32)
+    -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    let size = query_limit(nr, arg, flags)?
+    let packet = std.bytes.Bytes.with_capacity(12)
+    packet.push_u32_le(nr)
+    packet.push_u32_le(arg)
+    packet.push_u32_le(flags)
+    file_reply(channel, pin, packet, size, nr == 262 || nr == 332)?
+}
+
+fn file_reply(channel: i32, pin: i32, packet: [u8], size: u64, exact: bool)
+    -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    if size > AIO_TRANSFER || packet.len() > CHANGE_PACKET { fail std.os.Errno { code: 22 } }
+    send_binary_rights(channel, packet, [pin])?
+    let received = false
+    errdefer { if !received { let _ = Linux.shutdown(channel, 2) } }
+    if !readable(channel, 10000) { fail std.os.Errno { code: 110 } }
+    let msg = receive_binary_fds(channel, 4 + size)?
+    defer close_all(msg.fds)
+    if msg.body.len() < 4 || !msg.fds.is_empty() { fail std.os.Errno { code: 5 } }
+    let err = std.bytes.load_u32_le(msg.body, 0)
+    let count = msg.body.len() - 4
+    if err > 4095 || (err != 0 && count != 0) ||
+        (err == 0 && exact && count != size) {
+        fail std.os.Errno { code: 5 }
+    }
+    received = true
+    if err != 0 { fail std.os.Errno { code: err.to_i32() } }
+    msg.body
+}
+
+fn worker_query(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    if data.len() != 12 || pins.len() != 1 || pins[0] != 2 { fail std.os.Errno { code: 22 } }
+    let op = std.bytes.load_u32_le(data, 0)
+    let arg = std.bytes.load_u32_le(data, 4)
+    let flags = std.bytes.load_u32_le(data, 8)
+    let size = query_limit(op, arg, flags)?
+    if kernel_filesystem(fs_type(2)?) { fail std.os.Errno { code: 13 } }
+    let reply = std.bytes.Bytes.zeroed(4 + size)
+    let count = match op {
+        78 | 217 => Linux.getdents(op.to_i64(), 2, mut reply.slice_mut(4, 4 + size), size)?.to_u64(),
+        267 => Linux.readlink_fd(267, 2, c"", mut reply.slice_mut(4, 4 + size), size)?.to_u64(),
+        262 => {
+            let _ = Linux.attributes(2, mut reply.slice_mut(4, 4 + size))?
+            size
+        },
+        332 => {
+            let _ = Linux.statx(332, 2, c"", (flags | 0x1000).to_i64(), arg.to_i64(), mut reply.slice_mut(4, 4 + size))?
+            size
+        },
+        439 => {
+            let _ = Linux.access_target(439, 2, c"", arg.to_i64(), (flags | 0x1200).to_i64())?
+            0u64
+        },
+        _ => fail std.os.Errno { code: 22 },
+    }
+    if count > size { fail std.os.Errno { code: 5 } }
+    reply.resize(4 + count, 0)
+    reply
+}
+
+fn docker_query_filter(mut b: std.bytes.Bytes) {
+    for nr in [78u32, 217, 267] {
+        let span = std.bytes.Bytes.new()
+        require_scalar(mut span, 16, 2)
+        let at = if nr == 267 { 40u32 } else { 32u32 }
+        require_scalar(mut span, at + 4, 0)
+        insn(mut span, 0x20, 0, 0, at)
+        insn(mut span, 0x25, 0, 1, if nr == 267 { 4096u32 } else { 65536u32 })
+        ret(mut span, EPERM)
+        ret(mut span, ALLOW)
+        guarded(mut b, nr, span)
+    }
+    let stat = std.bytes.Bytes.new()
+    require_scalar(mut stat, 16, 2)
+    insn(mut stat, 0x20, 0, 0, 32)
+    insn(mut stat, 0x54, 0, 0, 0xffff96ff)
+    rule(mut stat, 0x1000, ALLOW)
+    ret(mut stat, EPERM)
+    guarded(mut b, 332, stat)
+    let probe = std.bytes.Bytes.new()
+    require_scalar(mut probe, 16, 2)
+    insn(mut probe, 0x20, 0, 0, 32)
+    insn(mut probe, 0x25, 0, 1, 7)
+    ret(mut probe, EPERM)
+    insn(mut probe, 0x20, 0, 0, 40)
+    rule(mut probe, 0x1200, ALLOW)
+    rule(mut probe, 0x1300, ALLOW)
+    ret(mut probe, EPERM)
+    guarded(mut b, 439, probe)
+}
+
+test "Docker file queries require a pin and explicit bounded parameters" {
+    let policy = worker_policy(.DockerFileAccess)
+    let file = worker_policy(.FileChanges)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for (nr, arg, flags) in [(78u32, 65536u32, 0u32), (217u32, 65536u32, 0u32),
+            (267u32, 4096u32, 0u32), (332u32, 2047u32, 0x5100u32), (439u32, 7u32, 256u32)] {
+        let _ = query_limit(nr, arg, flags)?
+        data.put_u32_le(0, nr)
+        let limit = if nr == 332 { flags } else { arg }
+        let at = if nr == 267 { 40u64 } else { 32u64 }
+        data.put_u64_le(40, if nr == 439 { 0x1300u64 } else { 0u64 })
+        data.put_u64_le(at, limit.to_u64())
+        for fd in [0u32, 1, 2, 3, 0xffffff9c] {
+            data.put_u32_le(16, fd)
+            assert (evaluate(policy, data)? == ALLOW) == (fd == 2)
+            assert evaluate(file, data)? == EPERM
+        }
+        data.put_u32_le(16, 2)
+        data.put_u32_le(at, limit + 1)
+        assert evaluate(policy, data)? == EPERM
+    }
+    assert (try query_limit(267, 0, 0)).is_err()
+    assert (try query_limit(217, 65537, 0)).is_err()
+    assert (try query_limit(439, 8, 0)).is_err()
+    assert (try query_limit(439, 0, 512)).is_err()
+    assert (try query_limit(262, 0, 256)).is_err()
+}

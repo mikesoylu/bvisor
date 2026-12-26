@@ -1,0 +1,197 @@
+"""Compare process and signal behavior on Linux and in two rootless OCI guests."""
+
+import argparse
+import inspect
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+from compare import fixture
+
+
+def observe_guest():
+    import ctypes as c
+    import errno
+    import json
+    import os
+    import select
+    import signal
+    import threading
+
+    libc = c.CDLL(None, use_errno=True)
+    libc.syscall.restype = c.c_long
+    seen = {}
+    me = os.getpid()
+
+    def result(rc):
+        return errno.errorcode.get(c.get_errno(), "unknown") if rc == -1 else rc
+
+    def call(nr, *args):
+        return result(libc.syscall(nr, *args))
+
+    def siginfo(sig, sender):
+        # libc maps SI_TKILL to SI_USER. Compare the guest ABI directly.
+        mask = c.c_ulong(1 << (sig - 1))
+        buf = (c.c_int * 32)()
+        deadline = (c.c_long * 2)(0, 0)
+        rc = call(128, c.byref(mask), buf, deadline, 8)
+        if rc != sig:
+            return rc
+        return [buf[0], buf[2], buf[4] == sender, buf[5] == os.getuid(), buf[6]]
+
+    def get_control(op):
+        value = c.c_int(-1)
+        rc = call(157, op, c.byref(value), 0, 0, 0)
+        return rc or value.value
+
+    sig = signal.SIGUSR1
+    realtime = signal.SIGRTMAX
+    bits = c.c_ulong(1 << (sig - 1))
+    # All sends target this disposable process or its own, still-live
+    # child in a new session. Leave the caller's signal state alone.
+    signal.pthread_sigmask(signal.SIG_BLOCK, [sig, realtime])
+    seen["leader PID and TID"] = [call(39) == me, call(186) == me]
+    seen["leader job"] = [os.getpgrp() == os.getpgid(me), os.getsid(0) == os.getsid(me)]
+    seen["thread pair absent"] = call(234, me, 0, 0)
+    seen["signal range"] = call(62, me, 65)
+    seen["unmaskable"] = [call(13, n, 0, 0, 8) for n in (0, 9, 19, 65)]
+    seen["mask ABI"] = [call(14, 0, 0, 0, n) for n in (4, 8, 16)]
+    seen["pending ABI"] = [call(127, c.byref(c.c_ulong()), n) for n in (1, 8, 16)]
+    seen["wait empty"] = siginfo(sig, me)
+    seen["subreaper set"] = call(157, 36, 1, 0, 0, 0)
+    seen["subreaper get"] = get_control(37)
+    # runb protects the launcher with SIGKILL. Compare that deliberate
+    # policy difference separately from a guest descendant below.
+    seen["initial parent death set"] = call(157, 1, sig, 0, 0, 0)
+    seen["initial parent death get"] = get_control(2)
+
+    def worker():
+        tid = threading.get_native_id()
+        seen["worker identities"] = [os.getpid() == me, tid != me, call(186) == tid]
+        seen["worker controls"] = [get_control(37), get_control(2)]
+        seen["worker signal"] = [call(234, me, tid, sig), siginfo(sig, me)]
+
+    job = threading.Thread(target=worker)
+    job.start()
+    job.join()
+    seen["coalesced send"] = [call(62, me, sig) for _ in range(2)]
+    seen["coalesced pending"] = sig in signal.sigpending()
+    seen["coalesced receive"] = [siginfo(sig, me), siginfo(sig, me)]
+    seen["real-time queue"] = [result(libc.sigqueue(me, realtime, n)) for n in (47, 11)]
+    seen["real-time FIFO"] = [siginfo(realtime, me) for _ in range(3)]
+    fd = call(289, -1, c.byref(bits), 8, os.O_NONBLOCK | os.O_CLOEXEC)
+    seen["signalfd"] = 0 if isinstance(fd, int) else fd
+    if isinstance(fd, int):
+        seen["signalfd flags"] = [os.get_blocking(fd), os.get_inheritable(fd)]
+        seen["signalfd send"] = call(62, me, sig)
+        if select.select([fd], [], [], 0)[0]:
+            record = (c.c_int * 32).from_buffer_copy(os.read(fd, 128))
+            seen["signalfd receive"] = [record[0], record[3] == me, record[4] == os.getuid()]
+        os.close(fd)
+
+    rd, wr = os.pipe()
+    go, release = os.pipe()
+    child = os.fork()
+    if child == 0:
+        os.close(rd)
+        os.close(release)
+        try:
+            session = call(112)
+            own = os.getpid()
+            header = [session == own, os.getpgrp() == own, os.getppid() == me,
+                      get_control(37), get_control(2), call(157, 1, sig, 0, 0, 0), get_control(2)]
+            os.write(wr, json.dumps(header).encode())
+            # Poll once after each completed send, including failed sends.
+            while os.read(go, 1):
+                os.write(wr, json.dumps(siginfo(sig, me)).encode())
+            os._exit(23)
+        except Exception:
+            os._exit(1)
+    os.close(wr)
+    os.close(go)
+    try:
+        header = json.loads(os.read(rd, 1024))
+        seen["fork and session"] = header[:3]
+        seen["fork reset"] = header[3:5]
+        seen["child parent death set"] = header[5]
+        seen["child parent death get"] = header[6]
+        seen["child session"] = [os.getpgid(child) == child, os.getsid(child) == child]
+        seen["wait running"] = call(61, child, 0, os.WNOHANG, 0)
+        seen["wait running by group"] = call(61, -child, 0, os.WNOHANG, 0)
+        seen["invalid thread pair"] = call(234, me, child, 0)
+        pidfd = call(434, child, 0)
+        seen["pidfd open"] = 0 if isinstance(pidfd, int) else pidfd
+        selectors = {"kill": (62, child), "tkill": (200, child), "tgkill": (234, child, child)}
+        if header[0] and header[1]:
+            selectors["killpg"] = (62, -child)
+        for name, target in selectors.items():
+            seen[name] = call(*target, sig)
+            os.write(release, b"x")
+            seen[name + " delivery"] = json.loads(os.read(rd, 1024))
+        if isinstance(pidfd, int):
+            seen["pidfd noninheritable"] = not os.get_inheritable(pidfd)
+            seen["pidfd send"] = call(424, pidfd, sig, 0, 0)
+            os.write(release, b"x")
+            seen["pidfd delivery"] = json.loads(os.read(rd, 1024))
+    finally:
+        os.close(release)
+        os.close(rd)
+    info = (c.c_int * 32)()
+    peek = call(247, os.P_PID, child, info, os.WEXITED | os.WNOWAIT, 0)
+    seen["waitid observe"] = peek or [info[2], info[4] == child, info[6]]
+    pid, status = os.waitpid(child, 0)
+    seen["waitpid consume"] = [pid == child, os.waitstatus_to_exitcode(status)]
+    seen["wait after reap"] = call(61, child, 0, os.WNOHANG, 0)
+    if isinstance(pidfd, int):
+        seen["pidfd after reap"] = [bool(select.select([pidfd], [], [], 0)[0]), call(424, pidfd, 0, 0, 0)]
+        os.close(pidfd)
+    print(json.dumps(seen, sort_keys=True))
+
+
+def probe(runtime=None, platform=None):
+    program = inspect.getsource(observe_guest) + "\nobserve_guest()\n"
+    command = ["/usr/bin/python3", "-ISB", "-c", program]
+    opts = dict(stdin=subprocess.DEVNULL, text=True, timeout=30)
+    if runtime is None:
+        return json.loads(subprocess.check_output(command, **opts))
+    with tempfile.TemporaryDirectory(prefix="rb-process-compare-") as directory:
+        base = Path(directory)
+        bundle, config = fixture(base)
+        config["process"]["args"] = command
+        (bundle / "config.json").write_text(json.dumps(config))
+        state = base / "state"
+        state.mkdir(mode=0o700)
+        args = [runtime, "--rootless", "--network=none", "--ignore-cgroups", f"--root={state}"]
+        if platform:
+            args.append(f"--platform={platform}")
+        cmd = args + ["run", "--bundle", str(bundle), "process-probe"]
+        return json.loads(subprocess.check_output(cmd, **opts))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runtime", default="./runb")
+    parser.add_argument("--runsc", default="runsc")
+    parser.add_argument("--platform", choices=["systrap", "ptrace", "notify"])
+    parser.add_argument("--strict", action="store_true", help="fail on runb differences from Linux")
+    args = parser.parse_args()
+    for runtime in (args.runtime, args.runsc):
+        print(subprocess.check_output([runtime, "--version"], text=True).splitlines()[0], flush=True)
+    linux, runb, runsc = probe(), probe(args.runtime, args.platform), probe(args.runsc)
+    names = sorted(linux.keys() | runb.keys() | runsc.keys())
+    matched = [0, 0, 0]
+    for name in names:
+        values = [results.get(name, "missing") for results in (linux, runb, runsc)]
+        for i, (left, right) in enumerate(((0, 1), (0, 2), (1, 2))):
+            matched[i] += values[left] == values[right] and values[left] != "missing"
+        if values[0] != values[1] or values[1] != values[2]:
+            print("DIFFERENCE", name, "Linux", values[0], "runb", values[1], "runsc", values[2])
+    for count, label in zip(matched, ("Linux vs runb", "Linux vs runsc", "runb vs runsc")):
+        print(f"{label} {count}/{len(names)} matching observations")
+    if args.strict and matched[0] < len(names):
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

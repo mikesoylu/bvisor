@@ -1,0 +1,206 @@
+namespace bvisor
+
+// epoll identifies a registration by the open description AND the
+// original descriptor number. A random pidfd duplicate is insufficient.
+// Only the worker has a private table with unoccupied slots above 3.
+const WATCH_LIMIT: u32 = 1024
+
+priv fn watchable(fd: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    let mode = stat_words(fd)?[3] & 0xf000
+    if mode == 0xc000 || mode == 0x1000 { return true }
+    if fs_type(fd)? != 0x09041934 { return false }
+    // signalfd registers the current task's signal wait queue. Leave it
+    // in that task, along with any unrecognized poll implementation.
+    let name = std.bytes.Bytes.zeroed(64)
+    let n = provide { std.mem.Arena } {
+        Linux.readlink_fd(267, -100, cstr("/proc/self/fd/$fd")?, mut name.slice_mut(0, 64), 64)?.to_u64()
+    }
+    let value = name.view_range(0, n)
+    value == b"anon_inode:[eventfd]" || value == b"anon_inode:[eventpoll]" ||
+        value == b"anon_inode:[timerfd]" || value == b"anon_inode:inotify"
+}
+
+priv fn watch_slot(slot: u32) -> bool { slot >= 2 && slot < WATCH_LIMIT }
+
+fn application_watch(mut v: ApplicationVfs, r: Request, tasks: Vec<Task>)
+    needs { Linux } fails { std.os.Errno } {
+    let op = (r.b & 0xffffffff).to_u32()
+    let slot = (r.c & 0xffffffff).to_u32()
+    if !watch_slot(slot) || op < 1 || op > 3 || !v.file_actor(r)? { r.direct(); return }
+    let request = std.bytes.Bytes.with_capacity(24)
+    request.push_u32_le(233)
+    request.push_u32_le(op)
+    request.push_u32_le(slot)
+    if op != 2 { request.push_bytes(r.input(r.d, 12)?) }
+    let epoll = application_file(tasks, r)?
+    defer close(epoll)
+    let target = r
+    target.a = slot.to_u64()
+    let pin = application_file(tasks, target)?
+    defer close(pin)
+    if !watchable(pin)? { r.direct(); return }
+    if !r.valid() { return }
+    // The descriptor for epoll itself may use any number.
+    let pins: Vec<i32> = if slot == 2 { [pin, epoll] } else { [epoll, pin] }
+    try { let _ = application_exchange(v.worker, request, pins)? } catch {
+        // A worker can have a smaller file limit than its guest.
+        std.os.Errno { code: 9 } if slot >= 4 => { r.direct(); return },
+        _ => ?,
+    }
+    v.watches = v.watches + 1
+    v.descriptors = v.descriptors + 1
+    r.respond(0, 0)
+}
+
+fn worker_watch(data: [u8], pins: Vec<i32>) needs { Linux } fails { std.os.Errno } {
+    if pins.len() != 2 || pins[0] != 2 || pins[1] != 3 || data.len() < 12 {
+        fail std.os.Errno { code: 22 }
+    }
+    let op = std.bytes.load_u32_le(data, 4)
+    let slot = std.bytes.load_u32_le(data, 8)
+    if !watch_slot(slot) || op < 1 || op > 3 || data.len() != (if op == 2 { 12u64 } else { 24u64 }) {
+        fail std.os.Errno { code: 22 }
+    }
+    if slot > 3 { let _ = Linux.copy_watch_slot(292, 3, slot.to_i64(), 0x80000)? }
+    defer { if slot > 3 { close(slot.to_i32()) } }
+    let epoll = if slot == 2 { 3i32 } else { 2i32 }
+    // The kernel ignores the event pointer for EPOLL_CTL_DEL.
+    let _ = Linux.epoll_update(epoll, op.to_i32(), slot.to_i32(), data[12..data.len()])?
+}
+
+priv fn lock_type(op: u32) -> bool { op == 5 || op == 6 || op == 8 || op == 12 }
+
+fn application_lock(mut v: ApplicationVfs, domain: SyncDomain, r: Request, tasks: Vec<Task>)
+    needs { Linux } fails { std.os.Errno } {
+    let op = (r.b & 0xffffffff).to_u32()
+    if !lock_type(op) || !v.file_actor(r)? { r.direct(); return }
+    let handle = v.tables.borrow(tasks, r)?
+    defer handle.release()
+    let file = handle.fd
+    let st = stat_words(file)?
+    if (st[3] & 0xf000) != 0x8000 || !private_memory_file(domain, file, st, fs_type(file)?) {
+        r.direct()
+        return
+    }
+    let packet = std.bytes.Bytes.new()
+    packet.push_u32_le(73)
+    packet.push_u32_le(op)
+    if !r.valid() { return }
+    let _ = application_exchange(v.worker, packet, [file])?
+    v.watches = v.watches + 1
+    v.descriptors = v.descriptors + 1
+    r.respond(0, 0)
+}
+
+fn worker_lock(data: [u8], pins: Vec<i32>) needs { Linux } fails { std.os.Errno } {
+    if pins.len() != 1 || pins[0] != 2 || data.len() != 8 { fail std.os.Errno { code: 22 } }
+    let op = std.bytes.load_u32_le(data, 4)
+    if !lock_type(op) { fail std.os.Errno { code: 22 } }
+    if (stat_words(2)?[3] & 0xf000) != 0x8000 || fs_type(2)? != 0x01021994 {
+        fail std.os.Errno { code: 13 }
+    }
+    let _ = Linux.flock(2, op.to_i32())?
+}
+
+fn worker_watch_filter(mut b: std.bytes.Bytes) {
+    let slot = std.bytes.Bytes.new()
+    require_scalar(mut slot, 16, 3)
+    require_scalar(mut slot, 32, 0x80000)
+    insn(mut slot, 0x20, 0, 0, 24)
+    insn(mut slot, 0x35, 1, 0, 4)
+    ret(mut slot, EPERM)
+    insn(mut slot, 0x35, 0, 1, WATCH_LIMIT)
+    ret(mut slot, EPERM)
+    ret(mut slot, ALLOW)
+    guarded(mut b, 292, slot)
+    let update = std.bytes.Bytes.new()
+    insn(mut update, 0x20, 0, 0, 16)
+    insn(mut update, 0x15, 2, 0, 2)
+    insn(mut update, 0x15, 1, 0, 3)
+    ret(mut update, EPERM)
+    insn(mut update, 0x20, 0, 0, 32)
+    insn(mut update, 0x35, 1, 0, 2)
+    ret(mut update, EPERM)
+    insn(mut update, 0x35, 0, 1, WATCH_LIMIT)
+    ret(mut update, EPERM)
+    insn(mut update, 0x20, 0, 0, 24)
+    for op in [1u32, 2, 3] { rule(mut update, op, ALLOW) }
+    ret(mut update, EPERM)
+    guarded(mut b, 233, update)
+    let locks = std.bytes.Bytes.new()
+    require_scalar(mut locks, 16, 2)
+    insn(mut locks, 0x20, 0, 0, 24)
+    for op in [5u32, 6, 8, 12] { rule(mut locks, op, ALLOW) }
+    ret(mut locks, EPERM)
+    guarded(mut b, 73, locks)
+}
+
+test "private epoll slots exclude control handles and all locks remain nonblocking" {
+    for role in [Worker.FileChanges, Worker.DockerFileSetup, Worker.DockerFileAccess] {
+        let policy = worker_policy(role)
+        let data = std.bytes.Bytes.zeroed(64)
+        data.put_u32_le(4, 0xc000003e)
+        for source in [0u32, 1, 2, 3, 4] {
+            data.put_u32_le(16, source)
+            for target in [0u32, 1, 2, 3, 4, 1023, 1024, 0xffffffff] {
+                data.put_u32_le(0, 292)
+                data.put_u32_le(24, target)
+                for flags in [0u32, 0x80000] {
+                    data.put_u32_le(32, flags)
+                    let ok = source == 3 && target >= 4 && target < WATCH_LIMIT && flags == 0x80000
+                    assert (evaluate(policy, data)? == ALLOW) == ok
+                }
+                data.put_u32_le(0, 233)
+                data.put_u32_le(32, target)
+                for op in [0u32, 1, 2, 3, 4] {
+                    data.put_u32_le(24, op)
+                    let ok = (source == 2 || source == 3) && watch_slot(target) && op >= 1 && op <= 3
+                    assert (evaluate(policy, data)? == ALLOW) == ok
+                }
+            }
+            data.put_u32_le(0, 73)
+            for op in 0..17 {
+                data.put_u32_le(24, op.to_u32())
+                assert (evaluate(policy, data)? == ALLOW) == (source == 2 && lock_type(op.to_u32()))
+            }
+        }
+    }
+}
+
+// Use the same inode whether the caller watches a direct name, a link
+// to it, or a later name for the same file. Only a private tmpfs node
+// with the standalone workload's identity can be registered here.
+fn application_inotify(mut k: Kernel, r: Request, tasks: Vec<Task>)
+    needs { Linux } fails { std.os.Errno } {
+    let observer = application_file(tasks, r)?
+    defer close(observer)
+    let result = 0u64
+    if r.nr == 255 {
+        if !r.valid() { return }
+        let _ = Linux.inotify_remove(255, observer.to_i64(), (r.b & 0xffffffff).to_i64())?
+    } else {
+        if k.docker || !application_paths(k) || !k.fuse.target.is_empty() { r.direct(); return }
+        let mask = (r.c & 0xffffffff).to_u32()
+        if (mask & 0xfff) == 0 || (mask & 0x30000000) == 0x30000000 { fail std.os.Errno { code: 22 } }
+        let path = r.string_bytes(r.b, 4096)?
+        if path.is_empty() { fail std.os.Errno { code: 2 } }
+        let pin = k.vfs.pin(r, path, CHANGE_CWD, (mask & 0x02000000) != 0, 0)?
+        if pin < 0 { r.direct(); return }
+        defer close(pin)
+        let st = stat_words(pin)?
+        let kind = st[3] & 0xf000
+        if (kind != 0x4000 && kind != 0x8000) || !private_memory_file(k.filesystems, pin, st, fs_type(pin)?) {
+            r.direct()
+            return
+        }
+        // The original walk has already enforced IN_DONT_FOLLOW. The
+        // internal procfd name must follow the verified pin itself.
+        if !r.valid() { return }
+        result = provide { std.mem.Arena } {
+            Linux.inotify_watch(254, observer.to_i64(), cstr("/proc/self/fd/$pin")?, (mask & 0xfdffffff).to_u64())?.to_u64()
+        }
+    }
+    k.vfs.watches = k.vfs.watches + 1
+    k.vfs.descriptors = k.vfs.descriptors + 1
+    r.respond(result, 0)
+}

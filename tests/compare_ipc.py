@@ -15,6 +15,7 @@ def observe_guest():
     import errno
     import json
     import os
+    import socket
     import struct
 
     libc = c.CDLL(None, use_errno=True)
@@ -28,11 +29,29 @@ def observe_guest():
         results[name] = result(rc)
         return rc >= 0
 
+    def indexed(name, expected, rc):
+        results[name] = rc == expected if rc >= 0 else result(rc)
+
     def fork_and_wait(action):
         child = os.fork()
         if not child:
             os._exit(0 if action() else 1)
         return os.waitpid(child, 0)[1]
+
+    def isolated(name, action):
+        # Changing IDs or dropping capabilities in this child must not
+        # affect any subsequent comparison in the base guest.
+        r, w = os.pipe()
+        child = os.fork()
+        if not child:
+            os.close(r)
+            os.write(w, json.dumps(action()).encode())
+            os._exit(0)
+        os.close(w)
+        value = os.read(r, 1024)
+        os.close(r)
+        status = os.waitpid(child, 0)[1]
+        results[name] = json.loads(value) if value and not status else {"child status": status}
 
     results["uid"] = os.getresuid()
     results["gid"] = os.getresgid()
@@ -49,6 +68,14 @@ def observe_guest():
     record("filesystem UID", libc.setfsuid(-1))
     record("filesystem GID", libc.setfsgid(-1))
     record("setgroups empty", libc.setgroups(0, None))
+    record("setuid self", libc.setuid(os.getuid()))
+    record("setgid self", libc.setgid(os.getgid()))
+    record("setreuid unchanged", libc.setreuid(-1, -1))
+    record("setregid unchanged", libc.setregid(-1, -1))
+    isolated("setresuid different", lambda: result(libc.setresuid(-1, 123, -1)))
+    isolated("setresgid different", lambda: result(libc.setresgid(-1, 456, -1)))
+    isolated("setgroups one", lambda: result(libc.setgroups(1, (c.c_uint32 * 1)(456))))
+    record("no new privileges", libc.prctl(39, 0, 0, 0, 0))
     header = (c.c_uint32 * 2)()
     record("capget version discovery", libc.syscall(125, header, None))
     results["capability version"] = header[0]
@@ -58,8 +85,32 @@ def observe_guest():
         rc = libc.syscall(125, header, caps)
         results[f"capget {version:x}"] = list(caps) if rc == 0 else result(rc)
     record("capset empty", libc.syscall(126, header, (c.c_uint32 * 6)()))
+    header[1] = os.getpid()
+    record("capget own TID", libc.syscall(125, header, caps))
+    header[1] = 0x7fffffff
+    record("capget absent task", libc.syscall(125, header, caps))
+    header[1] = 0
+    isolated("capset unprivileged SETUID",
+             lambda: result(libc.syscall(126, header, (c.c_uint32 * 6)(128, 128))))
     record("bounding CAP_SETUID", libc.prctl(23, 7, 0, 0, 0))
     record("ambient CAP_SETUID", libc.prctl(47, 1, 7, 0, 0))
+    record("ambient clear", libc.prctl(47, 4, 0, 0, 0))
+
+    def identity(data):
+        pid, uid, gid = struct.unpack("=iII", data)
+        return [pid == os.getpid(), uid, gid]
+
+    try:
+        a, b = socket.socketpair(type=socket.SOCK_DGRAM)
+        with a, b:
+            results["peer credentials"] = identity(b.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            b.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            a.send(b"credentials")
+            _, ancillary, _, _ = b.recvmsg(32, socket.CMSG_SPACE(12))
+            results["message credentials"] = [identity(data) for level, kind, data in ancillary
+                                              if level == socket.SOL_SOCKET and kind == socket.SCM_CREDENTIALS]
+    except OSError as error:
+        results["message credentials"] = errno.errorcode[error.errno]
 
     serial = libc.syscall(250, 1, b"ipc-test")
     results["session ring"] = True if serial > 0 else result(serial)
@@ -68,6 +119,9 @@ def observe_guest():
         if record("ring description size", libc.syscall(250, 6, serial, buf, 128)):
             results["ring description"] = buf.value.decode()
         record("ring read", libc.syscall(250, 11, serial, None, 0))
+        results["ring join by name"] = libc.syscall(250, 1, b"ipc-test") == serial
+        results["ring inherited"] = fork_and_wait(lambda: libc.syscall(250, 0, -3, 0) == serial)
+        record("ring owner permissions", libc.syscall(250, 5, serial, 0x3f3f0000))
 
     # Compare observable metadata, excluding unstable identifiers and times.
     key = 424264
@@ -81,9 +135,22 @@ def observe_guest():
             if record("msgctl IPC_STAT", libc.msgctl(queue, 2, buf)):
                 results["message owner"] = struct.unpack_from("=6I", buf)
                 results["message bytes and count"] = struct.unpack_from("=QQ", buf, 72)
+                results["message sender"] = struct.unpack_from("=I", buf, 96)[0] == os.getpid()
+                struct.pack_into("=I", buf, 20, 0o640)
+                struct.pack_into("=Q", buf, 88, 512)
+                record("msgctl IPC_SET", libc.msgctl(queue, 1, buf))
+                if libc.msgctl(queue, 2, buf) == 0:
+                    results["message changed mode"] = struct.unpack_from("=I", buf, 20)[0]
+                    results["message changed limit"] = struct.unpack_from("=Q", buf, 88)[0]
+            record("msgget exclusive", libc.msgget(key, 0o3600))
+            indexed("msgctl MSG_STAT_ANY", queue, libc.msgctl(0, 13, buf))
+            record("msgctl MSG_INFO", libc.msgctl(0, 12, buf))
             record("msgrcv MSG_COPY", libc.msgrcv(queue, buf, 16, 0, 2048 | 16384))
+            record("msgrcv short buffer", libc.msgrcv(queue, buf, 1, 2, 2048))
             if record("msgrcv", libc.msgrcv(queue, buf, 16, 2, 2048)):
                 results["message bytes"] = buf.raw[:13].hex()
+            record("msgsnd empty", libc.msgsnd(queue, packet, 0, 2048))
+            record("msgrcv negative selector", libc.msgrcv(queue, buf, 0, c.c_long(-2), 2048))
             record("msgrcv empty", libc.msgrcv(queue, buf, 16, 0, 2048))
         finally:
             record("msgctl IPC_RMID", libc.msgctl(queue, 0, None))
@@ -96,8 +163,21 @@ def observe_guest():
             if record("semctl IPC_STAT", libc.semctl(sem, 0, 2, buf)):
                 results["semaphore owner"] = struct.unpack_from("=6I", buf)
                 results["semaphore count"] = struct.unpack_from("=Q", buf, 80)[0]
+                struct.pack_into("=I", buf, 20, 0o640)
+                record("semctl IPC_SET", libc.semctl(sem, 0, 1, buf))
+            record("semget larger", libc.semget(key, 2, 0o600))
+            record("semctl SEM_INFO", libc.semctl(0, 0, 19, buf))
+            indexed("semctl SEM_STAT_ANY", sem, libc.semctl(0, 0, 20, buf))
+            record("semctl SETALL", libc.semctl(sem, 0, 17, struct.pack("=H", 7)))
+            if record("semctl GETALL", libc.semctl(sem, 0, 13, buf)):
+                results["semaphore array"] = struct.unpack_from("=H", buf)[0]
             record("semctl SETVAL", libc.semctl(sem, 0, 16, 3))
             record("semop", libc.semop(sem, struct.pack("=HhH", 0, -1, 2048), 1))
+            results["semctl GETPID"] = libc.semctl(sem, 0, 11) == os.getpid()
+            record("semctl GETNCNT", libc.semctl(sem, 0, 14))
+            record("semctl GETZCNT", libc.semctl(sem, 0, 15))
+            record("semtimedop deadline", libc.semtimedop(sem, struct.pack("=HhH", 0, 0, 0),
+                                                         1, (c.c_long * 2)(0, 0)))
             op = struct.pack("=HhH", 0, 1, 4096)
             results["SEM_UNDO child exit"] = fork_and_wait(lambda: libc.semop(sem, op, 1) == 0)
             record("value after SEM_UNDO", libc.semctl(sem, 0, 12))
@@ -112,6 +192,11 @@ def observe_guest():
             results["segment owner"] = struct.unpack_from("=6I", buf)
             results["segment size"] = struct.unpack_from("=Q", buf, 48)[0]
             results["created by caller"] = struct.unpack_from("=I", buf, 80)[0] == os.getpid()
+            struct.pack_into("=I", buf, 20, 0o640)
+            record("shmctl IPC_SET", libc.shmctl(segment, 1, buf))
+        record("shmget larger", libc.shmget(key, 8193, 0o600))
+        record("shmctl SHM_INFO", libc.shmctl(0, 14, buf))
+        indexed("shmctl SHM_STAT_ANY", segment, libc.shmctl(0, 15, buf))
         base = libc.shmat(segment, None, 0)
         if base in (None, c.c_void_p(-1).value):
             results["shmat"] = result(-1)
@@ -121,8 +206,14 @@ def observe_guest():
             byte = c.c_ubyte.from_address(base + 4096)
             byte.value = 67
             results["shmat child exit"] = fork_and_wait(lambda: byte.value == 67)
+            if record("shmctl attached", libc.shmctl(segment, 2, buf)):
+                results["attachment count"] = struct.unpack_from("=Q", buf, 88)[0]
+                results["segment changed mode"] = struct.unpack_from("=I", buf, 20)[0]
             record("shmctl IPC_RMID", libc.shmctl(segment, 0, None))
             results["data after IPC_RMID"] = byte.value
+            if record("shmctl removed", libc.shmctl(segment, 2, buf)):
+                results["key cleared"] = struct.unpack_from("=I", buf)[0] == 0
+                results["segment marked"] = bool(struct.unpack_from("=I", buf, 20)[0] & 0o1000)
             record("key after IPC_RMID", libc.shmget(key, 0, 0))
             record("shmdt", libc.shmdt(c.c_void_p(base)))
 
@@ -151,10 +242,11 @@ def observe_guest():
     print(json.dumps(results, sort_keys=True))
 
 
-def probe(runtime, platform):
+def probe(runtime, platform, nofile):
     with tempfile.TemporaryDirectory(prefix="rb-ipc-compare-") as directory:
         base = Path(directory)
         bundle, config = fixture(base)
+        config["process"]["rlimits"] = [{"type": "RLIMIT_NOFILE", "soft": nofile, "hard": 1024}]
         program = inspect.getsource(observe_guest) + "\nobserve_guest()\n"
         config["process"]["args"] = ["/usr/bin/python3", "-ISB", "-c", program]
         (bundle / "config.json").write_text(json.dumps(config))
@@ -175,12 +267,14 @@ def main():
     parser.add_argument("--runtime", default="./runb")
     parser.add_argument("--runsc", default="runsc")
     parser.add_argument("--platform", choices=["systrap", "ptrace", "notify"], help="runb backend")
+    parser.add_argument("--nofile", type=int, choices=[512, 1024], default=512,
+                        help="use 1024 to include private descriptor lifetime tracking")
     parser.add_argument("--strict", action="store_true", help="fail if any result differs")
     args = parser.parse_args()
     for runtime in (args.runtime, args.runsc):
         print(subprocess.check_output([runtime, "--version"], text=True).splitlines()[0], flush=True)
-    left = probe(args.runtime, args.platform)
-    right = probe(args.runsc, None)
+    left = probe(args.runtime, args.platform, args.nofile)
+    right = probe(args.runsc, None, args.nofile)
     names = sorted(left.keys() | right.keys())
     matched = 0
     for name in names:

@@ -18,6 +18,7 @@ import unittest
 from benchmark import bundle_at, install_binary
 import shim_cases
 import udp_relay
+import tcp_relay
 import application_tasks
 
 
@@ -10650,6 +10651,114 @@ os.write(1, b'legacy limits\\n')
             self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target,
                                        "old", stdin="r"), "legacy limits\n")
 
+    @unittest.skipUnless(TRACED and not PROXY, "requires private tracked queue registrations")
+    def test_checkpoint_mqueue_registration(self):
+        self.checkpoint_guest(r"""
+import ctypes as c, errno, struct
+lib = c.CDLL(None, use_errno=True)
+flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
+attr = (c.c_long * 8)(0, 2, 16)
+fd = lib.mq_open(b'/notify', flags, 0o600, attr)
+assert fd >= 0 and lib.mq_unlink(b'/notify') == 0
+alias = os.dup(fd)
+live = lib.mq_open(b'/notify', flags, 0o600, attr)
+assert live >= 0
+sig = signal.SIGUSR1
+signal.pthread_sigmask(signal.SIG_BLOCK, [sig])
+value = 0x44332211abcdef80
+event = struct.pack("=Qii48x", value, sig, 0)
+none = struct.pack("=Qii48x", 0, 0, 1)
+assert lib.syscall(244, fd, event) == 0
+assert lib.syscall(244, live, none) == 0
+for _ in range(2):
+    barrier()
+    for slot in (alias, live):
+        assert lib.syscall(244, slot, none) == -1 and c.get_errno() == errno.EBUSY
+assert lib.mq_send(alias, b'a', 1, 1) == 0
+info, mask = c.create_string_buffer(128), c.c_uint64(1 << (sig-1))
+assert lib.syscall(128, c.byref(mask), info, struct.pack("=qq", 2, 0), 8) == sig
+assert struct.unpack_from("=iii4xIIQ", info) == (sig, 0, -3, 0, os.getuid(), value)
+assert lib.syscall(244, fd, none) == 0
+os.close(alias)
+assert lib.syscall(244, fd, none) == 0
+assert lib.syscall(244, live, none) == -1 and c.get_errno() == errno.EBUSY
+assert lib.mq_send(live, b'b', 1, 1) == 0
+assert lib.syscall(244, live, none) == 0
+assert signal.sigtimedwait([sig], 0) is None
+os.write(1, b'restored notifications\n')
+""")
+        first, second = self.dir / "original", self.dir / "compressed"
+        self.call("checkpoint", "--image-path", first, "source")
+        self.call("delete", "-f", "source")
+        self.checkpoint_again(first, second)
+        self.assertEqual(self.call("statefile", "--get=posix_notifications", second / "state.img"), "2\n")
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second, "back",
+                                   stdin="r"), "restored notifications\n")
+        # A restore with no close or exec tracking must fail before it
+        # resumes either guest, even if the descriptor graph is valid.
+        attempt = subprocess.run([BIN, "--root", self.root, "--platform=notify", "restore", "-b",
+                                  self.bundle, "--image-path", second, "untracked"], input="r",
+                                 capture_output=True, timeout=10, text=True)
+        self.assertEqual(attempt.returncode, 1, attempt)
+        self.assertEqual(attempt.stdout, "")
+        self.assertIn("POSIX registrations need private tracked file tables", attempt.stderr)
+        image = first / "state.img"
+        raw = image.read_bytes()
+        self.assertEqual(raw[:4], b"R175")
+        end = 16 + int.from_bytes(raw[8:16], "little")
+        saved = json.loads(raw[16:end])
+        a, b = saved["kernel"]["queue_notices"]
+        for malformed in ([], [a, a], [dict(a, owner=1234)], [dict(a, slot=0)],
+                          [dict(a, queue=b["queue"])], [dict(a, signal=65)],
+                          [dict(a, signal=0, value=1)]):
+            saved["kernel"]["queue_notices"] = malformed
+            body = json.dumps(saved, separators=(",", ":")).encode()
+            image.write_bytes(raw[:8] + len(body).to_bytes(8, "little") + body + raw[end:])
+            self.call("statefile", image, code=1)
+            self.call("restore", "-b", self.bundle, "--image-path", first, "invalid", code=1)
+        image.write_bytes(b"R174" + raw[4:])
+        self.call("statefile", image, code=1)
+
+    @unittest.skipUnless(TRACED and not PROXY, "requires private tracked queue registrations")
+    def test_checkpoint_fork_queue_registration(self):
+        self.checkpoint_guest(r"""
+import ctypes as c, errno, struct
+lib = c.CDLL(None, use_errno=True)
+event = struct.pack("=Qii48x", 0, 0, 1)
+ready, go = os.eventfd(0), os.eventfd(0)
+slot = os.eventfd(39)
+pid = os.fork()
+if not pid:
+    os.close(slot)
+    fd = lib.mq_open(b'/child', os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, None)
+    assert fd == slot and lib.syscall(244, fd, event) == 0
+    for _ in range(2):
+        os.eventfd_write(ready, 1)
+        assert os.eventfd_read(go) == 1
+        assert lib.syscall(244, fd, event) == -1 and c.get_errno() == errno.EBUSY
+    os._exit(0)
+assert os.eventfd_read(ready) == 1
+reader = lib.mq_open(b'/child', os.O_RDONLY)
+assert reader >= 0 and lib.mq_unlink(b'/child') == 0
+for i in range(2):
+    if i:
+        assert os.eventfd_read(ready) == 1
+    barrier()
+    assert lib.syscall(244, reader, None) == 0
+    assert lib.syscall(244, reader, event) == -1 and c.get_errno() == errno.EBUSY
+    os.eventfd_write(go, 1)
+assert os.eventfd_read(slot) == 39 and os.waitpid(pid, 0) == (pid, 0)
+assert lib.syscall(244, reader, event) == 0
+os.write(1, b'restored fork registration\n')
+""")
+        first, second = self.dir / "original", self.dir / "compressed"
+        self.call("checkpoint", "--image-path", first, "source")
+        self.call("delete", "-f", "source")
+        self.checkpoint_again(first, second)
+        self.assertEqual(self.call("statefile", "--get=posix_notifications", second / "state.img"), "1\n")
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second, "back",
+                                   stdin="r"), "restored fork registration\n")
+
     def test_checkpoint_blocked_mqueue(self):
         proc = self.checkpoint_guest(r"""
 import ctypes as c, time
@@ -20380,8 +20489,53 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
 """)
 
     def test_application_tasks(self):
-        self.configure("python3", "-ISB", "-c", application_tasks.GUEST)
+        self.configure("python3", "-ISB", "-c", application_tasks.GUEST, "traced" if TRACED else "notify")
         self.call("run", "-b", self.bundle, "tasks")
+        if TRACED:
+            self.assertEqual(self.call("--signal-unkillable-policy=none", "do", "python3", "-ISB", "-c",
+                                       application_tasks.PEER_WAIT, code=143), "waited\n")
+
+    @unittest.skipUnless(TRACED, "requires traced application calls")
+    def test_task_completions(self):
+        # All four loops enter the dispatcher. Only successful calls
+        # completed in Blood count. kill(1, 0) resumes under Linux and
+        # invalid mask sizes must not inflate the success counter.
+        counts = {}
+        for nr in (62, 39, 127, 14):
+            path = self.dir / f"tasks-{nr}"
+            self.call("--final-metrics-log", path, "do", "python3", "-ISB", "-c", r"""
+import ctypes, errno, sys
+lib = ctypes.CDLL(None, use_errno=True)
+nr = int(sys.argv[1])
+for _ in range(128):
+    result = lib.syscall(nr, 1, 0, 0, 0)
+    if nr == 14:
+        assert result == -1 and ctypes.get_errno() == errno.EINVAL
+    else:
+        assert result == int(nr == 39)
+""", str(nr))
+            counts[nr] = next(int(row.split()[-1]) for row in path.read_text().splitlines()
+                              if row.startswith("bvisor_task_completions_total"))
+        for nr in (39, 127):
+            self.assertGreaterEqual(counts[nr] - max(counts[62], counts[14]), 120, counts)
+
+    @unittest.skipUnless(TRACED, "requires traced init wait tracking")
+    def test_checkpoint_init_signal_wait(self):
+        self.checkpoint_guest(r"""
+signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM])
+os.write(1, b"ready\n")
+event = signal.sigwaitinfo([signal.SIGTERM])
+assert event.si_signo == signal.SIGTERM
+assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
+""")
+        self.await_syscall("source", "128")
+        image = self.dir / "wait"
+        self.call("checkpoint", "--leave-running", "--image-path", image, "source")
+        self.call("restore", "-d", "-b", self.bundle, "--image-path", image, "restored", background=True)
+        for name in ("source", "restored"):
+            self.await_syscall(name, "128")
+            self.call("kill", name, "TERM")
+            self.assertEqual(json.loads(self.call("wait", name))["exitStatus"], 0)
 
     def test_application_poll(self):
         program = Path(__file__).with_name("application_poll.py").read_text()
@@ -20406,6 +20560,42 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
                     self.assertGreaterEqual(hits, 12)
                 else:
                     self.assertEqual(hits, 0)
+
+    def test_file_position(self):
+        program = Path(__file__).with_name("file_position.py").read_text()
+        for n, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"positional{n}"
+                result = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(result, "positioned I/O passed\n")
+                if not PROXY:
+                    count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                                 if row.startswith("bvisor_vfs_positioned_total"))
+                    self.assertGreaterEqual(count, 20)
+
+    def test_file_watch(self):
+        program = Path(__file__).with_name("file_watch.py").read_text()
+        for n, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"watches{n}"
+                result = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(result, "file watches passed\n")
+                if not PROXY:
+                    count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                                 if row.startswith("bvisor_vfs_watch_operations_total"))
+                    self.assertGreaterEqual(count, 18)
+
+    def test_application_file_io(self):
+        program = Path(__file__).with_name("application_file_io.py").read_text()
+        for n, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"final{n}"
+                result = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(result, "volatile I/O passed\n")
+                if not PROXY:
+                    changes = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                                   if row.startswith("bvisor_vfs_changes_total"))
+                    self.assertGreaterEqual(changes, 12)
 
     def test_file_metadata(self):
         program = Path(__file__).with_name("file_metadata.py").read_text()
@@ -23030,6 +23220,10 @@ print(os.getpid())
     def test_udp_relay(self):
         udp_relay.exercise(self)
 
+    @unittest.skipUnless(os.access("/dev/net/tun", os.R_OK | os.W_OK), "requires TUN")
+    def test_tcp_relay(self):
+        tcp_relay.exercise(self)
+
     def test_tcp_loopback(self):
         program = Path(__file__).with_name("tcp_loopback.py").read_text()
         for flags in ([], ["--fuse=false"], ["--fuse=compat"]):
@@ -23225,7 +23419,8 @@ pause()
                     self.assertEqual(guest.stdout.readline(), b"ready\n")
                     rows = self.call("export-metrics", network).splitlines()
                     return tuple(next(int(row.split()[-1]) for row in rows if row.startswith(key))
-                                 for key in ("bvisor_syscalls_emulated_total", "bvisor_socket_requests_total"))
+                                 for key in ("bvisor_syscalls_emulated_total", "bvisor_socket_requests_total",
+                                             "bvisor_vfs_positioned_total"))
 
                 def resume():
                     guest.stdin.write(b"r")
@@ -23234,14 +23429,20 @@ pause()
                 try:
                     before = counters()
                     resume()
-                    # Pread/pwrite and connected Unix traffic remain
-                    # direct. A traced prlimit reads the old value, and
-                    # tracked file tables also see the Unix socket close.
+                    # Each directfs step routes pread and pwrite through
+                    # Blood. A traced prlimit reads the old value and
+                    # tracked tables also see the Unix socket close.
                     tracked = TRACED and not PROXY
+                    positional = 0 if PROXY else 128
                     middle = counters()
-                    self.assertEqual(middle, (before[0] + 64 * (int(TRACED) + int(tracked)), before[1]))
+                    expected = before[0] + positional + 64 * (int(TRACED) + int(tracked))
+                    self.assertEqual(middle[:2], (expected, before[1]))
+                    # With a separate memory controller Linux must charge
+                    # pwrite to the caller. Reads always complete in Blood.
+                    self.assertIn(middle[2] - before[2], (positional // 2, positional))
                     resume()
-                    calls, sockets = counters()
+                    calls, sockets, completed = counters()
+                    self.assertEqual(completed, middle[2])
                     # Both networks mediate TCP and UDP opens. Loopback
                     # uses virtual slots. The host table also observes
                     # ordinary low closes on tracked platforms.
@@ -23249,7 +23450,7 @@ pause()
                     self.assertEqual(calls, middle[0] + 32 + extra)
                     self.assertEqual(sockets, before[1] + 32)
                     resume()
-                    self.assertEqual(counters(), (calls + 1, sockets))
+                    self.assertEqual(counters(), (calls + 1, sockets, completed))
                     resume()
                     self.assertEqual(guest.wait(timeout=8), 0)
                 finally:
@@ -23308,6 +23509,13 @@ print(os.uname().nodename)
     def test_posix_queue_operations(self):
         program = Path(__file__).with_name("posix_queues.py").read_text()
         self.assertEqual(self.call("do", "python3", "-ISB", "-", stdin=program), "POSIX queues passed\n")
+
+    def test_posix_queue_notifications(self):
+        program = Path(__file__).with_name("posix_notify.py").read_text()
+        mode = "enabled" if TRACED and not PROXY else "disabled"
+        outcome = "passed" if mode == "enabled" else "unavailable"
+        self.assertEqual(self.call("do", "python3", "-ISB", "-", mode, stdin=program),
+                         f"Queue notifications {outcome}\n")
 
     def test_sysv_ipc(self):
         program = Path(__file__).with_name("sysv.py").read_text()
@@ -24835,8 +25043,9 @@ for n in range(10000, 10300):
         self.assertEqual(len(lines), len(set(lines)))
         self.assertTrue(set(lines) <= set(positions.values()))
         # Check the live kernel filter, independently of noisy timing
-        # assertions. The same I/O must reach the dispatcher in compat
-        # mode and bypass it in the default mode with a real guest mount.
+        # assertions. readv on an ordinary slot bypasses the default
+        # dispatcher even with a real guest mount. Positional transfers
+        # go through the file worker policy independently of FUSE.
         from fuse_overhead import MOUNT, UNMOUNT
         ordinary = """
 fd = os.memfd_create("ordinary")
@@ -24858,8 +25067,9 @@ os.close(fd)
                       MOUNT + ordinary + UNMOUNT)
             hits = set(report.read_text().splitlines())
             self.assertIn(positions[numbers[165]], hits)
-            for nr in (17, 18, 19, 295, 296, 327, 328):
-                self.assertEqual(positions[numbers[nr]] in hits, bool(flags), nr)
+            self.assertEqual(positions[numbers[19]] in hits, bool(flags), 19)
+            for nr in (17, 18, 295, 296, 327, 328):
+                self.assertEqual(positions[numbers[nr]] in hits, bool(flags) or not PROXY, nr)
         self.call("--coverage-report", path, "do", "uname", code=1)
         self.assertEqual(lines, path.read_text().splitlines())
         self.call("--coverage-fd=1", "do", "uname", code=1)

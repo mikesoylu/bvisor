@@ -1,0 +1,116 @@
+namespace bvisor
+
+// Per-generation completion. Both descriptors passed to the relay are
+// private peers, never an open description supplied by the guest. The
+// supervisor reads only bounded status records, without ancillary data.
+struct StreamControl {
+    status: i32 = -1
+    local: u64 = 0
+    remote: u64 = 0
+    pin: i32 = -1
+    size: u32 = 0
+    marker: u64 = 0
+    request: Option<Request> = .None
+}
+
+priv fn stream_buffer(fd: i32, size: u32) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.set_sock_int(54, fd.to_i64(), 1, 7, [(size / 2).to_i32()], 4)?
+}
+
+// Gate native select/epoll writable events with a temporary private
+// marker. It is drained before sending the worker's start token. No
+// guest write, sendfile or splice can enter a connecting stream.
+priv fn StreamControl.release_marker(mut c: StreamControl, writer: i32) -> bool needs { Linux } {
+    let fd = c.pin
+    if fd < 0 { return false }
+    defer close(fd)
+    c.pin = -1
+    let data = std.bytes.Bytes.zeroed(c.marker)
+    let n = Linux.recv(writer, mut data.slice_mut(0, c.marker), 0x40) ?? -1
+    try { stream_buffer(fd, c.size)? } catch { std.os.Errno { .. } => return false }
+    n == c.marker.to_i64()
+}
+
+fn LoopStreams.start_relay(mut t: LoopStreams, index: u64, fd: i32, dst: UdpAddress, r: Request, nonblock: bool)
+    needs { Linux } fails { std.os.Errno } {
+    if t.relay < 0 { fail std.os.Errno { code: 101 } }
+    let ep = t.sockets[index].ip
+    let data = UdpEnvelope { cookie: ep.cookie, local: ep.local.port, remote: dst }.encode(b"")
+    let pair = socket_pair()?
+    errdefer close(pair.0)
+    defer close(pair.1)
+    let control = StreamControl { status: pair.0, local: stat_words(pair.0)?[1], remote: stat_words(pair.1)?[1],
+        size: socket_scalar(fd, 7)?, pin: Linux.fcntl(fd, 1030, 3)? }
+    errdefer { let _ = control.release_marker(ep.writer) }
+    // Only the supervisor has this open description. Set it
+    // nonblocking before the relay can write to the private queue.
+    let _ = Linux.fcntl(ep.writer, 4, 0x800)?
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    stream_buffer(fd, 2)?
+    let marker = std.bytes.Bytes.zeroed(4096)
+    control.marker = Linux.send(fd, marker, 0x4040)?.to_u64()
+    if control.marker != marker.len() { fail std.os.Errno { code: 5 } }
+    transfer_binary_rights(t.relay, data, [ep.writer, pair.1], 0x4040)?
+    if !nonblock { control.request = .Some(r) }
+    t.sockets[index].relay = control
+    t.sockets[index].ip.peer = dst
+    t.sockets[index].ip.error = 0
+    t.sockets[index].connecting = nonblock
+    if nonblock { r.respond(0, 115) }
+}
+
+priv fn LoopStream.complete(mut s: LoopStream, result: u32) -> bool needs { Linux } {
+    let error = result
+    if !s.relay.release_marker(s.ip.writer) { error = 5 }
+    if error == 0 && (Linux.send(s.relay.status, [1u8], 0x4040) ?? -1) != 1 { error = 111 }
+    if error == 0 { s.ip.connected = true }
+    else {
+        s.ip.peer = UdpAddress {}
+        s.connecting = false
+        if s.relay.request.is_none() { s.ip.error = error }
+    }
+    if s.relay.request is .Some(r) { r.respond(0, error) }
+    s.relay.request = .None
+    error == 0
+}
+
+fn LoopStreams.service_link(mut t: LoopStreams, index: u64) needs { Linux } {
+    let fd = t.sockets[index].relay.status
+    let counts: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for round in 0..8 {
+        let n = try { Linux.recv(fd, mut counts, 0x60)? } catch {
+            std.os.Errno { code: 11 } | std.os.Errno { code: 4 } => return,
+            std.os.Errno { .. } => 0i64,
+        }
+        if t.sockets[index].relay.pin >= 0 {
+            let result = if n == 4 { std.bytes.load_u32_le(counts, 0) } else { 111u32 }
+            let code = if result == 0 || result == 110 { result } else { 111u32 }
+            if !t.sockets[index].complete(code) { break }
+            t.opens = t.opens + 1
+            return
+        }
+        if n != 8 { break }
+        let tx = std.bytes.load_u32_le(counts, 0).to_u64()
+        let rx = std.bytes.load_u32_le(counts, 4).to_u64()
+        if tx > LINK_READ || rx > LINK_READ { break }
+        let overhead = if t.sockets[index].ip.peer.ipv4() { 40u64 } else { 60u64 }
+        if tx != 0 {
+            t.sent_bytes = t.sent_bytes + tx + overhead
+            t.link_tx = t.link_tx + 1
+            t.packets = t.packets + 1
+        }
+        if rx != 0 {
+            t.sockets[index].received = t.sockets[index].received + rx
+            t.received_bytes = t.received_bytes + rx + overhead
+            t.link_rx = t.link_rx + 1
+        }
+        if round == 7 { return }
+    }
+    close(fd)
+    t.sockets[index].relay = StreamControl {}
+    if t.sockets[index].ip.connected {
+        close(t.sockets[index].ip.writer)
+        t.sockets[index].ip.writer = -1
+        t.watched = t.watched - 1
+    }
+}

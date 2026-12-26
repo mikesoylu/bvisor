@@ -21,6 +21,7 @@ struct LoopStream {
     backlog: u64 = 0
     child: bool = false
     connecting: bool = false
+    relay: StreamControl = StreamControl {}
     peer_cookie: u64 = 0
     sent: u64 = 0
     received: u64 = 0
@@ -44,12 +45,17 @@ struct LoopStreams {
     queued: u64 = 0
     watched: u64 = 0
     packets: u64 = 0
+    link_tx: u64 = 0
+    link_rx: u64 = 0
+    sent_bytes: u64 = 0
+    received_bytes: u64 = 0
+    relay: i32 = -1
     opens: u64 = 0
     defaults: Map<u64, u32> = Map.new<u64, u32>()
 }
 
 fn UdpDomain.streams_enabled(d: UdpDomain) -> bool {
-    d.tcp.enabled && d.isolated() && d.link.fd < 0
+    d.tcp.enabled && d.isolated() && (d.link.fd < 0 || d.tcp.relay >= 0)
 }
 
 fn LoopStreams.insert(mut t: LoopStreams, move s: LoopStream) {
@@ -66,6 +72,8 @@ fn LoopStreams.retire(mut t: LoopStreams, i: u64) needs { Linux } {
         t.watched = t.watched - 1
         close(s.ip.writer)
     }
+    close(s.relay.status)
+    close(s.relay.pin)
     for p in s.pending { close(p.fd) }
     t.queued = t.queued - s.pending.len()
 }
@@ -99,7 +107,7 @@ fn UdpDomain.open_stream(mut d: UdpDomain, r: Request) needs { Linux } fails { s
     errdefer close(pair[1])
     let family = r.a.to_u32()
     let ip = UdpEndpoint { cookie: route_cookie(pair[0])?, writer: pair[1], inode: stat_words(pair[0])?[1],
-        uid, family, local: udp_any(family), options: d.tcp.defaults.clone(), default_ttl: d.default_ttl, v6only: family == 10 && d.v6only,
+        uid, family, sandbox: d.link.fd >= 0, local: udp_any(family), options: d.tcp.defaults.clone(), default_ttl: d.default_ttl, v6only: family == 10 && d.v6only,
         rcvbuf: d.tcp.defaults.lookup((1u64 << 32) | 8) ?? 131072,
         sndbuf: d.tcp.defaults.lookup((1u64 << 32) | 7) ?? 16384 }
     if !r.valid() { fail std.os.Errno { code: 2 } }
@@ -132,7 +140,7 @@ fn UdpDomain.stream_port(mut d: UdpDomain, index: u64, address: UdpAddress, expl
     needs { Linux } fails { std.os.Errno } {
     let addr = address
     if d.tcp.sockets[index].ip.local.port != 0 { fail std.os.Errno { code: 22 } }
-    if !addr.wild() && !addr.loopback() { fail std.os.Errno { code: 99 } }
+    if !addr.wild() && !addr.loopback() && !(d.link.fd >= 0 && addr.on_link()) { fail std.os.Errno { code: 99 } }
     if addr.port != 0 {
         if addr.port.to_u64() < d.floor { fail std.os.Errno { code: 13 } }
         if d.tcp.conflict(index, addr, false) {
@@ -164,7 +172,7 @@ fn UdpDomain.stream_port(mut d: UdpDomain, index: u64, address: UdpAddress, expl
 }
 
 fn UdpDomain.stream_listen(mut d: UdpDomain, index: u64, backlog: u64) needs { Linux } fails { std.os.Errno } {
-    if d.tcp.sockets[index].ip.connected { fail std.os.Errno { code: 22 } }
+    if d.tcp.sockets[index].ip.connected || d.tcp.sockets[index].relay.status >= 0 { fail std.os.Errno { code: 22 } }
     let ip = d.tcp.sockets[index].ip
     if ip.local.port == 0 { d.stream_port(index, udp_any(ip.family), false)? }
     else if d.tcp.conflict(index, ip.local, true) { fail std.os.Errno { code: 98 } }
@@ -196,6 +204,7 @@ fn UdpDomain.stream_address(mut d: UdpDomain, index: u64, fd: i32, r: Request)
     if !r.valid() { fail std.os.Errno { code: 2 } }
     if r.nr == 49 { d.stream_port(index, address, true)?; return }
     if d.tcp.sockets[index].listening { fail std.os.Errno { code: 106 } }
+    if d.tcp.sockets[index].relay.pin >= 0 { fail std.os.Errno { code: 114 } }
     if ep.connected {
         if d.tcp.sockets[index].connecting { d.tcp.sockets[index].connecting = false; return }
         fail std.os.Errno { code: 106 }
@@ -206,6 +215,12 @@ fn UdpDomain.stream_address(mut d: UdpDomain, index: u64, fd: i32, r: Request)
     if dst.multicast() || dst.broadcast() { fail std.os.Errno { code: 101 } }
     if ep.local.port == 0 { d.stream_port(index, udp_any(ep.family), false)? }
     let nonblock = (Linux.fcntl(fd, 3, 0)? & 0x800) != 0
+    if dst.outbound() {
+        if !d.link.allowed(dst) { fail std.os.Errno { code: 13 } }
+        if !d.tcp.sockets[index].ip.source(dst).on_link() { fail std.os.Errno { code: 101 } }
+        d.tcp.start_relay(index, fd, dst, r, nonblock)?
+        return
+    }
     let listener = d.tcp.listener(dst) ?? {
         if nonblock {
             d.tcp.sockets[index].ip.error = 111

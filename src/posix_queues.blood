@@ -12,12 +12,16 @@ struct PosixQueueOp {
     fd: i32
     deadline: u64
     size: u64
+    queued: bool = false
     payload: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 struct PosixQueues {
     waiting: Vec<PosixQueueOp> = []
     bytes: u64 = 0
+    notices: Vec<MqNotice> = []
+    serial: u64 = 0
+    tracked: bool = false
 }
 
 @derive(Copy)
@@ -25,6 +29,7 @@ struct QueueReply {
     value: u64 = 0
     error: u32 = 0
     changed: bool = false
+    delivery: MqDelivery = MqDelivery {}
 }
 
 priv fn mq_deadline(stamp: [u8]) -> u64 fails { std.os.Errno } {
@@ -68,12 +73,15 @@ priv fn mq_copy(r: Request, data: [u8], priority: u32) -> QueueReply needs { Lin
 // An expired absolute deadline makes each attempt nonblocking even if
 // an alias changes O_NONBLOCK after the request starts. The real deadline
 // lives in the event loop. Never change the shared file status flags.
-priv fn mq_attempt(op: PosixQueueOp) -> QueueReply needs { Linux } fails { std.os.Errno } {
+priv fn mq_attempt(q: PosixQueues, op: PosixQueueOp) -> QueueReply needs { Linux } fails { std.os.Errno } {
     let r = op.request
     if !r.valid() { return QueueReply {} }
     if r.nr == 242 {
+        // Refilling a full queue from an already blocked writer is a
+        // direct handoff. It never exposes an empty queue to readers.
+        let delivery = if op.queued || q.notices.is_empty() { MqDelivery {} } else { queue_delivery(q, op)? }
         let _ = Linux.mq_post(242, op.fd.to_i64(), op.payload, r.c, r.d & 0xffffffff, [0, 0])?
-        return QueueReply { changed: true }
+        return QueueReply { changed: true, delivery }
     }
     let priority = [0u32]
     let data = std.bytes.Bytes.zeroed(op.size)
@@ -82,8 +90,8 @@ priv fn mq_attempt(op: PosixQueueOp) -> QueueReply needs { Linux } fails { std.o
     mq_copy(r, data.view_range(0, n), priority[0])
 }
 
-priv fn mq_complete(op: PosixQueueOp) -> Option<QueueReply> needs { Linux } {
-    try { .Some(mq_attempt(op)?) } catch {
+priv fn mq_complete(q: PosixQueues, op: PosixQueueOp) -> Option<QueueReply> needs { Linux } {
+    try { .Some(mq_attempt(q, op)?) } catch {
         std.os.Errno { code: 110 } => {
             if op.deadline == MQ_FOREVER || op.deadline > (ring_clock_now(0) ?? MQ_FOREVER) { return .None }
             .Some(QueueReply { error: 110 })
@@ -121,8 +129,9 @@ priv fn mq_handoff(mut q: PosixQueues, op: PosixQueueOp) -> bool needs { Linux }
             op.request.respond(0, 0)
             return true
         }
-        let .Some(reply) = mq_complete(other) else { return false }
+        let .Some(reply) = mq_complete(q, other) else { return false }
         r.respond(reply.value, reply.error)
+        q.deliver(reply.delivery)
         mq_forget(mut q, i)
         if reply.changed { return true }
     }
@@ -154,13 +163,15 @@ fn posix_queue_call(mut q: PosixQueues, r: Request) needs { Linux } fails { std.
         }
     }
     if sending && attr[3] == 0 && !q.waiting.is_empty() && mq_handoff(mut q, op) { return }
-    if mq_complete(op) is .Some(reply) {
+    if mq_complete(q, op) is .Some(reply) {
         if !sending && reply.changed && !q.waiting.is_empty() { let _ = mq_handoff(mut q, op) }
         r.respond(reply.value, reply.error)
+        q.deliver(reply.delivery)
         return
     }
     if q.waiting.len() >= MQ_WAITERS { fail std.os.Errno { code: 11 } }
     q.bytes = q.bytes + op.payload.len()
+    op.queued = true
     q.waiting.push(op)
     parked = true
 }
@@ -196,8 +207,9 @@ fn service_posix_queues(mut q: PosixQueues, fds: Vec<u64>, base: u64) needs { Li
         if !op.request.valid() { mq_forget(mut q, i); continue }
         if op.deadline != MQ_FOREVER && now == 0 { now = ring_clock_now(0) ?? MQ_FOREVER }
         if wake {
-            if mq_complete(op) is .Some(reply) {
+            if mq_complete(q, op) is .Some(reply) {
                 op.request.respond(reply.value, reply.error)
+                q.deliver(reply.delivery)
                 mq_forget(mut q, i)
                 continue
             }
@@ -211,6 +223,11 @@ fn service_posix_queues(mut q: PosixQueues, fds: Vec<u64>, base: u64) needs { Li
 }
 
 fn forget_posix_queues(mut q: PosixQueues, fd: i32) needs { Linux } {
+    let registered = q.notices.len()
+    while registered > 0 {
+        registered = registered - 1
+        if fd < 0 || q.notices[registered].listener == fd { q.withdraw(registered) }
+    }
     let i = q.waiting.len()
     while i > 0 {
         i = i - 1

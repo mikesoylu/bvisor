@@ -27,6 +27,8 @@ struct Kernel {
     rights: Map<i32, u32> = Map.new<i32, u32>()
     audit: RefAudit = RefAudit {}
     init_signal: i32 = 0
+    init_wait: u64 = 0
+    task_completions: u64 = 0
     peer_pending: u64 = 0
     peer_release: u64 = 0
     peer_mask_until: u64 = 0
@@ -394,12 +396,17 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         }
     }
     observe_call(mut k, r, !tasks.is_empty() && fd != tasks[0].notify)
-    if !k.system_guest && application_task_request(mut tracer.identities, r) { return }
+    if !k.system_guest && application_task_request(mut tracer.identities, mut k.task_completions, r) { return }
     if (r.nr == 33 || r.nr == 292) && (r.a & 0xffffffff) != (r.b & 0xffffffff) {
         // Fixed replacement from an untracked or virtual slot can
         // retire a low file even when a different handler installs it.
         let slot = (r.b & 0xffffffff).to_u32()
         k.vfs.tables.remove_slots(r.tid.to_i32(), slot, slot)
+    }
+    if !k.posix.notices.is_empty() && (r.nr == 3 || r.nr == 33 || r.nr == 292) {
+        try { if queue_replacement(mut k, r)? { return } } catch {
+            std.os.Errno { code } => { r.respond(0, code.to_u32()); return },
+        }
     }
     if k.system_guest && (r.nr == 140 || r.nr == 141 || r.nr == 144 || r.nr == 145 ||
         r.nr == 204 || r.nr == 314 || r.nr == 315) && !schedule_visible(k.pids, r) {
@@ -443,7 +450,44 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
                 std.os.Errno { code } => r.respond(0, code.to_u32()),
             }
         },
-        3 | 19 | 20 | 74 | 75 | 76 | 77 | 80 | 295 | 296 | 327 | 328 => r.direct(),
+        79 => {
+            if !application_paths(k) || k.restricted.contains(r.fd) { r.direct(); return }
+            application_cwd(mut k.vfs, r, tasks, mut tracer.window)
+        },
+        254 | 255 => {
+            if k.restricted.contains(r.fd) || k.system_guest { r.direct(); return }
+            try { application_inotify(mut k, r, tasks)? } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        73 | 233 => {
+            if !k.vfs.can_change() || k.restricted.contains(r.fd) || k.system_guest { r.direct(); return }
+            try {
+                if r.nr == 233 { application_watch(mut k.vfs, r, tasks)? }
+                else { application_lock(mut k.vfs, k.filesystems, r, tasks)? }
+            } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        74 | 75 | 187 | 221 | 277 => {
+            if k.system_guest || k.restricted.contains(r.fd) { r.direct(); return }
+            try { application_file_io(mut k.vfs, k.filesystems, r, tasks)? } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        76 | 77 | 285 => {
+            if !k.vfs.can_change() || k.restricted.contains(r.fd) || !k.fuse.target.is_empty() { r.direct(); return }
+            try { application_resize(mut k.vfs, k.filesystems, r, tasks)? } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        17 | 18 | 295 | 296 | 327 | 328 => {
+            if !k.vfs.can_change() || k.restricted.contains(r.fd) || k.system_guest { r.direct(); return }
+            try { application_position(mut k, r, tasks)? } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        3 | 19 | 20 | 80 => r.direct(),
         155 | 165 | 166 => r.respond(0, 1),
         // Virtual FUSE has no MKNOD implementation. While mounted,
         // deny these two calls even for aliases, relative dirfds and
@@ -465,7 +509,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
                 std.os.Errno { code } => r.respond(0, code.to_u32()),
             }
         },
-        0 | 1 | 17 | 18 | 22 | 57 | 293 => r.direct(),
+        0 | 1 | 22 | 57 | 293 => r.direct(),
         9 | 11 | 25 => replace_mapping(mut k.numa, r),
         28 => {
             k.has_advice = true
@@ -503,7 +547,10 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
                 std.os.Errno { code } => r.respond(0, code.to_u32()),
             }
         },
-        37 | 38 => observe_interval(mut k.process_log, r, tasks),
+        37 | 38 => {
+            tracer.identities.arm(r)
+            observe_interval(mut k.process_log, r, tasks)
+        },
         222 | 223 => observe_posix(mut k.process_log.posix, r, tasks),
         2 | 257 | 437 | 4 | 6 | 21 | 262 | 269 | 332 | 439 => {
             if k.restricted.contains(r.fd) { r.direct(); return }
@@ -587,8 +634,8 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
                 route_call(mut k.routes, r, buf[9], grant)
             } else { send_guest_message(mut k.routes, k.fuse, k.completions, r) }
         },
-        43 | 50 | 288 => r.direct(),
         40 | 275 => ip_transfer(k.routes.udp, r, k.completions),
+        43 | 50 | 288 => r.direct(),
         7 | 271 => udp_poll(mut k.routes.udp, r, k.completions),
         42 | 49 => route_call(mut k.routes, r, buf[9], 0),
         46 | 307 => send_guest_message(mut k.routes, k.fuse, k.completions, r),
@@ -607,7 +654,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         },
         103 => if r.a == 3 || r.a == 9 || r.a == 10 { r.respond(0, 0) } else { r.respond(0, 1) },
         102 | 104 | 105 | 106 | 107 | 108 | 113 | 114 | 117 | 119 | 122 | 123 => {
-            if k.docker { docker_transition(r); return }
+            if k.docker { docker_transition(mut tracer.identities, r); return }
             let result = identity_call(r, k.queues.uid, k.queues.gid)
             r.respond(result.0, result.1)
         },
@@ -632,9 +679,13 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         157 => {
             match r.a & 0xffffffff {
                 1 => parent_death_signal(mut k.process_log, mut tracer.identities,
-                    tracer.signals >= 0 && !k.system_guest && !k.docker, r, tasks),
+                    tracer.signals >= 0 && !k.system_guest, r, tasks),
                 23 => capability_bound(r, tracer.grants, k.docker || k.system_guest),
-                36 => { let _ = observe_control(mut k.process_log, r, tasks, request_group(r)) },
+                36 => {
+                    if observe_control(mut k.process_log, r, tasks, request_group(r)) {
+                        tracer.identities.reaper(r.tid.to_i32(), r.b != 0)
+                    }
+                },
                 47 => r.respond(0, ambient_error(r)),
                 0x53564d41 => {
                     try { set_vma_name(mut k.numa, r)? } catch {
@@ -683,6 +734,15 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         },
         242 | 243 | 245 => {
             try { posix_queue_call(mut k.posix, r)? } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        },
+        244 => {
+            if k.system_guest || k.queues.shared || !k.posix.tracked || k.queue_root < 0 || k.restricted.contains(r.fd) {
+                r.respond(0, 1)
+                return
+            }
+            try { register_queue(mut k.posix, r, k.queue_root)? } catch {
                 std.os.Errno { code } => r.respond(0, code.to_u32()),
             }
         },

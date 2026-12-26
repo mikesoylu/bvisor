@@ -240,6 +240,23 @@ CHECKS = r"""
     test "$(guest /bin/busybox id -G)" = "0 1 10"
     guest /bin/credentials
     timeout 45 docker run --rm --network=none --user 123:456 local/busybox:demo /bin/credentials identity
+    guest /bin/credentials notify
+    # The permission checks alone would also pass on a native fallback.
+    # Require a live rb-files child with all 2,048 supplementary groups.
+    actor=$(timeout 45 docker run -d --network=none local/busybox:demo /bin/credentials groups)
+    active=no
+    for i in $(seq 50); do
+        for comm in $(/bin/busybox grep -l '^rb-files$' /proc/[0-9]*/comm 2>/dev/null); do
+            if /bin/busybox awk '$1 == "Groups:" && NF == 2049 { found=1 } END { exit !found }' \
+                    "${comm%/*}/status"; then
+                active=yes
+                break 2
+            fi
+        done
+        sleep 0.1
+    done
+    docker rm -f "$actor"
+    test "$active" = yes || { echo "missing grouped Docker filesystem worker"; exit 1; }
     # First taskset runs in a child targeting the shell. The second
     # replaces that same shell, so its explicit PID now selects itself.
     # Reapply the existing mask so neither path changes the allocation.
@@ -359,11 +376,6 @@ CHECKS = r"""
             exec /bin/busybox sleep 120
         ')
     test "$(docker exec "$snapshot" /bin/busybox cat /session)" = scratch
-    # This VM has one running sandbox and no AppArmor transition.
-    # A lookup should have started the identity-bound child as well
-    # as the launcher. Permission checks alone would pass on fallback.
-    file_workers=$(/bin/busybox grep -l '^rb-files$' /proc/[0-9]*/comm 2>/dev/null | /bin/busybox wc -l)
-    test "$file_workers" -ge 2 || { echo "missing Docker filesystem worker"; exit 1; }
     test "$(cat /tmp/retained/note)" = durable
     docker exec "$snapshot" /bin/busybox grep -qx '# guest-only' /etc/hosts
     docker exec "$snapshot" /bin/busybox grep -qx '# guest-only' /etc/resolv.conf

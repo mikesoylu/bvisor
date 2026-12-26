@@ -9,6 +9,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/fsuid.h>
 #include <sys/msg.h>
 #include <sys/prctl.h>
@@ -75,7 +76,29 @@ static void test_files(void) {
         CHECK(fstat(fd, &st) == 0 && st.st_uid == 123 && st.st_gid == 456);
         CHECK((st.st_mode & 0777) == 0640 && close(fd) == 0);
         CHECK(rename("/tmp/actor/new", file) == 0);
+        CHECK(symlink("file", "/tmp/actor/link") == 0);
+        int directory = open(dir, O_DIRECTORY | O_RDONLY);
+        CHECK(directory >= 0);
+        unsigned char entries[512];
+        CHECK(syscall(SYS_getdents64, directory, entries, sizeof(entries)) > 0);
+        CHECK(syscall(SYS_getdents64, directory, entries, sizeof(entries)) == 0);
+        CHECK(lseek(directory, 0, SEEK_SET) == 0);
+        CHECK(syscall(SYS_getdents, directory, entries, sizeof(entries)) > 0);
+        CHECK(close(directory) == 0);
+        int sym = open("/tmp/actor/link", O_PATH | O_NOFOLLOW);
+        CHECK(sym >= 0);
+        char target[16];
+        CHECK(readlinkat(sym, "", target, sizeof(target)) == 4 && !memcmp(target, "file", 4));
+        CHECK(fstatat(sym, "", &st, AT_EMPTY_PATH) == 0 && S_ISLNK(st.st_mode));
+        struct statx sx;
+        CHECK(statx(sym, "", AT_EMPTY_PATH, STATX_TYPE, &sx) == 0 && S_ISLNK(sx.stx_mode));
+        CHECK(close(sym) == 0);
+        CHECK(readlink(file, target, sizeof(target)) == -1 && errno == EINVAL);
         change(124, 457, 1);
+        CHECK(readlink("/tmp/actor/link", target, 2) == 2 && !memcmp(target, "fi", 2));
+        CHECK(faccessat(AT_FDCWD, file, R_OK, AT_EACCESS) == 0);
+        CHECK(faccessat(AT_FDCWD, file, W_OK, AT_EACCESS) == -1 && errno == EACCES);
+        CHECK(access(file, W_OK) == 0);
         fd = open(file, O_RDONLY);
         CHECK(fd >= 0);
         CHECK(open(file, O_WRONLY) == -1 && errno == EACCES);
@@ -83,6 +106,9 @@ static void test_files(void) {
         change(124, 457, 0);
         CHECK(open(file, O_RDONLY) == -1 && errno == EACCES);
         CHECK(stat(file, &st) == -1 && errno == EACCES);
+        CHECK(readlink("/tmp/actor/link", target, 2) == -1 && errno == EACCES);
+        CHECK(faccessat(AT_FDCWD, file, R_OK, AT_EACCESS) == -1 && errno == EACCES);
+        CHECK(access(file, R_OK) == 0);
         char c;
         CHECK(read(fd, &c, 1) == 1 && c == 'a' && close(fd) == 0);
         change(0, 0, 0);
@@ -93,6 +119,7 @@ static void test_files(void) {
         CHECK(fd >= 0 && close(fd) == 0);
         CHECK(setfsuid(0) == 123);
         change(123, 456, 0);
+        CHECK(unlink("/tmp/actor/link") == 0);
         CHECK(unlink(file) == 0 && rmdir(dir) == 0);
         _exit(0);
     }
@@ -142,6 +169,54 @@ static void test_queues(int mixed) {
     CHECK(mq_close(q) == 0);
 }
 
+static void test_queue_signals(void) {
+    const char *name = "/cross-user-signal";
+    struct mq_attr limits = { .mq_maxmsg = 2, .mq_msgsize = 16 };
+    mqd_t queue = mq_open(name, O_CREAT | O_EXCL | O_RDWR, 0600, &limits);
+    CHECK(queue >= 0 && mq_unlink(name) == 0);
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR2);
+    CHECK(sigprocmask(SIG_BLOCK, &mask, NULL) == 0);
+    struct sigevent armed = { .sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGUSR2,
+                               .sigev_value.sival_int = 0x12345678 };
+    int ready[2];
+    CHECK(pipe(ready) == 0);
+    pid_t writer = fork();
+    CHECK(writer >= 0);
+    if (!writer) {
+        close(ready[1]);
+        CHECK(setgroups(0, NULL) == 0 && setgid(457) == 0 && setuid(124) == 0);
+        char token;
+        CHECK(read(ready[0], &token, 1) == 1);
+        CHECK(kill(getppid(), 0) == -1 && errno == EPERM);
+        // The inherited description permits posting but cannot alter
+        // the other process's registration or select a signal target.
+        CHECK(mq_notify(queue, NULL) == 0);
+        CHECK(mq_notify(queue, &armed) == -1 && errno == EBUSY);
+        CHECK(mq_send(queue, "child", 5, 1) == 0);
+        _exit(0);
+    }
+    close(ready[0]);
+    CHECK(setgroups(0, NULL) == 0 && setgid(456) == 0 && setuid(123) == 0);
+    CHECK(mq_notify(queue, &armed) == 0);
+    CHECK(write(ready[1], "r", 1) == 1);
+    close(ready[1]);
+    int status;
+    CHECK(waitpid(writer, &status, 0) == writer && status == 0);
+    struct timespec timeout = { .tv_sec = 2 };
+    siginfo_t event;
+    CHECK(sigtimedwait(&mask, &event, &timeout) == SIGUSR2);
+    // Linux hides the ancestor supervisor's PID. It still reports
+    // the real guest sender UID and the receiver's own payload.
+    CHECK(event.si_code == SI_MESGQ && event.si_pid == 0 && event.si_uid == 124);
+    CHECK(event.si_value.sival_int == 0x12345678);
+    char buf[16];
+    CHECK(mq_receive(queue, buf, sizeof(buf), NULL) == 5 && !memcmp(buf, "child", 5));
+    CHECK(mq_notify(queue, &armed) == 0 && mq_notify(queue, NULL) == 0);
+    CHECK(mq_close(queue) == 0);
+}
+
 // Credentials are per-thread. Exercise mapped changes on a child and
 // ensure a permanent drop cannot be reversed through another setter.
 static void test_transitions(void) {
@@ -180,6 +255,46 @@ static void test_transitions(void) {
     identity(0, 0, 0, 0);
 }
 
+// Both readers have 2,048 groups. Only the first has the creator's
+// group, the highest mapped GID. The reader never gains owner rights.
+static void test_large_group_access(gid_t *groups) {
+    const char *file = "/tmp/large-groups";
+    const char *name = "/large-groups";
+    struct mq_attr limits = { .mq_maxmsg = 2, .mq_msgsize = 16 };
+    change(123, 65535, 1);
+    mode_t old = umask(0);
+    int fd = open(file, O_CREAT | O_EXCL | O_WRONLY, 0640);
+    CHECK(fd >= 0 && close(fd) == 0);
+    mqd_t q = mq_open(name, O_CREAT | O_EXCL | O_RDWR, 0640, &limits);
+    CHECK(q >= 0 && mq_close(q) == 0);
+    umask(old);
+    int sem = semget(IPC_PRIVATE, 1, 0640);
+    CHECK(sem >= 0 && semctl(sem, 0, SETVAL, 7) == 0);
+
+    change(124, 457, 1);
+    fd = open(file, O_RDONLY);
+    CHECK(fd >= 0 && close(fd) == 0);
+    CHECK(open(file, O_WRONLY) == -1 && errno == EACCES);
+    q = mq_open(name, O_RDONLY);
+    CHECK(q >= 0 && mq_close(q) == 0);
+    CHECK(mq_open(name, O_WRONLY) == -1 && errno == EACCES);
+    CHECK(semctl(sem, 0, GETVAL) == 7);
+    CHECK(semctl(sem, 0, IPC_RMID) == -1 && errno == EPERM);
+
+    change(0, 0, 1);
+    CHECK(groups[2047] == 65535);
+    groups[2047] = 17;
+    CHECK(setgroups(2048, groups) == 0);
+    change(124, 457, 1);
+    CHECK(open(file, O_RDONLY) == -1 && errno == EACCES);
+    CHECK(mq_open(name, O_RDONLY) == -1 && errno == EACCES);
+    CHECK(semctl(sem, 0, GETVAL) == -1 && errno == EACCES);
+    change(123, 65535, 1);
+    CHECK(unlink(file) == 0 && mq_unlink(name) == 0);
+    CHECK(semctl(sem, 0, IPC_RMID) == 0);
+    change(0, 0, 1);
+}
+
 static void test_group_and_capability_changes(void) {
     pid_t child = fork();
     CHECK(child >= 0);
@@ -190,6 +305,7 @@ static void test_group_and_capability_changes(void) {
         CHECK(setgroups(2048, groups) == 0);
         CHECK(getgroups(2048, groups) == 2048);
         for (int i = 0; i < 2048; ++i) CHECK(groups[i] == (gid_t)(65535 - 2047 + i));
+        test_large_group_access(groups);
         groups[1] = 65536;
         CHECK(setgroups(2, groups) == -1 && errno == EINVAL);
         CHECK(syscall(SYS_setgroups, 65537, NULL) == -1 && errno == EINVAL);
@@ -261,6 +377,12 @@ static void test_sem_undo(int semid) {
     CHECK(semctl(semid, 0, GETVAL) == 0);
 }
 
+static void check_death_signal(int expected) {
+    int current = -1;
+    CHECK(prctl(PR_GET_PDEATHSIG, &current, 0, 0, 0) == 0);
+    CHECK(current == expected);
+}
+
 // A sender's real UID is visible to the recipient even when the
 // effective UID authorizes the send. Dropping all three IDs revokes it.
 static void test_signals(void) {
@@ -275,9 +397,26 @@ static void test_signals(void) {
     CHECK(child >= 0);
     if (!child) {
         CHECK(getppid() == parent);
+        check_death_signal(0);
+        CHECK(prctl(PR_SET_PDEATHSIG, SIGUSR2, 0, 0, 0) == 0);
+        check_death_signal(SIGUSR2);
+        CHECK(setfsuid(123) == 0);
+        check_death_signal(0);
+        CHECK(setfsuid(0) == 123);
+        CHECK(prctl(PR_SET_PDEATHSIG, SIGUSR2, 0, 0, 0) == 0);
+        CHECK(setfsgid(456) == 0);
+        check_death_signal(0);
+        CHECK(setfsgid(0) == 456);
         CHECK(setresuid(123, 0, 0) == 0);
         CHECK(kill(parent, SIGUSR1) == 0);
+        CHECK(prctl(PR_SET_PDEATHSIG, SIGUSR2, 0, 0, 0) == 0);
         CHECK(setresuid(123, 123, 123) == 0);
+        check_death_signal(0);
+        CHECK(prctl(PR_SET_PDEATHSIG, SIGUSR2, 0, 0, 0) == 0);
+        CHECK(seteuid(0) == -1 && errno == EPERM);
+        check_death_signal(SIGUSR2);
+        CHECK(prctl(PR_SET_PDEATHSIG, 0, 0, 0, 0) == 0);
+        check_death_signal(0);
         CHECK(kill(parent, 0) == -1 && errno == EPERM);
         CHECK(syscall(SYS_tgkill, parent, parent, 0) == -1 && errno == EPERM);
         CHECK(syscall(SYS_pidfd_send_signal, fd, 0, NULL, 0) == -1 && errno == EPERM);
@@ -295,7 +434,22 @@ static void test_signals(void) {
 }
 
 int main(int argc, char **argv) {
-    (void)argv;
+    if (argc == 2 && strcmp(argv[1], "notify") == 0) {
+        test_queue_signals();
+        puts("Docker queue notifications passed");
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "groups") == 0) {
+        gid_t groups[2048];
+        for (int i = 0; i < 2048; ++i) groups[i] = 65535 - i;
+        CHECK(setgroups(2048, groups) == 0);
+        change(124, 457, 1);
+        int fd = open("/tmp/actor-groups", O_CREAT | O_EXCL | O_RDWR, 0600);
+        CHECK(fd >= 0);
+        // Keep this exact identity active for the VM's worker check.
+        sleep(60);
+        return 0;
+    }
     if (argc == 2) {
         identity(123, 123, 456, 456);
         test_queues(0);
