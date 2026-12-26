@@ -211,28 +211,60 @@ def check_admission(guest, leaf):
     print("Aggregate admission, live reservations and reuse after exit passed.")
 
 
-def check_concurrent_launch(guest):
-    # Race PID namespace allocation and OCI joins. Verify from inside
-    # each workload that the identical path resolves to its own data.
-    result = guest("sh", "-ec", """
-        pids=""
-        for n in 1 2 3; do
-            (
-                docker run --network none --hostname "peer$n" --name "peer$n" -d local:probe \
-                    /bin/sh -ec '/bin/busybox hostname >/owner; exec /bin/busybox sleep 60' >/dev/null
-                docker exec "peer$n" /bin/sh -ec '
-                    for i in 1 2 3 4 5; do test ! -s /owner || break; /bin/busybox sleep 0.1; done
-                    test "$(/bin/busybox cat /proc/1/root/owner)" = "$(/bin/busybox hostname)"
-                    test ! -e /proc/1/root/var/run/docker.sock
-                    /bin/busybox cat /proc/sys/kernel/random/boot_id'
-            ) >"/tmp/peer$n" &
-            pids="$pids $!"
-        done
-        for p in $pids; do wait "$p"; done
-        cat /tmp/peer[123]
-        docker rm -f peer1 peer2 peer3 >/dev/null
-    """).splitlines()
-    assert len(result) == len(set(result)) == 3 and all(len(row) == 36 for row in result), result
+def check_concurrent_launch(guest, stress):
+    # Reuse container names and paths after removal. Each new PID 1
+    # and each docker exec must see their own private root and boot ID.
+    seen = set()
+    peers = ("1", "2", "3", "4") if stress else ("1", "2", "3")
+    if stress:
+        guest("docker", "run", "--network=none", "-d", "--name", "witness",
+              "local:probe", "/bin/busybox", "sleep", "300")
+        witness = ("docker", "exec", "witness", "/bin/busybox", "cat", "/proc/sys/kernel/random/boot_id")
+        stable = guest(*witness)
+        assert len(stable) == 36
+        seen.add(stable)
+        # The same Docker ID will later reuse the cgroup path. Keep a
+        # named object live until the old namespace disappears.
+        guest("docker", "exec", "witness", "/bin/perl", "-e",
+              'die "queue: $!" if syscall(68, 654321, 03600) < 0;')
+    for _ in range(12 if stress else 1):
+        result = guest("sh", "-ec", r"""
+            pids=""
+            for n in "$@"; do
+                (
+                    peer="peer$n"
+                    docker run --network none --memory=48m --pids-limit=16 --hostname "$peer" --name "$peer" \
+                        -d local:probe /bin/sh -ec '/bin/busybox hostname >/owner; exec /bin/busybox sleep 60' >/dev/null
+                    test "$(docker exec "$peer" /bin/busybox hostname)" = "$peer"
+                    docker exec "$peer" /bin/sh -ec '
+                        for i in 1 2 3 4 5; do test ! -s /owner || break; /bin/busybox sleep 0.1; done
+                        test "$(/bin/busybox cat /proc/1/root/owner)" = "$(/bin/busybox hostname)"
+                        test ! -e /proc/1/root/var/run/docker.sock
+                        /bin/busybox cat /proc/sys/kernel/random/boot_id'
+                    docker rm -f "$peer" >/dev/null
+                ) >"/tmp/peer$n" &
+                pids="$pids $!"
+            done
+            for p in $pids; do wait "$p"; done
+            for n in "$@"; do cat "/tmp/peer$n"; done
+        """, "concurrent", *peers).splitlines()
+        assert len(result) == len(peers), result
+        for boot in result:
+            assert len(boot) == 36 and boot not in seen, boot
+            seen.add(boot)
+        if stress:
+            assert guest(*witness) == stable
+    if stress:
+        assert guest("docker", "ps", "-a", "--format", "{{.Names}}") == "witness"
+        guest("docker", "exec", "witness", "/bin/perl", "-e",
+              'die "lost queue" if syscall(68, 654321, 0) < 0;')
+        guest("docker", "restart", "-t", "1", "witness")
+        fresh = guest(*witness)
+        assert len(fresh) == 36 and fresh not in seen
+        guest("docker", "exec", "witness", "/bin/perl", "-e",
+              'die "old queue" unless syscall(68, 654321, 0) < 0 && $! == 2;')
+        guest("docker", "rm", "-f", "witness")
+        print("48 launches, 96 exec joins and a persistent peer with clean restart passed.")
     outer = guest("readlink", "/proc/self/ns/cgroup")
     inner = guest("docker", "run", "--rm", "--cgroupns=host", "--network=none",
                   "local:probe", "/bin/sh", "-ec", """
@@ -500,7 +532,7 @@ def wait_removed(leaf):
     raise AssertionError(f"stale cgroup {leaf}")
 
 
-def exercise(binary, rootfs, base, online):
+def exercise(binary, rootfs, base, online, stress):
     bundle = base / "bundle"
     bundle.mkdir()
     (bundle / "rootfs").symlink_to(rootfs)
@@ -1440,7 +1472,7 @@ def exercise(binary, rootfs, base, online):
             '
         """)
         check_admission(guest, leaf)
-        check_concurrent_launch(guest)
+        check_concurrent_launch(guest, stress)
         check_peer_networks(guest)
         check_nested_devices(guest)
         shell("""
@@ -1581,10 +1613,11 @@ if __name__ == "__main__":
     parser.add_argument("rootfs", type=Path)
     parser.add_argument("--runtime", type=Path, default=Path("./runb"))
     parser.add_argument("--online", action="store_true", help="also test Docker Hub and outbound HTTPS")
+    parser.add_argument("--stress", action="store_true", help="run 12 rounds of four concurrent nested containers")
     args = parser.parse_args()
     if os.getuid() == 0:
         parser.error("run as a regular user")
     if not __debug__:
         parser.error("this test requires Python assertions")
     with tempfile.TemporaryDirectory(prefix="bvisor-system-") as tmp:
-        exercise(args.runtime.resolve(strict=True), args.rootfs.resolve(strict=True), Path(tmp), args.online)
+        exercise(args.runtime.resolve(strict=True), args.rootfs.resolve(strict=True), Path(tmp), args.online, args.stress)

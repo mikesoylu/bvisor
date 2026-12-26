@@ -103,7 +103,9 @@ Booting init requires the default systrap platform. The runtime rejects host bin
 
 Run the [acceptance test](tests/system_container.py) as your unprivileged login with the prepared rootfs. It uses Debian's perl-base to check mount operations, PID visibility, signal targets, reaper lifetime and irreversible permission drops. From the host it checks the credentials of PID 1, dockerd, the workers and two nested containers, including one launched with `--cap-drop ALL`.
 
-The test starts three workloads concurrently and checks their private roots. Simultaneously live peers reuse socket names, netlink ports, IPC keys and FUSE mount paths. It exercises admission failures and verifies that an OOM kill in a small container leaves both peers running. Attempts to launch privileged processes and join peer namespaces must fail.
+The test starts three workloads concurrently and checks their private roots. Add `--stress` to reuse four names over 12 rounds of concurrent starts, execs and removals while a fifth container stays live. The test restarts that container under the same Docker ID and checks for a fresh boot ID and an empty IPC namespace.
+
+Two live containers reuse the same socket names, netlink ports, IPC keys and FUSE mount paths. The test checks that the runtime rejects requests over budget and that an OOM kill in a small container leaves both peers running. Attempts to launch privileged processes and join peer namespaces must fail.
 
 The test sends a timer signal during a root switch and again during a lazy unmount. It checks that each operation executes exactly once. It also verifies that only the owner can detach a virtual FUSE mount and that a peer's mount at the same path stays live. It starts a service as nobody, launches a container with `--user 123:456` and exercises Docker networks, hostnames, resource limits, interactive terminals, read-only roots and volumes with a writable tmpfs. It also checks restart, shutdown, cleanup and a second boot. Set `RB_CGROUP_ROOT` to a dedicated delegated parent to test direct subtree cleanup, including leftover groups with non-UTF-8 names. The optional online test pulls public images and fetches a file over HTTPS from inside an Alpine container.
 
@@ -111,5 +113,5 @@ If your SSH session sits outside the user manager's cgroup and you choose an exp
 
 ```sh
 python3 -B tests/system_container.py "$bundle/rootfs" --runtime ./runb
-python3 -B tests/system_container.py "$bundle/rootfs" --runtime ./runb --online
+python3 -B tests/system_container.py "$bundle/rootfs" --runtime ./runb --online --stress
 ```
