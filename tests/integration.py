@@ -4605,6 +4605,66 @@ os.write(1,b'active\n')
         path.write_bytes(b'RB82' + image[4:])
         self.call("statefile", path, code=1)
 
+    def test_checkpoint_virtual_udp(self):
+        # Start on low slots, restore with the ordinary descriptor limit.
+        # SO_TIMESTAMPNS is implemented only by Blood. Its policy on native
+        # sockets must stay unchanged even for an inherited description.
+        self.cmd.append("--fuse=compat")
+        self.checkpoint_guest(r"""
+import errno, select, socket
+poll = select.epoll()
+sockets = []
+for family, address in ((2,"127.0.0.1"), (10,"::1")):
+    receiver, sender = socket.socket(family, 2), socket.socket(family, 2)
+    receiver.bind((address,0))
+    receiver.setblocking(False)
+    sender.connect(receiver.getsockname())
+    alias = receiver.dup()
+    sender.send(b"")
+    sender.send(b"queued")
+    poll.register(alias, select.EPOLLIN)
+    sockets.append((receiver, alias, sender, receiver.getsockname(), sender.getsockname()))
+for _ in range(2):
+    barrier()
+    assert sorted(poll.poll(0)) == sorted((alias.fileno(),select.EPOLLIN) for _,alias,*_ in sockets)
+    for receiver,alias,sender,dest,source in sockets:
+        assert receiver.getsockname() == alias.getsockname() == dest
+        assert alias.recvfrom(10,socket.MSG_PEEK) == (b"",source)
+        with socket.socket(receiver.family, 2) as new:
+            try:
+                new.bind(dest)
+            except OSError as error:
+                assert error.errno == errno.EADDRINUSE
+            else:
+                raise AssertionError("duplicate port")
+        alias.setsockopt(1,35,1)
+        assert receiver.getsockopt(1,35) == 1
+        receiver.setsockopt(1,35,0)
+for receiver,alias,sender,dest,source in sockets:
+    assert alias.recvfrom(10) == (b"",source)
+    assert receiver.recvfrom(10) == (b"queued",source)
+    alias.setsockopt(1,35,1)
+    receiver.close()
+    with socket.socket(alias.family, 2) as fresh:
+        fresh.connect(dest)
+        fresh.send(b"fresh")
+        data,controls,flags,peer = alias.recvmsg(32,128)
+        assert (data,flags,peer) == (b"fresh",0,fresh.getsockname())
+        assert len(controls) == 1 and controls[0][:2] == (1,35)
+assert not poll.poll(0)
+with socket.socket() as tcp:
+    tcp.setsockopt(1,29,1)
+    assert tcp.getsockopt(1,29) == 1
+os.write(1,b"virtual UDP replayed\n")
+""")
+        self.cmd.pop()
+        first, second = self.dir / "first", self.dir / "second"
+        self.call("checkpoint", "--image-path", first, "source")
+        self.call("delete", "-f", "source")
+        self.checkpoint_again(first, second)
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second, "final", stdin="r"),
+                         "virtual UDP replayed\n")
+
     def test_checkpoint_self_udp(self):
         proc = self.checkpoint_guest(r"""
 import select, socket as s
@@ -5487,6 +5547,93 @@ os.write(1,b"queued bindings\n")
         data=json.dumps(meta,separators=(",",":")).encode()
         image.write_bytes(raw[:8]+len(data).to_bytes(8,"little")+data+raw[end:])
         self.call("statefile",image,code=1)
+
+    def test_checkpoint_private_ports(self):
+        import ctypes
+        if ctypes.CDLL(None).syscall(444, 0, 0, 1) < 4:
+            self.skipTest("Landlock network policy requires ABI 4")
+        self.cmd.append("--landlock=4")
+        self.checkpoint_guest(r"""
+import ctypes, errno, socket
+listener = socket.socket()
+listener.bind(("127.0.0.1",0))
+listener.listen(1)
+inherited = socket.socket()
+datagram = socket.socket(type=socket.SOCK_DGRAM)
+barrier()
+# TCP remains subject to policy installed after the restore. The
+# independent UDP table can still use private readiness markers.
+datagram.setsockopt(1,35,1)
+assert datagram.getsockopt(1,35) == 1
+call = ctypes.CDLL(None).syscall
+rules = call(444, (ctypes.c_ulong * 2)(0,3), 16, 0)
+assert rules >= 0 and call(446,rules,0) == 0
+os.close(rules)
+for endpoint in (inherited, socket.socket()):
+    assert endpoint.connect_ex(listener.getsockname()) == errno.EACCES
+datagram.bind(("127.0.0.1",0))
+datagram.sendto(b"ok",datagram.getsockname())
+assert datagram.recv(2) == b"ok"
+os.write(1,b"TCP ports restricted\n")
+""")
+        target = self.dir / "ports"
+        self.call("checkpoint", "--image-path", target, "source")
+        self.call("delete", "-f", "source")
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target, "active", stdin="r"),
+                         "TCP ports restricted\n")
+
+    def test_checkpoint_virtual_tcp(self):
+        self.checkpoint_guest(r"""
+import select, socket
+listener = socket.socket()
+listener.setsockopt(1, socket.SO_KEEPALIVE, 1)
+listener.setsockopt(6, socket.TCP_KEEPIDLE, 37)
+listener.bind(("127.0.0.1", 0))
+listener.listen(4)
+client = socket.create_connection(listener.getsockname())
+server, _ = listener.accept()
+client.sendall(b"stage")
+server.sendall(b"reply")
+client.shutdown(socket.SHUT_WR)
+alias = server.dup()
+waiting = socket.create_connection(listener.getsockname())
+watch = select.epoll()
+watch.register(listener, select.EPOLLIN)
+watch.register(alias, select.EPOLLIN|select.EPOLLRDHUP)
+for _ in range(2):
+    barrier()
+    ready = dict(watch.poll(0))
+    assert ready == {listener.fileno():select.EPOLLIN, alias.fileno():select.EPOLLIN|select.EPOLLRDHUP}, ready
+    for endpoint in (listener,client,server,waiting):
+        endpoint.setsockopt(1,29,1)
+        assert endpoint.getsockopt(1,29) == 1
+        endpoint.setsockopt(1,29,0)
+    assert server.getpeername() == alias.getpeername() == client.getsockname()
+    assert client.recv(5,socket.MSG_PEEK) == b"reply"
+    assert alias.recv(5,socket.MSG_PEEK) == b"stage"
+alias.close()
+assert server.recv(5) == b"stage" and server.recv(1) == b""
+assert client.recv(5) == b"reply"
+server.sendall(b"again")
+assert client.recv(5) == b"again"
+with listener.accept()[0] as accepted:
+    assert accepted.getsockopt(1,socket.SO_KEEPALIVE) == 1
+    assert accepted.getsockopt(6,socket.TCP_KEEPIDLE) == 37
+    assert accepted.getpeername() == waiting.getsockname()
+    waiting.sendall(b"ready")
+    assert accepted.recv(5) == b"ready"
+with socket.create_connection(listener.getsockname()) as fresh:
+    with listener.accept()[0] as new:
+        assert fresh.getsockname() == new.getpeername()
+        assert new.getsockopt(6,socket.TCP_KEEPIDLE) == 37
+os.write(1,b"virtual TCP replayed\n")
+""")
+        first, second = self.dir / "first", self.dir / "second"
+        self.call("checkpoint", "--image-path", first, "source")
+        self.call("delete", "-f", "source")
+        self.checkpoint_again(first, second)
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second, "final", stdin="r"),
+                         "virtual TCP replayed\n")
 
     def test_checkpoint_tcp_pending(self):
         proc = self.checkpoint_guest("""
@@ -8943,6 +9090,9 @@ assert os.read(r, 32) == (b'' if nr == 275 else b'payload')
 assert os.read(src, 1) == b''
 os.write(1, b'pipe transfer resumed\\n')
 """)
+                    # Both sides must have finished closing their unused
+                    # aliases before checkpoint can freeze the file tables.
+                    self.await_syscall("source", "0", child=True)
                     self.await_syscall("source", str(nr))
                     target = self.dir / f"pipe-{nr}-{full}"
                     self.call("checkpoint", "--leave-running", "--image-path", target, "source")
@@ -10712,7 +10862,7 @@ os.write(1, b'legacy limits\\n')
             self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target,
                                        "old", stdin="r"), "legacy limits\n")
 
-    @unittest.skipUnless(TRACED and not PROXY, "requires private tracked queue registrations")
+    @unittest.skipUnless(TRACED, "requires private tracked queue registrations")
     def test_checkpoint_mqueue_registration(self):
         self.checkpoint_guest(r"""
 import ctypes as c, errno, struct
@@ -10780,7 +10930,7 @@ os.write(1, b'restored notifications\n')
         image.write_bytes(b"R174" + raw[4:])
         self.call("statefile", image, code=1)
 
-    @unittest.skipUnless(TRACED and not PROXY, "requires private tracked queue registrations")
+    @unittest.skipUnless(TRACED, "requires private tracked queue registrations")
     def test_checkpoint_fork_queue_registration(self):
         self.checkpoint_guest(r"""
 import ctypes as c, errno, struct
@@ -11040,6 +11190,69 @@ os.write(1,b'queues restored\n')
             header = json.dumps(meta).encode()
             path.write_bytes(raw[:8] + len(header).to_bytes(8, "little") + header + raw[16+n:])
             self.call("statefile", path, code=1)
+
+    def test_checkpoint_posix_queue_modes(self):
+        self.checkpoint_guest(r"""
+import ctypes as c, errno, fcntl
+lib = c.CDLL(None, use_errno=True)
+name = b'/queue-modes'
+meta_flags = 3 | os.O_APPEND | os.O_NONBLOCK
+meta = lib.mq_open(name, os.O_CREAT | os.O_EXCL | meta_flags, 0o600, (c.c_long*8)(0, 1, 8))
+assert meta >= 0, c.get_errno()
+other = os.dup(meta)
+flags = os.O_RDWR | os.O_SYNC | os.O_NOFOLLOW | os.O_NONBLOCK
+active = lib.mq_open(name, flags | os.O_TRUNC)
+assert active >= 0 and lib.mq_unlink(name) == 0
+for _ in range(2):
+    barrier()
+    assert len({os.fstat(fd).st_ino for fd in (meta, other, active)}) == 1
+    assert fcntl.fcntl(active, fcntl.F_GETFL) == flags
+    assert not os.get_inheritable(meta) and not os.get_inheritable(other)
+    buf = c.create_string_buffer(8)
+    for fd in (meta, other):
+        assert fcntl.fcntl(fd, fcntl.F_GETFL) == meta_flags
+        assert lib.mq_send(fd, b'abc', 3, 0) == -1 and c.get_errno() == errno.EBADF
+        assert lib.mq_receive(fd, buf, 8, None) == -1 and c.get_errno() == errno.EBADF
+    os.set_blocking(other, True)
+    assert os.get_blocking(meta) and not os.get_blocking(active)
+    os.set_blocking(meta, False)
+    assert lib.mq_send(active, b'x', 1, 0) == 0
+    assert lib.mq_receive(other, buf, 8, None) == -1 and c.get_errno() == errno.EBADF
+    assert lib.mq_receive(active, buf, 8, None) == 1 and buf.value == b'x'
+os.write(1, b'queue modes restored\n')
+""")
+        first, second = self.dir / "first", self.dir / "second"
+        self.call("checkpoint", "--image-path", first, "source")
+        self.call("delete", "-f", "source")
+        self.checkpoint_again(first, second)
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second,
+                                   "back", stdin="r"), "queue modes restored\n")
+
+    def test_checkpoint_explicit_queue_cloexec(self):
+        # If F_GETFL itself contributes O_CLOEXEC, fdinfo alone cannot
+        # tell whether this particular slot is inheritable.
+        proc = self.checkpoint_guest(r"""
+import ctypes as c, fcntl
+lib = c.CDLL(None)
+name = b'/explicit-cloexec'
+flags = os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NONBLOCK
+fd = lib.mq_open(name, flags, 0o600, (c.c_long*8)(0, 1, 16))
+assert fd >= 0 and lib.mq_unlink(name) == 0
+assert fcntl.fcntl(fd, fcntl.F_GETFD) == 1
+assert fcntl.fcntl(fd, fcntl.F_GETFL) == os.O_CLOEXEC | os.O_NONBLOCK
+assert fcntl.fcntl(fd, fcntl.F_SETFD, 0) == 0
+assert fcntl.fcntl(fd, fcntl.F_GETFD) == 0
+barrier()
+assert fcntl.fcntl(fd, fcntl.F_GETFD) == 0
+os.write(1, b'unchanged\n')
+""")
+        path = self.dir / "ambiguous"
+        self.call("checkpoint", "--image-path", path, "source", code=1)
+        self.assertFalse((path / "state.img").exists())
+        proc.stdin.write("r")
+        proc.stdin.flush()
+        self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+        self.assertEqual(proc.stdout.readline(), "unchanged\n")
 
     def test_checkpoint_named_mqueue(self):
         proc = self.checkpoint_guest(r"""
@@ -17573,10 +17786,13 @@ else:
     def test_filesystem_worker_exit_stops_guest(self):
         if not PROXY:
             self.cmd.append("--gofer-network-namespace=new")
-        self.check_worker_exit(completion=False)
+        self.check_worker_exit("source")
 
     def test_completion_worker_exit_stops_guest(self):
-        self.check_worker_exit(completion=True)
+        self.check_worker_exit("rb-completion")
+
+    def test_file_change_worker_exit_stops_guest(self):
+        self.check_worker_exit("rb-files")
 
     def test_stalled_counter_write_ends_container(self):
         proc = self.checkpoint_guest(self.aio_helpers() + """
@@ -17609,7 +17825,7 @@ time.sleep(30)
                 signal.pidfd_send_signal(handle, signal.SIGCONT)
             os.close(handle)
 
-    def check_worker_exit(self, *, completion):
+    def check_worker_exit(self, role):
         # Wait until the executable and its libraries are resident.
         # Killing a FUSE server mid-exec can fault the loader with SIGBUS
         # before the supervisor gets a chance to send SIGKILL.
@@ -17624,9 +17840,17 @@ time.sleep(30)
         status = Path(f"/proc/{guest}/status").read_text().splitlines()
         supervisor = int(next(row.split()[1] for row in status if row.startswith("PPid:")))
         children = Path(f"/proc/{supervisor}/task/{supervisor}/children").read_text().split()
-        workers = [int(pid) for pid in children if int(pid) != guest and
-                   Path(f"/proc/{pid}/comm").read_text().strip() not in ("rb-fuse-parser", "rb-exec") and
-                   (Path(f"/proc/{pid}/comm").read_text().strip() == "rb-completion") == completion]
+        workers = []
+        for pid in children:
+            if int(pid) == guest:
+                continue
+            name = Path(f"/proc/{pid}/comm").read_text().strip()
+            if role == "source":
+                if name in ("rb-fuse-parser", "rb-exec", "rb-completion", "rb-files"):
+                    continue
+            elif name != role:
+                continue
+            workers.append(int(pid))
         self.assertEqual(len(workers), 1)
         worker = os.pidfd_open(workers[0])
         try:
@@ -17685,11 +17909,11 @@ time.sleep(30)
         supervisor = int(next(row.split()[1] for row in status if row.startswith("PPid:")))
         children = Path(f"/proc/{supervisor}/task/{supervisor}/children").read_text().split()
         workers = [int(pid) for pid in children if int(pid) != guest]
-        # Direct filesystems use a confined write worker. Proxy mode
-        # uses its own filesystem worker in the same budget.
-        self.assertEqual(len(workers), 4)
+        # Both modes use the confined file worker. The read-only
+        # proxy has a separate process with its own source tree.
+        self.assertEqual(len(workers), 5 if PROXY else 4)
         names = {Path(f"/proc/{pid}/comm").read_text().strip() for pid in workers}
-        self.assertEqual("rb-files" in names, not PROXY)
+        self.assertIn("rb-files", names)
 
         def soft(pid):
             rows = Path(f"/proc/{pid}/limits").read_text().splitlines()
@@ -20936,6 +21160,36 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
         self.configure("python3", "-ISB", "-c", application_jobs.GUEST)
         self.call("run", "-b", self.bundle, "jobs")
 
+    def test_child_usage(self):
+        config = bundle_at(self.bundle, ["/bin/usage", "0"])
+        probe = self.bundle / "rootfs/bin/usage"
+        subprocess.run(["cc", "-static", "-pthread", "-O2", "-o", probe,
+                        Path(__file__).with_name("application_usage.c")], check=True)
+        counts = []
+        for mode in ("0", "48", "fault", "waitid"):
+            config["process"]["args"][1] = mode
+            self.save(config)
+            path = self.dir / f"usage-{mode}"
+            self.call("--final-metrics-log", path, "run", "-b", self.bundle, f"usage-{mode}")
+            counts.append(next(int(row.split()[-1]) for row in path.read_text().splitlines()
+                               if row.startswith("bvisor_task_completions_total")))
+        if TRACED:
+            # Initial process, forked child, WNOWAIT and a sibling
+            # before collection. Self, thread and post-wait reads stay live.
+            self.assertAlmostEqual(counts[1] - counts[0], 48 * 4, delta=3, msg=counts)
+        config["process"]["args"][1] = "used"
+        config["hooks"] = {"startContainer": [{"path": "/bin/usage", "args": ["usage", "load"]}]}
+        self.save(config)
+        self.call("run", "--allow-hooks", "-b", self.bundle, "usage-hook")
+        del config["hooks"]
+        config["process"]["args"][1] = "denied"
+        config["linux"]["seccomp"] = {
+            "defaultAction": "SCMP_ACT_ALLOW",
+            "syscalls": [{"names": ["getrusage"], "action": "SCMP_ACT_ERRNO", "errnoRet": 13}],
+        }
+        self.save(config)
+        self.call("run", "-b", self.bundle, "usage-denied")
+
     def test_application_parent_ids(self):
         self.call("do", "python3", "-ISB", "-c", application_tasks.LINEAGE)
         self.configure("/bin/sleep", "30")
@@ -20946,6 +21200,9 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
     def test_application_waits(self):
         self.configure("python3", "-ISB", "-c", application_waits.GUEST)
         self.call("run", "-b", self.bundle, "waits")
+
+    def test_stopped_children(self):
+        self.call("do", "python3", "-ISB", "-c", application_waits.STOPPED)
 
     def test_wait_pid_namespaces(self):
         self.configure("/bin/sleep", "30")
@@ -20963,9 +21220,9 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
                       application_waits.COUNTER, str(repeats))
             counts.append(next(int(row.split()[-1]) for row in path.read_text().splitlines()
                                if row.startswith("bvisor_task_completions_total")))
-        # Four single-thread and eight concurrent exit peeks, two polls,
-        # then eight observations across jobs and a leaderless group.
-        self.assertGreaterEqual(counts[1] - counts[0], 48 * 22 - 4, counts)
+        # Four single-thread and eight concurrent exit peeks, eight
+        # polls, four stop peeks and eight job observations.
+        self.assertGreaterEqual(counts[1] - counts[0], 48 * 32 - 4, counts)
 
     def test_application_tasks(self):
         self.configure("python3", "-ISB", "-c", application_tasks.GUEST, "traced" if TRACED else "notify")
@@ -21066,10 +21323,7 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 self.assertEqual(result, "directory handles passed\n")
                 count = next(int(line.split()[-1]) for line in final.read_text().splitlines()
                              if line.startswith("bvisor_vfs_directory_opens_total"))
-                if PROXY:
-                    self.assertEqual(count, 0)
-                else:
-                    self.assertGreaterEqual(count, 11)
+                self.assertGreaterEqual(count, 11)
 
     @unittest.skipUnless(TRACED, "requires a traced application")
     def test_descriptor_stops(self):
@@ -21102,7 +21356,7 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 self.assertEqual(result, "file flags passed\n")
                 count = next(int(line.split()[-1]) for line in final.read_text().splitlines()
                              if line.startswith("bvisor_vfs_slot_flags_total"))
-                if TRACED and not PROXY and n < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
+                if TRACED and n < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
                     # Baseline, forked child, parent, separated thread,
                     # explicit unshare, and surviving slots after exec.
                     self.assertGreaterEqual(count, 12 * 2 * 2 * 4 + 19 * (4 * 4 + 3))
@@ -21120,7 +21374,7 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                             if row.startswith("bvisor_vfs_owned_total"))
                 retained = next(int(row.split()[-1]) for row in final.read_text().splitlines()
                                 if row.startswith("bvisor_vfs_retained_total"))
-                if TRACED and not PROXY and i < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
+                if TRACED and i < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
                     self.assertGreaterEqual(hits, 12)
                     # Two bounded searches, two fixed replacements,
                     # four slots on unshare and two survivors on exec.
@@ -21137,13 +21391,10 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 self.assertEqual(result, "memory files passed\n")
                 count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
                              if row.startswith("bvisor_vfs_memory_files_total"))
-                if PROXY:
-                    self.assertEqual(count, 0)
-                else:
-                    # Twelve NOEXEC files, two seals per file, plus
-                    # a final seal on the task-created memory file.
-                    tracked = TRACED and n < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024
-                    self.assertGreaterEqual(count, 37 + int(tracked))
+                # Twelve NOEXEC files, two seals per file, plus
+                # a final seal on the task-created memory file.
+                tracked = TRACED and n < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024
+                self.assertGreaterEqual(count, 37 + int(tracked))
 
     def test_file_statfs(self):
         program = Path(__file__).with_name("file_statfs.py").read_text()
@@ -21161,9 +21412,9 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 self.assertEqual(output, "path descriptors passed\n")
                 imports = next(int(row.split()[-1]) for row in final.read_text().splitlines()
                                if row.startswith("bvisor_vfs_path_imports_total"))
-                if TRACED and not PROXY and n < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
-                    # First mutation, a native duplicate and an independent open.
-                    self.assertEqual(imports, 3)
+                if TRACED and n < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
+                    # Two opens and a duplicate for each of file and symlink.
+                    self.assertEqual(imports, 6)
                 else:
                     self.assertEqual(imports, 0)
 
@@ -21176,13 +21427,27 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 self.assertEqual(result, "directory descriptors passed\n")
                 imports = next(int(row.split()[-1]) for row in final.read_text().splitlines()
                                if row.startswith("bvisor_vfs_directory_imports_total"))
-                if TRACED and not PROXY and n < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
+                if TRACED and n < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
                     # The original, a native duplicate and its replacement.
                     # Repeated use, fork, and shared-table swaps must not
                     # keep importing copies of the same description.
                     self.assertEqual(imports, 3)
                 else:
                     self.assertEqual(imports, 0)
+
+    def test_file_parent(self):
+        program = Path(__file__).with_name("file_parent.py").read_text()
+        for n, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"parents{n}"
+                out = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "parent lookups passed\n")
+                steps = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                             if row.startswith("bvisor_vfs_parent_steps_total"))
+                if TRACED and n < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
+                    self.assertGreaterEqual(steps, 24 * 8)
+                else:
+                    self.assertEqual(steps, 0)
 
     def test_file_cwd(self):
         program = Path(__file__).with_name("file_cwd.py").read_text()
@@ -21193,7 +21458,7 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 self.assertEqual(result, "directory contexts passed\n")
                 hits = next(int(row.split()[-1]) for row in final.read_text().splitlines()
                             if row.startswith("bvisor_vfs_cwd_hits_total"))
-                if TRACED and not PROXY:
+                if TRACED:
                     # Each child and the parent use three independent
                     # directory contexts with repeated relative opens.
                     self.assertGreaterEqual(hits, 20 + 4 * 3 * 4)
@@ -21211,7 +21476,7 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 self.assertEqual(result, "file sends passed\n")
                 count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
                              if row.startswith("bvisor_vfs_copies_total"))
-                if not TRACED or PROXY or n == 3:
+                if not TRACED or n == 3:
                     self.assertEqual(count, 0)
                 elif n and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
                     # Four completed sends, including EOF, for both backing types.
@@ -21228,9 +21493,7 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 self.assertEqual(result, "file copies passed\n")
                 count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
                              if row.startswith("bvisor_vfs_copies_total"))
-                if PROXY:
-                    self.assertEqual(count, 0)
-                elif n:
+                if n:
                     self.assertEqual(count, 16)
 
     def test_file_residency(self):
@@ -21252,7 +21515,7 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 # Every mode handles the private views, async queries
                 # and threaded single-area checks. Direct workers also
                 # recognize the shmem superblock of their created file.
-                self.assertGreaterEqual(count, 90 + (0 if PROXY else 2))
+                self.assertGreaterEqual(count, 92)
 
     def test_file_scalar(self):
         program = Path(__file__).with_name("file_scalar.py").read_text()
@@ -21264,9 +21527,7 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 self.assertEqual(result, "scalar offsets passed\n")
                 count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
                              if row.startswith("bvisor_vfs_sequential_total"))
-                if PROXY:
-                    self.assertEqual(count, 0)
-                elif n < 2:
+                if n < 2:
                     # Nine writes through each alias. Only a solitary
                     # traced task can also transfer current-offset reads.
                     self.assertGreaterEqual(count, 18 + (6 if TRACED else 0))
@@ -21276,14 +21537,12 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
         for i, flags in enumerate(([], ["--ignore-cgroups", "--fuse=false"], ["--ignore-cgroups", "--fuse=compat"])):
             with self.subTest(flags=flags):
                 final = self.dir / f"vector{i}"
-                args = ["private"] if i > 0 and not PROXY else []
+                args = ["private"] if i > 0 else []
                 result = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", *args, stdin=program)
                 self.assertEqual(result, "current file vectors passed\n")
                 count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
                              if row.startswith("bvisor_vfs_sequential_total"))
-                if PROXY:
-                    self.assertEqual(count, 0)
-                elif i > 0:
+                if i > 0:
                     self.assertGreaterEqual(count, 168 + (12 if TRACED else 0))
                 elif TRACED:
                     self.assertGreaterEqual(count, 12)
@@ -21297,10 +21556,24 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 self.assertEqual(result, "sync status passed\n")
                 changes = next(int(row.split()[-1]) for row in final.read_text().splitlines()
                                if row.startswith("bvisor_vfs_changes_total"))
-                if not PROXY:
-                    # Create, reopen twice and make an unnamed file for
-                    # each of the three sync encodings, plus unlinks.
-                    self.assertGreaterEqual(changes, 15)
+                # Create, reopen twice and make an unnamed file for
+                # each of the three sync encodings, plus unlinks.
+                self.assertGreaterEqual(changes, 15)
+
+    def test_file_append(self):
+        program = Path(__file__).with_name("file_append.py").read_text()
+        for n, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"append{n}"
+                out = self.call(*flags, "--ignore-cgroups", "--final-metrics-log", final,
+                                "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "append overrides passed\n")
+                counts = {row.split("{")[0]: int(row.split()[-1]) for row in final.read_text().splitlines()
+                          if row.startswith("bvisor_vfs_")}
+                # Per file, two explicit-offset writes, two preads, and
+                # 64 concurrent writes. The -1 writes advance the shared offset.
+                self.assertGreaterEqual(counts["bvisor_vfs_positioned_total"], 136)
+                self.assertGreaterEqual(counts["bvisor_vfs_sequential_total"], 4)
 
     def test_file_position(self):
         program = Path(__file__).with_name("file_position.py").read_text()
@@ -21309,12 +21582,39 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 final = self.dir / f"positional{n}"
                 result = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=program)
                 self.assertEqual(result, "positioned I/O passed\n")
-                if not PROXY:
-                    count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
-                                 if row.startswith("bvisor_vfs_positioned_total"))
-                    # Synchronization hints are complete on private shmem.
-                    # A shared charge domain can also accept writes.
-                    self.assertGreaterEqual(count, 46 if n == 3 else 30)
+                count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                             if row.startswith("bvisor_vfs_positioned_total"))
+                # Synchronization hints are complete on private shmem.
+                # A shared charge domain can also accept writes.
+                self.assertGreaterEqual(count, 46 if n == 3 else 30)
+
+    def test_file_available(self):
+        source = self.dir / "input"
+        source.mkdir()
+        (source / "test").write_bytes(b"hello world!\n")
+        program = Path(__file__).with_name("file_available.py").read_text()
+        for n, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"remaining{n}"
+                result = self.call(*flags, "--final-metrics-log", final, "do",
+                                   "-v", f"{source}:/input:ro", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(result, "file byte counts passed\n")
+                count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                             if row.startswith("bvisor_vfs_stream_controls_total"))
+                self.assertGreaterEqual(count, 63)
+
+    def test_file_pipes(self):
+        program = Path(__file__).with_name("file_pipes.py").read_text()
+        for n, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"pairs{n}"
+                out = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "pipe pairs passed\n")
+                count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                             if row.startswith("bvisor_vfs_pipe_transfers_total"))
+                # Four pairs complete 16 copies and EOF. Each operation
+                # also performs a partial copy. The blocking call may race.
+                self.assertGreaterEqual(count, 70)
 
     def test_file_streams(self):
         program = Path(__file__).with_name("file_streams.py").read_text()
@@ -21324,10 +21624,9 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 result = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", "guest",
                                    stdin=program)
                 self.assertEqual(result, "stream controls passed\n")
-                if not PROXY:
-                    count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
-                                 if row.startswith("bvisor_vfs_stream_controls_total"))
-                    self.assertGreaterEqual(count, 120)
+                count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                             if row.startswith("bvisor_vfs_stream_controls_total"))
+                self.assertGreaterEqual(count, 120)
 
     def test_file_watch(self):
         program = Path(__file__).with_name("file_watch.py").read_text()
@@ -21336,10 +21635,9 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 final = self.dir / f"watches{n}"
                 result = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=program)
                 self.assertEqual(result, "file watches passed\n")
-                if not PROXY:
-                    count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
-                                 if row.startswith("bvisor_vfs_watch_operations_total"))
-                    self.assertGreaterEqual(count, 39)
+                count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                             if row.startswith("bvisor_vfs_watch_operations_total"))
+                self.assertGreaterEqual(count, 39)
 
     def test_application_file_io(self):
         program = Path(__file__).with_name("application_file_io.py").read_text()
@@ -21348,10 +21646,9 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 final = self.dir / f"final{n}"
                 result = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=program)
                 self.assertEqual(result, "volatile I/O passed\n")
-                if not PROXY:
-                    changes = next(int(row.split()[-1]) for row in final.read_text().splitlines()
-                                   if row.startswith("bvisor_vfs_changes_total"))
-                    self.assertGreaterEqual(changes, 16 if n == 3 else 12)
+                changes = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                               if row.startswith("bvisor_vfs_changes_total"))
+                self.assertGreaterEqual(changes, 16 if n == 3 else 12)
 
     def test_file_metadata(self):
         program = Path(__file__).with_name("file_metadata.py").read_text()
@@ -21366,10 +21663,9 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                                 "-v", f"{source}:/ro:ro", "python3", "-ISB", "-", stdin=program)
                 self.assertEqual(out, "file metadata passed\n")
                 self.assertEqual(original.st_ctime_ns, (source / "input").stat().st_ctime_ns)
-                if not PROXY:
-                    changes = next(int(row.split()[-1]) for row in final.read_text().splitlines()
-                                   if row.startswith("bvisor_vfs_changes_total"))
-                    self.assertGreaterEqual(changes, 20)
+                changes = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                               if row.startswith("bvisor_vfs_changes_total"))
+                self.assertGreaterEqual(changes, 20)
 
     def test_file_changes(self):
         program = Path(__file__).with_name("file_changes.py").read_text()
@@ -21386,16 +21682,35 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 self.assertEqual(out, "file changes passed\n")
                 masks = next(int(row.split()[-1]) for row in final.read_text().splitlines()
                              if row.startswith("bvisor_vfs_masks_total"))
-                if TRACED and not PROXY:
+                if TRACED:
                     self.assertGreaterEqual(masks, 4)
                 else:
                     self.assertEqual(masks, 0)
                 self.assertEqual((source / "input").read_text(), "original")
-                if not PROXY:
+                if PROXY:
+                    self.assertFalse((source / "output").exists())
+                else:
                     self.assertEqual((source / "output").read_bytes(), b"persist")
-                    changes = next(int(row.split()[-1]) for row in final.read_text().splitlines()
-                                   if row.startswith("bvisor_vfs_changes_total"))
-                    self.assertGreaterEqual(changes, 18)
+                changes = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                               if row.startswith("bvisor_vfs_changes_total"))
+                self.assertGreaterEqual(changes, 18)
+
+    def test_mounted_metadata(self):
+        source = self.dir / "source"
+        records = source / "records"
+        records.mkdir(parents=True)
+        name = os.fsdecode(b"data-\xff")
+        (records / name).write_bytes(b"contents")
+        (records / "link").symlink_to(name)
+        program = Path(__file__).with_name("mounted_metadata.py").read_text()
+        final = self.dir / "mounted"
+        output = self.call("--final-metrics-log", final, "do", "-v", f"{source}:/input:ro",
+                           "python3", "-ISB", "-", stdin=program)
+        self.assertEqual(output, "mounted metadata passed\n")
+        counters = {row.split("{")[0]: int(row.split()[-1]) for row in final.read_text().splitlines()
+                    if row.startswith("bvisor_vfs_")}
+        self.assertGreaterEqual(counters["bvisor_vfs_lookups_total"], 100)
+        self.assertGreaterEqual(counters["bvisor_vfs_descriptors_total"], 50)
 
     def test_application_vfs(self):
         script = Path(__file__).with_name("application_vfs.py").read_text()
@@ -21403,12 +21718,11 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
         final = self.dir / "final"
         self.assertEqual(self.call("--final-metrics-log", final, "run", "-b", self.bundle, "test"),
                          "file semantics passed\n")
-        if not PROXY:
-            counters = {row.split("{")[0]: int(row.split()[-1]) for row in final.read_text().splitlines()
-                        if row.startswith("bvisor_vfs_")}
-            self.assertGreaterEqual(counters["bvisor_vfs_lookups_total"], 40)
-            self.assertGreaterEqual(counters["bvisor_vfs_opens_total"], 40)
-            self.assertGreaterEqual(counters["bvisor_vfs_descriptors_total"], 40)
+        counters = {row.split("{")[0]: int(row.split()[-1]) for row in final.read_text().splitlines()
+                    if row.startswith("bvisor_vfs_")}
+        self.assertGreaterEqual(counters["bvisor_vfs_lookups_total"], 40)
+        self.assertGreaterEqual(counters["bvisor_vfs_descriptors_total"], 40)
+        self.assertGreaterEqual(counters["bvisor_vfs_opens_total"], 40)
 
     def test_metadata_name_boundaries(self):
         script = r"""
@@ -24338,11 +24652,11 @@ pause()
                 try:
                     before = counters()
                     resume()
-                    # Each directfs step routes pread and pwrite through
+                    # Each step routes pread and pwrite through
                     # Blood. A traced prlimit reads the old value and
                     # tracked tables also see the Unix socket close.
-                    tracked = TRACED and not PROXY
-                    positional = 0 if PROXY else 128
+                    tracked = TRACED
+                    positional = 128
                     middle = counters()
                     expected = before[0] + positional + 64 * (int(TRACED) + int(tracked))
                     self.assertEqual(middle[:2], (expected, before[1]))
@@ -24427,7 +24741,7 @@ print(os.uname().nodename)
         self.call("--final-metrics-log", path, "run", "-b", self.bundle, "test")
         count = next(int(line.split()[-1]) for line in path.read_text().splitlines()
                      if line.startswith("bvisor_mqueue_wait_decisions_total"))
-        self.assertEqual(count, 49 if TRACED and not PROXY else 0)
+        self.assertEqual(count, 49 if TRACED else 0)
 
     def test_posix_queue_wait_alias(self):
         proc = self.checkpoint_guest(r"""
@@ -24479,14 +24793,14 @@ os.write(1, b"alias waits passed\n")
 
     def test_posix_queue_notifications(self):
         program = Path(__file__).with_name("posix_notify.py").read_text()
-        mode = "enabled" if TRACED and not PROXY else "disabled"
+        mode = "enabled" if TRACED else "disabled"
         outcome = "passed" if mode == "enabled" else "unavailable"
         self.assertEqual(self.call("do", "python3", "-ISB", "-", mode, stdin=program),
                          f"Queue notifications {outcome}\n")
 
     def test_posix_queue_small_table(self):
         program = Path(__file__).with_name("posix_notify.py").read_text()
-        mode = "enabled" if TRACED and not PROXY else "disabled"
+        mode = "enabled" if TRACED else "disabled"
         outcome = "passed" if mode == "enabled" else "unavailable"
         config = self.configure("python3", "-ISB", "-c", program, mode)
         config["process"]["rlimits"] = [dict(type="RLIMIT_NOFILE", soft=512, hard=1024)]
@@ -24502,7 +24816,7 @@ assert lib.syscall(244, -1, None) == -1 and c.get_errno() == errno.EACCES
         self.save(config)
         self.call("run", "-b", self.bundle, "restricted")
 
-    @unittest.skipUnless(TRACED and not PROXY, "requires private tracked queue registrations")
+    @unittest.skipUnless(TRACED, "requires private tracked queue registrations")
     def test_posix_queue_notify_namespaces(self):
         self.configure("sleep", "30")
         self.launch()
@@ -24521,7 +24835,7 @@ assert lib.syscall(244, -1, None) == -1 and c.get_errno() == errno.EACCES
                 self.assertEqual(proc.wait(timeout=8), 0)
             self.call("exec", *run, "rearm")
 
-    @unittest.skipUnless(TRACED and not PROXY, "requires private tracked queue registrations")
+    @unittest.skipUnless(TRACED, "requires private tracked queue registrations")
     def test_posix_queue_metadata(self):
         program = Path(__file__).with_name("posix_metadata.py").read_text()
         config = self.configure("python3", "-ISB", "-c", program, "dispatch")
@@ -24530,7 +24844,7 @@ assert lib.syscall(244, -1, None) == -1 and c.get_errno() == errno.EACCES
         for mode, flags in enumerate(([], ["--fuse=false"])):
             self.assertEqual(self.call(*flags, "run", "-b", self.bundle, "meta" + str(mode)), "Queue metadata passed\n")
 
-    @unittest.skipUnless(TRACED and not PROXY, "requires private tracked queue registrations")
+    @unittest.skipUnless(TRACED, "requires private tracked queue registrations")
     def test_checkpoint_queue_metadata(self):
         self.checkpoint_guest(r"""
 import ctypes as c, struct
@@ -26145,7 +26459,7 @@ os.close(fd)
             hits = set(report.read_text().splitlines())
             self.assertIn(positions[numbers[165]], hits)
             for nr in (17, 18, 19, 295, 296, 327, 328):
-                self.assertEqual(positions[numbers[nr]] in hits, bool(flags) or not PROXY, nr)
+                self.assertIn(positions[numbers[nr]], hits, nr)
             bypass = self.dir / ("scalar-compat" if flags else "scalar-default")
             single = ordinary.replace("[bytearray(1), bytearray(2)]", "[bytearray(3)]")
             wide = single.replace("[bytearray(3)]", "[bytearray(1) for _ in range(65)]")
@@ -26779,6 +27093,77 @@ assert elapsed >= .32, elapsed
         self.assertEqual(json.loads(self.call("wait","queues"))["exitStatus"],137)
         for handle in handles:
             self.assertTrue(select.select([handle],[],[],5)[0])
+
+    def test_checkpoint_socket_transport(self):
+        helper = Path(__file__).with_name("outer_policy.py")
+        self.cmd = ["python3", "-ISB", str(helper), "tun", *self.cmd, "--network=sandbox"]
+        self.checkpoint_guest(r"""
+import socket
+barrier()
+assert socket.if_nametoindex("eth0") == 2
+for host, family in (("192.0.2.2", 2), ("2001:db8::2", 10)):
+    with socket.socket(family) as listener, socket.socket(family) as client:
+        listener.bind((host, 0))
+        listener.listen()
+        client.connect(listener.getsockname())
+        with listener.accept()[0] as peer:
+            client.sendall(b"stream")
+            assert peer.recv(6, socket.MSG_WAITALL) == b"stream"
+os.write(1, b"adapter restored\n")
+""")
+        image = self.dir / "transport"
+        self.call("checkpoint", "--image-path", image, "source")
+        self.call("delete", "-f", "source")
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", image, "back",
+                                   stdin="r"), "adapter restored\n")
+
+    def test_checkpoint_tracked_transport(self):
+        helper = Path(__file__).with_name("outer_policy.py")
+        self.cmd = ["python3", "-ISB", str(helper), "tun", *self.cmd, "--network=sandbox",
+                    "--num-network-channels=2", "--allow-connected-on-save", "--state-engine=wire",
+                    "--netlink-route", "--pause-external-networking"]
+        self.checkpoint_guest(r"""
+import select, socket, struct
+route = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
+route.bind((5106, 0))
+query = struct.pack("=IHHII", 32, 18, 0x301, 7, 0) + bytes(16)
+route.send(query)
+before = route.recv(16384, socket.MSG_PEEK)
+assert b'eth0\0' in before
+u = socket.socket(2, 2)
+u.bind(("127.0.0.1", 0))
+u.sendto(b"local", u.getsockname())
+alias = u.dup()
+ep = select.epoll()
+ep.register(alias, select.EPOLLIN)
+listener, client, idle = socket.socket(), socket.socket(), socket.socket(2, 2)
+listener.bind(("127.0.0.1", 0))
+listener.listen(1)
+client.connect(listener.getsockname())
+peer = listener.accept()[0]
+client.sendall(b"abc")
+barrier()
+assert socket.if_nametoindex("eth0") == 2
+assert route.recv(16384) == before
+assert ep.poll(0) == [(alias.fileno(), select.EPOLLIN)]
+assert alias.recvfrom(8) == (b"local", u.getsockname())
+assert not ep.poll(0)
+assert peer.recv(3, socket.MSG_WAITALL) == b"abc"
+peer.sendall(b"z")
+assert client.recv(1) == b"z"
+with socket.socket(2, 2) as rx:
+    rx.bind(("192.0.2.2", 0))
+    idle.sendto(b"adapter", rx.getsockname())
+    assert rx.recvfrom(8)[0] == b"adapter"
+os.write(1, b"queues restored\n")
+""")
+        image = self.dir / "tracked"
+        self.call("checkpoint", "--image-path", image, "source")
+        self.call("delete", "-f", "source")
+        args = ("restore", "-b", self.bundle, "--image-path", image)
+        self.call("--allow-connected-on-save=false", *args, "tracking", code=1)
+        self.call("--num-network-channels=1", *args, "topology", code=1)
+        self.assertEqual(self.call(*args, "back", stdin="r"), "queues restored\n")
 
     def test_socket_interface(self):
         helper = Path(__file__).with_name("outer_policy.py")

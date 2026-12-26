@@ -10,6 +10,7 @@ from compare import fixture
 
 
 def exercise():
+    import ctypes as c
     import errno
     import fcntl
     import json
@@ -94,6 +95,17 @@ def exercise():
     record("sequential append", os.writev, shared, [b"g", b"h"])
     record("sequential append position", os.lseek, stream, 0, os.SEEK_CUR)
     record("appended bytes", lambda: os.pread(shared, 8, 0).hex())
+    noappend = getattr(os, "RWF_NOAPPEND", 32)
+    record("override append", os.pwritev, stream, [b"AB", b"C"], 0, noappend)
+    record("override data", lambda: os.pread(shared, 12, 0).hex())
+    record("override position", os.lseek, shared, 0, os.SEEK_CUR)
+    record("override flags", lambda: fcntl.fcntl(shared, fcntl.F_GETFL) & os.O_APPEND)
+    fcntl.fcntl(stream, fcntl.F_SETFL, 0)
+    record("append once", os.pwritev, shared, [b"I", b"J"], -1, os.RWF_APPEND)
+    record("append once data", lambda: os.pread(shared, 12, 0).hex())
+    record("append once position", os.lseek, stream, 0, os.SEEK_CUR)
+    record("append once flags", lambda: fcntl.fcntl(stream, fcntl.F_GETFL) & os.O_APPEND)
+    record("append conflict", os.pwritev, stream, [b"x"], 0, noappend | os.RWF_APPEND)
     os.close(shared)
     os.close(stream)
     os.unlink("stream")
@@ -140,6 +152,30 @@ def exercise():
     record("pipe EOF", lambda: os.read(clone, 1).hex())
     os.close(clone)
     os.close(reader)
+    libc = c.CDLL(None, use_errno=True)
+
+    def tee(rd, wr, length):
+        copied = libc.tee(rd, wr, length, os.SPLICE_F_NONBLOCK)
+        if copied < 0:
+            raise OSError(c.get_errno(), "tee")
+        return copied
+
+    a, b = os.pipe2(os.O_NONBLOCK)
+    x, y = os.pipe2(os.O_NONBLOCK)
+    record("tee empty", tee, a, y, 8)
+    record("splice empty", os.splice, a, y, 8, flags=os.SPLICE_F_NONBLOCK)
+    os.write(b, b"original")
+    record("tee partial", tee, a, y, 3)
+    record("tee copy", lambda: os.read(x, 8).hex())
+    record("tee source", available, a)
+    record("splice partial", os.splice, a, y, 4, flags=os.SPLICE_F_NONBLOCK)
+    record("splice data", lambda: os.read(x, 8).hex())
+    record("splice remainder", lambda: os.read(a, 8).hex())
+    os.close(b)
+    record("tee EOF", tee, a, y, 8)
+    record("splice EOF", os.splice, a, y, 8, flags=os.SPLICE_F_NONBLOCK)
+    for slot in (a, x, y):
+        os.close(slot)
     record("read at offset", lambda: os.pread(alias, 2, 5).hex())
     record("alias offset", lambda: os.read(fd, 2).hex())
     record("independent offset", lambda: os.read(other, 1).hex())
@@ -260,10 +296,7 @@ def exercise():
     os.close(source)
     os.close(dest)
 
-    import ctypes as c
     import mmap
-
-    libc = c.CDLL(None, use_errno=True)
 
     def msync(address, length, flags):
         if libc.msync(c.c_void_p(address), c.c_size_t(length), flags):

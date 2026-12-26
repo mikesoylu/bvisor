@@ -12,25 +12,101 @@ fn checked_directory_name(mut v: ApplicationVfs, r: Request)
     let cwd = held.fd
     let initial = stat_words(cwd)?
     if initial[2] == 0 { fail std.os.Errno { code: 2 } }
+    let buffer = directory_candidate(cwd)?
+    // Absolute, in-root lookup. Reject symlinks and magic links in
+    // every component so rename races cannot validate an alias.
+    let pin = v.pin(r, buffer, CHANGE_CWD, false, 4)?
+    if pin < 0 { fail std.os.Errno { code: 18 } }
+    defer close(pin)
+    confirm_directory(cwd, initial, pin)?
+    buffer.push_byte(0)
+    buffer
+}
+
+priv fn directory_candidate(cwd: i32) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
     let buffer = std.bytes.Bytes.zeroed(4096)
     let n = provide { std.mem.Arena } {
         Linux.readlink_fd(267, -100, cstr("/proc/self/fd/$cwd")?, mut buffer.slice_mut(0, 4096), 4096)?.to_u64()
     }
     if n == 0 || n >= 4096 || buffer.byte(0) != 47 { fail std.os.Errno { code: 36 } }
     buffer.resize(n, 0)
-    // Absolute, in-root lookup. Reject symlinks and magic links in
-    // every component so rename races cannot validate an alias.
-    let pin = v.pin(r, buffer, CHANGE_CWD, false, 4)?
-    if pin < 0 { fail std.os.Errno { code: 18 } }
-    defer close(pin)
+    buffer
+}
+
+priv fn confirm_directory(cwd: i32, initial: [u64], pin: i32) needs { Linux } fails { std.os.Errno } {
     let actual = stat_words(pin)?
     if initial[0] != actual[0] || initial[1] != actual[1] || actual[2] == 0 ||
         (actual[3] & 0xf000) != 0x4000 { fail std.os.Errno { code: 18 } }
     let first = mount_key(cwd) ?? { fail std.os.Errno { code: 18 } }
     let last = mount_key(pin) ?? { fail std.os.Errno { code: 18 } }
     if first.id != last.id { fail std.os.Errno { code: 18 } }
-    buffer.push_byte(0)
-    buffer
+}
+
+// A BENEATH walk stops at "..". For a linked private directory we
+// can prove its parent without ever opening ".." from a host handle.
+// Pin a candidate from the guest root, then walk back down to the
+// original directory on the same mount. The trailing dot checks
+// search permission on the child under the selected filesystem actor.
+priv fn ApplicationVfs.parent_directory(mut v: ApplicationVfs, r: Request, base: i32)
+    -> i32 needs { Linux } fails { std.os.Errno } {
+    let initial = stat_words(base)?
+    if initial[2] == 0 || (initial[3] & 0xf000) != 0x4000 || !v.tables.private_tmpfs.contains(initial[0]) ||
+        fs_type(base)? != 0x01021994 { fail std.os.Errno { code: 18 } }
+    let path = directory_candidate(base)?
+    let split = change_leaf(path)
+    if split == 0 || split == path.len() || path.len() - split > 255 { fail std.os.Errno { code: 18 } }
+    let flags = (O_PATH | DIRECTORY | CLOEXEC).to_u64()
+    let root = v.root(r)?
+    let parent = v.lookup_file(root, path.view_range(0, split), flags, 0x16)?
+    errdefer close(parent)
+    path.push_bytes(b"/.")
+    let child = v.lookup_file(parent, path.view_range(split, path.len()), flags, 0xf)?
+    defer close(child)
+    confirm_directory(base, initial, child)?
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    v.parent_steps = v.parent_steps + 1
+    parent
+}
+
+priv fn climb_prefix(name: [u8]) -> u64 {
+    if name.len() < 2 || name[0] != 46 || name[1] != 46 || (name.len() > 2 && name[2] != 47) { return 0 }
+    let i = 2u64
+    while i < name.len() && name[i] == 47 { i = i + 1 }
+    i
+}
+
+fn ApplicationVfs.parent_lookup(mut v: ApplicationVfs, r: Request, base: i32, name: [u8], flags: u64)
+    -> i32 needs { Linux } fails { std.os.Errno } {
+    if v.tables.private_tmpfs.is_empty() { return -1 }
+    let parent = -1i32
+    defer close(parent)
+    let start = 0u64
+    for _ in 0..4 {
+        let prefix = climb_prefix(name[start..name.len()])
+        if prefix == 0 { break }
+        let next = v.parent_directory(r, if parent < 0 { base } else { parent })?
+        close(parent)
+        parent = next
+        start = start + prefix
+    }
+    if parent < 0 { return -1 }
+    if start == name.len() {
+        let result = parent
+        parent = -1
+        return result
+    }
+    // The remaining path must stay below the verified parent. No
+    // substituted absolute name is ever used for the final operation.
+    v.lookup_file(parent, name[start..name.len()], flags, 0xa)?
+}
+
+test "unscoped parent walks consume only complete leading components" {
+    assert climb_prefix(b"..") == 2
+    assert climb_prefix(b"..///file") == 5
+    assert climb_prefix(b"../..") == 3
+    assert climb_prefix(b"") == 0 && climb_prefix(b".") == 0
+    assert climb_prefix(b"...") == 0 && climb_prefix(b"..data") == 0
+    assert climb_prefix(b"/../") == 0 && climb_prefix(b"./..") == 0 && climb_prefix(b"x/..") == 0
 }
 
 // A relative path containing a climb or an absolute symlink can

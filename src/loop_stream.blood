@@ -11,6 +11,7 @@ struct PendingStream {
     fd: i32
     inode: u64
     sender: u64
+    deadline: u64
     options: Map<u64, u32>
     controls: Map<u32, std.bytes.Bytes>
 }
@@ -24,11 +25,13 @@ struct LoopStream {
     connecting: bool = false
     relay: StreamControl = StreamControl {}
     peer_cookie: u64 = 0
+    peer_fin: bool = false
     slot: u32 = 0xffffffff
     sent: u64 = 0
     received: u64 = 0
     controls: Map<u32, std.bytes.Bytes> = Map.new<u32, std.bytes.Bytes>()
     pending: Vec<PendingStream> = []
+    deferred: Vec<PendingStream> = []
 }
 
 struct LoopAccept {
@@ -47,7 +50,9 @@ struct LoopStreams {
     mapped: Map<u16, u64> = Map.new<u16, u64>()
     next: u64 = 0
     queued: u64 = 0
+    deferred: u64 = 0
     watched: u64 = 0
+    idle: u64 = 0
     readers: Vec<StreamWait> = []
     resample: bool = false
     thresholds: bool = false
@@ -68,14 +73,19 @@ fn UdpDomain.streams_enabled(d: UdpDomain) -> bool {
 
 fn LoopStreams.insert(mut t: LoopStreams, move s: LoopStream) {
     if s.ip.writer >= 0 { t.watched = t.watched + 1 }
+    if !s.ip.connected && !s.listening { t.idle = t.idle + 1 }
     t.by_cookie.insert(s.ip.cookie, t.sockets.len())
     t.sockets.push(move s)
 }
 
 fn LoopStreams.retire(mut t: LoopStreams, i: u64) needs { Linux } {
     let s = t.sockets.swap_remove(i) ?? { return }
+    if !s.ip.connected && !s.listening { t.idle = t.idle - 1 }
     let _ = t.by_cookie.remove(s.ip.cookie)
     if i < t.sockets.len() { t.by_cookie.insert(t.sockets[i].ip.cookie, i) }
+    if t.by_cookie.lookup(s.peer_cookie) is .Some(peer) && t.sockets[peer].peer_cookie == s.ip.cookie {
+        t.sockets[peer].peer_fin = true
+    }
     if s.ip.writer >= 0 {
         t.watched = t.watched - 1
         close(s.ip.writer)
@@ -83,7 +93,9 @@ fn LoopStreams.retire(mut t: LoopStreams, i: u64) needs { Linux } {
     close(s.relay.status)
     close(s.relay.pin)
     for p in s.pending { close(p.fd) }
-    t.queued = t.queued - s.pending.len()
+    for p in s.deferred { close(p.fd) }
+    t.queued = t.queued - s.pending.len() - s.deferred.len()
+    t.deferred = t.deferred - s.deferred.len()
 }
 
 // Connected sockets have no relay reference. Sweep dead generations
@@ -191,6 +203,7 @@ fn UdpDomain.stream_listen(mut d: UdpDomain, index: u64, fd: i32, backlog: u64) 
         if ip.local.port == 0 { d.stream_port(index, udp_any(ip.family), .Automatic)? }
         else if d.tcp.conflict(index, ip.local, true) { fail std.os.Errno { code: 98 } }
         if block_stream_writes(fd)? == 0 { fail std.os.Errno { code: 5 } }
+        d.tcp.idle = d.tcp.idle - 1
         d.tcp.sockets[index].listening = true
     }
     d.tcp.sockets[index].backlog = std.num.min(LOOP_STREAM_LIMIT, backlog & 0xffffffff)
@@ -215,15 +228,22 @@ fn LoopStreams.listener(t: LoopStreams, src: UdpAddress, dst: UdpAddress) -> Opt
 }
 
 fn LoopStreams.enqueue_stream(mut t: LoopStreams, listener: u64, fd: i32, sender: u64,
-    address: UdpAddress, remote: UdpAddress) needs { Linux } fails { std.os.Errno } {
-    if t.sockets[listener].pending.len() > t.sockets[listener].backlog ||
+    address: UdpAddress, remote: UdpAddress, handshake: StreamHandshake) needs { Linux } fails { std.os.Errno } {
+    let count = t.sockets[listener].pending.len() + t.sockets[listener].deferred.len()
+    if count > t.sockets[listener].backlog ||
         t.sockets.len() + t.queued >= LOOP_STREAM_LIMIT { fail std.os.Errno { code: 105 } }
-    let p = PendingStream { address, remote, fd, sender, inode: stat_words(fd)?[1],
+    let p = PendingStream { address, remote, fd, sender, inode: stat_words(fd)?[1], deadline: handshake.deadline,
         options: t.sockets[listener].ip.options.clone(), controls: t.sockets[listener].controls.clone() }
-    if t.sockets[listener].pending.is_empty() {
-        if Linux.send(t.sockets[listener].ip.writer, [1u8], 0x4040)? != 1 { fail std.os.Errno { code: 5 } }
+    // TCP_DEFER_ACCEPT belongs to the listener, not the accepted socket.
+    let _ = p.options.remove((6u64 << 32) | 9)
+    if handshake.segment != 0 { p.options.insert((6u64 << 32) | 2, handshake.segment) }
+    if handshake.deadline != 0 {
+        t.sockets[listener].deferred.push(move p)
+        t.deferred = t.deferred + 1
+    } else {
+        t.sockets[listener].signal_accept()?
+        t.sockets[listener].pending.push(move p)
     }
-    t.sockets[listener].pending.push(move p)
     t.queued = t.queued + 1
     t.opens = t.opens + 1
 }
@@ -242,7 +262,7 @@ priv fn LoopStreams.check_tuple(t: LoopStreams, src: UdpAddress, dst: UdpAddress
 }
 
 fn UdpDomain.stream_address(mut d: UdpDomain, index: u64, fd: i32, r: Request)
-    needs { Linux } fails { std.os.Errno } {
+    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     let n = r.c & 0xffffffff
     if n < 2 || n > 128 { fail std.os.Errno { code: 22 } }
     let raw = r.input(r.b, n)?
@@ -285,12 +305,21 @@ fn UdpDomain.stream_address(mut d: UdpDomain, index: u64, fd: i32, r: Request)
     if d.tcp.sockets[index].controls.contains(7) || d.tcp.sockets[listener].controls.contains(8) {
         stream_window(fd, d.tcp.sockets[index].ip.sndbuf, d.tcp.sockets[listener].ip.rcvbuf)?
     }
-    d.tcp.enqueue_stream(listener, writer, sender, dst, src)?
+    // Agree on the smaller explicit MSS before either side can use
+    // the stream. An unset value is distinct from an explicit 536.
+    let key = (6u64 << 32) | 2
+    let mss = std.num.min(d.tcp.sockets[index].ip.options.lookup(key) ?? 32768u32,
+        d.tcp.sockets[listener].ip.options.lookup(key) ?? 32768u32)
+    let handshake = d.tcp.sockets[listener].handshake()
+    if mss < 32768 { handshake.segment = mss }
+    d.tcp.enqueue_stream(listener, writer, sender, dst, src, handshake)?
+    if mss < 32768 { d.tcp.sockets[index].ip.options.insert(key, mss) }
     d.tcp.watched = d.tcp.watched - 1
     d.tcp.sockets[index].peer_cookie = peer_cookie
     d.tcp.sockets[index].slot = (r.a & 0xffffffff).to_u32()
     d.tcp.sockets[index].ip.writer = -1
     d.tcp.sockets[index].ip.peer = dst
+    d.tcp.idle = d.tcp.idle - 1
     d.tcp.sockets[index].ip.connected = true
     d.tcp.sockets[index].ip.error = 0
     d.tcp.sockets[index].connecting = nonblock

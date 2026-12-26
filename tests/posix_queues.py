@@ -1,6 +1,7 @@
 """POSIX message queue waits and aliases inside a disposable guest."""
 import ctypes as c
 import errno
+import fcntl
 import os
 import resource
 import signal
@@ -50,6 +51,38 @@ def delayed(op):
         op()
         os._exit(0)
     return pid
+
+
+# mq_open takes a single raw name. An empty name is absent, while
+# separators are forbidden. TRUNC has no effect on an existing message.
+for op in (240, 241):
+    expect(errno.ENOENT, lib.syscall, op, b"", os.O_RDONLY, 0, None)
+    expect(errno.EACCES, lib.syscall, op, b"a/b", os.O_RDONLY, 0, None)
+flags = os.O_RDWR | os.O_NONBLOCK | os.O_APPEND | os.O_NOFOLLOW
+first = lib.mq_open(name, create | os.O_NONBLOCK, 0o600, Attr(0, 1, 128))
+assert first >= 0 and lib.mq_send(first, b"keep", 4, 99) == 0
+again = lib.mq_open(name, flags | os.O_TRUNC)
+assert again >= 0 and lib.mq_unlink(name) == 0
+assert lib.mq_receive(again, buf, 128, c.byref(priority)) == 4
+assert buf.raw[:4] == b"keep" and priority.value == 99
+os.close(first)
+os.close(again)
+
+# mq_open always sets the slot's close-on-exec bit. Passing O_CLOEXEC
+# explicitly also leaves that flag in the shared open description.
+qfd = lib.mq_open(name, create | os.O_CLOEXEC, 0o600, Attr(0, 1, 128))
+assert qfd >= 0 and lib.mq_unlink(name) == 0
+qalias = lib.syscall(32, qfd)
+assert qalias >= 0
+assert fcntl.fcntl(qfd, fcntl.F_GETFD) == 1
+assert fcntl.fcntl(qalias, fcntl.F_GETFD) == 0
+assert fcntl.fcntl(qfd, fcntl.F_SETFD, 0) == 0
+assert fcntl.fcntl(qfd, fcntl.F_GETFD) == 0
+assert fcntl.fcntl(qalias, fcntl.F_SETFD, 1) == 0
+assert fcntl.fcntl(qalias, fcntl.F_GETFD) == 1
+assert fcntl.fcntl(qfd, fcntl.F_GETFL) == os.O_CLOEXEC | os.O_RDWR
+os.close(qalias)
+os.close(qfd)
 
 
 def send(value):

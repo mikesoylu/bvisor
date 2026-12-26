@@ -1,4 +1,4 @@
-"""Finite, read-only TCP polls with low water marks use the original timeout."""
+"""Finite TCP polls with low water marks use the original timeout."""
 import errno
 import select
 import socket
@@ -16,6 +16,26 @@ def writer_at(sock, payload, delay=0.015):
 
 
 for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+    with socket.socket(family) as idle, socket.socket(family, 2) as udp, select.epoll() as events:
+        with idle.dup() as alias:
+            events.register(udp, select.EPOLLIN)
+            events.register(alias, select.EPOLLIN)
+            # HUP is visible even when the caller requested only input.
+            assert events.poll(0) == [(alias.fileno(), select.EPOLLHUP)]
+            assert select.select([idle, udp], [idle], [], 0) == ([idle], [idle], [])
+            idle.bind((host, 0))
+            assert events.poll(0) == [(alias.fileno(), select.EPOLLHUP)]
+            idle.listen(1)
+            assert not events.poll(0)
+            with socket.socket(family, 2) as other:
+                other.bind((host, 0))
+                udp.connect(other.getsockname())
+                other.close()
+                udp.send(b"closed")
+                assert events.poll(1) == [(udp.fileno(), select.EPOLLERR)]
+                assert udp.getsockopt(1, socket.SO_ERROR) == errno.ECONNREFUSED
+                assert not events.poll(0)
+
     with socket.socket(family) as listener, socket.socket(family) as c:
         listener.bind((host, 0))
         listener.listen(4)
@@ -49,6 +69,50 @@ for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
                 assert len(probe(1000)) == 1
                 task.join()
                 assert server.recv(8) == b'abcd'
+            # Sample passive TCP, connected TCP and UDP in one wait.
+            # A below-threshold stream must not mask another endpoint.
+            with socket.socket(family, 2) as udp, socket.socket(family, 2) as sender:
+                udp.bind((host, 0))
+                sender.connect(udp.getsockname())
+                ep.register(udp, select.EPOLLIN)
+                ep.register(listener, select.EPOLLIN)
+                poller.register(udp, select.POLLIN)
+                poller.register(listener, select.POLLIN)
+                c.sendall(b'a')
+                assert not ep.poll(0)
+                assert not poller.poll(0)
+                assert not select.select([server, udp, listener], [], [], 0)[0]
+                task = writer_at(sender, b'first')
+                assert ep.poll(1) == [(udp.fileno(), select.EPOLLIN)]
+                task.join()
+                assert poller.poll(0) == [(udp.fileno(), select.POLLIN)]
+                assert select.select([server, udp, listener], [], [], 0)[0] == [udp]
+                assert udp.recv(16) == b'first'
+                task = writer_at(c, b'bcd')
+                assert ep.poll(1) == [(alias.fileno(), select.EPOLLIN)]
+                task.join()
+                assert server.recv(8) == b'abcd'
+                ep.unregister(udp)
+                ep.unregister(listener)
+                poller.unregister(udp)
+                poller.unregister(listener)
+            # A short receive queue does not hide write capacity or
+            # produce the out-of-band write flag of the backing pair.
+            rw = select.poll()
+            rw.register(server, select.POLLIN | select.POLLOUT | select.POLLWRBAND)
+            ep.modify(alias, select.EPOLLIN | select.EPOLLOUT)
+            c.sendall(b'x')
+            assert rw.poll(0) == [(server.fileno(), select.POLLOUT)]
+            assert ep.poll(0) == [(alias.fileno(), select.EPOLLOUT)]
+            assert select.select([server], [server], [server], 0) == ([], [server], [])
+            assert select.select([server], [c], [server], 0) == ([], [c], [])
+            c.sendall(b'yz0')
+            assert poller.poll(1000) == [(server.fileno(), select.POLLIN)]
+            assert rw.poll(0) == [(server.fileno(), select.POLLIN | select.POLLOUT)]
+            assert ep.poll(0) == [(alias.fileno(), select.EPOLLIN | select.EPOLLOUT)]
+            assert select.select([server, c], [server], [c], 0) == ([server], [server], [])
+            assert server.recv(8) == b'xyz0'
+            ep.modify(alias, select.EPOLLIN)
             # A concurrent option change through an alias must wake
             # an existing waiter without sending a second packet.
             c.sendall(b'z')

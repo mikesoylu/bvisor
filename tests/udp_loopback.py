@@ -85,6 +85,12 @@ for family, host in ((2, "127.0.0.1"), (10, "::1")):
         n, extra, flags, peer = server.recvmsg_into(buffers)
         assert (n, extra, flags, peer) == (len(vectors), [], 0, src)
         assert b"".join(buffers) == b"".join(vectors)
+        # Keep all UIO_MAXIOV slots available to the caller even when
+        # the destination also needs copying. Empty parts add no data.
+        for parts in (vectors, vectors[:-1], [b"", b"peer", b"", b"01"]):
+            expected = b"".join(parts)
+            assert client.sendmsg(parts, [], 0, dst) == len(expected)
+            assert server.recvfrom(2048) == (expected, src)
         rejected(lambda: client.sendmsg(vectors + [b"x"]), errno.EMSGSIZE)
         rejected(lambda: client.sendmsg([bytes(60000), bytes(6000)]), errno.EMSGSIZE)
         assert not event.poll(0)
@@ -238,6 +244,18 @@ with udp(2) as receiver, udp(2) as sender, mmap.mmap(-1, 8192) as area:
     assert native.read(receiver.fileno(), ctypes.c_void_p(target), len(payload)) == len(payload)
     assert area[123:123+len(payload)] == payload
     assert not select.select([receiver], [], [], 0)[0]
+    # A partial named send must neither deliver a prefix nor replace
+    # an earlier name error with the later payload fault.
+    second = ctypes.c_void_p(target - 123 + 4096)
+    assert native.mprotect(second, 4096, 0) == 0
+    address = struct.pack("H", 2) + struct.pack("!H4s8x", receiver.getsockname()[1], socket.inet_aton("127.0.0.1"))
+    for length, error in ((16, errno.EFAULT), (3, errno.EINVAL)):
+        assert native.sendto(sender.fileno(), ctypes.c_void_p(target), len(payload), 0, address, length) == -1
+        assert ctypes.get_errno() == error
+    assert not select.select([receiver], [], [], 0)[0]
+    assert native.mprotect(second, 4096, mmap.PROT_READ | mmap.PROT_WRITE) == 0
+    assert native.sendto(sender.fileno(), ctypes.c_void_p(target), len(payload), 0, address, 16) == len(payload)
+    assert receiver.recv(len(payload)) == payload
 
 # A blocked reader's buffer can belong to a different address space.
 # Exchange empty, single-page and large records across aliases in both

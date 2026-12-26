@@ -1,0 +1,170 @@
+namespace bvisor
+
+// Only bounded pipe pairs can complete here. Splice's two offset
+// pointers must be null. Larger copies and file offsets stay in the
+// calling task, after virtual socket dispatch and the flag checks.
+const PIPE_TRANSFER: u32 = 65536
+const PIPE_RETRY: u32 = 0xffffffff
+
+fn pipe_transfer_filter(mut b: std.bytes.Bytes, worker: bool) {
+    for nr in [275u32, 276] {
+        let splice = nr == 275
+        let count = if splice { 48u32 } else { 32u32 }
+        let op = std.bytes.Bytes.new()
+        insn(mut op, 0x20, 0, 0, count + 8)
+        insn(mut op, 0x45, 0, 1, if splice { ~7u32 } else { ~2u32 })
+        ret(mut op, EPERM)
+        if worker {
+            if splice {
+                for at in [24u32, 28, 40, 44] {
+                    insn(mut op, 0x20, 0, 0, at)
+                    insn(mut op, 0x15, 1, 0, 0)
+                    ret(mut op, ALLOW)
+                }
+            }
+            insn(mut op, 0x20, 0, 0, count + 4)
+            insn(mut op, 0x15, 0, 4, 0)
+            insn(mut op, 0x20, 0, 0, count)
+            insn(mut op, 0x15, 2, 0, 0)
+            insn(mut op, 0x25, 1, 0, PIPE_TRANSFER)
+            ret(mut op, NOTIFY)
+        }
+        ret(mut op, ALLOW)
+        guarded(mut b, nr, op)
+    }
+}
+
+priv fn anonymous_endpoint(fd: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    (stat_words(fd)?[3] & 0xf000) == 0x1000 && fs_type(fd)? == 0x50495045
+}
+
+// Borrow only for this transfer. A retained endpoint can delay
+// EOF or suppress SIGPIPE in a process on the other side.
+priv fn pipe_pair_transfer(mut v: ApplicationVfs, tasks: Vec<Task>, r: Request)
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    let splice = r.nr == 275
+    let length = if splice { r.e } else { r.c }
+    let flags = if splice { r.flags6 } else { (r.d & 0xffffffff).to_u32() }
+    if (flags & (if splice { ~7u32 } else { ~2u32 })) != 0 { fail std.os.Errno { code: 1 } }
+    if length == 0 || length > PIPE_TRANSFER.to_u64() || (splice && (r.b != 0 || r.d != 0)) { return .None }
+    let target = r
+    target.a = if splice { r.c } else { r.b }
+    let input = application_file(tasks, r) ?? { return .None }
+    defer close(input)
+    if !(anonymous_endpoint(input) ?? false) { return .None }
+    let output = application_file(tasks, target) ?? { return .None }
+    defer close(output)
+    if !(anonymous_endpoint(output) ?? false) || !v.file_actor(r)? { return .None }
+    let packet = std.bytes.Bytes.with_capacity(12)
+    packet.push_u32_le(r.nr)
+    packet.push_u32_le(length.to_u32())
+    packet.push_u32_le(flags)
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let reply = file_pins_reply(v.worker, [input, output], packet, 4, true)?
+    let result = std.bytes.load_u32_le(reply, 4)
+    if result == PIPE_RETRY { return .None }
+    if result.to_u64() > length { fail std.os.Errno { code: 5 } }
+    .Some(result.to_u64())
+}
+
+fn application_pipe_transfer(mut v: ApplicationVfs, tasks: Vec<Task>, r: Request) -> bool needs { Linux } {
+    let count = try { pipe_pair_transfer(mut v, tasks, r)? } catch {
+        std.os.Errno { code } => { r.respond(0, code.to_u32()); return true },
+    }
+    let .Some(n) = count else { return false }
+    v.pipe_transfers = v.pipe_transfers + 1
+    r.respond(n, 0)
+    true
+}
+
+fn worker_pipe_transfer(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    if data.len() != 12 || pins.len() != 2 || pins[0] != 2 || pins[1] != 3 { fail std.os.Errno { code: 22 } }
+    let op = std.bytes.load_u32_le(data, 0)
+    let length = std.bytes.load_u32_le(data, 4)
+    let flags = std.bytes.load_u32_le(data, 8)
+    if length == 0 || length > PIPE_TRANSFER || (op != 275 && op != 276) ||
+        (flags & (if op == 275 { ~7u32 } else { ~2u32 })) != 0 { fail std.os.Errno { code: 22 } }
+    let st = stat_words(2)?
+    if (st[3] & 0xf000) != 0x1000 || fs_type(2)? != 0x50495045 { fail std.os.Errno { code: 13 } }
+    let _ = Linux.stat_pin(5, 3, mut st)?
+    if (st[3] & 0xf000) != 0x1000 || fs_type(3)? != 0x50495045 { fail std.os.Errno { code: 13 } }
+    // A complete reply distinguishes a no-progress retry from a
+    // channel failure. Never retry when the result might be lost.
+    let reply = std.bytes.Bytes.zeroed(8)
+    let n = try {
+        if op == 275 { Linux.splice(2, 0, 3, 0, length.to_u64(), flags | 2)?.to_u32() }
+        else { Linux.tee(2, 3, length.to_u64(), 2)?.to_u32() }
+    } catch {
+        std.os.Errno { code: 32 } => PIPE_RETRY,
+        std.os.Errno { code: 11 } if (flags & 2) == 0 => PIPE_RETRY,
+        _ => ?,
+    }
+    reply.put_u32_le(4, n)
+    reply
+}
+
+fn worker_pipe_filter(mut b: std.bytes.Bytes) {
+    for nr in [275u32, 276] {
+        let op = std.bytes.Bytes.new()
+        let count = if nr == 275 { 48u32 } else { 32u32 }
+        require_scalar(mut op, 16, 2)
+        require_scalar(mut op, if nr == 275 { 32u32 } else { 24u32 }, 3)
+        if nr == 275 {
+            for at in [24u32, 28, 40, 44] { require_scalar(mut op, at, 0) }
+        }
+        require_scalar(mut op, count + 4, 0)
+        insn(mut op, 0x20, 0, 0, count)
+        rule(mut op, 0, EPERM)
+        insn(mut op, 0x25, 0, 1, PIPE_TRANSFER)
+        ret(mut op, EPERM)
+        insn(mut op, 0x20, 0, 0, count + 8)
+        rule(mut op, 2, ALLOW)
+        if nr == 275 { for flag in [3u32, 6, 7] { rule(mut op, flag, ALLOW) } }
+        ret(mut op, EPERM)
+        guarded(mut b, nr, op)
+    }
+}
+
+test "pipe transfer policy preserves offsets and limits the worker to nonblocking pinned pairs" {
+    let application = workload_filter(FilterConfig { file_worker: true })
+    for role in [Worker.FileChanges, Worker.DockerFileSetup, Worker.DockerFileAccess] {
+        let policy = worker_policy(role)
+        for nr in [275u32, 276] {
+            let count = if nr == 275 { 48u64 } else { 32u64 }
+            let target = if nr == 275 { 32u64 } else { 24u64 }
+            let data = std.bytes.Bytes.zeroed(64)
+            data.put_u32_le(4, 0xc000003e)
+            data.put_u32_le(0, nr)
+            data.put_u32_le(16, 2)
+            data.put_u32_le(target, 3)
+            for size in [0u64, 1, 65536, 65537, 0x100000001] {
+                data.put_u64_le(count, size)
+                let bounded = size > 0 && size <= PIPE_TRANSFER.to_u64()
+                for flag in [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 0xffffffff] {
+                    data.put_u32_le(count + 8, flag)
+                    let allowed = if nr == 275 { flag <= 7 } else { flag == 0 || flag == 2 }
+                    assert evaluate(application, data)? == (if !allowed { EPERM } else if bounded { NOTIFY } else { ALLOW })
+                    assert (evaluate(policy, data)? == ALLOW) == (bounded && allowed && (flag & 2) != 0)
+                }
+            }
+            data.put_u64_le(count, 1)
+            data.put_u32_le(count + 8, 2)
+            for at in [16u64, target] {
+                let saved = std.bytes.load_u32_le(data, at)
+                for bad in [0u32, 1, 4, 12] {
+                    data.put_u32_le(at, bad)
+                    assert evaluate(policy, data)? == EPERM
+                }
+                data.put_u32_le(at, saved)
+            }
+            if nr == 275 {
+                for at in [24u64, 28, 40, 44] {
+                    data.put_u32_le(at, 1)
+                    assert evaluate(policy, data)? == EPERM
+                    assert evaluate(application, data)? == ALLOW
+                    data.put_u32_le(at, 0)
+                }
+            }
+        }
+    }
+}

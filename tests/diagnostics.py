@@ -231,10 +231,22 @@ for family, ip in ((s.AF_INET, '127.0.0.1'), (s.AF_INET6, '::1')):
                 a, b = client.getsockname()[1], peer.getsockname()[1]
                 assert {(a, b), (b, a)} <= ports
                 connected, = dump(packet(inet(family, 6, 2, b, 2)))
+                assert struct.unpack_from('=I', connected, 56)[0] == 4
                 stats = attrs(connected[72:])
                 assert stats[2][0] == 1 and struct.unpack_from('=Q', stats[2], 128)[0] >= 4
                 assert 7 not in stats and 4 not in stats
-                assert peer.recv(4) == b'data'
+                assert peer.recv(2) == b'da'
+                remaining, = dump(packet(inet(family, 6, 2, b)))
+                assert struct.unpack_from('=I', remaining, 56)[0] == 2
+                assert peer.recv(2) == b'ta'
+                client.shutdown(s.SHUT_WR)
+                assert peer.recv(1) == b''
+                peer.sendall(b'!')
+                assert client.recv(1) == b'!'
+                for port_number, state in ((a, 5), (b, 8)):
+                    row, = dump(packet(inet(family, 6, 1 << state, port_number, 2)))
+                    assert row[1] == attrs(row[72:])[2][0] == state
+                    assert not dump(packet(inet(family, 6, 2, port_number)))
 
 name = b'\0queue\0\xff\0'
 with s.socket(1) as srv, s.socket(1) as client:

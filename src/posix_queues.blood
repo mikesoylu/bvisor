@@ -35,7 +35,6 @@ struct QueueReply {
     value: u64 = 0
     error: u32 = 0
     changed: bool = false
-    delivery: MqDelivery = MqDelivery {}
 }
 
 priv fn mq_deadline(stamp: [u8]) -> u64 fails { std.os.Errno } {
@@ -45,7 +44,8 @@ priv fn mq_deadline(stamp: [u8]) -> u64 fails { std.os.Errno } {
     std.num.min(RING_MAX_NS, std.num.min(sec, 9223372037) * 1000000000 + ns)
 }
 
-priv fn mq_attributes(r: Request, fd: i32) needs { Linux } fails { std.os.Errno } {
+priv fn mq_attributes(r: Request) needs { Linux } fails { std.os.Errno } {
+    // Linux validates the requested flags before looking up the queue.
     let ptr = 0u64
     if r.b != 0 {
         let requested = r.input(r.b, 64)?
@@ -56,6 +56,9 @@ priv fn mq_attributes(r: Request, fd: i32) needs { Linux } fails { std.os.Errno 
         ptr = copy_in(settings)?
     }
     defer { if ptr != 0 { Linux.free(ptr) } }
+    let fd = r.held_file()?
+    defer close(fd)
+    if fs_type(fd)? != MQUEUE_FS { fail std.os.Errno { code: 9 } }
     let old: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
     if !r.valid() { return }
     let _ = Linux.mq_info(245, fd.to_i64(), ptr.to_i64(), mut old)?
@@ -79,15 +82,12 @@ priv fn mq_copy(r: Request, data: [u8], priority: u32) -> QueueReply needs { Lin
 // An expired absolute deadline makes each attempt nonblocking even if
 // an alias changes O_NONBLOCK after the request starts. The real deadline
 // lives in the event loop. Never change the shared file status flags.
-priv fn mq_attempt(q: PosixQueues, op: PosixQueueOp) -> QueueReply needs { Linux } fails { std.os.Errno } {
+priv fn mq_attempt(op: PosixQueueOp) -> QueueReply needs { Linux } fails { std.os.Errno } {
     let r = op.request
     if !r.valid() { return QueueReply {} }
     if r.nr == 242 {
-        // Refilling a full queue from an already blocked writer is a
-        // direct handoff. It never exposes an empty queue to readers.
-        let delivery = if op.queued || q.notices.is_empty() { MqDelivery {} } else { queue_delivery(q, op)? }
         let _ = Linux.mq_post(242, op.fd.to_i64(), op.payload, r.c, r.d & 0xffffffff, [0, 0])?
-        return QueueReply { changed: true, delivery }
+        return QueueReply { changed: true }
     }
     let priority = [0u32]
     let data = std.bytes.Bytes.zeroed(op.size)
@@ -100,8 +100,8 @@ priv fn mq_expired(deadline: u64) -> bool needs { Linux } {
     deadline != MQ_FOREVER && deadline <= (ring_clock_now(0) ?? MQ_FOREVER)
 }
 
-priv fn mq_complete(q: PosixQueues, op: PosixQueueOp) -> Option<QueueReply> needs { Linux } {
-    try { .Some(mq_attempt(q, op)?) } catch {
+priv fn mq_complete(op: PosixQueueOp) -> Option<QueueReply> needs { Linux } {
+    try { .Some(mq_attempt(op)?) } catch {
         std.os.Errno { code } if code == 110 || (code == 11 && op.queued) => {
             // A late F_SETFL on an alias must not make an already
             // blocked operation fail when another waiter wins a race.
@@ -140,9 +140,8 @@ priv fn mq_handoff(mut q: PosixQueues, op: PosixQueueOp) -> bool needs { Linux }
             op.request.respond(0, 0)
             return true
         }
-        let .Some(reply) = mq_complete(q, other) else { return false }
+        let .Some(reply) = mq_complete(other) else { return false }
         r.respond(reply.value, reply.error)
-        q.deliver(reply.delivery)
         mq_forget(mut q, i)
         if reply.changed { return true }
     }
@@ -181,17 +180,20 @@ priv fn PosixQueues.reclaim(mut q: PosixQueues) needs { Linux } {
     }
 }
 
-fn posix_queue_call(mut q: PosixQueues, r: Request) needs { Linux } fails { std.os.Errno } {
+fn posix_queue_call(mut q: PosixQueues, r: Request, mut tracer: CloneTracer, fixed: Option<u32>)
+    needs { Linux } fails { std.os.Errno } {
+    if r.nr == 245 { mq_attributes(r)?; return }
     let sending = r.nr == 242
     if sending && (r.d & 0xffffffff) >= 32768 { fail std.os.Errno { code: 22 } }
-    let deadline = if r.nr != 245 && r.e != 0 { mq_deadline(r.input(r.e, 16)?)? } else { MQ_FOREVER }
+    let deadline = if r.e != 0 { mq_deadline(r.input(r.e, 16)?)? } else { MQ_FOREVER }
     let fd = r.held_file()?
     let parked = false
     defer { if !parked { close(fd) } }
     if fs_type(fd)? != MQUEUE_FS { fail std.os.Errno { code: 9 } }
-    if r.nr == 245 { mq_attributes(r, fd)?; return }
     let access = Linux.fcntl(fd, 3, 0)? & 3
-    if (sending && access == 0) || (!sending && access == 1) { fail std.os.Errno { code: 9 } }
+    // Linux can create a queue with access mode 3. It has metadata
+    // rights only, so neither a direct handoff nor a wait is possible.
+    if access == 3 || (sending && access == 0) || (!sending && access == 1) { fail std.os.Errno { code: 9 } }
     let attr: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
     let _ = Linux.mq_info(245, fd.to_i64(), 0, mut attr)?
     let size = attr[2]
@@ -208,10 +210,16 @@ fn posix_queue_call(mut q: PosixQueues, r: Request) needs { Linux } fails { std.
     }
     if sending && attr[3] == 0 && !q.waiting.is_empty() && mq_handoff(mut q, op) { return }
     if !mq_park(mut q, mut op, attr)? {
-        if mq_complete(q, op) is .Some(reply) {
+        // All producers and consumers of a registered private queue run
+        // through this event loop. Only a fresh post to an empty queue
+        // can consume a registration. Refills and handoffs never do.
+        let delivery = if sending && attr[3] == 0 && !q.notices.is_empty() {
+            queue_delivery(q, op, mut tracer, fixed)?
+        } else { MqDelivery {} }
+        if mq_complete(op) is .Some(reply) {
             if !sending && reply.changed && !q.waiting.is_empty() { let _ = mq_handoff(mut q, op) }
             r.respond(reply.value, reply.error)
-            q.deliver(reply.delivery)
+            if reply.changed { q.deliver(delivery) }
             return
         }
     }
@@ -260,9 +268,8 @@ fn service_posix_queues(mut q: PosixQueues, fds: Vec<u64>, base: u64) needs { Li
         if !wake && sweep && op.request.ipc_interrupted() { mq_forget(mut q, i); continue }
         if op.deadline != MQ_FOREVER && now == 0 { now = ring_clock_now(0) ?? MQ_FOREVER }
         if wake {
-            if mq_complete(q, op) is .Some(reply) {
+            if mq_complete(op) is .Some(reply) {
                 op.request.respond(reply.value, reply.error)
-                q.deliver(reply.delivery)
                 mq_forget(mut q, i)
                 continue
             }

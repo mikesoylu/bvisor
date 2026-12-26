@@ -1,0 +1,103 @@
+namespace bvisor
+
+// A passive opener can hold the peer out of the accept queue until
+// the first payload, FIN or handshake deadline. No data are copied.
+// Deferred and ready handshakes share the same backlog and FD budget.
+@derive(Copy)
+struct StreamHandshake {
+    deadline: u64 = 0
+    segment: u32 = 0
+}
+
+fn LoopStream.handshake(s: LoopStream) -> StreamHandshake needs { std.sys.Clock } {
+    let seconds = s.option(9)
+    if seconds == 0 { return StreamHandshake {} }
+    StreamHandshake { deadline: std.sys.Clock.now() + seconds.to_u64() * 1000000000 }
+}
+
+fn LoopStream.signal_accept(s: LoopStream) needs { Linux } fails { std.os.Errno } {
+    if !s.pending.is_empty() { return }
+    if Linux.send(s.ip.writer, [1u8], 0x4040)? != 1 { fail std.os.Errno { code: 5 } }
+}
+
+fn LoopStreams.watch_deferred(t: LoopStreams, mut fds: Vec<u64>, timeout: i32) -> i32 needs { std.sys.Clock } {
+    if t.deferred == 0 { return timeout }
+    let now = std.sys.Clock.now()
+    let limit = timeout
+    for s in t.sockets {
+        for p in s.deferred {
+            fds.push(p.fd.to_u64() | (0x2003u64 << 32))
+            limit = deadline_ms(p.deadline, now, limit)
+        }
+    }
+    limit
+}
+
+// Keep the snapshot order intact while promoting a later connection
+// before a silent one. Never consume the first byte or an urgent mark.
+fn LoopStreams.service_deferred(mut t: LoopStreams, fds: Vec<u64>, first: u64)
+    needs { Linux, std.sys.Clock } {
+    if t.deferred == 0 { return }
+    let now = std.sys.Clock.now()
+    let i = first
+    for s in mut t.sockets {
+        let index = 0u64
+        while index < s.deferred.len() {
+            let active = ready(fds[i]) || s.deferred[index].deadline <= now
+            i = i + 1
+            if !active { index = index + 1; continue }
+            let p = s.deferred.remove(index) ?? { return }
+            t.deferred = t.deferred - 1
+            try { s.signal_accept()? } catch {
+                std.os.Errno { .. } => {
+                    close(p.fd)
+                    t.queued = t.queued - 1
+                    continue
+                },
+            }
+            s.pending.push(move p)
+        }
+    }
+}
+
+test "TCP deferred accept wakes only eligible clients and shares the backlog" {
+    provide { Linux, std.sys.Clock.Fixed } {
+        let t = LoopStreams { enabled: true }
+        let addr = UdpAddress { low: UDP_MAPPED | 0x7f000001, port: 3131 }
+        let server: [i32; 2] = [-1, -1]
+        let _ = Linux.pair(1, 0x801 | CLOEXEC, 0, mut server)?
+        defer close(server[0])
+        let ip = UdpEndpoint { cookie: 15, writer: server[1], family: 2, uid: 0, inode: 11, local: addr }
+        let s = LoopStream { ip, listening: true, backlog: 2 }
+        assert s.handshake().deadline == 0
+        s.ip.options.insert((6u64 << 32) | 9, 3)
+        let handshake = s.handshake()
+        t.insert(move s)
+        let clients = Vec.new<i32>()
+        defer close_all(clients)
+        for i in 0..3 {
+            let pair: [i32; 2] = [-1, -1]
+            let _ = Linux.pair(1, 0x801 | CLOEXEC, 0, mut pair)?
+            clients.push(pair[0])
+            t.enqueue_stream(0, pair[1], i + 20, addr, addr, handshake)?
+        }
+        assert t.queued == 3 && t.deferred == 3 && t.sockets[0].pending.is_empty()
+        assert (try t.enqueue_stream(0, -1, 27, addr, addr, StreamHandshake {})).is_err()
+        let poll: Vec<u64> = [0]
+        assert t.watch_deferred(mut poll, -1) == 3000 && poll.len() == 4
+        assert !readable(server[0], 0)
+        poll[2] = poll[2] | (1u64 << 48)
+        t.service_deferred(poll, 1)
+        assert t.queued == 3 && t.deferred == 2 && t.sockets[0].pending.len() == 1
+        assert t.sockets[0].pending[0].sender == 21 && readable(server[0], 0)
+        assert !t.sockets[0].pending[0].options.contains((6u64 << 32) | 9)
+        t.sockets[0].deferred[0].deadline = std.sys.Clock.now()
+        poll.clear()
+        assert t.watch_deferred(mut poll, 10) == 0 && poll.len() == 2
+        t.service_deferred(poll, 0)
+        assert t.deferred == 1 && t.sockets[0].pending.len() == 2
+        assert t.sockets[0].pending[1].sender == 20
+        t.retire(0)
+        assert t.deferred == 0 && t.queued == 0 && t.watched == 0
+    }
+}

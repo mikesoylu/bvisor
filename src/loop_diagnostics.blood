@@ -5,17 +5,40 @@ priv fn LoopStreams.live(t: LoopStreams) -> Set<u64> needs { Linux } fails { std
     local_socket_inodes()?
 }
 
+// The private socket cookie identifies this generation across aliases.
+// Do not interpret a local SHUT_RD or a pending accept as a peer FIN.
+priv fn LoopStreams.received_fin(t: LoopStreams, s: LoopStream, live: Set<u64>) -> bool {
+    if s.peer_fin { return true }
+    if !s.ip.connected || s.peer_cookie == 0 { return false }
+    let peer = t.by_cookie.lookup(s.peer_cookie) ?? { return false }
+    let remote = t.sockets[peer]
+    remote.peer_cookie == s.ip.cookie && ((remote.ip.closed & 2) != 0 || !live.contains(remote.ip.inode))
+}
+
+fn LoopStreams.observe_fin(mut t: LoopStreams, i: u64, fd: i32) needs { Linux } fails { std.os.Errno } {
+    if !t.sockets[i].ip.connected || t.sockets[i].peer_fin { return }
+    // RDHUP on our pinned queue is enough unless a local read shutdown
+    // already sets it. Only that case needs a live peer lookup.
+    let received = if (t.sockets[i].ip.closed & 1) == 0 {
+        let row = [fd.to_u64() | (0x2000u64 << 32)]
+        let _ = Linux.poll(mut row, 1, 0)?
+        ((row[0] >> 48) & 0x2000) != 0
+    } else { t.received_fin(t.sockets[i], t.live()?) }
+    if received { t.sockets[i].peer_fin = true }
+}
+
 fn LoopStreams.diagnostics(t: LoopStreams, q: DiagnosticQuery) -> DiagnosticTable
     needs { Linux } fails { std.os.Errno } {
     let table = DiagnosticTable {}
-    let live = t.live()?
+    let snap = t.snapshot()?
     for s in t.sockets {
         if s.ip.family != q.family.to_u32() || (!s.listening && !s.ip.connected) { continue }
-        if s.ip.writer < 0 && !live.contains(s.ip.inode) { continue }
-        let row = s.ip.diag_row(q.show, s.pending.len().to_u32())
-        row.set(17, s.state())
+        if s.ip.writer < 0 && !snap.live.contains(s.ip.inode) { continue }
+        let row = s.ip.diag_row(q.show, snap.receive(s))
+        let state = s.state(t.received_fin(s, snap.live))
+        row.set(17, state)
         row.put_u32_le(76, s.backlog.to_u32())
-        if (q.show & 2) != 0 { route_attr(mut row, 2, s.info()) }
+        if (q.show & 2) != 0 { route_attr(mut row, 2, s.info(state)) }
         if (q.show & 8) != 0 {
             let algorithm = std.bytes.Bytes.new()
             algorithm.push_str(if s.option(13) == TCP_CUBIC.to_u32() { "cubic" } else { "reno" })
@@ -29,7 +52,7 @@ fn LoopStreams.diagnostics(t: LoopStreams, q: DiagnosticQuery) -> DiagnosticTabl
 }
 
 fn stream_table(t: LoopStreams, family: u32) -> Option<str> needs { Linux } {
-    let live = t.live() ?? { return .None }
+    let snap = t.snapshot() ?? { return .None }
     let out = std.bytes.Bytes.new()
     if family == 2 { out.push_str("   sl  local_address rem_address   ") }
     else { out.push_str("  sl  local_address                         remote_address                        ") }
@@ -37,7 +60,7 @@ fn stream_table(t: LoopStreams, family: u32) -> Option<str> needs { Linux } {
     let i = 0u64
     for s in t.sockets {
         if s.ip.family != family || (!s.listening && !s.ip.connected) { continue }
-        if s.ip.writer < 0 && !live.contains(s.ip.inode) { continue }
+        if s.ip.writer < 0 && !snap.live.contains(s.ip.inode) { continue }
         let local = if s.ip.connected { s.ip.source(s.ip.peer) } else { s.ip.local }
         out.push_str("  $i: ")
         i = i + 1
@@ -45,9 +68,9 @@ fn stream_table(t: LoopStreams, family: u32) -> Option<str> needs { Linux } {
         out.push_byte(32)
         udp_column(mut out, s.ip.peer, family)
         out.push_byte(32)
-        udp_hex(mut out, s.state().to_u32(), 2)
+        udp_hex(mut out, s.state(t.received_fin(s, snap.live)).to_u32(), 2)
         out.push_str(" 00000000:")
-        udp_hex(mut out, s.pending.len().to_u32(), 8)
+        udp_hex(mut out, snap.receive(s), 8)
         out.push_str(" 00:00000000 00000000 ${s.ip.uid} 0 ${s.ip.inode} 2 0000000000000000\n")
     }
     .Some(out.to_str() ?? { return .None })
@@ -84,4 +107,24 @@ test "stream statistics merge a namespace counter by column name" {
     assert stream_statistics(input, 0) == .Some(input.clone())
     assert stream_statistics(input, 3) == .Some("TcpExt: A TCPOrigDataSent C\nTcpExt: 0 7 10\nIpExt: D\nIpExt: 123\n")
     assert stream_statistics("TcpExt: A TCPOrigDataSent\nTcpExt: 2\n", 1).is_none()
+}
+
+test "TCP state requires a reciprocal live description and distinguishes local read shutdown" {
+    let t = LoopStreams {}
+    let a = UdpEndpoint { cookie: 1, writer: -1, family: 2, inode: 10, uid: 0, local: udp_any(2), connected: true }
+    let b = UdpEndpoint { cookie: 2, writer: -1, family: 2, inode: 11, uid: 0, local: udp_any(2), connected: true }
+    t.insert(LoopStream { ip: a, peer_cookie: 2 })
+    t.insert(LoopStream { ip: b, peer_cookie: 1 })
+    let live = Set.new<u64>()
+    let _ = live.insert(10)
+    let _ = live.insert(11)
+    t.sockets[0].ip.closed = 1
+    assert !t.received_fin(t.sockets[1], live)
+    assert t.sockets[0].state(false) == 1
+    t.sockets[0].ip.closed = 3
+    assert t.received_fin(t.sockets[1], live)
+    assert t.sockets[0].state(false) == 5 && t.sockets[1].state(true) == 8
+    assert t.sockets[0].state(true) == 7
+    t.sockets[0].peer_cookie = 3
+    assert !t.received_fin(t.sockets[1], live)
 }

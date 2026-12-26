@@ -12,15 +12,18 @@ struct ApplicationVfs {
     worker: i32 = -1
     changes: u64 = 0
     lookups: u64 = 0
+    parent_steps: u64 = 0
     opens: u64 = 0
     directory_opens: u64 = 0
     descriptors: u64 = 0
+    queue_cloexec: bool = false
     watches: u64 = 0
     streams: u64 = 0
     positioned: u64 = 0
     sequential: u64 = 0
     mapping_syncs: u64 = 0
     copies: u64 = 0
+    pipe_transfers: u64 = 0
     fast_stops: u64 = 0
     shmem_device: u64 = 0
     anonymous: u64 = 0
@@ -45,16 +48,12 @@ fn ApplicationVfs.can_change(v: ApplicationVfs) -> bool {
 }
 
 fn application_paths(k: Kernel) -> bool {
-    // Docker requires a matching filesystem worker. System tasks can
-    // also switch roots. Inner Landlock listeners are excluded before
-    // opening any file on their behalf.
-    !k.system_guest && (!k.docker || k.vfs.docker.factory >= 0) && k.broker < 0 && !k.proxied
-}
-
-// A fixed-ID proxy serves lookups through the mounted tree. Even
-// without a file changes worker we can use O_PATH for metadata.
-fn application_metadata_paths(k: Kernel) -> bool {
-    application_paths(k) || (!k.system_guest && k.proxied && !k.docker && k.broker < 0)
+    // Direct and proxied standalone tasks have the same fixed
+    // credentials. Both resolve on the mounted guest tree. The
+    // read-only proxy keeps its private source pins in a separate
+    // process. Docker requires a matching filesystem worker. System
+    // roots and dedicated lookup brokers have different lifetimes.
+    !k.system_guest && (!k.docker || k.vfs.docker.factory >= 0) && k.broker < 0
 }
 
 fn ApplicationVfs.root(mut v: ApplicationVfs, r: Request) -> i32 needs { Linux } fails { std.os.Errno } {
@@ -87,8 +86,8 @@ priv fn lookup_scope(absolute: bool, resolve: u64) -> u64 {
 }
 
 // Copy in the name once, then resolve on the caller's actual mount.
-// Relative walks stay beneath their pinned base. Unscoped climbs and
-// magic links need the task's own root and procfs interpretation.
+// Relative walks stay beneath their pinned base. For an unscoped
+// leading climb, use a separately verified parent where possible.
 fn ApplicationVfs.pin(mut v: ApplicationVfs, r: Request, name: [u8], slot: u64, nofollow: bool, resolve: u64)
     -> i32 needs { Linux } fails { std.os.Errno } {
     if !v.file_actor(r)? { return -1 }
@@ -107,6 +106,7 @@ fn ApplicationVfs.pin(mut v: ApplicationVfs, r: Request, name: [u8], slot: u64, 
     } catch {
         std.os.Errno { code: 40 } => if (resolve & 4) != 0 { fail std.os.Errno { code: 40 } },
         std.os.Errno { code: 18 } => {
+            if !absolute && resolve == 0 { return v.parent_lookup(r, base, name, flags) ?? -1 }
             if (resolve & 25) == 0 { return -1 }
             fail std.os.Errno { code: 18 }
         },
@@ -118,7 +118,7 @@ fn ApplicationVfs.pin(mut v: ApplicationVfs, r: Request, name: [u8], slot: u64, 
     }
 }
 
-priv fn ApplicationVfs.lookup_file(v: ApplicationVfs, base: i32, name: [u8], flags: u64, scope: u64)
+fn ApplicationVfs.lookup_file(v: ApplicationVfs, base: i32, name: [u8], flags: u64, scope: u64)
     -> i32 needs { Linux } fails { std.os.Errno } {
     if v.docker.factory >= 0 {
         let packet = change_packet(437, 0, flags.to_u32() & 0x20000, scope.to_u32(), name)
@@ -130,7 +130,22 @@ priv fn ApplicationVfs.lookup_file(v: ApplicationVfs, base: i32, name: [u8], fla
     let data = std.bytes.Bytes.new()
     data.push_bytes(name)
     data.push_byte(0)
-    Linux.anchored(437, base.to_i64(), data, [flags, 0, scope], 24)?.to_i32()
+    lookup_path_pin(base, data, flags, scope)?
+}
+
+// A concurrent rename can make openat2 abandon a confined ".." walk.
+// Retry only a read-only pin, preserving the same directory, copied
+// name and constraints. A cache-only miss must remain visible.
+fn lookup_path_pin(base: i32, name: [u8], flags: u64, scope: u64)
+    -> i32 needs { Linux } fails { std.os.Errno } {
+    let attempts = if (scope & 32) == 0 { 4u64 } else { 1u64 }
+    for _ in 0..attempts {
+        try { return Linux.anchored(437, base.to_i64(), name, [flags, 0, scope], 24)?.to_i32() } catch {
+            std.os.Errno { code: 11 } => continue,
+            _ => ?,
+        }
+    }
+    fail std.os.Errno { code: 11 }
 }
 
 // Private user attributes cannot fall through to a native xattr.

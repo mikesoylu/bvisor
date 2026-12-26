@@ -28,6 +28,17 @@ def stream(family):
     return s
 
 
+def tcp_state(s, expected):
+    # Linux can acknowledge the peer FIN asynchronously.
+    until = time.monotonic() + 1
+    while True:
+        current = s.getsockopt(6, socket.TCP_INFO, 1)[0]
+        if current == expected:
+            return
+        assert time.monotonic() < until, (current, expected)
+        time.sleep(.005)
+
+
 def rows(s):
     name = 'tcp' if s.family == socket.AF_INET else 'tcp6'
     records = open('/proc/net/' + name).read().splitlines()[1:]
@@ -39,6 +50,35 @@ def rows(s):
 
 
 for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
+    # A second client's data can wake accept before an earlier idle
+    # connection. The deferred FIN must later make that client visible.
+    with stream(family) as server, stream(family) as idle, stream(family) as ready:
+        server.setsockopt(6, socket.TCP_DEFER_ACCEPT, 7)
+        server.bind((host, 0))
+        server.listen(5)
+        server.setblocking(False)
+        target = server.getsockname()
+        idle.connect(target)
+        ready.connect(target)
+        with select.epoll() as poll:
+            poll.register(server, select.EPOLLIN)
+            assert not poll.poll(0)
+            assert not select.select([server], [], [], .01)[0]
+            error(server.accept, errno.EAGAIN)
+            ready.sendall(b'first')
+            assert poll.poll(1) == [(server.fileno(), select.EPOLLIN)]
+            with server.accept()[0] as child:
+                assert child.getpeername() == ready.getsockname()
+                assert child.getsockopt(6, socket.TCP_DEFER_ACCEPT) == 0
+                assert child.recv(5, socket.MSG_WAITALL) == b'first'
+            assert not poll.poll(0)
+            idle.shutdown(socket.SHUT_WR)
+            assert poll.poll(1) == [(server.fileno(), select.EPOLLIN)]
+            with server.accept()[0] as child:
+                assert child.getpeername() == idle.getsockname()
+                assert child.recv(1) == b''
+            assert not poll.poll(0)
+
     with stream(family) as server, stream(family) as client:
         error(server.getpeername, errno.ENOTCONN)
         server.bind((host, 0))
@@ -134,7 +174,10 @@ for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
                 assert os.read(target, 2) == b'ok'
             child.setsockopt(6, 36, 1)
             client.sendall(b'abcdefg')
+            assert select.select([child], [], [], 1)[0]
+            assert int(rows(child)[4].split(':')[1], 16) == 7
             data, extra, flags, source = child.recvmsg(4, 64)
+            assert int(rows(child)[4].split(':')[1], 16) == 3
             assert (data, flags, source) == (b'abcd', 0, None)
             assert extra == [(6, 36, struct.pack("I", 3))], extra
             assert child.recv(3) == b'efg'
@@ -142,11 +185,32 @@ for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
                 # A TCP connection cannot carry Unix descriptor grants.
                 rights = struct.pack('i', 1)
                 error(lambda: client.sendmsg([b'x'], [(S, socket.SCM_RIGHTS, rights)]), errno.EPERM)
+            tcp_state(child, 1)
             client.shutdown(socket.SHUT_WR)
             assert child.recv(2) == b''
+            tcp_state(client, 5)
+            assert int(rows(client)[3], 16) == 5
+            assert int(rows(child)[3], 16) == 8
+            tcp_state(child, 8)
             child.sendall(b'end')
             child.shutdown(socket.SHUT_WR)
             assert client.recv(3) == b'end' and client.recv(1) == b''
+            tcp_state(child, 7)
+            tcp_state(client, 7)
+
+    # A local read shutdown must not look like a remote FIN. The
+    # client remains established until the last accepted alias closes.
+    with stream(family) as listener, stream(family) as client:
+        listener.bind((host, 0))
+        listener.listen()
+        client.connect(listener.getsockname())
+        peer, _ = listener.accept()
+        with peer.dup() as alias:
+            peer.close()
+            client.shutdown(socket.SHUT_RD)
+            tcp_state(client, 1)
+            tcp_state(alias, 1)
+        tcp_state(client, 8)
 
     # Blocking accept must not stall the context that handles connect.
     with stream(family) as listener:

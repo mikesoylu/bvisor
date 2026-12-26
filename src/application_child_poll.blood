@@ -1,0 +1,122 @@
+namespace bvisor
+
+// One supervisor-private pidfd for the last directly created process
+// polled by PID. Neither waiters nor children can address this file.
+// A guest pidfd, a group selector or an adopted child always follows
+// the normal wait selector.
+struct ChildPoll {
+    fd: i32 = -1
+    waiter: i32 = 0
+    child: i32 = 0
+    visible: u32 = 0
+    parent_serial: u64 = 0
+    child_serial: u64 = 0
+}
+
+priv fn direct_child_poll(r: Request, selected: u32) -> bool {
+    if selected == 0 || selected > 0x7fffffff { return false }
+    if r.nr == 61 { return (r.c & 0xffffffff) == 1 }
+    r.nr == 247 && (r.a & 0xffffffff) == 1 && r.e == 0 && (r.d & 0xfeffffff) == 5
+}
+
+fn ChildPoll.release(mut slot: ChildPoll) needs { Linux } {
+    if slot.fd < 0 { return }
+    close(slot.fd)
+    slot.fd = -1
+}
+
+fn ChildPoll.forget(mut slot: ChildPoll, tid: i32) needs { Linux } {
+    if slot.fd >= 0 && (tid == slot.waiter || tid == slot.child) { slot.release() }
+}
+
+priv fn live_child(fd: i32) -> bool needs { Linux } {
+    let state = [watch(fd)]
+    (Linux.poll(mut state, 1, 0) ?? -1) == 0
+}
+
+priv fn TaskIdentities.exact_child(table: TaskIdentities) -> bool {
+    let parent = table.births.lookup(table.child_poll.waiter) ?? { return false }
+    let child = table.births.lookup(table.child_poll.child) ?? { return false }
+    parent.serial == table.child_poll.parent_serial && child.serial == table.child_poll.child_serial &&
+        child.creator == parent.serial && child.creator_tid == table.child_poll.waiter && child.wait_class is .Process
+}
+
+// A ready or failed pidfd poll says nothing about the exit event
+// available to this caller. Linux arbitrates the actual wait.
+fn TaskIdentities.repeated_poll(mut table: TaskIdentities, tid: i32, guest: u32) -> Option<bool> needs { Linux } {
+    if table.child_poll.fd < 0 || table.child_poll.waiter != tid || table.child_poll.visible != guest {
+        return .None
+    }
+    if !table.exact_child() {
+        table.child_poll.release()
+        return .None
+    }
+    if live_child(table.child_poll.fd) { return .Some(true) }
+    table.child_poll.release()
+    .Some(false)
+}
+
+// The sender's namespace has already resolved the positive selector.
+// Check the creator's generation independently of the numeric PIDs.
+fn TaskIdentities.first_poll(mut table: TaskIdentities, tid: i32, guest: u32, host: i32) -> Option<bool> needs { Linux } {
+    let parent = table.births.lookup(tid) ?? { return .None }
+    let child = table.births.lookup(host) ?? { return .None }
+    if child.creator_tid != tid || child.creator != parent.serial || !(child.wait_class is .Process) {
+        return .None
+    }
+    let fd = Linux.pidfd(434, host.to_i64(), 0) ?? { return .Some(false) }
+    if !live_child(fd.to_i32()) {
+        close(fd.to_i32())
+        return .Some(false)
+    }
+    table.child_poll.release()
+    table.child_poll = ChildPoll { fd: fd.to_i32(), waiter: tid, child: host, visible: guest,
+        parent_serial: parent.serial, child_serial: child.serial }
+    .Some(true)
+}
+
+test "a live child poll is restricted to positive nonblocking exit selectors" {
+    let r = Request { fd: -1, id: 0, tid: 1, nr: 61, a: 2, b: 0, c: 1 }
+    assert direct_child_poll(r, 2) && !direct_child_poll(r, 0)
+    for flags in [0u64, 3, 9, 0x80000001, 0x40000001] {
+        r.c = flags
+        assert !direct_child_poll(r, 2)
+    }
+    r.nr = 247
+    r.d = 5
+    assert !direct_child_poll(r, 2)
+    r.a = 1
+    assert direct_child_poll(r, 2)
+    r.d = 0x01000005
+    assert direct_child_poll(r, 2)
+    r.e = 1
+    assert !direct_child_poll(r, 2)
+}
+
+test "a child poll releases its handle on readiness, exit and generation changes" {
+    provide { Linux } {
+        let table = TaskIdentities {}
+        table.new_group(80, fresh_group())
+        table.born(80, 81, .Process)
+        for ending in [80i32, 81, 0, -1] {
+            let ends = [0i32, 0]
+            let _ = Linux.pipe(mut ends, CLOEXEC)?
+            defer close(ends[1])
+            let parent = table.births.lookup(80) ?? { assert false; return }
+            let child = table.births.lookup(81) ?? { assert false; return }
+            table.child_poll = ChildPoll { fd: ends[0], waiter: 80, child: 81, visible: 2,
+                parent_serial: parent.serial, child_serial: child.serial }
+            assert table.repeated_poll(80, 2) == .Some(true)
+            assert table.repeated_poll(82, 2).is_none() && table.repeated_poll(80, 3).is_none()
+            if ending == 0 {
+                let _ = Linux.write(ends[1], [1u8])?
+                assert table.repeated_poll(80, 2) == .Some(false)
+            } else if ending < 0 {
+                table.born(80, 81, .Process)
+                assert table.repeated_poll(80, 2).is_none()
+            } else { table.child_poll.forget(ending) }
+            assert table.child_poll.fd == -1
+            assert (Linux.fcntl(ends[0], 1, 0) ?? -1) == -1
+        }
+    }
+}

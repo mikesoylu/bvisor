@@ -227,6 +227,12 @@ static void test_files(void) {
         CHECK(lseek(directory, 0, SEEK_SET) == 0);
         CHECK(syscall(SYS_getdents, directory, entries, sizeof(entries)) > 0);
         CHECK(close(directory) == 0);
+        int anchor = open(dir, O_DIRECTORY | O_PATH | O_CLOEXEC);
+        CHECK(anchor >= 0 && fstatat(anchor, "../actor/file", &st, 0) == 0 && st.st_uid == 123);
+        int source[2], sink[2];
+        CHECK(pipe2(source, O_CLOEXEC) == 0 && pipe2(sink, O_CLOEXEC) == 0);
+        CHECK(write(source[1], "copy", 4) == 4);
+        CHECK(tee(source[0], sink[1], 4, SPLICE_F_NONBLOCK) == 4);
         int sym = open("/tmp/actor/link", O_PATH | O_NOFOLLOW);
         CHECK(sym >= 0);
         char target[16];
@@ -237,6 +243,12 @@ static void test_files(void) {
         CHECK(close(sym) == 0);
         CHECK(readlink(file, target, sizeof(target)) == -1 && errno == EINVAL);
         change(124, 457, 1);
+        CHECK(fstatat(anchor, "../actor/file", &st, 0) == 0 && st.st_uid == 123);
+        CHECK(splice(source[0], NULL, sink[1], NULL, 4, SPLICE_F_NONBLOCK) == 4);
+        CHECK(close(source[1]) == 0 && close(sink[1]) == 0);
+        CHECK(read(sink[0], target, 8) == 8 && !memcmp(target, "copycopy", 8));
+        CHECK(read(source[0], target, 1) == 0 && read(sink[0], target, 1) == 0);
+        CHECK(close(source[0]) == 0 && close(sink[0]) == 0);
         CHECK(readlink("/tmp/actor/link", target, 2) == 2 && !memcmp(target, "fi", 2));
         CHECK(faccessat(AT_FDCWD, file, R_OK, AT_EACCESS) == 0);
         CHECK(getxattr("/tmp/actor/link", "user.mode", target, sizeof(target)) == 3);
@@ -251,6 +263,9 @@ static void test_files(void) {
         CHECK(fgetxattr(fd, "user.mode", target, sizeof(target)) == 3);
         CHECK(fremovexattr(fd, "user.mode") == -1 && errno == EACCES);
         change(124, 457, 0);
+        CHECK(fstatat(anchor, "..", &st, 0) == -1 && errno == EACCES);
+        CHECK(openat(anchor, "../actor/file", O_RDONLY) == -1 && errno == EACCES);
+        CHECK(close(anchor) == 0);
         CHECK(fgetxattr(fd, "user.mode", target, sizeof(target)) == -1 && errno == EACCES);
         CHECK(getxattr(file, "user.mode", target, sizeof(target)) == -1 && errno == EACCES);
         CHECK(listxattr(file, target, sizeof(target)) == -1 && errno == EACCES);
@@ -304,6 +319,16 @@ static void test_queues(int mixed) {
     CHECK(fstat(q, &st) == 0 && (st.st_mode & 0777) == 0640);
     CHECK(st.st_uid == 123 && st.st_gid == 456);
     CHECK(mq_send(q, "ready", 5, 9) == 0);
+    // Opening an existing queue with TRUNC leaves the payload alone.
+    int status = O_RDONLY | O_NONBLOCK | O_SYNC | O_NOFOLLOW | O_CLOEXEC;
+    mqd_t extra = mq_open(name, status | O_TRUNC);
+    CHECK(extra >= 0 && fcntl(extra, F_GETFL) == status);
+    CHECK(fcntl(extra, F_GETFD) == 1);
+    int alias = dup(extra);
+    CHECK(alias >= 0 && fcntl(alias, F_GETFD) == 0);
+    CHECK(fcntl(extra, F_SETFD, 0) == 0 && fcntl(extra, F_GETFD) == 0);
+    CHECK(fcntl(alias, F_GETFL) == status && close(alias) == 0);
+    CHECK(mq_close(extra) == 0);
     mqd_t reader = q;
     if (mixed) {
         change(124, 457, 1);
@@ -320,6 +345,13 @@ static void test_queues(int mixed) {
     CHECK(mq_receive(reader, buf, sizeof(buf), &rank) == 5 && rank == 9 && buf[0] == 'r');
     if (reader != q) CHECK(mq_close(reader) == 0);
     CHECK(mq_close(q) == 0);
+    status = O_ACCMODE | O_NONBLOCK | O_APPEND;
+    mqd_t metadata = mq_open(name, O_CREAT | O_EXCL | status, 0600, &limits);
+    CHECK(metadata >= 0 && fcntl(metadata, F_GETFL) == status);
+    CHECK(mq_getattr(metadata, &state) == 0 && state.mq_curmsgs == 0);
+    CHECK(mq_send(metadata, "x", 1, 0) == -1 && errno == EBADF);
+    CHECK(mq_receive(metadata, buf, sizeof(buf), NULL) == -1 && errno == EBADF);
+    CHECK(mq_unlink(name) == 0 && mq_close(metadata) == 0);
 }
 
 static void test_queue_metadata(void) {
@@ -360,6 +392,15 @@ static void queue_handler(int signo, siginfo_t *event, void *context) {
                       event->si_uid == 123 && event->si_value.sival_int == 0x12345678) ? 1 : -1;
 }
 
+static void *queue_thread(void *argument) {
+    // Change only this sender's real UID. Both its effective UID and
+    // the leader's real UID stay at zero.
+    CHECK(syscall(SYS_setresuid, 125, 0, 0) == 0);
+    CHECK(getuid() == 125 && geteuid() == 0);
+    CHECK(mq_send(*(mqd_t *)argument, "thread", 6, 1) == 0);
+    return NULL;
+}
+
 static void test_queue_signals(void) {
     const char *name = "/cross-user-signal";
     struct mq_attr limits = { .mq_maxmsg = 2, .mq_msgsize = 16 };
@@ -371,6 +412,17 @@ static void test_queue_signals(void) {
     CHECK(sigprocmask(SIG_BLOCK, &mask, NULL) == 0);
     struct sigevent armed = { .sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGUSR2,
                                .sigev_value.sival_int = 0x12345678 };
+    CHECK(mq_notify(queue, &armed) == 0);
+    pthread_t sender;
+    CHECK(pthread_create(&sender, NULL, queue_thread, &queue) == 0);
+    CHECK(pthread_join(sender, NULL) == 0 && getuid() == 0);
+    siginfo_t thread_event;
+    struct timespec thread_timeout = { .tv_sec = 2 };
+    CHECK(sigtimedwait(&mask, &thread_event, &thread_timeout) == SIGUSR2);
+    CHECK(thread_event.si_code == SI_MESGQ && thread_event.si_pid == 0 && thread_event.si_uid == 125);
+    CHECK(thread_event.si_value.sival_int == 0x12345678);
+    char received[16];
+    CHECK(mq_receive(queue, received, sizeof(received), NULL) == 6 && !memcmp(received, "thread", 6));
     int ready[2];
     CHECK(pipe(ready) == 0);
     pid_t writer = fork();
@@ -981,6 +1033,18 @@ int main(int argc, char **argv) {
     CHECK(shmctl(mem, IPC_STAT, &segment) == -1 && errno == EACCES);
     CHECK(msgctl(q, IPC_RMID, NULL) == -1 && errno == EPERM);
     CHECK(semctl(s, 0, IPC_RMID) == -1 && errno == EPERM);
+
+    // shmat selects permissions by effective UID and filesystem GID.
+    // An isolated root has no CAP_IPC_OWNER override.
+    CHECK(shmat(mem, NULL, SHM_RDONLY) == (void *)-1 && errno == EACCES);
+    change(0, 457, 0);
+    CHECK(setfsgid(456) == 457);
+    mapping = shmat(mem, NULL, SHM_RDONLY);
+    CHECK(mapping != (void *)-1 && mapping[0] == 'b');
+    CHECK(shmdt(mapping) == 0);
+    CHECK(shmat(mem, NULL, 0) == (void *)-1 && errno == EACCES);
+    CHECK(setfsgid(457) == 456);
+    CHECK(shmat(mem, NULL, SHM_RDONLY) == (void *)-1 && errno == EACCES);
 
     // The owner can transfer to mapped IDs. Creator metadata survives.
     change(123, 456, 0);

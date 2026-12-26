@@ -11,7 +11,7 @@ import tempfile
 from compare import fixture
 
 
-def observe_guest(samples):
+def observe_guest(samples, include_differences=False):
     import errno
     import json
     import os
@@ -113,7 +113,57 @@ def observe_guest(samples):
                 for size in (128, 4096, 32768):
                     bench("UDP", writer, reader, size, False)
 
+        with socket.socket(family, 2) as sender, socket.socket(family, 2) as receiver:
+            receiver.bind((ip, 0))
+            target = receiver.getsockname()
+            payload = bytes(range(128))
+            vector = [payload[i:i+2] for i in range(0, 128, 2)]
+            sent = sender.sendmsg(vector, [], 0, target)
+            seen[name + " named 64 vectors"] = (sent, receiver.recv(128) == payload)
+            if family == socket.AF_INET and samples:
+                elapsed = []
+                for step in range(samples + 1):
+                    start = time.perf_counter_ns()
+                    for _ in range(256):
+                        sent = sender.sendmsg(vector, [], 0, target)
+                        if sent != len(payload) or receiver.recv(128) != payload:
+                            raise ValueError("incorrect datagram gather")
+                    if step:
+                        elapsed.append((time.perf_counter_ns() - start) / (256 * 1000))
+                timings["UDP 64 iovec"] = elapsed
+            sender.connect(target)
+            receiver.close()
+            with select.epoll() as events:
+                events.register(sender, select.EPOLLIN)
+                sender.send(b"closed")
+                seen[name + " refusal events"] = [m for _, m in events.poll(1)]
+                seen[name + " refusal error"] = sender.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                seen[name + " consumed"] = [m for _, m in events.poll(0)]
+
     def tcp(name, family, ip):
+        with socket.socket(family) as idle, socket.socket(family, 2) as udp, select.epoll() as events:
+            events.register(idle, select.EPOLLIN)
+            events.register(udp, select.EPOLLIN)
+            seen[name + " idle hangup"] = [m for _, m in events.poll(0)]
+            read, write, _ = select.select([idle, udp], [idle], [], 0)
+            seen[name + " idle readable"] = read == [idle]
+            if include_differences:
+                seen[name + " idle writable"] = write == [idle]
+        with socket.socket(family) as passive, socket.socket(family) as client:
+            passive.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, 2)
+            passive.bind((ip, 0))
+            passive.listen(2)
+            client.connect(passive.getsockname())
+            seen[name + " deferred before"] = not select.select([passive], [], [], .015)[0]
+            client.sendall(b"first")
+            ready = bool(select.select([passive], [], [], 1)[0])
+            seen[name + " deferred after"] = ready
+            if ready:
+                with passive.accept()[0] as peer:
+                    seen[name + " deferred inheritance"] = peer.getsockopt(socket.IPPROTO_TCP,
+                                                                           socket.TCP_DEFER_ACCEPT)
+                    seen[name + " deferred data"] = peer.recv(5, socket.MSG_WAITALL).decode()
+
         with socket.socket(family) as listener, socket.socket(family) as client:
             listener.bind((ip, 0))
             listener.setsockopt(socket.SOL_SOCKET, 29, 1)
@@ -158,6 +208,15 @@ def observe_guest(samples):
                 client.shutdown(socket.SHUT_WR)
                 peer.sendall(b"ok")
                 seen[name + " half-close"] = [peer.recv(1).hex(), client.recv(2, socket.MSG_WAITALL).decode()]
+                # The peer has observed EOF. Allow a delayed ACK to
+                # move the sender out of the transient FIN_WAIT1 state.
+                until = time.monotonic() + 1
+                while True:
+                    states = [s.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 1)[0] for s in (client, peer)]
+                    if states[0] != 4 or time.monotonic() >= until:
+                        break
+                    time.sleep(.005)
+                seen[name + " half-close states"] = states
 
     def exchange(name, size, *, stream, fresh=False):
         # Use separate guest processes so the server must wake and run
@@ -248,11 +307,11 @@ def observe_guest(samples):
     print(json.dumps([seen, timings], sort_keys=True))
 
 
-def probe(runtime, platform, samples, nofile):
+def probe(runtime, platform, samples, nofile, include_differences=False):
     with tempfile.TemporaryDirectory(prefix="rb-network-compare-") as directory:
         base = Path(directory)
         bundle, config = fixture(base)
-        program = inspect.getsource(observe_guest) + f"\nobserve_guest({samples})\n"
+        program = inspect.getsource(observe_guest) + f"\nobserve_guest({samples}, {include_differences})\n"
         config["process"]["args"] = ["/usr/bin/python3", "-ISB", "-c", program]
         config["process"]["rlimits"][0]["soft"] = nofile
         (bundle / "config.json").write_text(json.dumps(config))
@@ -275,14 +334,16 @@ def main():
     parser.add_argument("--platform", choices=["systrap", "ptrace", "notify"], help="runb backend")
     parser.add_argument("--nofile", type=int, choices=[128, 512, 1024], default=1024)
     parser.add_argument("--samples", type=int, default=0, help="benchmark repetitions, zero skips timing")
+    parser.add_argument("--include-differences", action="store_true",
+                        help="also compare idle TCP write readiness where Linux and runsc differ")
     parser.add_argument("--strict", action="store_true", help="fail on different observations")
     args = parser.parse_args()
     if args.samples < 0:
         parser.error("--samples must be nonnegative")
     for runtime in (args.runtime, args.runsc):
         print(subprocess.check_output([runtime, "--version"], text=True).splitlines()[0], flush=True)
-    left, left_times = probe(args.runtime, args.platform, args.samples, args.nofile)
-    right, right_times = probe(args.runsc, None, args.samples, args.nofile)
+    left, left_times = probe(args.runtime, args.platform, args.samples, args.nofile, args.include_differences)
+    right, right_times = probe(args.runsc, None, args.samples, args.nofile, args.include_differences)
     names = sorted(left.keys() | right.keys())
     mismatches = 0
     for name in names:

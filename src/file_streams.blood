@@ -15,22 +15,19 @@ fn stream_file_filter(mut b: std.bytes.Bytes, worker: bool) {
     // (O_NOTIFICATION_PIPE) are outside the data pipe ABI.
     insn(mut pair, 0x20, 0, 0, 0)
     guarded(mut b, 293, pair)
-    if !worker { return }
+    // The regular-file count needs no change worker, including on a proxy.
     let stream = std.bytes.Bytes.new()
     insn(mut stream, 0x20, 0, 0, 24)
     rule(mut stream, 0x541b, NOTIFY)
-    rule(mut stream, 0x5421, NOTIFY)
+    if worker { rule(mut stream, 0x5421, NOTIFY) }
     insn(mut stream, 0x20, 0, 0, 0)
     guarded(mut b, 16, stream)
 }
 
-priv fn stream_control_target(domain: SyncDomain, fd: i32) -> bool needs { Linux } fails { std.os.Errno } {
-    let st = stat_words(fd)?
-    let mode = st[3] & 0xf000
-    if mode != 0x8000 && mode != 0x1000 { return false }
-    let kind = fs_type(fd)?
-    if mode == 0x1000 && kind == 0x50495045 { return true }
-    private_memory_file(domain, fd, st, kind)
+// FIONREAD stores the low 32 bits of i_size - f_pos in a signed
+// int. A seek past EOF gives a negative count, even on a sparse file.
+priv fn file_remaining(size: u64, position: u64) -> u32 {
+    ((0x100000000 + (size & 0xffffffff) - (position & 0xffffffff)) & 0xffffffff).to_u32()
 }
 
 fn application_stream(mut k: Kernel, tasks: Vec<Task>, r: Request, mut window: InitMemory)
@@ -52,7 +49,16 @@ priv fn apply_stream_control(mut k: Kernel, tasks: Vec<Task>, r: Request, mut wi
     let pin = k.vfs.tables.borrow(tasks, r)?
     defer pin.release()
     let fd = pin.fd
-    if !stream_control_target(k.filesystems, fd)? { return false }
+    let st = stat_words(fd)?
+    let kind = st[3] & 0xf000
+    if kind != 0x8000 && kind != 0x1000 { return false }
+    let magic = fs_type(fd)?
+    let count = r.nr == 16 && cmd == 0x541b
+    if count && kind == 0x8000 {
+        // Task-dependent seek handlers must run in the original task.
+        if kernel_filesystem(magic) { return false }
+    } else if !(kind == 0x1000 && magic == 0x50495045) &&
+        !private_memory_file(k.filesystems, fd, st, magic) { return false }
     let current = Linux.fcntl(fd, 3, 0)?
     if (current & O_PATH) != 0 { fail std.os.Errno { code: 9 } }
     if setting {
@@ -63,10 +69,17 @@ priv fn apply_stream_control(mut k: Kernel, tasks: Vec<Task>, r: Request, mut wi
         data.push_u32_le(flags & STREAM_FLAGS)
         if !r.valid() { fail std.os.Errno { code: 3 } }
         let _ = application_exchange(k.vfs.worker, data, [fd])?
-    } else if r.nr == 16 && cmd == 0x541b {
+    } else if count {
         let size = std.bytes.Bytes.zeroed(4)
         if !r.valid() { fail std.os.Errno { code: 3 } }
-        let _ = Linux.ioctl(fd, 0x541b, mut size.slice_mut(0, 4))?
+        if kind == 0x8000 {
+            let position = Linux.seek_bits(fd, 0, 1) ?? { return false }
+            if position < 0 { return false }
+            size.put_u32_le(0, file_remaining(st[6], position.to_u64()))
+        } else {
+            // Preserve packet and mixed-writer pipe accounting.
+            let _ = Linux.ioctl(fd, 0x541b, mut size.slice_mut(0, 4))?
+        }
         let error = window.output(tasks, r, r.c, size)
         if error != 0 { fail std.os.Errno { code: error.to_i32() } }
     } else if r.nr == 16 && cmd == 0x5421 {
@@ -90,6 +103,14 @@ fn worker_stream(data: [u8], pins: Vec<i32>) needs { Linux } fails { std.os.Errn
     if !((kind == 0x01021994 && (mode == 0x8000 || mode == 0x1000)) ||
         (kind == 0x50495045 && mode == 0x1000)) { fail std.os.Errno { code: 13 } }
     let _ = Linux.fcntl(2, 4, flags.to_i32())?
+}
+
+test "regular file byte counts use signed int truncation even beyond EOF" {
+    assert file_remaining(0, 0) == 0
+    assert file_remaining(4, 7) == 0xfffffffd
+    assert file_remaining(0x100000001, 0xfffffffe) == 3
+    assert file_remaining(0, 0x7fffffffffffffff) == 1
+    assert file_remaining(0x7fffffffffffffff, 0) == 0xffffffff
 }
 
 test "stream controls restrict worker slots and preserve other ioctl policy" {

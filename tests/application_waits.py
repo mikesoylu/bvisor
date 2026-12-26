@@ -1,4 +1,4 @@
-"""Exit observation and consumption in an application PID namespace."""
+"""Stop and exit observation in an application PID namespace."""
 
 GUEST = r"""
 import ctypes as c, errno, os, select, signal, threading
@@ -197,6 +197,58 @@ for turn in range(8):
     error(errno.ECHILD, 247, os.P_PIDFD, fd, 0, flags, 0)
     os.close(fd)
 
+# A parent polls by positive PID before and after child exec. Linux
+# must still deliver the stop and continue, honor alternate wait flags
+# and let a sibling collect the terminal event exactly once.
+read_cmd, send_cmd = os.pipe()
+read_ack, send_ack = os.pipe()
+child = os.fork()
+if child == 0:
+    os.close(send_cmd)
+    os.close(read_ack)
+    assert os.read(read_cmd, 1) == b"x"
+    os.dup2(read_cmd, 0)
+    os.dup2(send_ack, 1)
+    os.execl("/bin/sh", "sh", "-c", "echo ready; read line; exit 47")
+os.close(read_cmd)
+os.close(send_ack)
+pin = os.pidfd_open(child)
+
+def poll_child():
+    for _ in range(32):
+        assert os.waitpid(child, os.WNOHANG) == (0, 0)
+        assert os.waitid(os.P_PID, child, flags) is None
+    error(errno.ECHILD, 61, child, 0, os.WNOHANG | 0x80000000, 0)
+    error(errno.EFAULT, 247, os.P_PID, child, 1, flags, 0)
+    assert os.waitid(os.P_PIDFD, pin, flags) is None
+
+poll_child()
+os.kill(child, signal.SIGSTOP)
+stopped = os.waitid(os.P_PID, child, os.WSTOPPED)
+assert stopped.si_pid == child and stopped.si_status == signal.SIGSTOP
+poll_child()
+os.kill(child, signal.SIGCONT)
+assert os.waitid(os.P_PID, child, os.WCONTINUED).si_pid == child
+os.write(send_cmd, b"x")
+assert os.read(read_ack, 6) == b"ready\n"
+poll_child()
+os.close(pin)
+reaped = []
+
+def sibling_reap():
+    error(errno.ECHILD, 61, child, 0, os.WNOHANG | 0x20000000, 0)
+    reaped.append(os.waitpid(child, 0))
+
+worker = threading.Thread(target=sibling_reap)
+worker.start()
+os.write(send_cmd, b"exit\n")
+worker.join()
+assert reaped == [(child, 47 << 8)]
+error(errno.ECHILD, 61, child, 0, os.WNOHANG, 0)
+error(errno.ECHILD, 247, os.P_PID, child, 0, flags, 0)
+os.close(send_cmd)
+os.close(read_ack)
+
 # The creator can also race a sibling reaping its local child. A
 # retained exit may be observed before the reap, never afterwards.
 for turn in range(8):
@@ -263,8 +315,101 @@ error(errno.ECHILD, 247, os.P_PID, child, 0, peek, 0)
 """
 
 
+STOPPED = r"""
+import ctypes as c, errno, os, signal, threading
+lib = c.CDLL(None, use_errno=True)
+peek = os.WSTOPPED | os.WNOWAIT
+flags = peek | os.WNOHANG
+stops = (signal.SIGSTOP, signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU)
+source, command = os.pipe()
+ready, response = os.pipe()
+child = os.fork()
+if not child:
+    os.close(command)
+    os.close(ready)
+    os.setpgid(0, 0)
+    assert lib.prctl(15, b"x ) t 1 ) \n", 0, 0, 0) == 0
+    for signum in stops[1:]:
+        signal.signal(signum, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, stops[1:])
+    os.write(response, b"r")
+    while os.read(source, 1):
+        os.write(response, b"r")
+    os._exit(35)
+os.close(source)
+os.close(response)
+assert os.read(ready, 1) == b"r"
+fd = os.pidfd_open(child)
+selectors = ((os.P_PID, child), (os.P_PIDFD, fd))
+
+
+def stopped(event, sig):
+    assert event is not None
+    assert (event.si_signo, event.si_pid, event.si_uid, event.si_code, event.si_status) == (
+        signal.SIGCHLD, child, os.getuid(), os.CLD_STOPPED, sig), event
+
+
+def continued():
+    os.kill(child, signal.SIGCONT)
+    event = os.waitid(os.P_PID, child, os.WCONTINUED)
+    assert (event.si_code, event.si_status) == (os.CLD_CONTINUED, signal.SIGCONT), event
+    os.write(command, b"r")
+    assert os.read(ready, 1) == b"r"
+
+
+for turn, sig in enumerate(stops * 2):
+    os.kill(child, sig)
+    stopped(os.waitid(os.P_PID, child, peek), sig)
+    for kind, target in selectors:
+        # Raw siginfo preserves padding. EFAULT and WNOWAIT leave the
+        # event available, including to the other thread below.
+        expected = [signal.SIGCHLD, 0, os.CLD_STOPPED, 43, child, os.getuid(), sig] + [43] * 25
+        info = (c.c_uint * 32)(*([43] * 32))
+        assert lib.syscall(247, kind, target, 1, flags, 0) == -1 and c.get_errno() == errno.EFAULT
+        assert lib.syscall(247, kind, target, info, flags, 0) == 0
+        assert info[:] == expected, (info[:], expected)
+        usage = (c.c_long * 18)(*([-1] * 18))
+        assert lib.syscall(247, kind, target, info, flags, usage) == 0
+        assert info[:] == expected and usage[0] >= 0 and usage[2] >= 0
+
+    # A racing observer may see either result. Once a sibling consumes
+    # the stop or continues the child, the old event must be gone.
+    begin = threading.Barrier(2, timeout=4)
+    result = []
+
+    def release():
+        stopped(os.waitid(os.P_PIDFD, fd, flags), sig)
+        begin.wait()
+        if turn % 2:
+            continued()
+        else:
+            stopped(os.waitid(os.P_PIDFD, fd, os.WSTOPPED), sig)
+        result.append(True)
+
+    worker = threading.Thread(target=release)
+    worker.start()
+    begin.wait()
+    for kind, target in selectors:
+        race = os.waitid(kind, target, flags)
+        if race is not None:
+            stopped(race, sig)
+    worker.join()
+    assert result == [True]
+    for kind, target in selectors:
+        assert os.waitid(kind, target, flags) is None
+    if not turn % 2:
+        # Consuming the event did not continue the process.
+        assert open(f"/proc/{child}/stat").read().rsplit(") ", 1)[1][0] in "tT"
+        continued()
+os.close(command)
+assert os.waitpid(child, 0) == (child, 35 << 8)
+os.close(ready)
+os.close(fd)
+"""
+
+
 COUNTER = r"""
-import ctypes as c, os, sys, threading
+import ctypes as c, os, signal, sys, threading, time
 lib = c.CDLL(None)
 rounds = int(sys.argv[1])
 child = os.fork()
@@ -304,17 +449,48 @@ assert observed == [True]
 assert os.waitpid(child, 0) == (child, 83 << 8)
 os.close(fd)
 read, write = os.pipe()
+started, running = os.pipe()
 children = []
 for i in range(3):
     child = os.fork()
     if not child:
         os.close(write)
+        if i == 0:
+            os.write(running, b"r")
         os.read(read, 1)
         os._exit(0)
     children.append(child)
+# A newborn can enter its first trace stop with a job-control signal.
+# Only measure group stops made after the child really started.
+assert os.read(started, 1) == b"r"
+os.close(started)
+os.close(running)
 for i in range(rounds):
     assert os.waitpid(-1, os.WNOHANG) == (0, 0)
     assert os.waitid(os.P_PGID, 0, os.WEXITED | os.WNOHANG) is None
+    for child in children:
+        assert os.waitpid(child, os.WNOHANG) == (0, 0)
+        assert os.waitid(os.P_PID, child, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
+# Four non-consuming observations per round on a stopped child.
+stopped = children[0]
+pin = os.pidfd_open(stopped)
+os.kill(stopped, signal.SIGSTOP)
+peek = os.WSTOPPED | os.WNOWAIT
+assert os.waitid(os.P_PID, stopped, peek).si_status == signal.SIGSTOP
+# The parent can observe the initial stop before the tracer receives
+# its independent group-stop event. Let the supervisor drain that
+# event before measuring repeated non-consuming reads.
+time.sleep(0.025)
+for i in range(rounds):
+    for kind, target in ((os.P_PID, stopped), (os.P_PIDFD, pin)):
+        for options in (peek, peek | os.WNOHANG):
+            event = os.waitid(kind, target, options)
+            assert event.si_pid == stopped and event.si_code == os.CLD_STOPPED
+assert os.waitid(os.P_PIDFD, pin, os.WSTOPPED).si_status == signal.SIGSTOP
+assert os.waitid(os.P_PID, stopped, peek | os.WNOHANG) is None
+os.kill(stopped, signal.SIGCONT)
+assert os.waitid(os.P_PID, stopped, os.WCONTINUED).si_code == os.CLD_CONTINUED
+os.close(pin)
 # A supervisor may have several independent jobs and an adopted
 # child whose original process and session leader already exited.
 os.setpgid(children[1], 0)
@@ -355,14 +531,21 @@ for child in children + [member]:
 
 
 NESTED = r"""
-import os, sys
+import os, signal, sys
 assert os.getpid() == 1
 status = int(sys.argv[1])
 child = os.fork()
 if not child:
+    os.kill(os.getpid(), signal.SIGSTOP)
     os._exit(status)
 assert child == 2, child
 fd = os.pidfd_open(child)
+for kind, target in ((os.P_PID, child), (os.P_PIDFD, fd)):
+    event = os.waitid(kind, target, os.WSTOPPED | os.WNOWAIT)
+    assert (event.si_pid, event.si_uid, event.si_code, event.si_status) == (
+        2, os.getuid(), os.CLD_STOPPED, signal.SIGSTOP), event
+assert os.waitid(os.P_PID, child, os.WSTOPPED).si_pid == child
+os.kill(child, signal.SIGCONT)
 for kind, target in ((os.P_PID, child), (os.P_PIDFD, fd), (os.P_ALL, 0)):
     event = os.waitid(kind, target, os.WEXITED | os.WNOWAIT)
     assert (event.si_pid, event.si_uid, event.si_code, event.si_status) == (2, os.getuid(), os.CLD_EXITED, status), event

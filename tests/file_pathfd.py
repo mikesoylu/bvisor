@@ -92,7 +92,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
         os.fchdir(cwd)
         os.close(cwd)
 
-    # An already detached file and an O_PATH symlink are temporary.
+    # An already detached file stays temporary.
     late = os.open(name, os.O_PATH)
     os.unlink(name)
     assert os.fstat(late).st_nlink == 0
@@ -102,6 +102,26 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
     link = os.open(name, os.O_PATH | os.O_NOFOLLOW)
     assert os.readlink("", dir_fd=link) == "gone"
     assert stat.S_ISLNK(os.fstat(link).st_mode)
-    os.close(link)
+    dup = os.dup(link)
+    assert fcntl.fcntl(link, QUERY, dup) == 1
+    os.unlink(name)
+    os.symlink("new", name)
+    new = os.open(name, os.O_PATH | os.O_NOFOLLOW)
+    assert fcntl.fcntl(link, QUERY, new) == 0
+    assert os.readlink("", dir_fd=new) == "new"
+    assert os.fstat(dup).st_nlink == 0
+    pid = os.fork()
+    if pid == 0:
+        os.dup2(new, link)
+        assert os.readlink("", dir_fd=link) == "new"
+        assert os.readlink("", dir_fd=dup) == "gone"
+        os._exit(0)
+    assert os.waitpid(pid, 0) == (pid, 0)
+    for fd in (link, dup):
+        assert os.readlink("", dir_fd=fd) == "gone"
+        denied(os.read, fd, 1)
+        denied(os.write, fd, b"x")
+        os.close(fd)
+    os.close(new)
 
 print("path descriptors passed")

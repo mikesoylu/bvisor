@@ -1,0 +1,88 @@
+namespace bvisor
+
+// RUSAGE_SELF and RUSAGE_THREAD require live sub-tick CPU time,
+// context switches, block I/O and peak RSS from the original task.
+// Neither can be reconstructed from a procfs accounting sample.
+priv fn usage_filter(mut b: std.bytes.Bytes) {
+    let block = std.bytes.Bytes.new()
+    insn(mut block, 0x20, 0, 0, 16)
+    rule(mut block, 0, ALLOW)
+    rule(mut block, 1, ALLOW)
+    rule(mut block, 0xffffffff, TRACE_SCALAR | 98)
+    ret(mut block, 0x50016)
+    guarded(mut b, 98, block)
+}
+
+// A fork starts with empty cumulative child usage. Threads share it
+// and exec retains it. A consuming wait can add usage before returning,
+// even when its final status copy faults. Retire our knowledge before
+// the task resumes so a concurrent getrusage cannot return stale zeros.
+// Pure stop/continue waits and WNOWAIT never collect a child.
+fn TaskIdentities.continued_wait(mut table: TaskIdentities, r: Request) {
+    if r.nr == 247 && (r.d & 0x01000004) != 4 { return }
+    let caller = table.births.lookup(r.tid.to_i32()) ?? { return }
+    let state = table.groups.lookup(caller.group) ?? { return }
+    if !state.no_child_usage { return }
+    state.no_child_usage = false
+    table.groups.insert(caller.group, state)
+}
+
+// amd64 has two timevals and fourteen longs. A sealed restore or a
+// loader that ran hooks may have prior usage. Leave all such results
+// to Linux along with any group that could have collected an exit.
+priv fn child_usage(table: TaskIdentities, r: Request) -> bool needs { Linux } fails { std.os.Errno } {
+    if (r.a & 0xffffffff) != 0xffffffff { fail std.os.Errno { code: 22 } }
+    let state = table.group_state(r.tid.to_i32()) ?? { return false }
+    if !state.no_child_usage { return false }
+    stopped_output(r.tid.to_i32(), r.b, std.bytes.Bytes.zeroed(144))?
+    true
+}
+
+test "only cumulative child accounting stops on traced application profiles" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 98)
+    for backend in [TrapPlatform.Systrap, TrapPlatform.Ptrace, TrapPlatform.Notify] {
+        for docker in [false, true] {
+            let policy = workload_filter(FilterConfig { backend, docker })
+            for selector in [0u32, 1, 2, 0xfffffffe, 0xffffffff] {
+                data.put_u32_le(16, selector)
+                data.put_u32_le(20, 123)
+                let expected = if !backend.traced() || selector <= 1 { ALLOW }
+                    else if selector == 0xffffffff { TRACE_SCALAR | 98 } else { 0x50016u32 }
+                assert evaluate(policy, data)? == expected
+            }
+        }
+    }
+}
+
+test "child usage begins empty only for fresh processes and is shared on wait" {
+    let table = TaskIdentities { unaccounted_loader: 40 }
+    table.executed(40, fresh_group(), .None)
+    table.executed(42, fresh_group(), .None)
+    let unknown = table.group_state(42) ?? { assert false; return }
+    assert !unknown.no_child_usage
+    table.born(40, 41, .Worker)
+    let r = Request { fd: -1, id: 0, tid: 41, nr: 247, a: 0, b: 0, c: 0 }
+    for flags in [2u64, 8, 0x01000004, 0x0100000f] {
+        r.d = flags
+        table.continued_wait(r)
+        let uncollected = table.group_state(40) ?? { assert false; return }
+        assert uncollected.no_child_usage
+    }
+    r.d = 4
+    table.continued_wait(r)
+    let used = table.group_state(40) ?? { assert false; return }
+    assert !used.no_child_usage
+    table.executed(40, used, .None)
+    let retained = table.group_state(40) ?? { assert false; return }
+    assert !retained.no_child_usage
+    table.born(40, 44, .Alternate)
+    let child = table.group_state(44) ?? { assert false; return }
+    assert child.no_child_usage
+    r.tid = 44
+    r.nr = 61
+    table.continued_wait(r)
+    let changed = table.group_state(44) ?? { assert false; return }
+    assert !changed.no_child_usage
+}

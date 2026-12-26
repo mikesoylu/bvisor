@@ -495,6 +495,7 @@ priv fn poll_supervisor(mut s: Supervisor, mut fds: Vec<u64>, base: u64, tracing
 fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
     fails { std.os.Errno, std.sys.IoError } {
     defer { s.tracer.window.invalidate() }
+    defer { s.tracer.identities.child_poll.release() }
     defer { finish_references(s.kernel.audit) }
     defer { release_trees(s.kernel.mount_handles) }
     defer { s.kernel.pids.flush(-2); s.kernel.pids.release() }
@@ -533,6 +534,12 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
         let workers = fds.len()
         if s.proxy_pidfd >= 0 { fds.push(watch(s.proxy_pidfd)) }
         else if s.kernel.broker >= 0 { fds.push(s.kernel.broker.to_u64()) }
+        // The confined file worker is independent of the read-only
+        // proxy. In Docker, watch the persistent factory instead of
+        // the per-identity child, which rotates during normal use.
+        let files = if s.kernel.vfs.docker.factory >= 0 { s.kernel.vfs.docker.factory }
+            else { s.kernel.vfs.worker }
+        if files >= 0 { fds.push(files.to_u64()) }
         for relay in s.relays { fds.push(relay.channel.to_u64()) }
         let watchdog = fds.len()
         if s.watchdog >= 0 { fds.push(watch(s.watchdog)) }
@@ -854,7 +861,17 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     if o.log_packets && !o.trace { close(o.logs.debug.fd) }
     defer stop_broker(capture)
     ensure(m.owner < 0 || o.network_queues == 1, "only the sandbox owner may configure network queues")?
-    let udp_relay = sandbox_udp_relay(o) && sandbox.is_empty() && m.owner < 0 && resume.task.is_none() &&
+    let replay = if resume.task is .Some(image) {
+        if (m.network == "none" || sandbox_tcp_relay(o)) && sandbox.is_empty() && m.owner < 0 &&
+            !o.shim_docker && !o.system_guest && !o.shim_cni && !o.iouring && !c.hooks.any() {
+            loopback_replay(image)
+        } else { SocketReplay {} }
+    } else { SocketReplay { eligible: true } }
+    // Choose a single transport before configuring eth0. A restored
+    // Linux TCP table needs the packet interface, including for UDP.
+    if m.network == "sandbox" && replay.native_tcp { replay = SocketReplay {} }
+    let udp_relay = sandbox_udp_relay(o) && sandbox.is_empty() && m.owner < 0 &&
+        replay.eligible && !replay.native_tcp &&
         config.hooks.prestart.is_empty() && config.hooks.createRuntime.is_empty()
     let socket_only = udp_relay && sandbox_tcp_relay(o)
     let net = if m.owner < 0 || o.host_network { network_workers(o, c.linux.cni_handle, mut ports, capture.channel, socket_only)? }
@@ -1006,18 +1023,19 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     // A private loopback domain can own its datagram port table.
     // Shared networks and external relays need a common transport.
     let virtual_udp = (kernel.private_tcp_options || udp_relay) && sandbox.is_empty() && !o.system_guest &&
-        !o.shim_cni && !o.iouring && resume.task.is_none()
+        !o.shim_cni && !o.iouring && replay.eligible
     let small = (o.guest_fuse || virtual_udp) && fuse_small_table(config.process, host_limits)?
     let fuse_compat = o.guest_fuse && (o.fuse_compat || small)
     // sandboxexec reserves the conventional low numbers for its first
     // application sockets. Check every slot when publishing ports.
-    let udp_compat = virtual_udp && (small || o.fuse_compat || !o.execution.ports.is_empty())
+    let udp_compat = virtual_udp && (small || o.fuse_compat || !o.execution.ports.is_empty() || replay.compat)
     // Landlock ABI 4 lets the workload add per-thread TCP port
     // restrictions. Keep sockets in the task from creation so even
     // pre-existing sockets obey a later restrict_self at bind/connect.
-    let virtual_tcp = virtual_udp && o.guest_landlock < 4 && (!udp_relay || sandbox_tcp_relay(o))
+    let virtual_tcp = virtual_udp && !replay.native_tcp && o.guest_landlock < 4 && (!udp_relay || sandbox_tcp_relay(o))
     kernel.routes.udp.tcp.enabled = virtual_tcp
     kernel.routes.udp.enabled = virtual_udp
+    kernel.routes.udp.link.tracking = socket_only && track_local
     kernel.routes.udp.link.paused = o.pause_network
     kernel.routes.udp.compat = udp_compat
     kernel.fuse = GuestFuse { enabled: o.guest_fuse, parser: if o.system_guest { -1 } else { decoder.channel },
@@ -1042,6 +1060,10 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     policy.file_sends = policy.file_worker && policy.file_tables() && shared_charge_domain(group)
     kernel.vfs.masks.enabled = policy.file_worker && !policy.system_guest && policy.backend.traced()
     kernel.posix.tracked = policy.queue_lifetime()
+    // A native mq_open or a peer in shared IPC can introduce queue
+    // descriptions carrying O_CLOEXEC in their status flags.
+    kernel.vfs.queue_cloexec = policy.shared_ipc ||
+        (if policy.docker { !policy.docker_queues } else { !policy.file_worker })
     if policy.file_tables() { kernel.vfs.tables.start()? }
     if policy.file_tables() || kernel.posix.tracked {
         filter.closing = table_range_policy(filter.install_flags.is_some())
@@ -1140,6 +1162,8 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     }
     files.route_inputs = prepare_routes(mut kernel.routes, files)?
     errdefer close_all(files.route_inputs)
+    files.ip_inputs = prepare_ip_markers(mut kernel.routes.udp, files, replay)?
+    errdefer close_all(files.ip_inputs)
     // Restore needs the index to reopen proc directories before fork.
     if kernel.proc && files.saved_task.is_some() { kernel.proc_tree = build_proc_tree(kernel) ?? -1 }
     files.proc_inputs = prepare_proc_directories(mut kernel, files)?
@@ -1157,6 +1181,8 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     files.proc_inputs.clear()
     close_all(files.route_inputs)
     files.route_inputs.clear()
+    close_all(files.ip_inputs)
+    files.ip_inputs.clear()
     kernel.init_pid = task.pid
     if kernel.vfs.masks.enabled && files.saved_task.is_none() {
         let _ = kernel.vfs.cwd.private_fs.insert(task.pid)
@@ -1206,6 +1232,8 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         if m.owner < 0 { docker_egress(root, config.mounts, o.execution.private_paths)? }
     }
     kernel.routes.udp.engine_network()
+    ensure((replay.datagrams == 0 && (!virtual_tcp || replay.streams == 0)) || kernel.routes.udp.isolated(),
+        "restored endpoints require isolated loopback")?
     if !kernel.routes.udp.external && bridge.channel >= 0 {
         stop_broker(bridge)
         bridge = Broker { pid: -1, channel: -1 }
@@ -1226,9 +1254,11 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         set_self_cpus(mut original)?
     }
     if files.saved_task is .Some(image) {
-        restored_writes(mut kernel.shutdowns, image, task.pid)?
-        restore_memberships(mut kernel.memberships, image, task)?
-        restored_tcp_segments(mut kernel.tcp_segments, image, task)?
+        if replay.datagrams == 0 {
+            restored_writes(mut kernel.shutdowns, image, task.pid)?
+            restore_memberships(mut kernel.memberships, image, task)?
+        }
+        if !virtual_tcp { restored_tcp_segments(mut kernel.tcp_segments, image, task)? }
     }
     files.buffers = std.bytes.Bytes.new()
     // Only anonymous page replay still needs the sealed image. In
@@ -1320,6 +1350,11 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     let diagnostic_fd = diagnostics.signals
     defer close(diagnostic_fd)
     if o.backend.traced() { tracer.siglog.init = task.pid }
+    // A startContainer hook can leave nonzero child accounting in
+    // the loader before its first traced exec.
+    if o.backend.traced() && !o.system_guest && o.command != "restore" && c.hooks.startContainer.is_empty() {
+        tracer.identities.unaccounted_loader = task.pid
+    }
     tracer.grants.enabled = o.backend.traced() && !o.shim_docker && rec.sandbox.is_empty() && uts_requested(c.process)
     if o.command != "restore" { tracer.grants.start(task.pid, c.process) }
     if o.system_guest { set_rights(mut kernel, task.pid, SYSTEM_ADMIN) }

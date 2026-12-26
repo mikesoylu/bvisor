@@ -1,0 +1,304 @@
+namespace bvisor
+
+// A transport may use only one port table. Images over the live
+// datagram ceiling keep both protocols on the loader's Linux path.
+// Oversized stream tables can keep TCP there independently of UDP.
+@derive(Copy)
+struct SocketReplay {
+    eligible: bool = false
+    datagrams: u64 = 0
+    streams: u64 = 0
+    native_tcp: bool = false
+    compat: bool = false
+}
+
+fn loopback_replay(task: TaskImage) -> SocketReplay {
+    let replay = SocketReplay { eligible: true }
+    let waiting = 0u64
+    // Connected streams carry byte data directly on ordinary low
+    // slots. Only datagrams, passive streams and their aliases need
+    // dispatch for reads and writes. Alias owners precede their dups.
+    let markers = Set.new<i32>()
+    let idle = Set.new<i32>()
+    let inet = Set.new<i32>()
+    for f in task.entries {
+        if f.kind != "inet" { continue }
+        let _ = inet.insert(f.fd)
+        if f.inet is .Some(net) {
+            if net.tcp {
+                replay.streams = replay.streams + 1
+                if net.pending { waiting = waiting + 1 }
+                // Linux reports an initial EPOLLHUP on a fresh TCP_CLOSE
+                // socket. A byte queue also cannot reproduce an abortive
+                // linger close.
+                if net.idle { let _ = idle.insert(f.fd) }
+                if net.backlog.to_u64() > LOOP_STREAM_LIMIT ||
+                    (net.tuning.linger && net.tuning.linger_seconds == 0) { replay.native_tcp = true }
+                if net.peer_port != 0 { continue }
+            } else {
+                replay.datagrams = replay.datagrams + 1
+                if replay.datagrams > UDP_SLOTS || f.bytes > UDP_QUEUE_LIMIT ||
+                    f.datagrams.len() > (UDP_QUEUE_LIMIT - f.bytes) / UDP_OVERHEAD {
+                    return SocketReplay {}
+                }
+            }
+        } else if !markers.contains(f.alias) { continue }
+        if idle.contains(f.alias) { let _ = idle.insert(f.fd) }
+        let _ = markers.insert(f.fd)
+        if !virtual_slot(f.fd.to_u32()) { replay.compat = true }
+    }
+    if replay.streams + waiting > LOOP_STREAM_LIMIT { replay.native_tcp = true }
+    // Descendants may move a high staging slot to a low final number.
+    for item in task.replacements {
+        if markers.contains(item.source) && !virtual_slot(item.fd.to_u32()) { replay.compat = true }
+    }
+    if !idle.is_empty() {
+        for f in task.entries {
+            let watched = false
+            let supported = f.interests.len() <= UDP_POLL_FILES
+            for watch in f.interests {
+                if idle.contains(watch.target) { watched = true }
+                if !inet.contains(watch.target) || (watch.events & 0xffffdc20) != 0 { supported = false }
+            }
+            if watched && !supported { replay.native_tcp = true }
+        }
+    }
+    replay
+}
+
+priv fn replay_address(net: SavedInet, port: u16) -> UdpAddress {
+    UdpAddress { low: if net.ipv6 { 1 } else { UDP_MAPPED | 0x7f000001 }, port }
+}
+
+fn UdpEndpoint.replay_setting(mut ep: UdpEndpoint, level: u32, key: u32, value: u32) {
+    if ep.setting(level, key) != value { ep.options.insert((level.to_u64() << 32) | key.to_u64(), value) }
+}
+
+fn UdpEndpoint.replay_switch(mut ep: UdpEndpoint, level: u32, key: u32, enabled: bool) {
+    ep.replay_setting(level, key, if enabled { 1 } else { 0 })
+}
+
+// Match saved_packet_options and saved_multicast_options. No guest
+// option bytes or interface numbers are submitted to a host IP socket.
+priv fn UdpEndpoint.replay_options(mut ep: UdpEndpoint, net: SavedInet) {
+    ep.replay_switch(1, 6, net.packet.broadcast)
+    ep.replay_switch(1, 15, net.reuse_port)
+    ep.replay_switch(1, 25, net.tuning.loopback_device)
+    ep.replay_switch(0, 11, net.packet.receive_errors)
+    if net.ipv6 { ep.replay_switch(41, 25, net.packet.receive_errors6) }
+    let v6 = net.ipv6
+    let level = if v6 { 41u32 } else { 0u32 }
+    let p = net.packet
+    ep.replay_switch(level, if v6 { 49 } else { 8 }, p.info)
+    ep.replay_switch(level, if v6 { 74 } else { 20 }, p.original)
+    ep.replay_switch(level, if v6 { 51 } else { 12 }, p.receive_hops)
+    ep.replay_switch(level, if v6 { 66 } else { 13 }, p.receive_class)
+    ep.replay_setting(level, if v6 { 67 } else { 1 }, p.traffic.to_u32())
+    if p.hops is .Some(n) { ep.replay_setting(level, if v6 { 16 } else { 2 }, n.to_u32()) }
+    if p.discovery is .Some(n) { ep.replay_setting(level, if v6 { 23 } else { 10 }, n.to_u32()) }
+    let m = net.multicast
+    ep.replay_setting(level, if v6 { 17 } else { 32 }, m.outgoing.to_u32())
+    ep.replay_setting(level, if v6 { 18 } else { 33 }, m.hops.to_u32())
+    ep.replay_switch(level, if v6 { 19 } else { 34 }, m.loopback)
+    ep.replay_switch(level, if v6 { 29 } else { 49 }, m.all_groups)
+    for group in net.memberships {
+        ep.groups.push(UdpAddress { high: group.high, low: if v6 { group.low } else { UDP_MAPPED | group.low } })
+    }
+}
+
+fn ip_queue_tuning(net: SavedInet) -> UnixTuning {
+    let t = net.tuning
+    UnixTuning {
+        lowat: t.receive_lowat, receive_us: t.receive_us, send_us: t.send_us, peek_offset: t.peek_offset,
+        keepalive: net.keepalive, linger: t.linger, linger_seconds: t.linger_seconds,
+    }
+}
+
+priv fn UdpEndpoint.replay_marker(mut ep: UdpEndpoint, reader: i32, net: SavedInet)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let marker = ip_queue_tuning(net)
+    marker.rcvbuf = net.rcvbuf
+    restore_unix_tuning(reader, marker)?
+    if net.sndbuf != 0 { socket_buf(ep.writer, 7, net.sndbuf)? }
+    ep.rcvbuf = socket_scalar(reader, 8)?
+    ep.sndbuf = socket_scalar(ep.writer, 7)?
+    ep.shutdown_marker(net.udp_shutdown.to_u32())?
+}
+
+fn UdpDomain.replay_ip(d: UdpDomain, reader: i32, writer: i32, net: SavedInet)
+    -> UdpEndpoint needs { Linux } fails { Error, std.os.Errno } {
+    validate_inet(net)?
+    let family = if net.ipv6 { 10u32 } else { 2u32 }
+    let local = if net.wildcard { udp_any(family) } else { replay_address(net, net.port) }
+    local.port = net.port
+    // The private standalone namespace has one mapped UID. Fresh
+    // sockets use the same ID from the pinned caller's status.
+    let ep = UdpEndpoint { cookie: route_cookie(reader)?, inode: stat_words(reader)?[1], writer,
+        uid: Linux.uid(), family, local, connected: net.peer_port != 0, bound: net.port != 0,
+        sandbox: !d.link.channels.is_empty(),
+        default_ttl: d.default_ttl, reuse: net.reuse, reuse_port: net.reuse_port, broadcast: net.packet.broadcast,
+        v6only: net.v6only }
+    if ep.connected { ep.peer = replay_address(net, net.peer_port) }
+    ep
+}
+
+priv fn UdpDomain.replay_endpoint(mut d: UdpDomain, f: FileImage, net: SavedInet, data: [u8], slots: LoaderSlots)
+    -> i32 needs { Linux } fails { Error, std.os.Errno } {
+    let pair = udp_marker((f.flags & 0x800).to_i32())?
+    defer close(pair.0)
+    errdefer close(pair.1)
+    let ep = d.replay_ip(pair.0, pair.1, net)?
+    ep.rcvbuf = UDP_QUEUE_LIMIT.to_u32()
+    ep.replay_options(net)
+    let pos = 0u64
+    for msg in f.datagrams {
+        let end = pos + msg.size.to_u64()
+        let payload = std.bytes.Bytes.new()
+        payload.push_bytes(data[pos..end])
+        let packet = UdpPacket { src: replay_address(net, msg.source), dst: replay_address(net, net.port),
+            hops: msg.hops ?? 64, class: msg.traffic ?? 0, payload }
+        ep.enqueue(move packet, false)
+        pos = end
+    }
+    ensure(pos == data.len() && ep.queue.len() == f.datagrams.len() && (ep.queue.is_empty() || ep.notified),
+        "cannot restore UDP readiness")?
+    // A lower receive limit may have been set after the queue filled.
+    // Restore the limit and shutdown bits only after the wake record.
+    ep.replay_marker(pair.0, net)?
+    let edge = ep.hangup
+    errdefer close(edge)
+    let reader = slots.duplicate(pair.0)?
+    d.insert(move ep)
+    reader
+}
+
+priv fn discard_ip_markers(mut d: UdpDomain) needs { Linux } {
+    while !d.endpoints.is_empty() {
+        let ep = d.endpoints.pop() ?? { break }
+        close(ep.hangup)
+        close(ep.writer)
+    }
+    d.by_cookie = Map.new<u64, u64>()
+    while !d.tcp.sockets.is_empty() { d.tcp.retire(0) }
+}
+
+fn prepare_ip_markers(mut d: UdpDomain, files: Files, replay: SocketReplay) -> Vec<i32>
+    needs { Linux } fails { Error, std.os.Errno } {
+    let readers = Vec.new<i32>()
+    let streams = if d.tcp.enabled { replay.streams } else { 0u64 }
+    if replay.datagrams == 0 && streams == 0 { return readers }
+    let .Some(task) = files.saved_task else { fail Error { message: "missing socket image" } }
+    ensure(d.replayable() && d.endpoints.is_empty() && d.tcp.sockets.is_empty() &&
+        replay.datagrams <= UDP_SLOTS && streams <= LOOP_STREAM_LIMIT &&
+        descriptor_bytes(task)? == files.buffers.len(), "invalid socket restore context")?
+    if replay.datagrams > 0 { let _ = udp_endpoints(task.entries)? }
+    d.initialize()?
+    let slots = loader_slots(files)?
+    errdefer { close_all(readers); discard_ip_markers(mut d) }
+    let pos = 0u64
+    for f in task.entries {
+        if f.inet is .Some(net) && !net.tcp {
+            let data = files.buffers.view_range(pos, pos + f.bytes)
+            readers.push(d.replay_endpoint(f, net, data, slots)?)
+        } else { readers.push(-1) }
+        pos = pos + f.bytes
+    }
+    if streams > 0 { d.replay_streams(task, files.buffers, slots, mut readers)? }
+    ensure(d.endpoints.len() == replay.datagrams && d.tcp.sockets.len() == streams,
+        "restored endpoint count mismatch")?
+    readers
+}
+
+// Run after unprivileged bind, port reuse, peer and queue-charge checks.
+// Replace validation sockets before aliases and epoll watches are built.
+// The supervisor never exposes the temporary IP sockets to guest code.
+fn install_ip_markers(task: TaskImage, readers: Vec<i32>) needs { Linux } fails { Error, std.os.Errno } {
+    if readers.is_empty() { return }
+    ensure(task.entries.len() == readers.len(), "invalid restored socket table size")?
+    for i in 0..readers.len() {
+        if readers[i] < 0 { continue }
+        let f = task.entries[i]
+        ensure(f.kind == "inet" && f.alias < 0 && f.inet.is_some(), "invalid restored socket target")?
+        let _ = Linux.dup(readers[i], f.fd)?
+        close(readers[i])
+    }
+}
+
+test "loopback replay never splits a transport across two port tables" {
+    let task = TaskImage { cwd: "/", umask: 0 }
+    let f = FileImage { fd: FUSE_FIRST.to_i32(), kind: "inet", path: "", offset: 0, flags: 0,
+        device: 0, inode: 1, size: 0, seconds: 0, nanos: 0 }
+    let net = SavedInet { ipv6: false, wildcard: true, port: 0, idle: true, tcp: false }
+    f.inet = .Some(net.clone())
+    task.entries.push(f.clone())
+    let replay = loopback_replay(task)
+    assert replay.eligible && replay.datagrams == 1 && replay.streams == 0 && !replay.compat
+    task.replacements.push(ForkReplacement { tid: 2, fd: 5, source: f.fd })
+    assert loopback_replay(task).compat
+    task.replacements.clear()
+    let alias = f.clone()
+    alias.fd = 4
+    alias.alias = f.fd
+    alias.inet = .None
+    task.entries.push(alias)
+    assert loopback_replay(task).compat
+    net.tcp = true
+    let listener = f.clone()
+    listener.fd = f.fd + 1
+    listener.inet = .Some(net)
+    task.entries.push(listener.clone())
+    assert loopback_replay(task).streams == 1 && loopback_replay(task).datagrams == 1
+    task.entries[0].bytes = SOCKET_QUEUE_LIMIT
+    for _ in 0..11 { task.entries[0].datagrams.push(Datagram { source: 4, size: 0 }) }
+    assert !loopback_replay(task).eligible
+    task.entries.clear()
+    for _ in 0..UDP_SLOTS { task.entries.push(f.clone()) }
+    assert loopback_replay(task).eligible
+    task.entries.push(f.clone())
+    assert !loopback_replay(task).eligible
+    task.entries.clear()
+    let connected = f.clone()
+    connected.fd = 6
+    connected.inet = .Some(SavedInet { tcp: true, ipv6: false, wildcard: false,
+        port: 5000, peer_port: 5001, sndbuf: 65536, rcvbuf: 65536 })
+    task.entries.push(connected)
+    assert !loopback_replay(task).compat
+    task.entries.clear()
+    for _ in 0..LOOP_STREAM_LIMIT { task.entries.push(listener.clone()) }
+    assert !loopback_replay(task).native_tcp
+    task.entries.push(listener)
+    assert loopback_replay(task).native_tcp
+}
+
+test "loopback replay keeps unsupported close and handshake contracts on one TCP stack" {
+    let task = TaskImage { cwd: "/", umask: 0 }
+    let endpoint = FileImage { fd: 6, kind: "inet", path: "", offset: 0, flags: 0,
+        device: 0, inode: 1, size: 0, seconds: 0, nanos: 0 }
+    let net = SavedInet { ipv6: false, wildcard: true, port: 0, idle: true, tcp: true }
+    endpoint.inet = .Some(net.clone())
+    task.entries.push(endpoint.clone())
+    assert !loopback_replay(task).native_tcp
+    let poll = endpoint.clone()
+    poll.fd = 7
+    poll.kind = "epoll"
+    poll.inet = .None
+    poll.interests.push(Interest { target: 6, events: 1, data: 0 })
+    task.entries.push(poll)
+    assert !loopback_replay(task).native_tcp
+    task.entries[1].interests[0].events = POLL_EDGE | 1
+    assert loopback_replay(task).native_tcp
+    task.entries[1].interests[0].events = 1
+    task.entries[1].interests.push(Interest { target: 19, events: 1, data: 1 })
+    assert loopback_replay(task).native_tcp
+    task.entries.clear()
+    net.tuning.linger = true
+    endpoint.inet = .Some(net.clone())
+    task.entries.push(endpoint)
+    assert loopback_replay(task).native_tcp
+    net.tuning.linger_seconds = 1
+    task.entries[0].inet = .Some(net.clone())
+    assert !loopback_replay(task).native_tcp
+    net.tuning.defer_seconds = 3
+    task.entries[0].inet = .Some(net)
+    assert !loopback_replay(task).native_tcp
+}

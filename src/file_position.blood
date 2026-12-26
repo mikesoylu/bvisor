@@ -5,6 +5,14 @@ namespace bvisor
 // the checked AIO vector format. Successful sequential transfers use
 // one read or write on the pinned description to advance its offset.
 const POSITION_WRITE: u64 = 8192
+const POSITION_APPEND: u32 = 16
+const POSITION_NOAPPEND: u32 = 32
+
+priv fn vector_hints(write: bool, flags: u32) -> bool {
+    let append = flags & (POSITION_APPEND | POSITION_NOAPPEND)
+    (flags & ~7u32) == append && (append == 0 ||
+        (write && (append == POSITION_APPEND || append == POSITION_NOAPPEND)))
+}
 
 fn position_filter(mut b: std.bytes.Bytes) {
     for nr in [17u32, 18] {
@@ -49,11 +57,11 @@ priv fn positioned_request(r: Request) -> Option<FileOperation> {
     let current = regular || (r.nr >= 327 && r.d == 0xffffffffffffffff)
     let offset = if current { 0u64 } else { r.d }
     // Private shmem is already synchronous. HIPRI affects direct
-    // I/O, excluded after the live descriptor lookup. Requests for
-    // NOWAIT, per-operation append or atomic I/O need their own path.
+    // I/O, excluded after the live descriptor lookup. A per-call
+    // append override needs one write on the original description.
     if offset > 0x7fffffffffffffff || r.c == 0 ||
         (op > 1 && (r.c > 64 || (!regular && r.e != 0))) ||
-        (r.nr >= 327 && (r.flags6 & ~7u32) != 0) ||
+        (r.nr >= 327 && !vector_hints(r.nr == 328, r.flags6)) ||
         (op == 0 && r.c > AIO_TRANSFER) || (op == 1 && r.c > POSITION_WRITE) { return .None }
     .Some(FileOperation { target: (r.a & 0xffffffff).to_u32(), op, address: r.b, count: r.c, offset, current })
 }
@@ -105,6 +113,8 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, single: bo
     -> Option<u64> needs { Linux } fails { std.os.Errno } {
     let request = positioned_request(r) ?? { return .None }
     let write = request.op == 1 || request.op == 8
+    let override = r.nr == 328 && (r.flags6 & (POSITION_APPEND | POSITION_NOAPPEND)) != 0
+    if override && k.docker { return .None }
     if request.current && !write && (!single || k.shared_vm || r.tid.to_i32() != k.init_pid ||
         !output_access(tasks, r).use_vm) { return .None }
     let holder = k.vfs.tables.borrow(tasks, r) ?? { return .None }
@@ -120,23 +130,35 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, single: bo
     if (flags & O_PATH) != 0 { fail std.os.Errno { code: 9 } }
     let t = aio_transfer(r, request) ?? { return .None }
     if t.size == 0 || (write && t.size > POSITION_WRITE) || !k.vfs.file_actor(r)? { return .None }
-    let packet = std.bytes.Bytes.with_capacity(16 + (if write { t.size } else { 0u64 }))
-    packet.push_u32_le(if write { 18u32 } else { 17u32 })
-    packet.push_u32_le(t.size.to_u32())
-    packet.push_u64_le(if t.current { 0xffffffffffffffff } else { t.offset })
+    let packet = std.bytes.Bytes.new()
+    if (write || k.docker) && !override {
+        packet = std.bytes.Bytes.with_capacity(16 + (if write { t.size } else { 0u64 }))
+        packet.push_u32_le(if write { 18u32 } else { 17u32 })
+        packet.push_u32_le(t.size.to_u32())
+        packet.push_u64_le(if t.current { 0xffffffffffffffff } else { t.offset })
+    }
     if write {
         // The worker holds the same open description. One write or
         // pwrite preserves atomic O_APPEND and only write advances
         // the shared file position. Never emulate append with a seek.
         // Keep SIGXFSZ and fault-driven partial writes in the caller.
         if (io_file_limit(r) ?? 0) != 0xffffffffffffffff { return .None }
+        if override { packet = std.bytes.Bytes.with_capacity(t.size) }
         for part in t.buffers {
             let bytes = r.input(part.address, part.size) ?? { return .None }
             packet.push_bytes(bytes)
         }
     }
     if !r.valid() { return .None }
-    let amount = if write {
+    let amount = if override {
+        // Use the same pinned pwritev2 interface as private AIO. This
+        // keeps the file worker's byte-count filter intact. Never
+        // toggle shared O_APPEND, or emulate an append with two calls.
+        let ptr = copy_in(packet)?
+        defer Linux.free(ptr)
+        let off = if t.current { -1i64 } else { t.offset.to_i64() }
+        Linux.write_vector(328, fd.to_i64(), [ptr, t.size], 1, off, 0, r.flags6.to_i64())?.to_u64()
+    } else if write {
         let reply = file_reply(k.vfs.worker, fd, packet, 4, true)?
         let n = std.bytes.load_u32_le(reply, 4).to_u64()
         if n > t.size { fail std.os.Errno { code: 5 } }
@@ -217,13 +239,14 @@ test "private scalar I/O shares offsets and ignores unused syscall arguments" {
     }
 }
 
-test "private vector I/O takes sync and priority hints without overriding append" {
+test "private vector I/O accepts one append override only on a write" {
     for nr in [327u32, 328] {
         for bits in 0..128 {
             let r = Request { fd: -1, id: 0, tid: 0, nr, a: 7, b: 1024, c: 2, d: 8, flags6: bits.to_u32() }
-            assert positioned_request(r).is_some() == (bits < 8)
+            let valid = bits < 8 || (nr == 328 && ((bits >= 16 && bits < 24) || (bits >= 32 && bits < 40)))
+            assert positioned_request(r).is_some() == valid
             r.d = 0xffffffffffffffff
-            assert positioned_request(r).is_some() == (bits < 8)
+            assert positioned_request(r).is_some() == valid
         }
     }
 }

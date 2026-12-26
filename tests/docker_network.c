@@ -9,6 +9,7 @@
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -96,6 +97,29 @@ static void named_packets(int sender, int reader, const struct sockaddr *target,
     assert(recv(reader, received, sizeof(received), 0) == 64 && !memcmp(received, bytes, 64));
     segments[31].iov_base = NULL;
     assert(sendmsg(sender, &msg, 0) == -1 && errno == EFAULT);
+
+    /* The name must be checked even when a payload page fails. */
+    void *guard = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(guard != MAP_FAILED);
+    segments[31].iov_base = guard;
+    assert(sendmsg(sender, &msg, 0) == -1 && errno == EFAULT);
+    msg.msg_namelen = 3;
+    assert(sendmsg(sender, &msg, 0) == -1 && errno == EINVAL);
+    msg.msg_namelen = len;
+    msg.msg_name = guard;
+    assert(sendmsg(sender, &msg, 0) == -1 && errno == EFAULT);
+    assert(munmap(guard, 4096) == 0);
+
+    /* A padded destination and payload can exceed the gather limit
+     * together even when the datagram fits. */
+    struct sockaddr_storage padded = {0};
+    memcpy(&padded, target, len);
+    char large[65420], copy[65420];
+    memset(large, 0xA5, sizeof(large));
+    large[0] = 0x11;
+    large[sizeof(large) - 1] = 0x33;
+    assert(sendto(sender, large, sizeof(large), 0, (void *)&padded, sizeof(padded)) == sizeof(large));
+    assert(recv(reader, copy, sizeof(copy), 0) == sizeof(copy) && !memcmp(copy, large, sizeof(copy)));
     assert(recv(reader, data, sizeof(data), MSG_DONTWAIT) == -1 && errno == EAGAIN);
 }
 
