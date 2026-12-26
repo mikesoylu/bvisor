@@ -59,6 +59,10 @@ Run `docker run --rm -it alpine /bin/sh` inside the system guest for an interact
 
 Use the default private namespaces. Sharing the controller's PID, IPC, UTS or network namespace or joining another container's PID namespace is unsupported. The controller can still manage every workload. Protect its Docker socket and avoid sharing writable volumes between tenants.
 
+Blood applies [per-workload budgets](src/nested_resources.blood) before it starts the image. Use Docker's `--memory`, `--pids-limit` and `--cpus` to request smaller limits. An unlimited memory or task setting, or one at least as large as the parent, gets one eighth of the parent with a ceiling of 1 GiB or 256 tasks. CPU time is capped at half the parent's quota per equivalent period. The runtime rejects launches whose combined memory or task reservations would exceed three quarters of the parent. The remaining quarter gives the controller room to operate.
+
+Each workload has a private boot ID and its own resource counters. The cgroup hierarchy is read-only in the workload. Changing limits through the trusted controller after launch can override these protections. Budget separately for image data, logs, and any shared volume.
+
 Docker's `--hostname` follows the container's UTS namespace, including during `docker exec`. Blood tracks UTS membership, stores the hostname and domain name and answers `uname` and the corresponding proc file lookups. A system guest can have up to 256 active or pending private UTS namespaces. After the last member leaves, Blood retains the 64 most recently vacated name records for processes that rejoin through saved handles. Rejoining an older empty namespace starts with the system guest's names.
 
 A nested Docker container sees its own cgroup as `0::/` in `/proc/self/cgroup` and its limits under `/sys/fs/cgroup`. Blood supports up to 256 private cgroup namespaces. It snapshots canonical proc membership files at open time. Create a namespace from a cgroup with a UTF-8 path free of newlines. A pidfd `setns` can join UTS, IPC, network and cgroup namespaces together. Use separate calls for other namespace types.

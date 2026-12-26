@@ -181,6 +181,63 @@ def check_interactive_shell(guest, image):
     assert "/dev/pts/" in result and "jobs-ok" in result and "can't" not in result, result
 
 
+def check_workload_accounts(guest):
+    # Linux must enforce the CPU, process and memory ceilings. Blood
+    # answers sysinfo from the same leaf, even on a fresh docker exec.
+    guest("docker", "run", "--rm", "--network=none", "--memory=64m", "--pids-limit=8", "--cpus=0.25",
+          "local:probe", "/bin/perl", "-e", r"""
+        sub read_one {
+            open(my $f, "<", $_[0]) or die "$_[0]: $!";
+            return scalar readline($f);
+        }
+        my $info = "\0" x 112;
+        die "sysinfo: $!" unless syscall(99, $info) == 0;
+        die "total" unless unpack("x32Q", $info) == 67108864;
+        die "process count" unless unpack("x80S", $info) == 1;
+        die "meminfo" unless read_one("/proc/meminfo") =~ /^MemTotal:\s+65536 kB/;
+        die "cpu" unless read_one("/sys/fs/cgroup/cpu.max") eq "25000 100000\n";
+        die "oom" unless read_one("/sys/fs/cgroup/memory.oom.group") == 1;
+        die "shmmax" unless read_one("/proc/sys/kernel/shmmax") == 67108864;
+        die "loadavg" unless read_one("/proc/loadavg") =~ m{ \d+/1 1\s*$};
+        for my $key ("memory.max", "pids.max", "cpu.max", "cgroup.procs") {
+            die "writable $key" if open(my $f, ">", "/sys/fs/cgroup/$key");
+        }
+        for my $path ("/proc/gvisor/spec_environ", "/proc/sentry-meminfo") {
+            die "private $path" if open(my $f, "<", $path);
+        }
+        my @children;
+        for (1..8) {
+            my $pid = fork();
+            if (!defined $pid) { die "fork: $!" unless $! == 11; last }
+            if (!$pid) { sleep 5; exit 0 }
+            push @children, $pid;
+        }
+        die "pids.max" unless scalar(@children) == 7;
+        kill 9, @children;
+        waitpid($_, 0) for @children;
+    """)
+    controller = guest("cat", "/proc/sys/kernel/random/boot_id")
+    seen = {controller}
+    for name, sibling in (("fs1", "fs2"), ("fs2", "fs1")):
+        other = guest("docker", "inspect", "--format", "{{.State.Pid}}", sibling)
+        boot = guest("docker", "exec", name, "/bin/busybox", "cat", "/proc/sys/kernel/random/boot_id")
+        assert boot not in seen and len(boot) == 36, (name, boot, seen)
+        seen.add(boot)
+        guest("docker", "exec", name, "/bin/perl", "-e", r"""
+            my $pid = int($ARGV[0]);
+            die "peer process" if -d "/proc/$pid";
+            die "peer signal: $!" unless syscall(62, $pid, 0) < 0 && $! == 3;
+            die "peer pidfd: $!" unless syscall(434, $pid, 0) < 0 && $! == 3;
+            open(my $uuid, "<", "/proc/sys/kernel/random/boot_id") or die $!;
+            die "unstable boot ID" unless <$uuid> eq "$ARGV[1]\n";
+            for my $name ("memory.max", "pids.max", "cpu.max") {
+                open(my $limit, "<", "/sys/fs/cgroup/$name") or die $!;
+                die "unlimited $name" unless <$limit> =~ /^[1-9][0-9]*/;
+            }
+        """, other, boot)
+    print("Private procfs, PID targeting, sysinfo and enforced workload limits passed.")
+
+
 def check_nested_devices(guest):
     # Give both servers the exact same target. Docker's default filter
     # denies mount before it reaches Blood, so this test uses the outer
@@ -221,6 +278,7 @@ def check_nested_devices(guest):
             raise
     for name, mode in (("fs1", "700"), ("fs2", "755"), ("fs1", "700")):
         assert guest("docker", "exec", name, "/bin/busybox", "stat", "-c", "%a", "/tmp/view") == mode
+    check_workload_accounts(guest)
     # Check the Blood policy even when the inner daemon adds no filter.
     # A name with owner-search permission must resolve only locally.
     serials = []

@@ -1,0 +1,118 @@
+namespace bvisor
+
+// A namespace's accounting starts when its reaper execs. The last
+// tracked exit releases its reservation. Never charge an exec twice.
+struct ResourceView {
+    id: u64 = 0
+    dir: str = ""
+    group: str
+    memory: u64
+    tasks: u64
+    boot: u64
+    uuid: str
+    loads: Loads = Loads {}
+}
+
+priv fn nested_limit(raw: str, parent: u64, ceiling: u64, unit: u64) -> u64 fails { std.os.Errno } {
+    let value = if raw == "max" { parent } else { number(raw) ?? { fail std.os.Errno { code: 5 } } }
+    // systemd's default TasksMax can exceed the entire sandbox.
+    let limit = if value >= parent { std.num.min(parent / 8, ceiling) } else { value }
+    if limit < unit { fail std.os.Errno { code: 28 } }
+    limit / unit * unit
+}
+
+priv fn reserve_nested(remaining: u64, amount: u64) -> u64 fails { std.os.Errno } {
+    if amount > remaining { fail std.os.Errno { code: 28 } }
+    remaining - amount
+}
+
+priv fn nested_write(root: i32, name: str, value: str) needs { Linux } fails { std.os.Errno } {
+    let file = provide { std.mem.Arena } {
+        Linux.open_in(437, root.to_i64(), cstr(name)?, [0x80001, 0, 0x0f], 24)?.to_i32()
+    }
+    defer close(file)
+    if Linux.write(file, value)? != value.len().to_i64() { fail std.os.Errno { code: 5 } }
+}
+
+// Bound CPU bursts even for a container with an unlimited Docker quota.
+// CPU time is replenished each period, unlike memory and task slots.
+priv fn nested_cpu(parent: str, current: str) -> str fails { std.os.Errno } {
+    let outer = parent.split(" ")
+    let inner = current.split(" ")
+    if outer.len() != 2 || inner.len() != 2 { fail std.os.Errno { code: 5 } }
+    let quota = number(outer[0]) ?? { fail std.os.Errno { code: 5 } }
+    let period = number(outer[1]) ?? 0
+    let interval = number(inner[1]) ?? 0
+    if period < 1000 || interval < 1000 || interval > 1000000 || quota > 0xffffffffffff ||
+        quota < 2000 { fail std.os.Errno { code: 28 } }
+    let cap = quota * interval / period / 2
+    if cap < 1000 { fail std.os.Errno { code: 28 } }
+    if inner[0] != "max" && (number(inner[0]) ?? { fail std.os.Errno { code: 5 } }) <= cap {
+        return current.clone()
+    }
+    "$cap $interval"
+}
+
+fn admit_nested(mut k: Kernel, id: u64, leaf: str) needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if !docker_leaf(leaf) || k.pids.views.contains(id) { fail std.os.Errno { code: 1 } }
+    let relative = leaf[0..leaf.len() - "/cgroup.procs".len()]
+    let group = "${k.group}/system/$relative"
+    let base = open("${k.group}/system", O_PATH | DIRECTORY | NOFOLLOW | CLOEXEC, 0)?
+    defer close(base)
+    let root = provide { std.mem.Arena } {
+        Linux.open_in(437, base.to_i64(), cstr(relative)?, [0x290000, 0, 0x0f], 24)?.to_i32()
+    }
+    defer close(root)
+    if fs_type(root)? != 0x63677270 { fail std.os.Errno { code: 1 } }
+    let memory = number(proc_text("${k.group}/memory.max").trim()) ?? 0
+    let tasks = number(proc_text("${k.group}/pids.max").trim()) ?? 0
+    let bytes = nested_limit(proc_text("$group/memory.max").trim(), memory, 1073741824, 4096)?
+    let pids = nested_limit(proc_text("$group/pids.max").trim(), tasks, 256, 1)?
+    let cpu = nested_cpu(proc_text("${k.group}/cpu.max").trim(), proc_text("$group/cpu.max").trim())?
+    // Reserve a quarter of the guest for PID 1 and its services. Account
+    // for increases made by a trusted administrator since admission.
+    let available = reserve_nested(memory / 4 * 3, bytes)?
+    let slots = reserve_nested(tasks / 4 * 3, pids)?
+    for key in k.pids.views.keys_view() {
+        if k.pids.views.get_view(key) is .Some(view) {
+            if view.group == group { fail std.os.Errno { code: 16 } }
+            let ram = number(proc_text("${view.group}/memory.max").trim()) ?? memory
+            let count = number(proc_text("${view.group}/pids.max").trim()) ?? tasks
+            available = reserve_nested(available, std.num.max(ram, view.memory))?
+            slots = reserve_nested(slots, std.num.max(count, view.tasks))?
+        }
+    }
+    if (number(proc_text("$group/memory.current").trim()) ?? memory) > bytes ||
+        (number(proc_text("$group/pids.current").trim()) ?? tasks) > pids { fail std.os.Errno { code: 28 } }
+    for (name, limit) in [("pids.max", "$pids"), ("memory.oom.group", "1"),
+        ("memory.max", "$bytes"), ("cpu.max", cpu)] {
+        if proc_text("$group/$name").trim() != limit { nested_write(root, name, limit)? }
+        if proc_text("$group/$name").trim() != limit { fail std.os.Errno { code: 5 } }
+    }
+    k.pids.views.insert(id, ResourceView { id, group, memory: bytes, tasks: pids, boot: std.sys.Clock.now(), uuid: boot_id()? })
+}
+
+// Only the controller may fall back to the outer PID table. Fail
+// closed during a partial launch or while tearing a workload down.
+fn resource_view(k: Kernel, tid: i32) -> ResourceView needs { Linux } fails { std.os.Errno } {
+    if k.system_guest && k.pids.nested.members.lookup(tid) is .Some(id) {
+        let view = k.pids.views.lookup(id) ?? { fail std.os.Errno { code: 3 } }
+        view.memory = number(proc_text("${view.group}/memory.max").trim()) ?? view.memory
+        return view
+    }
+    ResourceView { dir: k.dir.clone(), group: k.group.clone(), memory: k.memory, tasks: k.tasks,
+        uuid: k.boot_id.clone(), boot: k.boot, loads: k.loads }
+}
+
+test "nested resource reservations honor tighter limits and cannot wrap" {
+    assert nested_limit("max", 65536, 1073741824, 4096)? == 8192
+    assert nested_limit("19166", 4096, 256, 1)? == 256
+    assert nested_limit("12", 4096, 256, 1)? == 12
+    assert (try nested_limit("", 4096, 256, 1)) is .Err(_)
+    assert (try nested_limit("max", 4096, 4096, 4096)) is .Err(_)
+    assert reserve_nested(100, 100)? == 0
+    assert (try reserve_nested(100, 101)) is .Err(_)
+    assert nested_cpu("375000 100000", "max 100000")? == "187500 100000"
+    assert nested_cpu("100000 100000", "40000 100000")? == "40000 100000"
+    assert nested_cpu("100000 100000", "40000 50000")? == "25000 50000"
+}

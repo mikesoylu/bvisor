@@ -235,6 +235,40 @@ fn Request.path(r: Request, addr: u64) -> str needs { Linux } fails { std.os.Err
 // A process alias can also exist on the real PID-only proc mount.
 // Once selected, a masked or unreadable table must return an error
 // without falling back to the raw kernel table on that path.
+priv fn resource_path(path: str, system: bool) -> bool {
+    match path {
+        "/proc/stat" | "/proc/loadavg" | "/proc/meminfo" | "/proc/vmstat" | "/proc/uptime" |
+        "/proc/cgroups" | "/proc/sys/fs/aio-nr" | "/proc/sys/fs/file-nr" | "/proc/sys/kernel/random/boot_id" |
+        "/proc/pressure/cpu" | "/proc/pressure/memory" | "/proc/pressure/io" => true,
+        "/proc/sys/kernel/shmmax" | "/proc/sys/kernel/shmall" => system,
+        _ => false,
+    }
+}
+
+priv fn resource_file(k: Kernel, view: ResourceView, path: str) -> Option<str> needs { Linux, std.sys.Clock } {
+    match path {
+        "/proc/cgroups" => .Some(proc_controllers(if view.group.is_empty() { "" }
+            else { proc_text("${view.group}/cgroup.controllers") })),
+        "/proc/sys/fs/aio-nr" => .Some("${proc_aio_reserved(k.aio, k.pids, view.id)}\n"),
+        "/proc/sys/fs/file-nr" => proc_file_nr(view, k.pids),
+        "/proc/pressure/cpu" => .Some(group_control(view.group, "cpu.pressure") ?? { return .None }),
+        "/proc/pressure/memory" => .Some(group_control(view.group, "memory.pressure") ?? { return .None }),
+        "/proc/pressure/io" => .Some(group_control(view.group, "io.pressure") ?? { return .None }),
+        "/proc/stat" => .Some(proc_stats(view, k.cpu, k.pids)),
+        "/proc/loadavg" => .Some(proc_load(view, k.pids)),
+        "/proc/sys/kernel/random/boot_id" => .Some("${view.uuid}\n"),
+        "/proc/meminfo" => .Some(meminfo(view.memory, proc_memory(view, false))),
+        "/proc/vmstat" => .Some(vmstat(view.memory, proc_memory(view, true))),
+        "/proc/uptime" => {
+            let cs = (std.sys.Clock.now() - view.boot) / 10000000
+            .Some("${cs / 100}.${cs / 10 % 10}${cs % 10} 0.00\n")
+        },
+        "/proc/sys/kernel/shmmax" => .Some("${view.memory}\n"),
+        "/proc/sys/kernel/shmall" => .Some("${view.memory / 4096}\n"),
+        _ => .None,
+    }
+}
+
 fn lookup_virtual(k: Kernel, path: str, resolve: u64, request: Option<Request>)
     -> Option<str> needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     if k.system_guest && path.starts_with("/proc/") && (path.ends_with("/status") || path.ends_with("/comm") ||
@@ -267,7 +301,10 @@ fn lookup_virtual(k: Kernel, path: str, resolve: u64, request: Option<Request>)
             return .Some(table)
         }
     }
+    let nested = k.system_guest && request is .Some(caller) && k.pids.nested.members.contains(caller.tid.to_i32())
+    if nested && (path == SPEC_ENVIRON || path == "/proc/sentry-meminfo") { fail std.os.Errno { code: 2 } }
     let result = virtual_file(k, path, request)
+    if nested && resource_path(path, true) && result.is_none() { fail std.os.Errno { code: 2 } }
     // A stale request or unreadable IPC snapshot must never fall
     // through to the real table of anonymous backing segments.
     if k.system_guest && result.is_none() && (path == "/proc/sysvipc/shm" ||
@@ -292,6 +329,11 @@ priv fn virtual_file(k: Kernel, path: str, request: Option<Request>) -> Option<s
     }
     if !k.proc { return .None }
     if !k.stubs.is_empty() && k.stubs.contains(path) { return .Some("") }
+    if resource_path(path, k.system_guest) {
+        let tid = if request is .Some(r) { r.tid.to_i32() } else { 0i32 }
+        let view = resource_view(k, tid) ?? { return .None }
+        return resource_file(k, view, path)
+    }
     if path.starts_with("/proc/net/") {
         if proc_alias_masked(k.masks, true) { return .None }
         if !k.masks.is_empty() {
@@ -321,15 +363,8 @@ priv fn virtual_file(k: Kernel, path: str, request: Option<Request>) -> Option<s
         _ if path == SPEC_ENVIRON => read_environment(k, request),
         "/proc/sentry-meminfo" => .Some(sentry_meminfo(proc_numeric("/proc/self/status"))),
         "/proc/mounts" if !proc_alias_masked(k.masks, false) => .Some(proc_mount_table(k.init_pid) ?? { return .None }),
-        "/proc/cgroups" => .Some(proc_controllers(if k.group.is_empty() { "" }
-            else { proc_text("${k.group}/cgroup.controllers") })),
         "/proc/sys/fs/aio-max-nr" => .Some("$AIO_TOTAL\n"),
-        "/proc/sys/fs/aio-nr" => .Some("${proc_aio_reserved(k.aio)}\n"),
         "/proc/sys/fs/file-max" => .Some("$PROC_FILE_MAX\n"),
-        "/proc/sys/fs/file-nr" => proc_file_nr(k.dir),
-        "/proc/pressure/cpu" => .Some(group_control(k.group, "cpu.pressure") ?? { return .None }),
-        "/proc/pressure/memory" => .Some(group_control(k.group, "memory.pressure") ?? { return .None }),
-        "/proc/pressure/io" => .Some(group_control(k.group, "io.pressure") ?? { return .None }),
         "/proc/sys/kernel/keys/maxkeys" => .Some("$MAX_RINGS\n"),
         "/proc/sys/kernel/yama/ptrace_scope" => .Some("3\n"),
         "/proc/sys/user/max_user_namespaces" => .Some("0\n"),
@@ -342,8 +377,6 @@ priv fn virtual_file(k: Kernel, path: str, request: Option<Request>) -> Option<s
             let .Some(r) = request else { return .None }
             .Some(system_shm_table(k, r) ?? { return .None })
         },
-        "/proc/sys/kernel/shmmax" if k.system_guest => .Some("${k.memory}\n"),
-        "/proc/sys/kernel/shmall" if k.system_guest => .Some("${k.memory / 4096}\n"),
         "/proc/sys/kernel/shmmni" if k.system_guest => .Some("$SYSTEM_SHM_MAX\n"),
         "/proc/sysvipc/shm" => .Some(ipc_table(.Memory, k.init_pid, request) ?? { return .None }),
         "/proc/sys/kernel/shmmax" => shm_limit(0),
@@ -359,26 +392,16 @@ priv fn virtual_file(k: Kernel, path: str, request: Option<Request>) -> Option<s
         "/proc/sys/kernel/msgmax" if !k.queues.shared => .Some("${k.queues.limits.message}\n"),
         "/proc/sys/kernel/msgmnb" if !k.queues.shared => .Some("${k.queues.limits.bytes}\n"),
         "/proc/sys/kernel/msgmni" if !k.queues.shared => .Some("${k.queues.limits.queues}\n"),
-        "/proc/stat" => .Some(proc_stats(k)),
-        "/proc/loadavg" => .Some(proc_load(k)),
-        "/proc/sys/kernel/random/boot_id" => .Some("${k.boot_id}\n"),
         "/proc/sys/kernel/random/uuid" => .Some("${boot_id() ?? { return .None }}\n"),
         "/proc/sys/kernel/cap_last_cap" => .Some("$LAST_CAPABILITY\n"),
         "/proc/sys/kernel/ostype" => .Some("Linux\n"),
         "/proc/cpuinfo" => .Some(cpuinfo(k.cpu.ids)),
-        "/proc/meminfo" => .Some(meminfo(k.memory, proc_memory(k, false))),
-        "/proc/vmstat" => .Some(vmstat(k.memory, proc_memory(k, true))),
         "/proc/version" => .Some("Linux version 6.1.0-bvisor (Blood) #1 SMP\n"),
         "/proc/sys/kernel/osrelease" => .Some("${uts_field(k, 130)}\n"),
         "/proc/sys/kernel/version" => .Some("#1 SMP bvisor\n"),
         "/proc/sys/kernel/domainname" => .Some("${uts_field(k, 325)}\n"),
         "/proc/sys/kernel/hostname" => .Some("${uts_field(k, 65)}\n"),
-        _ if path.starts_with("/proc/sys/") => proc_limit(path),
-        "/proc/uptime" => {
-            let cs = (std.sys.Clock.now() - k.boot) / 10000000
-            .Some("${cs / 100}.${cs / 10 % 10}${cs % 10} 0.00\n")
-        },
-        _ => .None,
+        _ if path.starts_with("/proc/sys/") => proc_limit(path),        _ => .None,
     }
 }
 
@@ -475,7 +498,7 @@ fn virtual_descriptor(mut k: Kernel, path: str, data: str, flags: u64, metadata:
         return static_descriptor(mut k, path, "", flags, metadata)?
     }
     if k.system_guest && (path == "/proc/sys/kernel/hostname" || path == "/proc/sys/kernel/domainname" ||
-        path == "/proc/sys/kernel/shmmax" || path == "/proc/sys/kernel/shmall") {
+        path == "/proc/sys/kernel/random/boot_id" || path == "/proc/sys/kernel/shmmax" || path == "/proc/sys/kernel/shmall") {
         return VirtualHandle { fd: sealed(data)? }
     }
     if path == SPEC_ENVIRON || path == "/proc/version" || path == "link:net" || path == "link:mounts" ||
