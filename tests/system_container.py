@@ -226,6 +226,18 @@ def check_workload_accounts(guest):
         guest("docker", "exec", name, "/bin/perl", "-e", r"""
             my $pid = int($ARGV[0]);
             die "peer process" if -d "/proc/$pid";
+            open(my $table, "<", "/proc/net/netlink") or die $!;
+            my @lines = <$table>;
+            die "netlink table @lines" unless @lines == 2 && $lines[1] =~ / 424242 /;
+            open(my $mounts, "<", "/proc/self/mountinfo") or die $!;
+            die "unrestricted proc" unless grep { m{ /proc .* - proc .*subset=pid} } <$mounts>;
+            die "kernel record" if -e "/proc/interrupts";
+            die "checkpoint" if -e "/proc/gvisor/checkpoint";
+            opendir(my $net, "/proc/net") or die "net directory: $!";
+            my @real = stat("/proc/1/net");
+            my $nfd = fileno($net);
+            my @visible = stat("/proc/self/fd/$nfd");
+            die "foreign network directory" unless @visible && @real && $real[0] == $visible[0] && $real[1] == $visible[1];
             die "peer signal: $!" unless syscall(62, $pid, 0) < 0 && $! == 3;
             die "peer pidfd: $!" unless syscall(434, $pid, 0) < 0 && $! == 3;
             open(my $uuid, "<", "/proc/sys/kernel/random/boot_id") or die $!;
@@ -235,7 +247,7 @@ def check_workload_accounts(guest):
                 die "unlimited $name" unless <$limit> =~ /^[1-9][0-9]*/;
             }
         """, other, boot)
-    print("Private procfs, PID targeting, sysinfo and enforced workload limits passed.")
+    print("Private procfs, netlink ports, abstract Unix sockets, PID targeting, sysinfo and enforced limits passed.")
 
 
 def check_nested_devices(guest):
@@ -245,6 +257,14 @@ def check_nested_devices(guest):
     server = r"""
         alarm 60;
         mkdir "/tmp";
+        # Both workloads use the same abstract socket name and virtual
+        # netlink port. Keep both descriptors live throughout the checks.
+        my $unix = syscall(41, 1, 2, 0);
+        my $addr = pack("S", 1) . "\0private-name";
+        die "unix: $!" if $unix < 0 || syscall(49, $unix, $addr, length($addr)) < 0;
+        my $events = syscall(41, 16, 2, 15);
+        my $port = pack("SSLL", 16, 0, 424242, 0);
+        die "uevent: $!" if $events < 0 || syscall(49, $events, $port, length($port)) < 0;
         my $target = "/tmp/view";
         mkdir $target or die "mkdir: $!";
         sysopen(my $dev, "/dev/fuse", 2) or die "open: $!";

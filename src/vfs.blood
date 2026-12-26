@@ -282,7 +282,9 @@ fn lookup_virtual(k: Kernel, path: str, resolve: u64, request: Option<Request>)
         if system_cgroup_file(k, r, path)? is .Some(line) { return .Some(line) }
     }
     if k.proc && path.starts_with("/proc/") && path.contains("/net/") {
-        if k.system_guest && request is .Some(r) && k.masks.is_empty() && !k.stubs.contains(path) {
+        if k.system_guest && request is .Some(r) && !k.stubs.contains(path) {
+            for mask in k.masks { if in_layer(path, mask) { fail std.os.Errno { code: 2 } } }
+            if proc_alias_masked(k.masks, true) && !path.starts_with("/proc/sys/") { fail std.os.Errno { code: 2 } }
             if system_net_view(k.routes, k.pids, r, path, resolve, request_rights(k, r))? is .Some(view) { return .Some(view) }
         }
         let alias = process_socket_table(path)
@@ -318,7 +320,13 @@ priv fn virtual_file(k: Kernel, path: str, request: Option<Request>) -> Option<s
         if path.starts_with(hidden) && (path.len() == hidden.len() || path.byte(hidden.len()) == 47) { return .None }
     }
     if k.sysfs {
-        if path.starts_with("/sys/class/net/") { return net_counter(path) }
+        if path.starts_with("/sys/class/net/") {
+            if k.system_guest && request is .Some(r) {
+                let table = system_net_view(k.routes, k.pids, r, "/proc/net/dev", 0, request_rights(k, r)) ?? { return .None }
+                return net_counter(path, table ?? { return .None })
+            }
+            return net_counter(path, proc_text("/proc/self/net/dev"))
+        }
         match path {
             "/sys/devices/system/cpu/online" | "/sys/devices/system/cpu/possible" |
             "/sys/devices/system/node/node0/cpulist" | "/sys/devices/system/cpu/present" => return .Some("${cpu_ranges(k.cpu.ids)}\n"),
@@ -342,6 +350,12 @@ priv fn virtual_file(k: Kernel, path: str, request: Option<Request>) -> Option<s
                 if mask == "/proc/self$tail" || mask == "/proc/1$tail" || mask == "/proc/thread-self$tail" { return .None }
             }
         }
+        if k.system_guest && request is .Some(r) {
+            let space = k.routes.space.group(r.tid.to_i32())
+            if path == "/proc/net/netlink" { return netlink_table(k.routes, space) }
+            // Namespace-dependent records must go through rb-netview.
+            if space != k.routes.space.root && network_leaf(path).is_some() { return .None }
+        }
         return network_view(path, k.routes)
     }
     if path.starts_with("/proc/sys/") {
@@ -352,7 +366,10 @@ priv fn virtual_file(k: Kernel, path: str, request: Option<Request>) -> Option<s
         // These values belong to the requesting network namespace.
         if k.system_guest && system_control_op(path) != 0 { return .None }
         if guest_sysctl(path, k.private_tcp_options) is .Some(value) { return .Some(value) }
-        if path.starts_with("/proc/sys/net/") { return network_view(path, k.routes) }
+        if path.starts_with("/proc/sys/net/") {
+            if k.system_guest && request is .Some(r) && k.routes.space.members.contains(r.tid.to_i32()) { return .None }
+            return network_view(path, k.routes)
+        }
     }
     match path {
         "/proc/cmdline" => .Some("BOOT_IMAGE=/vmlinuz-${uts_field(k, 130)} quiet\n"),
@@ -584,19 +601,22 @@ fn serve_metadata(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitM
     let link = nofollow && !target.is_empty() && !directory_suffix(path)
     let net = !link && target == "self/net"
     let directory = proc_directory(k, candidate)
+    if candidate == "/proc/gvisor/checkpoint" && k.pids.nested.members.contains(r.tid.to_i32()) {
+        fail std.os.Errno { code: 2 }
+    }
     let notice = notice_path(k, candidate)
     let text = if link || net || directory || notice { target.clone() } else { lookup_virtual(k, candidate, 0, .Some(r))? ?? { r.direct(); return } }
     if r.nr == 21 || r.nr == 269 || r.nr == 439 {
         let mode = (if legacy { r.b } else { r.c }) & 0xffffffff
         if net {
-            let dir = reopen_guest_net(tasks, r.fd, 0)?
+            let dir = reopen_guest_net(tasks, k.pids, r, 0)?
             close(dir)
         }
         if directory { close(proc_listing(mut k, candidate, 0)?) }
         metadata_access(r, mode, link || net || directory)
         return
     }
-    let handle = if net { VirtualHandle { fd: reopen_guest_net(tasks, r.fd, 0)? } }
+    let handle = if net { VirtualHandle { fd: reopen_guest_net(tasks, k.pids, r, 0)? } }
         else if directory { VirtualHandle { fd: proc_listing(mut k, candidate, 0)? } }
         else if link { virtual_descriptor(mut k, if target == "self/net" { "link:net" } else { "link:mounts" }, text, 0, true)? }
         else { virtual_descriptor(mut k, candidate, text, 0, true)? }
@@ -733,12 +753,13 @@ fn serve_open(mut k: Kernel, r: Request, tasks: Vec<Task>) needs { Linux, std.sy
         if k.proc && candidate == "/proc/net" && !proc_alias_masked(k.masks, true) {
             if (resolve & 32) != 0 { r.respond(0, 11); return }
             if (resolve & 4) != 0 || ((flags & 0x20000) != 0 && !directory_suffix(path)) { r.respond(0, 40); return }
-            let dir = reopen_guest_net(tasks, r.fd, flags)?
+            let dir = reopen_guest_net(tasks, k.pids, r, flags)?
             defer close(dir)
             r.inject(dir, flags.to_u32())
             return
         }
         if notice_path(k, candidate) {
+            if k.pids.nested.members.contains(r.tid.to_i32()) { fail std.os.Errno { code: 2 } }
             if (resolve & 32) != 0 { r.respond(0, 11); return }
             if (flags & 0x10000) != 0 { r.respond(0, 20); return }
             open_notice(mut k.notices, r, flags)?

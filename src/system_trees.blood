@@ -10,6 +10,7 @@ const TREE_PROC: u8 = 16
 const TREE_MQUEUE: u8 = 17
 const TREE_OVERLAY: u8 = 18
 const TREE_CGROUP: u8 = 19
+const TREE_WORKLOAD_PROC: u8 = 20
 const TREE_ATTRIBUTES: u32 = 0x2000bf
 
 priv fn tree_attributes(flags: u64) -> u32 fails { std.os.Errno } {
@@ -111,12 +112,17 @@ fn memory_tree(msg: BinaryMessage) -> i32 needs { Linux } fails { std.os.Errno }
 
 priv fn namespace_filesystem(kind: u8, flags: i64) -> i32 needs { Linux } fails { std.os.Errno } {
     let fs = match kind {
-        TREE_PROC => Linux.fs_context(430, c"proc", 1)?,
+        TREE_PROC | TREE_WORKLOAD_PROC => Linux.fs_context(430, c"proc", 1)?,
         TREE_MQUEUE => Linux.fs_context(430, c"mqueue", 1)?,
         TREE_CGROUP => Linux.fs_context(430, c"cgroup2", 1)?,
         _ => fail std.os.Errno { code: 22 },
     }
     defer close(fs.to_i32())
+    // Exclude global kernel files at the mount itself. Aliases and raw
+    // openat calls then have no global records to fall back to.
+    if kind == TREE_WORKLOAD_PROC {
+        let _ = Linux.fs_string(431, fs, 1, c"subset", c"pid", 0)?
+    }
     detached_tree(fs, flags)?
 }
 
@@ -136,7 +142,7 @@ fn namespace_tree(msg: BinaryMessage) -> i32 needs { Linux } fails { std.os.Errn
         defer { if (Linux.setns(home, space) ?? -1) != 0 { worker_exit(1) } }
         return namespace_filesystem(kind, flags)?
     }
-    if kind != TREE_PROC { fail std.os.Errno { code: 22 } }
+    if kind != TREE_PROC && kind != TREE_WORKLOAD_PROC { fail std.os.Errno { code: 22 } }
     let _ = Linux.setns(3, 0x20000000)?
     let child = Linux.fork_peer(56, 17, 0, 0, 0, 0)?.to_i32()
     if child == 0 {
@@ -162,12 +168,11 @@ fn wait_namespace_child(child: i32) needs { Linux } {
     }
 }
 
-fn system_filesystem(k: Kernel, r: Request, ns: i32, target: i32) needs { Linux } fails { std.os.Errno } {
+fn system_filesystem(mut k: Kernel, r: Request, ns: i32, target: i32) needs { Linux } fails { std.os.Errno } {
     let fs = r.path(r.c) ?? { fail std.os.Errno { code: 14 } }
     let opts = if r.e == 0 { "" } else { r.path(r.e) ?? { fail std.os.Errno { code: 14 } } }
-    // With inner Docker --pid=host the shared namespace is the
-    // system guest's. Clone only the original procfs already present
-    // at the caller's /proc, never the supervisor's own procfs.
+    // A controller service can clone its original procfs. A workload
+    // must have a fresh PID-only mount in its own PID namespace.
     let native = k.pids.nested.members.contains(r.tid.to_i32())
     if fs == "proc" && !native && !k.pids.space.members.contains(r.tid.to_i32()) {
         if r.d != 14 || !opts.is_empty() || k.pids.proc < 0 || !k.mount_space.members.contains(r.tid.to_i32()) {
@@ -221,7 +226,8 @@ fn system_filesystem(k: Kernel, r: Request, ns: i32, target: i32) needs { Linux 
     }
     let flags = tree_attributes(r.d)?
     let packet = std.bytes.Bytes.new()
-    packet.push_byte(kind)
+    if native && kind == TREE_CGROUP { flags = flags | 1 }
+    packet.push_byte(if native && kind == TREE_PROC { TREE_WORKLOAD_PROC } else { kind })
     packet.push_u32_le(flags)
     let channel = k.context_worker
     let handles = Vec.new<i32>()
@@ -266,6 +272,11 @@ fn system_filesystem(k: Kernel, r: Request, ns: i32, target: i32) needs { Linux 
         let _ = context_result(channel, false)?
     }
     system_exchange(k.move_worker, b"M", [ns, tree, target], r, 0)?
+    if native && kind == TREE_PROC {
+        let id = k.pids.nested.group(r.tid.to_i32())
+        if k.pids.mounts.contains(id) || fs_type(tree)? != 0x9fa0 { fail std.os.Errno { code: 1 } }
+        k.pids.mounts.insert(id, stat_words(tree)?[0])
+    }
 }
 
 test "legacy filesystems translate only supported mount attributes" {
@@ -313,6 +324,14 @@ test "namespace filesystems and layer configuration have separate syscall polici
     data.put_u32_le(0, 81)
     data.put_u32_le(16, 2)
     assert evaluate(nodes, data)? == EPERM && evaluate(layers, data)? == ALLOW
+    data.put_u32_le(0, 431)
+    for fd in [1u32, 3, 4, 5] {
+        data.put_u32_le(16, fd)
+        for cmd in 0..9 {
+            data.put_u32_le(24, cmd.to_u32())
+            assert (evaluate(nodes, data)? == ALLOW) == (fd == 4 && (cmd == 1 || cmd == 6))
+        }
+    }
     data.put_u32_le(0, 432)
     data.put_u32_le(24, 1)
     for fd in [0u32, 1, 4, 5, 129, 130] {
