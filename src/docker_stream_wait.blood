@@ -1,0 +1,48 @@
+namespace bvisor
+
+// Only the capability-free Docker sender can arrange a retry, and
+// only for a simple connected TCP send. Keep a single bounded copy,
+// never a guest pointer, cached identity or an actor channel.
+fn park_bridge_write(mut d: RouteDomain, r: Request, fd: i32, channel: i32, packet: std.bytes.Bytes)
+    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if channel < 0 || d.waiting.len() >= STREAM_WRITERS || (Linux.fcntl(fd, 3, 0)? & 0x800) != 0 {
+        fail std.os.Errno { code: 11 }
+    }
+    if (r.nr != 46 && r.nr != 307) || packet.len() <= 5 || packet.len() > 65540 ||
+        packet.byte(0) != BRIDGE_STREAM || std.bytes.load_u32_le(packet, 1) != 0 {
+        fail std.os.Errno { code: 22 }
+    }
+    let deadline = socket_deadline(fd, 21)?
+    d.waiting.push(RouteWait { request: r, batch: RouteBatch {}, reader: fd, deadline, io: RouteIO { flags: 0 },
+        cookie: 0, sending: .Some(packet.clone()), send_closer: channel })
+}
+
+priv fn retry_bridge_write(mut actor: DockerAddresses, mut table: BridgeDescriptions, w: RouteWait,
+    packet: std.bytes.Bytes) -> u64 needs { Linux } fails { std.os.Errno } {
+    // A different caller can replace the active actor while we wait.
+    // Repeat all credentials, AppArmor and socket namespace checks.
+    let r = w.request
+    let (channel, family) = actor.ip_writer(r, w.reader, 6, mut table)?
+    let writer = MessageWriter { completion: -1, stream: channel, family }
+    defer { if writer.failed { actor.reset() } }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let n = writer.exchange(packet, [w.reader])?.to_u64()
+    if n >= 0xfffff001 { fail std.os.Errno { code: (0x100000000 - n).to_i32() } }
+    if r.nr == 46 { return n }
+    // A batch waiting on the first entry returns that one entry.
+    // The caller can resume at the next, untouched header.
+    let pins = SubmissionPins {}
+    defer release_pins(pins)
+    route_length(mut pins, mmsg_entry(r, 0)?, n)?
+    1
+}
+
+fn finish_bridge_write(mut actor: DockerAddresses, mut table: BridgeDescriptions, w: RouteWait,
+    packet: std.bytes.Bytes, now: u64) -> bool needs { Linux } {
+    let n = try { retry_bridge_write(mut actor, mut table, w, packet)? } catch {
+        std.os.Errno { code: 11 } if w.deadline == 0 || now < w.deadline => return false,
+        std.os.Errno { code } => { w.request.respond(0, code.to_u32()); return true },
+    }
+    w.request.respond(n, 0)
+    true
+}

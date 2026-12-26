@@ -60,6 +60,15 @@ with socket.socket(family, 2) as client, socket.socket(family, 2) as private:
         reply, sender = client.recvfrom(4096)
         assert reply == b"!" + data and sender[:2] == target
         assert not ready.poll(0)
+    # The external worker receives plain UDP datagrams. No application
+    # segment-size selector reaches its socket or changes the next send.
+    assert client.sendmsg([b"abc", b"defg"], [(17, 103, struct.pack("H", 3))]) == 7
+    for data in (b"abc", b"def", b"g"):
+        reply, sender = client.recvfrom(16)
+        assert reply == b"!" + data and sender[:2] == target
+    assert client.send(b"he", socket.MSG_MORE) == 2
+    assert client.send(b"ld") == 2
+    assert client.recv(16) == b"!held"
     after = ether()
     assert all(a > b for a, b in zip(after, before)), (before, after)
     # Same-sandbox traffic must never leave over the external link.
@@ -81,7 +90,7 @@ def exercise(case):
 
             def echo():
                 source = None
-                for payload in (b"", b"dns", bytes(range(256)) * 8):
+                for payload in (b"", b"dns", bytes(range(256)) * 8, b"abc", b"def", b"g", b"held"):
                     data, peer = service.recvfrom(4096)
                     assert data == payload and peer[0] == host
                     if source is None:

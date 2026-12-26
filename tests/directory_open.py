@@ -29,6 +29,17 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
     assert os.fstat(path) == os.stat(name, dir_fd=base)
     assert scoped(base, b"alias", DIRECTORY, 0, 8) == -1 and ctypes.get_errno() == errno.ENOTDIR
     assert scoped(base, b"../", DIRECTORY, 0, 8) == -1 and ctypes.get_errno() == errno.EXDEV
+    # O_NOFOLLOW is retained even without O_DIRECTORY, including
+    # synchronous reads through the old and scoped interfaces.
+    for flags in (os.O_NOFOLLOW, os.O_NOFOLLOW | os.O_SYNC, os.O_NOFOLLOW | os.O_DSYNC | os.O_NONBLOCK):
+        normal = os.open(name, flags, dir_fd=base)
+        resolved = scoped(base, name, flags, 0, 8)
+        assert resolved >= 0, ctypes.get_errno()
+        for fd in (normal, resolved):
+            assert fcntl.fcntl(fd, fcntl.F_GETFL) & ~0x8000 == flags
+            assert os.fstat(fd).st_ino == os.fstat(path).st_ino
+            os.close(fd)
+        assert scoped(base, b"alias", flags, 0, 8) == -1 and ctypes.get_errno() == errno.ELOOP
     os.rename(name, "renamed", src_dir_fd=base, dst_dir_fd=base)
     for mode in (os.O_WRONLY, os.O_RDWR):
         for extra in (0, os.O_NOFOLLOW | os.O_NONBLOCK, os.O_EXCL, os.O_APPEND):

@@ -25,17 +25,23 @@ struct FileTables {
     serial: u64 = 0
     used: u64 = 0
     hits: u64 = 0
+    high_hits: u64 = 0
     flag_hits: u64 = 0
     retained: u64 = 0
     directory_imports: u64 = 0
     path_imports: u64 = 0
     private_tmpfs: Set<u64> = Set.new<u64>()
+    overlay_fsid: u64 = 0
+    overlay_ids: Map<i32, u64> = Map.new<i32, u64>()
     // Only positive evidence of a private table permits cached slot flags.
     // Losing the last sibling does not establish when a shared setter ran.
     exclusive: Set<i32> = Set.new<i32>()
     owners: Map<i32, u64> = Map.new<i32, u64>()
     tables: Map<u64, FileTable> = Map.new<u64, FileTable>()
     refs: Map<i32, u64> = Map.new<i32, u64>()
+    // Immutable regular-file type and private superblock only, indexed
+    // by the supervisor pin. No slot numbers or mutable status flags.
+    shmem: Set<i32> = Set.new<i32>()
 }
 
 // Bound both supervisor files and the cost of copying tables on fork.
@@ -59,11 +65,14 @@ priv fn FileTables.owner(mut t: FileTables, tid: i32) -> u64 {
 priv fn FileTables.drop_pin(mut t: FileTables, pin: i32) needs { Linux } {
     let n = t.refs.remove(pin) ?? { return }
     t.used = t.used - 1
-    if n == 1 { close(pin) } else { t.refs.insert(pin, n - 1) }
+    if n == 1 {
+        let _ = t.shmem.remove(pin)
+        close(pin)
+    } else { t.refs.insert(pin, n - 1) }
 }
 
 fn FileTables.remove_slots(mut t: FileTables, tid: i32, first: u32, last: u32) needs { Linux } {
-    if first >= FUSE_FIRST || first > last || t.used == 0 { return }
+    if first > last || t.used == 0 { return }
     let .Some(id) = t.owners.lookup(tid) else { return }
     let .Some(table) = t.tables.remove(id) else { return }
     if first == last {
@@ -84,7 +93,10 @@ priv fn FileTables.record(mut t: FileTables, tid: i32, slot: u32, pin: i32, cloe
     let id = t.owner(tid)
     let table = t.tables.remove(id) ?? FileTable {}
     let old = table.slots.lookup(slot) ?? FileSlot { pin: -1 }
-    table.slots.insert(slot, FileSlot { pin, cloexec })
+    // High slots can hold regular files too. Their flag setters are
+    // outside the low-slot tracing policy. Track only the description.
+    let bit = if slot < FUSE_FIRST { cloexec } else { Option<u32>.None }
+    table.slots.insert(slot, FileSlot { pin, cloexec: bit })
     if old.pin != pin {
         if old.pin >= 0 { t.drop_pin(old.pin) }
         t.refs.insert(pin, (t.refs.lookup(pin) ?? 0) + 1)
@@ -99,13 +111,13 @@ priv fn FileTables.record(mut t: FileTables, tid: i32, slot: u32, pin: i32, cloe
 fn FileTables.publish(mut t: FileTables, r: Request, file: i32, flags: u32)
     -> bool needs { Linux } fails { std.os.Errno } {
     let slot = r.place_file(file, flags)?
-    if slot >= FUSE_FIRST || t.refs.len() >= t.limit || t.used >= FILE_SLOTS { return false }
+    if t.refs.len() >= t.limit || t.used >= FILE_SLOTS { return false }
     t.record(r.tid.to_i32(), slot, file, .Some((flags >> 19) & 1))
     true
 }
 
 fn FileTables.alias(mut t: FileTables, tid: i32, slot: u32, file: i32, flags: u32) needs { Linux } {
-    if slot < FUSE_FIRST && t.used < FILE_SLOTS && t.refs.contains(file) {
+    if t.used < FILE_SLOTS && t.refs.contains(file) {
         t.record(tid, slot, file, .Some((flags >> 19) & 1))
     }
 }
@@ -133,13 +145,14 @@ fn FileBorrow.release(b: FileBorrow) needs { Linux } { if b.temporary { close(b.
 fn FileTables.verified_slot(mut t: FileTables, r: Request) -> i32 needs { Linux } fails { std.os.Errno } {
     let slot = (r.a & 0xffffffff).to_u32()
     let tid = r.tid.to_i32()
-    let pin = if t.used > 0 && slot < FUSE_FIRST { t.pin(tid, slot) } else { -1i32 }
+    let pin = if t.used > 0 { t.pin(tid, slot) } else { -1i32 }
     if pin >= 0 {
         if !r.valid() { fail std.os.Errno { code: 2 } }
         let cmp = Linux.compare_files(312, Linux.pid().to_i64(), tid.to_i64(), 0, pin.to_i64(), slot.to_i64()) ?? -1
         if !r.valid() { fail std.os.Errno { code: 2 } }
         if cmp == 0 {
             t.hits = t.hits + 1
+            if slot >= FUSE_FIRST { t.high_hits = t.high_hits + 1 }
             return pin
         }
         t.remove_slots(tid, slot, slot)
@@ -158,28 +171,56 @@ fn FileTables.borrow(mut t: FileTables, tasks: Vec<Task>, r: Request)
     // may enter through a native open, exec inheritance, or SCM_RIGHTS.
     // Import only ordinary, linked files. Do not keep anonymous
     // descriptors, privileged directory handles or transport peers.
-    if t.refs.len() < t.limit && t.used < FILE_SLOTS && slot < FUSE_FIRST && t.importable_file(r, file) {
+    if t.refs.len() < t.limit && t.used < FILE_SLOTS && t.importable_file(r, file) {
         t.record(tid, slot, file, .None)
         return FileBorrow { fd: file }
     }
     FileBorrow { fd: file, temporary: true }
 }
 
+fn FileTables.setup_mounts(mut t: FileTables, domain: SyncDomain) {
+    if t.limit == 0 { return }
+    for dev in domain.temporary.items_view() { let _ = t.private_tmpfs.insert(dev) }
+    for key in domain.overlays.keys_view() {
+        if domain.overlays.get_view(key) is .Some(path) && path == "/" { t.overlay_fsid = key }
+    }
+}
+
+// Root mount IDs can change when the launcher clones the mount tree.
+// Obtain the ID from the listener's actual root after pivot. Only the
+// staged private overlay is eligible. A matching device number or fsid
+// on another mount never authorizes retaining its path descriptions.
+fn FileTables.note_root(mut t: FileTables, listener: i32, fd: i32) needs { Linux } {
+    if t.overlay_fsid == 0 { return }
+    let info = mount_info(fd) ?? { return }
+    if info[0] != 0x794c7630 || info[7] != t.overlay_fsid { return }
+    let root = mount_key(fd) ?? { return }
+    t.overlay_ids.insert(listener, root.id)
+}
+
+fn FileTables.private_path(t: FileTables, r: Request, file: i32, device: u64, magic: u64) -> bool needs { Linux } {
+    if magic == 0x01021994 { return t.private_tmpfs.contains(device) }
+    if magic != 0x794c7630 { return false }
+    let expected = t.overlay_ids.lookup(r.fd) ?? { return false }
+    let actual = mount_key(file) ?? { return false }
+    actual.id == expected
+}
+
 // Native O_PATH handles cannot be installed by seccomp ADDFD. On
 // the first relative lookup, retain the caller's own description only
-// for a linked directory on a known private tmpfs. The caller transfers
+// for a linked directory on a private mount. The caller transfers
 // its pin on success. Later lookups still verify the live slot and use
 // the requesting thread's current filesystem credentials.
 fn FileTables.import_directory(mut t: FileTables, r: Request, slot: u64, file: i32)
     -> bool needs { Linux } {
     let tid = r.tid.to_i32()
-    if slot >= FUSE_FIRST.to_u64() || t.refs.len() >= t.limit || t.used >= FILE_SLOTS ||
-        !t.exclusive.contains(tid) || t.private_tmpfs.is_empty() { return false }
+    if slot > 0x7fffffff || t.refs.len() >= t.limit || t.used >= FILE_SLOTS ||
+        !t.exclusive.contains(tid) || (t.private_tmpfs.is_empty() && t.overlay_ids.is_empty()) { return false }
     let flags = Linux.fcntl(file, 3, 0) ?? { return false }
     if (flags & O_PATH) == 0 { return false }
     let st = stat_words(file) ?? { return false }
-    if st[2] == 0 || (st[3] & 0xf000) != 0x4000 || !t.private_tmpfs.contains(st[0]) ||
-        (fs_type(file) ?? 0) != 0x01021994 || !r.valid() { return false }
+    if st[2] == 0 || (st[3] & 0xf000) != 0x4000 ||
+        !t.private_path(r, file, st[0], fs_type(file) ?? 0) || !r.valid() { return false }
     t.record(tid, slot.to_u32(), file, .None)
     t.directory_imports = t.directory_imports + 1
     true
@@ -196,7 +237,7 @@ priv fn FileTables.importable_file(mut t: FileTables, r: Request, file: i32) -> 
     // for readlinkat, fstatat or a descriptor-only metadata update.
     // Keep the original O_PATH description, even for a dangling link.
     // Never give it a read or write handle by reopening it.
-    if magic != 0x01021994 || !t.private_tmpfs.contains(st[0]) ||
+    if !t.private_path(r, file, st[0], magic) ||
         !t.exclusive.contains(r.tid.to_i32()) || !r.valid() { return false }
     t.path_imports = t.path_imports + 1
     true
@@ -215,14 +256,18 @@ fn FileTables.cached_flag(mut t: FileTables, r: Request) -> Option<u32> needs { 
     .Some(bit)
 }
 
-fn FileTables.same_flag(mut t: FileTables, tid: i32, slot: u32, bit: u32) -> bool needs { Linux } {
+fn FileTables.same_flag(mut t: FileTables, tid: i32, slot: u32, bit: u32, ioctl: bool) -> bool needs { Linux } {
     let .Some(item) = t.entry(tid, slot) else { return false }
     if item.cloexec != .Some(bit) || !same_stopped_file(tid, slot, item.pin) { return false }
+    // O_PATH supports F_SETFD, but even a redundant FIOCLEX or
+    // FIONCLEX must still reach the caller's EBADF path.
+    if ioctl && ((Linux.fcntl(item.pin, 3, 0) ?? O_PATH) & O_PATH) != 0 { return false }
     t.flag_hits = t.flag_hits + 1
     true
 }
 
 fn FileTables.set_flag(mut t: FileTables, tid: i32, slot: u32, bit: Option<u32>) {
+    if slot >= FUSE_FIRST { return }
     let .Some(id) = t.owners.lookup(tid) else { return }
     let .Some(table) = t.tables.remove(id) else { return }
     if table.slots.lookup(slot) is .Some(item) {
@@ -251,7 +296,7 @@ fn FileTables.invalidate_flags(mut t: FileTables, tid: i32, first: u32, last: u3
 // slot. A peer can still replace the slot in a shared table. Take only
 // a verified anonymous shmem description and recheck it on every use.
 fn FileTables.created_memory(mut t: FileTables, tid: i32, result: u64, flags: u32) -> bool needs { Linux } {
-    if result >= FUSE_FIRST.to_u64() || t.refs.len() >= t.limit || t.used >= FILE_SLOTS { return false }
+    if result > 0x7fffffff || t.refs.len() >= t.limit || t.used >= FILE_SLOTS { return false }
     let task = Linux.pidfd(434, tid.to_i64(), 128) ?? { return false }
     defer close(task.to_i32())
     let file = Linux.get_task_fd(438, task, result.to_i64(), 0) ?? { return false }
@@ -296,7 +341,7 @@ priv fn same_stopped_file(tid: i32, slot: u32, pin: i32) -> bool needs { Linux }
 }
 
 fn FileTables.tracked(t: FileTables, tid: i32, slot: u32) -> bool {
-    t.used != 0 && slot < FUSE_FIRST && t.pin(tid, slot) >= 0
+    t.used != 0 && t.pin(tid, slot) >= 0
 }
 
 // A shell redirects a file onto stdin or stdout and then closes the
@@ -318,7 +363,7 @@ fn FileTables.verify_stdio(mut t: FileTables, tid: i32, request: Option<Request>
 }
 
 fn FileTables.replaced(mut t: FileTables, tid: i32, source: u32, result: u64, cloexec: u32) needs { Linux } {
-    if result >= FUSE_FIRST.to_u64() || t.used >= FILE_SLOTS { return }
+    if result > 0x7fffffff || t.used >= FILE_SLOTS { return }
     let pin = t.pin(tid, source)
     if pin < 0 || !same_stopped_file(tid, result.to_u32(), pin) { return }
     t.record(tid, result.to_u32(), pin, .Some(cloexec))
@@ -367,7 +412,8 @@ fn FileTables.detach(mut t: FileTables, old: i32, tid: i32, exec: bool) needs { 
             for slot in table.slots.keys_view() { slots.push(slot) }
             for slot in slots {
                 if table.slots.lookup(slot) is .Some(entry) {
-                    table.slots.insert(slot, FileSlot { pin: entry.pin, cloexec: survivor })
+                    let flag = if slot < FUSE_FIRST { survivor } else { Option<u32>.None }
+                    table.slots.insert(slot, FileSlot { pin: entry.pin, cloexec: flag })
                 }
             }
         }
@@ -508,6 +554,34 @@ test "tracked closes preserve FUSE dispatch and seal filter installation" {
             data.put_u64_le(16, 0x100000001)
             assert evaluate(late, data)? == (if oci { ALLOW } else { EPERM })
         }
+    }
+}
+
+test "sparse high aliases share the description but never cache slot flags" {
+    provide { Linux } {
+        let t = FileTables { limit: 1 }
+        let pin = open("/dev/null", CLOEXEC, 0)?
+        defer t.release()
+        t.record(12, 4, pin, .Some(1))
+        let _ = t.exclusive.insert(12)
+        for slot in [FUSE_FIRST, FUSE_END - 1, FUSE_END, 65535u32] {
+            t.alias(12, slot, pin, 0x80000)
+            t.set_flag(12, slot, .Some(0))
+            let entry = t.entry(12, slot) ?? { assert false; return }
+            assert entry.pin == pin && entry.cloexec.is_none()
+        }
+        assert t.refs.len() == 1 && t.used == 5
+        let _ = t.shmem.insert(pin)
+        t.born(12, 13, false)
+        t.born(12, 14, true)
+        t.remove_slots(14, FUSE_FIRST, FUSE_END)
+        assert t.pin(12, FUSE_FIRST) < 0 && t.pin(13, FUSE_FIRST) == pin && t.used == 7
+        t.remove_slots(13, 0, 0xffffffff)
+        assert t.pin(12, 65535) == pin && t.used == 2
+        t.remove_slots(12, 4, 4)
+        assert t.shmem.contains(pin)
+        t.remove_slots(12, 65535, 65535)
+        assert t.refs.is_empty() && t.shmem.is_empty() && t.used == 0
     }
 }
 

@@ -4609,6 +4609,35 @@ os.write(1,b'active\n')
         path.write_bytes(b'RB82' + image[4:])
         self.call("statefile", path, code=1)
 
+    def test_checkpoint_udp_segments(self):
+        for mode in ("sender", "receiver", "queued", "corked", "pending"):
+            with self.subTest(mode=mode):
+                (self.bundle / "config.json").unlink(missing_ok=True)
+                self.checkpoint_guest(f"""
+import socket
+sender = socket.socket(type=2)
+reader = socket.socket(type=2)
+reader.bind(('127.0.0.1', 0))
+sender.connect(reader.getsockname())
+if "{mode}" in ("sender", "queued"):
+    sender.setsockopt(17, 103, 3)
+if "{mode}" in ("receiver", "queued"):
+    reader.setsockopt(17, 104, 1)
+if "{mode}" == "corked":
+    sender.setsockopt(17, 1, 1)
+if "{mode}" == "pending":
+    assert sender.send(b'pending', socket.MSG_MORE) == 7
+if "{mode}" == "queued":
+    assert sender.send(b'abcdef') == 6
+    sender.setsockopt(17, 103, 0)
+    reader.setsockopt(17, 104, 0)
+barrier()
+""")
+                image = self.dir / f"segments-{mode}"
+                self.call("checkpoint", "--image-path", image, "source", code=1)
+                self.assertFalse((image / "state.img").exists())
+                self.call("delete", "-f", "source")
+
     def test_checkpoint_virtual_udp(self):
         # Start on low slots, restore with the ordinary descriptor limit.
         # SO_TIMESTAMPNS is implemented only by Blood. Its policy on native
@@ -6556,6 +6585,29 @@ lib.syscall(437, -100, b'/tmp/blocked', how, c.sizeof(how))
                           "--fs-checkpoint-paths=/tmp", "source", code=1)
                 self.assertEqual(self.state("source")["status"], "running")
                 self.call("delete", "-f", "source")
+
+    def test_checkpoint_tcp_read_threshold(self):
+        self.checkpoint_guest(r"""
+import socket
+listener = socket.socket()
+listener.bind(('127.0.0.1', 0))
+listener.listen()
+client = socket.create_connection(listener.getsockname())
+server = listener.accept()[0]
+server.setsockopt(1, socket.SO_RCVLOWAT, 4)
+client.sendall(b'ab')
+signal.signal(signal.SIGUSR1, lambda *_: client.sendall(b'cd'))
+os.write(1, b'ready\n')
+assert server.recvmsg(4)[0] == b'abcd'
+""")
+        self.await_syscall("source", "47")
+        image = self.dir / "threshold"
+        self.call("checkpoint", "--leave-running", "--image-path", image, "source")
+        self.call("restore", "-d", "-b", self.bundle, "--image-path", image, "restored", background=True)
+        self.await_syscall("restored", "47")
+        for name in ("source", "restored"):
+            self.call("kill", name, "USR1")
+            self.assertEqual(json.loads(self.call("wait", name))["exitStatus"], 0)
 
     def test_checkpoint_unbounded_poll(self):
         for nr in (7, 271):
@@ -8760,6 +8812,17 @@ os.write(1,b'woke\\n')
         proc.stdin.flush()
         self.assertTrue(select.select([proc.stdout], [], [], 3)[0])
         self.assertEqual(proc.stdout.readline(), "woke\n")
+
+    def test_checkpoint_pending_tcp_send(self):
+        program = Path(__file__).with_name("socket_send.py").read_text()
+        proc = self.checkpoint_guest(program)
+        self.await_syscall("source", "46")
+        image = self.dir / "pending"
+        self.call("checkpoint", "--image-path", image, "source", code=1)
+        self.assertFalse((image / "state.img").exists())
+        self.call("kill", "source", "USR1")
+        self.assertTrue(select.select([proc.stdout], [], [], 4)[0])
+        self.assertEqual(proc.stdout.readline(), "canceled\n")
 
     def test_checkpoint_blocked_socket(self):
         for i, op in enumerate(("accept", "recvfrom", "recvmsg")):
@@ -11024,6 +11087,27 @@ os.write(1, b'legacy limits\\n')
                                        "old", stdin="r"), "legacy limits\n")
 
     @unittest.skipUnless(TRACED, "requires private tracked queue registrations")
+    def test_queue_exec(self):
+        source = Path(__file__).with_name("queue_exec.py").read_text()
+        for mode in ("probe", "thread"):
+            self.assertEqual(self.call("do", "python3", "-ISB", "-", mode, stdin=source), "queue exec passed\n")
+
+    @unittest.skipUnless(TRACED, "requires private tracked queue registrations")
+    def test_checkpoint_queue_exec(self):
+        source = Path(__file__).with_name("queue_exec.py").read_text()
+        self.checkpoint_guest("import sys\nsys.argv.append('checkpoint')\n" + source)
+        image = self.dir / "muted"
+        self.call("checkpoint", "--image-path", image, "source")
+        self.call("delete", "-f", "source")
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", image, "back",
+                                   stdin="r"), "queue exec passed\n")
+        path = image / "state.img"
+        raw = path.read_bytes()
+        self.assertEqual(raw[:4], b"R178")
+        path.write_bytes(b"R177" + raw[4:])
+        self.call("statefile", path, code=1)
+
+    @unittest.skipUnless(TRACED, "requires private tracked queue registrations")
     def test_checkpoint_mqueue_registration(self):
         self.checkpoint_guest(r"""
 import ctypes as c, errno, struct
@@ -11786,6 +11870,21 @@ os.write(1, b'original mapping intact\n')
             source.stdin.flush()
             self.assertTrue(select.select([source.stdout], [], [], 5)[0])
             self.assertEqual(source.stdout.readline(), "ready\n" if key == "unattached" else "original mapping intact\n")
+
+    def test_shm_queries(self):
+        program = Path(__file__).with_name("shm_queries.py").read_text()
+        config = self.configure("python3", "-ISB", "-c", program, "filtered")
+        config["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=["shmctl"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                 args=[dict(index=1, op="SCMP_CMP_EQ", value=0x10000000f)])])
+        for uid, gid in ((0, 0), (123, 456)):
+            config["process"]["user"] = {"uid": uid, "gid": gid}
+            self.save(config)
+            path = self.dir / f"shm-{uid}"
+            self.call("--final-metrics-log", path, "run", "-b", self.bundle, f"shm-{uid}")
+            count = next(int(row.split()[-1]) for row in path.read_text().splitlines()
+                         if row.startswith("bvisor_shm_status_queries_total"))
+            self.assertEqual(count, 6)
 
     def test_shm_pid_views(self):
         self.configure("/bin/sleep", "30")
@@ -21411,6 +21510,78 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
     def test_stopped_children(self):
         self.call("do", "python3", "-ISB", "-c", application_waits.STOPPED)
 
+    def test_confirmed_child_waits(self):
+        counts = []
+        for repeats in (0, 32):
+            path = self.dir / f"reaps-{repeats}"
+            self.call("--final-metrics-log", path, "do", "python3", "-ISB", "-c",
+                      application_waits.REAPS, str(repeats))
+            rows = path.read_text().splitlines()
+            counts.append(next(int(row.split()[-1]) for row in rows
+                               if row.startswith("bvisor_task_completions_total")))
+            receipts = next(int(row.split()[-1]) for row in rows
+                            if row.startswith("bvisor_child_wait_receipts_total"))
+            # One initial child, 260 collected under load, the older
+            # retained exit and the winner of a two-waiter race.
+            self.assertEqual(receipts, 263 if TRACED else 0)
+        if TRACED:
+            # Two sets of child usage queries after interruption, and
+            # one set of WNOWAIT observations after 260 collections.
+            self.assertAlmostEqual(counts[1] - counts[0], 32 * 3, delta=4, msg=counts)
+
+    def test_checkpoint_consuming_wait(self):
+        for nr in (61, 247):
+            with self.subTest(nr=nr):
+                (self.bundle / "config.json").unlink(missing_ok=True)
+                proc = self.checkpoint_guest(f"""
+import ctypes as c
+lib = c.CDLL(None, use_errno=True)
+info = (c.c_uint * 32)()
+child = os.fork()
+if child == 0:
+    assert os.read(0, 1) == b'r'
+    os._exit(41)
+os.write(1, b'ready\\n')
+if {nr} == 61:
+    assert lib.syscall(61, child, info, 0, 0) == child
+    assert info[0] == 41 << 8
+else:
+    assert lib.syscall(247, os.P_PID, child, info, os.WEXITED, 0) == 0
+    assert info[2] == os.CLD_EXITED and info[4] == child and info[6] == 41
+os.write(1, b'collected\\n')
+""")
+                self.await_syscall("source", str(nr))
+                self.await_syscall("source", "0", child=True)
+                image = self.dir / f"child-{nr}"
+                self.call("checkpoint", "--leave-running", "--image-path", image, "source")
+                self.await_syscall("source", str(nr))
+                proc.stdin.write("r")
+                proc.stdin.flush()
+                self.assertTrue(select.select([proc.stdout], [], [], 3)[0])
+                self.assertEqual(proc.stdout.readline(), "collected\n")
+                self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", image, "back",
+                                           stdin="r"), "collected\n")
+                self.call("delete", "-f", "source")
+                self.call("delete", "-f", "back")
+
+    def test_running_child_waits(self):
+        counts = []
+        for repeats in (0, 24):
+            path = self.dir / f"running-{repeats}"
+            self.call("--final-metrics-log", path, "do", "python3", "-ISB", "-c",
+                      application_waits.RUNNING, str(repeats))
+            rows = path.read_text().splitlines()
+            counts.append(next(int(row.split()[-1]) for row in rows
+                               if row.startswith("bvisor_task_completions_total")))
+            receipts = next(int(row.split()[-1]) for row in rows
+                            if row.startswith("bvisor_child_wait_receipts_total"))
+            self.assertEqual(receipts, 9 if TRACED else 0)
+        if TRACED:
+            # Three wait4 selectors plus four waitid selectors with
+            # four masks each, while the clean child is still alive.
+            # The first nonblocking observation of each stop races delivery.
+            self.assertAlmostEqual(counts[1] - counts[0], 24 * 19, delta=24, msg=counts)
+
     def test_mixed_waits(self):
         counts = []
         for repeats in (0, 24):
@@ -21555,7 +21726,7 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 self.assertEqual(result, "directory handles passed\n")
                 count = next(int(line.split()[-1]) for line in final.read_text().splitlines()
                              if line.startswith("bvisor_vfs_directory_opens_total"))
-                self.assertGreaterEqual(count, 11)
+                self.assertGreaterEqual(count, 17)
 
     @unittest.skipUnless(TRACED, "requires a traced application")
     def test_descriptor_stops(self):
@@ -21594,6 +21765,22 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                     self.assertGreaterEqual(count, 12 * 2 * 2 * 4 + 19 * (4 * 4 + 3))
                 else:
                     self.assertEqual(count, 0)
+
+    def test_file_high_slots(self):
+        program = Path(__file__).with_name("file_high_slots.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"high-slots-{i}"
+                out = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "high file slots passed\n")
+                hits = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                            if row.startswith("bvisor_vfs_high_owned_total"))
+                if TRACED and i < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
+                    # Slots 512, 520 and 1023 are usable even at the
+                    # minimum. Each has four independent lifetimes.
+                    self.assertGreaterEqual(hits, 3 * 4 * 12 * 2)
+                else:
+                    self.assertEqual(hits, 0)
 
     def test_file_table(self):
         program = Path(__file__).with_name("file_table.py").read_text()
@@ -21634,6 +21821,39 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
             with self.subTest(flags=flags):
                 output = self.call(*flags, "do", "python3", "-ISB", "-", stdin=program)
                 self.assertEqual(output, "filesystem metadata passed\n")
+
+    def test_file_overlay_paths(self):
+        from compare import fixture
+
+        bundle, spec = fixture(self.bundle)
+        spec["root"]["readonly"] = False
+        # The comparison fixture's 512-slot limit selects compatibility
+        # mode. Allow the ordinary tracked table and the FUSE range.
+        spec["process"]["rlimits"][0]["soft"] = 1024
+        paths = ["/scratch"]
+        volume = self.dir / "external"
+        if not PROXY:
+            volume.mkdir()
+            (bundle / "rootfs" / "external").mkdir()
+            spec["mounts"].append(dict(type="bind", source=str(volume), destination="/external", options=["rw"]))
+            paths.append("/external/test")
+        program = Path(__file__).with_name("file_overlay_paths.py").read_text()
+        spec["process"]["args"] = ["/usr/bin/python3", "-ISB", "-c", program, *paths]
+        (bundle / "config.json").write_text(json.dumps(spec))
+        final = self.dir / "overlay-paths"
+        out = self.call("--overlay2=root:memory", "--final-metrics-log", final, "run", "-b", bundle, "overlaypaths")
+        self.assertEqual(out, "path handles passed\n")
+        self.assertFalse((bundle / "rootfs" / "scratch").exists())
+        if not PROXY:
+            self.assertEqual((volume / "test/child/item").read_bytes(), b"second")
+        totals = {row.split("{")[0]: int(row.split()[-1]) for row in final.read_text().splitlines()
+                  if row.startswith("bvisor_vfs_")}
+        self.assertEqual(totals["bvisor_vfs_file_syncs_total"], 1)
+        self.assertGreaterEqual(totals["bvisor_vfs_stream_controls_total"], 4)
+        tracked = TRACED and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024
+        self.assertEqual(totals["bvisor_vfs_directory_imports_total"], int(tracked))
+        self.assertEqual(totals["bvisor_vfs_path_imports_total"], 2 * tracked)
+        self.assertEqual(totals["bvisor_vfs_parent_steps_total"], int(tracked))
 
     def test_file_pathfd(self):
         program = Path(__file__).with_name("file_pathfd.py").read_text()
@@ -21726,7 +21946,7 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
                              if row.startswith("bvisor_vfs_copies_total"))
                 if n:
-                    self.assertEqual(count, 16)
+                    self.assertEqual(count, 22)
 
     def test_file_residency(self):
         program = Path(__file__).with_name("file_residency.py").read_text()
@@ -21864,6 +22084,21 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 # 64 concurrent writes. The -1 writes advance the shared offset.
                 self.assertGreaterEqual(counts["bvisor_vfs_positioned_total"], 136)
                 self.assertGreaterEqual(counts["bvisor_vfs_sequential_total"], 4)
+
+    def test_file_large_writes(self):
+        program = Path(__file__).with_name("file_large_writes.py").read_text()
+        for n, flags in enumerate(([], ["--ignore-cgroups"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"writes{n}"
+                out = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "large writes passed\n")
+                if n:
+                    totals = {row.split("{")[0]: int(row.split()[-1]) for row in final.read_text().splitlines()
+                              if row.startswith("bvisor_vfs_")}
+                    # Per file, 7 positioned writes and 10 reads within
+                    # 64 KiB, plus three ordinary writes through writev.
+                    self.assertGreaterEqual(totals["bvisor_vfs_positioned_total"], 34 if TRACED else 30)
+                    self.assertGreaterEqual(totals["bvisor_vfs_sequential_total"], 6)
 
     def test_file_position(self):
         program = Path(__file__).with_name("file_position.py").read_text()
@@ -22437,6 +22672,35 @@ with socket.socket() as s:
         cfg["linux"]["seccomp"] = {"defaultAction": "SCMP_ACT_ALLOW", "syscalls": []}
         self.save(cfg)
         self.call("run", "-b", self.bundle, "allow")
+
+    def test_file_dirents(self):
+        program = Path(__file__).with_name("file_dirents.py").read_text()
+        self.assertEqual(self.call("do", "python3", "-ISB", "-c", program), "directory records passed\n")
+
+    def test_file_durability(self):
+        output = self.dir / "output"
+        output.mkdir()
+        program = Path(__file__).with_name("file_durability.py").read_text()
+        spec = self.configure("python3", "-ISB", "-c", program, "/tmp", "/output")
+        spec["mounts"].append(dict(type="bind", source=str(output), destination="/output", options=["rw"]))
+        self.save(spec)
+
+        def check(name, flags, expected):
+            report = self.dir / f"flo-{name}"
+            out = self.call(*flags, "--final-metrics-log", report, "run", "-b", self.bundle, name)
+            self.assertEqual(out, "durability calls passed\n")
+            count = next(int(row.split()[-1]) for row in report.read_text().splitlines()
+                         if row.startswith("bvisor_vfs_file_syncs_total"))
+            self.assertEqual(count, expected)
+
+        if not PROXY:
+            # /tmp is guest memory. Even a tmpfs bind from the host
+            # must keep its own synchronization and persistence.
+            check("persistent", [], 9)
+            self.assertEqual((output / "sample").read_bytes(), b"result")
+            (output / "sample").unlink()
+        check("disposable", ["--overlay2=all:memory"], 18)
+        self.assertEqual(list(output.iterdir()), [])
 
     def test_sync_scope(self):
         output = self.dir / "output"
@@ -24276,6 +24540,17 @@ for version in (0x20071026, 0x20080522):
     assert lib.syscall(125, header, caps) == 0 and not any(caps)
 """)
 
+    def test_peer_groups(self):
+        program = Path(__file__).with_name("peer_groups.py").read_text()
+        config = self.configure("python3", "-ISB", "-c", program, "filtered")
+        config["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=["getsockopt"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                 args=[dict(index=2, op="SCMP_CMP_EQ", value=0x10000003b)])])
+        for uid, gid in ((0, 0), (123, 456)):
+            config["process"]["user"] = {"uid": uid, "gid": gid}
+            self.save(config)
+            self.call("--netlink-route", "run", "-b", self.bundle, f"groups-{uid}")
+
     def test_peer_credentials(self):
         program = Path(__file__).with_name("peer_credentials.py").read_text()
         config = self.configure("python3", "-ISB", "-c", program, "filtered")
@@ -24759,11 +25034,23 @@ print(os.getpid())
             self.assertEqual(self.call("--network=sandbox", *flags, "do", "python3", "-ISB", "-", mode, stdin=program),
                              "ICMP echo passed\n")
 
+    def test_tcp_read_threshold(self):
+        program = Path(__file__).with_name("socket_lowat.py").read_text()
+        for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
+            self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
+                             "TCP message thresholds passed\n")
+
     def test_tcp_readiness(self):
         program = Path(__file__).with_name("socket_wait.py").read_text()
         for flags in ([], ["--fuse=false"], ["--fuse=compat"]):
             self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
                              "TCP readiness passed\n")
+
+    def test_tcp_send_waits(self):
+        program = Path(__file__).with_name("socket_send.py").read_text()
+        for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
+            self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
+                             "TCP send waits passed\n")
 
     def test_tcp_loopback(self):
         program = Path(__file__).with_name("tcp_loopback.py").read_text()
@@ -24780,6 +25067,18 @@ print(os.getpid())
         for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
             self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=source),
                              "Reuseport checks passed\n")
+
+    def test_udp_cork(self):
+        program = Path(__file__).with_name("udp_cork.py").read_text()
+        for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
+            self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
+                             "UDP corking passed\n")
+
+    def test_udp_segments(self):
+        program = Path(__file__).with_name("udp_segments.py").read_text()
+        for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
+            self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
+                             "UDP segmentation passed\n")
 
     def test_datagram_controls(self):
         source = Path(__file__).with_name("datagram_fields.py").read_text()

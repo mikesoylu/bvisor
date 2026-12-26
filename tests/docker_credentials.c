@@ -84,7 +84,14 @@ static void test_shm_pids(void) {
 
 static void test_peer_credentials(void) {
     int root = geteuid() == 0;
-    if (root) change(123, 456, 0);
+    static gid_t groups[65536], expected[65536];
+    if (root) {
+        for (int i = 0; i < 65536; i++) groups[i] = 65535 - i;
+        CHECK(setgroups(65536, groups) == 0);
+        change(123, 456, 1);
+    }
+    int n = getgroups(65536, expected);
+    CHECK(n >= 0 && (!root || n == 65536));
     int fds[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) == 0);
     if (root) change(124, 457, 0);
@@ -94,6 +101,15 @@ static void test_peer_credentials(void) {
     socklen_t size = sizeof(peer);
     CHECK(getsockopt(alias, SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0);
     CHECK(size == sizeof(peer) && peer.pid == getpid() && peer.uid == 123 && peer.gid == 456);
+    if (n > 0) {
+        size = n * sizeof(gid_t) - 1;
+        groups[0] = 777;
+        CHECK(getsockopt(alias, SOL_SOCKET, SO_PEERGROUPS, groups, &size) == -1 && errno == ERANGE);
+        CHECK(size == n * sizeof(gid_t) && groups[0] == 777);
+    }
+    size = sizeof(groups);
+    CHECK(getsockopt(alias, SOL_SOCKET, SO_PEERGROUPS, groups, &size) == 0);
+    CHECK(size == n * sizeof(gid_t) && memcmp(groups, expected, size) == 0);
     CHECK(close(alias) == 0 && close(fds[1]) == 0);
     if (root) change(0, 0, 0);
 }

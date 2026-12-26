@@ -33,6 +33,20 @@ finally:
     os.close(saved)
     os.unlink(path)
 
+# F_GETFD can cache a path-only slot. An unchanged bit is not enough
+# to make the ioctl interface valid for that kind of descriptor.
+with open(path, "wb"):
+    pass
+pathfd = os.open(path, os.O_PATH)
+assert os.fstat(pathfd).st_size == 0
+for bit in (1, 0, 1):
+    assert fcntl.fcntl(pathfd, fcntl.F_SETFD, bit) == 0
+    for _ in range(2):
+        assert fcntl.fcntl(pathfd, fcntl.F_GETFD) == bit
+        assert call(16, pathfd, 0x5450 | bit, 0) == -1 and ctypes.get_errno() == errno.EBADF
+os.close(pathfd)
+os.unlink(path)
+
 fd = os.memfd_create("slot-flags")
 assert os.write(fd, b"ab") == 2
 copy = os.dup(fd)

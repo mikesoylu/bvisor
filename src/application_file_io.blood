@@ -1,26 +1,46 @@
 namespace bvisor
 
-// Volatile regular files have no disk writeback. Only
-// answer requests for the sandbox's own tmpfs or sealable shmem. A bind
-// mount on the host can also be tmpfs and must retain its own semantics.
-fn application_file_io(mut v: ApplicationVfs, domain: SyncDomain, r: Request, tasks: Vec<Task>)
-    needs { Linux } fails { std.os.Errno } {
+// Compare the live mount with its root in this listener's mount
+// namespace. A volume or donated file can also be backed by OverlayFS.
+// Neither f_fsid nor a matching inode is sufficient on its own.
+priv fn volatile_sync_mount(mut v: ApplicationVfs, domain: SyncDomain, file: i32, st: [u64], r: Request)
+    -> bool needs { Linux } {
+    let info = mount_info(file) ?? { return false }
+    if info[0] != 0x794c7630 { return private_memory_file(domain, file, st, info[0]) }
+    let .Some(path) = domain.overlays.get_view(info[7]) else { return false }
+    let root = v.pin(r, std.bytes.of_str(path), CHANGE_CWD, true, 4) ?? { return false }
+    if root < 0 { return false }
+    defer close(root)
+    let expected = mount_key(root) ?? { return false }
+    let actual = mount_key(file) ?? { return false }
+    actual.id == expected.id && r.valid()
+}
+
+// No disk writeback is pending for a guest tmpfs or its memory overlay.
+// Drop even a temporary pipe pin before the caller can observe a result.
+priv fn private_file_sync(mut v: ApplicationVfs, domain: SyncDomain, r: Request, tasks: Vec<Task>)
+    -> bool needs { Linux } fails { std.os.Errno } {
     let handle = v.tables.borrow(tasks, r)?
     defer handle.release()
     let file = handle.fd
     let st = stat_words(file)?
-    if (st[3] & 0xf000) != 0x8000 || !private_memory_file(domain, file, st, fs_type(file)?) {
-        r.direct()
-        return
-    }
-    let flags = Linux.fcntl(file, 3, 0)?
-    if (flags & O_PATH) != 0 { fail std.os.Errno { code: 9 } }
+    let kind = st[3] & 0xf000
+    if kind != 0x8000 && kind != 0x4000 { return false }
+    if !volatile_sync_mount(mut v, domain, file, st, r) { return false }
+    if (Linux.fcntl(file, 3, 0)? & O_PATH) != 0 { fail std.os.Errno { code: 9 } }
     match r.nr {
         74 | 75 => {},
         277 => memory_sync_span(r.b, r.c, (r.d & 0xffffffff).to_u32())?,
         _ => fail std.os.Errno { code: 22 },
     }
+    true
+}
+
+fn application_file_io(mut v: ApplicationVfs, domain: SyncDomain, r: Request, tasks: Vec<Task>)
+    needs { Linux } fails { std.os.Errno } {
+    if !private_file_sync(mut v, domain, r, tasks)? { r.direct(); return }
     v.descriptors = v.descriptors + 1
+    v.file_syncs = v.file_syncs + 1
     r.respond(0, 0)
 }
 

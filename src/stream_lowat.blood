@@ -1,0 +1,73 @@
+namespace bvisor
+
+// A stream receive can return after the smaller of SO_RCVLOWAT and
+// the requested size. Compute that bound from the copied vector, with
+// no unchecked addition of guest sizes. A PEEK|WAITALL cannot consume
+// partial chunks, so wait for one bounded transfer instead.
+fn stream_read_target(w: RouteWait) -> u64 {
+    if w.progress != 0 || (w.io.flags & 0x2041) != 0 { return 0 }
+    let target = if (w.io.flags & 0x102) == 0x102 { AIO_TRANSFER } else { std.num.min(AIO_TRANSFER, w.lowat) }
+    if target <= 1 { return 0 }
+    if w.request.nr == 45 { return std.num.min(w.request.c, target) }
+    let bytes = 0u64
+    for part in w.io.buffers {
+        bytes = bytes + std.num.min(target - bytes, part.size)
+        if bytes == target { break }
+    }
+    bytes
+}
+
+priv fn stream_ready_for(fd: i32, target: u64) -> bool needs { Linux } fails { std.os.Errno } {
+    if tcp_inq(fd)? >= target { return true }
+    // A short prefix is readable at EOF or with an urgent-data
+    // boundary. Never wait for bytes the peer can no longer send.
+    let row = [fd.to_u64() | (0x2002u64 << 32)]
+    let _ = Linux.poll(mut row, 1, 0)?
+    (row[0] >> 48) != 0
+}
+
+// Linux makes the Unix byte queue readable on the very first byte.
+// A private edge watch sleeps through a short prefix. Readiness is
+// sampled again after arming, including after draining an old edge.
+// No bytes are consumed until the request can actually complete.
+fn stream_read_wait(mut w: RouteWait) -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let target = stream_read_target(w)
+    if target <= 1 { return false }
+    if w.read_watch < 0 {
+        if stream_ready_for(w.reader, target)? || (Linux.fcntl(w.reader, 3, 0)? & 0x800) != 0 { return false }
+        if w.deadline == 0 { w.deadline = route_deadline(w.reader)? }
+        let edge = Linux.epoll_new(CLOEXEC)?
+        errdefer close(edge)
+        let record = std.bytes.Bytes.zeroed(12)
+        record.put_u32_le(0, POLL_EDGE | 0x2003)
+        let _ = Linux.epoll_update(edge, 1, w.reader, record)?
+        w.read_watch = edge
+    }
+    let _ = read_edge(w.read_watch)?
+    if (w.deadline == 0 || std.sys.Clock.now() < w.deadline) && !stream_ready_for(w.reader, target)? {
+        return true
+    }
+    close(w.read_watch)
+    w.read_watch = -1
+    false
+}
+
+test "TCP message thresholds respect small vectors, nonblocking flags and bounded peeks" {
+    let r = Request { fd: 1, id: 1, tid: 2, nr: 47, a: 0, b: 0, c: 0 }
+    let w = RouteWait { request: r, batch: RouteBatch {}, io: RouteIO { flags: 0, buffers: [
+        AioSlice { address: 100, size: 0 }, AioSlice { address: 120, size: 3 },
+        AioSlice { address: 160, size: 5 }] }, reader: 4, cookie: 3, deadline: 0 }
+    assert stream_read_target(w) == 0
+    w.lowat = 4
+    assert stream_read_target(w) == 4
+    w.lowat = 100
+    assert stream_read_target(w) == 8
+    w.io.flags = 0x42
+    assert stream_read_target(w) == 0
+    w.io.flags = 0x102
+    w.io.buffers.push(AioSlice { address: 1, size: 0xffffffffffffffff })
+    assert stream_read_target(w) == AIO_TRANSFER
+    w.request.nr = 45
+    w.request.c = 2
+    assert stream_read_target(w) == 2
+}

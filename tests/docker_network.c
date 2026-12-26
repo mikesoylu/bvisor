@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Verify a carrier through the current descriptor, including aliases
@@ -350,6 +351,81 @@ static void bridge_datagrams(void) {
     close(reader);
 }
 
+static void interrupt_message(int sig) {
+    (void)sig;
+}
+
+/* Fill the receive window completely, including delayed ACKs, then
+ * verify timeout, interruption, alias flags and a successful retry.
+ * The peer sends as another caller while the first request sleeps. */
+static void blocked_messages(int client, int peer, const char *payload, size_t sent) {
+    struct iovec piece = {(void *)payload, 5};
+    struct msghdr msg = {.msg_iov=&piece, .msg_iovlen=1};
+    int full = 0;
+    for (int i = 0; i < 32; i++) {
+        usleep(100000);
+        ssize_t n = send(client, payload, 65535, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n < 0) {
+            assert(errno == EAGAIN);
+            full = 1;
+            break;
+        }
+        assert(n > 0);
+        sent += n;
+    }
+    assert(full);
+    int alias = dup(client);
+    int flags = fcntl(client, F_GETFL);
+    assert(alias >= 0 && flags >= 0);
+    assert(!fcntl(alias, F_SETFL, flags | O_NONBLOCK));
+    assert(sendmsg(client, &msg, MSG_NOSIGNAL) == -1 && errno == EAGAIN);
+    assert(!fcntl(alias, F_SETFL, flags));
+    struct timeval timeout = {.tv_usec = 80000};
+    assert(!setsockopt(alias, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)));
+    struct timespec begin, end;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &begin));
+    assert(sendmsg(client, &msg, MSG_NOSIGNAL) == -1 && errno == EAGAIN);
+    assert(!clock_gettime(CLOCK_MONOTONIC, &end));
+    assert((end.tv_sec - begin.tv_sec)*1000000000L + end.tv_nsec - begin.tv_nsec >= 40000000L);
+    timeout = (struct timeval){.tv_sec = 4};
+    assert(!setsockopt(alias, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)));
+
+    struct sigaction action = {.sa_handler=interrupt_message}, old;
+    sigemptyset(&action.sa_mask);
+    assert(!sigaction(SIGALRM, &action, &old));
+    ualarm(100000, 0);
+    assert(sendmsg(client, &msg, MSG_NOSIGNAL) == -1 && errno == EINTR);
+    assert(!sigaction(SIGALRM, &old, NULL));
+    alarm(20);
+
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        close(alias);
+        close(client);
+        if (!geteuid()) assert(!setgid(456) && !setuid(123));
+        usleep(80000);
+        assert(sendmsg(peer, &msg, MSG_NOSIGNAL) == 5);
+        char data[4096];
+        while (sent) {
+            size_t need = sent < sizeof(data) ? sent : sizeof(data);
+            ssize_t n = recv(peer, data, need, 0);
+            assert(n > 0 && !memcmp(data, payload, (size_t)n));
+            sent -= n;
+        }
+        assert(recv(peer, data, 5, MSG_WAITALL) == 5 && !memcmp(data, "final", 5));
+        _exit(0);
+    }
+    piece.iov_base = "final";
+    struct mmsghdr batch = {.msg_hdr=msg, .msg_len=0xfeed};
+    assert(sendmmsg(alias, &batch, 1, MSG_NOSIGNAL) == 1 && batch.msg_len == 5);
+    close(alias);
+    char marker[5];
+    assert(recv(client, marker, sizeof(marker), MSG_WAITALL) == 5 && !memcmp(marker, "ppppp", 5));
+    int status;
+    assert(waitpid(child, &status, 0) == child && !status);
+}
+
 static volatile sig_atomic_t pipe_signals;
 
 static void record_pipe(int sig) {
@@ -411,16 +487,9 @@ static void stream_messages(void) {
         }
     }
     assert(partial && blocked && sent > 0);
+    blocked_messages(client, peer, payload, sent);
     assert(!shutdown(client, SHUT_WR));
-    size_t received = 0;
-    for (;;) {
-        ssize_t got = recv(peer, data, sizeof(data), 0);
-        assert(got >= 0);
-        if (!got) break;
-        assert(!memcmp(data, payload, (size_t)got));
-        received += got;
-    }
-    assert(received == sent);
+    assert(!recv(peer, data, sizeof(data), 0));
     struct sigaction action = {.sa_handler=record_pipe}, old;
     sigemptyset(&action.sa_mask);
     assert(!sigaction(SIGPIPE, &action, &old));

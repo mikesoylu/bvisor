@@ -1,0 +1,46 @@
+"""Connection-time supplementary group ABI. Also runs directly on Linux."""
+import ctypes as c
+import errno
+import os
+import socket
+import struct
+import sys
+
+
+lib = c.CDLL(None, use_errno=True)
+gids = os.getgroups()
+expected = struct.pack(f"={len(gids)}I", *gids)
+length = len(expected)
+for kind in (socket.SOCK_STREAM, socket.SOCK_SEQPACKET, socket.SOCK_DGRAM):
+    a, b = socket.socketpair(type=kind)
+    with a, b, a.dup() as alias:
+        data = c.create_string_buffer(b"\xaa" * (length + 8), length + 8)
+        for n in sorted(set([0, max(0, length - 1), length + 8])):
+            size = c.c_int(n)
+            result = lib.getsockopt(alias.fileno(), 1, 59, data, c.byref(size))
+            assert size.value == length
+            if n < length:
+                assert result == -1 and c.get_errno() == errno.ERANGE
+                assert data.raw == b"\xaa" * (length + 8)
+            else:
+                assert result == 0 and data.raw == expected + b"\xaa" * 8
+        size = c.c_int(-1)
+        assert lib.getsockopt(alias.fileno(), 1, 59, data, c.byref(size)) == -1
+        assert c.get_errno() == errno.EINVAL and size.value == -1
+        size.value = length
+        if length:
+            assert lib.getsockopt(alias.fileno(), 1, 59, None, c.byref(size)) == -1
+            assert c.get_errno() == errno.EFAULT
+        assert lib.getsockopt(alias.fileno(), 1, 59, data, None) == -1 and c.get_errno() == errno.EFAULT
+        if "filtered" in sys.argv:
+            rc = lib.syscall(55, alias.fileno(), 1, c.c_ulong(0x10000003b), data, c.byref(size))
+            assert rc == -1 and c.get_errno() == errno.EACCES
+
+for family, kind in ((socket.AF_UNIX, socket.SOCK_STREAM), (socket.AF_INET, socket.SOCK_DGRAM),
+                     (socket.AF_NETLINK, socket.SOCK_RAW)):
+    with socket.socket(family, kind) as endpoint:
+        size = c.c_int(4)
+        value = c.c_uint(1234)
+        rc = lib.getsockopt(endpoint.fileno(), 1, 59, c.byref(value), c.byref(size))
+        assert rc == -1 and c.get_errno() == errno.ENODATA, (family, rc, c.get_errno())
+        assert size.value == 4 and value.value == 1234

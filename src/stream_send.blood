@@ -1,0 +1,85 @@
+namespace bvisor
+
+// A blocked sendmsg cannot resume in the task with an old decision
+// about a mutable msghdr. Keep one copied stream prefix only. A pin
+// follows the original marker even when another thread replaces its fd.
+const STREAM_WRITERS: u64 = 64
+
+fn local_stream_payload(r: Request, io: RouteIO) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    if io.control_size != 0 { fail std.os.Errno { code: 1 } }
+    if (io.flags & 0xffff3fbe) != 0 { fail std.os.Errno { code: 95 } }
+    ip_payload(r, io.buffers, AIO_TRANSFER, true)?
+}
+
+fn stream_write(fd: i32, r: Request, flags: u32, data: [u8]) -> u64 needs { Linux } fails { std.os.Errno } {
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    Linux.send(fd, data, 0x4040 | (flags & 1).to_i32())?.to_u64()
+}
+
+// A completed bounded gather can itself be a short send. Inspect only
+// our snapshot and never sum unchecked guest vector lengths.
+fn stream_clipped(io: RouteIO, copied: u64) -> bool {
+    if copied < AIO_TRANSFER { return false }
+    let left = copied
+    for part in io.buffers {
+        if part.size > left { return true }
+        left = left - part.size
+    }
+    false
+}
+
+priv fn stream_complete(mut d: UdpDomain, index: u64, fd: i32, r: Request, n: u64, limit: u64)
+    needs { Linux } fails { std.os.Errno } {
+    d.stream_sent(index, n)
+    if r.nr == 46 { r.respond(n, 0); return }
+    {
+        let pins = SubmissionPins {}
+        defer release_pins(pins)
+        route_length(mut pins, mmsg_entry(r, 0)?, n)?
+    }
+    // Do not re-read entry zero or process later messages after a
+    // partial send. Any error in a later entry returns the count so far.
+    let count = if limit <= 1 { 1u64 } else { send_stream_tail(mut d, index, fd, r, limit) }
+    r.respond(count, 0)
+}
+
+// Return true only for a parked operation. RouteWait then owns the
+// socket and the payload until success, timeout or cancellation.
+fn send_stream_message(mut d: RouteDomain, index: u64, fd: i32, r: Request)
+    -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let limit = if r.nr == 307 { mmsg_limit(r)? } else { 1u64 }
+    if limit == 0 { r.respond(0, 0); return false }
+    let entry = if r.nr == 307 { mmsg_entry(r, 0)? } else { r }
+    let io = udp_io(entry, entry.flags6.to_u64())?
+    let data = local_stream_payload(entry, io)?
+    if limit > 1 && stream_clipped(io, data.len()) { limit = 1 }
+    let n = try { stream_write(fd, r, io.flags, data)? } catch {
+        std.os.Errno { code: 11 } => {
+            if (io.flags & 64) != 0 || data.is_empty() || d.waiting.len() >= STREAM_WRITERS ||
+                (Linux.fcntl(fd, 3, 0)? & 0x800) != 0 { fail std.os.Errno { code: 11 } }
+            let deadline = socket_deadline(fd, 21)?
+            d.waiting.push(RouteWait { request: r, reader: fd, deadline, io: RouteIO { flags: io.flags },
+                cookie: d.udp.tcp.sockets[index].ip.cookie, sending: .Some(move data),
+                batch: RouteBatch { limit }, write_check: std.sys.Clock.now() + 100000000 })
+            return true
+        },
+        _ => ?,
+    }
+    stream_complete(mut d.udp, index, fd, r, n, if n < data.len() { 1 } else { limit })?
+    false
+}
+
+fn finish_stream_message(mut d: UdpDomain, w: RouteWait, data: [u8], now: u64) -> bool needs { Linux } {
+    let index = d.tcp.by_cookie.lookup(w.cookie) ?? { w.request.respond(0, 9); return true }
+    // A different writer can consume the observed room. Retry without
+    // changing the original absolute deadline or reading guest memory.
+    let n = try { stream_write(w.reader, w.request, w.io.flags, data)? } catch {
+        std.os.Errno { code: 11 } if w.deadline == 0 || now < w.deadline => return false,
+        std.os.Errno { code } => { w.request.respond(0, code.to_u32()); return true },
+    }
+    let limit = if n < data.len() { 1u64 } else { w.batch.limit }
+    try { stream_complete(mut d, index, w.reader, w.request, n, limit)? } catch {
+        std.os.Errno { code } => w.request.respond(0, code.to_u32()),
+    }
+    true
+}

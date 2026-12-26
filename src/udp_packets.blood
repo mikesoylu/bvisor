@@ -118,16 +118,18 @@ priv fn udp_named_target(ep: UdpEndpoint, name: [u8]) -> UdpAddress fails { std.
     ep.destination(addr)?
 }
 
-priv fn UdpDomain.send_one(mut d: UdpDomain, index: u64, r: Request, sixth: u64)
+priv fn UdpDomain.send_one(mut d: UdpDomain, index: u64, r: Request, sixth: u64, mut budget: u64)
     -> u64 needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     let io = udp_io(r, sixth)?
-    if (io.flags & 0xffffbebf) != 0 { fail std.os.Errno { code: 95 } }
+    let more = (io.flags & 0x8000) != 0
+    if (io.flags & 0xffff3ebf) != 0 || (more && d.endpoints[index].echo) { fail std.os.Errno { code: 95 } }
     if (d.endpoints[index].closed & 2) != 0 { fail std.os.Errno { code: 32 } }
     if d.endpoints[index].error != 0 {
         let code = d.endpoints[index].error
         d.endpoints[index].error = 0
         fail std.os.Errno { code: code.to_i32() }
     }
+    if !d.endpoints[index].corked.is_empty() { return d.append_udp(index, r, io, mut budget)? }
     // A local port is allocated even if the destination is missing.
     if d.endpoints[index].local.port == 0 {
         if !r.valid() { fail std.os.Errno { code: 2 } }
@@ -151,7 +153,21 @@ priv fn UdpDomain.send_one(mut d: UdpDomain, index: u64, r: Request, sixth: u64)
     }
     let size = data.len()
     let packet = UdpPacket { src: fields.source, dst, hops: fields.hops, class: fields.class, payload: data }
-    if dst.outbound() {
+    if more || d.endpoints[index].cork {
+        if dst.outbound() { d.link.check_packet(packet)? }
+        packet.segment = fields.segment
+        d.endpoints[index].corked.push(move packet)
+        return size
+    }
+    let count = udp_segments(size, fields.segment, mut budget)?
+    if count == 1 { d.transmit_udp(index, move packet)? }
+    else { d.segmented(index, move packet, fields.segment, count)? }
+    size
+}
+
+fn UdpDomain.transmit_udp(mut d: UdpDomain, index: u64, move packet: UdpPacket)
+    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if packet.dst.outbound() {
         d.link.send_packet(d.endpoints[index].cookie, packet)?
         // Disconnect and rebinding cannot erase an outstanding reply.
         d.endpoints[index].relayed = true
@@ -159,19 +175,20 @@ priv fn UdpDomain.send_one(mut d: UdpDomain, index: u64, r: Request, sixth: u64)
         let cookie = d.endpoints[index].cookie
         if d.clients.is_empty() || !d.mapped_reply(cookie, packet) { d.deliver(index, move packet) }
     }
-    size
 }
 
 fn UdpDomain.send_packets(mut d: UdpDomain, index: u64, r: Request, sixth: u64)
     -> u64 needs { Linux, std.sys.Clock } fails { std.os.Errno } {
-    if r.nr != 307 { return d.send_one(index, r, sixth)? }
+    let budget = UDP_SEGMENTS
+    if r.nr != 307 { return d.send_one(index, r, sixth, mut budget)? }
     let limit = mmsg_limit(r)?
     let pins = SubmissionPins {}
     defer release_pins(pins)
     for i in 0..limit {
+        if budget == 0 { return i }
         try {
             let entry = mmsg_entry(r, i)?
-            let n = d.send_one(index, entry, 0)?
+            let n = d.send_one(index, entry, 0, mut budget)?
             route_length(mut pins, entry, n)?
         } catch {
             std.os.Errno { code } => {

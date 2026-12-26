@@ -1,0 +1,68 @@
+namespace bvisor
+
+// Linux records the connecting credentials on the socket. A request
+// for supplementary groups must use that record, even after setgroups
+// or an effective UID change on the peer.
+priv fn mapped_peer_group(k: Kernel, gid: u32) -> bool {
+    if k.docker { gid < DOCKER_ID_COUNT } else { gid == k.queues.gid || gid == 65534 }
+}
+
+fn peer_group_reply(k: Kernel, r: Request, access: InlineAccess, fd: i32, pin: i32)
+    needs { Linux } fails { std.os.Errno } {
+    let capacity = std.bytes.load_u32_le(r.input(r.e, 4)?, 0)
+    if capacity > 0x7fffffff { fail std.os.Errno { code: 22 } }
+    let words: Vec<u32> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let size = [32u32]
+    let more = try {
+        let _ = Linux.peer(fd, 1, 59, mut words, mut size)?
+        false
+    } catch {
+        std.os.Errno { code: 34 } => true,
+        _ => ?,
+    }
+    // A short buffer reports the required byte count without exposing
+    // a partial group list. Never size an allocation from guest optlen.
+    if size[0] % 4 != 0 || size[0] > 65536 * 4 || more != (size[0] > 32) {
+        fail std.os.Errno { code: 5 }
+    }
+    let length = size[0]
+    if more && capacity >= length {
+        for _ in words.len()..(length.to_u64() / 4) { words.push(0) }
+        let _ = Linux.peer(fd, 1, 59, mut words, mut size)?
+        if size[0] != length { fail std.os.Errno { code: 5 } }
+    }
+    if readable(pin, 0) || !r.valid() { fail std.os.Errno { code: 1 } }
+    let pins = SubmissionPins { access }
+    defer release_pins(pins)
+    if capacity < length {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_u32_le(length)
+        socket_output(mut pins, r, r.e, bytes)?
+        fail std.os.Errno { code: 34 }
+    }
+    let out = std.bytes.Bytes.with_capacity(length.to_u64())
+    for i in 0..(length.to_u64() / 4) {
+        if !mapped_peer_group(k, words[i]) { fail std.os.Errno { code: 1 } }
+        out.push_u32_le(words[i])
+    }
+    socket_sized(mut pins, r, r.d, capacity.to_u64(), r.e, out)?
+}
+
+test "peer group query requires the ordinary private socket policy" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 55)
+    data.put_u32_le(24, 1)
+    data.put_u32_le(32, 59)
+    for docker in [false, true] {
+        assert evaluate(workload_filter(FilterConfig { docker }), data)? == NOTIFY
+        assert evaluate(workload_filter(FilterConfig { docker, shared_ipc: true }), data)? == EPERM
+    }
+    // System containers keep the earlier native system_options rule.
+    assert evaluate(workload_filter(FilterConfig { system_guest: true }), data)? == ALLOW
+    let k = provide { std.sys.Clock.Fixed } { Kernel.new("", "", "", false) }
+    k.queues.gid = 456
+    assert mapped_peer_group(k, 456) && mapped_peer_group(k, 65534) && !mapped_peer_group(k, 0)
+    k.docker = true
+    assert mapped_peer_group(k, 0) && mapped_peer_group(k, 65535) && !mapped_peer_group(k, 65536)
+}

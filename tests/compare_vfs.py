@@ -197,6 +197,38 @@ def exercise():
     os.link("first", "second")
     os.symlink("first", "link")
     record("directory listing", lambda: sorted(os.listdir(work)))
+
+    def entries(nr, slot, size):
+        buffer = c.create_string_buffer(size)
+        length = libc.syscall(nr, slot, buffer, size)
+        if length < 0:
+            raise OSError(c.get_errno(), "getdents")
+        data = buffer.raw[:length]
+        result = []
+        offset = 0
+        while offset < length:
+            end = offset + int.from_bytes(data[offset + 16:offset + 18], "little")
+            if not offset + 24 <= end <= length or end % 8:
+                return "invalid record"
+            if nr == 78:
+                name, kind = data[offset + 18:end - 1], data[end - 1]
+            else:
+                name, kind = data[offset + 19:end], data[offset + 18]
+            if b"\0" not in name:
+                return "unterminated name"
+            result.append([name.split(b"\0", 1)[0].hex(), kind])
+            offset = end
+        return sorted(result)
+
+    twin = os.dup(work)
+    for nr in (78, 217):
+        os.lseek(work, 0, 0)
+        record(f"small listing {nr}", entries, nr, twin, 23)
+        record(f"directory records {nr}", entries, nr, work, 4096)
+        record(f"directory alias EOF {nr}", entries, 217 if nr == 78 else 78, twin, 4096)
+    record("directory fsync", os.fsync, twin)
+    record("directory fdatasync", os.fdatasync, twin)
+    os.close(twin)
     record("hard links", lambda: [os.stat("second").st_ino == os.fstat(fd).st_ino, os.fstat(fd).st_nlink])
     record("link type", stat.S_ISLNK, os.lstat("link").st_mode)
     record("readlink", os.readlink, "link", dir_fd=work)
@@ -293,6 +325,9 @@ def exercise():
     record("sendfile positions", lambda: [os.lseek(n, 0, 1) for n in (source, dest)])
     record("sendfile data", lambda: os.pread(dest, 6, 0).hex())
     record("sendfile EOF", os.sendfile, dest, source, 8, 3)
+    record("disjoint in-place copy", os.copy_file_range, dest, dest, 3, 0, 16)
+    record("in-place data", lambda: os.pread(dest, 3, 16).hex())
+    record("in-place offset", os.lseek, dest, 0, 1)
     os.close(source)
     os.close(dest)
 

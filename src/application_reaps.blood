@@ -1,0 +1,161 @@
+namespace bvisor
+
+// A consuming wait runs on the original thread. For one positive
+// PID, exit-only wait4 returns that PID upon collection and zero on
+// an empty WNOHANG poll. Only a blocking waitid has an unambiguous
+// success register. A pidfd can be replaced by a concurrent close.
+@derive(Copy)
+struct ReapAttempt {
+    syscall: u64
+    waiter: u64
+    group: u64
+    child: i32
+    generation: u64
+    expected: u64
+}
+
+fn TaskIdentities.begin_reap(mut table: TaskIdentities, r: Request, selected: u32, host: i32) {
+    if selected == 0 || selected > 0x7fffffff || host <= 0 { return }
+    if r.nr == 61 {
+        if (r.c & 0xfffffffe) != 0 { return }
+    } else if r.nr != 247 || (r.a & 0xffffffff) != 1 || (r.d & 0xffffffff) != 4 { return }
+    let tid = r.tid.to_i32()
+    let caller = table.births.lookup(tid) ?? { return }
+    let generation = if table.births.lookup(host) is .Some(child) {
+        if !(child.wait_class is .Process) || child.creator == 0 { return }
+        let owner = table.births.lookup(child.creator_tid) ?? { return }
+        if owner.serial != child.creator || caller.group != owner.group { return }
+        child.serial
+    } else {
+        let child = table.exits.lookup(host) ?? { return }
+        if child.parent_group != caller.group { return }
+        child.generation
+    }
+    let group = table.groups.lookup(caller.group) ?? { return }
+    if table.reaps.contains(tid) { return }
+    group.pending_reaps = group.pending_reaps + 1
+    table.groups.insert(caller.group, group)
+    table.reaps.insert(tid, ReapAttempt { syscall: r.nr.to_u64(), waiter: caller.serial, group: caller.group,
+        child: host, generation, expected: if r.nr == 61 { selected.to_u64() } else { 0u64 } })
+}
+
+fn TaskIdentities.reaping(table: TaskIdentities, tid: i32) -> u64 {
+    if table.reaps.is_empty() { return 0 }
+    let pending = table.reaps.lookup(tid) ?? { return 0 }
+    pending.syscall
+}
+
+// Keep cumulative accounting native while any sibling could be
+// reaping. Only a known pre-consumption interruption or ECHILD leaves
+// the previous total intact. A copy fault can follow a successful reap.
+priv fn TaskIdentities.end_reap(mut table: TaskIdentities, owner: u64, untouched: bool) {
+    let group = table.groups.lookup(owner) ?? { return }
+    if group.pending_reaps != 0 { group.pending_reaps = group.pending_reaps - 1 }
+    group.no_child_usage = group.no_child_usage && untouched
+    table.groups.insert(owner, group)
+}
+
+fn TaskIdentities.abandon_reap(mut table: TaskIdentities, tid: i32) {
+    if table.reaps.is_empty() { return }
+    let pending = table.reaps.remove(tid) ?? { return }
+    table.end_reap(pending.group, false)
+}
+
+fn TaskIdentities.finish_reap(mut table: TaskIdentities, tid: i32, result: u64) -> bool {
+    let pending = table.reaps.remove(tid) ?? { return false }
+    // -ERESTARTSYS, -EINTR and -ECHILD respectively.
+    let untouched = (pending.syscall == 61 && result == 0) || result == 0xfffffffffffffe00 ||
+        result == 0xfffffffffffffffc || result == 0xfffffffffffffff6
+    table.end_reap(pending.group, untouched)
+    if result != pending.expected { return false }
+    let owner = table.births.lookup(tid) ?? { return false }
+    if owner.serial != pending.waiter || owner.group != pending.group { return false }
+    let exit = table.exits.lookup(pending.child) ?? { return false }
+    if exit.generation != pending.generation || exit.parent_group != pending.group { return false }
+    let _ = table.exits.remove(pending.child)
+    true
+}
+
+test "confirmed child collection retires only the observed generation" {
+    let table = TaskIdentities {}
+    table.new_group(50, fresh_group())
+    let r = Request { fd: -1, id: 0, tid: 50, nr: 61, a: 2, b: 0, c: 0 }
+    table.born(50, 51, .Process)
+    table.begin_reap(r, 2, 51)
+    assert table.reaping(50) == 61
+    table.record_exit(51, 0)
+    table.forget(51)
+    assert table.finish_reap(50, 2) && !table.exits.contains(51)
+    assert !table.finish_reap(50, 2) && table.reaping(50) == 0
+    table.born(50, 51, .Process)
+    table.begin_reap(r, 2, 51)
+    table.record_exit(51, 256)
+    table.forget(51)
+    table.born(50, 51, .Process)
+    table.record_exit(51, 512)
+    table.forget(51)
+    assert !table.finish_reap(50, 2) && table.exits.contains(51)
+    r.nr = 247
+    r.a = 1
+    r.b = 2
+    for flags in [5u64, 6, 12, 0x01000004] {
+        r.d = flags
+        table.begin_reap(r, 2, 51)
+        assert table.reaping(50) == 0
+    }
+    r.d = 4
+    table.begin_reap(r, 2, 51)
+    assert table.reaping(50) == 247 && table.finish_reap(50, 0)
+    assert table.exits.is_empty()
+}
+
+test "concurrent collection closes accounting until all siblings have returned" {
+    let table = TaskIdentities {}
+    table.new_group(90, fresh_group())
+    table.born(90, 91, .Process)
+    table.born(91, 92, .Worker)
+    table.born(91, 93, .Process)
+    let r = Request { fd: -1, id: 0, tid: 91, nr: 61, a: 3, b: 0, c: 0 }
+    table.begin_reap(r, 3, 93)
+    r.tid = 92
+    table.begin_reap(r, 3, 93)
+    let before = table.group_state(91) ?? { assert false; return }
+    assert before.no_child_usage && before.pending_reaps == 2
+    assert !table.finish_reap(92, 0xfffffffffffffe00)
+    assert !table.finish_reap(91, 0xfffffffffffffffc)
+    let stable = table.group_state(91) ?? { assert false; return }
+    assert stable.no_child_usage && stable.pending_reaps == 0
+    table.begin_reap(r, 3, 93)
+    assert !table.finish_reap(92, 0xfffffffffffffff2)
+    let used = table.group_state(91) ?? { assert false; return }
+    assert !used.no_child_usage && used.pending_reaps == 0
+    table.begin_reap(r, 3, 93)
+    table.forget(92)
+    let left = table.group_state(91) ?? { assert false; return }
+    assert left.pending_reaps == 0 && table.reaps.is_empty()
+}
+
+test "a nonblocking wait4 distinguishes no event from a confirmed exit" {
+    let table = TaskIdentities {}
+    table.new_group(70, fresh_group())
+    table.born(70, 71, .Process)
+    table.born(71, 72, .Process)
+    let r = Request { fd: -1, id: 0, tid: 71, nr: 61, a: 3, b: 0, c: 1 }
+    table.begin_reap(r, 3, 72)
+    assert table.reaping(71) == 61
+    assert !table.finish_reap(71, 0)
+    let empty = table.group_state(71) ?? { assert false; return }
+    assert empty.no_child_usage && empty.pending_reaps == 0
+    table.record_exit(72, 0)
+    table.forget(72)
+    for flags in [2u64, 3, 8, 9] {
+        r.c = flags
+        table.begin_reap(r, 3, 72)
+        assert table.reaping(71) == 0
+    }
+    r.c = 1
+    table.begin_reap(r, 3, 72)
+    assert table.finish_reap(71, 3) && table.exits.is_empty()
+    let used = table.group_state(71) ?? { assert false; return }
+    assert !used.no_child_usage && used.pending_reaps == 0
+}

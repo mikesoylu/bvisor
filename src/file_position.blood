@@ -1,10 +1,9 @@
 namespace bvisor
 
-// The worker can receive an 8 KiB write in one normal file request.
-// A read carries only a length and offset in that direction. Reuse
-// the checked AIO vector format. Successful sequential transfers use
-// one read or write on the pinned description to advance its offset.
-const POSITION_WRITE: u64 = 8192
+// A standalone private memory write can use the existing AIO
+// interface. A Docker write must fit the identity worker's request.
+// Both advance the shared description in one operation.
+const WORKER_WRITE: u64 = 8192
 const POSITION_APPEND: u32 = 16
 const POSITION_NOAPPEND: u32 = 32
 
@@ -14,13 +13,13 @@ priv fn vector_hints(write: bool, flags: u32) -> bool {
         (write && (append == POSITION_APPEND || append == POSITION_NOAPPEND)))
 }
 
-fn position_filter(mut b: std.bytes.Bytes) {
+fn position_filter(mut b: std.bytes.Bytes, local_writes: bool) {
     for nr in [17u32, 18] {
         let span = std.bytes.Bytes.new()
         insn(mut span, 0x20, 0, 0, 36)
         insn(mut span, 0x15, 0, 3, 0)
         insn(mut span, 0x20, 0, 0, 32)
-        insn(mut span, 0x25, 1, 0, if nr == 17 { AIO_TRANSFER.to_u32() } else { POSITION_WRITE.to_u32() })
+        insn(mut span, 0x25, 1, 0, if nr == 17 || local_writes { AIO_TRANSFER.to_u32() } else { WORKER_WRITE.to_u32() })
         ret(mut span, NOTIFY)
         // Larger buffers still require virtual descriptor dispatch.
         insn(mut span, 0x20, 0, 0, 0)
@@ -62,7 +61,7 @@ priv fn positioned_request(r: Request) -> Option<FileOperation> {
     if offset > 0x7fffffffffffffff || r.c == 0 ||
         (op > 1 && (r.c > 64 || (!regular && r.e != 0))) ||
         (r.nr >= 327 && !vector_hints(r.nr == 328, r.flags6)) ||
-        (op == 0 && r.c > AIO_TRANSFER) || (op == 1 && r.c > POSITION_WRITE) { return .None }
+        (op <= 1 && r.c > AIO_TRANSFER) { return .None }
     .Some(FileOperation { target: (r.a & 0xffffffff).to_u32(), op, address: r.b, count: r.c, offset, current })
 }
 
@@ -125,7 +124,7 @@ fn application_position(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Tas
 // is unavailable, the caller must perform the whole write so partial
 // progress and file limits are applied to the original operation.
 priv fn file_write_snapshot(r: Request, t: AioTransfer) -> u64 needs { Linux } fails { std.os.Errno } {
-    if !t.write || t.size == 0 || t.size > POSITION_WRITE || t.buffers.len() > 64 {
+    if !t.write || t.size == 0 || t.size > AIO_TRANSFER || t.buffers.len() > 64 {
         fail std.os.Errno { code: 22 }
     }
     let remote = Vec.with_capacity<u64>(t.buffers.len() * 2)
@@ -154,66 +153,78 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
     -> Option<u64> needs { Linux } fails { std.os.Errno } {
     let request = positioned_request(r) ?? { return .None }
     let write = request.op == 1 || request.op == 8
-    let override = r.nr == 328 && (r.flags6 & (POSITION_APPEND | POSITION_NOAPPEND)) != 0
-    if override && k.docker { return .None }
+    let local_write = write && !k.docker
+    if write && k.docker && r.nr == 328 && (r.flags6 & (POSITION_APPEND | POSITION_NOAPPEND)) != 0 {
+        return .None
+    }
     if request.current && !write && !spaces.alone(r.tid.to_i32()) { return .None }
     let holder = k.vfs.tables.borrow(tasks, r) ?? { return .None }
     let closer = -1i32
     defer { if closer >= 0 { release_tcp(closer, holder.fd) } else { holder.release() } }
     let fd = holder.fd
-    let st = stat_words(fd)?
-    if (st[3] & 0xf000) == 0xc000 && holder.temporary && k.docker && k.routes.udp.external &&
-        k.routes.bridge.factory >= 0 && (r.nr == 19 || r.nr == 20) {
-        let protocol = socket_scalar(fd, 38) ?? 0
-        if protocol == 6 { closer = k.completions }
-        if protocol != 6 && protocol != 17 { return .None }
-        return bridge_vector(mut k.routes, fd, protocol, r, request, tasks, mut window)?
+    let pipe = false
+    let readonly = false
+    let cached = false
+    // A verified retained pin cannot change its inode type or move to a
+    // different superblock. Check access mode, flags, accounting and actor
+    // again below. A read-only mount or an unlinked donor is never cached.
+    if holder.temporary || !k.vfs.tables.shmem.contains(fd) {
+        let st = stat_words(fd)?
+        if (st[3] & 0xf000) == 0xc000 && holder.temporary && k.docker && k.routes.udp.external &&
+            k.routes.bridge.factory >= 0 && (r.nr == 19 || r.nr == 20) {
+            let protocol = socket_scalar(fd, 38) ?? 0
+            if protocol == 6 { closer = k.completions }
+            if protocol != 6 && protocol != 17 { return .None }
+            return bridge_vector(mut k.routes, fd, protocol, r, request, tasks, mut window)?
+        }
+        let kind = st[3] & 0xf000
+        pipe = kind == 0x1000 && request.current && !write
+        if kind != 0x8000 && !pipe { return .None }
+        let info = mount_info(fd)?
+        readonly = !pipe && !write && local_read_mount(info)
+        if pipe {
+            // Only a stream read, with no guest-supplied I/O hints. Named
+            // FIFOs and positioned operations keep their caller semantics.
+            if info[0] != 0x50495045 || (r.nr == 327 && r.flags6 != 0) { return .None }
+        } else if !readonly && !private_memory_file(k.filesystems, fd, st, info[0]) { return .None }
+        cached = readonly && info[0] != 0x01021994
+        if !holder.temporary && kind == 0x8000 && info[0] == 0x01021994 && (info[10] & 1) == 0 &&
+            (k.filesystems.temporary.contains(st[0]) || (k.vfs.shmem_device != 0 && st[0] == k.vfs.shmem_device)) {
+            let _ = k.vfs.tables.shmem.insert(fd)
+        }
     }
-    let kind = st[3] & 0xf000
-    let pipe = kind == 0x1000 && request.current && !write
-    if kind != 0x8000 && !pipe { return .None }
-    let info = mount_info(fd)?
-    let readonly = !pipe && !write && local_read_mount(info)
-    if pipe {
-        // Only a stream read, with no guest-supplied I/O hints. Named
-        // FIFOs and positioned operations keep their caller semantics.
-        if info[0] != 0x50495045 || (r.nr == 327 && r.flags6 != 0) { return .None }
-    } else if !readonly && !private_memory_file(k.filesystems, fd, st, info[0]) { return .None }
-    let cached = readonly && info[0] != 0x01021994
     let nowait = cached || pipe
     if write && !shared_charge_domain(k.group) { return .None }
     let flags = Linux.fcntl(fd, 3, 0)?
     if !pipe && (flags & 0x4000) != 0 { return .None }
     if (flags & O_PATH) != 0 { fail std.os.Errno { code: 9 } }
     let t = aio_transfer(r, request) ?? { return .None }
-    if t.size == 0 || (write && t.size > POSITION_WRITE) || !k.vfs.file_actor(r)? { return .None }
+    if t.size == 0 || (write && !local_write && t.size > WORKER_WRITE) || !k.vfs.file_actor(r)? { return .None }
     let packet = std.bytes.Bytes.new()
-    if (write || k.docker || nowait) && !override {
+    if k.docker || nowait {
         packet = std.bytes.Bytes.with_capacity(16 + (if write { t.size } else { 0u64 }))
         packet.push_u32_le(if write { 18u32 } else if nowait { 327u32 } else { 17u32 })
         packet.push_u32_le(t.size.to_u32())
         packet.push_u64_le(if t.current { 0xffffffffffffffff } else { t.offset })
     }
     let payload = if write {
-        // The worker holds the same open description. One write or
-        // pwrite preserves atomic O_APPEND and only write advances
-        // the shared file position. Never emulate append with a seek.
         // Keep SIGXFSZ and fault-driven partial writes in the caller.
         if (io_file_limit(r) ?? 0) != 0xffffffffffffffff { return .None }
         file_write_snapshot(r, t) ?? { return .None }
     } else { 0u64 }
     defer { if payload != 0 { Linux.free(payload) } }
-    if write && !override {
+    if write && !local_write {
         packet.resize(16 + t.size, 0)
         let _ = Linux.get(mut packet.slice_mut(16, 16 + t.size), payload, t.size)
     }
     if !r.valid() { return .None }
-    let amount = if override {
-        // Use the same pinned pwritev2 interface as private AIO. This
-        // keeps the file worker's byte-count filter intact. Never
-        // toggle shared O_APPEND, or emulate an append with two calls.
+    let amount = if local_write {
+        // The same fixed identity, shmem restriction, charge and limits
+        // as private AIO. Submit just the copied vector. Never propagate
+        // an unused register from write, writev, pwrite or pwritev.
         let off = if t.current { -1i64 } else { t.offset.to_i64() }
-        Linux.write_vector(328, fd.to_i64(), [payload, t.size], 1, off, 0, r.flags6.to_i64())?.to_u64()
+        let hints = if r.nr == 328 { r.flags6.to_i64() } else { 0i64 }
+        Linux.write_vector(328, fd.to_i64(), [payload, t.size], 1, off, 0, hints)?.to_u64()
     } else if write {
         let reply = file_reply(k.vfs.worker, fd, packet, 4, true)?
         let n = std.bytes.load_u32_le(reply, 4).to_u64()
@@ -257,7 +268,7 @@ fn worker_position(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Linux 
     let current = off == 0xffffffffffffffff
     if size == 0 || size > AIO_TRANSFER || (!current && off > 0x7fffffffffffffff - size) ||
         (nr != 17 && nr != 18 && nr != 327) || (nr != 18 && data.len() != 16) ||
-        (nr == 18 && (data.len() != 16 + size || size > POSITION_WRITE)) {
+        (nr == 18 && (data.len() != 16 + size || size > WORKER_WRITE)) {
         fail std.os.Errno { code: 22 }
     }
     let kind = stat_words(2)?[3] & 0xf000
@@ -286,7 +297,7 @@ fn worker_position_filter(mut b: std.bytes.Bytes, docker: bool) {
         require_scalar(mut span, 16, 2)
         require_scalar(mut span, 36, 0)
         insn(mut span, 0x20, 0, 0, 32)
-        insn(mut span, 0x25, 0, 1, if read { AIO_TRANSFER.to_u32() } else { POSITION_WRITE.to_u32() })
+        insn(mut span, 0x25, 0, 1, if read { AIO_TRANSFER.to_u32() } else { WORKER_WRITE.to_u32() })
         ret(mut span, EPERM)
         ret(mut span, ALLOW)
         guarded(mut b, nr, span)
@@ -295,7 +306,7 @@ fn worker_position_filter(mut b: std.bytes.Bytes, docker: bool) {
 
 test "private scalar I/O shares offsets and ignores unused syscall arguments" {
     for nr in [0u32, 1] {
-        let maximum = if nr == 0 { AIO_TRANSFER } else { POSITION_WRITE }
+        let maximum = AIO_TRANSFER
         let r = Request { fd: -1, id: 1, tid: 1, nr, a: 520, b: 1024, c: maximum,
             d: 0x8000000000000000, e: 9, flags6: 0xffffffff }
         let a = positioned_request(r) ?? { assert false; return }
@@ -327,7 +338,7 @@ test "positioned I/O confines both the target slot and complete byte count" {
     let guest = workload_filter(FilterConfig { file_worker: true, guest_fuse: true })
     for nr in [0u32, 1, 17, 18] {
         let read = nr == 0 || nr == 17
-        let maximum = if read { AIO_TRANSFER } else { POSITION_WRITE }
+        let maximum = if read { AIO_TRANSFER } else { WORKER_WRITE }
         data.put_u32_le(0, nr)
         for fd in [0u32, 1, 2, 3, FUSE_FIRST] {
             data.put_u32_le(16, fd)
@@ -342,6 +353,23 @@ test "positioned I/O confines both the target slot and complete byte count" {
     }
     let out = position_outputs([AioSlice { address: 4092, size: 4101 }])
     assert out.len() == 3 && out[0].size == 4 && out[1].size == 4096 && out[2].size == 1
+}
+
+test "larger pwrite requests require a standalone shared charging domain" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 18)
+    data.put_u32_le(16, 4)
+    for docker in [false, true] {
+        for shared in [false, true] {
+            let policy = workload_filter(FilterConfig { file_worker: true, file_sends: shared, docker })
+            for size in [WORKER_WRITE, WORKER_WRITE + 1, AIO_TRANSFER, AIO_TRANSFER + 1, 0x100000001] {
+                data.put_u64_le(32, size)
+                let trapped = size <= WORKER_WRITE || (!docker && shared && size <= AIO_TRANSFER)
+                assert (evaluate(policy, data)? == NOTIFY) == trapped
+            }
+        }
+    }
 }
 
 test "ordinary vector dispatch preserves stdio, wide and virtual table paths" {

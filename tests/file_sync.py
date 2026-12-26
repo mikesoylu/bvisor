@@ -28,6 +28,18 @@ for n, bits in enumerate([os.O_DSYNC, os.O_SYNC, 0x100000]):
     assert os.read(fd, 12) == b"prefix-tail"
     assert fcntl.fcntl(fd, fcntl.F_GETFL) & mask == expected | os.O_RDWR
     os.close(fd)
+    # O_RDONLY has no access-mode bits. Sync flags still survive
+    # descriptor duplication, creation by openat2 and later F_SETFL.
+    how[0] = bits
+    for rd in (os.open(name, bits, dir_fd=base), lib.syscall(437, base, name, how, c.sizeof(how))):
+        assert rd >= 0
+        assert os.read(rd, 12) == b"prefix-tail"
+        assert fcntl.fcntl(rd, fcntl.F_GETFL) & mask == expected
+        alias = os.dup(rd)
+        fcntl.fcntl(alias, fcntl.F_SETFL, os.O_NONBLOCK)
+        assert fcntl.fcntl(rd, fcntl.F_GETFL) & mask == expected | os.O_NONBLOCK
+        os.close(alias)
+        os.close(rd)
     os.unlink(name, dir_fd=base)
     fd = os.open(".", os.O_TMPFILE | os.O_RDWR | bits, 0o600, dir_fd=base)
     assert fcntl.fcntl(fd, fcntl.F_GETFL) & mask == expected | os.O_RDWR

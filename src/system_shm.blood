@@ -25,6 +25,7 @@ struct SystemSegment {
 
 struct SystemMemory {
     application: bool = false
+    queries: u64 = 0
     guest_meter: bool = false
     readers: Map<i32, i32> = Map.new<i32, i32>()
     ceilings: Option<ShmLimits> = .None
@@ -352,10 +353,8 @@ priv fn scoped_shm_stat(channel: i32, seg: SystemSegment, view: ShmViewer, known
     stat.put_u32_le(80, creator)
     if last != 0 {
         if view.meter >= 0 {
-            let usage = known ?? (shm_usage(view.meter, .Some(seg.physical))?.lookup(seg.physical) ?? {
-                fail std.os.Errno { code: 22 }
-            })
-            stat.put_u32_le(84, usage.last)
+            let actor = if known is .Some(usage) { usage.last } else { shm_actors(view.meter, seg.physical)?.1 }
+            stat.put_u32_le(84, actor)
         } else { stat.put_u32_le(84, (ipc_guest_pid(view.ns, "$last") ?? 0).to_u32()) }
     }
     .Some(stat)
@@ -378,7 +377,7 @@ fn shm_meter(channel: i32) -> i32 needs { Linux } fails { std.os.Errno } {
 @derive(Copy)
 struct ShmUsage { rss: u64 = 0, swap: u64 = 0, last: u32 = 0 }
 
-priv fn shm_usage(fd: i32, selected: Option<u32>) -> Map<u32, ShmUsage> needs { Linux } fails { std.os.Errno } {
+priv fn shm_usage(fd: i32) -> Map<u32, ShmUsage> needs { Linux } fails { std.os.Errno } {
     let _ = Linux.seek(fd, 0, 0)?
     let buf = std.bytes.Bytes.zeroed(1024)
     let text = read_proc_records(fd, mut buf, 131072, false) ?? { fail std.os.Errno { code: 5 } }
@@ -394,20 +393,18 @@ priv fn shm_usage(fd: i32, selected: Option<u32>) -> Map<u32, ShmUsage> needs { 
             continue
         }
         let id = id_number(fields[1]) ?? { fail std.os.Errno { code: 5 } }
-        if selected is .Some(wanted) && id.to_u32() != wanted { continue }
         let last = id_number(fields[5]) ?? { fail std.os.Errno { code: 5 } }
         let rss = number(fields[14]) ?? { fail std.os.Errno { code: 5 } }
         let swap = number(fields[15]) ?? { fail std.os.Errno { code: 5 } }
         usage.insert(id.to_u32(), ShmUsage { rss, swap, last: last.to_u32() })
-        if selected.is_some() { break }
     }
     if first { fail std.os.Errno { code: 5 } }
     usage
 }
 
-priv fn system_shm_info(d: SystemMemory, space: u64, r: Request, budget: u64, live: bool) needs { Linux } fails { std.os.Errno } {
+priv fn system_shm_info(mut d: SystemMemory, space: u64, r: Request, budget: u64, live: bool) needs { Linux } fails { std.os.Errno } {
     let meter = d.backend(space).meter
-    let usage = if live && meter >= 0 { shm_usage(meter, .None)? } else { Map.new<u32, ShmUsage>() }
+    let usage = if live && meter >= 0 { shm_usage(meter)? } else { Map.new<u32, ShmUsage>() }
     let rss = 0u64
     let swap = 0u64
     let high = 0u64
@@ -440,7 +437,7 @@ priv fn system_shm_info(d: SystemMemory, space: u64, r: Request, budget: u64, li
         buf.put_u64_le(24, slots)
         buf.put_u64_le(32, budget / 4096)
     }
-    r.respond(high, r.copy_out(r.c, buf))
+    d.status(r, high, buf)
 }
 
 priv fn shm_scope(k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapPlatform)
@@ -453,7 +450,7 @@ priv fn shm_scope(k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapP
 
 fn system_shm_call(mut k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapPlatform)
     needs { Linux } fails { std.os.Errno } {
-    if !k.shm.managed() { fail std.os.Errno { code: 1 } }
+    if !k.shm.managed() { private_shm_query(mut k, r)?; return }
     if k.shm.application && k.docker && k.shm.channel >= 0 { verify_docker_ipc(k, r)? }
     let scope = shm_scope(k, r, mut d, platform)?
     let budget = if scope.nested { resource_view(k, r.tid.to_i32())?.memory } else { k.memory }
@@ -463,13 +460,14 @@ fn system_shm_call(mut k: Kernel, r: Request, mut d: TaskCredentials, platform: 
     if cmd != 0 && cmd != 1 && cmd != 2 && cmd != 3 && cmd != 13 && cmd != 14 && cmd != 15 {
         fail std.os.Errno { code: 1 }
     }
+    if (r.a & 0x80000000) != 0 { fail std.os.Errno { code: 22 } }
     if cmd == 3 || cmd == 14 {
         if !k.shm.forced { collect_segments(mut k.shm, scope)? }
-        system_shm_info(k.shm, scope.id, r, budget, cmd == 14)?
+        system_shm_info(mut k.shm, scope.id, r, budget, cmd == 14)?
         return
     }
-    let id = r.a & 0xffffffff
     let indexed = cmd == 13 || cmd == 15
+    let id = if indexed { r.a & 32767 } else { r.a & 0xffffffff }
     let channel = k.shm.backend(scope.id).channel
     for i in 0..k.shm.segments.len() {
         let seg = k.shm.segments[i]
@@ -506,7 +504,7 @@ fn system_shm_call(mut k: Kernel, r: Request, mut d: TaskCredentials, platform: 
             forget_segment(mut k.shm, i)
             fail std.os.Errno { code: 22 }
         }
-        r.respond(if indexed { seg.id } else { 0 }, r.copy_out(r.c, data))
+        k.shm.status(r, if indexed { seg.id } else { 0 }, data)
         return
     }
     fail std.os.Errno { code: 22 }
@@ -518,7 +516,7 @@ fn system_shm_table(k: Kernel, request: Option<Request>) -> str needs { Linux } 
     defer close(view.ns)
     let backend = k.shm.backend(space)
     if backend.meter < 0 { return ipc_layout(.Memory).header }
-    let usage = shm_usage(if view.meter >= 0 { view.meter } else { backend.meter }, .None)?
+    let usage = shm_usage(if view.meter >= 0 { view.meter } else { backend.meter })?
     let text = ipc_layout(.Memory).header
     for seg in k.shm.segments {
         if seg.scope.id != space { continue }
@@ -610,7 +608,7 @@ test "amd64 rejects legacy shared memory commands without allowing locks" {
         let filter = workload_filter(config)
         for cmd in [0u32, 1, 2, 3, 13, 14, 15] {
             data.put_u32_le(24, cmd)
-            assert evaluate(filter, data)? == (if config.application_shm() { NOTIFY } else { ALLOW })
+            assert evaluate(filter, data)? == (if config.application_shm() || cmd >= 2 { NOTIFY } else { ALLOW })
             data.put_u32_le(24, cmd | 256)
             assert evaluate(filter, data)? == 0x50016
         }

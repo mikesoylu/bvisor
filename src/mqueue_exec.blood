@@ -1,0 +1,79 @@
+namespace bvisor
+
+// A queue's open-file status can include O_CLOEXEC, so fdinfo alone
+// cannot establish which individual aliases an exec will close. Record
+// the actual queue slots just before execve, then confirm that all of
+// them still hold the same pinned queue at PTRACE_EVENT_EXEC.
+@derive(Copy)
+struct QueueSlot { number: i32, serial: u64 }
+
+struct QueueExec {
+    issuer: i32
+    slots: Vec<QueueSlot> = []
+}
+
+priv fn PosixQueues.owns_notice(q: PosixQueues, group: i32) -> bool {
+    for item in q.notices { if item.owner == group { return true } }
+    false
+}
+
+fn PosixQueues.exec_cleanup(mut q: PosixQueues, group: i32) {
+    if !q.execs.is_empty() && !q.owns_notice(group) { let _ = q.execs.remove(group) }
+}
+
+fn PosixQueues.exec_aliases(mut q: PosixQueues, r: Request) needs { Linux } {
+    let tid = r.tid.to_i32()
+    let owner = request_group(r)
+    if owner <= 0 || !q.owns_notice(owner) || !r.valid() { return }
+    let _ = q.execs.remove(owner)
+    let task = Linux.pidfd(434, tid.to_i64(), 128) ?? { return }
+    defer close(task.to_i32())
+    let fds = proc_ids("/proc/$tid/fd", 16384, "queue exec descriptors") ?? { return }
+    let image = QueueExec { issuer: tid }
+    for number in fds {
+        let pin = Linux.get_task_fd(438, task, number.to_i64(), 0) ?? { return }
+        defer close(pin.to_i32())
+        let index = q.index(pin.to_i32()) ?? { return }
+        let .Some(i) = index else { continue }
+        if q.notices[i].owner != owner { continue }
+        let flags = Linux.fcntl(pin.to_i32(), 3, 0) ?? { return }
+        if (flags & O_PATH) != 0 { continue }
+        if image.slots.len() >= 4096 { return }
+        image.slots.push(QueueSlot { number, serial: q.notices[i].serial })
+    }
+    // At most one bounded snapshot per active owner. A failed exec
+    // leaves the registration untouched and the next attempt replaces
+    // this image. Another thread cannot reuse the recorded outcome.
+    if !image.slots.is_empty() && r.valid() { q.execs.insert(owner, move image) }
+}
+
+priv fn queue_inherited(notice: MqNotice, preview: Option<QueueExec>, issuer: i32) -> bool needs { Linux } {
+    let .Some(image) = preview else { return false }
+    if image.issuer != issuer { return false }
+    let matched = false
+    for alias in image.slots {
+        if alias.serial != notice.serial { continue }
+        let file = Linux.get_task_fd(438, notice.pin.to_i64(), alias.number.to_i64(), 0) ?? { return false }
+        defer close(file.to_i32())
+        let st = stat_words(file.to_i32()) ?? { return false }
+        if st[0] != notice.device || st[1] != notice.inode ||
+            ((Linux.fcntl(file.to_i32(), 3, 0) ?? O_PATH) & O_PATH) != 0 { return false }
+        matched = true
+    }
+    matched
+}
+
+fn PosixQueues.executed(mut q: PosixQueues, issuer: i32, owner: i32) needs { Linux } {
+    let preview = q.execs.remove(owner)
+    let i = q.notices.len()
+    while i > 0 {
+        i = i - 1
+        let notice = q.notices[i]
+        if readable(notice.pin, 0) { q.withdraw(i); continue }
+        if notice.owner != owner { continue }
+        if !queue_inherited(notice, preview, issuer) { q.withdraw(i); continue }
+        // Linux keeps the exclusive reservation until the next enqueue
+        // or close, but an old signal must never reach the new image.
+        if notice.event.signal != 0 { q.notices[i].event.muted = true }
+    }
+}

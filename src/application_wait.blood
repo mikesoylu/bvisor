@@ -104,10 +104,10 @@ priv fn adopted_wait_child(table: TaskIdentities, tid: i32, child: i32) -> bool 
     (descriptor_info(status, "PPid:") ?? "") == "$tid" && (descriptor_info(status, "Tgid:") ?? "") == "$child"
 }
 
-// Only an exit poll for a verified parent can finish without asking
-// Linux to run its wait selector. A pidfd which is not yet readable
-// proves no exit could have been consumed at that instant. Any event,
-// including a concurrent exit, goes through the caller's atomic wait.
+// A pidfd which is not yet readable proves no exit could have
+// been consumed at that instant. For a mixed poll, independently
+// exclude every job stop before relying on the pidfd. Any possible
+// consumption goes through the original caller's atomic wait.
 priv fn wait_running(table: TaskIdentities, r: Request, child: i32, borrowed: i32) -> bool
     needs { Linux } fails { std.os.Errno } {
     let flags = (if r.nr == 61 { r.c } else { r.d }) & 0xffffffff
@@ -122,7 +122,7 @@ priv fn wait_running(table: TaskIdentities, r: Request, child: i32, borrowed: i3
         if fields.len() <= 35 || fields[35] == "17" { return false }
     }
     if !matches_wait(birth.wait_class, flags) { fail std.os.Errno { code: 10 } }
-    if !exit_poll(r) { return false }
+    if !exit_poll(r) && (!stop_poll(r) || !table.no_job_stop(child)) { return false }
     let nonblocking = (flags & 1) != 0
     if !nonblocking && (borrowed < 0 || ((Linux.fcntl(borrowed, 3, 0) ?? 0) & 0x800) == 0) { return false }
     let fd = if borrowed >= 0 { borrowed } else { (Linux.pidfd(434, child.to_i64(), 0) ?? -1).to_i32() }
@@ -143,7 +143,8 @@ priv fn job_children(table: TaskIdentities, r: Request) -> Option<WaitEvent> nee
     let stopped = observing_stop(r)
     let peek = stopped || observing_exit(r)
     let exits_only = exit_poll(r)
-    if !peek && !exits_only { return .None }
+    let stops = stop_poll(r)
+    if !peek && !exits_only && !stops { return .None }
     let flags = if r.nr == 61 { r.c } else { r.d }
     if !peek && (flags & 1) == 0 { return .None }
     let tid = r.tid.to_i32()
@@ -172,12 +173,18 @@ priv fn job_children(table: TaskIdentities, r: Request) -> Option<WaitEvent> nee
             let actual = table.pgid(child) ?? { return .None }
             if actual != id { continue }
         }
-        // For mixed requests a running child may have an earlier
-        // stop or continuation. Never skip past the first matching
-        // child. A released zombie can only report its final status.
-        if peek && table.exits.contains(child) { return retained_exit(table, r, child, -1) }
-        if stopped { return observed_stop(table, r, child, -1) }
-        if !exits_only { return .None }
+        // A later event might not be first if an earlier child
+        // exited while scanning. Resolve only an empty stop poll
+        // once we have passed the first matching child.
+        if peek && table.exits.contains(child) {
+            if stops && matched { return .None }
+            return retained_exit(table, r, child, -1)
+        }
+        if stopped && (!stops || !table.no_job_stop(child)) {
+            if matched { return .None }
+            return observed_stop(table, r, child, -1)
+        }
+        if !exits_only && !stops { return .None }
         matched = true
         if !table.created(tid, child) && !adopted_wait_child(table, tid, child) { return .None }
         let birth = table.births.lookup(child) ?? { return .None }
@@ -219,15 +226,18 @@ priv fn wait_child(mut table: TaskIdentities, r: Request, only_init: bool) -> Op
             if selected == ids.pid || selected == ids.tid { fail std.os.Errno { code: 10 } }
         }
         let polling = direct_child_poll(r, selected)
-        if polling && table.repeated_poll(tid, selected) is .Some(live) {
+        let pinned = table.child_poll.child
+        if polling && (!stop_poll(r) || table.no_job_stop(pinned)) && table.repeated_poll(tid, selected) is .Some(live) {
             if live { return .Some(WaitEvent {}) }
+            table.begin_reap(r, selected, pinned)
             return .None
         }
         let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0)?
         defer close(ns)
         host = task_target(ns, selected) ?? { fail std.os.Errno { code: 10 } }
-        if polling && table.first_poll(tid, selected, host) is .Some(live) {
+        if polling && (!stop_poll(r) || table.no_job_stop(host)) && table.first_poll(tid, selected, host) is .Some(live) {
             if live { return .Some(WaitEvent {}) }
+            table.begin_reap(r, selected, host)
             return .None
         }
         if known_wait_child(table, r, host)? || adopted_wait_child(table, tid, host) {
@@ -235,6 +245,7 @@ priv fn wait_child(mut table: TaskIdentities, r: Request, only_init: bool) -> Op
                 return .Some(stop)
             }
             if wait_running(table, r, host, -1)? { return .Some(WaitEvent {}) }
+            table.begin_reap(r, selected, host)
             return .None
         }
         if retained_exit(table, r, host, -1) is .Some(event) { return .Some(event) }
@@ -244,6 +255,7 @@ priv fn wait_child(mut table: TaskIdentities, r: Request, only_init: bool) -> Op
     let raw = descriptor_info(status, "PPid:") ?? { fail std.os.Errno { code: 10 } }
     let parent = id_number(raw) ?? { fail std.os.Errno { code: 10 } }
     if parent != tid && (parent == 0 || parent != request_group(r)) { fail std.os.Errno { code: 10 } }
+    table.begin_reap(r, selected, host)
     .None
 }
 

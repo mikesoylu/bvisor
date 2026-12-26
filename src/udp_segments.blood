@@ -1,0 +1,101 @@
+namespace bvisor
+
+// Bound software segmentation across the entire sendmmsg dispatch.
+// The largest legal single message always fits the budget.
+const UDP_SEGMENTS: u64 = 128
+
+fn udp_segments(size: u64, segment: u32, mut budget: u64) -> u64 fails { std.os.Errno } {
+    let count = if segment == 0 || size == 0 { 1u64 } else { 1 + (size - 1) / segment.to_u64() }
+    if count > UDP_SEGMENTS { fail std.os.Errno { code: 22 } }
+    if count > budget { fail std.os.Errno { code: 11 } }
+    budget = budget - count
+    count
+}
+
+// Only the virtual UDP description owns these controls. Never change
+// options of a Linux transport socket or pass a cmsghdr to a relay.
+fn udp_transport_option(mut ep: UdpEndpoint, r: Request, key: u32, access: InlineAccess)
+    needs { Linux } fails { std.os.Errno } {
+    if ep.echo || (key != 1 && key != 103 && key != 104) { fail std.os.Errno { code: 92 } }
+    if r.nr == 55 {
+        let size = std.bytes.load_u32_le(r.input(r.e, 4)?, 0).to_u64()
+        if size > 0x7fffffff { fail std.os.Errno { code: 22 } }
+        let out = std.bytes.Bytes.new()
+        let toggle = if key == 1 { ep.cork } else { ep.gro }
+        out.push_u32_le(if key == 103 { ep.segment } else if toggle { 1 } else { 0 })
+        udp_value(r, size, out, access)?
+        return
+    }
+    let size = r.e & 0xffffffff
+    if size < 4 || size > 0x7fffffff { fail std.os.Errno { code: 22 } }
+    let value = std.bytes.load_u32_le(r.input(r.d, 4)?, 0)
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    if key == 103 {
+        if value > 65535 { fail std.os.Errno { code: 22 } }
+        ep.segment = value
+    } else if key == 1 { ep.cork = value != 0 }
+    else { ep.gro = value != 0 }
+}
+
+fn udp_segment_size(data: [u8]) -> u32 fails { std.os.Errno } {
+    if data.len() != 2 { fail std.os.Errno { code: 22 } }
+    std.bytes.load_u16_le(data, 0).to_u32()
+}
+
+// A single local unicast receiver can consume one sender's segmented
+// message as one record. It still accounts for each IP/UDP header.
+// An external relay, mapped peer or multicast group sees individual
+// datagrams through exactly the same policy and queue as a plain send.
+fn UdpDomain.segmented(mut d: UdpDomain, index: u64, move packet: UdpPacket, segment: u32, count: u64)
+    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let dst = packet.dst
+    let size = packet.payload.len()
+    if !dst.outbound() && !dst.multicast() && !dst.broadcast() && d.clients.is_empty() &&
+        d.unicast_receiver(packet.src, dst) is .Some(i) && d.endpoints[i].gro {
+        d.packets = d.packets + count
+        d.bytes = d.bytes + size + count * (if dst.ipv4() { 28u64 } else { 48u64 })
+        packet.segment = segment
+        d.endpoints[i].enqueue(move packet, false)
+        return
+    }
+    let offset = 0u64
+    for _ in 0..count {
+        let end = offset + std.num.min(size - offset, segment.to_u64())
+        let data = std.bytes.Bytes.with_capacity(end - offset)
+        data.push_bytes(packet.payload.view_range(offset, end))
+        d.transmit_udp(index, UdpPacket { src: packet.src, dst, hops: packet.hops,
+            class: packet.class, payload: data })?
+        offset = end
+    }
+}
+
+test "UDP segmentation counts tails, validates widths and shares the batch budget" {
+    let budget = UDP_SEGMENTS
+    assert udp_segments(0, 5, mut budget)? == 1
+    assert udp_segments(65507, 0, mut budget)? == 1
+    assert udp_segments(7, 3, mut budget)? == 3
+    assert udp_segments(12, 3, mut budget)? == 4
+    assert budget == 119
+    assert (try udp_segments(120, 1, mut budget)).is_err() && budget == 119
+    assert (try udp_segments(129, 1, mut budget)).is_err() && budget == 119
+    assert udp_segment_size([0, 1])? == 256 && udp_segment_size([255, 255])? == 65535
+    assert (try udp_segment_size([1])).is_err() && (try udp_segment_size([1, 0, 0, 0])).is_err()
+}
+
+test "UDP offload options are virtual controls and can never resume in Linux" {
+    let enabled = workload_filter(FilterConfig { virtual_udp: true, isolated: true })
+    let base = workload_filter(FilterConfig { isolated: true })
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(24, 17)
+    for nr in [54u32, 55] {
+        data.put_u32_le(0, nr)
+        for key in [1u32, 2, 100, 101, 102, 103, 104, 105] {
+            data.put_u32_le(32, key)
+            let r = Request { fd: 1, id: 1, tid: 2, nr, a: 0, b: 17, c: key.to_u64() }
+            assert !udp_option_call(r) && !stream_option_call(r)
+            assert evaluate(base, data)? == EPERM
+            assert evaluate(enabled, data)? == (if key == 1 || key == 103 || key == 104 { NOTIFY } else { EPERM })
+        }
+    }
+}

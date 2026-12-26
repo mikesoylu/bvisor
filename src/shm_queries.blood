@@ -1,0 +1,117 @@
+namespace bvisor
+
+fn FilterConfig.shm_queries(policy: FilterConfig) -> bool {
+    // Notify-only guests keep physical segment IDs. The standalone
+    // identity is fixed for every thread. Docker
+    // callers may switch identity or label and require their own checks.
+    !policy.system_guest && !policy.shared_ipc && !policy.docker
+}
+
+fn SystemMemory.status(mut d: SystemMemory, r: Request, result: u64, data: [u8]) needs { Linux } {
+    let err = r.copy_out(r.c, data)
+    if r.complete(result, err) && err == 0 { d.queries = d.queries + 1 }
+}
+
+// Procfs captures the segment's creator and last attachment in the
+// opener's PID namespace. A stopped or departed peer may lack a live
+// task to look up. Scan only up to the requested row, preserving a
+// partial line across reads and bounding space independently of shmmni.
+fn shm_actors(fd: i32, wanted: u32) -> (u32, u32) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.seek(fd, 0, 0)?
+    let bytes = std.bytes.Bytes.zeroed(4096)
+    let extra = 0u64
+    let header = true
+    for _ in 0..4096 {
+        let n = Linux.read(fd, mut bytes.slice_mut(extra, 4096))?
+        if n == 0 {
+            if header || extra != 0 { fail std.os.Errno { code: 5 } }
+            fail std.os.Errno { code: 43 }
+        }
+        let end = extra + n.to_u64()
+        let split = end
+        while split != 0 && bytes.byte(split - 1) != 10 { split = split - 1 }
+        if split == 0 && end == 4096 { fail std.os.Errno { code: 5 } }
+        let text = bytes.to_str_range(0, split) ?? { fail std.os.Errno { code: 5 } }
+        for row in text.lines() {
+            if row.is_empty() { continue }
+            let fields = ipc_fields(row)
+            if header {
+                if fields != ipc_fields(ipc_layout(.Memory).header.trim()) { fail std.os.Errno { code: 5 } }
+                header = false
+                continue
+            }
+            if fields.len() != 16 { fail std.os.Errno { code: 5 } }
+            let id = id_number(fields[1]) ?? { fail std.os.Errno { code: 5 } }
+            if id.to_u32() != wanted { continue }
+            let creator = id_number(fields[4]) ?? { fail std.os.Errno { code: 5 } }
+            let last = id_number(fields[5]) ?? { fail std.os.Errno { code: 5 } }
+            if creator < 0 || last < 0 { fail std.os.Errno { code: 5 } }
+            return (creator.to_u32(), last.to_u32())
+        }
+        extra = end - split
+        for i in 0..extra {
+            let byte = bytes.byte(split + i)
+            bytes.set(i, byte)
+        }
+    }
+    fail std.os.Errno { code: 75 }
+}
+
+// The supervisor belongs to the same private IPC and user namespaces
+// as the standalone task and lacks CAP_IPC_OWNER. Keep Linux's actual
+// permission check and use only the five exact read commands. SHM_STAT
+// first resolves the index and then checks IPC_STAT against that full
+// sequence number, so concurrent removal cannot select a replacement.
+fn private_shm_query(mut k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
+    if r.nr != 31 || k.system_guest || k.queues.shared || k.docker || k.shm.managed() ||
+        Linux.uid() != k.queues.uid || Linux.gid() != k.queues.gid { fail std.os.Errno { code: 1 } }
+    let command = r.b & 0xffffffff
+    let id = r.a & 0xffffffff
+    let info = command == 3 || command == 14
+    let index = command == 13 || command == 15
+    if !info && !index && command != 2 { fail std.os.Errno { code: 1 } }
+    if id > 0x7fffffff { fail std.os.Errno { code: 22 } }
+    if !r.valid() { return }
+    let data = std.bytes.Bytes.zeroed(112)
+    let op = if index { 15u64 } else { command }
+    let result = Linux.shm_info(31, id.to_i64(), op.to_i64(), mut data.slice_mut(0, 112))?
+    if info {
+        k.shm.status(r, result.to_u64(), data.view_range(0, if command == 14 { 48u64 } else { 72u64 }))
+        return
+    }
+    if command == 13 {
+        let _ = Linux.shm_info(31, result, 2, mut data.slice_mut(0, 112))?
+    }
+    let view = shm_viewer(k, .Some(r))?
+    defer close(view.ns)
+    if view.meter >= 0 {
+        let physical = if index { result.to_u32() } else { id.to_u32() }
+        let pair = shm_actors(view.meter, physical)?
+        data.put_u32_le(80, pair.0)
+        data.put_u32_le(84, pair.1)
+    } else {
+        for offset in [80u64, 84] {
+            let host = std.bytes.load_u32_le(data, offset)
+            data.put_u32_le(offset, (ipc_guest_pid(view.ns, "$host") ?? 0).to_u32())
+        }
+    }
+    k.shm.status(r, result.to_u64(), data)
+}
+
+test "standalone status queries retain existing control policies" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 31)
+    for backend in [TrapPlatform.Notify, .Ptrace, .Systrap] {
+        for policy in [FilterConfig { backend },
+            FilterConfig { backend, docker: true },
+            FilterConfig { backend, shared_ipc: true }] {
+            let filter = workload_filter(policy)
+            for cmd in [0u32, 1, 2, 3, 13, 14, 15] {
+                data.put_u32_le(24, cmd)
+                let query = policy.application_shm() || (cmd >= 2 && !policy.docker && !policy.shared_ipc)
+                assert evaluate(filter, data)? == (if query { NOTIFY } else { ALLOW })
+            }
+        }
+    }
+}

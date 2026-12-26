@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 from application_delivery import observe_delivery
+from application_waits import observe_children
 from compare import fixture
 
 
@@ -209,12 +210,18 @@ def main():
     parser.add_argument("--runtime", default="./runb")
     parser.add_argument("--runsc", default="runsc")
     parser.add_argument("--platform", choices=["systrap", "ptrace", "notify"])
-    parser.add_argument("--delivery", action="store_true", help="exercise POSIX timer delivery and concurrent readers")
+    suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--children", action="store_true", help="exercise child status, job control and resource accounting")
+    suite.add_argument("--delivery", action="store_true", help="exercise POSIX timer delivery and concurrent readers")
     parser.add_argument("--strict", action="store_true", help="fail on runb differences from Linux")
     args = parser.parse_args()
     for runtime in (args.runtime, args.runsc):
         print(subprocess.check_output([runtime, "--version"], text=True).splitlines()[0], flush=True)
-    fn = observe_delivery if args.delivery else observe_guest
+    fn = observe_guest
+    if args.children:
+        fn = observe_children
+    elif args.delivery:
+        fn = observe_delivery
     linux = probe(program_fn=fn)
     runb = probe(args.runtime, args.platform, program_fn=fn)
     runsc = probe(args.runsc, program_fn=fn)

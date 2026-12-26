@@ -8,10 +8,10 @@ const DETACH: i64 = 17
 const EXITKILL: u64 = 0x100000
 
 fn stop_status(t: Task) -> i32 needs { Linux } fails { Error, std.os.Errno } {
-    wait_stop(t, false, false)?
+    wait_stop(t, false, 0)?
 }
 
-priv fn wait_stop(t: Task, interrupt_only: bool, waiting: bool) -> i32 needs { Linux } fails { Error, std.os.Errno } {
+priv fn wait_stop(t: Task, interrupt_only: bool, waiting: u64) -> i32 needs { Linux } fails { Error, std.os.Errno } {
     // Leave an unexpected exit waitable for the normal pidfd event loop.
     let info = std.bytes.Bytes.zeroed(128)
     let _ = Linux.wait_info(247, 1, t.pid.to_i64(), mut info.slice_mut(0, 128), 0x1000006, 0)?
@@ -23,12 +23,15 @@ priv fn wait_stop(t: Task, interrupt_only: bool, waiting: bool) -> i32 needs { L
         // the syscall return instead of PTRACE_EVENT_STOP. Only accept
         // this for a tracked thread after checking its wait syscall.
         let event = std.bytes.load_u32_le(info, 24)
-        if waiting && event == 0x85 {
+        if waiting != 0 && event == 0x85 {
             // A completed dequeue racing capture belongs to the
             // dispatcher. Leave its event waitable and retry capture.
             let regs = platform_regs(t.pid)?
-            ensure(std.bytes.load_u64_le(regs, 120) == 128 && std.bytes.load_u64_le(regs, 80) == 0xfffffffffffffffc,
-                "signal wait completed during checkpoint, retry")?
+            let result = std.bytes.load_u64_le(regs, 80)
+            let interrupted = if waiting == 128 { result == 0xfffffffffffffffc }
+                else { (waiting == 61 || waiting == 247) && result == 0xfffffffffffffe00 }
+            ensure(std.bytes.load_u64_le(regs, 120) == waiting && interrupted,
+                "wait completed during checkpoint, retry")?
         } else { ensure(event == 0x8005, "tracer event during checkpoint, retry")? }
     }
     let status: Vec<i32> = [0]
@@ -40,6 +43,7 @@ priv fn wait_stop(t: Task, interrupt_only: bool, waiting: bool) -> i32 needs { L
 fn capture_stop(t: Task, mut tracer: CloneTracer, options: u64) needs { Linux } fails { Error, std.os.Errno } {
     capture_task_stop(t, tracer, options, tracer.identities.at_wait(t.pid))?
     tracer.identities.cancel_wait(t.pid)
+    tracer.identities.abandon_reap(t.pid)
 }
 
 priv fn capture_task_stop(t: Task, tracer: CloneTracer, options: u64, waiting: bool)
@@ -49,7 +53,8 @@ priv fn capture_task_stop(t: Task, tracer: CloneTracer, options: u64, waiting: b
         ensure(tracer.active.contains(t.pid) && !tracer.calls.contains(t.pid) && !tracer.identities.listening.contains(t.pid),
             "task is not ready for checkpoint, retry")?
         let _ = Linux.trace(101, INTERRUPT, pid, 0, 0)?
-        let _ = wait_stop(t, true, waiting)?
+        let nr = if waiting { 128u64 } else { tracer.identities.reaping(t.pid) }
+        let _ = wait_stop(t, true, nr)?
         return
     }
     let _ = Linux.trace(101, SEIZE, pid, 0, options)?
@@ -734,6 +739,7 @@ fn checkpoint_process(mut s: Supervisor, output: i32, client: i32, r: Control) n
     // An ordinary, untouched socket receive can restart at the syscall
     // instruction. The descriptor image validates the endpoint below.
     for w in s.kernel.routes.waiting {
+        ensure(w.sending.is_none(), "cannot checkpoint a pending TCP send")?
         ensure((w.endpoint.is_some() || w.udp) && w.progress == 0 && w.batch.done == 0,
             "cannot checkpoint a pending route receive or a partial socket read")?
     }
@@ -752,6 +758,7 @@ fn checkpoint_process(mut s: Supervisor, output: i32, client: i32, r: Control) n
     }
     capture_task_stop(t, s.tracer, EXITKILL, s.kernel.init_wait != 0 || s.tracer.identities.at_wait(t.pid))?
     s.tracer.identities.cancel_wait(t.pid)
+    s.tracer.identities.abandon_reap(t.pid)
     s.kernel.init_wait = 0
     defer { let _ = Linux.trace(101, release, pid, 0, 0) ?? -1 }
     let workers = Vec.new<StoppedWorker>()
@@ -824,7 +831,9 @@ fn resume_task(mut t: Task, mut image: Resume, mut kernel: Kernel, mut tracer: C
     let _ = Linux.trace(101, SEIZE, pid, 0, EXITKILL | options)?
     errdefer abort_resume(t, children)
     // The loader has already seized the guest for restoration.
-    start_task(mut t, if kernel.launch is .Observe { .Observe } else { .Gate })?
+    // A sealed restore launcher also passes the private queue exec
+    // notification. It is already seized, so never trace it twice.
+    start_task(mut t, if kernel.launch is .Observe || kernel.posix.tracked { .Observe } else { .Gate })?
     ensure((stop_status(t)? >> 16) == 4, "restore exec failed")?
     let _ = Linux.trace(101, 24, pid, 0, 0)?
     ensure(((stop_status(t)? >> 8) & 255) == 133, "missing exec completion stop")?

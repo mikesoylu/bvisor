@@ -61,6 +61,21 @@ for kind in ("memfd", "tmpfs"):
     assert pos.value == len(pattern) and transfer(source, ptr, target, ptr, 1) == 0
     assert os.copy_file_range(source, target, 0) == 0
     assert os.copy_file_range(source, target, limit + 1, 0, 0) == limit + 1
+    # Disjoint ranges in one description can share a single implicit cursor.
+    end = len(pattern)
+    assert os.copy_file_range(target, target, 29, 17, end) == 29
+    assert os.pread(target, 29, end) == os.pread(target, 29, 17)
+    os.lseek(right, 11, 0)
+    assert os.copy_file_range(target, target, 31, None, end + 29) == 31
+    assert os.lseek(right, 0, 1) == 42
+    assert os.pread(target, 31, end + 29) == os.pread(target, 31, 11)
+    os.lseek(right, end + 60, 0)
+    assert os.copy_file_range(target, target, 13, 40, None) == 13
+    assert os.lseek(right, 0, 1) == end + 73
+    assert os.pread(target, 13, end + 60) == os.pread(target, 13, 40)
+    offset = c.c_int64(13)
+    transfer(target, c.byref(offset), target, c.byref(offset), 24, error=errno.EINVAL)
+    assert offset.value == 13
     transfer(source, None, left, None, 1, error=errno.EINVAL)
     transfer(source, c.c_void_p(1), target, None, 1, error=errno.EFAULT)
     transfer(source, None, -1, None, 1, error=errno.EBADF)
