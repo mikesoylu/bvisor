@@ -198,6 +198,7 @@ def check_workload_accounts(guest):
         die "cpu" unless read_one("/sys/fs/cgroup/cpu.max") eq "25000 100000\n";
         die "oom" unless read_one("/sys/fs/cgroup/memory.oom.group") == 1;
         die "shmmax" unless read_one("/proc/sys/kernel/shmmax") == 67108864;
+        die "shm budget: $!" unless syscall(29, 0, 67112960, 0600) < 0 && $! == 28;
         die "loadavg" unless read_one("/proc/loadavg") =~ m{ \d+/1 1\s*$};
         for my $key ("memory.max", "pids.max", "cpu.max", "cgroup.procs") {
             die "writable $key" if open(my $f, ">", "/sys/fs/cgroup/$key");
@@ -216,6 +217,16 @@ def check_workload_accounts(guest):
         kill 9, @children;
         waitpid($_, 0) for @children;
     """)
+    # Bounded allocation, at most 64 MiB. Both peer servers stay live.
+    try:
+        guest("docker", "run", "--name", "small", "--network=none", "--memory=32m",
+              "local:probe", "/bin/perl", "-e", 'my @v; push @v, ("x" x 1048576) for 1..64;')
+    except subprocess.CalledProcessError as error:
+        assert error.returncode == 137, error
+    else:
+        raise AssertionError("memory limit did not terminate workload")
+    assert guest("docker", "inspect", "--format", "{{.State.OOMKilled}}", "small") == "true"
+    guest("docker", "rm", "small")
     controller = guest("cat", "/proc/sys/kernel/random/boot_id")
     seen = {controller}
     for name, sibling in (("fs1", "fs2"), ("fs2", "fs1")):
@@ -265,6 +276,12 @@ def check_nested_devices(guest):
         my $events = syscall(41, 16, 2, 15);
         my $port = pack("SSLL", 16, 0, 424242, 0);
         die "uevent: $!" if $events < 0 || syscall(49, $events, $port, length($port)) < 0;
+        for (1..8) {
+            my $handle = "\0" x 8;
+            die "io_setup: $!" unless syscall(206, 512, $handle) == 0;
+        }
+        my $extra = "\0" x 8;
+        die "aio budget" unless syscall(206, 1, $extra) < 0 && $! == 11;
         my $target = "/tmp/view";
         mkdir $target or die "mkdir: $!";
         sysopen(my $dev, "/dev/fuse", 2) or die "open: $!";
@@ -299,6 +316,29 @@ def check_nested_devices(guest):
     for name, mode in (("fs1", "700"), ("fs2", "755"), ("fs1", "700")):
         assert guest("docker", "exec", name, "/bin/busybox", "stat", "-c", "%a", "/tmp/view") == mode
     check_workload_accounts(guest)
+    # Leave both sets of objects live until the corresponding PID 1
+    # exits. Numeric IDs and IPC_PRIVATE keys can repeat across workloads.
+    for name in ("fs1", "fs2"):
+        guest("docker", "exec", name, "/bin/perl", "-e", r"""
+            for my $path ("aio-nr", "aio-max-nr") {
+                open(my $fd, "<", "/proc/sys/fs/$path") or die "$path: $!";
+                die "wrong reservation" unless <$fd> == 4096;
+            }
+            for my $path ("shmmni", "msgmni", "sem") {
+                open(my $fd, "<", "/proc/sys/kernel/$path") or die "$path: $!";
+                my @fields = split " ", <$fd>;
+                die "wrong slots" unless $fields[-1] == 32;
+            }
+            for my $n (0..31) {
+                for my $id (syscall(68, 0, 0600), syscall(64, 0, 1, 0600), syscall(29, 0, 4096, 0600)) {
+                    die "IPC slot $n: $id $!" if $id < 0 || ($id & 32767) != $n;
+                }
+            }
+            die "queue budget" unless syscall(68, 0, 0600) < 0 && $! == 28;
+            die "sem budget" unless syscall(64, 0, 1, 0600) < 0 && $! == 28;
+            die "shm budget" unless syscall(29, 0, 4096, 0600) < 0 && $! == 28;
+        """)
+    print("Independent IPC slots, memory budgets and AIO reservations passed.")
     # Check the Blood policy even when the inner daemon adds no filter.
     # A name with owner-search permission must resolve only locally.
     serials = []

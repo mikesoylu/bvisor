@@ -7,7 +7,6 @@ const SYSTEM_SHM_MAX: u64 = 256
 const SHM_ALLOCATE: u32 = 29
 const SHM_REPORT: u32 = 15
 
-@derive(Copy)
 struct SystemSegment {
     id: u64
     physical: u32
@@ -26,6 +25,7 @@ struct SystemMemory {
     services: Map<u64, MemoryService> = Map.new<u64, MemoryService>()
     segments: Vec<SystemSegment> = []
     attaching: Map<i32, (i32, u32)> = Map.new<i32, (i32, u32)>()
+    serials: Map<u64, u64> = Map.new<u64, u64>()
     generation: u64 = 0
 }
 
@@ -145,10 +145,11 @@ priv fn backing_stat(channel: i32, seg: SystemSegment) -> Option<std.bytes.Bytes
     .Some(stat)
 }
 
-priv fn collect_segments(mut d: SystemMemory) needs { Linux } fails { std.os.Errno } {
+priv fn collect_segments(mut d: SystemMemory, scope: IpcScope) needs { Linux } fails { std.os.Errno } {
     let i = d.segments.len()
     while i > 0 {
         i = i - 1
+        if d.segments[i].scope.id != scope.id && (scope.nested || d.segments[i].scope.nested) { continue }
         if d.segments[i].removed && backing_stat(d.backend(d.segments[i].scope.id).channel, d.segments[i])?.is_none() { forget_segment(mut d, i) }
     }
 }
@@ -180,15 +181,19 @@ priv fn system_shm_get(mut d: SystemMemory, scope: IpcScope, r: Request, budget:
     }
     let total = segment_bytes(r.b)?
     if total > budget { fail std.os.Errno { code: 28 } }
-    collect_segments(mut d)?
+    collect_segments(mut d, scope)?
     if d.segments.len() >= SYSTEM_SHM_MAX { fail std.os.Errno { code: 28 } }
     let used = std.bytes.Bytes.zeroed(SYSTEM_SHM_MAX)
+    let count = 0u64
     for seg in d.segments {
+        if seg.scope.id != scope.id && (scope.nested || seg.scope.nested) { continue }
+        count = count + 1
         let bytes = segment_bytes(seg.bytes)?
         if bytes > budget - total { fail std.os.Errno { code: 28 } }
         total = total + bytes
         used.set(seg.id % SYSTEM_SHM_MAX, 1)
     }
+    if count >= ipc_slots(scope.nested, SYSTEM_SHM_MAX) { fail std.os.Errno { code: 28 } }
     let creator = request_group(r)
     if creator <= 0 || !r.valid() { fail std.os.Errno { code: 3 } }
     let held = scope.retain()?
@@ -214,9 +219,8 @@ priv fn system_shm_get(mut d: SystemMemory, scope: IpcScope, r: Request, budget:
     }
     set_backing(channel, physical, scope, mode)?
     let slot = std.bytes.find_byte(used, 0, SYSTEM_SHM_MAX, 0)
-    let id = slot + (d.generation << 15)
+    let id = slot + (scope.serial(mut d.generation, mut d.serials) << 15)
     if !r.complete(id, 0) { return }
-    d.generation = (d.generation + 1) & 65535
     d.segments.push(SystemSegment { id, physical, key, mode, bytes: r.b, creator, scope: held })
     published = true
 }
@@ -299,8 +303,9 @@ priv fn system_shm_info(d: SystemMemory, space: u64, r: Request, budget: u64, li
     } else {
         buf.put_u64_le(0, budget)
         buf.put_u64_le(8, 1)
-        buf.put_u64_le(16, SYSTEM_SHM_MAX)
-        buf.put_u64_le(24, SYSTEM_SHM_MAX)
+        let slots = ipc_slots(d.services.contains(space), SYSTEM_SHM_MAX)
+        buf.put_u64_le(16, slots)
+        buf.put_u64_le(24, slots)
         buf.put_u64_le(32, budget / 4096)
     }
     r.respond(high, r.copy_out(r.c, buf))
@@ -309,11 +314,12 @@ priv fn system_shm_info(d: SystemMemory, space: u64, r: Request, budget: u64, li
 fn system_shm_call(mut k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
     if !k.system_guest || k.shm.channel < 0 { fail std.os.Errno { code: 1 } }
     let scope = ipc_scope(k, r)?
-    if r.nr == 29 { system_shm_get(mut k.shm, scope, r, k.memory)?; return }
+    let budget = if scope.nested { resource_view(k, r.tid.to_i32())?.memory } else { k.memory }
+    if r.nr == 29 { system_shm_get(mut k.shm, scope, r, budget)?; return }
     let cmd = r.b & 0xffffffff
     if cmd == 3 || cmd == 14 {
-        collect_segments(mut k.shm)?
-        system_shm_info(k.shm, scope.id, r, k.memory, cmd == 14)?
+        collect_segments(mut k.shm, scope)?
+        system_shm_info(k.shm, scope.id, r, budget, cmd == 14)?
         return
     }
     let id = r.a & 0xffffffff
