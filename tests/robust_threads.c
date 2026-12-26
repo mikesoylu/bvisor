@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -28,8 +29,29 @@ static void install(struct robust_list_head *head) {
     }
 }
 
+static int *clear_address(void) {
+    int *result = (int *)(uintptr_t)1;
+    assert(prctl(PR_GET_TID_ADDRESS, &result, 0, 0, 0) == 0);
+    return result;
+}
+
+static void set_clear_address(int *address) {
+    pid_t me = syscall(SYS_gettid);
+    for (int i = 0; i < 3; ++i) {
+        assert(syscall(SYS_set_tid_address, address) == me);
+        assert(clear_address() == address);
+    }
+}
+
 static void *worker(void *unused) {
     (void)unused;
+    int *original = clear_address(), other = 99;
+    assert(original && *original == syscall(SYS_gettid));
+    set_clear_address(original);
+    set_clear_address(&other);
+    set_clear_address(NULL);
+    set_clear_address(original);
+    assert(other == 99);
     struct robust_list_head *old = current(), local = {0};
     assert(old);
     local.list.next = &local.list;
@@ -56,9 +78,13 @@ int main(int argc, char **argv) {
     assert(!pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST));
     assert(!pthread_mutex_init(&lock, &attr));
     assert(!pthread_mutexattr_destroy(&attr));
+    int *start = clear_address(), alternate = -1;
+    set_clear_address(&alternate);
     pthread_t th;
     assert(!pthread_create(&th, NULL, worker, NULL));
     assert(!pthread_join(th, NULL) && current() == &local);
+    assert(clear_address() == &alternate && alternate == -1);
+    set_clear_address(start);
     install(old);
     assert(pthread_mutex_trylock(&lock) == EOWNERDEAD);
     assert(!pthread_mutex_consistent(&lock));

@@ -1,0 +1,70 @@
+namespace bvisor
+
+// Detach accepts only a page address. There is no guest pointer to
+// copy or segment key to resolve. IPC_RMID and permission changes do
+// not revoke the right to drop a mapping in the caller's own mm.
+fn detach_address(address: u64) -> bool {
+    address < APPLICATION_TOP && (address & 4095) == 0
+}
+
+priv fn SystemMemory.detach_candidate(d: SystemMemory, address: u64, start: u64, offset: u64, inode: u64) -> bool {
+    // A partial munmap or mprotect can leave only a suffix. Linux
+    // compares the original base with the VMA start minus its offset.
+    if start < address || start - address != offset || inode >= 0x80000000 { return false }
+    for seg in d.segments {
+        if seg.physical.to_u64() == inode && !seg.scope.nested { return true }
+    }
+    false
+}
+
+// A VMA observation is a negative check only. No authority over a
+// segment or a task is derived from its inode or from a snapshot of
+// mappings shared with another thread. The original thread's shmdt
+// checks the live VM operations and unmaps the matching pieces.
+priv fn private_detach_view(d: SystemMemory, r: Request) -> Option<bool> needs { Linux } {
+    let maps = open("/proc/${r.tid}/maps", CLOEXEC, 0) ?? { return .None }
+    defer close(maps)
+    if !r.valid() { return .None }
+    let at = r.a
+    for _ in 0..32 {
+        // Include read-only, inaccessible and fragmented file mappings.
+        let q: [u64; 13] = [104, 0x30, at, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let result = try { Linux.ioctl_words(maps, 0xc0686611, mut q)? } catch {
+            std.os.Errno { code: 2 } => return .Some(false),
+            std.os.Errno { .. } => return .None,
+        }
+        if result != 0 || q[4] <= at || q[3] >= q[4] { return .None }
+        if d.detach_candidate(r.a, q[3], q[7], q[8]) { return .Some(true) }
+        at = q[4]
+    }
+    // Never enumerate an unbounded map list in the supervisor. Leave
+    // uncertain cases to the same local operation under the guest's
+    // own policy, including a maps file inaccessible after a UID change.
+    .None
+}
+
+fn detach_private_mapping(mut k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
+    if r.nr != 67 || r.fd < 0 || k.system_guest || k.queues.shared || !k.shm.application ||
+        (k.docker && (k.shm.channel < 0 || k.mq_label == 0)) { fail std.os.Errno { code: 1 } }
+    if !detach_address(r.a) || k.shm.segments.is_empty() { fail std.os.Errno { code: 22 } }
+    if private_detach_view(k.shm, r) is .Some(found) {
+        if !found { fail std.os.Errno { code: 22 } }
+        k.shm.detach_matches = k.shm.detach_matches + 1
+    }
+    let _ = continue_guest(r, .PrivateDetach)
+}
+
+test "private detach recognizes a remaining fragment after removal" {
+    let d = SystemMemory { application: true }
+    assert !d.detach_candidate(0x2000, 0x2000, 0, 0)
+    d.segments.push(SystemSegment { id: 19, physical: 0, key: 7, mode: 0, bytes: 12288,
+        creator: 10, scope: IpcScope {}, removed: true })
+    assert d.detach_candidate(0x2000, 0x2000, 0, 0)
+    assert d.detach_candidate(0x2000, 0x4000, 8192, 0)
+    assert !d.detach_candidate(0x2000, 0x4000, 0, 0)
+    assert !d.detach_candidate(0x3000, 0x2000, 4096, 0)
+    assert !d.detach_candidate(0x2000, 0x2000, 0, 19)
+    assert !d.detach_candidate(0x2000, 0x2000, 0, 0x100000000)
+    assert detach_address(APPLICATION_TOP - 4096)
+    assert !detach_address(APPLICATION_TOP) && !detach_address(4095)
+}

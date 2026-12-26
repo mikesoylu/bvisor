@@ -35,4 +35,29 @@ assert lib.ioctl(file, termios.FIONREAD, None) == -1 and ctypes.get_errno() == e
 os.close(file)
 os.close(alias)
 os.close(other)
+# FIONREAD counts all queued records, including the padded name.
+watch = lib.inotify_init1(os.O_NONBLOCK)
+assert watch >= 0
+other = os.dup(watch)
+wd = lib.inotify_add_watch(watch, b"/tmp", 0x100 | 0x200)
+assert wd >= 0, ctypes.get_errno()
+
+
+def pending(fd):
+    return struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, bytes(4)))[0]
+
+
+assert pending(other) == 0
+os.close(os.open("/tmp/event", os.O_CREAT | os.O_EXCL | os.O_RDONLY, 0o600))
+first = pending(watch)
+assert first >= 22 and pending(other) == first
+os.unlink("/tmp/event")
+assert pending(other) == 2 * first
+assert lib.ioctl(watch, termios.FIONREAD, None) == -1 and ctypes.get_errno() == errno.EFAULT
+payload = os.read(other, 4096)
+assert len(payload) == 2 * first and pending(watch) == 0
+assert struct.unpack_from("iI", payload, 0) == (wd, 0x100)
+assert struct.unpack_from("iI", payload, first) == (wd, 0x200)
+os.close(watch)
+os.close(other)
 print("file byte counts passed")

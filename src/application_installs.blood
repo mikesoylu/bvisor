@@ -7,6 +7,7 @@ namespace bvisor
 @derive(Copy)
 enum SignalSample {
     Listener,
+    ClearTid,
     Fault,
     Action(Option<SavedAction>),
     Stack(Option<SignalStack>),
@@ -14,6 +15,7 @@ enum SignalSample {
 
 fn SignalSample.current(sample: SignalSample, r: Request) -> bool needs { Linux } {
     if sample is .Listener { return r.valid() }
+    if sample is .ClearTid { return r.fd < 0 && r.nr == 218 }
     r.fd < 0 && (r.nr == 13 || r.nr == 131)
 }
 
@@ -97,7 +99,7 @@ fn TaskIdentities.inflight_action(table: TaskIdentities, parent: i32) -> bool {
 
 priv fn TaskIdentities.stage_install(mut table: TaskIdentities, tid: i32, r: Request, input: SignalSample) {
     let birth = table.births.lookup(tid) ?? { return }
-    if birth.separate_launch { return }
+    if birth.separate_launch && r.nr != 218 { return }
     let owner = table.actions.owners.lookup(tid) ?? 0
     let sample = input
     if r.nr == 13 {
@@ -114,6 +116,23 @@ priv fn TaskIdentities.stage_install(mut table: TaskIdentities, tid: i32, r: Req
         }
     }
     table.installs.push(SignalInstall { serial: birth.serial, owner, request: r, sample })
+}
+
+// A changed address must reach the thread that performs the exit
+// futex wake. A repeated request needs just its namespace TID. Never
+// use an address from an earlier birth, even if the number was reused.
+fn TaskIdentities.set_clear_tid(mut table: TaskIdentities, r: Request) -> Option<u64> needs { Linux } {
+    let tid = r.tid.to_i32()
+    if table.clear_tid.lookup(tid) == .Some(r.a) && table.births.contains(tid) {
+        if table.members.lookup(tid) is .Some(ids) { return .Some(ids.tid.to_u64()) }
+        if (try task_numbers(tid)) is .Ok(ids) {
+            table.bind_numbers(tid, ids)
+            return .Some(ids.tid.to_u64())
+        }
+    }
+    let _ = table.clear_tid.remove(tid)
+    table.stage_install(tid, r, .ClearTid)
+    .None
 }
 
 fn TaskIdentities.begin_install(mut table: TaskIdentities, r: Request) needs { Linux } {
@@ -154,13 +173,29 @@ priv fn private_action_input(maps: i32, address: u64) -> bool needs { Linux } {
     q[3] <= address && q[4] >= address + 32 && (q[5] & 11) == 3 && q[8] == 0 && q[9] == 0
 }
 
+priv fn TaskIdentities.confirm_clear_tid(mut table: TaskIdentities, item: SignalInstall, result: u64) -> bool {
+    let tid = item.request.tid.to_i32()
+    if item.request.nr != 218 || result == 0 || result > 0x7fffffff { return false }
+    if table.members.lookup(tid) is .Some(ids) && ids.tid.to_u64() != result { return false }
+    table.clear_tid.insert(tid, item.request.a)
+    true
+}
+
 fn TaskIdentities.finish_install(mut table: TaskIdentities, mut family: ForkLog, tid: i32, result: u64,
     single: bool) needs { Linux } {
     let item = table.take_install(tid) ?? { return }
-    let leader = family.init
-    if leader <= 0 { return }
     let birth = table.births.lookup(tid) ?? { return }
     if birth.serial != item.serial { return }
+    let leader = family.init
+    if item.sample is .ClearTid {
+        if !table.confirm_clear_tid(item, result) { return }
+        // Exec sessions have independent checkpoint records.
+        if !birth.separate_launch && leader > 0 {
+            observe_record(mut family, item.request, leader, .ClearTid)
+        }
+        return
+    }
+    if leader <= 0 { return }
     let sample = item.committed(result) ?? { return }
     observe_record(mut family, item.request, leader, sample)
     if !item.sole_install(table, single) || result != 0 || tid != leader || item.request.nr != 13 { return }
@@ -168,6 +203,27 @@ fn TaskIdentities.finish_install(mut table: TaskIdentities, mut family: ForkLog,
         private_action_input(family.leader.maps, item.request.b) {
         table.actions.installed_action(tid, item.owner, action)
     }
+}
+
+test "clear child TID follows successful setters and expires with the thread" {
+    let table = TaskIdentities {}
+    table.executed(41, fresh_group(), .None, true)
+    table.members.insert(41, TaskNumbers { pid: 1, tid: 1 })
+    let change = Request { fd: -1, id: 0, nr: 218, tid: 41, a: 0x10004, b: 0, c: 0 }
+    table.stage_install(41, change, .ClearTid)
+    assert table.installing(41) == 218 && !table.clear_tid.contains(41)
+    let update = table.take_install(41) ?? { assert false; return }
+    for bad in [0u64, 2, 0x80000000, 0xffffffffffffffff] {
+        assert !table.confirm_clear_tid(update, bad) && !table.clear_tid.contains(41)
+    }
+    assert table.confirm_clear_tid(update, 1) && table.clear_tid.lookup(41) == .Some(0x10004)
+    change.a = 0
+    table.stage_install(41, change, .ClearTid)
+    let null = table.take_install(41) ?? { assert false; return }
+    assert table.confirm_clear_tid(null, 1) && table.clear_tid.lookup(41) == .Some(0)
+    table.stage_install(41, change, .ClearTid)
+    table.executed(41, fresh_group(), .None)
+    assert !table.clear_tid.contains(41) && !table.members.contains(41) && table.installing(41) == 0
 }
 
 test "registration results follow the updating thread and the shared disposition owner" {

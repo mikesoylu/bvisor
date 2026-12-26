@@ -1,4 +1,5 @@
 """Each successful F_SEAL_SEAL is final, including across signals."""
+import ctypes as c
 import errno
 import fcntl
 import os
@@ -19,6 +20,7 @@ def duplicate(fd):
 
 
 def counter_flags(fd):
+    assert fd >= 0, c.get_errno()
     alias = duplicate(fd)
     previous = fcntl.fcntl(fd, fcntl.F_GETFL)
     for i in range(12):
@@ -40,6 +42,10 @@ def handler(*args):
 
 counter_flags(os.eventfd(0, 0))
 counter_flags(os.timerfd_create(time.CLOCK_MONOTONIC, flags=0))
+lib = c.CDLL(None, use_errno=True)
+counter_flags(lib.signalfd(-1, c.byref((c.c_ulong * 16)()), 0))
+counter_flags(lib.inotify_init1(0))
+counter_flags(lib.epoll_create1(0))
 signal.signal(signal.SIGALRM, handler)
 signal.siginterrupt(signal.SIGALRM, False)
 signal.setitimer(signal.ITIMER_REAL, .0005, .0005)

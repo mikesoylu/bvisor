@@ -22,6 +22,15 @@ fn FilterConfig.caller_messages(config: FilterConfig) -> bool {
         !config.netlink_route && !config.netlink_diag && !config.netlink_uevent
 }
 
+fn batch_sender_profile(profile: Option<Profile>) -> bool {
+    let .Some(p) = profile else { return true }
+    unfiltered_interface(p, "sendmmsg")
+}
+
+fn FilterConfig.caller_batches(config: FilterConfig) -> bool {
+    config.batch_sender && config.caller_messages()
+}
+
 // The checked fields are copied to registers. Never resume a native
 // sendmsg: the message header and iovec may live in shared memory.
 priv fn unix_iovec(data: [u8]) -> Option<u64> {
@@ -89,6 +98,9 @@ priv fn caller_unix_part(k: Kernel, ids: TaskCredentials, r: Request)
     if (!sole && !k.vfs.tables.thread_sender(tid)) || r.a > 0x7fffffff || virtual_slot(r.a.to_u32()) ||
         (r.c & 0x4040) != r.c { fail std.os.Errno { code: 95 } }
     let header = change_input(r, r.b, 56)?
+    // sendmmsg may consume MSG_EOR from the input msghdr. The
+    // unaddressed scalar form carries no record boundary controls.
+    if r.nr == 307 && (std.bytes.load_u32_le(header, 48) & 128) != 0 { fail std.os.Errno { code: 95 } }
     if !sole && std.bytes.load_u64_le(header, 40) != 0 { fail std.os.Errno { code: 95 } }
     credential_header(r, mut header)?
     let position = unix_iovec(header) ?? { fail std.os.Errno { code: 95 } }
@@ -125,14 +137,20 @@ priv fn caller_unix_part(k: Kernel, ids: TaskCredentials, r: Request)
 fn stopped_unix_send(mut tracer: CloneTracer, mut k: Kernel, tid: i32,
     move original: std.bytes.Bytes) needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
     let r = docker_change_request(tid, original)
+    if r.nr == 307 {
+        ensure(single_send_batch(original), "unexpected sendmmsg stop")?
+        r.d = std.bytes.load_u64_le(original, 56)
+    }
+    let send = r
+    if r.nr == 307 { send.c = r.d & 0xffffffff }
     let regs = original.clone()
-    let part: Option<AioSlice> = try caller_unix_part(k, tracer.credentials, r)
+    let part: Option<AioSlice> = try caller_unix_part(k, tracer.credentials, send)
     if part is .Some(item) {
         observe_call(mut k, r, false)
         regs.put_u64_le(120, 44)
         regs.put_u64_le(104, item.address)
         regs.put_u64_le(96, item.size)
-        regs.put_u64_le(56, r.c)
+        regs.put_u64_le(56, send.c)
         regs.put_u64_le(72, 0)
         regs.put_u64_le(64, 0)
     } else {
@@ -147,6 +165,28 @@ fn stopped_unix_send(mut tracer: CloneTracer, mut k: Kernel, tid: i32,
     tracer.calls.insert(tid, PendingTranslation { original, tid_output: 0, redirected: part.is_none() })
     platform_set(tid, mut regs)?
     let _ = Linux.trace(101, 24, tid.to_i64(), 0, 0)?
+}
+
+// The caller supplied a writable result field only for msg_len.
+// Match Linux sendmmsg ordering. A failed length store follows the
+// completed send and must not replay it. Errors and restart codes leave
+// the length untouched and the original arguments are restored below.
+fn finish_send_batch(tid: i32, original: [u8], mut regs: std.bytes.Bytes) needs { Linux } fails { Error } {
+    let sent = std.bytes.load_u64_le(regs, 80)
+    ensure(single_send_batch(original) && std.bytes.load_u64_le(regs, 120) == 44,
+        "unexpected sendmmsg exit")?
+    if sent >= 0xfffffffffffff001 { return }
+    let head = std.bytes.load_u64_le(original, 104)
+    ensure(sent <= UNIX_SNAPSHOT && head > 0 && head <= 0x8000000000000000 - 56, "invalid sendmmsg result")?
+    let size = std.bytes.Bytes.new()
+    size.push_u32_le(sent.to_u32())
+    if (try stopped_output(tid, head + 56, size)).is_err() { regs.put_u64_le(80, 0xfffffffffffffff2) }
+    else { regs.put_u64_le(80, 1) }
+}
+
+fn single_send_batch(original: [u8]) -> bool {
+    original.len() == REG_SIZE && std.bytes.load_u64_le(original, 120) == 307 &&
+        std.bytes.load_u32_le(original, 96) == 1 && !virtual_slot(std.bytes.load_u32_le(original, 112))
 }
 
 test "explicit Unix credentials must match the process and both real IDs" {
@@ -229,6 +269,30 @@ test "OCI send translations require both unrestricted interfaces" {
     assert (high_socket_profile(.Some(p.clone())) & PROFILE_SENDMSG) == 0
     p.syscalls[0].names.push("sendmsg")
     assert (high_socket_profile(.Some(p)) & PROFILE_SENDMSG) != 0
+}
+
+test "one message batch needs unrestricted policy and an ordinary descriptor" {
+    let p = Profile { defaultAction: "SCMP_ACT_ALLOW", syscalls: [
+        Syscall { names: ["sendmmsg"], action: "SCMP_ACT_ALLOW",
+            args: [Argument { index: 2, op: "SCMP_CMP_EQ", value: 1 }] }] }
+    assert !batch_sender_profile(.Some(p)) && batch_sender_profile(.None)
+    for mode in 0..6 {
+        let config = FilterConfig { backend: if mode == 1 { TrapPlatform.Notify } else { TrapPlatform.Systrap },
+            file_worker: true, high_socket_mask: if mode == 2 { 0 } else { 255 },
+            batch_sender: mode != 3, netlink_route: mode == 4, guest_fuse: true, fuse_compat: mode == 5 }
+        let program = workload_filter(config)
+        let data = std.bytes.Bytes.zeroed(64)
+        data.put_u32_le(4, 0xc000003e)
+        data.put_u32_le(0, 307)
+        for fd in [0u32, 3, 511, 512, 1023, 1024] {
+            data.put_u32_le(16, fd)
+            for count in [0u64, 1, 2, 1024, 0x100000001, 0xffffffff] {
+                data.put_u64_le(32, count)
+                let stopped = mode == 0 && !virtual_slot(fd) && (count & 0xffffffff) == 1
+                assert evaluate(program, data)? == if stopped { TRACE_SCALAR | 307 } else { NOTIFY }
+            }
+        }
+    }
 }
 
 test "sendmsg stops never permit raw mutable headers and redirects always notify" {

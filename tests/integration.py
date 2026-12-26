@@ -4609,8 +4609,191 @@ os.write(1,b'active\n')
         path.write_bytes(b'RB82' + image[4:])
         self.call("statefile", path, code=1)
 
+    def test_checkpoint_deferred_ports(self):
+        self.checkpoint_guest(r"""
+import ctypes, socket, struct
+with open("/proc/sys/net/ipv4/ip_local_port_range") as table:
+    low, high = map(int, table.read().split())
+lo = low + (high - low) // 3
+hi = min(lo + 255, high)
+bounds = struct.pack("=HH", lo, hi)
+groups = []
+def deferred(family, host, kind):
+    endpoint = socket.socket(family, kind)
+    with endpoint.dup() as alias:
+        alias.setsockopt(0, 24, 1)
+        alias.setsockopt(0, 51, bounds)
+        alias.bind((host, 0))
+    assert endpoint.getsockname()[:2] == (host, 0)
+    return endpoint
+def check(endpoint, enabled):
+    assert endpoint.getsockopt(0, 24) == enabled
+    assert endpoint.getsockopt(0, 51, 4) == bounds
+    assert lo <= endpoint.getsockname()[1] <= hi
+for family, host in ((2, "127.0.0.1"), (10, "::1")):
+    reader = socket.socket(family, 2)
+    reader.bind((host, 0))
+    sender = deferred(family, host, 2)
+    sender.setsockopt(0, 24, 0)
+    listener = deferred(family, host, 1)
+    listener.setsockopt(1, 29, 1)
+    client = deferred(family, host, 1)
+    groups.append((reader, sender, listener, client, host))
+barrier()
+pairs = []
+for reader, sender, listener, client, host in groups:
+    for endpoint in (sender, listener, client):
+        assert endpoint.getsockname()[:2] == (host, 0)
+    sender.connect(reader.getsockname())
+    assert sender.send(b"payload") == 7
+    listener.listen(4)
+    client.connect(listener.getsockname())
+    server, _ = listener.accept()
+    client.sendall(b"data")
+    pairs.append((server, sender.dup()))
+barrier()
+for (reader, sender, listener, client, host), (server, alias) in zip(groups, pairs):
+    check(alias, 0)
+    for endpoint in (listener, client, server):
+        check(endpoint, 1)
+    assert listener.getsockopt(1, 29) == 1 and server.getsockopt(1, 29) == 0
+    assert server.recv(4) == b"data" and server.getpeername() == client.getsockname()
+    assert reader.recvfrom(32) == (b"payload", alias.getsockname())
+    raw = ctypes.create_string_buffer(16)
+    assert ctypes.CDLL(None).connect(alias.fileno(), raw, len(raw)) == 0
+    assert sender.getsockname()[:2] == (host, 0)
+    assert sender.sendto(b"next", reader.getsockname()) == 4
+    check(alias, 0)
+    assert reader.recvfrom(32) == (b"next", sender.getsockname())
+os.write(1, b"deferred ports restored\n")
+""")
+        first, second = self.dir / "first", self.dir / "second"
+        self.call("checkpoint", "--image-path", first, "source")
+        self.call("delete", "-f", "source")
+        self.checkpoint_again(first, second)
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second, "final", stdin="r"),
+                         "deferred ports restored\n")
+
     def test_checkpoint_udp_segments(self):
-        for mode in ("sender", "receiver", "queued", "corked", "pending"):
+        self.checkpoint_guest(r"""
+import socket, struct
+pairs = []
+for family, host in ((2, '127.0.0.1'), (10, '::1')):
+    sender, reader = socket.socket(family, 2), socket.socket(family, 2)
+    reader.bind((host, 0))
+    sender.connect(reader.getsockname())
+    sender.setsockopt(17, 103, 3)
+    reader.setsockopt(17, 104, 1)
+    assert sender.send(b'abcdefg') == 7
+    if family == 10:
+        sender.setsockopt(17, 103, 0)
+        reader.setsockopt(17, 104, 0)
+    pairs.append((sender, reader))
+barrier()
+for sender, reader in pairs:
+    enabled = reader.family == 2
+    assert sender.getsockopt(17, 103) == (3 if enabled else 0)
+    assert reader.getsockopt(17, 104) == int(enabled)
+    assert reader.recvmsg(32, 64, socket.MSG_PEEK)[1] == (
+        [(17, 104, struct.pack('I', 3))] if enabled else [])
+    reader.setsockopt(17, 104, 1)
+    assert reader.recvmsg(32, 64) == (b'abcdefg', [(17, 104, struct.pack('I', 3))], 0, sender.getsockname())
+    reader.setsockopt(17, 104, 0)
+    assert sender.send(b'abcdefg') == 7
+    for payload in ([b'abc', b'def', b'g'] if enabled else [b'abcdefg']):
+        assert reader.recvmsg(32, 64) == (payload, [], 0, sender.getsockname())
+os.write(1, b"UDP segments restored\n")
+""")
+        image = self.dir / "segments"
+        self.call("checkpoint", "--image-path", image, "source")
+        self.call("delete", "-f", "source")
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", image, "final", stdin="r"),
+                         "UDP segments restored\n")
+
+    def test_checkpoint_udp_arrivals(self):
+        self.cmd.append("--fuse=compat")
+        self.checkpoint_guest(r"""
+import socket, struct
+pairs = []
+for family, host, key, flags in ((2, '127.0.0.1', 64, 65), (10, '::1', 29, 37)):
+    sender, reader = socket.socket(family, 2), socket.socket(family, 2)
+    reader.bind((host, 0))
+    reader.setblocking(False)
+    sender.connect(reader.getsockname())
+    alias = reader.dup()
+    reader.setsockopt(1, 40, 1)
+    reader.setsockopt(1, socket.SO_RCVBUF, 1024)
+    for i in range(24):
+        sender.send(bytes([i]))
+    lost = 24
+    while True:
+        try:
+            reader.recv(8)
+            lost -= 1
+        except BlockingIOError:
+            break
+    assert 0 < lost < 24
+    reader.setsockopt(1, key, 1)
+    reader.setsockopt(1, flags, 24)
+    assert sender.send(b"") == 0
+    before = alias.recvmsg(32, 256, socket.MSG_PEEK)
+    assert before[0] == b"" and before[2:] == (0, sender.getsockname())
+    assert [x[:2] for x in before[1]] == [(1, key), (1, flags), (1, 40)], before
+    assert before[1][2][2] == struct.pack('I', lost)
+    if family == 10:
+        for k in (key, flags, 40):
+            alias.setsockopt(1, k, 0)
+    pairs.append((reader, alias, sender, before, key, flags))
+for _ in range(2):
+    barrier()
+    for reader, alias, sender, before, key, flags in pairs:
+        enabled = reader.family == 2
+        for k, value in ((key, 1), (flags, 24), (40, 1)):
+            assert alias.getsockopt(1, k) == (value if enabled else 0)
+        if not enabled:
+            assert not reader.recvmsg(32, 256, socket.MSG_PEEK)[1]
+        else:
+            assert reader.recvmsg(32, 256, socket.MSG_PEEK) == before
+for reader, alias, sender, before, key, flags in pairs:
+    alias.setsockopt(1, key, 1)
+    reader.setsockopt(1, flags, 24)
+    reader.setsockopt(1, 40, 1)
+    assert alias.recvmsg(32, 256) == before
+    sender.send(b'new')
+    current = reader.recvmsg(32, 256)
+    assert current[0] == b'new' and current[1][2] == before[1][2]
+    assert current[1][0][2] != before[1][0][2]
+os.write(1, b"UDP arrivals restored\n")
+""")
+        self.cmd.pop()
+        first, second = self.dir / "first", self.dir / "second"
+        self.call("checkpoint", "--image-path", first, "source")
+        self.call("delete", "-f", "source")
+        self.checkpoint_again(first, second)
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second, "final", stdin="r"),
+                         "UDP arrivals restored\n")
+        self.call("--ignore-cgroups", "--iouring", "restore", "-b", self.bundle,
+                  "--image-path", first, "native", stdin="r", code=1)
+        path = first / "state.img"
+        raw = path.read_bytes()
+        self.assertEqual(raw[:4], b"R180")
+        path.write_bytes(b"R179" + raw[4:])
+        self.call("statefile", path, code=1)
+        for field, value in (("nanos", 1000000000), ("segment", 1), ("losses", 25),
+                             ("udp_charge", 1), ("udp_state", None), ("mode", 29)):
+            meta = self.checkpoint_core(raw)
+            entry = next(f for f in meta["task"]["entries"] if f.get("datagrams") and not f["inet"]["ipv6"])
+            if field.startswith("udp_"):
+                entry["inet"][field] = value
+            elif field == "mode":
+                entry["inet"]["udp_state"]["stamps"][field] = value
+            else:
+                entry["datagrams"][0]["arrival"][field] = value
+            path.write_bytes(self.replace_checkpoint_core(raw, meta))
+            self.call("statefile", path, code=1)
+
+    def test_checkpoint_udp_cork(self):
+        for mode in ("corked", "pending"):
             with self.subTest(mode=mode):
                 (self.bundle / "config.json").unlink(missing_ok=True)
                 self.checkpoint_guest(f"""
@@ -4619,21 +4802,13 @@ sender = socket.socket(type=2)
 reader = socket.socket(type=2)
 reader.bind(('127.0.0.1', 0))
 sender.connect(reader.getsockname())
-if "{mode}" in ("sender", "queued"):
-    sender.setsockopt(17, 103, 3)
-if "{mode}" in ("receiver", "queued"):
-    reader.setsockopt(17, 104, 1)
 if "{mode}" == "corked":
     sender.setsockopt(17, 1, 1)
-if "{mode}" == "pending":
+else:
     assert sender.send(b'pending', socket.MSG_MORE) == 7
-if "{mode}" == "queued":
-    assert sender.send(b'abcdef') == 6
-    sender.setsockopt(17, 103, 0)
-    reader.setsockopt(17, 104, 0)
 barrier()
 """)
-                image = self.dir / f"segments-{mode}"
+                image = self.dir / mode
                 self.call("checkpoint", "--image-path", image, "source", code=1)
                 self.assertFalse((image / "state.img").exists())
                 self.call("delete", "-f", "source")
@@ -12110,6 +12285,21 @@ os.write(1, b'original mapping intact\n')
         self.save(config)
         self.call("run", "-b", self.bundle, "attachments")
 
+    def test_private_shm_detach(self):
+        program = Path(__file__).with_name("shm_detach.py").read_text()
+        config = self.configure("python3", "-ISB", "-c", program, "filtered")
+        config["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=["shmdt"], action="SCMP_ACT_ERRNO", errnoRet=16,
+                 args=[dict(index=0, op="SCMP_CMP_EQ", value=0x3456)])])
+        for uid, gid in ((0, 0), (123, 456)):
+            config["process"]["user"] = {"uid": uid, "gid": gid}
+            self.save(config)
+            path = self.dir / f"detach-{uid}"
+            self.call("--final-metrics-log", path, "run", "-b", self.bundle, f"detach-{uid}")
+            matches = next(int(row.split()[-1]) for row in path.read_text().splitlines()
+                           if row.startswith("bvisor_shm_detach_matches_total"))
+            self.assertEqual(matches, 3)
+
     def test_shm_queries(self):
         program = Path(__file__).with_name("shm_queries.py").read_text()
         config = self.configure("python3", "-ISB", "-c", program, "filtered")
@@ -18571,6 +18761,29 @@ print(len(files))
         self.call("exec", "--pid-file", missing, "test", "no-such-program", code=1)
         self.assertFalse(missing.exists())
 
+    def test_application_clocks(self):
+        program = Path(__file__).with_name("application_clocks.py").read_text()
+        mode = "traced" if TRACED else "notify"
+        config = self.configure("python3", "-ISB", "-c", program, mode)
+        config["linux"]["namespaces"].append({"type": "time"})
+        config["linux"]["timeOffsets"] = {"monotonic": {"secs": 301, "nanosecs": 900000000},
+                                          "boottime": {"secs": 702, "nanosecs": 123456789}}
+        for filtered in (False, True):
+            if filtered:
+                config["process"]["args"].append("filtered")
+                config["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+                    dict(names=["clock_gettime"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                         args=[dict(index=0, op="SCMP_CMP_EQ", value=11)])])
+            self.save(config)
+            ids = [0, 1, 4, 5, 6, 7] + ([] if filtered else [11])
+            lower = {i: time.clock_gettime_ns(i) for i in ids}
+            out = json.loads(self.call("run", "-b", self.bundle, f"clock-{int(filtered)}"))
+            for i in ids:
+                shift = 702123456789 if i == 7 else 301900000000 if i in (1, 4, 6) else 0
+                actual = out[str(i)] - shift
+                self.assertLessEqual(lower[i], actual)
+                self.assertLessEqual(actual, time.clock_gettime_ns(i))
+
     def test_time_namespace(self):
         config = self.configure("python3", "-c", """
 import time, json
@@ -22352,7 +22565,7 @@ os.execv(sys.argv[1], sys.argv[1:])
         # completed in Blood count. kill(1, 0) resumes under Linux and
         # invalid mask sizes must not inflate the success counter.
         counts = {}
-        for nr in (62, 39, 127, 14, 61, 247, 230):
+        for nr in (62, 39, 127, 14, 61, 247, 96, 201, 218, 228, 229, 230):
             path = self.dir / f"tasks-{nr}"
             self.call("--final-metrics-log", path, "do", "python3", "-ISB", "-c", r"""
 import ctypes, errno, os, sys
@@ -22366,7 +22579,18 @@ if nr in (61, 247):
         os.read(r, 1)
         os._exit(0)
     os.close(r)
+stamp = (ctypes.c_ulong * 2)()
 for _ in range(128):
+    if nr in (96, 201):
+        result = lib.syscall(nr, stamp, 0)
+        assert result == (0 if nr == 96 else stamp[0])
+        continue
+    if nr in (228, 229):
+        assert lib.syscall(nr, 1, stamp) == 0
+        continue
+    if nr == 218:
+        assert lib.syscall(218, 0) == 1
+        continue
     if nr == 61:
         assert lib.syscall(61, -1, 0, os.WNOHANG, 0) == 0
         continue
@@ -22388,7 +22612,7 @@ if nr in (61, 247):
 """, str(nr))
             counts[nr] = next(int(row.split()[-1]) for row in path.read_text().splitlines()
                               if row.startswith("bvisor_task_completions_total"))
-        for nr in (39, 127, 61, 247, 230):
+        for nr in (39, 127, 61, 247, 96, 201, 218, 228, 229, 230):
             self.assertGreaterEqual(counts[nr] - max(counts[62], counts[14]), 120, counts)
 
     @unittest.skipUnless(TRACED, "requires traced init wait tracking")
@@ -22600,6 +22824,15 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 else:
                     self.assertEqual((hits, retained), (0, 0))
 
+    def test_file_lifetime(self):
+        if not TRACED:
+            self.skipTest("requires descriptor entry and exit stops")
+        program = Path(__file__).with_name("file_lifetime.py").read_text()
+        for flags in ([], ["--fuse=false"], ["--fuse=compat"]):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
+                                 "descriptor lifetime passed\n")
+
     def test_file_control_signals(self):
         program = Path(__file__).with_name("file_control_signals.py").read_text()
         for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
@@ -22610,7 +22843,7 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 totals = self.file_metrics(report)
                 if TRACED:
                     self.assertGreaterEqual(totals["memory_files_total"], 384)
-                    self.assertGreaterEqual(totals["status_changes_total"], 48)
+                    self.assertGreaterEqual(totals["status_changes_total"], 120)
                 else:
                     self.assertEqual(totals["status_changes_total"], 0)
 
@@ -22803,8 +23036,8 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 # The two writable opens, their replacements and the
                 # controls file qualify. The old read-only description
                 # and the bind must stay separate.
-                reads = 23 + (16 + 8 if self.transfer_stops(flags) else 0)
-                writes = 38 + 2 + 8 if self.transfer_stops(flags) else 0
+                reads = 23 + 4 + (16 + 8 if self.transfer_stops(flags) else 0)
+                writes = 38 + 2 + 8 + 8 if self.transfer_stops(flags) else 0
                 if i:
                     self.assertEqual(count, reads + writes)
                 else:
@@ -23308,7 +23541,7 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 self.assertEqual(result, "file byte counts passed\n")
                 count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
                              if row.startswith("bvisor_vfs_stream_controls_total"))
-                self.assertGreaterEqual(count, 63)
+                self.assertGreaterEqual(count, 68)
 
     def test_file_splice(self):
         program = Path(__file__).with_name("file_splice.py").read_text()
@@ -26656,6 +26889,22 @@ print(os.getpid())
                 dict(names=[name], action="SCMP_ACT_ERRNO", errnoRet=13)])
             self.save(cfg)
             self.assertEqual(self.call("run", "-b", self.bundle, f"blocked-{name}"), "Unix sender checks passed\n")
+
+    def test_unix_single_batch(self):
+        script = Path(__file__).with_name("unix_single_batch.py").read_text()
+        for opts in ([], ["--fuse=false"], ["--fuse=compat"], ["--netlink-route"]):
+            direct = TRACED and opts in ([], ["--fuse=false"])
+            with self.subTest(opts=opts):
+                self.assertEqual(self.call(*opts, "do", "python3", "-ISB", "-", "direct" if direct else "worker",
+                                           stdin=script), "Unix single batch checks passed\n")
+        for name in ("sendto", "sendmmsg"):
+            (self.bundle / "config.json").unlink(missing_ok=True)
+            mode = "deny" if name == "sendmmsg" else "worker"
+            cfg = self.configure("python3", "-ISB", "-c", script, mode)
+            cfg["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+                dict(names=[name], action="SCMP_ACT_ERRNO", errnoRet=13)])
+            self.save(cfg)
+            self.assertEqual(self.call("run", "-b", self.bundle, f"batch-{name}"), "Unix single batch checks passed\n")
 
     def test_unix_vectors(self):
         program = Path(__file__).with_name("unix_vectors.py").read_text()

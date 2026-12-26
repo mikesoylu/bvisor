@@ -256,6 +256,13 @@ static void test_virtual_files(void) {
     snprintf(file, sizeof(file), "/tmp/attr-%u-%d", getuid(), getpid());
     fd = open(file, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
     CHECK(fd >= 0);
+    struct iovec parts[] = { { (void *)"AB", 2 }, { (void *)"C", 1 } };
+    CHECK(write(fd, "xyz", 3) == 3 && lseek(fd, 1, SEEK_SET) == 1);
+    CHECK(pwritev2(fd, parts, 2, 0, RWF_APPEND) == 3 && lseek(fd, 0, SEEK_CUR) == 1);
+    CHECK(fcntl(fd, F_SETFL, O_APPEND) == 0);
+    CHECK(pwritev2(fd, parts, 2, -1, 0x20 /* RWF_NOAPPEND */) == 3);
+    CHECK((fcntl(fd, F_GETFL) & O_APPEND) && lseek(fd, 0, SEEK_CUR) == 4);
+    CHECK(pread(fd, value, sizeof(value), 0) == 6 && !memcmp(value, "xABCBC", 6));
     CHECK(fsetxattr(fd, "user.sample", "abc", 3, XATTR_CREATE) == 0);
     CHECK(getxattr(file, "user.sample", value, sizeof(value)) == 3 && !memcmp(value, "abc", 3));
     CHECK(listxattr(file, value, sizeof(value)) == 12 && !strcmp(value, "user.sample"));
@@ -1433,7 +1440,7 @@ static void test_completion_sender(void) {
     CHECK(close(pair[0]) == 0 && close(pair[1]) == 0);
 }
 
-static void test_unix_wait(int kind) {
+static void test_unix_wait(int kind, pid_t expected) {
     int pair[2], size = 4096, on = 1;
     CHECK(socketpair(AF_UNIX, kind | SOCK_CLOEXEC, 0, pair) == 0);
     CHECK(setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) == 0);
@@ -1466,14 +1473,14 @@ static void test_unix_wait(int kind) {
     CHECK(sendmmsg(pair[0], &item, 1, 0) == 1 && item.msg_len == 6);
     int status;
     CHECK(waitpid(child, &status, 0) == child && status == 0);
-    check_unix_sender(pair[1], 0);
+    check_unix_sender(pair[1], expected);
     CHECK(close(pair[0]) == 0 && close(pair[1]) == 0);
 }
 
-static void test_unix_payload(void) {
+static void test_unix_payload(pid_t expected) {
     CHECK(getuid() == 123 && getgid() == 456);
-    test_unix_wait(SOCK_STREAM);
-    test_unix_wait(SOCK_SEQPACKET);
+    test_unix_wait(SOCK_STREAM, expected);
+    test_unix_wait(SOCK_SEQPACKET, expected);
     int kinds[] = {SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET};
     for (unsigned i = 0; i < sizeof(kinds)/sizeof(kinds[0]); ++i) {
         int pair[2], on = 1;
@@ -1686,8 +1693,9 @@ static void test_fixed_groups(int count) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && (!strcmp(argv[1], "unix-credentials") || !strcmp(argv[1], "unix-credentials-notify"))) {
-        test_unix_caller(!strcmp(argv[1], "unix-credentials") ? getpid() : 0);
-        test_unix_payload();
+        pid_t sender = !strcmp(argv[1], "unix-credentials") ? getpid() : 0;
+        test_unix_caller(sender);
+        test_unix_payload(sender);
         puts("Docker mapped Unix sender checks passed");
         return 0;
     }
@@ -1719,7 +1727,7 @@ int main(int argc, char **argv) {
             CHECK(setgroups(0, NULL) == 0);
         } else {
             unchanged_credentials(123, 456);
-            test_unix_payload();
+            test_unix_payload(0);
             CHECK(setgroups(0, NULL) == -1 && errno == EPERM);
         }
         struct __user_cap_header_struct header = {0};
@@ -1774,7 +1782,7 @@ int main(int argc, char **argv) {
     if (argc == 2) {
         identity(123, 123, 456, 456);
         test_unix_caller(getpid());
-        test_unix_payload();
+        test_unix_payload(getpid());
         CHECK(prctl(PR_SET_PDEATHSIG, SIGUSR1, 0, 0, 0) == 0);
         check_death_signal(SIGUSR1);
         CHECK(prctl(PR_SET_PDEATHSIG, 0, 0, 0, 0) == 0);

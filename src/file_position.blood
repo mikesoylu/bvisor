@@ -7,6 +7,11 @@ const WORKER_WRITE: u64 = 8192
 const POSITION_APPEND: u32 = 16
 const POSITION_NOAPPEND: u32 = 32
 
+// The worker already uses 328 for NOWAIT writes to a pipe. A private
+// file vector uses a separate request with one copied payload and an
+// explicit flags word, never a guest iovec or a shared F_SETFL change.
+const WORKER_VECTOR: u32 = 296
+
 priv fn vector_hints(write: bool, flags: u32) -> bool {
     let append = flags & (POSITION_APPEND | POSITION_NOAPPEND)
     (flags & ~7u32) == append && (append == 0 ||
@@ -294,9 +299,7 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
     let request = positioned_request(r) ?? { return .None }
     let write = request.op == 1 || request.op == 8
     let local_write = write && !k.docker
-    if write && k.docker && r.nr == 328 && (r.flags6 & (POSITION_APPEND | POSITION_NOAPPEND)) != 0 {
-        return .None
-    }
+    let append = r.nr == 328 && (r.flags6 & (POSITION_APPEND | POSITION_NOAPPEND)) != 0
     if request.current && !write && !spaces.alone(r.tid.to_i32()) { return .None }
     // A high-slot caller has already classified this exact description.
     // It owns the pin through the whole transfer, including early returns.
@@ -358,7 +361,6 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
             // Writes go through the confined actor, with the same
             // single-operation bound as Docker. It never opens a name.
             local_write = false
-            if r.nr == 328 && (r.flags6 & (POSITION_APPEND | POSITION_NOAPPEND)) != 0 { return .None }
         } else if !readonly && !private_memory_file(k.filesystems, fd, st, info[0]) { return .None }
         cached = readonly && info[0] != 0x01021994
         if !holder.temporary && kind == 0x8000 && info[0] == 0x01021994 && (info[10] & 1) == 0 &&
@@ -387,10 +389,11 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
     if t.size == 0 || (write && !local_write && t.size > WORKER_WRITE) || !k.vfs.file_actor(r)? { return .None }
     let packet = std.bytes.Bytes.new()
     if k.docker || nowait || (write && upper) {
-        packet = std.bytes.Bytes.with_capacity(16 + (if write { t.size } else { 0u64 }))
-        packet.push_u32_le(if write { 18u32 } else if nowait { 327u32 } else { 17u32 })
+        packet = std.bytes.Bytes.with_capacity(if write { 20 + t.size } else { 16u64 })
+        packet.push_u32_le(if append { WORKER_VECTOR } else if write { 18u32 } else if nowait { 327u32 } else { 17u32 })
         packet.push_u32_le(t.size.to_u32())
         packet.push_u64_le(if t.current { 0xffffffffffffffff } else { t.offset })
+        if append { packet.push_u32_le(r.flags6) }
     }
     let payload = if write {
         // Keep SIGXFSZ and fault-driven partial writes in the caller.
@@ -399,8 +402,9 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
     } else { 0u64 }
     defer { if payload != 0 { Linux.free(payload) } }
     if write && !local_write {
-        packet.resize(16 + t.size, 0)
-        let _ = Linux.get(mut packet.slice_mut(16, 16 + t.size), payload, t.size)
+        let start = packet.len()
+        packet.resize(start + t.size, 0)
+        let _ = Linux.get(mut packet.slice_mut(start, start + t.size), payload, t.size)
     }
     if !r.valid() { return .None }
     let amount = if local_write {
@@ -457,9 +461,11 @@ fn worker_position(data: [u8], pins: Vec<i32>, memory_image: bool) -> std.bytes.
     let size = std.bytes.load_u32_le(data, 4).to_u64()
     let off = std.bytes.load_u64_le(data, 8)
     let current = off == 0xffffffffffffffff
+    let write = nr == 18 || nr == WORKER_VECTOR
+    let start = if nr == WORKER_VECTOR { 20u64 } else { 16u64 }
     if size == 0 || size > AIO_TRANSFER || (!current && off > 0x7fffffffffffffff - size) ||
-        (nr != 17 && nr != 18 && nr != 327) || (nr != 18 && data.len() != 16) ||
-        (nr == 18 && (data.len() != 16 + size || size > WORKER_WRITE)) {
+        (!write && ((nr != 17 && nr != 327) || data.len() != 16)) ||
+        (write && (data.len() != start + size || size > WORKER_WRITE)) {
         fail std.os.Errno { code: 22 }
     }
     let kind = stat_words(2)?[3] & 0xf000
@@ -468,14 +474,24 @@ fn worker_position(data: [u8], pins: Vec<i32>, memory_image: bool) -> std.bytes.
     let magic = fs_type(2)?
     if magic == 0x794c7630 {
         let flags = Linux.fcntl(2, 3, 0)?
-        if !upper_access(flags, nr == 18) && !image_read(memory_image, flags, nr == 18) {
+        if !upper_access(flags, write) && !image_read(memory_image, flags, write) {
             fail std.os.Errno { code: 13 }
         }
     } else if magic != 0x01021994 { fail std.os.Errno { code: 13 } }
-    if nr == 18 {
+    if write {
         let out = std.bytes.Bytes.zeroed(8)
-        let n = if current { Linux.write(2, data[16..data.len()])? }
-            else { Linux.pwrite(2, data[16..data.len()], off.to_i64())? }
+        let payload = data[start..data.len()]
+        let n = if nr == WORKER_VECTOR {
+            let hints = std.bytes.load_u32_le(data, 16)
+            if !vector_hints(true, hints) || (hints & (POSITION_APPEND | POSITION_NOAPPEND)) == 0 {
+                fail std.os.Errno { code: 22 }
+            }
+            let ptr = copy_in(payload)?
+            defer Linux.free(ptr)
+            let offset = if current { -1i64 } else { off.to_i64() }
+            Linux.write_vector(328, 2, [ptr, size], 1, offset, 0, hints.to_i64())?
+        } else if current { Linux.write(2, payload)? }
+            else { Linux.pwrite(2, payload, off.to_i64())? }
         out.put_u32_le(4, n.to_u32())
         return out
     }
@@ -488,7 +504,7 @@ fn worker_position(data: [u8], pins: Vec<i32>, memory_image: bool) -> std.bytes.
 
 fn worker_position_filter(mut b: std.bytes.Bytes, docker: bool) {
     cached_read_filter(mut b)
-    pipe_write_filter(mut b)
+    worker_vector_filter(mut b)
     for nr in [0u32, 1, 17, 18] {
         let read = nr == 0 || nr == 17
         if read && !docker { continue }

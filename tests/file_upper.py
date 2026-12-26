@@ -61,11 +61,27 @@ for path in ("/lower", "/created", *sys.argv[1:]):
     assert os.pwrite(alias, b"end", 0) == 3
     assert os.pread(alias, 16, 8191) == b"xyend"
     assert os.lseek(alias, 0, 1) == 8
+    if path not in sys.argv[1:]:
+        # Apply overrides on the original, now unlinked description.
+        noappend = getattr(os, "RWF_NOAPPEND", 32)
+        assert os.pwritev(alias, [b"A", b"B"], 1, noappend | os.RWF_DSYNC) == 2
+        assert os.lseek(alias, 0, 1) == 8
+        assert os.pwritev(alias, [b"C", b"D"], -1, noappend) == 2
+        assert os.lseek(alias, 0, 1) == 10
+        assert fcntl.fcntl(alias, fcntl.F_GETFL) & os.O_APPEND
+        assert os.pread(alias, 10, 0) == b"xABxxxxxCD"
+        fcntl.fcntl(alias, fcntl.F_SETFL, 0)
+        assert os.pwritev(alias, [b"E", b"F"], 1, os.RWF_APPEND | os.RWF_SYNC) == 2
+        assert os.lseek(alias, 0, 1) == 10
+        assert os.pwritev(alias, [b"G", b"H"], -1, os.RWF_APPEND) == 2
+        assert os.lseek(alias, 0, 1) == 8200
+        assert not fcntl.fcntl(alias, fcntl.F_GETFL) & os.O_APPEND
+        assert os.pread(alias, 16, 8191) == b"xyendEFGH"
     os.close(alias)
 # A read-only description can resolve the copied-up inode on a
 # subsequent read. Compare against its native current-offset view.
 prior = os.pread(image, 8, 0)
-assert prior in (b"original", b"xxxxxxxx") and os.read(image, 8) == prior, prior
+assert prior in (b"original", b"xABxxxxx") and os.read(image, 8) == prior, prior
 os.close(image)
 # Independent writable opens acquire independent lock identities even
 # after copy-up and unlink. A dup continues to identify the first open.

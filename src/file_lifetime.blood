@@ -1,0 +1,122 @@
+namespace bvisor
+
+// A cancelled close notification can leave a live slot behind. A
+// cancelled ADDFD can instead expose EINTR on a nonblocking dup. Trace
+// these before dispatch, without changing either descriptor argument.
+// A matching sixth word is only a request for the usual listener.
+const SLOT_LISTENER: u32 = 0x5242534c
+
+fn lifetime_recheck(profile: Option<Profile>) -> bool {
+    sixth_unused(profile, ["close", "dup", "fcntl"])
+}
+
+priv fn lifetime_action(mut block: std.bytes.Bytes, nr: u32) {
+    insn(mut block, 0x20, 0, 0, 56)
+    rule(mut block, SLOT_LISTENER, NOTIFY)
+    ret(mut block, TRACE_SCALAR | nr)
+}
+
+fn lifetime_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
+    if !config.backend.traced() || config.system_guest { return }
+    if config.guest_fuse || config.file_tables() {
+        let closing = std.bytes.Bytes.new()
+        if !config.fuse_compat && !config.file_tables() {
+            // Only the dispatch range was observed by this listener.
+            insn(mut closing, 0x20, 0, 0, 16)
+            insn(mut closing, 0x35, 0, 5, FUSE_FIRST)
+            insn(mut closing, 0x35, 4, 0, FUSE_END)
+        }
+        lifetime_action(mut closing, 3)
+        insn(mut closing, 0x20, 0, 0, 0)
+        guarded(mut b, 3, closing)
+    }
+    let duplicate = std.bytes.Bytes.new()
+    lifetime_action(mut duplicate, 32)
+    guarded(mut b, 32, duplicate)
+    // Only allocation from zero uses the ordinary ADDFD path. Leave
+    // nonzero minimum searches and all other commands where they were.
+    let search = std.bytes.Bytes.new()
+    insn(mut search, 0x20, 0, 0, 24)
+    insn(mut search, 0x15, 1, 0, 0)
+    insn(mut search, 0x15, 0, 6, 1030)
+    insn(mut search, 0x20, 0, 0, 32)
+    insn(mut search, 0x15, 0, 4, 0)
+    lifetime_action(mut search, 72)
+    insn(mut search, 0x20, 0, 0, 0)
+    guarded(mut b, 72, search)
+}
+
+fn lifetime_notification(mut tracer: CloneTracer, tid: i32, move frame: std.bytes.Bytes)
+    needs { Linux } fails { std.os.Errno } {
+    let regs = if frame.is_empty() { platform_regs(tid)? } else { frame }
+    let previous = regs.clone()
+    regs.put_u64_le(64, SLOT_LISTENER.to_u64())
+    tracer.calls.insert(tid, PendingTranslation { original: previous, tid_output: 0, redirected: true })
+    platform_set(tid, mut regs)?
+    let _ = Linux.trace(101, 24, tid.to_i64(), 0, 0)?
+}
+
+// USER_NOTIF can report -ERESTARTSYS while waiting for an allocation.
+// A successful ADDFD|SEND instead returns the installed number. Restore
+// the original registers before Linux builds any signal frame. Restart
+// only an uncommitted, nonblocking duplicate. Never repeat close, a
+// completed placement, an explicit EINTR or an unrelated fcntl command.
+fn restore_slot_result(mut regs: std.bytes.Bytes, original: [u8]) {
+    let nr = std.bytes.load_u64_le(original, 120)
+    let cmd = std.bytes.load_u32_le(original, 104)
+    let duplicate = nr == 32 || (nr == 72 && (cmd == 0 || cmd == 1030) && std.bytes.load_u32_le(original, 96) == 0)
+    if duplicate && std.bytes.load_u64_le(regs, 80) == 0xfffffffffffffe00 {
+        regs.put_u64_le(80, 0xfffffffffffffdff) // -ERESTARTNOINTR
+    }
+}
+
+test "only a cancelled allocation restarts without SA_RESTART" {
+    let frame = std.bytes.Bytes.zeroed(REG_SIZE)
+    let result = std.bytes.Bytes.zeroed(REG_SIZE)
+    for nr in [3u64, 32, 72] {
+        frame.put_u64_le(120, nr)
+        for cmd in [0u64, 2, 1030, 1033] {
+            frame.put_u64_le(104, cmd)
+            for low in [0u64, 1] {
+                frame.put_u64_le(96, low)
+                let retry = nr == 32 || (nr == 72 && low == 0 && (cmd == 0 || cmd == 1030))
+                for rc in [0u64, 17, 1023, 0xfffffffffffffffc, 0xfffffffffffffe00] {
+                    result.put_u64_le(80, rc)
+                    restore_slot_result(mut result, frame)
+                    let expected = if retry && rc == 0xfffffffffffffe00 { 0xfffffffffffffdffu64 } else { rc }
+                    assert std.bytes.load_u64_le(result, 80) == expected
+                }
+            }
+        }
+    }
+}
+
+test "descriptor lifetime markers cannot bypass the normal listener or OCI checks" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for backend in [TrapPlatform.Ptrace, .Systrap, .Notify] {
+        let cfg = FilterConfig { backend, file_worker: true, guest_fuse: true, fuse_compat: true }
+        let policy = workload_filter(cfg)
+        let legacy = workload_filter(cfg, FileRecheck { lifetime: false })
+        for nr in [3u32, 32, 72] {
+            data.put_u32_le(0, nr)
+            for op in [0u32, 1030] {
+                data.put_u64_le(24, 0xff00000000 | op.to_u64())
+                for fd in [0u32, 7, FUSE_FIRST, FUSE_END, 0xffffffff] {
+                    data.put_u32_le(16, fd)
+                    data.put_u64_le(56, 0)
+                    assert evaluate(legacy, data)? == NOTIFY
+                    assert evaluate(policy, data)? == (if backend.traced() { TRACE_SCALAR | nr } else { NOTIFY })
+                    data.put_u32_le(56, SLOT_LISTENER)
+                    assert evaluate(policy, data)? == NOTIFY
+                }
+            }
+        }
+    }
+    for name in ["close", "dup", "fcntl"] {
+        let p = Profile { defaultAction: "SCMP_ACT_ALLOW", syscalls: [
+            Syscall { names: [name.clone()], action: "SCMP_ACT_ERRNO",
+                args: [Argument { index: 5, op: "SCMP_CMP_EQ", value: 1 }] }] }
+        assert !lifetime_recheck(.Some(p))
+    }
+}
