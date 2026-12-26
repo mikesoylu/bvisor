@@ -221,6 +221,38 @@ def check_nested_devices(guest):
             raise
     for name, mode in (("fs1", "700"), ("fs2", "755"), ("fs1", "700")):
         assert guest("docker", "exec", name, "/bin/busybox", "stat", "-c", "%a", "/tmp/view") == mode
+    # Check the Blood policy even when the inner daemon adds no filter.
+    # A name with owner-search permission must resolve only locally.
+    serials = []
+    for name in ("fs1", "fs2"):
+        serial = guest("docker", "exec", name, "/bin/perl", "-e", r"""
+            die "admin grant" if syscall(157, 23, 21, 0, 0, 0) != 0;
+            for my $flags (0x10000000, 0x6c020000, 0x7e020400, 0x20000) {
+                die "unshare: $!" unless syscall(272, $flags) < 0 && $! == 1;
+            }
+            die "setns: $!" unless syscall(308, -1, 0x7e020000) < 0 && $! == 1;
+            die "seccomp: $!" unless syscall(317, 1, 0, 0) < 0 && $! == 1;
+            die "prctl: $!" unless syscall(157, 22, 2, 0, 0, 0) < 0 && $! == 1;
+            my $label = "bvisor-private";
+            my $serial = syscall(250, 1, $label, 0, 0, 0);
+            die "keyctl: $!" if $serial <= 0;
+            die "setperm: $!" if syscall(250, 5, $serial, 0x3f3f0000, 0, 0) < 0;
+            my $pid = fork();
+            die "fork: $!" unless defined $pid;
+            if ($pid == 0) { exit(syscall(250, 0, -3, 0, 0, 0) == $serial ? 0 : 1); }
+            die "inheritance" unless waitpid($pid, 0) == $pid && $? == 0;
+            print $serial;
+        """)
+        serials.append(serial)
+    assert serials[0] != serials[1], serials
+    for i, name in enumerate(("fs1", "fs2")):
+        guest("docker", "exec", name, "/bin/perl", "-e", r"""
+            my $other = int($ARGV[1]);
+            die "foreign serial: $!" unless syscall(250, 6, $other, 0, 0, 0) < 0 && $! == 126;
+            my $label = "bvisor-private";
+            die "wrong ring" unless syscall(250, 1, $label, 0, 0, 0) == int($ARGV[0]);
+        """, serials[i], serials[1 - i])
+    print("Private session keyrings and irreversible setup permission drops passed.")
     guest("docker", "rm", "-f", "fs1")
     assert guest("docker", "exec", "fs2", "/bin/busybox", "stat", "-c", "%a", "/tmp/view") == "755"
     guest("docker", "rm", "-f", "fs2")

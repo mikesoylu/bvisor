@@ -18,6 +18,7 @@ struct SessionRing {
 struct RingMember { tid: u32, pin: i32, serial: u32 }
 
 struct Keyrings {
+    nested: bool = false
     rings: Vec<SessionRing> = []
     members: Vec<RingMember> = []
 }
@@ -106,7 +107,28 @@ fn inherited_ring(store: Keyrings, r: Request) -> u32 needs { Linux } {
     0
 }
 
-fn session_call(mut store: Keyrings, r: Request, uid: u32, gid: u32, traced: bool) needs { Linux } fails { std.os.Errno } {
+// Named lookup, direct serial lookup and quota all use one table per
+// pinned PID namespace. The tracer owns nested thread lifetimes, so no
+// extra pidfds or controller membership slots are needed for those tasks.
+fn scoped_session(mut k: Kernel, r: Request, traced: bool) needs { Linux } fails { std.os.Errno } {
+    let tid = r.tid.to_i32()
+    let space = k.pids.nested.group(tid)
+    let serial = 0u32
+    if space == 0 {
+        session_call(mut k.rings, r, k.queues.uid, k.queues.gid, traced, mut serial)?
+        return
+    }
+    let status = proc_numeric("/proc/$tid/status")
+    let uid = ipc_identity(status, "Uid:", 1)?
+    let gid = ipc_identity(status, "Gid:", 1)?
+    let local = Keyrings { nested: true, rings: k.pids.rings.remove(space) ?? Vec.new<SessionRing>() }
+    defer { k.pids.rings.insert(space, local.rings) }
+    serial = k.pids.sessions.lookup(tid) ?? 0
+    session_call(mut local, r, uid, gid, true, mut serial)?
+    if serial != 0 { k.pids.sessions.insert(tid, serial) }
+}
+
+fn session_call(mut store: Keyrings, r: Request, uid: u32, gid: u32, traced: bool, mut serial_out: u32) needs { Linux } fails { std.os.Errno } {
     let op = r.a & 0xffffffff
     if op != 0 && op != 1 && op != 5 && op != 6 { fail std.os.Errno { code: 38 } }
     let id = (r.b & 0xffffffff).to_u32()
@@ -118,7 +140,7 @@ fn session_call(mut store: Keyrings, r: Request, uid: u32, gid: u32, traced: boo
         close(old.pin)
         member = store.members.len()
     }
-    let current = if member < store.members.len() { store.members[member].serial } else if traced { 0u32 } else { inherited_ring(store, r) }
+    let current = if store.nested { serial_out } else if member < store.members.len() { store.members[member].serial } else if traced { 0u32 } else { inherited_ring(store, r) }
     let index = store.rings.len()
     let named = op == 1 && r.b != 0
     let name = std.bytes.Bytes.new()
@@ -143,7 +165,7 @@ fn session_call(mut store: Keyrings, r: Request, uid: u32, gid: u32, traced: boo
         if (r.c & 0xc0c0c0c0) != 0 { fail std.os.Errno { code: 22 } }
         ring.perms = (r.c & 0xffffffff).to_u32()
     }
-    let track = member == store.members.len() && current != 0
+    let track = !store.nested && member == store.members.len() && current != 0
     if track {
         reap_rings(mut store)
         if store.members.len() >= RING_USERS { fail std.os.Errno { code: 12 } }
@@ -161,7 +183,8 @@ fn session_call(mut store: Keyrings, r: Request, uid: u32, gid: u32, traced: boo
     if !r.complete(value, 0) { close(pin); return }
     if creating { store.rings.push(ring) }
     else if op == 5 { store.rings[index].perms = ring.perms }
-    if track { store.members.push(RingMember { tid: r.tid, pin, serial: current }) }
+    if store.nested { serial_out = current }
+    else if track { store.members.push(RingMember { tid: r.tid, pin, serial: current }) }
     else if member < store.members.len() { store.members[member].serial = current }
 }
 
@@ -203,4 +226,32 @@ test "only current possession augments owner permissions on guest keyrings" {
     let desc = ring_description(ring, 10, 20)
     assert desc.len() == 25
     assert std.text.from_utf8_slice(desc.view_range(0, 24))? == "keyring;10;20;3f130000;a"
+}
+
+fn forget_ring_member(mut store: Keyrings, pid: i32) needs { Linux } {
+    let i = member_index(store, pid.to_u32())
+    if i < store.members.len() {
+        let member = store.members.swap_remove(i) ?? { return }
+        close(member.pin)
+    }
+}
+
+test "nested session possession follows forks and thread exec until the namespace exits" {
+    provide { Linux } {
+        let p = SystemPids {}
+        p.nested.join(41, 19, 40, b"", true)
+        p.nested.join(51, 20, 40, b"", true)
+        p.sessions.insert(41, 263)
+        p.sessions.insert(51, 268)
+        p.rings.insert(19, [SessionRing { serial: 263, name: [99], perms: 0x3f3f0000 }])
+        p.rings.insert(20, [SessionRing { serial: 268, name: [99], perms: 0x3f3f0000 }])
+        p.born(41, 42, true)
+        assert p.sessions.lookup(42) == .Some(263)
+        p.sessions.insert(42, 264)
+        p.exec(42, 41)
+        assert p.sessions.lookup(41) == .Some(264) && !p.sessions.contains(42)
+        p.leave(41)
+        assert !p.rings.contains(19) && !p.sessions.contains(41)
+        assert p.rings.contains(20) && p.sessions.lookup(51) == .Some(268)
+    }
 }
