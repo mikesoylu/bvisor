@@ -18,9 +18,8 @@ priv fn application_registration_filter(mut b: std.bytes.Bytes) {
 }
 
 // A null new action cannot change dispositions. Validate the number,
-// answer a no-output probe inline and handle immutable dispositions
-// in Blood. A user handler, including SA_RESETHAND, must be read from
-// the current thread group's live signal table.
+// answer a no-output probe inline and consult the signal table for
+// queries with an output pointer.
 priv fn action_queries(mut block: std.bytes.Bytes) {
     for offset in [24u32, 28] {
         insn(mut block, 0x20, 0, 0, offset)
@@ -35,17 +34,7 @@ priv fn action_queries(mut block: std.bytes.Bytes) {
     insn(mut block, 0x15, 0, 3, 0)
     insn(mut block, 0x20, 0, 0, 32)
     rule(mut block, 0, 0x50000)
-    insn(mut block, 0x20, 0, 0, 16)
-    for number in [9u32, 19] { rule(mut block, number, TRACE_SCALAR | 13) }
-    ret(mut block, ALLOW)
-}
-
-// SIGKILL and SIGSTOP always use the default action. Neither can be
-// caught or ignored, even across fork, exec or restore.
-priv fn immutable_action(r: Request) needs { Linux } fails { std.os.Errno } {
-    let number = r.a & 0xffffffff
-    if r.b != 0 || r.d != 8 || (number != 9 && number != 19) { fail std.os.Errno { code: 22 } }
-    if r.c != 0 { stopped_output(r.tid.to_i32(), r.c, std.bytes.Bytes.zeroed(32))? }
+    ret(mut block, TRACE_SCALAR | 13)
 }
 
 // Both segment bases are part of the stopped amd64 register image.
@@ -75,6 +64,45 @@ priv fn clone_clear_tid(regs: [u8]) -> u64 {
         return 0
     }
     std.bytes.load_u64_le(regs, 56)
+}
+
+// The sealed loader already verified every registration. Bind their
+// scalar values to the actual stopped TIDs returned by this restore.
+// Never derive host numbers from a checkpoint. The launcher's own
+// parent-death protection remains independent of restored children.
+fn resume_identities(mut table: TaskIdentities, leader: i32, task: TaskImage, children: Vec<i32>) {
+    if task.thread.clear_tid != 0 { table.clear_tid.insert(leader, task.thread.clear_tid) }
+    for i in 0..task.workers.len() {
+        let w = task.workers[i]
+        table.clear_tid.insert(children[i], w.state.clear_tid)
+        table.note_death(children[i], .Some(w.parent_signal))
+    }
+    for i in 0..task.forks.len() {
+        let item = task.forks[i]
+        let child = children[task.workers.len() + i]
+        table.clear_tid.insert(child, item.process.state.clear_tid)
+        table.note_death(child, .Some(item.controls.parent_signal))
+    }
+}
+
+test "restored controls bind to actual stopped tasks and expire on TID reuse" {
+    let child = SavedWorker { tid: 2, tls: 65536, name: [], blocked: 0, state: ThreadState { clear_tid: 222 } }
+    let worker = child.clone()
+    worker.tid = 3
+    worker.group = 2
+    worker.parent_signal = 12
+    worker.state.clear_tid = 333
+    let task = TaskImage { cwd: "/", umask: 0, thread: ThreadState { clear_tid: 111 }, workers: [worker],
+        forks: [SavedFork { process: child, controls: ChildControls { parent_signal: 10 } }] }
+    let table = TaskIdentities {}
+    resume_identities(mut table, 101, task, [405, 290])
+    assert table.death_signal(101).is_none() && table.clear_tid.lookup(101) == .Some(111)
+    assert table.death_signal(405) == .Some(12) && table.clear_tid.lookup(405) == .Some(333)
+    assert table.death_signal(290) == .Some(10) && table.clear_tid.lookup(290) == .Some(222)
+    assert table.death_signal(2).is_none() && table.death_signal(3).is_none()
+    table.forget(405)
+    table.born(290, 405, false)
+    assert table.death_signal(405) == .Some(0) && !table.clear_tid.contains(405)
 }
 
 // The existing self-only policy never accepts a peer selector. Read
@@ -110,7 +138,7 @@ test "thread registration ABI checks gate only exact amd64 sizes and self" {
             data.put_u32_le(16, 10)
             assert evaluate(b, data)? == 0x50000
             data.put_u64_le(32, 0x100000000)
-            assert evaluate(b, data)? == ALLOW
+            assert evaluate(b, data)? == (TRACE_SCALAR | 13)
             data.put_u64_le(24, 0x100000000)
             assert evaluate(b, data)? == NOTIFY
             data.put_u32_le(16, 0)
@@ -144,7 +172,7 @@ test "signal probes and segment reads only emulate exact getter arguments" {
                 data.put_u64_le(24, input)
                 let expected = if input != 0 { NOTIFY } else if number == 0 || number > 64 { 0x50016 }
                     else if value == 0 { 0x50000 }
-                    else if number == 9 || number == 19 { TRACE_SCALAR | 13 } else { ALLOW }
+                    else { TRACE_SCALAR | 13 }
                 assert evaluate(filter, data)? == expected
             }
         }

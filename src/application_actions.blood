@@ -1,0 +1,115 @@
+namespace bvisor
+
+// Exec creates a private signal table with zero flags, restorer and
+// mask for every entry. Ignored dispositions survive, while handlers
+// revert to the default. A setter may point to memory writable by a
+// sibling. Mark that entire entry unknown before Linux can read it.
+@derive(Copy)
+struct DispositionTable {
+    users: u64 = 1
+    changed: u64 = 0
+    ignored: Option<u64> = .None
+}
+
+struct TaskActions {
+    owners: Map<i32, u64> = Map.new<i32, u64>()
+    tables: Map<u64, DispositionTable> = Map.new<u64, DispositionTable>()
+    serial: u64 = 0
+}
+
+fn TaskActions.leave(mut actions: TaskActions, tid: i32) {
+    let id = actions.owners.remove(tid) ?? { return }
+    let table = actions.tables.lookup(id) ?? { return }
+    if table.users <= 1 { let _ = actions.tables.remove(id); return }
+    table.users = table.users - 1
+    actions.tables.insert(id, table)
+}
+
+fn TaskActions.start(mut actions: TaskActions, tid: i32, state: DispositionTable) {
+    actions.leave(tid)
+    actions.serial = actions.serial + 1
+    actions.owners.insert(tid, actions.serial)
+    actions.tables.insert(actions.serial, DispositionTable { changed: state.changed, ignored: state.ignored })
+}
+
+// CLONE_SIGHAND is independent of CLONE_THREAD. The shared table can
+// outlive its original leader or be shared between two processes.
+fn TaskActions.born(mut actions: TaskActions, parent: i32, child: i32, shared: bool) {
+    actions.leave(child)
+    let id = actions.owners.lookup(parent) ?? { return }
+    let table = actions.tables.lookup(id) ?? { return }
+    if !shared { actions.start(child, table); return }
+    table.users = table.users + 1
+    actions.tables.insert(id, table)
+    actions.owners.insert(child, id)
+}
+
+fn TaskActions.change(mut actions: TaskActions, tid: i32, number: u32) {
+    if !user_signal(number) { return }
+    let id = actions.owners.lookup(tid) ?? { return }
+    let table = actions.tables.lookup(id) ?? { return }
+    let bit = action_bit(number)
+    if (table.changed & bit) != 0 { return }
+    table.changed = table.changed | bit
+    actions.tables.insert(id, table)
+}
+
+// Defer the status read until a task actually queries a disposition.
+// An untouched entry is stable even if another thread has a pending
+// setter: the dispatcher invalidates its bit before replying to that
+// notification. Any unexpected caught handler stays native.
+priv fn TaskActions.handler(mut actions: TaskActions, tid: i32, number: u32) -> Option<u64> needs { Linux } {
+    if number == 9 || number == 19 { return .Some(0) }
+    let id = actions.owners.lookup(tid) ?? { return .None }
+    let table = actions.tables.lookup(id) ?? { return .None }
+    let bit = action_bit(number)
+    if (table.changed & bit) != 0 { return .None }
+    if table.ignored.is_none() {
+        let status = guest_credential_status(tid.to_u32())
+        let ignored = descriptor_info(status, "SigIgn:") ?? { return .None }
+        let caught = descriptor_info(status, "SigCgt:") ?? { return .None }
+        let mask = image_number(ignored) ?? { return .None }
+        let handlers = image_number(caught) ?? { return .None }
+        table.changed = table.changed | handlers
+        table.ignored = .Some(mask)
+        actions.tables.insert(id, table)
+        if (table.changed & bit) != 0 { return .None }
+    }
+    let ignored = table.ignored ?? { return .None }
+    .Some(if (ignored & bit) != 0 { 1u64 } else { 0u64 })
+}
+
+priv fn application_disposition(mut actions: TaskActions, r: Request) -> bool
+    needs { Linux } fails { std.os.Errno } {
+    let number = (r.a & 0xffffffff).to_u32()
+    if r.b != 0 || r.d != 8 || number == 0 || number > 64 { fail std.os.Errno { code: 22 } }
+    if r.c == 0 { return true }
+    let handler = actions.handler(r.tid.to_i32(), number) ?? { return false }
+    let result = std.bytes.Bytes.zeroed(32)
+    result.put_u64_le(0, handler)
+    stopped_output(r.tid.to_i32(), r.c, result)?
+    true
+}
+
+test "dispositions copy on fork, share with CLONE_SIGHAND and separate on exec" {
+    provide { Linux } {
+        let actions = TaskActions {}
+        actions.start(14, DispositionTable { ignored: .Some(action_bit(10)) })
+        actions.born(14, 15, true)
+        actions.born(15, 16, false)
+        assert actions.handler(16, 10) == .Some(1)
+        actions.change(15, 10)
+        assert actions.handler(14, 10).is_none() && actions.handler(16, 10) == .Some(1)
+        actions.change(14, 19)
+        assert actions.handler(15, 19) == .Some(0)
+        actions.leave(14)
+        assert actions.handler(15, 10).is_none() && actions.handler(15, 64) == .Some(0)
+        actions.start(15, DispositionTable { ignored: .Some(0) })
+        assert actions.handler(15, 10) == .Some(0) && actions.handler(16, 10) == .Some(1)
+        actions.born(15, 14, true)
+        actions.change(14, 64)
+        assert actions.handler(15, 64).is_none() && actions.handler(16, 64) == .Some(0)
+        for tid in [14i32, 15, 16] { actions.leave(tid) }
+        assert actions.owners.is_empty() && actions.tables.is_empty()
+    }
+}

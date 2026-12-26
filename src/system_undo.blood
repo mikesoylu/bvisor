@@ -2,18 +2,18 @@ namespace bvisor
 
 // CLONE_SYSVSEM shares adjustments independently of thread groups and
 // IPC membership. Use a separate identity only with complete task
-// lifetime events. The checkpointable single-ID profile still uses a
-// process pidfd so the saved owner has a stable guest process ID.
+// lifetime events. Notify-only workloads use a process pidfd instead.
 const SHARE_UNDO: u32 = 0x40000
 
 fn trace_undo(k: Kernel) -> bool {
-    k.system_guest || (k.docker && k.launch is .Trace && !k.queues.shared)
+    k.system_guest || (k.launch is .Trace && !k.queues.shared)
 }
 
 struct UndoOwners {
     next: u64 = 1
     owners: Map<i32, u64> = Map.new<i32, u64>()
     users: Map<u64, u64> = Map.new<u64, u64>()
+    groups: Map<i32, u32> = Map.new<i32, u32>()
 }
 
 fn UndoOwners.of_task(mut d: UndoOwners, tid: i32) -> u64 {
@@ -27,6 +27,7 @@ fn UndoOwners.of_task(mut d: UndoOwners, tid: i32) -> u64 {
 
 fn UndoOwners.leave(mut d: UndoOwners, tid: i32) {
     let .Some(id) = d.owners.remove(tid) else { return }
+    let _ = d.groups.remove(tid)
     let count = d.users.remove(id) ?? 0
     if count > 1 { d.users.insert(id, count - 1) }
 }
@@ -37,12 +38,49 @@ fn UndoOwners.share(mut d: UndoOwners, parent: i32, tid: i32) {
     let count = d.users.lookup(id) ?? 0
     d.users.insert(id, count + 1)
     d.owners.insert(tid, id)
+    if d.groups.lookup(parent) is .Some(group) { d.groups.insert(tid, group) }
 }
 
 fn UndoOwners.exec(mut d: UndoOwners, old: i32, tid: i32) {
     if old == tid { return }
     d.leave(tid)
     if d.owners.remove(old) is .Some(id) { d.owners.insert(tid, id) }
+    if d.groups.remove(old) is .Some(group) { d.groups.insert(tid, group) }
+}
+
+// GETPID records the process that finally releases the list. Only
+// cross-process sharing needs extra process IDs. Ordinary pthread
+// creation requires no procfs lookup or extra group entry.
+fn shared_undo_birth(mut d: UndoOwners, parent: i32, child: i32, flags: u32) needs { Linux } fails { Error } {
+    d.share(parent, child)
+    if (flags & 0x10000) != 0 { return }
+    let caller = Request { fd: -1, id: 0, tid: parent.to_u32(), nr: 56, a: 0, b: 0, c: 0 }
+    if !d.groups.contains(parent) {
+        let group = queue_pid(caller)
+        ensure(group != 0, "missing semaphore parent PID")?
+        let token = d.owners.lookup(parent)
+        for tid in d.owners.keys_view() {
+            if d.owners.lookup(tid) == token { d.groups.insert(tid, group) }
+        }
+    }
+    caller.tid = child.to_u32()
+    let group = queue_pid(caller)
+    ensure(group != 0, "missing semaphore child PID")?
+    d.groups.insert(child, group)
+}
+
+fn leave_undo(mut domain: SemDomain, tid: i32) {
+    if domain.owners.groups.lookup(tid) is .Some(group) {
+        let id = domain.owners.owners.lookup(tid) ?? 0
+        if id != 0 && domain.owners.users.lookup(id) == .Some(1) {
+            for s in mut domain.sets {
+                for action in mut s.undo {
+                    if action.undo_id == id { action.guest = group }
+                }
+            }
+        }
+    }
+    domain.owners.leave(tid)
 }
 
 test "semaphore undo follows shared lists across exec, detach and task ID reuse" {
@@ -58,4 +96,20 @@ test "semaphore undo follows shared lists across exec, detach and task ID reuse"
     assert !d.users.contains(id)
     d.leave(7)
     assert d.users.is_empty() && d.owners.is_empty()
+}
+
+test "only exact private semaphore list detachment can reach the Blood stop" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(0, 272)
+    data.put_u32_le(4, 0xc000003e)
+    for backend in [TrapPlatform.Systrap, .Ptrace, .Notify] {
+        for shared in [false, true] {
+            let filter = workload_filter(FilterConfig { backend, shared_ipc: shared })
+            for op in [0x40000u64, 0x40200, 0x40400, 0x8040000, 0x100040000] {
+                data.put_u64_le(16, op)
+                let managed = backend.traced() && !shared && op == 0x40000
+                assert evaluate(filter, data)? == (if managed { TRACE_SCALAR | 272 } else { EPERM })
+            }
+        }
+    }
 }

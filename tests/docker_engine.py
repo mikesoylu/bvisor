@@ -359,6 +359,11 @@ CHECKS = r"""
             exec /bin/busybox sleep 120
         ')
     test "$(docker exec "$snapshot" /bin/busybox cat /session)" = scratch
+    # This VM has one running sandbox and no AppArmor transition.
+    # A lookup should have started the identity-bound child as well
+    # as the launcher. Permission checks alone would pass on fallback.
+    file_workers=$(/bin/busybox grep -l '^rb-files$' /proc/[0-9]*/comm 2>/dev/null | /bin/busybox wc -l)
+    test "$file_workers" -ge 2 || { echo "missing Docker filesystem worker"; exit 1; }
     test "$(cat /tmp/retained/note)" = durable
     docker exec "$snapshot" /bin/busybox grep -qx '# guest-only' /etc/hosts
     docker exec "$snapshot" /bin/busybox grep -qx '# guest-only' /etc/resolv.conf

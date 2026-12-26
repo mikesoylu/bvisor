@@ -4641,7 +4641,8 @@ os.write(1,b'self datagrams\n')
                          "self datagrams\n")
 
     def test_checkpoint_unbound_udp_shutdown(self):
-        self.assertIn("48\tshutdown\tconditional", self.call("--network=none", "help", "syscalls"))
+        self.assertIn("48\tshutdown\tsupervisor", self.call("--network=none", "help", "syscalls"))
+        self.assertIn("48\tshutdown\tconditional", self.call("--network=none", "--iouring", "help", "syscalls"))
         self.assertIn("48\tshutdown\tLinux", self.call("--network=host", "help", "syscalls"))
         self.cmd.extend(["--ignore-cgroups", "--iouring"])
         helpers = Path(shim_cases.__file__).with_name("uring.py").read_text().split("def layouts(")[0]
@@ -13249,6 +13250,66 @@ os.write(1, b"per-process undo restored\n")
             self.call("statefile", image, code=1)
             self.call("restore", "-b", self.bundle, "--image-path", target, "invalid", code=1)
 
+    def test_checkpoint_shared_semaphore_undo(self):
+        if not TRACED:
+            self.skipTest("requires a traced platform")
+        self.checkpoint_guest(r"""
+import ctypes as c, struct
+lib = c.CDLL(None, use_errno=True)
+sem = lib.semget(0, 2, 0o600)
+assert sem >= 0
+def add(index, value):
+    op = struct.pack("=HhH", index, value, 4096)
+    assert lib.semop(sem, op, 1) == 0, c.get_errno()
+def check(a, b):
+    assert [lib.semctl(sem, i, 12) for i in range(2)] == [a, b]
+child = os.fork()
+if not child:
+    add(0, 1)
+    # Preserve the pthread TID slot just as libc fork does. Add
+    # CLONE_SYSVSEM to CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID.
+    slot = c.c_void_p()
+    assert lib.prctl(40, c.byref(slot), 0, 0, 0) == 0 and slot.value
+    peer = lib.syscall(56, 0x01240000 | 17, 0, 0, slot, 0)
+    assert peer >= 0, c.get_errno()
+    if not peer:
+        add(0, 2)
+        barrier()
+        check(3, 0)
+        add(0, 3)
+        add(1, 4)
+        os._exit(0)
+    assert os.waitpid(peer, 0) == (peer, 0)
+    check(6, 4)
+    assert lib.unshare(0x40000) == 0
+    check(0, 0)
+    assert [lib.semctl(sem, i, 11) for i in range(2)] == [os.getpid()] * 2
+    add(0, 5)
+    check(5, 0)
+    os._exit(0)
+assert os.waitpid(child, 0) == (child, 0)
+check(0, 0)
+os.write(1, b"shared undo restored\n")
+""")
+        self.await_syscall("source", "61")
+        target = self.dir / "shared-semaphores"
+        self.call("checkpoint", "--image-path", target, "source")
+        self.call("delete", "-f", "source")
+        image = target / "state.img"
+        self.assertEqual(self.call("statefile", "--get=semaphore_adjustments", image), "1\n")
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target, "back",
+                                   stdin="r"), "shared undo restored\n")
+        raw = image.read_bytes()
+        self.assertEqual(raw[:4], b"R174")
+        end = 16 + int.from_bytes(raw[8:16], "little")
+        saved = json.loads(raw[16:end])
+        self.assertEqual(saved["kernel"]["undo_members"], [1, 2, 2])
+        for malformed in ([], [1, 2], [1, 3, 2], [1, 2, 3], [1, 1, 2], [1, 2, 0]):
+            saved["kernel"]["undo_members"] = malformed
+            body = json.dumps(saved, separators=(",", ":")).encode()
+            image.write_bytes(raw[:8] + len(body).to_bytes(8, "little") + body + raw[end:])
+            self.call("statefile", image, code=1)
+
     def test_checkpoint_semaphore_legacy(self):
         self.checkpoint_guest(r"""
 import ctypes as c, struct
@@ -20346,6 +20407,24 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
                 else:
                     self.assertEqual(hits, 0)
 
+    def test_file_metadata(self):
+        program = Path(__file__).with_name("file_metadata.py").read_text()
+        source = self.dir / "ro"
+        source.mkdir()
+        (source / "input").write_bytes(b"original")
+        original = (source / "input").stat()
+        for n, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"final{n}"
+                out = self.call(*flags, "--final-metrics-log", final, "do",
+                                "-v", f"{source}:/ro:ro", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "file metadata passed\n")
+                self.assertEqual(original.st_ctime_ns, (source / "input").stat().st_ctime_ns)
+                if not PROXY:
+                    changes = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                                   if row.startswith("bvisor_vfs_changes_total"))
+                    self.assertGreaterEqual(changes, 20)
+
     def test_file_changes(self):
         program = Path(__file__).with_name("file_changes.py").read_text()
         for n, flags in enumerate(([], ["--fuse=false"])):
@@ -22951,6 +23030,16 @@ print(os.getpid())
     def test_udp_relay(self):
         udp_relay.exercise(self)
 
+    def test_tcp_loopback(self):
+        program = Path(__file__).with_name("tcp_loopback.py").read_text()
+        for flags in ([], ["--fuse=false"], ["--fuse=compat"]):
+            self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
+                             "TCP loopback passed\n")
+        config = self.configure("python3", "-ISB", "-")
+        config["process"]["rlimits"] = [{"type": "RLIMIT_NOFILE", "soft": 128, "hard": 128}]
+        self.save(config)
+        self.assertEqual(self.call("run", "-b", self.bundle, "low", stdin=program), "TCP loopback passed\n")
+
     def test_udp_loopback(self):
         program = Path(__file__).with_name("udp_loopback.py").read_text()
         for flags in ([], ["--fuse=false"], ["--fuse=compat"]):
@@ -23153,12 +23242,12 @@ pause()
                     self.assertEqual(middle, (before[0] + 64 * (int(TRACED) + int(tracked)), before[1]))
                     resume()
                     calls, sockets = counters()
-                    # Private networking mediates UDP opens and closes.
-                    # The host network mediates all 32 opens. The file
-                    # table also sees closes of ordinary low descriptors.
-                    extra = (32 if network == "host" else 16) if tracked else 0
+                    # Both networks mediate TCP and UDP opens. Loopback
+                    # uses virtual slots. The host table also observes
+                    # ordinary low closes on tracked platforms.
+                    extra = 32 if tracked or network == "none" else 0
                     self.assertEqual(calls, middle[0] + 32 + extra)
-                    self.assertEqual(sockets, before[1] + (32 if network == "host" else 16))
+                    self.assertEqual(sockets, before[1] + 32)
                     resume()
                     self.assertEqual(counters(), (calls + 1, sockets))
                     resume()
@@ -26935,7 +27024,7 @@ os.write(1, b"marker\n")
 
     def test_filtered_strace(self):
         self.configure("sleep", "30")
-        self.call("--strace", "--strace-syscalls=clock_gettime", "run", "-b", self.bundle, "invalid", code=1)
+        self.call("--strace", "--strace-syscalls=clock_nanosleep", "run", "-b", self.bundle, "invalid", code=1)
         log = self.dir / "calls"
         with log.open("w") as out:
             subprocess.run(self.cmd + ["--strace", "--strace-syscalls=socket", "run", "-d",

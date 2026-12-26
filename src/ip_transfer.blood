@@ -1,0 +1,80 @@
+namespace bvisor
+
+// sendfile and splice bypass read/write filters. Check both operands
+// when a virtual byte queue or readiness marker could occupy the slot.
+// Preserve the original splice flag mask, including in compat mode.
+fn ip_transfer_filter(mut b: std.bytes.Bytes, compat: bool) {
+    for nr in [40u32, 275] {
+        let block = std.bytes.Bytes.new()
+        if nr == 275 {
+            insn(mut block, 0x20, 0, 0, 56)
+            insn(mut block, 0x45, 0, 1, 0xfffffff8)
+            ret(mut block, EPERM)
+        }
+        if compat { ret(mut block, NOTIFY) }
+        else {
+            for offset in [16u32, if nr == 40 { 24u32 } else { 32u32 }] {
+                insn(mut block, 0x20, 0, 0, offset)
+                insn(mut block, 0x35, 0, 2, FUSE_FIRST)
+                insn(mut block, 0x35, 1, 0, FUSE_END)
+                ret(mut block, NOTIFY)
+            }
+            insn(mut block, 0x20, 0, 0, 0)
+        }
+        guarded(mut b, nr, block)
+    }
+}
+
+priv fn transfer_operand(d: UdpDomain, r: Request, channel: i32, slot: u64, sending: bool)
+    needs { Linux } fails { std.os.Errno } {
+    if !d.compat && !virtual_slot((slot & 0xffffffff).to_u32()) { return }
+    let source = r
+    source.a = slot
+    let fd = source.held_file()?
+    let tcp = false
+    defer { if tcp { release_tcp(channel, fd) } else { close(fd) } }
+    let cookie = route_cookie(fd) ?? { return }
+    if d.by_cookie.contains(cookie) { fail std.os.Errno { code: 95 } }
+    let index = d.tcp.by_cookie.lookup(cookie) ?? {
+        tcp = (socket_scalar(fd, 38) ?? 0) == 6
+        return
+    }
+    if !d.tcp.sockets[index].ip.connected {
+        fail std.os.Errno { code: if sending { 32 } else { 107 } }
+    }
+}
+
+fn ip_transfer(d: UdpDomain, r: Request, channel: i32) needs { Linux } {
+    if d.endpoints.is_empty() && d.tcp.sockets.is_empty() { r.direct(); return }
+    let input = if r.nr == 40 { r.b } else { r.a }
+    let output = if r.nr == 40 { r.a } else { r.c }
+    try {
+        transfer_operand(d, r, channel, output, true)?
+        transfer_operand(d, r, channel, input, false)?
+        r.direct()
+    } catch { std.os.Errno { code } => r.respond(0, code.to_u32()) }
+}
+
+test "virtual socket transfers cannot bypass the splice flag mask" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for compat in [false, true] {
+        let b = workload_filter(FilterConfig { virtual_udp: true, virtual_tcp: true, udp_compat: compat })
+        for nr in [40u32, 275] {
+            data.put_u32_le(0, nr)
+            let second = if nr == 40 { 24u64 } else { 32u64 }
+            for first in [2u32, FUSE_FIRST, FUSE_END] {
+                data.put_u32_le(16, first)
+                for other in [1u32, FUSE_FIRST, FUSE_END] {
+                    data.put_u32_le(second, other)
+                    let observe = compat || virtual_slot(first) || virtual_slot(other)
+                    for flags in [0u32, 1, 7, 8, 0xffffffff] {
+                        data.put_u32_le(56, flags)
+                        let expected = if nr == 275 && flags > 7 { EPERM } else if observe { NOTIFY } else { ALLOW }
+                        assert evaluate(b, data)? == expected
+                    }
+                }
+            }
+        }
+    }
+}

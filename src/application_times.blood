@@ -1,5 +1,78 @@
 namespace bvisor
 
+// Positive clocks, including the two fixed self clocks, have no
+// caller-supplied task selector. A negative ID ending in 3 designates
+// a descriptor. All other negative IDs encode a process or thread.
+priv fn task_clock_filter(mut b: std.bytes.Bytes, nr: u32) {
+    let block = std.bytes.Bytes.new()
+    insn(mut block, 0x20, 0, 0, 16)
+    insn(mut block, 0x45, 1, 0, 0x80000000)
+    ret(mut block, ALLOW)
+    insn(mut block, 0x54, 0, 0, 7)
+    rule(mut block, 3, ALLOW)
+    rule(mut block, 7, 0x50016)
+    ret(mut block, TRACE_SCALAR | nr)
+    guarded(mut b, nr, block)
+}
+
+// Process clocks name group leaders. Linux permits the caller's own
+// TID for clock_gettime, but not clock_getres. Per-thread clocks are
+// confined to the same thread group. Resolve every other nonzero ID
+// inside the stopped task's PID namespace before continuing a peer
+// read under the caller's credentials.
+priv fn task_clock(table: TaskIdentities, r: Request) -> bool needs { Linux } fails { std.os.Errno } {
+    let raw = (r.a & 0xffffffff).to_u32()
+    if (raw & 0x80000000) == 0 || (raw & 3) == 3 { fail std.os.Errno { code: 22 } }
+    let resolution = r.nr == 229
+    let thread = (raw & 4) != 0
+    let local = (~raw) >> 3
+    let tid = r.tid.to_i32()
+    let ids = table.members.lookup(tid) ?? task_numbers(tid)?
+    if local != 0 && local != ids.pid && (local != ids.tid || (!thread && resolution)) {
+        let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0)?
+        defer close(ns)
+        let host = task_target(ns, local) ?? { fail std.os.Errno { code: 22 } }
+        let group = Linux.ioctl_arg(ns, 0x8004b709, host) ?? 0
+        if group <= 0 || group.to_u32() != (if thread { ids.pid } else { local }) {
+            fail std.os.Errno { code: 22 }
+        }
+        if !thread { return false }
+    }
+    if thread && !resolution { return false }
+    // Resolution depends only on the CPU counter. For a time reading
+    // construct the clock from the caller's known host group, never
+    // by treating a guest ID as a host PID.
+    if resolution && r.b == 0 { return true }
+    let owner = if resolution { 0i32 } else if ids.pid == ids.tid { tid } else { request_group(r) }
+    if !resolution && (owner <= 0 || owner > 0xfffffff) { fail std.os.Errno { code: 22 } }
+    let clock = -8i64 - owner.to_i64() * 8 + (raw & 7).to_i64()
+    let stamp: [u64; 2] = [0, 0]
+    let _ = Linux.realtime(if resolution { 229 } else { 228 }, clock, mut stamp)?
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(stamp[0])
+    out.push_u64_le(stamp[1])
+    stopped_output(tid, r.b, out)?
+    true
+}
+
+test "dynamic CPU clocks check the target and leave static and file clocks direct" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    let policy = workload_filter(FilterConfig { backend: .Systrap })
+    for nr in [228u32, 229] {
+        data.put_u32_le(0, nr)
+        for clock in [0u32, 1, 2, 3, 6, 7, 11, 0x7fffffff, 0xfffffffb, 0xfffffaf3] {
+            data.put_u32_le(16, clock)
+            assert evaluate(policy, data)? == ALLOW
+        }
+        for kind in 0..8 {
+            data.put_u32_le(16, 0xfffffff0 | kind.to_u32())
+            let expected = if kind == 3 { ALLOW } else if kind == 7 { 0x50016 } else { TRACE_SCALAR | nr }
+            assert evaluate(policy, data)? == expected
+        }
+    }
+}
+
 // Fields 14..17 are already in amd64 clock ticks. Reading the group
 // leader's stat includes all workers and all children actually reaped
 // by this group. Never return a partial record or any host task IDs.

@@ -189,6 +189,27 @@ current = os.times()
 assert current.children_user + current.children_system > start.children_user + start.children_system
 assert current.user + current.system > start.user + start.system
 
+# Negative CPU clocks encode a guest PID or TID. Process clocks are
+# visible to other processes, thread clocks only within one group.
+def cpu_id(target, counter):
+    return (~target << 3) | counter
+
+def cpu_value(target, counter, nr=228):
+    value = iov(0, 0)
+    assert lib.syscall(nr, cpu_id(target, counter), value) == 0
+    assert value[1] < 10**9
+    return value[0] * 10**9 + value[1]
+
+for counter in (0, 1, 2, 4, 5, 6):
+    assert cpu_value(0, counter) <= cpu_value(1, counter)
+    assert cpu_value(1, counter, 229) == cpu_value(0, counter, 229) > 0
+    assert lib.syscall(229, cpu_id(1, counter), 0) == 0
+    error(errno.EFAULT, 228, cpu_id(1, counter), 0)
+    for nr in (228, 229):
+        error(errno.EINVAL, nr, cpu_id(0xffffff, counter), 0)
+for nr in (228, 229):
+    error(errno.EINVAL, nr, cpu_id(1, 7), 0)
+
 # Ordinary scheduling has only priority zero. FIFO and RR expose
 # their priority bounds without granting real-time permissions.
 for policy in (os.SCHED_OTHER, os.SCHED_BATCH, os.SCHED_IDLE, 6, 7):
@@ -203,6 +224,17 @@ for pid in (0, 1):
     assert os.sched_getparam(pid).sched_priority == 0
     assert os.sched_getscheduler(pid) == os.sched_getscheduler(0)
     assert os.getpriority(os.PRIO_PROCESS, pid) == os.getpriority(os.PRIO_PROCESS, 0)
+    for size in (48, 49, 55, 56, 64, 4096):
+        attr = (c.c_ubyte * 72)(*([255] * 72))
+        assert lib.syscall(315, pid, attr, size, 0) == 0
+        count = int.from_bytes(bytes(attr[:4]), 'little')
+        assert count == min(size, 56)
+        assert bytes(attr[count:]) == b'\xff' * (72 - count)
+        assert int.from_bytes(bytes(attr[4:8]), 'little') == os.sched_getscheduler(pid)
+    error(errno.EFAULT, 315, pid, 1, 56, 0)
+    error(errno.EINVAL, 315, pid, attr, 47, 0)
+    error(errno.EINVAL, 315, pid, attr, 4097, 0)
+    error(errno.EINVAL, 315, pid, attr, 56, 1)
 error(errno.EINVAL, 143, 1, 0)
 error(errno.EINVAL, 143, -1, 1)
 error(errno.EFAULT, 143, 0, 1)
@@ -301,6 +333,39 @@ for signo in (s.SIGKILL, s.SIGSTOP):
     assert list(old) == [0] * 4
     error(errno.EINVAL, 13, signo, old, 0, 8)
     error(errno.EFAULT, 13, signo, 0, 1, 8)
+
+# A worker and its leader share dispositions. A fork copies that
+# table. An exec preserves SIG_IGN but clears flags and mask.
+def action(new=0):
+    old = iov(9, 9, 9, 9)
+    assert lib.syscall(13, s.SIGWINCH, new, old, 8) == 0
+    return tuple(old)
+
+initial = action()
+assert action() == initial
+changed = (1, 0x10000000, 0, 1 << (s.SIGUSR1 - 1))
+seen = []
+t = threading.Thread(target=lambda: seen.append(action(iov(*changed))))
+t.start()
+t.join()
+assert seen == [initial] and action() == changed
+child = os.fork()
+if not child:
+    assert action(iov(*initial)) == changed
+    assert action() == initial
+    os._exit(0)
+assert os.waitpid(child, 0) == (child, 0)
+assert action() == changed
+child = os.fork()
+if not child:
+    os.execl(sys.executable, sys.executable, "-ISB", "-c", '''
+import ctypes as c, signal as s
+old = (c.c_ulong * 4)(9, 9, 9, 9)
+assert c.CDLL(None).syscall(13, s.SIGWINCH, 0, old, 8) == 0
+assert list(old) == [1, 0, 0, 0], list(old)
+''')
+assert os.waitpid(child, 0) == (child, 0)
+assert action(iov(*initial)) == changed
 
 # A mask change commits before oldset is written. The input may alias
 # the output, while SIGKILL and SIGSTOP always remain unblocked.
@@ -411,6 +476,9 @@ assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_NONBLOCK
 assert f"Pid:\t{child}\n" in open(f"/proc/self/fdinfo/{fd}").read()
 assert os.read(r, 1) == b"s"
 assert os.getpgid(child) == os.getsid(child) == child
+assert cpu_value(child, 2) >= 0
+for nr in (228, 229):
+    error(errno.EINVAL, nr, cpu_id(child, 6), iov(0, 0))
 error(errno.EPERM, 109, child, child)
 record = (c.c_int * 32)(signo)
 error(errno.EFAULT, 129, child, signo, 1)
@@ -455,6 +523,7 @@ assert os.waitpid(child, 0) == (child, 0)
 assert select.select([fd], [], [], 1)[0] == [fd]
 error(errno.ESRCH, 424, fd, 0, 0, 0)
 error(errno.ESRCH, 434, child, 0)
+error(errno.EINVAL, 228, cpu_id(child, 2), iov(0, 0))
 os.close(fd)
 os.close(r)
 
@@ -487,6 +556,10 @@ def waiter():
     tid = threading.get_native_id()
     assert os.getpid() == 1 and os.getppid() == 0 and tid != 1
     assert lib.syscall(186) == tid
+    assert os.getpgid(tid) == os.getpgid(1) == os.getpgrp()
+    assert os.getsid(tid) == os.getsid(1) == os.getsid(0)
+    assert cpu_value(tid, 2) > 0
+    error(errno.EINVAL, 229, cpu_id(tid, 2), iov(0, 0))
     worker_head, worker_clear = registrations()
     assert head != worker_head and clear != worker_clear
     ready.set()
@@ -498,6 +571,8 @@ worker = threading.Thread(target=waiter)
 worker.start()
 assert ready.wait(2)
 tid = worker.native_id
+assert cpu_value(tid, 6) > 0
+error(errno.EINVAL, 228, cpu_id(tid, 2), iov(0, 0))
 error(errno.EINVAL, 109, tid, 0)
 error(errno.ESRCH, 234, tid, tid, 0)
 fd = os.pidfd_open(tid, 128)
@@ -524,6 +599,57 @@ assert os.waitpid(first, 0) == (first, 0)
 os.write(w, b"r")
 os.close(w)
 assert os.wait()[1] == 0
+
+# A worker replacing its leader by exec retains the worker's own
+# parent-death signal. The subreaper flag still belongs to the group.
+# Check the delivered signal after adoption as well as the getters.
+after_exec = r'''
+import ctypes as c, os, signal as s, sys
+lib = c.CDLL(None, use_errno=True)
+def control(option):
+    value = c.c_int(-1)
+    assert lib.prctl(option, c.byref(value), 0, 0, 0) == 0
+    return value.value
+ready, release, expected = map(int, sys.argv[1:])
+assert control(2) == expected and control(37) == 1
+assert os.getppid() > 1
+os.write(ready, b"r")
+assert os.read(release, 1) == b"x" and os.getppid() == 1
+event = s.sigtimedwait({s.SIGUSR1, s.SIGUSR2}, 0)
+assert (event.si_signo if event else 0) == expected, event
+'''
+for selected in (0, s.SIGUSR2):
+    ready, announce = os.pipe()
+    release, resume = os.pipe()
+    parent = os.fork()
+    if not parent:
+        os.close(resume)
+        if not os.fork():
+            os.close(ready)
+            os.set_inheritable(announce, True)
+            os.set_inheritable(release, True)
+            s.pthread_sigmask(s.SIG_BLOCK, {s.SIGUSR1, s.SIGUSR2})
+            assert lib.prctl(1, s.SIGUSR1, 0, 0, 0) == 0
+            assert lib.prctl(36, 1, 0, 0, 0) == 0
+            def launch():
+                assert control(2) == 0
+                if selected:
+                    assert lib.prctl(1, selected, 0, 0, 0) == 0
+                os.execl(sys.executable, sys.executable, "-ISB", "-c", after_exec,
+                         str(announce), str(release), str(int(selected)))
+            worker = threading.Thread(target=launch)
+            worker.start()
+            worker.join()
+            os._exit(1)
+        os.close(announce)
+        os._exit(0 if os.read(ready, 1) == b"r" else 1)
+    os.close(announce)
+    os.close(ready)
+    os.close(release)
+    assert os.waitpid(parent, 0) == (parent, 0)
+    os.write(resume, b"x")
+    os.close(resume)
+    assert os.wait()[1] == 0
 
 # An exec from a nonleader replaces the leader and retires the old TID.
 def replace():

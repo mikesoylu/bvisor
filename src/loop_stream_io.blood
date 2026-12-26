@@ -1,0 +1,103 @@
+namespace bvisor
+
+// No Unix address or ancillary record can pass through a TCP endpoint.
+// Gather a single bounded record for each sendmsg, with the peer pinned
+// by its open description. Ordinary byte I/O uses the connected queue.
+priv fn local_send(fd: i32, r: Request) -> u64 needs { Linux } fails { std.os.Errno } {
+    let io = udp_io(r, r.flags6.to_u64())?
+    if io.control_size != 0 { fail std.os.Errno { code: 1 } }
+    if (io.flags & 0xffff3fbe) != 0 { fail std.os.Errno { code: 95 } }
+    let packet = std.bytes.Bytes.new()
+    for part in io.buffers {
+        if part.size == 0 { continue }
+        let size = std.num.min(part.size, AIO_TRANSFER - packet.len())
+        packet.push_bytes(r.input(part.address, size)?)
+        if packet.len() == AIO_TRANSFER { break }
+    }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    Linux.send(fd, packet, 0x4040 | (io.flags & 1).to_i32())?.to_u64()
+}
+
+priv fn send_tcp_many(mut d: UdpDomain, index: u64, fd: i32, r: Request) -> u64 needs { Linux } fails { std.os.Errno } {
+    let limit = mmsg_limit(r)?
+    let pins = SubmissionPins {}
+    defer release_pins(pins)
+    for i in 0..limit {
+        try {
+            let entry = mmsg_entry(r, i)?
+            let n = local_send(fd, entry)?
+            d.stream_sent(index, n)
+            route_length(mut pins, entry, n)?
+        } catch {
+            std.os.Errno { code } => {
+                if i == 0 { fail std.os.Errno { code } }
+                return i
+            },
+        }
+    }
+    limit
+}
+
+fn stream_request(mut d: UdpDomain, index: u64, r: Request, fd: i32, restricted: bool)
+    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let n = 0u64
+    match r.nr {
+        42 | 49 => d.stream_address(index, fd, r)?,
+        50 => d.stream_listen(index, r.b)?,
+        43 | 288 => { d.accept_stream(index, fd, r)?; return },
+        51 | 52 => d.tcp.sockets[index].ip.name(r)?,
+        54 | 55 => {
+            if restricted && !udp_option_call(r) && !stream_option_call(r) && !(r.nr == 55 &&
+                (r.b & 0xffffffff) == 1 && endpoint_keys().contains((r.c & 0xffffffff).to_u32())) {
+                fail std.os.Errno { code: 1 }
+            }
+            d.tcp.sockets[index].control(fd, r)?
+        },
+        48 => {
+            let how = r.b & 0xffffffff
+            if how > 2 { fail std.os.Errno { code: 22 } }
+            if !d.tcp.sockets[index].ip.connected { fail std.os.Errno { code: 107 } }
+            let mask = if how == 0 { 1u32 } else if how == 1 { 2u32 } else { 3u32 }
+            d.tcp.sockets[index].ip.closed = d.tcp.sockets[index].ip.closed | mask
+            r.direct()
+            return
+        },
+        _ => {
+            if !d.tcp.sockets[index].ip.connected {
+                if r.nr == 1 || r.nr == 20 || r.nr == 44 || r.nr == 46 || r.nr == 307 {
+                    fail std.os.Errno { code: 32 }
+                }
+                fail std.os.Errno { code: if r.nr == 16 { 22 } else { 107 } }
+            }
+            if r.nr == 1 || r.nr == 20 || r.nr == 46 || r.nr == 44 {
+                // Preserve blocking semantics and SIGPIPE in the caller.
+                // Mutable message headers never enter the resume path.
+                let direct = r.nr == 1 || r.nr == 20 || (r.nr == 44 && r.e == 0)
+                // Large single-buffer transfers use the connected
+                // byte queue directly. Never exceed the per-copy bound
+                // for vectored writes or mutable message headers.
+                if direct && r.nr != 20 && r.c > AIO_TRANSFER { r.direct(); return }
+                n = try { local_send(fd, r)? } catch {
+                    std.os.Errno { code: 11 } | std.os.Errno { code: 32 } if direct => { r.direct(); return },
+                    _ => ?,
+                }
+                d.stream_sent(index, n)
+            } else if r.nr == 307 { n = send_tcp_many(mut d, index, fd, r)? }
+            else { r.direct(); return }
+        },
+    }
+    r.respond(n, 0)
+}
+
+fn UdpDomain.stream_sent(mut d: UdpDomain, index: u64, n: u64) {
+    if n == 0 { return }
+    d.tcp.sockets[index].sent = d.tcp.sockets[index].sent + n
+    let other = d.tcp.sockets[index].peer_cookie
+    if d.tcp.by_cookie.lookup(other) is .Some(i) {
+        d.tcp.sockets[i].received = d.tcp.sockets[i].received + n
+    }
+    d.tcp.packets = d.tcp.packets + 1
+    d.packets = d.packets + 1
+    d.bytes = d.bytes + n + (if d.tcp.sockets[index].ip.family == 2 { 40 } else { 60 })
+}

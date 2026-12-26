@@ -1,0 +1,132 @@
+namespace bvisor
+
+// A metadata mutation reaches the worker as one pinned file and a
+// fixed-size request. Neither the original name nor a guest pointer is
+// available there. Even a concurrent rename cannot retarget the update.
+const CHANGE_NOW: u64 = 1073741823
+const CHANGE_OMIT: u64 = 1073741822
+
+priv fn change_timestamps(nr: u32, source: [u8]) -> [u64; 4] fails { std.os.Errno } {
+    let out: [u64; 4] = [0, CHANGE_NOW, 0, CHANGE_NOW]
+    if source.is_empty() { return out }
+    let simple = nr == 132
+    let ns = nr == 280
+    if source.len() != (if simple { 16u64 } else { 32u64 }) { fail std.os.Errno { code: 22 } }
+    for i in 0..2 {
+        let at = if simple { i * 8 } else { i * 16 }
+        let part = if simple { 0u64 } else { std.bytes.load_u64_le(source, at + 8) }
+        if ns && (part == CHANGE_NOW || part == CHANGE_OMIT) {
+            out[2 * i + 1] = part
+            continue
+        }
+        if part >= (if ns { 1000000000u64 } else { 1000000u64 }) { fail std.os.Errno { code: 22 } }
+        out[2 * i] = std.bytes.load_u64_le(source, at)
+        out[2 * i + 1] = if ns { part } else { part * 1000 }
+    }
+    out
+}
+
+priv fn metadata_change(r: Request) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    let packet = std.bytes.Bytes.new()
+    let legacy = r.nr < 258
+    match r.nr {
+        90 | 91 | 268 | 452 => {
+            packet.push_u32_le(452)
+            packet.push_u32_le(((if legacy { r.b } else { r.c }) & 4095).to_u32())
+        },
+        92 | 93 | 94 | 260 => {
+            packet.push_u32_le(260)
+            packet.push_u32_le(((if legacy { r.b } else { r.c }) & 0xffffffff).to_u32())
+            packet.push_u32_le(((if legacy { r.c } else { r.d }) & 0xffffffff).to_u32())
+        },
+        132 | 235 | 261 | 280 => {
+            let ptr = if legacy { r.b } else { r.c }
+            let raw = if ptr == 0 { std.bytes.Bytes.new() }
+                else { r.input(ptr, if r.nr == 132 { 16u64 } else { 32u64 })? }
+            let ts = change_timestamps(r.nr, raw)?
+            if ts[1] == CHANGE_OMIT && ts[3] == CHANGE_OMIT { return packet }
+            packet.push_u32_le(280)
+            for word in ts { packet.push_u64_le(word) }
+        },
+        _ => fail std.os.Errno { code: 22 },
+    }
+    packet
+}
+
+priv fn ordinary_target(pin: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    let kind = stat_words(pin)?[3] & 0xf000
+    (kind == 0x4000 || kind == 0x8000 || kind == 0xa000 || kind == 0x1000) &&
+        !kernel_filesystem(fs_type(pin)?)
+}
+
+fn application_attributes(mut v: ApplicationVfs, r: Request, tasks: Vec<Task>)
+    needs { Linux } fails { std.os.Errno } {
+    let packet = metadata_change(r)?
+    // Linux ignores both the name and the descriptor for two UTIME_OMITs.
+    if packet.is_empty() { r.respond(0, 0); return }
+    let flags = match r.nr {
+        94 => 256u64,
+        260 => r.e & 0xffffffff,
+        280 | 452 => r.d & 0xffffffff,
+        _ => 0u64,
+    }
+    if (flags & 0x1100) != flags { fail std.os.Errno { code: 22 } }
+    let handle = FileBorrow { fd: -1 }
+    defer handle.release()
+    if r.nr == 91 || r.nr == 93 || ((r.nr == 280 || r.nr == 261) && r.b == 0) {
+        if flags != 0 { fail std.os.Errno { code: 22 } }
+        if !v.file_actor(r)? { r.direct(); return }
+        handle = v.tables.borrow(tasks, r)?
+        if (Linux.fcntl(handle.fd, 3, 0)? & O_PATH) != 0 { fail std.os.Errno { code: 9 } }
+    } else {
+        let legacy = r.nr < 258
+        let slot = if legacy { CHANGE_CWD } else { r.a & 0xffffffff }
+        let name = r.string_bytes(if legacy { r.a } else { r.b }, 4096)?
+        if name.is_empty() && (flags & 0x1000) == 0 { fail std.os.Errno { code: 2 } }
+        let pin = v.pin(r, name, slot, (flags & 256) != 0, 0)?
+        if pin < 0 { r.direct(); return }
+        handle = FileBorrow { fd: pin, temporary: true }
+    }
+    if !ordinary_target(handle.fd)? { r.direct(); return }
+    if !r.valid() { return }
+    let _ = application_exchange(v.worker, packet, [handle.fd])?
+    v.changes = v.changes + 1
+    r.respond(0, 0)
+}
+
+fn change_attributes(data: [u8], pins: Vec<i32>) needs { Linux } fails { std.os.Errno } {
+    if pins.len() != 1 || pins[0] != 2 || data.len() < 8 { fail std.os.Errno { code: 22 } }
+    if !ordinary_target(2)? { fail std.os.Errno { code: 13 } }
+    let value = std.bytes.load_u32_le(data, 4)
+    match std.bytes.load_u32_le(data, 0) {
+        452 if data.len() == 8 && value <= 4095 => {
+            let _ = Linux.mode_target(452, 2, c"", value.to_i64(), 0x1000)?
+        },
+        260 if data.len() == 12 => {
+            let gid = std.bytes.load_u32_le(data, 8)
+            let _ = Linux.owner_target(260, 2, c"", value.to_i64(), gid.to_i64(), 0x1000)?
+        },
+        280 if data.len() == 36 => {
+            let times = change_timestamps(280, data[4..36])?
+            let _ = Linux.stamp(280, 2, c"", times, 0x1000)?
+        },
+        _ => fail std.os.Errno { code: 22 },
+    }
+}
+
+test "timestamp decoding preserves signed seconds, UTIME_OMIT and UTIME_NOW" {
+    let original = std.bytes.Bytes.zeroed(32)
+    original.put_u64_le(0, 0xffffffffffffffff)
+    original.put_u64_le(8, 999999)
+    original.put_u64_le(16, 42)
+    let ts = change_timestamps(261, original)?
+    assert ts[0] == 0xffffffffffffffff && ts[1] == 999999000 && ts[2] == 42
+    original.put_u64_le(8, 1000000)
+    assert (try change_timestamps(235, original)).is_err()
+    original.put_u64_le(8, CHANGE_OMIT)
+    original.put_u64_le(24, CHANGE_NOW)
+    let special = change_timestamps(280, original)?
+    assert special[0] == 0 && special[1] == CHANGE_OMIT && special[2] == 0 && special[3] == CHANGE_NOW
+    assert (try change_timestamps(132, original)).is_err()
+    assert (try change_timestamps(280, original.view_range(0, 16))).is_err()
+}

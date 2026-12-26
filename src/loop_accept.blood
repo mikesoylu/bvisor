@@ -1,0 +1,139 @@
+namespace bvisor
+
+priv fn accept_flags(r: Request) -> u32 fails { std.os.Errno } {
+    let flags = if r.nr == 288 { (r.d & 0xffffffff).to_u32() } else { 0u32 }
+    if (flags & 0x80800) != flags { fail std.os.Errno { code: 22 } }
+    flags
+}
+
+// Accept uses its own flag word, independent of the listener and client.
+// Inherited options were captured when the connection entered the queue.
+priv fn accepted_stream(p: PendingStream, listener: UdpEndpoint, flags: u32) -> LoopStream
+    needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.fcntl(p.fd, 4, (flags & 0x800).to_i32())?
+    let ip = UdpEndpoint { cookie: route_cookie(p.fd)?, writer: -1, inode: p.inode,
+        family: listener.family, uid: listener.uid, local: p.address, peer: p.remote,
+        connected: true, default_ttl: listener.default_ttl, v6only: listener.v6only,
+        options: p.options.clone(), reuse: listener.reuse, reuse_port: listener.reuse_port,
+        rcvbuf: p.options.lookup((1u64 << 32) | 8) ?? 131072,
+        sndbuf: p.options.lookup((1u64 << 32) | 7) ?? 16384 }
+    for key in p.controls.keys_view() {
+        let data = p.controls.lookup(key) ?? { fail std.os.Errno { code: 5 } }
+        if data.len() == 0 || data.len() != queue_option_size(key) { fail std.os.Errno { code: 22 } }
+        let _ = Linux.set_sock_bytes(54, p.fd.to_i64(), 1, key.to_i64(), data, data.len().to_i64())?
+    }
+    if ip.setting(1, 10) != 0 { let _ = Linux.set_sock_int(54, p.fd.to_i64(), 1, 10, [1], 4)? }
+    LoopStream { ip, child: true, peer_cookie: p.sender }
+}
+
+priv fn LoopStreams.accept_one(mut t: LoopStreams, index: u64, fd: i32, r: Request)
+    needs { Linux } fails { std.os.Errno } {
+    let flags = accept_flags(r)?
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    if !t.sockets[index].listening { fail std.os.Errno { code: 22 } }
+    if t.sockets[index].pending.is_empty() { fail std.os.Errno { code: 11 } }
+    let client = t.sockets[index].pending[0].fd
+    let child = accepted_stream(t.sockets[index].pending[0], t.sockets[index].ip, flags)?
+    if t.by_cookie.lookup(child.peer_cookie) is .Some(peer) { child.received = t.sockets[peer].sent }
+    if r.b != 0 {
+        let name = r
+        name.nr = 52
+        child.ip.name(name)?
+    }
+    let clear = t.sockets[index].pending.len() == 1
+    if clear {
+        let marker: [u8; 1] = [0]
+        let _ = Linux.recv(fd, mut marker, 0x40) ?? -1
+    }
+    errdefer {
+        if clear { let _ = Linux.send(t.sockets[index].ip.writer, [1u8], 0x4040) ?? -1 }
+    }
+    // An accepted descriptor starts connected. Linux can move bytes
+    // between the queues directly on ordinary low slots. All endpoint
+    // controls remain mediated by cookie, including after a duplicate.
+    r.install_file(client, flags)?
+    let _ = t.sockets[index].pending.remove(0) ?? { return }
+    close(client)
+    t.queued = t.queued - 1
+    t.insert(move child)
+}
+
+fn UdpDomain.accept_stream(mut d: UdpDomain, index: u64, fd: i32, r: Request)
+    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if !d.tcp.sockets[index].listening || !d.tcp.sockets[index].pending.is_empty() {
+        d.tcp.accept_one(index, fd, r)?
+        return
+    }
+    let _ = accept_flags(r)?
+    if (Linux.fcntl(fd, 3, 0)? & 0x800) != 0 || d.tcp.waiting.len() >= 128 {
+        fail std.os.Errno { code: 11 }
+    }
+    let w = LoopAccept { request: r, cookie: d.tcp.sockets[index].ip.cookie,
+        deadline: route_deadline(fd)?, fd: Linux.fcntl(fd, 1030, 3)? }
+    d.tcp.waiting.push(w)
+}
+
+fn LoopStreams.watches(t: LoopStreams) -> bool {
+    t.watched != 0 || !t.waiting.is_empty()
+}
+
+fn LoopStreams.watch(t: LoopStreams, mut fds: Vec<u64>, timeout: i32) -> i32 needs { std.sys.Clock } {
+    if !t.watches() { return timeout }
+    for s in t.sockets {
+        if s.ip.writer >= 0 { fds.push(s.ip.writer.to_u64()) }
+    }
+    if t.waiting.is_empty() { return timeout }
+    let now = std.sys.Clock.now()
+    let limit = if timeout < 0 { 100i32 } else { std.num.min(timeout, 100i32) }
+    for w in t.waiting {
+        let index = t.by_cookie.lookup(w.cookie) ?? { return 0 }
+        if !t.sockets[index].pending.is_empty() { return 0 }
+        if w.deadline != 0 { limit = deadline_ms(w.deadline, now, limit) }
+    }
+    limit
+}
+
+priv fn LoopStreams.finish(mut t: LoopStreams, w: LoopAccept, now: u64) -> bool needs { Linux } {
+    if !w.request.valid() { return true }
+    let index = t.by_cookie.lookup(w.cookie) ?? { w.request.respond(0, 9); return true }
+    if t.sockets[index].pending.is_empty() {
+        if w.deadline == 0 || w.deadline > now { return false }
+        w.request.respond(0, 11)
+        return true
+    }
+    try { t.accept_one(index, w.fd, w.request)? } catch {
+        std.os.Errno { code } => w.request.respond(0, code.to_u32()),
+    }
+    true
+}
+
+fn LoopStreams.service(mut t: LoopStreams, fds: Vec<u64>, offset: u64) needs { Linux, std.sys.Clock } {
+    if !t.watches() { return }
+    let index = t.sockets.len()
+    let pos = offset + t.watched
+    while index > 0 {
+        index = index - 1
+        if t.sockets[index].ip.writer < 0 { continue }
+        pos = pos - 1
+        if ((fds[pos] >> 48) & 16) != 0 { t.retire(index) }
+    }
+    if t.waiting.is_empty() { return }
+    let now = std.sys.Clock.now()
+    let i = 0u64
+    while i < t.waiting.len() {
+        let w = t.waiting[i].clone()
+        if !t.finish(w, now) { i = i + 1; continue }
+        let _ = t.waiting.remove(i) ?? { return }
+        close(w.fd)
+    }
+}
+
+fn LoopStreams.forget(mut t: LoopStreams, fd: i32) needs { Linux } {
+    let i = t.waiting.len()
+    while i > 0 {
+        i = i - 1
+        if t.waiting[i].request.fd != fd { continue }
+        let w = t.waiting.swap_remove(i) ?? { continue }
+        close(w.fd)
+    }
+}

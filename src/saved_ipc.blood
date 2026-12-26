@@ -51,6 +51,7 @@ struct KernelImage {
     sem_generation: u64
     queues: Vec<SavedQueue> = []
     sems: Vec<SavedSem> = []
+    undo_members: Vec<u32> = []
     numa_mode: u32 = 0
     numa_initial: u32 = 0
     bindings: Vec<Binding> = []
@@ -59,7 +60,8 @@ struct KernelImage {
     aio: Vec<SavedAio> = []
 }
 
-fn capture_kernel(k: Kernel, t: Task, forks: Vec<StoppedWorker>, leader: ThreadPolicies) -> KernelImage needs { Linux, std.sys.Clock } fails { Error } {
+fn capture_kernel(k: Kernel, t: Task, workers: Vec<StoppedWorker>, forks: Vec<StoppedWorker>, leader: ThreadPolicies)
+    -> KernelImage needs { Linux, std.sys.Clock } fails { Error } {
     let data = KernelImage { boot_id: k.boot_id.clone(), uptime: std.sys.Clock.now() - k.boot,
         linux32: k.linux32,
         proc_listings: k.proc_listings, stubs: k.stubs.clone(),
@@ -84,6 +86,8 @@ fn capture_kernel(k: Kernel, t: Task, forks: Vec<StoppedWorker>, leader: ThreadP
         }
         data.queues.push(queue)
     }
+    let owners = if trace_undo(k) { capture_undo_owners(k.sems.owners, t, workers, forks, mut data.undo_members)? }
+        else { Map.new<u64, u32>() }
     for s in k.sems.sets {
         ensure(s.pending.is_empty(), "cannot checkpoint active semaphore operations")?
         budget = budget + 256 + s.values.len() * 17
@@ -92,17 +96,22 @@ fn capture_kernel(k: Kernel, t: Task, forks: Vec<StoppedWorker>, leader: ThreadP
             values: s.values.clone(), pids: s.pids.clone() }
         for owner in s.undo {
             if owner.changes.len() == 0 { continue }
-            let task = if owner.host == t.pid { t } else {
-                for child in forks {
-                    if child.task.pid == owner.host { break child.task }
-                } else { fail Error { message: "unexpected owner of semaphore adjustments" } }
+            let pid = owner.guest
+            if owner.undo_id != 0 {
+                pid = owners.lookup(owner.undo_id) ?? { fail Error { message: "missing live semaphore owner" } }
+            } else {
+                let task = if owner.host == t.pid { t } else {
+                    for child in forks {
+                        if child.task.pid == owner.host { break child.task }
+                    } else { fail Error { message: "unexpected owner of semaphore adjustments" } }
+                }
+                ensure(owner.guest == task.internal.to_u32() && host_pidfd(owner.fd)? == task.pid &&
+                    !readable(owner.fd, 0), "semaphore owner exited during checkpoint")?
             }
-            ensure(owner.guest == task.internal.to_u32() && host_pidfd(owner.fd)? == task.pid &&
-                !readable(owner.fd, 0), "semaphore owner exited during checkpoint")?
             budget = budget + owner.changes.len() * 56
             ensure(budget < MAX_META, "checkpoint IPC exceeds metadata limit")?
             for index in owner.changes.keys_view() {
-                sem.undo.push(SavedUndo { index, pid: owner.guest, adjustment: owner.changes.lookup(index) ?? 0 })
+                sem.undo.push(SavedUndo { index, pid, adjustment: owner.changes.lookup(index) ?? 0 })
             }
         }
         data.sems.push(sem)
@@ -146,15 +155,10 @@ fn check_ipc_limits(data: KernelImage, q: QueueLimits, s: SemLimits) fails { Err
     }
 }
 
-// The owner is a process, never a thread or a host PID supplied by an image.
-// Two processes may have different adjustments on the same semaphore.
-fn validate_semaphores(sets: Vec<SavedSem>, task: TaskImage) -> bool fails { Error } {
-    let owners = Set.new<u32>()
-    let _ = owners.insert(1)
-    for child in task.forks {
-        ensure(child.process.tid > 1, "invalid saved semaphore process")?
-        let _ = owners.insert(child.process.tid.to_u32())
-    }
+// A saved owner must name a live guest adjustment list. Distinct lists
+// can hold independent adjustments on the same semaphore.
+fn validate_semaphores(sets: Vec<SavedSem>, task: TaskImage, members: Vec<u32>) -> bool fails { Error } {
+    let owners = undo_partition(task, members)?
     let slots = Set.new<u64>()
     let keys = Set.new<u32>()
     let family = false
@@ -165,7 +169,7 @@ fn validate_semaphores(sets: Vec<SavedSem>, task: TaskImage) -> bool fails { Err
         for n in s.values { ensure(n >= 0 && n <= SEM_MAX, "bad saved semaphore value")? }
         let seen = Set.new<u64>()
         for u in s.undo {
-            ensure(owners.contains(u.pid) && u.index < s.values.len() && u.adjustment != 0 &&
+            ensure(owners.leaders.contains(u.pid) && u.index < s.values.len() && u.adjustment != 0 &&
                 u.adjustment >= -32768 && u.adjustment <= SEM_MAX, "invalid semaphore adjustment")?
             let key = (u.pid.to_u64() << 32) | u.index
             ensure(!seen.contains(key), "duplicate semaphore adjustment")?
@@ -178,22 +182,27 @@ fn validate_semaphores(sets: Vec<SavedSem>, task: TaskImage) -> bool fails { Err
 
 // Called after the loader has created and checked every child, before any
 // saved code can run. Resolve guest PIDs only against those stopped tasks.
-fn restore_semaphores(mut domain: SemDomain, sets: Vec<SavedSem>, task: TaskImage, init: Task,
-    children: Vec<i32>) needs { Linux } fails { Error, std.os.Errno } {
+fn restore_semaphores(mut domain: SemDomain, data: KernelImage, task: TaskImage, init: Task,
+    children: Vec<i32>, tracked: bool) needs { Linux } fails { Error, std.os.Errno } {
     ensure(children.len() == task.workers.len() + task.forks.len() && domain.sets.is_empty(), "invalid semaphore restore targets")?
+    ensure(tracked || data.undo_members.is_empty(), "shared semaphore owners require a traced platform")?
+    let p = undo_partition(task, data.undo_members)?
     let hosts = Map.new<u32, i32>()
     hosts.insert(1, init.pid)
-    for i in 0..task.forks.len() { hosts.insert(task.forks[i].process.tid.to_u32(), children[task.workers.len() + i]) }
-    for s in sets {
+    for i in 0..children.len() { hosts.insert(p.tids[i + 1], children[i]) }
+    if tracked { restore_undo_owners(mut domain.owners, p, hosts)? }
+    for s in data.sems {
         let sem = SemSet { id: s.id, key: s.key, mode: s.mode, changed: s.changed,
             operated: s.operated, values: s.values.clone(), pids: s.pids.clone() }
         for u in s.undo {
+            let host = hosts.lookup(u.pid) ?? { fail Error { message: "missing semaphore owner" } }
             let index = 0u64
-            while index < sem.undo.len() && sem.undo[index].guest != u.pid { index = index + 1 }
+            while index < sem.undo.len() && sem.undo[index].host != host { index = index + 1 }
             if index == sem.undo.len() {
-                let host = hosts.lookup(u.pid) ?? { fail Error { message: "missing semaphore owner" } }
-                let fd = Linux.pidfd(434, host.to_i64(), 0)?.to_i32()
-                sem.undo.push(Adjustment { host, guest: u.pid, fd })
+                let guest = p.leaders.lookup(u.pid) ?? { fail Error { message: "missing semaphore group" } }
+                let undo_id = if tracked { domain.owners.of_task(host) } else { 0u64 }
+                let fd = if tracked { -1i32 } else { Linux.pidfd(434, host.to_i64(), 0)?.to_i32() }
+                sem.undo.push(Adjustment { host, guest, fd, undo_id })
             }
             sem.undo[index].changes.insert(u.index, u.adjustment)
         }
@@ -231,12 +240,12 @@ test "semaphore adjustments require a unique process and semaphore pair" {
     let undo = SavedUndo { index: 0, adjustment: -1 }
     let s = SavedSem { id: 0, key: 0, mode: 384, changed: 0, operated: 0,
         values: [1], pids: [1], undo: [undo] }
-    assert !validate_semaphores([s.clone()], task)?
+    assert !validate_semaphores([s.clone()], task, [])?
     s.undo.push(undo)
-    let duplicate = try validate_semaphores([s.clone()], task)
+    let duplicate = try validate_semaphores([s.clone()], task, [])
     assert duplicate.is_err()
     s.undo[1].pid = 2
-    let unknown = try validate_semaphores([s], task)
+    let unknown = try validate_semaphores([s], task, [])
     assert unknown.is_err()
 }
 

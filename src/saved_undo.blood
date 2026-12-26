@@ -1,0 +1,121 @@
+namespace bvisor
+
+// A semaphore adjustment list can outlive its creator or span multiple
+// process IDs. The smallest live guest TID in each list names that list
+// in the image. Never serialize a host TID or a supervisor-side token.
+struct UndoSnapshot {
+    labels: Map<u64, u32> = Map.new<u64, u32>()
+    counts: Map<u64, u64> = Map.new<u64, u64>()
+    tokens: Vec<u64> = []
+    tids: Vec<u32> = []
+    defaults: Vec<u32> = []
+}
+
+priv fn UndoSnapshot.record(mut s: UndoSnapshot, table: UndoOwners, host: i32, tid: i32, group: i32) {
+    let id = table.owners.lookup(host) ?? 0
+    s.tids.push(tid.to_u32())
+    s.defaults.push(group.to_u32())
+    s.tokens.push(id)
+    if id == 0 { return }
+    let current = s.labels.lookup(id) ?? tid.to_u32()
+    let count = s.counts.lookup(id) ?? 0
+    s.labels.insert(id, std.num.min(current, tid.to_u32()))
+    s.counts.insert(id, count + 1)
+}
+
+fn capture_undo_owners(table: UndoOwners, t: Task, workers: Vec<StoppedWorker>, forks: Vec<StoppedWorker>,
+    mut members: Vec<u32>) -> Map<u64, u32> fails { Error } {
+    let s = UndoSnapshot {}
+    s.record(table, t.pid, t.internal, t.internal)
+    for w in workers { s.record(table, w.task.pid, w.task.internal, w.parent) }
+    for f in forks { s.record(table, f.task.pid, f.task.internal, f.task.internal) }
+    ensure(s.counts.len() == table.users.len(), "missing semaphore group")?
+    for id in s.counts.keys_view() {
+        ensure(s.counts.lookup(id) == table.users.lookup(id), "missing semaphore group member")?
+    }
+    for i in 0..s.tids.len() { members.push(s.labels.lookup(s.tokens[i]) ?? s.tids[i]) }
+    if members == s.defaults { members.clear() }
+    s.labels
+}
+
+// The normal case matches the legacy process-based encoding. Only a
+// different partition needs the complete vector, in saved task order.
+// Every label is a live member that labels itself. Chains, missing
+// members, cycles, non-minimal labels and redundant vectors are invalid.
+struct UndoPartition {
+    tids: Vec<u32> = [1]
+    groups: Vec<u32> = [1]
+    labels: Vec<u32> = []
+    leaders: Map<u32, u32> = Map.new<u32, u32>()
+}
+
+fn undo_partition(task: TaskImage, members: Vec<u32>) -> UndoPartition fails { Error } {
+    let p = UndoPartition {}
+    for w in task.workers {
+        p.tids.push(w.tid.to_u32())
+        p.groups.push(w.group.to_u32())
+    }
+    for f in task.forks {
+        p.tids.push(f.process.tid.to_u32())
+        p.groups.push(f.process.tid.to_u32())
+    }
+    if !members.is_empty() {
+        ensure(members.len() == p.tids.len() && members != p.groups, "invalid semaphore group count")?
+        p.labels = members.clone()
+    } else { p.labels = p.groups.clone() }
+    for i in 0..p.tids.len() {
+        let tid = p.tids[i]
+        ensure(tid > 0 && tid <= MAX_GUEST_TID.to_u32() && p.labels[i] <= tid, "invalid semaphore group ID")?
+        if p.labels[i] == tid { p.leaders.insert(tid, p.groups[i]) }
+    }
+    for id in p.labels { ensure(p.leaders.contains(id), "missing semaphore group leader")? }
+    p
+}
+
+fn restore_undo_owners(mut table: UndoOwners, p: UndoPartition, hosts: Map<u32, i32>) fails { Error } {
+    ensure(table.owners.is_empty() && table.users.is_empty(), "duplicate semaphore restore")?
+    for i in 0..p.tids.len() {
+        if p.labels[i] == p.tids[i] { continue }
+        let parent = hosts.lookup(p.labels[i]) ?? { fail Error { message: "missing semaphore owner" } }
+        let child = hosts.lookup(p.tids[i]) ?? { fail Error { message: "missing semaphore member" } }
+        table.share(parent, child)
+    }
+    if p.labels != p.groups {
+        for i in 0..p.tids.len() {
+            let tid = hosts.lookup(p.tids[i]) ?? { fail Error { message: "missing semaphore process" } }
+            if table.owners.contains(tid) { table.groups.insert(tid, p.groups[i]) }
+        }
+    }
+}
+
+test "semaphore owner partitions use guest task IDs and preserve legacy process grouping" {
+    let task = TaskImage { cwd: "/", umask: 0 }
+    let w = SavedWorker { tid: 3, name: [], state: ThreadState {}, tls: 0, blocked: 0 }
+    task.workers.push(w.clone())
+    w.tid = 2
+    task.forks.push(SavedFork { process: w })
+    let old = undo_partition(task, [])?
+    let defaults: Vec<u32> = [1, 1, 2]
+    assert old.labels == defaults
+    let shared = undo_partition(task, [1, 3, 1])?
+    assert shared.leaders.lookup(3) == .Some(1) && !shared.leaders.contains(2)
+    let hosts = Map.new<u32, i32>()
+    hosts.insert(1, 20)
+    hosts.insert(2, 40)
+    hosts.insert(3, 60)
+    let d = UndoOwners {}
+    restore_undo_owners(mut d, shared, hosts)?
+    let owner = d.of_task(20)
+    assert owner == d.of_task(40) && owner != d.of_task(60)
+    assert d.groups.lookup(20) == .Some(1) && d.groups.lookup(40) == .Some(2)
+    let members = Vec.new<u32>()
+    let init = Task { pid: 20, runner: 20, pidfd: -1, gate: -1, notify: -1, internal: 1 }
+    let worker = Task { pid: 60, runner: 60, pidfd: -1, gate: -1, notify: -1, internal: 3 }
+    let child = Task { pid: 40, runner: 40, pidfd: -1, gate: -1, notify: -1, internal: 2 }
+    let labels = capture_undo_owners(d, init, [StoppedWorker { task: worker }], [StoppedWorker { task: child }], mut members)?
+    assert members == shared.labels && labels.lookup(owner) == .Some(1)
+    let malformed: Vec<Vec<u32>> = [[1, 1, 2], [1, 2, 1], [1, 1, 3], [1, 0, 1]]
+    for invalid in malformed {
+        assert (try undo_partition(task, invalid)).is_err()
+    }
+}

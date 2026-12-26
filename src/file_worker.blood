@@ -7,14 +7,14 @@ const CHANGE_REOPEN: u32 = 0x88f03
 const CHANGE_PACKET: u64 = 8224
 const CHANGE_HEADER: u64 = 20
 
-fn start_changes(root: str, c: Config) -> Broker needs { Linux } fails { std.os.Errno } {
+fn start_changes(root: str, c: Config, docker: bool) -> Broker needs { Linux } fails { std.os.Errno } {
     let pair = socket_pair()?
     errdefer close(pair.0)
     errdefer close(pair.1)
     let pid = Linux.fork()?
     if pid == 0 {
         close(pair.0)
-        try { change_loop(root, c, pair.1)? } catch {
+        try { change_loop(root, c, pair.1, docker)? } catch {
             std.os.Errno { code } => worker_exit(code),
             std.Malformed { .. } => worker_exit(1),
         }
@@ -24,12 +24,13 @@ fn start_changes(root: str, c: Config) -> Broker needs { Linux } fails { std.os.
     Broker { pid, channel: pair.0 }
 }
 
-priv fn change_loop(root: str, c: Config, channel: i32) needs { Linux } fails { std.os.Errno, std.Malformed } {
+priv fn change_loop(root: str, c: Config, channel: i32, docker: bool) needs { Linux } fails { std.os.Errno, std.Malformed } {
     let _ = Linux.prctl(1, 9, 0, 0, 0)?
     let _ = Linux.prctl(15, c"rb-files".as_ptr(), 0, 0, 0)?
     if recv(channel)? != "pivot" { return }
     let _ = Linux.dup(channel, 0)?
     let _ = Linux.close_range(1, 0xffffffff, 0)?
+    if docker { docker_file_loop(root, c)?; return }
     // Retain a handle only to the worker's own fd directory. The
     // sole reopen path after lockdown is the fixed slot "2".
     if open("/proc/self/fd", O_PATH | DIRECTORY | CLOEXEC, 0)? != 1 { fail std.os.Errno { code: 5 } }
@@ -42,12 +43,22 @@ priv fn change_loop(root: str, c: Config, channel: i32) needs { Linux } fails { 
     let _ = Linux.prctl(4, 0, 0, 0, 0)?
     confine_worker(.FileChanges)?
     send(0, "ready")?
+    serve_file_changes(false)?
+}
+
+fn serve_file_changes(docker: bool) needs { Linux } fails { std.os.Errno } {
     while true {
         let msg = receive_binary_fds(0, CHANGE_PACKET)?
         defer close_all(msg.fds)
         if msg.body.is_empty() { return }
         let reply = std.bytes.Bytes.zeroed(4)
-        let result = try { apply_change(msg.body, msg.fds)? } catch {
+        let result = try {
+            if docker && msg.body.len() >= 4 {
+                let op = std.bytes.load_u32_le(msg.body, 0)
+                if op == 240 || op == 241 { fail std.os.Errno { code: 22 } }
+            }
+            apply_change(msg.body, msg.fds)?
+        } catch {
             std.os.Errno { code } => { reply.put_u32_le(0, code.to_u32()); -1i32 },
         }
         if result >= 0 {
@@ -73,7 +84,7 @@ fn application_exchange(channel: i32, data: [u8], pins: Vec<i32>) -> i32 needs {
     if msg.body.len() != 4 || msg.fds.len() > 1 { fail std.os.Errno { code: 5 } }
     let err = std.bytes.load_u32_le(msg.body, 0)
     let op = std.bytes.load_u32_le(data, 0)
-    let output = op == 2 || op == 240 || op == 257
+    let output = op == 2 || op == 240 || op == 257 || op == 437
     if err > 4095 || (output && err == 0) != !msg.fds.is_empty() { fail std.os.Errno { code: 5 } }
     received = true
     if err != 0 { fail std.os.Errno { code: err.to_i32() } }
@@ -94,6 +105,10 @@ priv fn change_string(bytes: [u8], leaf: bool) -> std.bytes.Bytes fails { std.os
 priv fn apply_change(data: [u8], pins: Vec<i32>) -> i32 needs { Linux } fails { std.os.Errno } {
     if data.len() < 4 { fail std.os.Errno { code: 22 } }
     let op = std.bytes.load_u32_le(data, 0)
+    if op == 260 || op == 280 || op == 452 {
+        change_attributes(data, pins)?
+        return -1
+    }
     if op == 240 || op == 241 {
         if !pins.is_empty() { fail std.os.Errno { code: 22 } }
         return application_queue_request(data)?
@@ -108,10 +123,22 @@ priv fn apply_change(data: [u8], pins: Vec<i32>) -> i32 needs { Linux } fails { 
         (pair && (pins.len() != 2 || pins[1] != 3)) || (!pair && pins.len() != 1) {
         fail std.os.Errno { code: 22 }
     }
+    if op == 437 {
+        // Only the ordinary lookup service can return an O_PATH pin.
+        // Never accept an arbitrary open_how from the wire.
+        if mask != 0 || (flags != 0 && flags != 0x20000) || (mode & 2) == 0 ||
+            (mode & 24) == 0 || (mode & 24) == 24 || mode > 63 { fail std.os.Errno { code: 22 } }
+        let name = change_string(data[CHANGE_HEADER..split], false)?
+        return Linux.anchored(437, 2, name, [flags.to_u64() | 0x280000, 0, mode.to_u64()], 24)?.to_i32()
+    }
     let old = Linux.mask(mask)
     defer restore_umask(old)
     if op == 2 {
-        if (flags & CHANGE_REOPEN) != flags || (flags & 3) == 3 || split != CHANGE_HEADER { fail std.os.Errno { code: 22 } }
+        if ((flags & CHANGE_REOPEN) != flags && !broker_flags(flags.to_u64())) ||
+            (flags & 0x20000) != 0 || (flags & 3) == 3 || split != CHANGE_HEADER { fail std.os.Errno { code: 22 } }
+        // Verify the pinned object after adopting the caller's identity.
+        let kind = stat_words(2)?[3] & 0xf000
+        if (kind != 0x8000 && kind != 0x4000) || kernel_filesystem(fs_type(2)?) { fail std.os.Errno { code: 13 } }
         return Linux.openat(1, c"2", flags.to_i32() | CLOEXEC | 0x800, 0)?
     }
     let leaf = change_string(data[CHANGE_HEADER..split], true)?
@@ -124,6 +151,10 @@ priv fn apply_change(data: [u8], pins: Vec<i32>) -> i32 needs { Linux } fails { 
             return Linux.anchored(437, 2, leaf, [create, mode.to_u64(), 0xf], 24)?.to_i32()
         },
         258 => { let _ = Linux.remove_leaf(258, 2, leaf, mode.to_i64())? },
+        259 => {
+            if flags != 0 && flags != 0x8000 && flags != 0x1000 { fail std.os.Errno { code: 1 } }
+            let _ = Linux.make_leaf(259, 2, leaf, (mode | flags).to_i64(), 0)?
+        },
         263 => {
             if flags != 0 && flags != 512 { fail std.os.Errno { code: 22 } }
             let _ = Linux.remove_leaf(263, 2, leaf, flags.to_i64())?

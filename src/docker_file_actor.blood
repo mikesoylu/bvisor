@@ -1,0 +1,220 @@
+namespace bvisor
+
+// The launcher has no guest pathname protocol. It hands a single private
+// connection to an identity-bound child and waits for it to exit before
+// accepting another identity. Each change of credentials replaces the
+// child and its socket. A reply can never be consumed by the next actor.
+const FILE_ACTOR_HEADER: u64 = 24
+const FILE_ACTOR_CAPS: u32 = 0x1b // CHOWN, DAC_OVERRIDE, FOWNER, FSETID
+const FILE_ACTOR_PATH: i32 = 4
+
+struct DockerFiles {
+    factory: i32 = -1
+    label: u8 = 0
+    ceiling: u32 = 0
+    identity: std.bytes.Bytes = std.bytes.Bytes.new()
+    inodes: [u64; 2] = [0, 0]
+}
+
+// Credentials are not cached by PID. Read every ID and capability
+// from one complete status record while the thread is stopped. Linux
+// uses the fsuid and fsgid for traversal, permission and ownership.
+priv fn file_identity(status: str, ceiling: u32) -> std.bytes.Bytes fails { std.os.Errno } {
+    let users = credential_ids(status, "Uid:")?
+    let gids = credential_ids(status, "Gid:")?
+    let groups = credential_groups(status)?
+    if groups.len() > 4 * ACTOR_GROUPS { fail std.os.Errno { code: 7 } }
+    let permitted = system_capabilities(status, "CapPrm:") ?? { fail std.os.Errno { code: 13 } }
+    let effective = system_capabilities(status, "CapEff:") ?? { fail std.os.Errno { code: 13 } }
+    let bounded = system_capabilities(status, "CapBnd:") ?? { fail std.os.Errno { code: 13 } }
+    let caps = (effective & FILE_ACTOR_CAPS.to_u64()).to_u32()
+    if (effective & permitted & bounded) != effective || (caps & ceiling) != caps ||
+        (users[3] != 0 && caps != 0) { fail std.os.Errno { code: 13 } }
+    let record = std.bytes.Bytes.zeroed(FILE_ACTOR_HEADER)
+    record.put_u32_le(0, users[0])
+    record.put_u32_le(4, caps)
+    record.put_u32_le(12, users[3])
+    record.put_u32_le(16, gids[3])
+    record.put_u32_le(20, (groups.len() / 4).to_u32())
+    record.push_bytes(groups)
+    validate_file_identity(record, ceiling)?
+    record
+}
+
+priv fn validate_file_identity(data: [u8], ceiling: u32) fails { std.os.Errno } {
+    if data.len() < FILE_ACTOR_HEADER { fail std.os.Errno { code: 22 } }
+    let caps = std.bytes.load_u32_le(data, 4)
+    let count = std.bytes.load_u32_le(data, 20).to_u64()
+    if (caps & ceiling & FILE_ACTOR_CAPS) != caps || std.bytes.load_u32_le(data, 8) != 0 ||
+        (std.bytes.load_u32_le(data, 12) != 0 && caps != 0) || count > ACTOR_GROUPS ||
+        data.len() != FILE_ACTOR_HEADER + 4 * count { fail std.os.Errno { code: 22 } }
+    for at in [0u64, 12, 16] {
+        if std.bytes.load_u32_le(data, at) >= DOCKER_ID_COUNT { fail std.os.Errno { code: 22 } }
+    }
+    for i in 0..count {
+        if std.bytes.load_u32_le(data, FILE_ACTOR_HEADER + 4 * i) >= DOCKER_ID_COUNT {
+            fail std.os.Errno { code: 22 }
+        }
+    }
+}
+
+fn ApplicationVfs.file_actor(mut v: ApplicationVfs, r: Request) -> bool needs { Linux } fails { std.os.Errno } {
+    if v.docker.factory < 0 { return true }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let label = docker_worker_label("/proc/${r.tid}/attr/apparmor/current") ?? 0
+    if label == 0 || label != v.docker.label { return false }
+    let identity = file_identity(guest_credential_status(r.tid), v.docker.ceiling) ?? { return false }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    if v.worker >= 0 && v.docker.identity.view_of() == identity.view_of() { return true }
+    close(v.worker)
+    v.worker = -1
+    v.docker.inodes = [0, 0]
+    let pair = socket_pair()?
+    errdefer { close(pair.0); v.docker.inodes = [0, 0] }
+    {
+        defer close(pair.1)
+        // Hide exactly the live private transport from Unix diagnostics.
+        // Replacing this pair must not grow an inode history.
+        let local = stat_words(pair.0)?[1]
+        let peer = stat_words(pair.1)?[1]
+        v.docker.inodes = [local, peer]
+        send_binary_rights(v.docker.factory, identity, [pair.1])?
+    }
+    if !readable(pair.0, 5000) { fail std.os.Errno { code: 110 } }
+    let ready = [0u8]
+    if Linux.recv(pair.0, mut ready, 0x20)? != 1 || ready[0] != 1 { fail std.os.Errno { code: 5 } }
+    v.docker.identity = identity
+    v.worker = pair.0
+    true
+}
+
+// The guest's PID-only proc mount has no entry for this worker. Keep a
+// private directory handle for setup. The child trades it for its own
+// fd directory and closes it before accepting the first file request.
+priv fn file_profile(required: bool) -> u8 needs { Linux } fails { std.os.Errno } {
+    let path = c"thread-self/attr/apparmor/current"
+    if required {
+        let fd = Linux.openat(FILE_ACTOR_PATH, path, 1 | NOFOLLOW | CLOEXEC, 0)?
+        defer close(fd)
+        write_all(fd, "changeprofile docker-default")?
+    }
+    let fd = try { Linux.openat(FILE_ACTOR_PATH, path, NOFOLLOW | CLOEXEC, 0)? } catch {
+        std.os.Errno { code: 2 } | std.os.Errno { code: 19 } => return APPARMOR_ABSENT,
+        _ => ?,
+    }
+    defer close(fd)
+    let data = std.bytes.Bytes.zeroed(64)
+    let n = try { Linux.read(fd, mut data.slice_mut(0, 64))? } catch {
+        std.os.Errno { code: 22 } | std.os.Errno { code: 95 } => return APPARMOR_ABSENT,
+        _ => ?,
+    }
+    worker_profile_id(data.view_range(0, n.to_u64()))
+}
+
+fn docker_file_loop(root: str, c: Config) needs { Linux } fails { std.os.Errno } {
+    let proc = open("/proc", O_PATH | DIRECTORY | CLOEXEC, 0)?
+    if proc != FILE_ACTOR_PATH {
+        let _ = Linux.dup(proc, FILE_ACTOR_PATH)?
+        close(proc)
+    }
+    let profile = c.process.apparmorProfile == .Some("docker-default")
+    let initial = docker_worker_label("/proc/thread-self/attr/apparmor/current") ?? 0
+    enter_root(root, c, true)?
+    let label = file_profile(profile && initial == APPARMOR_UNCONFINED) ?? 0
+    if label == 0 || profile != (label == APPARMOR_DOCKER) || (!profile && label != initial) {
+        // An unrepresentable LSM domain must retain the caller's own
+        // native path. It cannot be serviced by an unconfined worker.
+        let _ = Linux.send(0, [0u8], 0x4000)?
+        return
+    }
+    let _ = Linux.prctl(38, 1, 0, 0, 0)?
+    let _ = Linux.prctl(28, 3, 0, 0, 0)?
+    for cap in 0..(LAST_CAPABILITY + 1) { let _ = Linux.prctl(24, cap, 0, 0, 0)? }
+    let ceiling = docker_caps(c.process) & FILE_ACTOR_CAPS
+    let caps = DOCKER_IPC_CAPS | ceiling
+    let _ = Linux.caps([0x20080522, 0], [caps, caps, 0, 0, 0, 0])?
+    confine_fs(c, -1, .Guest, -1)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let _ = Linux.mask(0)
+    confine_worker(.DockerFileSetup)?
+    let _ = Linux.send(0, [label], 0x4000)?
+    while true {
+        let msg = receive_binary_fds(0, FILE_ACTOR_HEADER + 4 * ACTOR_GROUPS)?
+        if msg.body.is_empty() { return }
+        if msg.fds.len() != 1 || msg.fds[0] != 1 { fail std.os.Errno { code: 22 } }
+        validate_file_identity(msg.body, ceiling)?
+        let child = Linux.fork_peer(56, 17, 0, 0, 0, 0)?.to_i32()
+        if child == 0 {
+            try { serve_file_actor(msg.body)? } catch {
+                std.os.Errno { code } => worker_exit(code),
+            }
+            worker_exit(0)
+        }
+        close(1)
+        wait_namespace_child(child)
+    }
+}
+
+priv fn serve_file_actor(data: [u8]) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.dup(1, 0)?
+    close(1)
+    if Linux.openat(FILE_ACTOR_PATH, c"self/fd", O_PATH | DIRECTORY | CLOEXEC, 0)? != 1 {
+        fail std.os.Errno { code: 5 }
+    }
+    close(FILE_ACTOR_PATH)
+    let caps = std.bytes.load_u32_le(data, 4)
+    let real = std.bytes.load_u32_le(data, 0)
+    install_actor_ids(data, FILE_ACTOR_HEADER, caps, real, FILE_ACTOR_CAPS)?
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    confine_worker(.DockerFileAccess)?
+    let _ = Linux.send(0, [1u8], 0x4000)?
+    serve_file_changes(true)?
+}
+
+test "filesystem actor uses fsids and exact supplementary membership" {
+    let status = "Uid:\t42\t123\t0\t321\nGid:\t4\t456\t0\t654\nGroups:\t5 7 7 \nNStgid:\t1\nCapPrm:\t4fb\nCapEff:\t0\nCapBnd:\t4fb\n"
+    let identity = file_identity(status, FILE_ACTOR_CAPS)?
+    assert identity.len() == 36 && std.bytes.load_u32_le(identity, 0) == 42
+    assert std.bytes.load_u32_le(identity, 12) == 321 && std.bytes.load_u32_le(identity, 16) == 654
+    assert std.bytes.load_u32_le(identity, 20) == 3 && std.bytes.load_u32_le(identity, 32) == 7
+    identity.put_u32_le(4, 1)
+    assert (try validate_file_identity(identity, FILE_ACTOR_CAPS)).is_err()
+    identity.put_u32_le(12, 0)
+    assert (try validate_file_identity(identity, 0)).is_err()
+    validate_file_identity(identity, 1)?
+    identity.put_u32_le(24, DOCKER_ID_COUNT)
+    assert (try validate_file_identity(identity, FILE_ACTOR_CAPS)).is_err()
+    identity.put_u32_le(20, 2)
+    assert (try validate_file_identity(identity, FILE_ACTOR_CAPS)).is_err()
+}
+
+test "Docker filesystem worker loses setup rights before guest file operations" {
+    let setup = worker_policy(.DockerFileSetup)
+    let actor = worker_policy(.DockerFileAccess)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [116u32, 117, 119, 126] {
+        data.put_u32_le(0, nr)
+        assert evaluate(setup, data)? == ALLOW && evaluate(actor, data)? == EPERM
+    }
+    for (nr, arg, next) in [(33u32, 1u32, 0u32), (56u32, 17u32, 0u32), (157u32, 1u32, 9u32),
+            (157u32, 4u32, 0u32), (157u32, 22u32, 2u32)] {
+        data.put_u32_le(0, nr)
+        data.put_u32_le(16, arg)
+        data.put_u32_le(24, next)
+        assert evaluate(setup, data)? == ALLOW && evaluate(actor, data)? == EPERM
+        data.put_u32_le(24, next + 1)
+        assert evaluate(setup, data)? == EPERM
+    }
+    data.put_u32_le(0, 257)
+    data.put_u32_le(16, FILE_ACTOR_PATH.to_u32())
+    data.put_u32_le(32, (O_PATH | DIRECTORY | CLOEXEC).to_u32())
+    assert evaluate(setup, data)? == ALLOW && evaluate(actor, data)? == EPERM
+    data.put_u32_le(32, 0)
+    assert evaluate(setup, data)? == EPERM
+    for nr in [240u32, 241, 437] {
+        data.put_u32_le(0, nr)
+        assert evaluate(setup, data)? == EPERM && evaluate(actor, data)? == EPERM
+    }
+}

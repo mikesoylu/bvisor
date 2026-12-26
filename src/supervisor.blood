@@ -455,7 +455,7 @@ priv fn simple_wait(s: Supervisor) -> bool {
         s.kernel.peer_waiting.is_empty() && s.kernel.pids.writers.is_empty() && s.kernel.fuse.peer < 0 && s.kernel.fuse.files.is_empty() &&
         s.kernel.devices.parked.is_empty() && s.kernel.sems.sets.is_empty() && s.kernel.posix.waiting.is_empty() &&
         s.kernel.mount_handles.is_empty() &&
-        s.kernel.routes.udp.endpoints.is_empty() && s.kernel.routes.sockets.is_empty() &&
+        !s.kernel.routes.udp.tcp.watches() && s.kernel.routes.udp.endpoints.is_empty() && s.kernel.routes.sockets.is_empty() &&
         s.kernel.routes.waiting.is_empty() && s.kernel.routes.controls.is_empty() &&
         !s.tracer.more && s.tracer.reaped.is_empty()
 }
@@ -561,7 +561,7 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
             timeout = watch_devices(s.kernel.devices, mut fds, mut devices, timeout)
         }
         let routes = fds.len()
-        if !s.kernel.routes.udp.endpoints.is_empty() || !s.kernel.routes.sockets.is_empty() ||
+        if s.kernel.routes.udp.tcp.watches() || !s.kernel.routes.udp.endpoints.is_empty() || !s.kernel.routes.sockets.is_empty() ||
             !s.kernel.routes.waiting.is_empty() || !s.kernel.routes.controls.is_empty() {
             timeout = watch_routes(s.kernel.routes, mut fds, timeout)
         }
@@ -929,10 +929,11 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         }
     }
     kernel.proxied = !o.directfs
-    let changes = if application_paths(kernel) { start_changes(root, config)? }
+    let docker_files = kernel.docker && !kernel.system_guest && kernel.broker < 0 && !kernel.proxied
+    let changes = if application_paths(kernel) || docker_files { start_changes(root, config, docker_files)? }
         else { Broker { pid: -1, channel: -1 } }
     defer stop_broker(changes)
-    kernel.vfs.worker = changes.channel
+    if !docker_files { kernel.vfs.worker = changes.channel }
     if o.netlink_diag && changes.channel >= 0 { hide_channel(mut kernel.routes, changes.channel)? }
     let docker_queues = false
     let ipc_helper = if kernel.docker && !kernel.system_guest { start_docker_ipc(config.process, mut kernel.mq_label, mut docker_queues)? }
@@ -988,6 +989,11 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     let small = (o.guest_fuse || virtual_udp) && fuse_small_table(config.process, host_limits)?
     let fuse_compat = o.guest_fuse && (o.fuse_compat || small)
     let udp_compat = virtual_udp && (small || o.fuse_compat)
+    // Landlock ABI 4 lets the workload add per-thread TCP port
+    // restrictions. Keep sockets in the task from creation so even
+    // pre-existing sockets obey a later restrict_self at bind/connect.
+    let virtual_tcp = virtual_udp && !udp_relay && o.guest_landlock < 4
+    kernel.routes.udp.tcp.enabled = virtual_tcp
     kernel.routes.udp.enabled = virtual_udp
     kernel.routes.udp.compat = udp_compat
     kernel.fuse = GuestFuse { enabled: o.guest_fuse, parser: if o.system_guest { -1 } else { decoder.channel },
@@ -997,7 +1003,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         shared_ipc: kernel.queues.shared, file_worker: changes.channel >= 0,
         docker_queues,
         docker: o.shim_docker, system_guest: o.system_guest,
-        guest_fuse: o.guest_fuse, fuse_compat, virtual_udp, udp_compat,
+        guest_fuse: o.guest_fuse, fuse_compat, virtual_udp, virtual_tcp, udp_compat,
         lock_memory: memlock.hard != 0,
         fixed_ids: if inline_ids { .Some((kernel.queues.uid, kernel.queues.gid)) } else { .None },
         trace_io, trace_calls, native_sockets, host_factory: kernel.network >= 0,
@@ -1165,7 +1171,18 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     // Only anonymous page replay still needs the sealed image. In
     // deferred shim restores the pending Resume owns it until Start.
     if resume.plan.anonymous.is_empty() { close(resume.fd); resume.fd = -1 }
-    if changes.channel >= 0 { let _ = pivot_broker(changes, .Inherit)? }
+    if docker_files {
+        send(changes.channel, "pivot")?
+        let label = [0u8]
+        ensure(readable(changes.channel, 10000) && Linux.recv(changes.channel, mut label, 0x20)? == 1 &&
+            label[0] <= APPARMOR_DOCKER, "Docker filesystem worker setup failed")?
+        if label[0] != 0 {
+            ensure((label[0] == APPARMOR_DOCKER) == (config.process.apparmorProfile == .Some("docker-default")),
+                "Docker filesystem profile mismatch")?
+            kernel.vfs.docker = DockerFiles { factory: changes.channel, label: label[0],
+                ceiling: docker_caps(config.process) & FILE_ACTOR_CAPS }
+        }
+    } else if changes.channel >= 0 { let _ = pivot_broker(changes, .Inherit)? }
     let direct_net = if broker.channel >= 0 { pivot_broker(broker, worker_plan)? } else { -1 }
     defer close(direct_net)
     let worker = if o.directfs { broker.pid } else { proxy.pid }

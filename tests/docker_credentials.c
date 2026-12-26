@@ -57,6 +57,49 @@ static void change(uid_t user, gid_t group, int keep_groups) {
     identity(0, user, 0, group);
 }
 
+static void test_files(void) {
+    const char *dir = "/tmp/actor";
+    const char *file = "/tmp/actor/file";
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        gid_t shared = 456;
+        CHECK(setgroups(1, &shared) == 0);
+        change(123, 456, 1);
+        umask(0027);
+        CHECK(mkdir(dir, 0777) == 0);
+        struct stat st;
+        CHECK(stat(dir, &st) == 0 && (st.st_mode & 0777) == 0750);
+        int fd = open("/tmp/actor/new", O_CREAT | O_EXCL | O_RDWR, 0666);
+        CHECK(fd >= 0 && write(fd, "a", 1) == 1);
+        CHECK(fstat(fd, &st) == 0 && st.st_uid == 123 && st.st_gid == 456);
+        CHECK((st.st_mode & 0777) == 0640 && close(fd) == 0);
+        CHECK(rename("/tmp/actor/new", file) == 0);
+        change(124, 457, 1);
+        fd = open(file, O_RDONLY);
+        CHECK(fd >= 0);
+        CHECK(open(file, O_WRONLY) == -1 && errno == EACCES);
+        CHECK(unlink(file) == -1 && errno == EACCES);
+        change(124, 457, 0);
+        CHECK(open(file, O_RDONLY) == -1 && errno == EACCES);
+        CHECK(stat(file, &st) == -1 && errno == EACCES);
+        char c;
+        CHECK(read(fd, &c, 1) == 1 && c == 'a' && close(fd) == 0);
+        change(0, 0, 0);
+        CHECK(setfsuid(124) == 0);
+        CHECK(open(file, O_RDONLY) == -1 && errno == EACCES);
+        CHECK(setfsuid(123) == 124);
+        fd = open(file, O_WRONLY);
+        CHECK(fd >= 0 && close(fd) == 0);
+        CHECK(setfsuid(0) == 123);
+        change(123, 456, 0);
+        CHECK(unlink(file) == 0 && rmdir(dir) == 0);
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+}
+
 static void check_owner(struct ipc_perm *p, uid_t user, gid_t group) {
     CHECK(p->uid == user && p->gid == group);
     CHECK(p->cuid == 123 && p->cgid == 456);
@@ -259,6 +302,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     identity(0, 0, 0, 0);
+    test_files();
     test_signals();
     test_transitions();
     test_group_and_capability_changes();

@@ -2,7 +2,8 @@ namespace bvisor
 
 // A local wake descriptor carries byte readiness. An IP socket can
 // additionally report POLLERR without POLLIN, e.g. while an extended
-// error is waiting. Synthesize those fields for bounded UDP-only polls.
+// error is waiting. Listeners are readable only for pending accepts.
+// Synthesize those fields for bounded polls over virtual IP sockets.
 // Leave signal masks, mixed descriptor sets and long lists to Linux.
 const UDP_POLL_FILES: u64 = 64
 const UDP_POLL_BUDGET: u64 = 256
@@ -49,8 +50,15 @@ priv fn UdpEndpoint.revents(ep: UdpEndpoint, events: u16) -> u16 {
 
 priv fn UdpDomain.revents(d: UdpDomain, item: UdpPollEntry) -> u16 {
     if item.cookie == 0 { return 0 }
-    let index = d.index(item.cookie) ?? { return 32 }
-    d.endpoints[index].revents(item.events)
+    if d.index(item.cookie) is .Some(index) { return d.endpoints[index].revents(item.events) }
+    let i = d.tcp.by_cookie.lookup(item.cookie) ?? { return 32 }
+    if d.tcp.sockets[i].listening {
+        return if d.tcp.sockets[i].pending.is_empty() { 0 } else { item.events & 65 }
+    }
+    // A failed nonblocking connect completes with an asynchronous
+    // error. Clear POLLERR only when SO_ERROR has been consumed.
+    let events = (item.events & 0x104) | 16
+    if d.tcp.sockets[i].ip.error != 0 { events | 8 } else { events }
 }
 
 priv fn UdpPoll.complete(p: UdpPoll, d: UdpDomain, now: u64) -> bool needs { Linux } {
@@ -79,7 +87,7 @@ priv fn UdpPoll.complete(p: UdpPoll, d: UdpDomain, now: u64) -> bool needs { Lin
 
 priv fn poll_datagrams(mut d: UdpDomain, r: Request, channel: i32) needs { Linux, std.sys.Clock }
     fails { std.os.Errno } {
-    if d.endpoints.is_empty() || r.b == 0 || r.b > UDP_POLL_FILES || (r.nr == 271 && r.d != 0) {
+    if (d.endpoints.is_empty() && d.tcp.watched == 0) || r.b == 0 || r.b > UDP_POLL_FILES || (r.nr == 271 && r.d != 0) {
         r.direct()
         return
     }
@@ -103,7 +111,10 @@ priv fn poll_datagrams(mut d: UdpDomain, r: Request, channel: i32) needs { Linux
         }
         let fd = source.held_by(task) ?? { r.direct(); return }
         let cookie = route_cookie(fd) ?? 0
-        if cookie == 0 || d.index(cookie).is_none() {
+        // Established pairs have a real stream queue. Linux provides
+        // their read, write, half-close and urgent-data readiness.
+        let local = if d.tcp.by_cookie.lookup(cookie) is .Some(i) { !d.tcp.sockets[i].ip.connected } else { false }
+        if cookie == 0 || (!local && d.index(cookie).is_none()) {
             if (socket_scalar(fd, 38) ?? 0) == 6 { release_tcp(channel, fd) } else { close(fd) }
             r.direct()
             return

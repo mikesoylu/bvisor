@@ -1,0 +1,169 @@
+"""Compare TCP and UDP socket behavior and loopback transfer costs with runsc."""
+
+import argparse
+import inspect
+import json
+from pathlib import Path
+import statistics
+import subprocess
+import tempfile
+
+from compare import fixture
+
+
+def observe_guest(samples):
+    import errno
+    import json
+    import os
+    import select
+    import socket
+    import time
+
+    seen = {}
+    timings = {}
+
+    def observe(key, fn):
+        try:
+            seen[key] = fn()
+        except OSError as exc:
+            seen[key] = errno.errorcode.get(exc.errno, str(exc.errno))
+
+    def options(s):
+        return [s.getsockopt(socket.SOL_SOCKET, key)
+                for key in (socket.SO_DOMAIN, socket.SO_TYPE, socket.SO_PROTOCOL)]
+
+    def bench(name, sender, receiver, size, stream):
+        if not samples:
+            return
+        # One producer and one consumer in a single task. Include send,
+        # receive and byte comparison. Exclude setup and the warmup run.
+        payload = b"x" * size
+        loops = 512 if size <= 4096 else 256
+        elapsed = []
+        flags = socket.MSG_WAITALL if stream else 0
+        for step in range(samples + 1):
+            start = time.perf_counter_ns()
+            for _ in range(loops):
+                sender.sendall(payload)
+                if receiver.recv(size, flags) != payload:
+                    raise ValueError("payload mismatch")
+            if step:
+                elapsed.append((time.perf_counter_ns() - start) / (loops * 1000))
+        timings[f"{name} {size:5d} B"] = elapsed
+
+    def udp(name, family, ip):
+        with socket.socket(family, socket.SOCK_DGRAM) as reader, \
+                socket.socket(family, socket.SOCK_DGRAM) as writer:
+            reader.bind((ip, 0))
+            observe(name + " socket", lambda: options(reader))
+            observe(name + " unconnected", reader.getpeername)
+            writer.connect(reader.getsockname())
+            src = writer.getsockname()
+            reader.connect(src)
+            seen[name + " address"] = (writer.getpeername() == reader.getsockname()
+                                       and reader.getpeername() == src and src[0] == ip and src[1] != 0)
+            seen[name + " writev"] = os.writev(writer.fileno(), [b"first", b"-second"])
+            with reader.dup() as other:
+                seen[name + " peek"] = other.recvfrom(3, socket.MSG_PEEK) == (b"fir", src)
+                data, extra, flags, address = reader.recvmsg(5)
+                seen[name + " truncation"] = [data.decode(), extra, flags, address == src]
+            writer.send(b"")
+            seen[name + " empty datagram"] = reader.recv(1).hex()
+            observe(name + " empty queue", lambda: reader.recv(1, socket.MSG_DONTWAIT).hex())
+            if family == socket.AF_INET:
+                for size in (128, 4096, 32768):
+                    bench("UDP", writer, reader, size, False)
+
+    def tcp(name, family, ip):
+        with socket.socket(family) as listener, socket.socket(family) as client:
+            listener.bind((ip, 0))
+            listener.listen(2)
+            observe(name + " socket", lambda: options(listener))
+            observe(name + " listening", lambda: listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+            with socket.socket(family) as conflict:
+                observe(name + " bind conflict", lambda: conflict.bind(listener.getsockname()))
+            client.setblocking(False)
+            code = client.connect_ex(listener.getsockname())
+            seen[name + " nonblocking"] = errno.errorcode.get(code, code)
+            seen[name + " writable"] = bool(select.select([], [client], [], 2)[1])
+            seen[name + " error"] = client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            client.setblocking(True)
+            peer, addr = listener.accept()
+            with peer:
+                seen[name + " address"] = (peer.getpeername() == addr == client.getsockname()
+                                           and client.getpeername() == peer.getsockname() == listener.getsockname())
+                with peer.dup() as alias:
+                    alias.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    seen[name + " alias"] = peer.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
+                seen[name + " sendmsg"] = client.sendmsg([b"one", b"two"])
+                seen[name + " peek"] = peer.recv(3, socket.MSG_PEEK | socket.MSG_WAITALL).decode()
+                seen[name + " waitall"] = peer.recv(6, socket.MSG_WAITALL).decode()
+                if family == socket.AF_INET:
+                    for size in (128, 4096, 32768):
+                        bench("TCP", client, peer, size, True)
+                client.shutdown(socket.SHUT_WR)
+                peer.sendall(b"ok")
+                seen[name + " half-close"] = [peer.recv(1).hex(), client.recv(2, socket.MSG_WAITALL).decode()]
+
+    for ipv, family, ip in ((4, socket.AF_INET, "127.0.0.1"), (6, socket.AF_INET6, "::1")):
+        for protocol, exercise in (("UDP", udp), ("TCP", tcp)):
+            name = f"{protocol} IPv{ipv}"
+            observe(name + " completed", lambda: exercise(name, family, ip))
+    print(json.dumps([seen, timings], sort_keys=True))
+
+
+def probe(runtime, platform, samples, nofile):
+    with tempfile.TemporaryDirectory(prefix="rb-network-compare-") as directory:
+        base = Path(directory)
+        bundle, config = fixture(base)
+        program = inspect.getsource(observe_guest) + f"\nobserve_guest({samples})\n"
+        config["process"]["args"] = ["/usr/bin/python3", "-ISB", "-c", program]
+        config["process"]["rlimits"][0]["soft"] = nofile
+        (bundle / "config.json").write_text(json.dumps(config))
+        state = base / "state"
+        state.mkdir(mode=0o700)
+        args = [runtime, "--rootless", "--network=none", "--ignore-cgroups", f"--root={state}"]
+        if platform:
+            args.append(f"--platform={platform}")
+        completed = subprocess.run(
+            args + ["run", "--bundle", str(bundle), "network-probe"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, timeout=20 + samples * 3, check=True,
+        )
+        return json.loads(completed.stdout)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runtime", default="./runb")
+    parser.add_argument("--runsc", default="runsc")
+    parser.add_argument("--platform", choices=["systrap", "ptrace", "notify"], help="runb backend")
+    parser.add_argument("--nofile", type=int, choices=[128, 512, 1024], default=1024)
+    parser.add_argument("--samples", type=int, default=0, help="benchmark repetitions, zero skips timing")
+    parser.add_argument("--strict", action="store_true", help="fail on different observations")
+    args = parser.parse_args()
+    if args.samples < 0:
+        parser.error("--samples must be nonnegative")
+    for runtime in (args.runtime, args.runsc):
+        print(subprocess.check_output([runtime, "--version"], text=True).splitlines()[0], flush=True)
+    left, left_times = probe(args.runtime, args.platform, args.samples, args.nofile)
+    right, right_times = probe(args.runsc, None, args.samples, args.nofile)
+    names = sorted(left.keys() | right.keys())
+    mismatches = 0
+    for name in names:
+        if name not in left or name not in right or left[name] != right[name]:
+            mismatches += 1
+            print("DIFFERENCE", name, left.get(name), "vs", right.get(name))
+    print(f"{len(names) - mismatches}/{len(names)} matching observations")
+    if args.samples:
+        print(f"Median send and receive in μs across {args.samples} samples")
+        print(f"{'payload':12} {'runb':>10} {'runsc':>10}")
+        for name in sorted(left_times.keys() & right_times.keys()):
+            print(f"{name:12} {statistics.median(left_times[name]):10.2f} {statistics.median(right_times[name]):10.2f}")
+    if any(v is not None for results in (left, right) for k, v in results.items() if k.endswith(' completed')):
+        raise SystemExit("at least one protocol failed before completion")
+    if args.strict and mismatches:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -5,6 +5,7 @@ namespace bvisor
 // Never cache a pathname, cwd, dirfd number or authorization decision.
 struct ApplicationVfs {
     tables: FileTables = FileTables {}
+    docker: DockerFiles = DockerFiles {}
     roots: Map<i32, i32> = Map.new<i32, i32>()
     worker: i32 = -1
     changes: u64 = 0
@@ -19,17 +20,22 @@ fn ApplicationVfs.forget(mut v: ApplicationVfs, listener: i32) needs { Linux } {
 
 fn ApplicationVfs.release(mut v: ApplicationVfs) needs { Linux } {
     v.tables.release()
+    if v.docker.factory >= 0 { close(v.worker); v.worker = -1 }
     for key in v.roots.keys_view() {
         if v.roots.lookup(key) is .Some(fd) { close(fd) }
     }
     v.roots = Map.new<i32, i32>()
 }
 
+fn ApplicationVfs.can_change(v: ApplicationVfs) -> bool {
+    v.worker >= 0 || v.docker.factory >= 0
+}
+
 fn application_paths(k: Kernel) -> bool {
-    // A Docker task can switch filesystem IDs and have its own AppArmor
-    // label. System tasks can also switch roots. Inner Landlock listeners
-    // are excluded at dispatch, before opening any file on their behalf.
-    !k.system_guest && !k.docker && k.broker < 0 && !k.proxied
+    // Docker requires a matching filesystem worker. System tasks can
+    // also switch roots. Inner Landlock listeners are excluded before
+    // opening any file on their behalf.
+    !k.system_guest && (!k.docker || k.vfs.docker.factory >= 0) && k.broker < 0 && !k.proxied
 }
 
 priv fn ApplicationVfs.root(mut v: ApplicationVfs, r: Request) -> i32 needs { Linux } fails { std.os.Errno } {
@@ -66,20 +72,18 @@ priv fn lookup_scope(absolute: bool, resolve: u64) -> u64 {
 // magic links need the task's own root and procfs interpretation.
 fn ApplicationVfs.pin(mut v: ApplicationVfs, r: Request, name: [u8], slot: u64, nofollow: bool, resolve: u64)
     -> i32 needs { Linux } fails { std.os.Errno } {
+    if !v.file_actor(r)? { return -1 }
     if name.len() == 0 { return application_base(r, slot)? }
     let absolute = name[0] == 47
     let root = absolute && (resolve & 24) == 0
     let base = if root { v.root(r)? } else { application_base(r, slot)? }
     defer { if !root { close(base) } }
-    let data = std.bytes.Bytes.new()
-    data.push_bytes(name)
-    data.push_byte(0)
     let flags = (O_PATH | CLOEXEC | (if nofollow { NOFOLLOW } else { 0 })).to_u64()
     let scope = lookup_scope(absolute, resolve)
     // An ordinary miss must be answered here too. Distinguish a symlink
     // walk so /dev/stdin and links into /proc/self stay caller-relative.
     try {
-        return Linux.anchored(437, base.to_i64(), data, [flags, 0, scope | 4], 24)?.to_i32()
+        return v.lookup_file(base, name, flags, scope | 4)?
     } catch {
         std.os.Errno { code: 40 } => if (resolve & 4) != 0 { fail std.os.Errno { code: 40 } },
         std.os.Errno { code: 18 } => {
@@ -88,10 +92,25 @@ fn ApplicationVfs.pin(mut v: ApplicationVfs, r: Request, name: [u8], slot: u64, 
         },
         _ => ?,
     }
-    try { Linux.anchored(437, base.to_i64(), data, [flags, 0, scope], 24)?.to_i32() } catch {
+    try { v.lookup_file(base, name, flags, scope)? } catch {
         std.os.Errno { code: 2 } | std.os.Errno { code: 18 } | std.os.Errno { code: 40 } => -1,
         _ => ?,
     }
+}
+
+priv fn ApplicationVfs.lookup_file(v: ApplicationVfs, base: i32, name: [u8], flags: u64, scope: u64)
+    -> i32 needs { Linux } fails { std.os.Errno } {
+    if v.docker.factory >= 0 {
+        let packet = change_packet(437, 0, flags.to_u32() & 0x20000, scope.to_u32(), name)
+        let file = application_exchange(v.worker, packet, [base])?
+        errdefer close(file)
+        if (Linux.fcntl(file, 3, 0)? & O_PATH) == 0 { fail std.os.Errno { code: 5 } }
+        return file
+    }
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(name)
+    data.push_byte(0)
+    Linux.anchored(437, base.to_i64(), data, [flags, 0, scope], 24)?.to_i32()
 }
 
 fn application_metadata(mut v: ApplicationVfs, r: Request, name: [u8], tasks: Vec<Task>, mut window: InitMemory)
@@ -100,6 +119,12 @@ fn application_metadata(mut v: ApplicationVfs, r: Request, name: [u8], tasks: Ve
     let slot = if legacy { 0xffffff9cu64 } else { r.a & 0xffffffff }
     let flags = if r.nr == 332 { r.c } else if r.nr == 262 || r.nr == 439 { r.d } else { 0 }
     let link = r.nr == 89 || r.nr == 267
+    // Real-ID access probes, symlink contents and empty paths require
+    // caller-specific checks outside the worker's lookup protocol.
+    if v.docker.factory >= 0 && (link || name.len() == 0 || r.nr == 21 || r.nr == 269 || r.nr == 439) {
+        r.direct()
+        return
+    }
     if name.len() == 0 && (flags & 0x1000) == 0 && r.nr != 267 { fail std.os.Errno { code: 2 } }
     let nofollow = link || r.nr == 6 || (flags & 256) != 0
     let file = v.pin(r, name, slot, nofollow, 0)?
@@ -108,6 +133,11 @@ fn application_metadata(mut v: ApplicationVfs, r: Request, name: [u8], tasks: Ve
     if name.len() != 0 && kernel_filesystem(fs_type(file)?) { r.direct(); return }
     if link {
         if name.len() == 0 && kernel_filesystem(fs_type(file)?) { r.direct(); return }
+        // Linux reports ENOENT for readlinkat(nonlink, "", ...), but
+        // EINVAL for a named nonlink. Pinning must preserve this distinction.
+        if name.len() != 0 && (stat_words(file)?[3] & 0xf000) != 0xa000 {
+            fail std.os.Errno { code: 22 }
+        }
         let size = std.num.min(4096, (if legacy { r.c } else { r.d }) & 0xffffffff)
         let out = std.bytes.Bytes.zeroed(size)
         let n = Linux.readlink_fd(267, file.to_i64(), c"", mut out.slice_mut(0, size), size)?.to_u64()
@@ -138,9 +168,19 @@ fn application_open(mut v: ApplicationVfs, r: Request, name: [u8], flags: u64, r
     if (kind != 0x8000 && kind != 0x4000) || kernel_filesystem(fs_type(pin)?) { r.direct(); return }
     if (flags & 0x10000) != 0 && kind != 0x4000 { fail std.os.Errno { code: 20 } }
     let mode = flags.to_i32() | CLOEXEC
-    let fd = open("/proc/self/fd/$pin", mode | 0x800, 0)?
+    let fd = if v.docker.factory >= 0 {
+        if !r.valid() { return }
+        application_exchange(v.worker, change_packet(2, 0, flags.to_u32(), 0, b""), [pin])?
+    } else { open("/proc/self/fd/$pin", mode | 0x800, 0)? }
     let owned = false
     defer { if !owned { close(fd) } }
+    if v.docker.factory >= 0 {
+        let st = stat_words(fd)?
+        let source = stat_words(pin)?
+        if st[0] != source[0] || st[1] != source[1] || (Linux.fcntl(fd, 3, 0)? & 0x200003) != 0 {
+            fail std.os.Errno { code: 5 }
+        }
+    }
     if (mode & 0x800) == 0 { let _ = Linux.fcntl(fd, 4, mode)? }
     owned = v.tables.publish(r, fd, flags.to_u32())?
     v.opens = v.opens + 1

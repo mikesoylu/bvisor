@@ -1,0 +1,211 @@
+"""Native Linux and userspace TCP loopback behavior."""
+import errno
+import os
+import select
+import socket
+import struct
+import threading
+import time
+
+S = socket.SOL_SOCKET
+
+
+def error(op, expected):
+    try:
+        op()
+    except OSError as exc:
+        assert exc.errno == expected, (exc, expected)
+    else:
+        raise AssertionError(expected)
+
+
+def stream(family):
+    s = socket.socket(family, socket.SOCK_STREAM)
+    assert s.getsockopt(S, socket.SO_DOMAIN) == family
+    assert s.getsockopt(S, socket.SO_TYPE) == socket.SOCK_STREAM
+    assert s.getsockopt(S, socket.SO_PROTOCOL) == socket.IPPROTO_TCP
+    assert not os.get_inheritable(s.fileno())
+    return s
+
+
+def rows(s):
+    name = 'tcp' if s.family == socket.AF_INET else 'tcp6'
+    records = open('/proc/net/' + name).read().splitlines()[1:]
+    ino = os.fstat(s.fileno()).st_ino
+    data, = [r.split() for r in records if len(r.split()) >= 10 and int(r.split()[9]) == ino]
+    assert int(data[1].split(':')[1], 16) == s.getsockname()[1]
+    assert all(int(r.split()[6]) != ino for r in open('/proc/net/unix').read().splitlines()[1:] if r.strip())
+    return data
+
+
+for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
+    with stream(family) as server, stream(family) as client:
+        error(server.getpeername, errno.ENOTCONN)
+        server.bind((host, 0))
+        dest = server.getsockname()
+        assert dest[1] > 0
+        server.setsockopt(S, socket.SO_KEEPALIVE, 1)
+        server.listen(8)
+        with stream(family) as other:
+            error(lambda: other.bind(dest), errno.EADDRINUSE)
+        server.setblocking(False)
+        assert server.getsockopt(S, socket.SO_ACCEPTCONN) == 1
+        assert int(rows(server)[3], 16) == 10
+        listener_events = select.poll()
+        listener_events.register(server, select.POLLIN | select.POLLOUT)
+        assert not listener_events.poll(0)
+        error(server.accept, errno.EAGAIN)
+        client.setblocking(False)
+        assert client.connect_ex(dest) == errno.EINPROGRESS
+        assert select.select([], [client], [], 1)[1] == [client]
+        assert client.getsockopt(S, socket.SO_ERROR) == 0
+        assert client.getpeername() == dest
+        assert listener_events.poll(1000) == [(server.fileno(), select.POLLIN)]
+        with server.dup() as other:
+            assert select.select([other], [], [], 1)[0] == [other]
+            child, address = other.accept()
+        with child:
+            assert int(rows(child)[3], 16) == 1
+            assert child.getpeername() == client.getsockname() == address
+            assert child.getsockname() == dest
+            assert not os.get_inheritable(child.fileno())
+            assert os.get_blocking(child.fileno())
+            assert child.getsockopt(S, socket.SO_KEEPALIVE) == 1
+            assert child.getsockopt(S, socket.SO_PEERCRED, 12) == struct.pack("iii", 0, -1, -1)
+            assert not select.select([server], [], [], 0)[0]
+            assert client.sendmsg([b'one', b'two']) == 6
+            assert child.recv(3, socket.MSG_PEEK) == b'one'
+            assert child.recvmsg(6, 64, socket.MSG_WAITALL) == (b'onetwo', [], 0, None)
+            with child.dup() as alias:
+                alias.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                assert child.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) == 1
+                assert os.writev(alias.fileno(), [b's', b'tream']) == 6
+            client.setblocking(True)
+            assert client.recv(6, socket.MSG_WAITALL) == b'stream'
+            # httpd-style child processes move accepted sockets to a
+            # low slot before reading a request. The alias must retain
+            # its TCP identity and bidirectional byte stream.
+            target = os.open('/dev/null', os.O_RDWR)
+            os.dup2(child.fileno(), target)
+            with socket.socket(fileno=target) as dup:
+                assert dup.family == family and dup.getpeername() == address
+                client.sendall(b'GET')
+                assert os.read(target, 3) == b'GET'
+                assert os.write(target, b'ok') == 2
+                assert client.recv(2, socket.MSG_WAITALL) == b'ok'
+            child.setsockopt(6, 36, 1)
+            client.sendall(b'abcdefg')
+            data, extra, flags, source = child.recvmsg(4, 64)
+            assert (data, flags, source) == (b'abcd', 0, None)
+            assert extra == [(6, 36, struct.pack("I", 3))], extra
+            assert child.recv(3) == b'efg'
+            if os.uname().release.endswith('-bvisor'):
+                # A TCP connection cannot carry Unix descriptor grants.
+                rights = struct.pack('i', 1)
+                error(lambda: client.sendmsg([b'x'], [(S, socket.SCM_RIGHTS, rights)]), errno.EPERM)
+            client.shutdown(socket.SHUT_WR)
+            assert child.recv(2) == b''
+            child.sendall(b'end')
+            child.shutdown(socket.SHUT_WR)
+            assert client.recv(3) == b'end' and client.recv(1) == b''
+
+    # Blocking accept must not stall the context that handles connect.
+    with stream(family) as listener:
+        listener.bind((host,0))
+        listener.listen()
+        listener.setsockopt(S, socket.SO_RCVTIMEO, struct.pack('ll', 0, 20000))
+        error(listener.accept, errno.EAGAIN)
+        listener.setsockopt(S, socket.SO_RCVTIMEO, struct.pack('ll', 2, 0))
+        target = listener.getsockname()
+        def produce():
+            time.sleep(.03)
+            with stream(family) as writer:
+                writer.connect(target)
+                writer.sendall(b'message')
+                assert writer.recv(1) == b'.'
+
+        worker = threading.Thread(target=produce)
+        worker.start()
+        conn, src = listener.accept()
+        with conn:
+            assert conn.getpeername() == src
+            assert conn.recv(7, socket.MSG_WAITALL) == b'message'
+            conn.sendall(b'.')
+        worker.join(timeout=3)
+        assert not worker.is_alive()
+
+    # Closed listeners release their ports. Both connection modes
+    # report the same refusal, via errno and SO_ERROR respectively.
+    with stream(family) as port:
+        port.bind((host,0))
+        dst = port.getsockname()
+        with stream(family) as test:
+            error(lambda: test.connect(dst), errno.ECONNREFUSED)
+        with stream(family) as test:
+            test.setblocking(False)
+            assert test.connect_ex(dst) == errno.EINPROGRESS
+            assert select.select([], [test], [], 1)[1]
+            notifications = select.poll()
+            notifications.register(test, select.POLLERR)
+            events = notifications.poll(1000)
+            assert events and events[0][1] & select.POLLERR, events
+            assert test.getsockopt(S, socket.SO_ERROR) == errno.ECONNREFUSED
+            assert test.getsockopt(S, socket.SO_ERROR) == 0
+
+with stream(socket.AF_INET6) as server, stream(socket.AF_INET) as client:
+    server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    server.bind(('::', 0))
+    server.listen()
+    client.connect(('127.0.0.1', server.getsockname()[1]))
+    child, source = server.accept()
+    with child:
+        assert source[:2] == ('::ffff:127.0.0.1', client.getsockname()[1])
+        assert child.getsockname()[0] == '::ffff:127.0.0.1'
+        assert child.getpeername() == source
+
+# The runtime owns a bounded table. Closed generations and their
+# accepted peers must not count against the long-lived server's quota.
+with stream(socket.AF_INET) as server:
+    server.bind(('127.0.0.1', 0))
+    server.listen()
+    target = server.getsockname()
+    for i in range(270):
+        with socket.socket() as client:
+            client.connect(target)
+            conn, address = server.accept()
+            with conn:
+                assert conn.getpeername() == address
+
+
+# Bulk transfers must work in both directions on a connected stream.
+# They must never consume a passive listener's readiness indicator.
+with stream(socket.AF_INET) as server, stream(socket.AF_INET) as client:
+    server.bind(('127.0.0.1', 0))
+    server.listen(2)
+    client.connect(server.getsockname())
+    rd, wr = os.pipe()
+    doc = os.memfd_create("stream")
+    try:
+        os.write(doc, b"header")
+        error(lambda: os.sendfile(server.fileno(), doc, 0, 6), errno.EPIPE)
+        error(lambda: os.splice(server.fileno(), wr, 1, flags=os.SPLICE_F_NONBLOCK), errno.ENOTCONN)
+        with server.accept()[0] as child:
+            # Each write exceeds one bounded supervisor memory copy.
+            payload = bytes(range(256)) * 640
+            for write in (client.send, lambda data: client.sendmsg([data]),
+                          lambda data: os.writev(client.fileno(), [data])):
+                amount = write(payload)
+                assert 0 < amount <= len(payload)
+                assert child.recv(amount, socket.MSG_WAITALL) == payload[:amount]
+            assert os.sendfile(client.fileno(), doc, 0, 6) == 6
+            assert child.recv(6) == b"header"
+            os.write(wr, b'abcdefg')
+            assert os.splice(rd, child.fileno(), 7) == 7
+            assert os.splice(client.fileno(), wr, 7) == 7
+            assert os.read(rd, 7) == b'abcdefg'
+    finally:
+        os.close(rd)
+        os.close(wr)
+        os.close(doc)
+
+print('TCP loopback passed')
