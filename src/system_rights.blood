@@ -1,0 +1,118 @@
+namespace bvisor
+
+// Only the system launcher seeds these bits. They do not correspond
+// to any permission in the Linux credential of a guest thread.
+const SYSTEM_PERMITTED: u32 = 1
+const SYSTEM_EFFECTIVE: u32 = 2
+const SYSTEM_BOUND: u32 = 4
+const SYSTEM_ADMIN: u32 = 7
+const SYS_CHROOT: u64 = 0x40000
+
+fn admin_rights(k: Kernel, tid: i32) -> u32 {
+    k.rights.lookup(tid) ?? 0
+}
+
+fn set_rights(mut k: Kernel, tid: i32, state: u32) {
+    if state == 0 { let _ = k.rights.remove(tid) }
+    else { k.rights.insert(tid, state) }
+}
+
+// Recheck the kernel's actual authority. This prevents a change of
+// credentials or a service's narrower profile from retaining access to
+// the supervisor's mount and namespace interfaces.
+fn administrative_mask(status: str, grant: u32, field: str, bit: u32) -> u64 {
+    let real = system_capabilities(status, field) ?? { return 0 }
+    if (grant & bit) == 0 || (real & SYS_CHROOT) == 0 { return real }
+    real | UTS_CAP.to_u64()
+}
+
+fn request_rights(k: Kernel, r: Request) -> u32 {
+    if !k.system_guest || k.restricted.contains(r.fd) { return 0 }
+    admin_rights(k, r.tid.to_i32())
+}
+
+fn system_capget(k: Kernel, r: Request) needs { Linux } {
+    let grant = request_rights(k, r)
+    let target = r.tid.to_i32()
+    let private = k.pids.space.members.contains(target)
+    if (!private && grant == 0) || r.b == 0 { r.direct(); return }
+    let header = r.input(r.a, 8) ?? { r.respond(0, 14); return }
+    let version = std.bytes.load_u32_le(header, 0)
+    let size = match version {
+        0x19980330 => 12u64,
+        0x20071026 | 0x20080522 => 24u64,
+        _ => { r.direct(); return },
+    }
+    let who = std.bytes.load_u32_le(header, 4)
+    if who != 0 && private {
+        let found = k.pids.target(target, who) ?? { r.respond(0, 3); return }
+        target = found.0
+        grant = if k.restricted.contains(r.fd) { 0 } else { admin_rights(k, target) }
+    } else if who != 0 && who != guest_task_id(r, "NSpid:", true) { r.direct(); return }
+    let status = proc_numeric("/proc/$target/status")
+    if status.is_empty() || !r.valid() { r.respond(0, 3); return }
+    let data = std.bytes.Bytes.zeroed(size)
+    data.put_u32_le(0, administrative_mask(status, grant, "CapEff:", SYSTEM_EFFECTIVE).to_u32())
+    data.put_u32_le(4, administrative_mask(status, grant, "CapPrm:", SYSTEM_PERMITTED).to_u32())
+    data.put_u32_le(8, (system_capabilities(status, "CapInh:") ?? 0).to_u32())
+    r.respond(0, system_output(r, r.b, data))
+}
+
+fn next_admin(current: u32, effective: u32, permitted: u32, inherited: u32) -> u32 fails { std.os.Errno } {
+    if (inherited & UTS_CAP) != 0 || (effective & permitted) != effective ||
+        ((permitted & UTS_CAP) != 0 && (current & SYSTEM_PERMITTED) == 0) { fail std.os.Errno { code: 1 } }
+    let value = current & SYSTEM_BOUND
+    if (effective & UTS_CAP) != 0 { value = value | SYSTEM_EFFECTIVE }
+    if (permitted & UTS_CAP) != 0 { value = value | SYSTEM_PERMITTED }
+    value
+}
+
+// Consume one snapshot at the seccomp stop. SYS_ADMIN can only be
+// retained virtually. Linux validates and applies every real change.
+// The tracer commits the virtual drop only on a successful syscall exit.
+fn system_capset(tid: i32, current: u32, mut regs: std.bytes.Bytes) -> u32 needs { Linux } fails { std.os.Errno } {
+    let header = stopped_bytes(tid, std.bytes.load_u64_le(regs, 112), 8) ?? { fail std.os.Errno { code: 14 } }
+    let size = match std.bytes.load_u32_le(header, 0) {
+        0x19980330 => 12u64,
+        0x20071026 | 0x20080522 => 24u64,
+        _ => fail std.os.Errno { code: 22 },
+    }
+    let data = stopped_bytes(tid, std.bytes.load_u64_le(regs, 104), size) ?? { fail std.os.Errno { code: 14 } }
+    let effective = std.bytes.load_u32_le(data, 0)
+    let permitted = std.bytes.load_u32_le(data, 4)
+    let next = next_admin(current, effective, permitted, std.bytes.load_u32_le(data, 8))?
+    let narrowed = false
+    if (current & (SYSTEM_BOUND | SYSTEM_PERMITTED)) == SYSTEM_PERMITTED && system_cap_mask(data) is .Some(mask) {
+        // runc dropped the bounding bit before setting its OCI list.
+        data.put_u32_le(0, mask)
+        data.put_u32_le(4, mask)
+        narrowed = true
+    } else if (permitted & UTS_CAP) != 0 {
+        data.put_u32_le(0, effective & (0xffffffff ^ UTS_CAP))
+        data.put_u32_le(4, permitted ^ UTS_CAP)
+        narrowed = true
+    }
+    if !narrowed { return next }
+    let sp = std.bytes.load_u64_le(regs, 152)
+    if sp < 256 || sp >= 0x8000000000000000 { fail std.os.Errno { code: 14 } }
+    let src = copy_in(data)?
+    defer Linux.free(src)
+    if Linux.write_init(tid, [src, size], 1, [sp - 160, size], 1, 0)? != size.to_i64() { fail std.os.Errno { code: 14 } }
+    regs.put_u64_le(104, sp - 160)
+    next
+}
+
+test "system administration is absent from guest Linux credentials" {
+    assert (SYSTEM_CAPS & UTS_CAP) == 0 && (SYSTEM_DOCKER_CAPS & UTS_CAP) == 0
+    let status = "CapEff:\t00000000000405fb\n"
+    assert administrative_mask(status, SYSTEM_ADMIN, "CapEff:", SYSTEM_EFFECTIVE) == 0x2405fb
+    assert administrative_mask(status, 0, "CapEff:", SYSTEM_EFFECTIVE) == 0x405fb
+    assert administrative_mask("CapEff:\t0\n", SYSTEM_ADMIN, "CapEff:", SYSTEM_EFFECTIVE) == 0
+    assert next_admin(7, 0, UTS_CAP, 0)? == 5
+    assert next_admin(5, UTS_CAP, UTS_CAP, 0)? == 7
+    assert next_admin(7, 0, 0, 0)? == 4
+    assert next_admin(3, UTS_CAP, UTS_CAP, 0)? == 3
+    assert (try next_admin(4, UTS_CAP, UTS_CAP, 0)).is_err()
+    assert (try next_admin(7, UTS_CAP, 0, 0)).is_err()
+    assert (try next_admin(7, 0, 0, UTS_CAP)).is_err()
+}

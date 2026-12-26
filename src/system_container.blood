@@ -111,10 +111,10 @@ fn join_system_guest(ns: Vec<i32>) needs { Linux } fails { std.os.Errno } {
     let _ = Linux.chdir(c"/")?
 }
 
-// Never put NET_ADMIN, NET_RAW, MKNOD, AUDIT_WRITE or SETFCAP in any guest set.
+// Never put SYS_ADMIN, NET_ADMIN, NET_RAW, MKNOD, AUDIT_WRITE or SETFCAP in any guest set.
 // runc still requests the last four in its default OCI list.
 const SYSTEM_DOCKER_CAPS: u32 = 0xa80425fb
-const SYSTEM_CAPS: u32 = 0x405fb | 0x200000
+const SYSTEM_CAPS: u32 = 0x405fb
 
 fn system_credentials() needs { Linux } fails { std.os.Errno } {
     let _ = Linux.prctl(38, 1, 0, 0, 0)?
@@ -160,7 +160,22 @@ fn system_filter(mut b: std.bytes.Bytes, config: FilterConfig, launcher: bool) {
         rule(mut b, 31, NOTIFY)
         rule(mut b, 240, NOTIFY)
         rule(mut b, 241, NOTIFY)
+        rule(mut b, 78, NOTIFY)
+        rule(mut b, 217, NOTIFY)
+        rule(mut b, 125, NOTIFY)
         rule(mut b, 126, TRACE_SCALAR | 126)
+        for nr in [39u32, 57, 58, 62, 109, 110, 121, 124, 129, 143, 148, 186, 200, 234, 297, 310, 311, 424, 434] {
+            rule(mut b, nr, TRACE_SCALAR | nr)
+        }
+        // The trusted loader still sets its own limits and affinity
+        // before the tracer loop begins. PID zero always means self.
+        for nr in [203u32, 302] {
+            let target = std.bytes.Bytes.new()
+            insn(mut target, 0x20, 0, 0, 16)
+            rule(mut target, 0, ALLOW)
+            ret(mut target, TRACE_SCALAR | nr)
+            guarded(mut b, nr, target)
+        }
         if !config.guest_fuse {
             let write = std.bytes.Bytes.new()
             insn(mut write, 0x20, 0, 0, 16)
@@ -179,11 +194,7 @@ fn system_filter(mut b: std.bytes.Bytes, config: FilterConfig, launcher: bool) {
     insn(mut clone, 0x20, 0, 0, 16)
     insn(mut clone, 0x45, 0, 1, 0xffffffff ^ (SAFE_CLONE_FLAGS | SYSTEM_NAMESPACES | 0x40807f))
     ret(mut clone, EPERM)
-    if !launcher {
-        insn(mut clone, 0x45, 0, 1, SYSTEM_NAMESPACES)
-        ret(mut clone, TRACE_SCALAR | 56)
-    }
-    ret(mut clone, ALLOW)
+    ret(mut clone, if launcher { ALLOW } else { TRACE_SCALAR | 56 })
     guarded(mut b, 56, clone)
     if launcher {
         scalar_flags(mut b, 272, 16, SYSTEM_NAMESPACES | SHARE_UNDO | 0x600)
@@ -264,6 +275,14 @@ fn system_filter(mut b: std.bytes.Bytes, config: FilterConfig, launcher: bool) {
     guarded(mut b, 250, key)
     let ctl = std.bytes.Bytes.new()
     insn(mut ctl, 0x20, 0, 0, 16)
+    if !launcher {
+        for op in [23u32, 24] {
+            insn(mut ctl, 0x15, 0, 4, op)
+            insn(mut ctl, 0x20, 0, 0, 24)
+            rule(mut ctl, 21, TRACE_SCALAR | 157)
+            ret(mut ctl, ALLOW)
+        }
+    }
     for opt in [4u32, 8, 22, 23, 24, 28, 47, 65, 66] { rule(mut ctl, opt, ALLOW) }
     insn(mut ctl, 0x20, 0, 0, 0)
     guarded(mut b, 157, ctl)
@@ -314,15 +333,6 @@ fn system_capabilities(status: str, field: str) -> u64 fails { Error } {
     image_number(descriptor_info(status, field)?)?
 }
 
-// Only the transition from the system profile to an inner container
-// may narrow an OCI list. runc drops SYS_ADMIN from the bounding set
-// first. Ordinary capset requests must retain Linux's EPERM behavior.
-fn entering_container(status: str) -> bool {
-    let permitted = system_capabilities(status, "CapPrm:") ?? { return false }
-    let bound = system_capabilities(status, "CapBnd:") ?? { return false }
-    (permitted & 0x200000) != 0 && (bound & 0x200000) == 0
-}
-
 priv fn stopped_bytes(tid: i32, addr: u64, size: u64) -> Option<std.bytes.Bytes> needs { Linux } {
     if addr == 0 || addr >= 0x8000000000000000 { return .None }
     let p = checked_alloc(size) ?? { return .None }
@@ -333,30 +343,7 @@ priv fn stopped_bytes(tid: i32, addr: u64, size: u64) -> Option<std.bytes.Bytes>
     .Some(data)
 }
 
-fn system_capset(tid: i32, mut regs: std.bytes.Bytes) -> bool needs { Linux } {
-    let sp = std.bytes.load_u64_le(regs, 152)
-    if sp < 256 || sp >= 0x8000000000000000 { return false }
-    let .Some(header) = stopped_bytes(tid, std.bytes.load_u64_le(regs, 112), 8) else { return false }
-    if std.bytes.load_u64_le(header, 0) != 0x20080522 { return false }
-    let .Some(data) = stopped_bytes(tid, std.bytes.load_u64_le(regs, 104), 24) else { return false }
-    let .Some(mask) = system_cap_mask(data) else { return false }
-    if !entering_container(proc_numeric("/proc/$tid/status")) { return false }
-    data.put_u32_le(0, mask)
-    data.put_u32_le(4, mask)
-    let src = copy_in(data) ?? { return false }
-    defer Linux.free(src)
-    if (Linux.write_init(tid, [src, 24], 1, [sp - 160, 24], 1, 0) ?? -1) != 24 { return false }
-    regs.put_u64_le(104, sp - 160)
-    true
-}
-
 test "Docker capability narrowing only removes unsupported rights at the inner boundary" {
-    let status = "CapPrm:\t00000000002405fb\nCapBnd:\t00000000000405fb\n"
-    assert entering_container(status)
-    assert !entering_container("CapPrm:\t200000\nCapBnd:\t200000")
-    assert !entering_container("CapPrm:\t0\nCapBnd:\t0")
-    assert !entering_container("CapPrm:\t200000")
-    assert !entering_container("Name:\tCapPrm:\t200000\nCapBnd:\t0")
     let data = std.bytes.Bytes.zeroed(24)
     assert system_cap_mask(data).is_none()
     data.put_u32_le(0, SYSTEM_DOCKER_CAPS)
@@ -493,7 +480,7 @@ test "system services can only stack filters and acquire private terminals" {
     assert evaluate(profile, data)? == NOTIFY
 }
 
-test "only namespace changes and hostname writes need membership checks" {
+test "PID creation and namespace changes need membership checks" {
     let profile = workload_filter(FilterConfig { backend: .Systrap, system_guest: true })
     let data = std.bytes.Bytes.zeroed(64)
     data.put_u32_le(4, 0xc000003e)
@@ -509,12 +496,12 @@ test "only namespace changes and hostname writes need membership checks" {
         data.put_u32_le(off, UTS_NAMESPACE | 0x10000000)
         assert evaluate(profile, data)? == EPERM
         data.put_u32_le(off, 0)
-        assert evaluate(profile, data)? == (if nr == 308 { TRACE_SCALAR | nr } else { ALLOW })
+        assert evaluate(profile, data)? == (if nr == 272 { ALLOW } else { TRACE_SCALAR | nr })
         for bit in [0x20000u32, 0x02000000, 0x04000000, 0x08000000, 0x20000000, 0x40000000] {
             data.put_u32_le(off, bit)
             assert evaluate(profile, data)? == (TRACE_SCALAR | nr)
         }
         data.put_u32_le(off, 0x600)
-        assert evaluate(profile, data)? == (if nr == 308 { EPERM } else { ALLOW })
+        assert evaluate(profile, data)? == (if nr == 308 { EPERM } else if nr == 56 { TRACE_SCALAR | nr } else { ALLOW })
     }
 }

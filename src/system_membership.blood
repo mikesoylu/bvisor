@@ -41,11 +41,13 @@ fn cancel_membership(mut k: Kernel, tid: i32) needs { Linux } {
     k.system_ipc.cancel(tid)
     k.routes.space.cancel(tid)
     k.mount_space.cancel(tid)
+    k.pids.space.cancel(tid)
     discard_root_switch(mut k, tid)
 }
 
-priv fn reserve_membership(mut k: Kernel, tid: i32, flags: u32) needs { Linux } fails { std.os.Errno } {
+priv fn reserve_membership(mut k: Kernel, tid: i32, flags: u32, clone: bool) needs { Linux } fails { std.os.Errno } {
     errdefer cancel_membership(mut k, tid)
+    if (flags & PID_NAMESPACE) != 0 { k.pids.reserve(tid, clone)? }
     if (flags & MOUNT_NAMESPACE) != 0 { reserve_mount(mut k, tid, -1)? }
     if (flags & UTS_NAMESPACE) != 0 {
         k.system_names.check_slot(tid)?
@@ -86,7 +88,7 @@ fn system_transition(mut k: Kernel, tid: i32, nr: u64, mut regs: std.bytes.Bytes
     needs { Linux } fails { std.os.Errno } {
     let first = std.bytes.load_u64_le(regs, 112)
     let private_undo = nr == 272 && (first & SHARE_UNDO.to_u64()) != 0
-    if (!private_undo || (first & SYSTEM_NAMESPACES.to_u64()) != 0) && !task_authority(tid, 0x200000) {
+    if (!private_undo || (first & SYSTEM_NAMESPACES.to_u64()) != 0) && !task_authority(tid, admin_rights(k, tid), 0x200000) {
         fail std.os.Errno { code: 1 }
     }
     if nr == 308 {
@@ -97,6 +99,13 @@ fn system_transition(mut k: Kernel, tid: i32, nr: u64, mut regs: std.bytes.Bytes
         if fs_type(fd)? == 0x50494446 {
             if flags == 0 { fail std.os.Errno { code: 22 } }
             let who = namespace_task(tid, fd)?
+            if !k.pids.visible(k.pids.space.group(tid), who) { fail std.os.Errno { code: 3 } }
+            if (flags & PID_NAMESPACE) != 0 {
+                if flags != PID_NAMESPACE { fail std.os.Errno { code: 22 } }
+                let id = k.pids.space.group(who)
+                k.pids.select(tid, id)?
+                return false
+            }
             if (flags & MOUNT_NAMESPACE) != 0 {
                 if flags != MOUNT_NAMESPACE { fail std.os.Errno { code: 22 } }
                 let ns = k.mount_space.descriptor(who, "mnt")?
@@ -129,6 +138,12 @@ fn system_transition(mut k: Kernel, tid: i32, nr: u64, mut regs: std.bytes.Bytes
         }
         let kind = namespace_type(fd) ?? { fail std.os.Errno { code: 22 } }
         if (kind & SYSTEM_NAMESPACES) == 0 || (flags != 0 && flags != kind) { fail std.os.Errno { code: 22 } }
+        if kind == PID_NAMESPACE {
+            let id = stat_words(fd)?[1]
+            if id != k.pids.space.root { check_owned_namespace(tid, fd, kind)? }
+            k.pids.select(tid, id)?
+            return false
+        }
         check_owned_namespace(tid, fd, kind)?
         if kind == MOUNT_NAMESPACE {
             reserve_mount(mut k, tid, fd)?
@@ -143,10 +158,7 @@ fn system_transition(mut k: Kernel, tid: i32, nr: u64, mut regs: std.bytes.Bytes
         }
         else if kind == NET_NAMESPACE { join_namespace(mut k.routes.space, tid, fd, b"")? }
         else if kind == CGROUP_NAMESPACE { join_namespace(mut k.system_groups, tid, fd, b"")? }
-        else {
-            regs.put_u64_le(104, kind.to_u64())
-            return true
-        }
+        else { fail std.os.Errno { code: 22 } }
         return false
     }
     if (nr != 56 && nr != 272) || (!private_undo && (first & SYSTEM_NAMESPACES.to_u64()) == 0) { fail std.os.Errno { code: 22 } }
@@ -154,12 +166,13 @@ fn system_transition(mut k: Kernel, tid: i32, nr: u64, mut regs: std.bytes.Bytes
     // creation of an IPC namespace, even after removing virtual flags.
     if nr == 56 && (first & 0x08040000) == 0x08040000 { fail std.os.Errno { code: 22 } }
     if nr == 56 && (first & 0x20200) == 0x20200 { fail std.os.Errno { code: 22 } }
-    let managed = first & (BLOOD_NAMESPACES | MOUNT_NAMESPACE | (if private_undo { SHARE_UNDO } else { 0 })).to_u64()
-    if managed == 0 { return true }
-    reserve_membership(mut k, tid, managed.to_u32())?
+    if nr == 56 && (first & 0x20000000) != 0 && (first & 0x18000) != 0 { fail std.os.Errno { code: 22 } }
+    let managed = first & (SYSTEM_NAMESPACES | (if private_undo { SHARE_UNDO } else { 0 })).to_u64()
+    reserve_membership(mut k, tid, managed.to_u32(), nr == 56)?
     let remaining = first ^ managed
     if nr == 272 && (managed & MOUNT_NAMESPACE.to_u64()) != 0 { remaining = remaining | 0x200 }
     if nr == 272 && remaining == 0 {
+        k.pids.born(tid, tid, false)
         commit_membership(mut k, tid, tid)
         if private_undo { k.sems.owners.leave(tid) }
         return false
@@ -168,19 +181,24 @@ fn system_transition(mut k: Kernel, tid: i32, nr: u64, mut regs: std.bytes.Bytes
     true
 }
 
-priv fn proc_ns_pid(r: Request, name: str) -> i32 needs { Linux } {
+priv fn proc_ns_pid(p: SystemPids, r: Request, name: str) -> i32 needs { Linux } {
     let local = id_number(name) ?? { return 0 }
     if local <= 0 || "$local" != name { return 0 }
+    if p.space.members.contains(r.tid.to_i32()) {
+        let found = p.target(r.tid.to_i32(), local.to_u32()) ?? { return 0 }
+        if !r.valid() { return 0 }
+        return found.0
+    }
     request_target(r, local.to_u32()).to_i32()
 }
 
-fn proc_ns_thread(r: Request, name: str) -> i32 needs { Linux } {
+fn proc_ns_thread(p: SystemPids, r: Request, name: str) -> i32 needs { Linux } {
     if name == "thread-self" { return r.tid.to_i32() }
     let parts = name.split("/")
     if parts.len() != 1 && (parts.len() != 3 || parts[1] != "task") { return 0 }
-    let leader = if parts[0] == "self" { request_group(r) } else { proc_ns_pid(r, parts[0]) }
+    let leader = if parts[0] == "self" { request_group(r) } else { proc_ns_pid(p, r, parts[0]) }
     if parts.len() == 1 || leader <= 0 { return leader }
-    let tid = proc_ns_pid(r, parts[2])
+    let tid = proc_ns_pid(p, r, parts[2])
     if tid <= 0 { return 0 }
     let group = descriptor_info(proc_numeric("/proc/$tid/status"), "Tgid:") ?? { return 0 }
     if group == "$leader" { tid } else { 0 }
@@ -195,13 +213,23 @@ fn system_ns_entry(k: Kernel, r: Request, path: str) -> i32 needs { Linux } {
     let ipc = path.ends_with("/ns/ipc")
     let network = path.ends_with("/ns/net")
     let mount = path.ends_with("/ns/mnt")
-    let tail = if uts || ipc || network || mount { 7u64 } else if path.ends_with("/ns/cgroup") { 10u64 } else { return -1 }
+    let pid = path.ends_with("/ns/pid")
+    let future = path.ends_with("/ns/pid_for_children")
+    let tail = if uts || ipc || network || mount || pid { 7u64 } else if future { 20u64 } else if path.ends_with("/ns/cgroup") { 10u64 } else { return -1 }
     if path.len() <= 6 + tail { return -1 }
-    let tid = proc_ns_thread(r, path[6..path.len() - tail].clone())
-    if tid <= 0 || (tid != r.tid.to_i32() && tid != request_group(r) && !system_admin(r)) || !r.valid() {
+    let tid = proc_ns_thread(k.pids, r, path[6..path.len() - tail].clone())
+    // A member may observe the same PID handle through its reaper.
+    // It already has this exact handle via /proc/self/ns/pid.
+    let caller = r.tid.to_i32()
+    let own_pid = pid && k.pids.space.members.contains(caller) && k.pids.space.group(tid) == k.pids.space.group(caller)
+    if tid <= 0 || (tid != caller && !own_pid && tid != request_group(r) && !system_admin(r, request_rights(k, r))) || !r.valid() {
         return -1
     }
-    if uts { k.system_names.pins.lookup(k.system_names.group(tid)) ?? -1 }
+    if pid || future {
+        let id = if future { k.pids.future(tid) } else { k.pids.space.group(tid) }
+        k.pids.space.pins.lookup(id) ?? -1
+    }
+    else if uts { k.system_names.pins.lookup(k.system_names.group(tid)) ?? -1 }
     else if mount { k.mount_space.pins.lookup(k.mount_space.group(tid)) ?? -1 }
     else if network { k.routes.space.pins.lookup(k.routes.space.group(tid)) ?? -1 }
     else if ipc { k.system_ipc.pins.lookup(k.system_ipc.group(tid)) ?? -1 }

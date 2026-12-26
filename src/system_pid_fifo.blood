@@ -1,0 +1,79 @@
+namespace bvisor
+
+// runc keeps its startup FIFO as an O_PATH handle across pivot_root.
+// Open only an owner-writable FIFO on private tmpfs. The guest must
+// already hold that exact inode. Never resolve the original pathname.
+struct PidWriter {
+    request: Request
+    flags: u64
+    pin: i32
+    owner: bool
+}
+
+fn PidWriter.attempt(w: PidWriter) -> bool needs { Linux } fails { std.os.Errno } {
+    let r = w.request
+    if !r.valid() { return true }
+    let st = stat_words(w.pin)?
+    if node_kind(st) != 0x1000 || (st[3] & 0x80) == 0 || (st[3] >> 32) != 0 { fail std.os.Errno { code: 13 } }
+    // runc creates a root-owned 0622 pipe before dropping to the
+    // container user. Require write access in every class and no ACL
+    // for non-owners, even when retrying an interrupted handshake.
+    if !w.owner {
+        if (st[3] & 0xfff) != 0x192 { fail std.os.Errno { code: 13 } }
+        let value = std.bytes.Bytes.zeroed(1)
+        let absent = provide { std.mem.Arena } {
+            try {
+                let _ = Linux.getxattr(cstr("/proc/self/fd/${w.pin}")?, c"system.posix_acl_access", mut value.slice_mut(0, 1))?
+                false
+            } catch { std.os.Errno { code } => code == 61 || code == 95 }
+        }
+        if !absent { fail std.os.Errno { code: 13 } }
+    }
+    let fd = try { open("/proc/self/fd/${w.pin}", 1 | 0x800 | CLOEXEC, 0)? } catch {
+        std.os.Errno { code: 6 } if (w.flags & 0x800) == 0 => return false,
+        _ => ?,
+    }
+    defer close(fd)
+    if !same_namespace(fd, w.pin)? { fail std.os.Errno { code: 5 } }
+    if (w.flags & 0x800) == 0 { let _ = Linux.fcntl(fd, 4, 0)? }
+    r.inject(fd, w.flags.to_u32())
+    true
+}
+
+fn private_pid_writer(mut p: SystemPids, r: Request, path: str, flags: u64) -> bool needs { Linux } fails { std.os.Errno } {
+    if !p.space.members.contains(r.tid.to_i32()) || !path.starts_with("/proc/self/fd/") { return false }
+    let slot = id_number(path[14..path.len()]) ?? { return false }
+    if slot < 0 || path != "/proc/self/fd/$slot" || (flags & 0x88901) != flags { return false }
+    let request = r
+    request.a = slot.to_u64()
+    let task = Linux.pidfd(434, r.tid.to_i64(), 128)?
+    defer close(task.to_i32())
+    let fd = request.duplicate_entry(task)?
+    errdefer close(fd)
+    let status = proc_numeric("/proc/${r.tid}/status")
+    if (Linux.fcntl(fd, 3, 0)? & O_PATH) == 0 || fs_type(fd)? != 0x01021994 { fail std.os.Errno { code: 13 } }
+    let job = PidWriter { request: r, pin: fd, flags, owner: ipc_identity(status, "Uid:", 3)? == 0 }
+    if job.attempt()? { close(fd) }
+    else {
+        if p.writers.len() >= 32 { fail std.os.Errno { code: 11 } }
+        p.writers.push(job)
+    }
+    true
+}
+
+// The reader can run on the same listener. Retry nonblocking opens
+// between supervisor polls and discard interrupted notifications.
+fn SystemPids.flush(mut p: SystemPids, listener: i32) needs { Linux } {
+    let i = p.writers.len()
+    while i > 0 {
+        i = i - 1
+        let r = p.writers[i].request
+        if listener == -1 {
+            let done = try { p.writers[i].attempt()? } catch {
+                std.os.Errno { code } => { r.respond(0, code.to_u32()); true },
+            }
+            if !done { continue }
+        } else if listener >= 0 && r.fd != listener { continue }
+        if (try p.writers.swap_remove(i)) is .Ok(item) { close(item.pin) }
+    }
+}

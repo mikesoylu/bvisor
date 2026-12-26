@@ -21,7 +21,7 @@ def run(*argv, **kw):
     return result.stdout.strip()
 
 
-def check_identity(pid, name, guest_pid, ceiling=0x2405FB):
+def check_identity(pid, name, guest_pid, ceiling=0x405FB):
     proc = Path(f"/proc/{pid}")
     assert (proc / "comm").read_text().strip() == name
     status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines())
@@ -31,7 +31,7 @@ def check_identity(pid, name, guest_pid, ceiling=0x2405FB):
     assert status["NoNewPrivs"].strip() == "1"
     assert status["Seccomp"].strip() == "2"
     # Read the real kernel sets from outside the guest. In particular,
-    # no thread can regain NET_ADMIN, NET_RAW, MKNOD, AUDIT_WRITE or
+    # no thread can regain SYS_ADMIN, NET_ADMIN, NET_RAW, MKNOD, AUDIT_WRITE or
     # SETFCAP on exec. Check the ceiling even for inactive permissions.
     for thread in (proc / "task").iterdir():
         try:
@@ -59,16 +59,24 @@ def check_inner(group, init, guest, name, ceiling):
             except (FileNotFoundError, ProcessLookupError):
                 continue
             ns = next((line.split()[1:] for line in lines if line.startswith("NSpid:")), [])
-            if len(ns) == depth + 2 and ns[depth] == target:
-                check_identity(pid, "busybox", 1, ceiling)
+            if len(ns) == depth + 1 and ns[depth] == target:
+                check_identity(pid, "busybox", int(target), ceiling)
                 # Check the real namespaces and the guest view independently.
-                for kind in ("uts", "cgroup", "ipc", "net", "mnt"):
+                for kind in ("uts", "cgroup", "ipc", "net", "mnt", "pid"):
                     assert os.readlink(f"/proc/{pid}/ns/{kind}") == os.readlink(f"/proc/{init}/ns/{kind}")
                     nested = guest("readlink", f"/proc/{target}/ns/{kind}")
                     assert nested != guest("readlink", f"/proc/1/ns/{kind}")
                     view = guest("docker", "exec", name, "/bin/busybox", "readlink", f"/proc/self/ns/{kind}")
                     assert view == nested, (name, kind, view, nested)
+                    if kind == "pid":
+                        assert guest("docker", "exec", name, "/bin/busybox", "readlink", "/proc/1/ns/pid") == view
                 assert guest("docker", "exec", name, "/bin/busybox", "cat", "/proc/self/cgroup") == "0::/"
+                ps = guest("docker", "exec", name, "/bin/busybox", "ps").splitlines()
+                assert len(ps) == 3 and ps[1].split()[0] == "1" and "sleep 90" in ps[1], ps
+                assert ps[2].split()[0] != target and "busybox ps" in ps[2], ps
+                stat = guest("docker", "exec", name, "/bin/busybox", "cat", "/proc/1/stat").split()
+                assert stat[0] == "1" and stat[3] == "0" and stat[25:30] == ["0"] * 5
+                assert stat[34] == "0" and stat[44:52] == ["0"] * 8
                 return
     raise AssertionError(f"missing nested Docker process {name}")
 
@@ -79,7 +87,7 @@ def check_helpers(pid):
     parent = next(line.split()[1] for line in Path(f"/proc/{pid}/status").read_text().splitlines()
                   if line.startswith("PPid:"))
     expected = {"rb-route": 0x1000, "rb-sysctl": 0x201000,
-                "rb-fsctx": 0x200000, "rb-nsfs": 0x200000, "rb-cgns": 0x200000,
+                "rb-fsctx": 0x200000, "rb-nsfs": 0x200000, "rb-cgns": 0x200000, "rb-pidns": 0x200000,
                 "rb-netview": 0x200000, "rb-socket": 0x2000C0, "rb-mqueue": 0x2000CA, "rb-shm": 0, "rb-layers": 0x20001B,
                 "rb-mntattr": 0x240000, "rb-move": 0x240000,
                 "rb-umount": 0x240000, "rb-pivot": 0x240000, "rb-mntview": 0x240000}
@@ -790,6 +798,165 @@ def exercise(binary, rootfs, base, online):
         pid = state["pid"]
         check_identity(pid, "systemd", 1)
         check_helpers(pid)
+        guest("perl", "-e", r"""
+            use strict;
+            my $admin = 1 << 21;
+            my $header = pack("L<2", 0x20080522, 0);
+            sub caps {
+                my $data = "\0" x 24;
+                die "capget $!" if syscall(125, $header, $data) < 0;
+                return unpack("L<6", $data);
+            }
+            sub setcaps {
+                my $set = pack("L<6", @_);
+                die "capset $!" if syscall(126, $header, $set) < 0;
+            }
+            sub denied {
+                die "unexpected authority" if syscall(272, 0x04000000) >= 0 || $! != 1;
+            }
+            my @initial = caps();
+            die "initial grant" unless ($initial[0] & $initial[1] & $admin) && syscall(157, 23, 21, 0, 0, 0) == 1;
+            my @reduced = @initial;
+            $reduced[0] &= ~$admin;
+            setcaps(@reduced);
+            denied();
+            my @after = caps();
+            die "effective admin" if ($after[0] & $admin) || !($after[1] & $admin);
+            setcaps(@initial);
+            die "restore $!" if syscall(272, 0x04000000) < 0;
+            my $invalid = pack("L<6", 1 << 12, 1 << 12, 0, 0, 0, 0);
+            die "bad capset" if syscall(126, $header, $invalid) >= 0 || $! != 1;
+            die "failed capset changed grant" if syscall(272, 0x04000000) < 0;
+            $reduced[1] &= ~$admin;
+            setcaps(@reduced);
+            denied();
+            my $all = pack("L<6", @initial);
+            die "permitted regain" if syscall(126, $header, $all) >= 0 || $! != 1;
+            my $child = fork();
+            die $! unless defined $child;
+            if (!$child) { denied(); exit 0; }
+            die "fork regain" unless waitpid($child, 0) == $child && $? == 0;
+            die "exec regain" if system("unshare -u true 2>/dev/null") == 0;
+            die "prctl $!" if syscall(157, 24, 21, 0, 0, 0) < 0;
+            die "bound admin" if syscall(157, 23, 21, 0, 0, 0) != 0;
+        """)
+        guest("perl", "-e", r"""
+            use strict;
+            sub call {
+                my ($nr, @args) = @_;
+                my $ret = syscall($nr, @args);
+                die "syscall $nr: $!" if $ret < 0;
+                return $ret;
+            }
+            sub deny {
+                my ($nr, @args) = @_;
+                die "unexpected success for $nr" if syscall($nr, @args) >= 0;
+            }
+            my $parent = call(39);
+            my $pin = call(434, $parent, 0);
+            my $origin = readlink("/proc/self/ns/pid") or die $!;
+            my $original = call(257, -100, "/proc/self/ns/pid", 0, 0);
+            pipe(my $gate, my $release) or die $!;
+            my $pid = call(56, 0x20000011, 0, 0, 0, 0);
+            if (!$pid) {
+                close $release;
+                die "gate" unless sysread($gate, my $byte, 1) == 1;
+                close $gate;
+                die "init identity" unless call(39) == 1 && call(186) == 1 && call(110) == 0;
+                die "namespace unchanged" if readlink("/proc/self/ns/pid") eq $origin;
+                deny(308, $original, 0x20000000);
+                deny(308, $pin, 0x20000000);
+                for my $op (62, 200, 434, 145) { deny($op, $parent, 0); }
+                deny(140, 0, $parent);
+                deny(234, $parent, $parent, 0);
+                deny(424, $pin, 0, 0, 0);
+                deny(62, -1, 0);
+                call(62, 1, 0);
+                call(234, 1, 1, 0);
+                my $me = call(434, 1, 0);
+                call(424, $me, 0, 0, 0);
+                deny(424, $me, 0, 0, 4);
+                my $cap = "\0" x 24;
+                my $header = pack("L<2", 0x20080522, $parent);
+                deny(125, $header, $cap);
+                $header = pack("L<2", 0x20080522, 1);
+                die $! if syscall(125, $header, $cap) < 0;
+                die "PID 1 grant" unless unpack("L<", $cap) & 0x200000;
+                my $seen = 0;
+                $SIG{USR1} = sub { $seen = 1 };
+                my $inner = fork();
+                die $! unless defined $inner;
+                if (!$inner) {
+                    die "parent identity" unless call(110) == 1;
+                    call(424, $me, 10, 0, 0);
+                    exit 0;
+                }
+                waitpid($inner, 0);
+                die "signal" unless $seen && $? == 0;
+                exit 0;
+            }
+            close $gate;
+            my $name = readlink("/proc/$pid/ns/pid") or die $!;
+            for my $fd (call(257, -100, "/proc/$pid/ns/pid", 0, 0), call(434, $pid, 0)) {
+                call(308, $fd, 0x20000000);
+                call(3, $fd);
+                die "setns current" unless readlink("/proc/self/ns/pid") eq $origin;
+                die "setns future" unless readlink("/proc/self/ns/pid_for_children") eq $name;
+                my $joined = fork();
+                die $! unless defined $joined;
+                if (!$joined) {
+                    die "joined parent" unless call(39) != 1 && call(110) == 0;
+                    die "joined namespace" unless readlink("/proc/self/ns/pid") eq $name;
+                    call(62, 1, 0);
+                    exit 0;
+                }
+                die "join" unless waitpid($joined, 0) == $joined && $? == 0;
+                call(308, $original, 0x20000000);
+                die "restore" unless readlink("/proc/self/ns/pid_for_children") eq $origin;
+            }
+            die "release" unless syswrite($release, "x", 1) == 1;
+            close $release;
+            die "private pid $?" unless waitpid($pid, 0) == $pid && $? == 0;
+            my $helper = fork();
+            die $! unless defined $helper;
+            if (!$helper) {
+                call(272, 0x20000000);
+                die "active membership changed" if readlink("/proc/self/ns/pid") ne $origin;
+                my $pending = readlink("/proc/self/ns/pid_for_children") or die $!;
+                die "future membership" if $origin eq $pending;
+                pipe(my $reader, my $report) or die $!;
+                pipe(my $done, my $finish) or die $!;
+                my $leader = fork();
+                die $! unless defined $leader;
+                if (!$leader) {
+                    close $reader;
+                    close $finish;
+                    die "pending activation" if call(39) != 1 || readlink("/proc/self/ns/pid") ne $pending;
+                    my $kid = fork();
+                    die $! unless defined $kid;
+                    if (!$kid) {
+                        sleep 20;
+                        exit 1;
+                    }
+                    die "report" unless syswrite($report, pack("L<", $kid), 4) == 4;
+                    die "gate" unless sysread($done, my $byte, 1) == 1;
+                    exit 0;
+                }
+                close $report;
+                close $done;
+                die "missing child" unless sysread($reader, my $number, 4) == 4;
+                my $childfd = call(434, unpack("L<", $number), 0);
+                die "release" unless syswrite($finish, "x", 1) == 1;
+                die "leader" unless waitpid($leader, 0) == $leader && $? == 0;
+                die "fork in dead namespace" if syscall(57) >= 0 || $! != 12;
+                my $poll = pack("L<S<S<", $childfd, 1, 0);
+                die "descendant outlived namespace" unless syscall(7, $poll, 1, 2000) == 1 &&
+                    (unpack("x6S<", $poll) & 1);
+                exit 0;
+            }
+            die "reclamation" unless waitpid($helper, 0) == $helper && $? == 0;
+        """)
+        print("Virtual capability drops, private PID membership, signals and reaper lifetime passed.")
         group = Path("/sys/fs/cgroup" + Path(f"/proc/{pid}/cgroup").read_text().strip().split("::")[1])
         assert group.parts[-2:] == ("system", "init.scope")
         leaf = group.parent.parent
@@ -855,6 +1022,14 @@ def exercise(binary, rootfs, base, online):
                 /bin/busybox ip route | /bin/busybox grep -q "^default via "
             '
             docker network rm extra
+            docker run --rm --network none --user 123:456 local:probe /bin/sh -ec '
+                test "$$" = 1
+                test "$(/bin/busybox id -u)" = 123
+                test "$(/bin/busybox id -g)" = 456
+                test -d /proc/1/
+                /bin/busybox grep -q "^CapEff:.*0000000000000000$" /proc/self/status
+                /bin/busybox ps | /bin/busybox grep -q "^ *1 *123 .*sh"
+            '
             # The client has an outer private PTY and runc allocates a
             # separate inner devpts. No controlling host terminal is used.
             script -qec 'docker run --rm -it local:probe /bin/busybox tty' /dev/null | grep -q /dev/pts/

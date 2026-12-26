@@ -229,6 +229,7 @@ fn handle(mut s: Supervisor, fd: i32, r: Control, fds: Vec<i32>) -> bool
             ready_task(mut t, s.config, files)?
             start_task(mut t, s.kernel.launch)?
             s.tracer.grants.start(t.pid, p)
+            if s.config.system_guest { set_rights(mut s.kernel, t.pid, SYSTEM_ADMIN) }
             attach_listener(s.kernel.broker, t.notify)?
             success(fd, Response { pid: t.pid, internal: t.internal })
             if !r.detach { t.client = fd }
@@ -451,7 +452,7 @@ priv fn simple_wait(s: Supervisor) -> bool {
     for q in s.kernel.io_rings { if q.needs_service() { return false } }
     for q in s.kernel.aio { if !q.waiting.is_empty() || !q.polls.is_empty() { return false } }
     s.pending.is_empty() && s.exporter.fd < 0 && s.ports.bindings.is_empty() &&
-        s.kernel.peer_waiting.is_empty() && s.kernel.fuse.peer < 0 && s.kernel.fuse.files.is_empty() &&
+        s.kernel.peer_waiting.is_empty() && s.kernel.pids.writers.is_empty() && s.kernel.fuse.peer < 0 && s.kernel.fuse.files.is_empty() &&
         s.kernel.sems.sets.is_empty() && s.kernel.mount_handles.is_empty() &&
         s.kernel.routes.sockets.is_empty() && s.kernel.routes.waiting.is_empty() && s.kernel.routes.controls.is_empty() &&
         !s.tracer.more && s.tracer.reaped.is_empty()
@@ -480,6 +481,7 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
     defer { s.tracer.window.invalidate() }
     defer { finish_references(s.kernel.audit) }
     defer { release_trees(s.kernel.mount_handles) }
+    defer { s.kernel.pids.flush(-2); s.kernel.pids.space.release() }
     defer { s.kernel.shm.release(); s.kernel.system_ipc.release() }
     defer {
         s.kernel.mount_space.release()
@@ -529,6 +531,7 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
         observe_fds(s.events, mut fds)
         let sem_base = fds.len()
         if !s.kernel.peer_waiting.is_empty() { service_peer_waits(mut s.kernel, s.tasks[0]) }
+        if !s.kernel.pids.writers.is_empty() { s.kernel.pids.flush(-1) }
         let interval = load_timeout(mut s.kernel)
         let deadline = if s.pending.is_empty() && s.exporter.fd < 0 { interval } else { std.num.min(interval, 250) }
         let timeout = wait_sem(s.kernel.sems, mut fds, aio_timeout(s.kernel.aio, deadline))
@@ -551,7 +554,7 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
         let trees = fds.len()
         for h in s.kernel.mount_handles { fds.push(h.peer.to_u64()) }
         let count = fds.len()
-        if !s.kernel.peer_waiting.is_empty() && timeout > 1 { timeout = 1 }
+        if (!s.kernel.peer_waiting.is_empty() || !s.kernel.pids.writers.is_empty()) && timeout > 1 { timeout = 1 }
         if s.tracer.more || !s.tracer.reaped.is_empty() { timeout = 0 }
         try { if !poll_supervisor(mut s, mut fds, base, timeout)? { continue } } catch {
             std.os.Errno { code: 4 } => continue,
@@ -673,6 +676,7 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
                 forget_routes(mut s.kernel.routes, fd)
                 forget_guest_fuse(mut s.kernel.fuse, fd)
                 forget_peer_waits(mut s.kernel.peer_waiting, fd)
+                s.kernel.pids.flush(fd)
                 let _ = s.kernel.restricted.remove(fd)
                 detach_listener(s.kernel.broker, fd)
                 close(fd)
@@ -975,6 +979,9 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     defer stop_broker(shm)
     let mq = start_system_helper(o.system_guest, .MessageQueue)?
     defer stop_broker(mq)
+    let pids = start_system_helper(o.system_guest, .PidIdentity)?
+    defer stop_broker(pids)
+    kernel.pids.channel = pids.channel
     let groups = start_system_helper(o.system_guest, .CgroupIdentity)?
     defer stop_broker(groups)
     let nodes = start_system_helper(o.system_guest, .MountNodes)?
@@ -1127,8 +1134,8 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         configure_system_routes(controls, task.pid)?
         pin_system_trees(mut kernel, task.pid, config.mounts)?
     }
-    let pinned_system = [kernel.system_sys, kernel.system_store]
-    defer { close(pinned_system[0]); close(pinned_system[1]) }
+    let pinned_system = [kernel.system_sys, kernel.system_store, kernel.pids.proc]
+    defer { close(pinned_system[0]); close(pinned_system[1]); close(pinned_system[2]) }
     // The dispatcher never needs to mount, change identities, or start
     // another task. Keep only task supervision in the private userns.
     let _ = Linux.prctl(28, 3, 0, 0, 0)?
@@ -1161,12 +1168,14 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     boot_trace.mark("loader created")
     if o.startup_trace is .Some(remote) { install_pod_trace(mut kernel.sessions, id, remote, startup)? }
     let tracer = start_tracer(o.backend)?
+    tracer.window.system = o.system_guest
     let diagnostics = start_diagnostics(o.diagnostics, mut tracer)?
     let diagnostic_fd = diagnostics.signals
     defer close(diagnostic_fd)
     if o.backend.traced() { tracer.siglog.init = task.pid }
     tracer.grants.enabled = o.backend.traced() && !o.shim_docker && rec.sandbox.is_empty() && uts_requested(c.process)
     if o.command != "restore" { tracer.grants.start(task.pid, c.process) }
+    if o.system_guest { set_rights(mut kernel, task.pid, SYSTEM_ADMIN) }
     let trace_fd = tracer.signals
     defer close(trace_fd)
     confine_supervisor(policy)?

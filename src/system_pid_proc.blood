@@ -1,0 +1,122 @@
+namespace bvisor
+
+// A private PID namespace has its own procfs with no outer PIDs.
+// runc needs a real procfs descriptor for its own fd directory. Pass
+// only a detached clone of that directory, never its parent or a
+// directory opened on the supervisor's proc mount.
+fn private_pid_directory(k: Kernel, r: Request, path: str, flags: u64, resolve: u64) -> bool needs { Linux } fails { std.os.Errno } {
+    let tid = r.tid.to_i32()
+    if !k.pids.space.members.contains(tid) || (path != "/proc/self/fd" && path != "/proc/thread-self/fd") { return false }
+    if resolve != 0 { fail std.os.Errno { code: 40 } }
+    let local = guest_task_id(r, if path == "/proc/self/fd" { "NStgid:" } else { "NSpid:" }, true)
+    if local == 0 || !r.valid() { fail std.os.Errno { code: 3 } }
+    let how: [u64; 3] = [(CLOEXEC | O_PATH | DIRECTORY).to_u64(), 0, 0x0f]
+    let source = Linux.anchored(437, k.pids.proc.to_i64(), "$local/fd\0", how, 24)?.to_i32()
+    defer close(source)
+    if fs_type(source)? != 0x9fa0 || !r.valid() { fail std.os.Errno { code: 5 } }
+    let ns = open("/proc/$tid/ns/mnt", CLOEXEC, 0)?
+    defer close(ns)
+    check_owned_namespace(tid, ns, MOUNT_NAMESPACE)?
+    send_binary_rights(k.move_worker, b"B", [ns, source])?
+    let tree = context_result(k.move_worker, true)?
+    defer close(tree)
+    if !same_namespace(tree, source)? || same_directory(tree, source)? { fail std.os.Errno { code: 5 } }
+    let fd = open("/proc/self/fd/$tree", CLOEXEC | DIRECTORY | (flags & 0x800).to_i32(), 0)?
+    defer close(fd)
+    if !same_directory(fd, tree)? { fail std.os.Errno { code: 5 } }
+    r.inject(fd, flags.to_u32())
+    true
+}
+
+fn process_alias(p: SystemPids, r: Request, path: str) -> Option<str> needs { Linux, std.sys.Fs } {
+    let tid = r.tid.to_i32()
+    if !p.space.members.contains(tid) || !path.starts_with("/proc/") || !r.valid() { return .None }
+    if path == "/proc/self" || path == "/proc/thread-self" {
+        if !private_proc_root(p, tid) { return .None }
+        let pid = p.number(tid, 39) ?? guest_task_id(r, "NStgid:", true).to_u64()
+        let thread = p.number(tid, 186) ?? guest_task_id(r, "NSpid:", true).to_u64()
+        if pid == 0 || thread == 0 || !r.valid() { return .None }
+        return .Some(if path == "/proc/self" { "$pid" } else { "$pid/task/$thread" })
+    }
+    let tail = if path.starts_with("/proc/self/") { path[11..path.len()] }
+        else if path.starts_with("/proc/thread-self/") { path[18..path.len()] }
+        else { return .None }
+    if tail != "exe" && tail != "cwd" && tail != "root" {
+        if !tail.starts_with("fd/") { return .None }
+        let fd = id_number(tail[3..tail.len()]) ?? { return .None }
+        if fd < 0 || tail != "fd/$fd" { return .None }
+    }
+    let target = std.sys.Fs.read_link("/proc/$tid/$tail") ?? { return .None }
+    if !r.valid() { return .None }
+    .Some(target)
+}
+
+// stat and access may inspect process directories. Keep this descriptor
+// inside the supervisor, including for paths ending in a slash.
+fn private_pid_metadata(p: SystemPids, r: Request, path: str, nofollow: bool) -> i32 needs { Linux } fails { std.os.Errno } {
+    let tid = r.tid.to_i32()
+    if !p.space.members.contains(tid) || path.len() <= 6 { return -1 }
+    let name = path[6..path.len()].clone()
+    if nofollow && (name == "self" || name == "thread-self") { return -1 }
+    if name != "self" && name != "thread-self" && (name.byte(0) < 49 || name.byte(0) > 57) { return -1 }
+    let owner = proc_ns_thread(p, r, name)
+    if owner <= 0 || !private_proc_root(p, tid) { return -1 }
+    if !r.valid() || !p.visible(p.space.group(tid), owner) { fail std.os.Errno { code: 3 } }
+    let ids = caller_ids(proc_numeric("/proc/$owner/status")) ?? { fail std.os.Errno { code: 3 } }
+    let how: [u64; 3] = [(CLOEXEC | O_PATH | DIRECTORY).to_u64(), 0, 0x0f]
+    let fd = Linux.anchored(437, p.proc.to_i64(), "${ids.1}\0", how, 24)?.to_i32()
+    if (fs_type(fd) ?? 0) != 0x9fa0 || !r.valid() { close(fd); fail std.os.Errno { code: 5 } }
+    fd
+}
+
+fn private_pid_status(p: SystemPids, r: Request, path: str) -> Option<str> needs { Linux } fails { std.os.Errno } {
+    let tid = r.tid.to_i32()
+    let id = p.space.group(tid)
+    if id == p.space.root { return .None }
+    let field = if path.ends_with("/status") { "status" } else if path.ends_with("/comm") { "comm" }
+        else if path.ends_with("/cmdline") { "cmdline" }
+        else if path.ends_with("/stat") { "stat" } else { return .None }
+    if path.len() <= 7 + field.len() || !private_proc_root(p, tid) { return .None }
+    let first = p.initial.lookup(id) ?? { fail std.os.Errno { code: 3 } }
+    let owner = proc_ns_thread(p, r, path[6..path.len() - 1 - field.len()].clone())
+    if owner <= 0 { return .None }
+    if !r.valid() || !p.visible(id, owner) { fail std.os.Errno { code: 3 } }
+    let ids = caller_ids(proc_numeric("/proc/$owner/status")) ?? { fail std.os.Errno { code: 3 } }
+    let how: [u64; 3] = [CLOEXEC.to_u64(), 0, 0x0f]
+    let fd = Linux.anchored(437, p.proc.to_i64(), "${ids.1}/$field\0", how, 24)?.to_i32()
+    defer close(fd)
+    if fs_type(fd)? != 0x9fa0 || !r.valid() { fail std.os.Errno { code: 5 } }
+    if field == "cmdline" {
+        // Keep embedded argument separators, and never use argv as
+        // text to construct a path, a key or a proc field.
+        let bytes = std.bytes.Bytes.zeroed(65536)
+        let size = Linux.read(fd, mut bytes.slice_mut(0, 65536))?.to_u64()
+        bytes.resize(size, 0)
+        return .Some(bytes.to_str() ?? { fail std.os.Errno { code: 5 } })
+    }
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let status = read_proc_records(fd, mut buf, 65536, false) ?? { fail std.os.Errno { code: 5 } }
+    if field == "comm" { return .Some(status) }
+    let leader = p.leaders.lookup(owner) ?? owner
+    let pid = if leader == first { 1u64 } else { ids.0 }
+    let thread = if owner == first { 1u64 } else { ids.1 }
+    let parent: Option<u64> = if p.space.group(owner) == id { p.number(owner, 110) } else { .None }
+    let init = if first == leader { ids.0 } else { (caller_ids(proc_numeric("/proc/$first/status")) ?? (0u64, 0u64)).0 }
+    if field == "stat" { return .Some(private_process_stat(status, thread, parent, init)?) }
+    let text = std.bytes.Bytes.new()
+    for line in status.lines() {
+        if line.is_empty() { continue }
+        let value = if line.starts_with("Tgid:") { "Tgid:\t$pid" }
+            else if line.starts_with("Pid:") { "Pid:\t$thread" }
+            else if line.starts_with("TracerPid:") { "TracerPid:\t0" }
+            else if line.starts_with("NStgid:") { "NStgid:\t$pid" }
+            else if line.starts_with("NSpid:") { "NSpid:\t$thread" }
+            else if line == "NSpgid:\t$init" { "NSpgid:\t1" }
+            else if line == "NSsid:\t$init" { "NSsid:\t1" }
+            else if line.starts_with("PPid:") && parent is .Some(ppid) { "PPid:\t$ppid" }
+            else { line.clone() }
+        text.push_str(value)
+        text.push_byte(10)
+    }
+    .Some(text.to_str() ?? { fail std.os.Errno { code: 5 } })
+}

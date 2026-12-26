@@ -237,13 +237,19 @@ fn Request.path(r: Request, addr: u64) -> str needs { Linux } fails { std.os.Err
 // without falling back to the raw kernel table on that path.
 fn lookup_virtual(k: Kernel, path: str, resolve: u64, request: Option<Request>)
     -> Option<str> needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if k.system_guest && path.starts_with("/proc/") && (path.ends_with("/status") || path.ends_with("/comm") ||
+        path.ends_with("/stat") || path.ends_with("/cmdline")) && request is .Some(r) {
+        if (resolve & 4) != 0 && k.pids.space.members.contains(r.tid.to_i32()) &&
+            (path.starts_with("/proc/self/") || path.starts_with("/proc/thread-self/")) { fail std.os.Errno { code: 40 } }
+        if private_pid_status(k.pids, r, path)? is .Some(value) { return .Some(value) }
+    }
     if k.system_guest && path.starts_with("/proc/") && path.ends_with("/cgroup") && path.len() > 13 &&
         !k.system_groups.members.is_empty() && request is .Some(r) {
         if system_cgroup_file(k, r, path)? is .Some(line) { return .Some(line) }
     }
     if k.proc && path.starts_with("/proc/") && path.contains("/net/") {
         if k.system_guest && request is .Some(r) && k.masks.is_empty() && !k.stubs.contains(path) {
-            if system_net_view(k.routes, r, path, resolve)? is .Some(view) { return .Some(view) }
+            if system_net_view(k.routes, k.pids, r, path, resolve, request_rights(k, r))? is .Some(view) { return .Some(view) }
         }
         let alias = process_socket_table(path)
         if alias.is_none() && path.len() > 6 && path.byte(6) >= 49 && path.byte(6) <= 57 &&
@@ -536,6 +542,16 @@ fn serve_metadata(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitM
     if !candidate.starts_with("/proc/") { r.direct(); return }
     let nofollow = r.nr == 6 || (r.nr == 332 && (r.c & 256) != 0) ||
         ((r.nr == 262 || r.nr == 439) && (r.d & 256) != 0)
+    if k.system_guest && !k.pids.space.members.is_empty() {
+        let dir = private_pid_metadata(k.pids, r, candidate, nofollow && !directory_suffix(path))?
+        if dir >= 0 {
+            defer close(dir)
+            if r.nr == 21 || r.nr == 269 || r.nr == 439 {
+                metadata_access(r, (if legacy { r.b } else { r.c }) & 0xffffffff, true)
+            } else { file_metadata(r, tasks, mut window, dir, false, false, legacy)? }
+            return
+        }
+    }
     if k.system_guest && !nofollow && r.nr != 21 && r.nr != 269 && r.nr != 439 {
         let ns = system_ns_entry(k, r, candidate)
         if ns >= 0 { file_metadata(r, tasks, mut window, ns, false, false, legacy)?; return }
@@ -627,7 +643,9 @@ fn serve_open(mut k: Kernel, r: Request, tasks: Vec<Task>) needs { Linux, std.sy
     } else if r.nr == 2 { r.b } else { r.c }
     if k.system_guest && (flags & 3) == 1 {
         if !k.fuse.enabled { path = r.path(addr)? }
-        if open_system_control(mut k.routes, r, path, flags)? { return }
+        if private_pid_writer(mut k.pids, r, path, flags)? { return }
+        let grant = request_rights(k, r)
+        if open_system_control(mut k.routes, r, path, flags, grant)? { return }
     }
     if !broker_flags(flags) { r.direct(); return }
     if !k.fuse.enabled { path = r.path(addr)? }
@@ -642,7 +660,8 @@ fn serve_open(mut k: Kernel, r: Request, tasks: Vec<Task>) needs { Linux, std.sy
             path.starts_with("/sys/") || path.starts_with("//") || path.starts_with("/./")) {
         let candidate = proc_candidate(r, path, resolve)
         if k.system_guest && (candidate.ends_with("/ns/uts") || candidate.ends_with("/ns/ipc") || candidate.ends_with("/ns/net") ||
-            candidate.ends_with("/ns/mnt") || candidate.ends_with("/ns/cgroup")) {
+            candidate.ends_with("/ns/mnt") || candidate.ends_with("/ns/pid") || candidate.ends_with("/ns/pid_for_children") ||
+            candidate.ends_with("/ns/cgroup")) {
             let ns = system_ns_entry(k, r, candidate)
             if ns >= 0 {
                 if (flags & 0x10000) != 0 { r.respond(0, 20); return }
@@ -655,6 +674,7 @@ fn serve_open(mut k: Kernel, r: Request, tasks: Vec<Task>) needs { Linux, std.sy
                 return
             }
         }
+        if k.system_guest && private_pid_directory(k, r, candidate, flags, resolve)? { return }
         if k.system_guest && k.proc && candidate.starts_with("/proc/") &&
             (candidate == "/proc/mounts" || !k.mount_space.members.is_empty()) {
             if system_mount_table(k, r, candidate)? is .Some(fd) {

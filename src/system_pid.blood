@@ -1,0 +1,185 @@
+namespace bvisor
+
+const PID_NAMESPACE: u32 = 0x20000000
+const PIDFD_GET_CHILD_PID_NAMESPACE: u32 = 0xff06
+
+// This worker never joins another PID namespace. A temporary child
+// creates an empty identity, exports it and exits in the same namespace
+// in which it was born. No guest task can enter the identity directly.
+fn child_pid_identity() -> i32 needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.unshare(PID_NAMESPACE.to_i32())?
+    let fd = Linux.pidfd(434, Linux.pid().to_i64(), 0)?.to_i32()
+    defer close(fd)
+    if fd != 1 { fail std.os.Errno { code: 5 } }
+    Linux.ioctl_arg(fd, PIDFD_GET_CHILD_PID_NAMESPACE.to_u64(), 0)?
+}
+
+// Positive keys select a thread's active namespace. A negative key
+// selects a different namespace for its next children. Both count
+// toward the same reference count and active namespace budget.
+struct SystemPids {
+    channel: i32 = -1
+    proc: i32 = -1
+    writers: Vec<PidWriter> = []
+    space: SystemSpace = SystemSpace { kind: PID_NAMESPACE }
+    parents: Map<u64, u64> = Map.new<u64, u64>()
+    initial: Map<u64, i32> = Map.new<u64, i32>()
+    leaders: Map<i32, i32> = Map.new<i32, i32>()
+}
+
+fn SystemPids.future(p: SystemPids, tid: i32) -> u64 {
+    p.space.members.lookup(0 - tid) ?? p.space.group(tid)
+}
+
+fn SystemPids.descends(p: SystemPids, id: u64, ancestor: u64) -> bool {
+    let current = id
+    for _ in 0..33 {
+        if current == ancestor { return true }
+        current = p.parents.lookup(current) ?? { return false }
+    }
+    false
+}
+
+fn SystemPids.forget(mut p: SystemPids, id: u64) {
+    if id == p.space.root || p.space.pins.contains(id) { return }
+    let _ = p.parents.remove(id)
+    let _ = p.initial.remove(id)
+}
+
+fn SystemPids.reserve(mut p: SystemPids, tid: i32, clone: bool) needs { Linux } fails { std.os.Errno } {
+    let active = p.space.group(tid)
+    if p.future(tid) != active { fail std.os.Errno { code: 22 } }
+    let ancestor = active
+    for _ in 0..31 {
+        if ancestor == p.space.root { break }
+        ancestor = p.parents.lookup(ancestor) ?? { fail std.os.Errno { code: 28 } }
+    }
+    if ancestor != p.space.root { fail std.os.Errno { code: 28 } }
+    if !clone {
+        let threads = descriptor_info(proc_numeric("/proc/$tid/status"), "Threads:") ?? { fail std.os.Errno { code: 3 } }
+        if threads != "1" { fail std.os.Errno { code: 22 } }
+    }
+    p.space.check_slot(tid)?
+    if Linux.send(p.channel, b"P", 0x4040)? != 1 { fail std.os.Errno { code: 5 } }
+    p.space.reserve(tid, context_result(p.channel, true)?)?
+}
+
+fn SystemPids.select(mut p: SystemPids, tid: i32, id: u64) needs { Linux } fails { std.os.Errno } {
+    let active = p.space.group(tid)
+    if !p.descends(id, active) { fail std.os.Errno { code: 22 } }
+    if id != p.space.root && (!p.space.pins.contains(id) || (p.initial.lookup(id) ?? -1) <= 0) {
+        fail std.os.Errno { code: 3 }
+    }
+    let old = p.future(tid)
+    if id == active { p.space.leave(0 - tid) }
+    else { p.space.join(0 - tid, id, tid, b"", false) }
+    p.forget(old)
+}
+
+fn SystemPids.born(mut p: SystemPids, parent: i32, tid: i32, thread: bool) needs { Linux } {
+    let active = p.space.group(parent)
+    if p.space.pending.contains(parent) {
+        let key = if parent == tid { 0 - tid } else { tid }
+        p.space.child(parent, key, b"")
+        let id = p.space.group(key)
+        p.parents.insert(id, active)
+        p.initial.insert(id, if tid == parent { 0 } else { tid })
+    } else if tid != parent {
+        let id = p.future(parent)
+        if id == p.space.root { return }
+        p.space.join(tid, id, parent, b"", false)
+        if (p.initial.lookup(id) ?? -1) == 0 { p.initial.insert(id, tid) }
+    }
+    if thread && tid != parent {
+        let leader = p.leaders.lookup(parent) ?? parent
+        p.leaders.insert(tid, leader)
+    }
+}
+
+fn SystemPids.exec(mut p: SystemPids, old: i32, tid: i32) needs { Linux } {
+    if old == tid { return }
+    let current = p.space.group(tid)
+    let next = p.future(tid)
+    p.space.exec(old, tid)
+    p.space.exec(0 - old, 0 - tid)
+    let _ = p.leaders.remove(old)
+    p.forget(current)
+    p.forget(next)
+}
+
+fn SystemPids.leave(mut p: SystemPids, tid: i32) needs { Linux } {
+    let current = p.space.group(tid)
+    let next = p.future(tid)
+    if (p.initial.lookup(current) ?? 0) == tid { p.initial.insert(current, -1) }
+    p.space.leave(tid)
+    p.space.leave(0 - tid)
+    let _ = p.leaders.remove(tid)
+    p.forget(current)
+    p.forget(next)
+}
+
+test "PID identities use an empty namespace without entering it" {
+    let worker = worker_policy(.PidIdentity)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [0u32, 1, 2, 41, 59, 101, 126, 155, 161, 165, 166, 257, 308, 428, 429, 430, 432, 435, 437, 438, 442] {
+        data.put_u32_le(0, nr)
+        assert evaluate(worker, data)? == EPERM
+    }
+    data.put_u32_le(0, 272)
+    for flag in [0u32, PID_NAMESPACE, 0x20200000, 0x10000000, IPC_NAMESPACE, CGROUP_NAMESPACE] {
+        data.put_u32_le(16, flag)
+        assert (evaluate(worker, data)? == ALLOW) == (flag == PID_NAMESPACE)
+    }
+    data.put_u32_le(0, 16)
+    for fd in 0..7 {
+        data.put_u32_le(16, fd.to_u32())
+        for cmd in [0xff01u32, 0xff03, 0xff05, 0xff06, 0xff07, 0xff09] {
+            data.put_u32_le(24, cmd)
+            assert (evaluate(worker, data)? == ALLOW) == (fd == 1 && cmd == PIDFD_GET_CHILD_PID_NAMESPACE)
+        }
+    }
+}
+
+// Only the first process has a different number. Keep Linux's
+// sparse numbering for every other member and for the parent view.
+fn SystemPids.number(p: SystemPids, tid: i32, nr: u64) -> Option<u64> needs { Linux } {
+    let id = p.space.group(tid)
+    if id == p.space.root { return .None }
+    let first = p.initial.lookup(id) ?? { return .None }
+    let leader = p.leaders.lookup(tid) ?? tid
+    if nr == 110 {
+        if leader == first { return .Some(0) }
+        let field = descriptor_info(proc_numeric("/proc/$tid/status"), "PPid:") ?? { return .Some(0) }
+        let parent = id_number(field) ?? { return .Some(0) }
+        if parent == first { return .Some(1) }
+        if p.space.group(parent) != id { return .Some(0) }
+    }
+    if (nr == 39 && leader == first) || (nr == 186 && tid == first) { return .Some(1) }
+    .None
+}
+
+test "PID membership switches only on child creation and survives exec" {
+    provide { Linux } {
+        let p = SystemPids {}
+        p.space.root = 1
+        p.space.pending.insert(10, (2, -1))
+        p.born(10, 10, false)
+        assert p.future(10) == 2 && p.space.group(10) == 1
+        p.born(10, 11, false)
+        p.born(11, 12, true)
+        assert p.number(10, 39).is_none()
+        assert p.number(11, 39) == .Some(1) && p.number(11, 110) == .Some(0)
+        assert p.number(12, 39) == .Some(1) && p.number(12, 186).is_none()
+        p.exec(12, 11)
+        assert p.number(11, 39) == .Some(1) && p.space.group(12) == 1
+        p.space.pending.insert(11, (3, -1))
+        p.born(11, 13, false)
+        assert p.descends(3, 1) && p.descends(3, 2) && !p.descends(2, 3)
+        assert (try p.select(13, 2)).is_err()
+        p.leave(13)
+        p.leave(11)
+        p.leave(10)
+        assert p.space.pins.is_empty() && p.initial.is_empty() && p.parents.is_empty()
+    }
+}

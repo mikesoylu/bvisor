@@ -1,0 +1,151 @@
+namespace bvisor
+
+// Linux numbering is unchanged outside of PID 1. Resolve guest
+// numbers through the *caller's* original private PID namespace and
+// never pass host task numbers back to a guest syscall.
+fn SystemPids.visible(p: SystemPids, id: u64, tid: i32) -> bool {
+    tid > 0 && p.descends(p.space.group(tid), id)
+}
+
+fn SystemPids.target(p: SystemPids, tid: i32, number: u32) -> (i32, u32) needs { Linux } fails { std.os.Errno } {
+    if number == 0 || number > 0x7fffffff { fail std.os.Errno { code: 3 } }
+    let id = p.space.group(tid)
+    if id == p.space.root { fail std.os.Errno { code: 3 } }
+    let first = p.initial.lookup(id) ?? { fail std.os.Errno { code: 3 } }
+    if first <= 0 { fail std.os.Errno { code: 3 } }
+    let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0)?
+    defer close(ns)
+    if stat_words(ns)?[1] != p.space.root { fail std.os.Errno { code: 3 } }
+    let who = if number == 1 { first } else { Linux.ioctl_arg(ns, 0x8004b706, number.to_i32())? }
+    if !p.visible(id, who) || (who == first && number != 1) { fail std.os.Errno { code: 3 } }
+    let outer = Linux.ioctl_arg(ns, 0x8004b708, who)?
+    if outer <= 1 || (number != 1 && outer.to_u32() != number) { fail std.os.Errno { code: 3 } }
+    (who, outer.to_u32())
+}
+
+// Notification continuations cannot rewrite Linux PID operands.
+// Only allow self or an unchanged number within this view.
+fn schedule_visible(p: SystemPids, r: Request) -> bool needs { Linux } {
+    if !p.space.members.contains(r.tid.to_i32()) { return true }
+    let priority = r.nr == 140 || r.nr == 141
+    if priority && (r.a & 0xffffffff) != 0 { return false }
+    let number = ((if priority { r.b } else { r.a }) & 0xffffffff).to_u32()
+    if number == 0 { return true }
+    let resolved = p.target(r.tid.to_i32(), number) ?? { return false }
+    resolved.1 == number && r.valid()
+}
+
+fn pid_operation(nr: u64) -> bool {
+    match nr {
+        62 | 109 | 121 | 124 | 129 | 143 | 148 | 200 | 203 | 234 | 297 | 302 | 310 | 311 | 424 | 434 => true,
+        _ => false,
+    }
+}
+
+// Translate positive scalar operands only. Signal delivery and
+// permission checks stay under the sender's real Linux credentials.
+// A broadcast or group signal cannot be forwarded to the outer group.
+fn translate_pid(p: SystemPids, tid: i32, nr: u64, mut regs: std.bytes.Bytes) needs { Linux } fails { std.os.Errno } {
+    let id = p.space.group(tid)
+    if id == p.space.root { return }
+    let first = std.bytes.load_u32_le(regs, 112)
+    if nr == 424 {
+        let pin = stopped_nsfd(tid, first.to_u64())?
+        defer close(pin)
+        if fs_type(pin)? != 0x50494446 { fail std.os.Errno { code: 9 } }
+        let host = host_pidfd(pin) ?? { fail std.os.Errno { code: 3 } }
+        if !p.visible(id, host) { fail std.os.Errno { code: 3 } }
+        // Resolve the pinned handle once. Never resume a syscall that
+        // re-reads a descriptor another thread could have replaced.
+        // A process group can include guests outside this view.
+        let flags = std.bytes.load_u32_le(regs, 56)
+        if std.bytes.load_u64_le(regs, 96) != 0 || flags > 2 { fail std.os.Errno { code: 22 } }
+        let thread = flags == 1 || (flags == 0 && (Linux.fcntl(pin, 3, 0)? & 128) != 0)
+        let target = if thread { host } else { p.leaders.lookup(host) ?? host }
+        let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0)?
+        defer close(ns)
+        let number = Linux.ioctl_arg(ns, 0x8004b708, target)?
+        if number <= 1 || (host_pidfd(pin) ?? 0) != host { fail std.os.Errno { code: 3 } }
+        regs.put_u64_le(120, if thread { 200 } else { 62 })
+        regs.put_u64_le(112, number.to_u64())
+        return
+    }
+    let may_zero = nr == 109 || nr == 121 || nr == 124 || nr == 143 || nr == 148 || nr == 203 || nr == 302
+    if first != 0 || !may_zero {
+        let target = p.target(tid, first)?
+        regs.put_u64_le(112, target.1.to_u64())
+    }
+    if nr == 234 || nr == 297 || nr == 109 {
+        let second = std.bytes.load_u32_le(regs, 104)
+        if nr == 109 && second == 0 { return }
+        let thread = p.target(tid, second)?
+        regs.put_u64_le(104, thread.1.to_u64())
+    }
+}
+
+fn SystemPids.can_fork(p: SystemPids, tid: i32, flags: u64) fails { std.os.Errno } {
+    if p.space.members.is_empty() { return }
+    let id = p.space.group(tid)
+    let next = p.future(tid)
+    if next != id && (flags & 0x10000) != 0 { fail std.os.Errno { code: 22 } }
+    if p.closed(next) { fail std.os.Errno { code: 12 } }
+    if id != p.space.root && (flags & 0x8000) != 0 {
+        let leader = p.leaders.lookup(tid) ?? tid
+        if (p.initial.lookup(id) ?? -1) == leader { fail std.os.Errno { code: 22 } }
+    }
+}
+
+fn SystemPids.closed(p: SystemPids, id: u64) -> bool {
+    let current = id
+    for _ in 0..33 {
+        if current == p.space.root { return false }
+        if (p.initial.lookup(current) ?? -1) < 0 { return true }
+        current = p.parents.lookup(current) ?? { return true }
+    }
+    true
+}
+
+fn stop_pid_member(ns: i32, child: i32) needs { Linux } fails { std.os.Errno } {
+    try {
+        let handle = Linux.pidfd(434, child.to_i64(), 128)?
+        defer close(handle.to_i32())
+        if Linux.ioctl_arg(ns, 0x8004b708, child)? <= 1 || (host_pidfd(handle.to_i32()) ?? 0) != child {
+            if readable(handle.to_i32(), 0) { return }
+            fail std.os.Errno { code: 5 }
+        }
+        let _ = Linux.signal_fd(424, handle, 9, 0, 0)?
+    } catch {
+        std.os.Errno { code: 3 } => return,
+        _ => ?,
+    }
+}
+
+// A reaper's last exit closes the namespace to new children. Kill
+// only traced descendants, with a pinned thread handle and a reverse
+// lookup in the system guest's private PID namespace.
+fn SystemPids.reap(p: SystemPids, tid: i32, init: i32) needs { Linux } fails { std.os.Errno } {
+    let id = p.space.group(tid)
+    if id == p.space.root || (p.initial.lookup(id) ?? 0) != tid { return }
+    let ns = guest_namespace(init) ?? { fail std.os.Errno { code: 3 } }
+    defer close(ns)
+    for child in p.space.members.keys_view() {
+        if child == tid || !p.visible(id, child) { continue }
+        stop_pid_member(ns, child)?
+    }
+}
+
+test "a dead ancestor closes the namespace to later births" {
+    let p = SystemPids {}
+    p.space.root = 1
+    p.parents.insert(2, 1)
+    p.parents.insert(3, 2)
+    p.initial.insert(2, 10)
+    p.initial.insert(3, 0)
+    p.space.members.insert(10, 2)
+    p.space.members.insert(11, 3)
+    assert !p.closed(3) && p.visible(2, 11) && !p.visible(3, 10)
+    p.initial.insert(2, -1)
+    assert p.closed(3) && p.closed(2) && !p.closed(1)
+    assert (try p.can_fork(11, 0)).is_err()
+    assert (try p.can_fork(10, 0)).is_err()
+}

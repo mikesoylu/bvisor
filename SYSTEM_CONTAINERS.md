@@ -2,7 +2,7 @@
 
 `runb --system` boots a **trusted** Linux system as a regular host user. systemd runs as PID 1. Docker runs inside that system with its own socket, containerd, images, volumes and networks. Guest root maps to your login on the host. The runtime needs neither KVM nor a host Docker socket.
 
-Use the [ordinary profile](SECURITY.md#default-protections) for applications that do not need to manage services and containers. System mode still grants [additional kernel access](SECURITY.md#rootless-system-containers) for mounts, namespaces and service credentials.
+Use the [ordinary profile](SECURITY.md#default-protections) for applications that do not need to manage services and containers. System mode runs systemd and Docker without Linux `SYS_ADMIN` or `NET_ADMIN` in the guest. Blood handles namespace and mount requests through [dedicated workers](SECURITY.md#rootless-system-containers). All services and inner containers share one trust domain.
 
 ## Prepare a guest
 
@@ -55,6 +55,10 @@ The inner Docker bridge can route IPv4 TCP and UDP through the sandbox relay. In
 
 Blood tracks up to 256 active or pending private networks. A new socket uses the calling thread's network, and existing sockets keep theirs across namespace changes. Socket creation in a private network and route socket creation require matching real, effective, saved and filesystem IDs and at most 512 supplementary groups. Read the interface list from `/proc/net/dev` and IPv4 routes from `/proc/net/route`.
 
+An inner container's first process sees PID 1. Run `docker exec NAME ps` in an image with BusyBox to inspect processes in that view. Other PIDs can have gaps. Blood supports up to 256 active or pending PID namespaces. A PID namespace change through `unshare` or `setns` applies to future children. Mount a fresh procfs in the child for a private process list.
+
+Use individual positive PIDs for signals. Group and broadcast signals, complete job control, full procfs traversal and Linux orphan adoption semantics are outside this implementation. Some interfaces can still reveal the surrounding system guest. The [security guide](SECURITY.md#rootless-system-containers) describes the limits.
+
 Docker's `--hostname` follows the container's UTS namespace, including during `docker exec`. Blood tracks UTS membership, stores the hostname and domain name and answers `uname` and the corresponding proc file lookups. A system guest can have up to 256 active or pending private UTS namespaces. After the last member leaves, Blood retains the 64 most recently vacated name records for processes that rejoin through saved handles. Rejoining an older empty namespace starts with the system guest's names.
 
 A nested Docker container sees its own cgroup as `0::/` in `/proc/self/cgroup` and its limits under `/sys/fs/cgroup`. Blood supports up to 256 private cgroup namespaces. It snapshots canonical proc membership files at open time. Create a namespace from a cgroup with a UTF-8 path free of newlines. A pidfd `setns` can join UTS, IPC, network and cgroup namespaces together. Use separate calls for other namespace types.
@@ -91,9 +95,9 @@ System mode requires the default systrap platform. It rejects host binds, hooks,
 
 ## Verify
 
-Run the [acceptance test](tests/system_container.py) as your unprivileged login with the prepared rootfs. It uses Debian's perl-base to exercise the mount syscalls and verify that unsupported controls fail. From the host it checks the credentials of PID 1, dockerd, the workers and two nested containers, including one launched with `--cap-drop ALL`.
+Run the [acceptance test](tests/system_container.py) as your unprivileged login with the prepared rootfs. It uses Debian's perl-base to check mount operations, PID visibility, signal targets, reaper lifetime and irreversible permission drops. From the host it checks the credentials of PID 1, dockerd, the workers and two nested containers, including one launched with `--cap-drop ALL`.
 
-The test starts a service as nobody and exercises Docker networks, hostnames, resource limits, interactive terminals, read-only roots and volumes with a writable tmpfs. It also checks restart, shutdown, cleanup and a second boot. Set `RB_CGROUP_ROOT` to a dedicated delegated parent to test direct subtree cleanup, including leftover groups with non-UTF-8 names. The optional online test pulls public images and fetches a file over HTTPS from inside an Alpine container.
+The test starts a service as nobody, launches a container with `--user 123:456` and exercises Docker networks, hostnames, resource limits, interactive terminals, read-only roots and volumes with a writable tmpfs. It also checks restart, shutdown, cleanup and a second boot. Set `RB_CGROUP_ROOT` to a dedicated delegated parent to test direct subtree cleanup, including leftover groups with non-UTF-8 names. The optional online test pulls public images and fetches a file over HTTPS from inside an Alpine container.
 
 ```sh
 python3 -B tests/system_container.py "$bundle/rootfs" --runtime ./runb

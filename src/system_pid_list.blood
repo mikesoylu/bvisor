@@ -1,0 +1,90 @@
+namespace bvisor
+
+// Linux amd64 ends proc_pid_readdir at PID_MAX_LIMIT + TGID_OFFSET.
+// The backing PID namespace is empty. Keep its native static records
+// and aliases, then continue with one cookie per visible group leader.
+const PRIVATE_PID_START: u64 = 4194304 + 258
+
+fn private_pid_entries(p: SystemPids, tid: i32, start: u64, count: u64, legacy: bool)
+    -> (std.bytes.Bytes, u64) needs { Linux } fails { std.os.Errno } {
+    let id = p.space.group(tid)
+    let first = p.initial.lookup(id) ?? { fail std.os.Errno { code: 3 } }
+    let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0)?
+    defer close(ns)
+    let selected = Vec.new<u64>()
+    for target in p.space.members.keys_view() {
+        if target <= 0 || p.leaders.contains(target) || !p.visible(id, target) { continue }
+        let value = if target == first { 1i32 } else { Linux.ioctl_arg(ns, 0x8004b708, target) ?? 0 }
+        if value > 0 && PRIVATE_PID_START + value.to_u64() > start { selected.push(value.to_u64()) }
+    }
+    selected.sort()
+    let data = std.bytes.Bytes.new()
+    let offset = start
+    for number in selected {
+        let name = "$number"
+        let size = (name.len() + 27) & 0xfffffffffffffff8
+        if data.len() + size > count {
+            if data.is_empty() { fail std.os.Errno { code: 22 } }
+            break
+        }
+        offset = PRIVATE_PID_START + number
+        let end = data.len() + size
+        data.push_u64_le(0x60000000 + number)
+        data.push_u64_le(offset)
+        data.push_u16_le(size.to_u16())
+        if !legacy { data.push_byte(4) }
+        data.push_str(name)
+        data.resize(end, 0)
+        if legacy { data.set(end - 1, 4) }
+    }
+    (data, offset)
+}
+
+fn private_proc_root(p: SystemPids, tid: i32) -> bool needs { Linux } {
+    if !p.space.members.contains(tid) { return false }
+    let root = open("/proc/$tid/root", CLOEXEC | O_PATH | DIRECTORY, 0) ?? { return false }
+    defer close(root)
+    let fd = Linux.open_in(437, root.to_i64(), c"/proc", [0x290000, 0, 0x16], 24) ?? { return false }
+    defer close(fd.to_i32())
+    let st = stat_words(fd.to_i32()) ?? { return false }
+    let original = stat_words(p.proc) ?? { return false }
+    st[1] == 1 && st[0] != original[0] && (fs_type(fd.to_i32()) ?? 0) == 0x9fa0
+}
+
+// A supervisor read is more privileged than a guest read. Blank
+// ptrace-protected fields and map parent, session and group numbers.
+fn private_process_stat(raw: str, thread: u64, parent: Option<u64>, init: u64) -> str fails { std.os.Errno } {
+    let begin = stat_start(std.bytes.of_str(raw))
+    if begin >= raw.len() { fail std.os.Errno { code: 5 } }
+    let name = std.bytes.find_byte(std.bytes.of_str(raw), 0, begin, 40)
+    if name == begin { fail std.os.Errno { code: 5 } }
+    let fields = raw[begin..raw.len()].trim().split(" ")
+    if fields.len() < 50 { fail std.os.Errno { code: 5 } }
+    let data = std.bytes.Bytes.new()
+    data.push_str("$thread ")
+    data.push_str(raw[name..begin])
+    for index in 0..fields.len() {
+        let n = index + 3
+        if index > 0 { data.push_byte(32) }
+        if n == 4 && parent is .Some(ppid) { data.push_str("$ppid") }
+        else if (n == 5 || n == 6 || n == 8) && fields[index] == "$init" { data.push_byte(49) }
+        else if (n >= 26 && n <= 30) || n == 35 || n >= 45 { data.push_byte(48) }
+        else { data.push_str(fields[index]) }
+    }
+    data.push_byte(10)
+    data.to_str() ?? { fail std.os.Errno { code: 5 } }
+}
+
+test "private stat keeps command delimiters and removes privileged fields" {
+    let input = "33 (a ) b) S 2 33 33 0 -1"
+    for _ in 9..53 { input.push(" 9") }
+    let result = private_process_stat(input, 1, .Some(0), 33)?
+    assert result.starts_with("1 (a ) b) S 0 1 1 0 -1 ")
+    let numbers = result[stat_start(std.bytes.of_str(result))..result.len()].trim().split(" ")
+    assert numbers.len() == 50
+    for i in 9..53 {
+        let hidden = (i >= 26 && i <= 30) || i == 35 || i >= 45
+        assert numbers[i - 3] == (if hidden { "0" } else { "9" })
+    }
+    assert (try private_process_stat("1 (short) S 0", 1, .Some(0), 3)).is_err()
+}
