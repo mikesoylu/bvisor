@@ -55,6 +55,11 @@ fn pin_mount_name(k: Kernel, r: Request, name: str, at: u64) -> i32 needs { Linu
         else if (r.a & 0xffffffff) == 0xffffff9c { open("/proc/${r.tid}/cwd", O_PATH | DIRECTORY | CLOEXEC, 0)? }
         else { mount_reference(k, r)? }
     defer close(start)
+    mount_path(start, name, at)?
+}
+
+priv fn mount_path(start: i32, name: str, at: u64) -> i32 needs { Linux } fails { std.os.Errno } {
+    let absolute = name.starts_with("/")
     // Keep absolute symlinks inside the task's root. Relative lookups
     // may not escape their supplied base. Never follow a proc magic link.
     let resolve = if absolute { 0x12u64 } else { 0x0au64 }
@@ -142,7 +147,6 @@ priv fn system_propagation(value: u64) -> bool {
 fn system_mount_request(mut k: Kernel, r: Request) needs { Linux } fails { std.os.Errno } {
     let change = r.nr == 165 && (r.d & (MS_PROPAGATION | MS_REMOUNT)) != 0
     let channel = match r.nr {
-        155 => k.pivot_worker,
         166 => k.unmount_worker,
         165 | 428 | 429 => if change { k.attributes_worker } else { k.move_worker },
         442 => k.attributes_worker,
@@ -154,21 +158,6 @@ fn system_mount_request(mut k: Kernel, r: Request) needs { Linux } fails { std.o
     let ns = k.mount_space.descriptor(r.tid.to_i32(), "mnt")?
     defer close(ns)
     check_system_namespace(r, ns, 0x20000)?
-    if r.nr == 155 {
-        // Never replace the system mount tree shared by PID 1 and exec.
-        if stat_words(ns)?[1] == k.mount_space.root { fail std.os.Errno { code: 1 } }
-        let name = r.path(r.a) ?? { fail std.os.Errno { code: 14 } }
-        let old = r.path(r.b) ?? { fail std.os.Errno { code: 14 } }
-        let leaf = pivot_leaf(name, old)?
-        let dir = r
-        dir.a = 0xffffff9c
-        let target = pin_mount_name(k, dir, name, 0)?
-        defer close(target)
-        let root = open("/proc/${r.tid}/root", O_PATH | DIRECTORY | CLOEXEC, 0)?
-        defer close(root)
-        system_exchange(channel, std.bytes.of_str(leaf), [ns, target, root], r, 0)?
-        return
-    }
     if change {
         let data = legacy_attributes(r.d)?
         let target = legacy_endpoint(k, r, r.b, false)?
@@ -258,6 +247,54 @@ priv fn pivot_leaf(name: str, old: str) -> str fails { std.os.Errno } {
         else if name == "." { old } else { fail std.os.Errno { code: 22 } }
     if !mount_leaf(leaf) { fail std.os.Errno { code: 22 } }
     leaf.clone()
+}
+
+// Copy at most one page per argument at the creator's ptrace stop.
+// A short read can still contain the complete NUL-terminated string.
+priv fn pivot_name(tid: i32, addr: u64) -> str needs { Linux } fails { std.os.Errno } {
+    if addr == 0 || addr >= 0x8000000000000000 { fail std.os.Errno { code: 14 } }
+    let ptr = checked_alloc(4096)?
+    defer Linux.free(ptr)
+    let n = Linux.peek(tid, [ptr, 4096], 1, [addr, 4096], 1, 0)?.to_u64()
+    let bytes = string_result(ptr, Linux.prefix(ptr, n), n, 4096)?
+    bytes.to_str() ?? { fail std.os.Errno { code: 14 } }
+}
+
+priv fn pivot_directory(k: Kernel, tid: i32, name: str) -> i32 needs { Linux } fails { std.os.Errno } {
+    for prefix in ["/proc/self/fd/", "/proc/thread-self/fd/"] {
+        if !name.starts_with(prefix) { continue }
+        let slot = mount_id(name[prefix.len()..name.len()])?
+        let task = Linux.pidfd(434, tid.to_i64(), 128)?
+        defer close(task.to_i32())
+        let fd = Linux.get_task_fd(438, task, slot.to_i64(), 0)?.to_i32()
+        errdefer close(fd)
+        return resolve_tree(k.mount_handles, fd)?
+    }
+    let base = if name.starts_with("/") { "root" } else { "cwd" }
+    let start = open("/proc/$tid/$base", O_PATH | DIRECTORY | CLOEXEC, 0)?
+    defer close(start)
+    mount_path(start, name, 0)?
+}
+
+// A signal may restart a seccomp notification after the worker has
+// already pivoted. Hold the caller at syscall entry until the single
+// worker result is committed. Never replay pivot_root or let Linux
+// execute it in the guest.
+fn stopped_pivot(k: Kernel, tid: i32, name_at: u64, old_at: u64) needs { Linux } fails { std.os.Errno } {
+    if !k.system_guest || k.pivot_worker < 0 || !k.restricted.is_empty() ||
+        !task_authority(tid, admin_rights(k, tid), 0x200002) { fail std.os.Errno { code: 1 } }
+    let ns = k.mount_space.descriptor(tid, "mnt")?
+    defer close(ns)
+    check_owned_namespace(tid, ns, MOUNT_NAMESPACE)?
+    if stat_words(ns)?[1] == k.mount_space.root { fail std.os.Errno { code: 1 } }
+    let name = pivot_name(tid, name_at)?
+    let leaf = pivot_leaf(name, pivot_name(tid, old_at)?)?
+    let target = pivot_directory(k, tid, name)?
+    defer close(target)
+    let root = open("/proc/$tid/root", O_PATH | DIRECTORY | CLOEXEC, 0)?
+    defer close(root)
+    send_binary_rights(k.pivot_worker, std.bytes.of_str(leaf), [ns, target, root])?
+    let _ = context_result(k.pivot_worker, false)?
 }
 
 priv fn apply_pivot(msg: BinaryMessage) needs { Linux } fails { std.os.Errno } {

@@ -57,7 +57,9 @@ Blood tracks up to 256 active or pending private networks. A new socket uses the
 
 An inner container's first process sees PID 1. Run `docker exec NAME ps` in an image with BusyBox to inspect processes in that view. Other PIDs can have gaps. Blood supports up to 256 active or pending PID namespaces. A PID namespace change through `unshare` or `setns` applies to future children. Mount a fresh procfs in the child for a private process list.
 
-Use individual positive PIDs for signals. Group and broadcast signals, complete job control, full procfs traversal and Linux orphan adoption semantics are outside this implementation. Some interfaces can still reveal the surrounding system guest. The [security guide](SECURITY.md#rootless-system-containers) describes the limits.
+Run `docker run --rm -it alpine /bin/sh` inside the system guest for an interactive shell. Blood translates the foreground process group and session for the terminal. Use `--pid=container:NAME` to share a container’s process list. Inner `--pid=host` shares the system guest’s process list, including systemd and dockerd. Use it only for services that need that visibility.
+
+Use individual positive PIDs for signals. Group and broadcast signals, complete shell job control, full procfs traversal and Linux orphan adoption semantics are outside this implementation. Some interfaces can still reveal the surrounding system guest. The [security guide](SECURITY.md#rootless-system-containers) describes the limits.
 
 Docker's `--hostname` follows the container's UTS namespace, including during `docker exec`. Blood tracks UTS membership, stores the hostname and domain name and answers `uname` and the corresponding proc file lookups. A system guest can have up to 256 active or pending private UTS namespaces. After the last member leaves, Blood retains the 64 most recently vacated name records for processes that rejoin through saved handles. Rejoining an older empty namespace starts with the system guest's names.
 
@@ -97,7 +99,7 @@ System mode requires the default systrap platform. It rejects host binds, hooks,
 
 Run the [acceptance test](tests/system_container.py) as your unprivileged login with the prepared rootfs. It uses Debian's perl-base to check mount operations, PID visibility, signal targets, reaper lifetime and irreversible permission drops. From the host it checks the credentials of PID 1, dockerd, the workers and two nested containers, including one launched with `--cap-drop ALL`.
 
-The test starts a service as nobody, launches a container with `--user 123:456` and exercises Docker networks, hostnames, resource limits, interactive terminals, read-only roots and volumes with a writable tmpfs. It also checks restart, shutdown, cleanup and a second boot. Set `RB_CGROUP_ROOT` to a dedicated delegated parent to test direct subtree cleanup, including leftover groups with non-UTF-8 names. The optional online test pulls public images and fetches a file over HTTPS from inside an Alpine container.
+The test sends a timer signal during a root switch and checks that the switch executes exactly once. It starts a service as nobody, launches a container with `--user 123:456` and exercises Docker networks, hostnames, resource limits, interactive terminals, read-only roots and volumes with a writable tmpfs. It also checks restart, shutdown, cleanup and a second boot. Set `RB_CGROUP_ROOT` to a dedicated delegated parent to test direct subtree cleanup, including leftover groups with non-UTF-8 names. The optional online test pulls public images and fetches a file over HTTPS from inside an Alpine container.
 
 ```sh
 python3 -B tests/system_container.py "$bundle/rootfs" --runtime ./runb

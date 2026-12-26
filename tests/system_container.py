@@ -9,6 +9,7 @@ import array
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import tempfile
@@ -92,6 +93,7 @@ def check_helpers(pid):
                 "rb-mntattr": 0x240000, "rb-move": 0x240000,
                 "rb-umount": 0x240000, "rb-pivot": 0x240000, "rb-mntview": 0x240000}
     children = Path(f"/proc/{parent}/task/{parent}/children").read_text().split()
+    pivot = None
     for child in children:
         try:
             lines = Path(f"/proc/{child}/status").read_text().splitlines()
@@ -101,11 +103,77 @@ def check_helpers(pid):
         name = fields["Name"].strip()
         if name in expected:
             rights = expected.pop(name)
+            if name == "rb-pivot":
+                pivot = int(child)
             assert int(fields["CapEff"], 16) == int(fields["CapPrm"], 16) == rights
             assert all(int(fields[key], 16) == 0 for key in ("CapInh", "CapAmb", "CapBnd"))
             assert fields["NoNewPrivs"].strip() == "1" and fields["Seccomp"].strip() == "2"
             assert set(map(int, fields["Uid"].split())) == {os.getuid()}
     assert not expected, expected
+    return int(parent), pivot
+
+
+def check_interrupted_pivot(cmd, name, log, parent, worker):
+    # Hold only this sandbox's pivot worker. A timer expires in the
+    # caller while its operation is pending. A restart would try to
+    # pivot a second time after the first request had changed root.
+    program = r"""
+        use strict;
+        use POSIX;
+        sub call {
+            my ($nr, @args) = @_;
+            die "call $nr: $!" if syscall($nr, @args) < 0;
+        }
+        my $base = "/tmp/timed-pivot";
+        mkdir($base) or die $!;
+        call(272, 0x20000);
+        call(165, "tmpfs", $base, "tmpfs", 6, "size=32k");
+        chdir($base) or die $!;
+        mkdir("old") or die $!;
+        my $seen = 0;
+        my $action = POSIX::SigAction->new(sub { $seen++ }, POSIX::SigSet->new(), POSIX::SA_RESTART());
+        POSIX::sigaction(POSIX::SIGALRM(), $action) or die $!;
+        call(38, 0, pack("q4", 0, 0, 0, 45000), 0);
+        call(155, ".", "old");
+        die "pivot" unless $seen == 1 && ! -d "/etc" && -d "/old/etc";
+    """
+    count = log.read_text().count("name=pivot_root")
+    fd = os.pidfd_open(worker)
+    try:
+        status = Path(f"/proc/{worker}/status").read_text().splitlines()
+        assert f"PPid:\t{parent}" in status and "Name:\trb-pivot" in status
+        signal.pidfd_send_signal(fd, signal.SIGSTOP)
+        try:
+            proc = subprocess.Popen([*cmd, "exec", name, "perl", "-e", program], stdin=subprocess.DEVNULL)
+            for _ in range(500):
+                if log.read_text().count("name=pivot_root") > count or proc.poll() is not None:
+                    break
+                time.sleep(0.005)
+            time.sleep(0.15)
+        finally:
+            signal.pidfd_send_signal(fd, signal.SIGCONT)
+    finally:
+        os.close(fd)
+    try:
+        assert proc.wait(timeout=10) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert log.read_text().count("name=pivot_root") == count + 1
+
+
+def check_interactive_shell(guest, image):
+    checks = """
+        test "$$" = 1 || exit 1
+        case "$-" in *m*) ;; *) exit 1 ;; esac
+        /bin/busybox tty || exit 1
+        /bin/busybox sleep 0.02 &
+        wait "$!" && echo jobs-ok
+    """
+    result = guest("script", "-qec", f"docker run --rm -it --network none {image} /bin/sh -ic '{checks}'",
+                   "/dev/null")
+    assert "/dev/pts/" in result and "jobs-ok" in result and "can't" not in result, result
 
 
 def wait_removed(leaf):
@@ -797,7 +865,8 @@ def exercise(binary, rootfs, base, online):
         state = json.loads(run(*cmd, "state", name))
         pid = state["pid"]
         check_identity(pid, "systemd", 1)
-        check_helpers(pid)
+        parent, pivot = check_helpers(pid)
+        check_interrupted_pivot(cmd, name, log, parent, pivot)
         guest("perl", "-e", r"""
             use strict;
             my $admin = 1 << 21;
@@ -882,6 +951,10 @@ def exercise(binary, rootfs, base, online):
                 $header = pack("L<2", 0x20080522, 1);
                 die $! if syscall(125, $header, $cap) < 0;
                 die "PID 1 grant" unless unpack("L<", $cap) & 0x200000;
+                die "explicit self capset: $!" if syscall(126, $header, $cap) < 0;
+                die "changed caller header" unless $header eq pack("L<2", 0x20080522, 1);
+                $header = pack("L<2", 0x20080522, $parent);
+                deny(126, $header, $cap);
                 my $seen = 0;
                 $SIG{USR1} = sub { $seen = 1 };
                 my $inner = fork();
@@ -956,6 +1029,8 @@ def exercise(binary, rootfs, base, online):
             }
             die "reclamation" unless waitpid($helper, 0) == $helper && $? == 0;
         """)
+        assert guest("unshare", "--pid", "--fork", "--mount-proc", "setpriv", "--reuid=123",
+                     "--regid=456", "--clear-groups", "id", "-u") == "123"
         print("Virtual capability drops, private PID membership, signals and reaper lifetime passed.")
         group = Path("/sys/fs/cgroup" + Path(f"/proc/{pid}/cgroup").read_text().strip().split("::")[1])
         assert group.parts[-2:] == ("system", "init.scope")
@@ -1043,6 +1118,13 @@ def exercise(binary, rootfs, base, online):
         """)
         check_inner(group.parent, pid, guest, "worker", 0x405FB)
         check_inner(group.parent, pid, guest, "dropped", 0)
+        check_interactive_shell(guest, "local:probe")
+        # The inner Docker host is the isolated system guest.
+        assert guest("docker", "run", "--rm", "--network", "none", "--pid=host", "local:probe",
+                     "/bin/busybox", "cat", "/proc/1/comm") == "systemd"
+        shared = guest("docker", "run", "--rm", "--network", "none", "--pid=container:worker",
+                       "local:probe", "/bin/busybox", "ps").splitlines()
+        assert len(shared) == 3 and shared[1].split()[0] == "1" and "sleep 90" in shared[1], shared
         # Use the system guest's perl-base to seed all three IPC tables
         # inside each container without giving either container any rights.
         for inner, key in (("worker", 1234001), ("dropped", 1234002)):
@@ -1087,6 +1169,7 @@ def exercise(binary, rootfs, base, online):
             # docker0 must also be able to resolve a name and use HTTPS.
             guest("docker", "run", "--rm", "alpine", "wget", "-q", "-T", "20", "-O", "/dev/null",
                   "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/latest-releases.yaml")
+            check_interactive_shell(guest, "alpine")
             print("Public registry pull, bridge DNS and HTTPS passed.")
         guest("systemctl", "poweroff")
         assert json.loads(run(*cmd, "wait", name))["exitStatus"] == 0

@@ -1,0 +1,75 @@
+namespace bvisor
+
+// Foreground group and session numbers are visible through both
+// scalar syscalls and terminal controls. Linux must still check the
+// caller's session, controlling terminal and foreground process group.
+fn pid_reply(nr: u64, command: u32) -> bool {
+    if nr == 16 { return command == 0x540f || command == 0x5429 }
+    nr == 111 || nr == 112 || nr == 121 || nr == 124
+}
+
+priv fn put_group_id(tid: i32, address: u64, id: u32) needs { Linux } fails { std.os.Errno } {
+    if address == 0 || address > 0x7ffffffffffffffc { fail std.os.Errno { code: 14 } }
+    let buf = std.bytes.Bytes.new()
+    buf.push_u32_le(id)
+    let src = copy_in(buf)?
+    defer Linux.free(src)
+    if Linux.write_init(tid, [src, 4], 1, [address, 4], 1, 0)? != 4 { fail std.os.Errno { code: 14 } }
+}
+
+fn foreground_request(p: SystemPids, tid: i32, mut regs: std.bytes.Bytes) needs { Linux } fails { std.os.Errno } {
+    let cmd = std.bytes.load_u32_le(regs, 104)
+    if pid_reply(16, cmd) { return }
+    if cmd != 0x5410 { fail std.os.Errno { code: 1 } }
+    let address = std.bytes.load_u64_le(regs, 96)
+    let data = stopped_bytes(tid, address, 4) ?? { fail std.os.Errno { code: 14 } }
+    let number = std.bytes.load_u32_le(data, 0)
+    if number == 0 || number > 0x7fffffff { fail std.os.Errno { code: 22 } }
+    let group = p.target(tid, number)?
+    if number == group.1 { return }
+    // Use a temporary word below the red zone. The original caller's
+    // integer may be read-only and must remain unchanged after ioctl.
+    let sp = std.bytes.load_u64_le(regs, 152)
+    if sp < 256 || sp >= 0x8000000000000000 { fail std.os.Errno { code: 14 } }
+    put_group_id(tid, sp - 160, group.1)?
+    regs.put_u64_le(96, sp - 160)
+}
+
+// Translate PID 1 only after Linux returned success. Never write an
+// ioctl result into another thread's address space or a failed buffer.
+fn pid_group_reply(p: SystemPids, tid: i32, original: [u8], mut regs: std.bytes.Bytes) needs { Linux } {
+    let nr = std.bytes.load_u64_le(original, 120)
+    if !pid_reply(nr, std.bytes.load_u32_le(original, 104)) || !p.space.members.contains(tid) { return }
+    let ret = std.bytes.load_u64_le(regs, 80)
+    if ret > 0x7fffffff || (nr == 16 && ret != 0) { return }
+    let init = p.target(tid, 1) ?? { return }
+    if nr != 16 {
+        if ret == init.1.to_u64() { regs.put_u64_le(80, 1) }
+        return
+    }
+    let address = std.bytes.load_u64_le(original, 96)
+    let data = stopped_bytes(tid, address, 4) ?? { return }
+    if std.bytes.load_u32_le(data, 0) == init.1 {
+        try { put_group_id(tid, address, 1)? } catch {
+            std.os.Errno { .. } => regs.put_u64_le(80, 0xfffffffffffffff2),
+        }
+    }
+}
+
+test "only system terminal group operations require translation" {
+    let guest = workload_filter(FilterConfig { backend: .Systrap, system_guest: true })
+    let ordinary = workload_filter(FilterConfig { backend: .Systrap })
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 16)
+    for code in [0x540fu32, 0x5410, 0x5429] {
+        data.put_u32_le(24, code)
+        assert evaluate(guest, data)? == (TRACE_SCALAR | 16)
+        assert evaluate(ordinary, data)? == ALLOW
+        assert pid_reply(16, code) == (code != 0x5410)
+    }
+    for code in [0x5412u32, 0x5423] {
+        data.put_u32_le(24, code)
+        assert evaluate(guest, data)? == EPERM
+    }
+}
