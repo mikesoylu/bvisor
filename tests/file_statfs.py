@@ -7,7 +7,6 @@ import tempfile
 import threading
 
 libc = c.CDLL(None, use_errno=True)
-direct = "proxy" not in sys.argv
 
 
 def read(path, expect=None):
@@ -23,8 +22,7 @@ def read(path, expect=None):
     assert result[0] and result[1] and result[8]
     assert result[9] or not result[2]
     assert result[3] >= result[4] and result[2] >= result[3]
-    if direct or isinstance(path, int):
-        assert result[7] == 0, path
+    assert result[7] == 0, path
     assert list(result[11:]) == [0, 0, 0, 0], path
     # Space and inode counts can change between calls.
     return [result[i] for i in (0, 1, 2, 8, 9, 10)]
@@ -59,9 +57,26 @@ with tempfile.TemporaryDirectory(dir="/tmp") as temp:
         completed = []
 
         def check():
-            assert read("/proc/thread-self/fd/" + str(path)) == tmpfs
-            assert read("/proc/thread-self/cwd") == tmpfs
+            for prefix in ("/proc/self", "/proc/thread-self"):
+                assert read(prefix) == read("/proc")
+                assert read(prefix + "/status") == read("/proc")
+                assert read(prefix + "/fd/" + str(path)) == tmpfs
+                assert read(prefix + "/cwd") == tmpfs
+                assert read(prefix + "/root") == read("/")
+                assert read(prefix + "/exe") == read(sys.executable)
             assert read(path) == tmpfs
+            # close_range with UNSHARE leaves the leader's path open.
+            # The calling thread now sees a different slot on procfs.
+            assert libc.syscall(436, path, path, 2) == 0, c.get_errno()
+            proc = os.open("/proc", os.O_PATH)
+            if proc != path:
+                os.dup2(proc, path)
+                os.close(proc)
+            assert read("/proc/thread-self/fd/" + str(path)) == read("/proc")
+            leader = (c.c_ulong * 15)()
+            assert libc.statfs(os.fsencode("/proc/self/fd/" + str(path)), leader) == 0
+            assert leader[0] == tmpfs[0]
+            os.close(path)
             completed.append(True)
 
         thread = threading.Thread(target=check)

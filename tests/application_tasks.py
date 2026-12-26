@@ -6,6 +6,69 @@ import subprocess
 import tempfile
 
 
+LINEAGE = r"""
+import ctypes, os, threading
+lib = ctypes.CDLL(None)
+outer = os.getpid()
+if outer == 1:
+    assert os.getppid() == 0
+assert lib.prctl(36, 1, 0, 0, 0) == 0
+ready, announce = os.pipe()
+seen, sampled = os.pipe()
+gate, resume = os.pipe()
+middle = os.fork()
+if middle == 0:
+    os.close(ready)
+    os.close(resume)
+    before = os.getpid()
+    assert os.getppid() == outer
+    leaf = os.fork()
+    if leaf:
+        os.close(sampled)
+        os.write(announce, leaf.to_bytes(4, "little"))
+        assert os.read(seen, 1) == b"x"
+        os._exit(9)
+    os.close(announce)
+    os.close(seen)
+    started, continued = threading.Event(), threading.Event()
+    finished = []
+
+    def check(expected):
+        assert lib.prctl(15, b"a) R 1 )\n\xff", 0, 0, 0) == 0
+        for _ in range(32):
+            assert os.getppid() == expected
+
+    def worker():
+        check(before)
+        started.set()
+        assert continued.wait(5)
+        check(outer)
+        finished.append(True)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    check(before)
+    assert started.wait(5)
+    assert os.write(sampled, b"x") == 1
+    assert os.read(gate, 1) == b"y"
+    continued.set()
+    check(outer)
+    thread.join()
+    assert finished == [True]
+    os._exit(18)
+
+os.close(announce)
+os.close(sampled)
+os.close(seen)
+os.close(gate)
+leaf = int.from_bytes(os.read(ready, 4), "little")
+assert leaf > 0 and leaf != middle
+assert os.waitpid(middle, 0) == (middle, 9 << 8)
+assert os.write(resume, b"y") == 1
+assert os.waitpid(leaf, 0) == (leaf, 18 << 8)
+"""
+
+
 PEER_WAIT = r"""
 import os, signal, time
 sig = signal.SIGTERM

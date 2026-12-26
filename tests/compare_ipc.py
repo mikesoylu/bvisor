@@ -79,6 +79,19 @@ def observe_guest(ipc_only=False):
         record("no new privileges", libc.prctl(39, 0, 0, 0, 0))
         record("get keepcaps", libc.prctl(7, 0, 0, 0, 0))
         isolated("clear keepcaps", lambda: result(libc.prctl(8, 0, 0, 0, 0)))
+
+        def keep_caps():
+            # Keep securebits themselves in the separate observation below.
+            # Compare the bit actually controlled by PR_SET_KEEPCAPS here.
+            outcome = result(libc.prctl(8, 1, 0, 0, 0))
+            active = result(libc.prctl(7, 0, 0, 0, 0))
+            secure = result(libc.prctl(27, 0, 0, 0, 0))
+            inherited = fork_and_wait(lambda: libc.prctl(7, 0, 0, 0, 0) == 1)
+            cleared = result(libc.prctl(8, 0, 0, 0, 0))
+            return [outcome, active, secure & 16 if isinstance(secure, int) else secure,
+                    inherited, cleared, result(libc.prctl(7, 0, 0, 0, 0))]
+
+        isolated("keepcaps set, inherit and clear", keep_caps)
         record("securebits", libc.prctl(27, 0, 0, 0, 0))
         header = (c.c_uint32 * 2)()
         record("capget version discovery", libc.syscall(125, header, None))
@@ -96,6 +109,11 @@ def observe_guest(ipc_only=False):
         header[1] = 0
         isolated("capset unprivileged SETUID",
                  lambda: result(libc.syscall(126, header, (c.c_uint32 * 6)(128, 128))))
+        for index, field in enumerate(("effective", "permitted", "inheritable")):
+            for label, value in (("undefined", 0xfffffe00), ("CAP_CHECKPOINT_RESTORE", 0x100)):
+                words = (c.c_uint32 * 6)()
+                words[index + 3] = value
+                isolated(f"capset {field} {label}", lambda: result(libc.syscall(126, header, words)))
         record("bounding CAP_SETUID", libc.prctl(23, 7, 0, 0, 0))
         record("ambient CAP_SETUID", libc.prctl(47, 1, 7, 0, 0))
         record("ambient clear", libc.prctl(47, 4, 0, 0, 0))
@@ -246,14 +264,18 @@ def observe_guest(ipc_only=False):
     print(json.dumps(results, sort_keys=True))
 
 
-def probe(runtime, platform, nofile, nonroot, ipc_only=False):
+def guest_source(observer, ipc_only):
+    return inspect.getsource(observer) + f"\n{observer.__name__}(ipc_only={ipc_only!r})\n"
+
+
+def probe(runtime, platform, nofile, nonroot, ipc_only=False, *, observer=observe_guest):
     with tempfile.TemporaryDirectory(prefix="rb-ipc-compare-") as directory:
         base = Path(directory)
         bundle, config = fixture(base)
         if nonroot:
             config["process"]["user"] = {"uid": 123, "gid": 456}
         config["process"]["rlimits"] = [{"type": "RLIMIT_NOFILE", "soft": nofile, "hard": 1024}]
-        program = inspect.getsource(observe_guest) + f"\nobserve_guest(ipc_only={ipc_only!r})\n"
+        program = guest_source(observer, ipc_only)
         config["process"]["args"] = ["/usr/bin/python3", "-ISB", "-c", program]
         (bundle / "config.json").write_text(json.dumps(config))
         state = base / "state"
@@ -268,7 +290,7 @@ def probe(runtime, platform, nofile, nonroot, ipc_only=False):
         return json.loads(completed.stdout)
 
 
-def linux_probe(nofile, nonroot):
+def linux_probe(nofile, nonroot, *, observer=observe_guest):
     """Run the IPC subset only after entering a disposable Linux IPC namespace."""
     uid, gid = (123, 456) if nonroot else (0, 0)
     ipc = Path("/proc/self/ns/ipc").stat().st_ino
@@ -277,8 +299,7 @@ import os, resource
 if os.stat("/proc/self/ns/ipc").st_ino == {ipc} or (os.getuid(), os.getgid()) != ({uid}, {gid}):
     raise RuntimeError("expected a private Linux IPC namespace and mapped caller")
 resource.setrlimit(resource.RLIMIT_NOFILE, ({nofile}, 1024))
-{inspect.getsource(observe_guest)}
-observe_guest(ipc_only=True)
+{guest_source(observer, True)}
 """
     completed = subprocess.run(
         ["unshare", "--user", f"--map-user={uid}", f"--map-group={gid}", "--ipc", "--pid",

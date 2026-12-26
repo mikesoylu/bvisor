@@ -10,6 +10,7 @@ const RECENT_EXITS: u64 = 256
 struct ChildExit {
     value: u32
     parent_group: u64 = 0
+    creator: u64 = 0
 }
 
 fn TaskIdentities.record_exit(mut table: TaskIdentities, tid: i32, value: i32) {
@@ -23,6 +24,7 @@ fn TaskIdentities.record_exit(mut table: TaskIdentities, tid: i32, value: i32) {
     let record = ChildExit { value: value.to_u32() }
     if table.births.lookup(child.creator_tid) is .Some(creator) && creator.serial == child.creator {
         record.parent_group = creator.group
+        record.creator = creator.serial
     }
     table.exits.insert(tid, record)
 }
@@ -63,17 +65,20 @@ priv fn observing_exit(r: Request) -> bool {
     r.nr == 247 && r.e == 0 && (r.d & 0x01000000) != 0 && exit_poll(r)
 }
 
-// A multithreaded waiter can name a particular zombie by PID or
-// pidfd. Require an exact creator generation, agreement between
-// caller and live group leader, and a wait across all threads.
-// The caller cannot choose a host group ID. Selection across jobs,
-// __WNOTHREAD or a lost creator still goes to Linux.
-priv fn sibling_parent(table: TaskIdentities, r: Request, record: ChildExit, leader: i32) -> bool {
+// P_ALL and P_PGID inspect the current task's own child list before
+// the lists of other threads. __WNOTHREAD excludes those other lists.
+// A positive PID or pidfd without that bit can select a sibling's child.
+priv fn wait_needs_creator(r: Request) -> bool {
     let selector = r.a & 0xffffffff
-    if (selector != 1 && selector != 3) || (r.d & 0x20000000) != 0 || leader <= 0 || record.parent_group == 0 {
-        return false
-    }
+    selector == 0 || selector == 2 || (r.d & 0x20000000) != 0
+}
+
+// Require both the group generation and a live group leader. For a
+// thread-local selection the creator must also be this exact caller.
+priv fn sibling_parent(table: TaskIdentities, r: Request, record: ChildExit, leader: i32) -> bool {
+    if (r.a & 0xffffffff) > 3 || leader <= 0 || record.parent_group == 0 { return false }
     let caller = table.births.lookup(r.tid.to_i32()) ?? { return false }
+    if wait_needs_creator(r) && record.creator != caller.serial { return false }
     let owner = table.births.lookup(leader) ?? { return false }
     owner.group == record.parent_group && owner.serial == owner.group && caller.group == owner.group
 }
@@ -92,6 +97,12 @@ priv fn retained_exit(table: TaskIdentities, r: Request, child: i32, borrowed: i
     if group.users != 1 {
         parent = request_group(r)
         if !sibling_parent(table, r, record, parent) { return .None }
+        // Job queries already came from this precise thread's list.
+        // Check it separately when the caller selected a PID or pidfd.
+        let selector = r.a & 0xffffffff
+        if (selector == 1 || selector == 3) && wait_needs_creator(r) && !thread_has_child(tid, child) {
+            return .None
+        }
     }
     let fd = if borrowed >= 0 { borrowed } else { (Linux.pidfd(434, child.to_i64(), 0) ?? -1).to_i32() }
     if fd < 0 { return .None }
@@ -182,9 +193,21 @@ test "sibling exit observations require a live matching parent generation" {
         r.a = selector
         assert !sibling_parent(table, r, record, 90)
     }
+    r.tid = 91
+    for selector in [0u64, 1, 2, 3] {
+        r.a = selector
+        r.d = 0x21000004
+        assert sibling_parent(table, r, record, 90)
+        r.d = 0x01000004
+        assert sibling_parent(table, r, record, 90)
+    }
     table.born(91, 101, .Process)
     table.forget(91)
     table.born(90, 91, .Worker)
+    r.d = 0x21000004
+    assert !sibling_parent(table, r, record, 90)
+    r.tid = 92
+    r.d = 0x01000004
     table.record_exit(101, 0)
     let orphan = table.exits.lookup(101) ?? { assert false; return }
     r.a = 1

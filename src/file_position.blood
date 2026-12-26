@@ -37,18 +37,23 @@ fn position_filter(mut b: std.bytes.Bytes) {
 
 priv fn positioned_request(r: Request) -> Option<FileOperation> {
     let op = match r.nr {
-        17 => 0u16,
-        18 => 1u16,
+        0 | 17 => 0u16,
+        1 | 18 => 1u16,
         19 | 295 | 327 => 7u16,
         20 | 296 | 328 => 8u16,
         _ => return .None,
     }
-    let regular = r.nr == 19 || r.nr == 20
+    // Ordinary scalar calls reach us only when a descriptor policy
+    // already requires notification. Keep the low-slot fast path.
+    let regular = r.nr <= 1 || r.nr == 19 || r.nr == 20
     let current = regular || (r.nr >= 327 && r.d == 0xffffffffffffffff)
     let offset = if current { 0u64 } else { r.d }
+    // Private shmem is already synchronous. HIPRI affects direct
+    // I/O, excluded after the live descriptor lookup. Requests for
+    // NOWAIT, per-operation append or atomic I/O need their own path.
     if offset > 0x7fffffffffffffff || r.c == 0 ||
         (op > 1 && (r.c > 64 || (!regular && r.e != 0))) ||
-        (r.nr >= 327 && r.flags6 != 0) ||
+        (r.nr >= 327 && (r.flags6 & ~7u32) != 0) ||
         (op == 0 && r.c > AIO_TRANSFER) || (op == 1 && r.c > POSITION_WRITE) { return .None }
     .Some(FileOperation { target: (r.a & 0xffffffff).to_u32(), op, address: r.b, count: r.c, offset, current })
 }
@@ -89,45 +94,55 @@ priv fn sequential_outputs(r: Request, t: AioTransfer) -> bool needs { Linux } {
 
 fn application_position(mut k: Kernel, r: Request, tasks: Vec<Task>, single: bool)
     needs { Linux } fails { std.os.Errno } {
-    let request = positioned_request(r) ?? { r.direct(); return }
+    let amount = private_transfer(mut k, r, tasks, single)? ?? { r.direct(); return }
+    r.respond(amount, 0)
+}
+
+// Release temporary file references before either reply. In particular,
+// a pipe may occupy a slot in the virtual descriptor range. Never keep
+// a pipe end alive while the caller resumes a blocking read or write.
+priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, single: bool)
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    let request = positioned_request(r) ?? { return .None }
     let write = request.op == 1 || request.op == 8
     if request.current && !write && (!single || k.shared_vm || r.tid.to_i32() != k.init_pid ||
-        !output_access(tasks, r).use_vm) { r.direct(); return }
-    if write && !shared_charge_domain(k.group) { r.direct(); return }
-    let holder = k.vfs.tables.borrow(tasks, r)?
+        !output_access(tasks, r).use_vm) { return .None }
+    let holder = k.vfs.tables.borrow(tasks, r) ?? { return .None }
     defer holder.release()
     let fd = holder.fd
     let st = stat_words(fd)?
     if (st[3] & 0xf000) != 0x8000 || !private_memory_file(k.filesystems, fd, st, fs_type(fd)?) {
-        r.direct()
-        return
+        return .None
     }
+    if write && !shared_charge_domain(k.group) { return .None }
     let flags = Linux.fcntl(fd, 3, 0)?
-    if (flags & 0x4000) != 0 { r.direct(); return }
+    if (flags & 0x4000) != 0 { return .None }
     if (flags & O_PATH) != 0 { fail std.os.Errno { code: 9 } }
-    let t = aio_transfer(r, request) ?? { r.direct(); return }
-    if t.size == 0 || (write && t.size > POSITION_WRITE) || !k.vfs.file_actor(r)? { r.direct(); return }
+    let t = aio_transfer(r, request) ?? { return .None }
+    if t.size == 0 || (write && t.size > POSITION_WRITE) || !k.vfs.file_actor(r)? { return .None }
     let packet = std.bytes.Bytes.with_capacity(16 + (if write { t.size } else { 0u64 }))
     packet.push_u32_le(if write { 18u32 } else { 17u32 })
     packet.push_u32_le(t.size.to_u32())
     packet.push_u64_le(if t.current { 0xffffffffffffffff } else { t.offset })
     if write {
-        // Preserve SIGXFSZ, append and fault-driven partial writes in the
-        // caller. No worker operation has occurred before this fallback.
-        if (flags & 1024) != 0 || (io_file_limit(r) ?? 0) != 0xffffffffffffffff { r.direct(); return }
+        // The worker holds the same open description. One write or
+        // pwrite preserves atomic O_APPEND and only write advances
+        // the shared file position. Never emulate append with a seek.
+        // Keep SIGXFSZ and fault-driven partial writes in the caller.
+        if (io_file_limit(r) ?? 0) != 0xffffffffffffffff { return .None }
         for part in t.buffers {
-            let bytes = r.input(part.address, part.size) ?? { r.direct(); return }
+            let bytes = r.input(part.address, part.size) ?? { return .None }
             packet.push_bytes(bytes)
         }
     }
-    if !r.valid() { return }
+    if !r.valid() { return .None }
     let amount = if write {
         let reply = file_reply(k.vfs.worker, fd, packet, 4, true)?
         let n = std.bytes.load_u32_le(reply, 4).to_u64()
         if n > t.size { fail std.os.Errno { code: 5 } }
         n
     } else {
-        if t.current && !sequential_outputs(r, t) { r.direct(); return }
+        if t.current && !sequential_outputs(r, t) { return .None }
         let parts = position_outputs(t.buffers)
         let pins = SubmissionPins { access: output_access(tasks, r) }
         defer release_pins(pins)
@@ -142,7 +157,7 @@ fn application_position(mut k: Kernel, r: Request, tasks: Vec<Task>, single: boo
     k.vfs.descriptors = k.vfs.descriptors + 1
     if t.current { k.vfs.sequential = k.vfs.sequential + 1 }
     else { k.vfs.positioned = k.vfs.positioned + 1 }
-    r.respond(amount, 0)
+    .Some(amount)
 }
 
 fn worker_position(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
@@ -185,6 +200,31 @@ fn worker_position_filter(mut b: std.bytes.Bytes, docker: bool) {
         ret(mut span, EPERM)
         ret(mut span, ALLOW)
         guarded(mut b, nr, span)
+    }
+}
+
+test "private scalar I/O shares offsets and ignores unused syscall arguments" {
+    for nr in [0u32, 1] {
+        let maximum = if nr == 0 { AIO_TRANSFER } else { POSITION_WRITE }
+        let r = Request { fd: -1, id: 1, tid: 1, nr, a: 520, b: 1024, c: maximum,
+            d: 0x8000000000000000, e: 9, flags6: 0xffffffff }
+        let a = positioned_request(r) ?? { assert false; return }
+        assert a.current && a.offset == 0 && a.count == maximum && a.op.to_u32() == nr
+        r.c = maximum + 1
+        assert !positioned_request(r).is_some()
+        r.c = 0
+        assert !positioned_request(r).is_some()
+    }
+}
+
+test "private vector I/O takes sync and priority hints without overriding append" {
+    for nr in [327u32, 328] {
+        for bits in 0..128 {
+            let r = Request { fd: -1, id: 0, tid: 0, nr, a: 7, b: 1024, c: 2, d: 8, flags6: bits.to_u32() }
+            assert positioned_request(r).is_some() == (bits < 8)
+            r.d = 0xffffffffffffffff
+            assert positioned_request(r).is_some() == (bits < 8)
+        }
     }
 }
 

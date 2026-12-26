@@ -9,16 +9,18 @@ struct TaskNumbers {
     tid: u32
 }
 
-@derive(Copy)
 struct TaskBirth {
     serial: u64
     group: u64
     creator: u64 = 0
     creator_tid: i32 = 0
     wait_class: WaitClass = .Unknown
+    peer: SignalPeer = SignalPeer {}
     executed: bool = false
     parent_signal: Option<u32> = .None
     init_parent_signal: Option<u32> = .None
+    keep_caps: bool = false
+    parent_view: ParentView = ParentView {}
 }
 
 struct TaskIdentities {
@@ -161,20 +163,6 @@ priv fn task_numbers(tid: i32) -> TaskNumbers needs { Linux } fails { std.os.Err
     TaskNumbers { pid: group.to_u32(), tid: thread.to_u32() }
 }
 
-// PPid changes on orphan adoption. Translate the current parent, not
-// the task that created the child. The outer namespace parent of PID 1
-// (or of a separately launched exec job) is invisible to the guest.
-priv fn task_parent(tid: i32) -> u32 needs { Linux } fails { std.os.Errno } {
-    let status = proc_numeric("/proc/$tid/status")
-    let raw = descriptor_info(status, "PPid:") ?? { fail std.os.Errno { code: 3 } }
-    let host = id_number(raw) ?? { fail std.os.Errno { code: 3 } }
-    if host == 0 { return 0 }
-    let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0)?
-    defer close(ns)
-    let parent = Linux.ioctl_arg(ns, 0x8004b709, host) ?? 0
-    if parent <= 0 { 0 } else { parent.to_u32() }
-}
-
 priv fn task_target(ns: i32, local: u32) -> i32 needs { Linux } fails { std.os.Errno } {
     if local == 0 || local > 0x7fffffff { fail std.os.Errno { code: 3 } }
     let host = Linux.ioctl_arg(ns, 0x8004b706, local.to_i32()) ?? { fail std.os.Errno { code: 3 } }
@@ -218,9 +206,7 @@ fn application_task_request(mut table: TaskIdentities, mut completed: u64, r: Re
                 table.members.insert(tid, ids)
             }
         } else if r.nr == 110 {
-            let init = table.members.lookup(tid) is .Some(ids) && ids.pid == 1
-            let pid = if init { 0u32 } else { task_parent(tid)? }
-            if !r.complete(pid.to_u64(), 0) { return true }
+            if !table.answer_parent(r)? { return true }
         }
         else if r.nr == 111 || ((r.nr == 121 || r.nr == 124) && (r.a & 0xffffffff) == 0) {
             if !table.answer_job(r) { return true }
@@ -265,7 +251,7 @@ priv fn job_query(mut table: TaskIdentities, r: Request) -> Option<u64> needs { 
     .Some(if r.nr == 124 { job.sid } else { job.pgid })
 }
 
-priv fn application_target(table: TaskIdentities, r: Request, docker: bool, only_init: bool)
+priv fn application_target(mut table: TaskIdentities, r: Request, docker: bool, only_init: bool)
     needs { Linux } fails { std.os.Errno } {
     let tid = r.tid.to_i32()
     let nr = r.nr
@@ -296,6 +282,9 @@ priv fn application_target(table: TaskIdentities, r: Request, docker: bool, only
             if sig > 64 { fail std.os.Errno { code: 22 } }
             return
         }
+        // tgkill and rt_tgsigqueueinfo bind both selectors. The
+        // caller's group cannot be reused while the sender is stopped.
+        if pair && sig <= 64 && a == ids.pid && table.same_peer(tid, target) { return }
     }
     let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0)?
     defer close(ns)
@@ -303,6 +292,7 @@ priv fn application_target(table: TaskIdentities, r: Request, docker: bool, only
     if pair && (Linux.ioctl_arg(ns, 0x8004b709, host) ?? 0) != a.to_i32() { fail std.os.Errno { code: 3 } }
     if sig > 64 { fail std.os.Errno { code: 22 } }
     if docker { signal_permission(tid, host, sig)? }
+    if pair { table.note_peer(tid, a, target, host) }
 }
 
 // Positive signal targets must resolve in the sender's PID view and
@@ -310,13 +300,13 @@ priv fn application_target(table: TaskIdentities, r: Request, docker: bool, only
 // in the calling thread to preserve its real credentials, LSM checks,
 // si_pid, masks, PID 1 rules and queued signal payloads.
 fn application_task_stop(mut table: TaskIdentities, only_init: bool, mut k: Kernel,
-    tid: i32, nr: u32, mut regs: std.bytes.Bytes)
-    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
-    let r = Request { fd: -1, id: 0, tid: tid.to_u32(), nr, a: std.bytes.load_u64_le(regs, 112),
-        b: std.bytes.load_u64_le(regs, 104), c: std.bytes.load_u64_le(regs, 96), d: std.bytes.load_u64_le(regs, 56),
-        e: std.bytes.load_u64_le(regs, 72), flags6: std.bytes.load_u32_le(regs, 64) }
+    tid: i32, info: [u64], mut regs: std.bytes.Bytes)
+    needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    let nr = info[3].to_u32()
+    let r = Request { fd: -1, id: 0, tid: tid.to_u32(), nr, a: info[4], b: info[5], c: info[6], d: info[7],
+        e: info[8], flags6: (info[9] & 0xffffffff).to_u32() }
     observe_call(mut k, r, false)
-    let a = std.bytes.load_u32_le(regs, 112)
+    let a = (r.a & 0xffffffff).to_u32()
     let answer = 0u64
     try {
         if nr == 13 {
@@ -367,16 +357,17 @@ fn application_task_stop(mut table: TaskIdentities, only_init: bool, mut k: Kern
             return
         }
         else if nr == 310 || nr == 311 {
-            answer = application_transfer(table, r, std.bytes.load_u64_le(regs, 64))? ?? { return }
+            answer = application_transfer(table, r, info[9])? ?? { return }
         }
         else {
-            application_target(table, r, k.docker, only_init)?
+            application_target(mut table, r, k.docker, only_init)?
             return
         }
     } catch { std.os.Errno { code } => {
         let err = if nr == 247 { wait_reply(r, WaitEvent {}, code.to_u32()) } else { code.to_u32() }
         answer = 0xffffffffffffffff - err.to_u64() + 1
     } }
+    task_frame(tid, info[3], mut regs)?
     regs.put_u64_le(120, 0xffffffffffffffff)
     regs.put_u64_le(80, answer)
     platform_set(tid, mut regs)?
@@ -456,4 +447,13 @@ test "birth records expire on exec, task exit and host ID reuse" {
     tasks.forget(102)
     tasks.forget(103)
     assert tasks.members.is_empty() && tasks.births.is_empty()
+}
+
+test "task entries never overlap other handlers that require a full register file" {
+    for nr in [3u64, 16, 33, 72, 95, 272, 292, 319, 436] {
+        assert !application_task_call(nr)
+    }
+    for nr in 0..512 {
+        assert !(application_task_call(nr) && docker_credential_call(nr))
+    }
 }

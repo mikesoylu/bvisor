@@ -177,6 +177,9 @@ import ctypes, errno, os, signal, threading
 lib = ctypes.CDLL(None, use_errno=True)
 sig = signal.SIGUSR2
 signal.pthread_sigmask(signal.SIG_BLOCK, [sig])
+# The legacy fallback must preserve the entire sixth register.
+assert lib.syscall(310, os.getpid(), 0, 0, 0, 0, ctypes.c_ulong(1 << 32)) == -1
+assert ctypes.get_errno() == errno.EINVAL
 
 def consume(count):
     for _ in range(count):
@@ -225,4 +228,58 @@ os.kill(os.getpid(), signal.SIGUSR2)
 t.join()
 assert done == [(signal.SIGUSR2, blocked)], done
 os.write(1, b"worker received\n")
+"""
+
+
+THREAD_TARGETS = r"""
+import ctypes as c, errno, os, signal, threading, time
+lib = c.CDLL(None, use_errno=True)
+pid = os.getpid()
+normal = signal.SIGUSR1
+queued = int(signal.SIGRTMIN) + 3
+signal.pthread_sigmask(signal.SIG_BLOCK, [normal, queued])
+
+def expect(code, *args):
+    assert lib.syscall(*args) == -1 and c.get_errno() == code, c.get_errno()
+
+def receive(sig, code, value):
+    bits = c.c_ulong(1 << (sig - 1))
+    info = (c.c_int * 32)()
+    assert lib.syscall(128, c.byref(bits), info, (c.c_long * 2)(2, 0), 8) == sig
+    assert info[2] == code and info[4] == pid and info[5] == os.getuid(), info[:7]
+    if value:
+        assert info[6] == value, info[:7]
+
+for turn in range(4):
+    gate = threading.Event()
+    done = []
+    value = 700 + turn
+    def worker():
+        assert gate.wait(2)
+        receive(normal, -6, 0)
+        receive(queued, -1, value)
+        done.append(True)
+
+    t = threading.Thread(target=worker)
+    t.start()
+    tid = t.native_id
+    for _ in range(32):
+        assert lib.syscall(234, pid, tid, 0) == 0
+    # A cached target never authorizes another group or a privileged
+    # siginfo code. Neither a worker nor its route outlives the thread.
+    expect(errno.ESRCH, 234, pid + 99999, tid, 0)
+    event = (c.c_int * 32)(queued, 0, 0, 0, pid, os.getuid(), value)
+    expect(errno.EPERM, 297, pid, tid, queued, event)
+    assert lib.syscall(234, pid, tid, normal) == 0
+    event[2] = -1
+    assert lib.syscall(297, pid, tid, queued, event) == 0
+    gate.set()
+    t.join()
+    assert done == [True]
+    for _ in range(100):
+        if lib.syscall(234, pid, tid, 0) != 0:
+            break
+        time.sleep(.001)
+    expect(errno.ESRCH, 234, pid, tid, 0)
+    expect(errno.ESRCH, 297, pid, tid, queued, event)
 """

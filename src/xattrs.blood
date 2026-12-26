@@ -112,14 +112,24 @@ fn attr_list(store: GuestAttrs, r: Request, key: str) needs { Linux } fails { st
 
 // Resolve only the copied pathname against the requesting task's root.
 // Absolute symlinks stay inside that root. Magic links are never followed.
-fn attr_target(r: Request) -> i32 needs { Linux, std.sys.Fs } fails { std.os.Errno } {
+fn attr_target(mut v: ApplicationVfs, r: Request, ordinary: bool)
+    -> i32 needs { Linux, std.sys.Fs } fails { std.os.Errno } {
     let variant = (r.nr - 188) % 3
     if !r.valid() { fail std.os.Errno { code: 2 } }
     if variant == 2 {
-        let copy = r.held_file()?
-        defer close(copy)
-        // A metadata pin must never extend an open pipe, lock or writer.
-        return open("/proc/self/fd/$copy", O_PATH, 0)?
+        // Do not import an unknown writer, pipe or lock into the table.
+        // The attribute store keeps only a metadata pin, even on set.
+        let pin = if ordinary { v.tables.verified_slot(r)? } else { -1i32 }
+        let file = if pin < 0 { r.held_file()? } else { pin }
+        defer { if pin < 0 { close(file) } }
+        if pin >= 0 && (Linux.fcntl(pin, 3, 0)? & O_PATH) != 0 { fail std.os.Errno { code: 9 } }
+        return open("/proc/self/fd/$file", O_PATH | CLOEXEC, 0)?
+    }
+    if ordinary {
+        let name = r.string_bytes(r.a, 4096)?
+        let pin = v.attribute_path(r, name, variant == 1)?
+        v.lookups = v.lookups + 1
+        return pin
     }
     guest_path_pin(r, variant == 1)?
 }
@@ -161,32 +171,59 @@ fn attr_name(r: Request, address: u64) -> std.bytes.Bytes needs { Linux } fails 
     name
 }
 
+@derive(Copy)
+struct AttrActor { channel: i32 = -1, uid: u32, fowner: bool = false }
+
+priv fn attribute_actor(mut v: ApplicationVfs, r: Request, docker: bool)
+    -> AttrActor needs { Linux } fails { std.os.Errno } {
+    if !docker { return AttrActor { uid: Linux.uid() } }
+    if v.docker.factory < 0 || !v.file_actor(r)? || v.worker < 0 ||
+        v.docker.identity.len() < FILE_ACTOR_HEADER { fail std.os.Errno { code: 13 } }
+    let caps = std.bytes.load_u32_le(v.docker.identity, 4)
+    AttrActor { channel: v.worker, uid: std.bytes.load_u32_le(v.docker.identity, 12), fowner: (caps & 8) != 0 }
+}
+
 fn attr_access(fd: i32, st: [u64], name: [u8], write: bool) needs { Linux } fails { std.os.Errno } {
+    check_attr_access(AttrActor { uid: Linux.uid() }, fd, st, name, write)?
+}
+
+priv fn check_attr_access(actor: AttrActor, fd: i32, st: [u64], name: [u8], write: bool)
+    needs { Linux } fails { std.os.Errno } {
     attr_namespace(name, write)?
     let kind = st[3] & 0xf000
     if (kind != 0x8000 && kind != 0x4000) || kernel_filesystem(fs_type(fd)?) {
         fail std.os.Errno { code: if write { 1 } else { 61 } }
     }
-    if write && kind == 0x4000 && (st[3] & 512) != 0 && (st[3] >> 32) != Linux.uid().to_u64() {
-        fail std.os.Errno { code: 1 }
+    // Sticky directories require ownership or CAP_FOWNER in addition
+    // to write permission. Docker's filesystem UID can differ from
+    // both its real UID and the supervisor's credentials.
+    if write && kind == 0x4000 && (st[3] & 512) != 0 && !actor.fowner &&
+        (st[3] >> 32) != actor.uid.to_u64() { fail std.os.Errno { code: 1 } }
+    if actor.channel >= 0 {
+        let _ = file_query(actor.channel, fd, 439, if write { 2u32 } else { 4u32 }, 0)?
+    } else {
+        let _ = Linux.access_target(439, fd.to_i64(), c"", if write { 2 } else { 4 }, 0x1200)?
     }
-    // AT_EMPTY_PATH | AT_EACCESS on the pinned inode. The supervisor
-    // has the guest's IDs and lacks DAC override and read-search powers.
-    let _ = Linux.access_target(439, fd.to_i64(), c"", if write { 2 } else { 4 }, 0x1200)?
 }
 
-fn attr_call(mut store: GuestAttrs, r: Request, image: u64) needs { Linux, std.sys.Fs } fails { std.os.Errno } {
+fn attr_call(mut k: Kernel, r: Request) needs { Linux, std.sys.Fs } fails { std.os.Errno } {
+    let restricted = k.restricted.contains(r.fd)
+    let image = if restricted { 0u64 } else { k.image_device }
+    let ordinary = !restricted && application_metadata_paths(k)
+    let docker = k.docker && !k.system_guest
+    if docker && !ordinary { fail std.os.Errno { code: 13 } }
     let op = (r.nr - 188) / 3
     let write = op == 0 || op == 3
     let name = if op == 2 { std.bytes.Bytes.new() } else { attr_name(r, r.b)? }
-    let fd = attr_target(r)?
+    let actor = attribute_actor(mut k.vfs, r, docker)?
+    let fd = attr_target(mut k.vfs, r, ordinary)?
     defer close(fd)
     if !r.valid() { return }
     let st = stat_words(fd)?
     let key = "${st[0]}/${st[1]}"
     if image != 0 && st[0] == image && st[1] >= EROFS_BASE && (st[3] & 0xf000) != 0xa000 {
         if write { fail std.os.Errno { code: 30 } }
-        if op == 1 { attr_access(fd, st, name, false)? }
+        if op == 1 { check_attr_access(actor, fd, st, name, false)? }
         let info = mount_info(fd)?
         if info[0] != PROXY_FS || (info[10] & 1) == 0 { fail std.os.Errno { code: 61 } }
         let data = read_image_attr(fd, name)?
@@ -194,12 +231,12 @@ fn attr_call(mut store: GuestAttrs, r: Request, image: u64) needs { Linux, std.s
         else { attr_output(r, data, r.b, r.c)? }
         return
     }
-    if op == 2 { attr_list(store, r, key)?; return }
-    attr_access(fd, st, name, write)?
-    if op == 1 { attr_get(store, r, key, name)?; return }
+    if op == 2 { attr_list(k.attrs, r, key)?; return }
+    check_attr_access(actor, fd, st, name, write)?
+    if op == 1 { attr_get(k.attrs, r, key, name)?; return }
     if op == 0 && r.d > 65536 { fail std.os.Errno { code: 7 } }
     let value = if op == 0 && r.d != 0 { r.input(r.c, r.d)? } else { std.bytes.Bytes.new() }
-    attr_set(mut store, r, fd, key, ExtendedAttribute { name, value }, if op == 3 { .Remove } else { .Set })?
+    attr_set(mut k.attrs, r, fd, key, ExtendedAttribute { name, value }, if op == 3 { .Remove } else { .Set })?
 }
 
 test "only nonempty user attribute names, including non-UTF8 suffixes" {

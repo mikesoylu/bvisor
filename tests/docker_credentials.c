@@ -23,6 +23,7 @@
 #include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -68,6 +69,8 @@ static void unchanged_credentials(uid_t user, gid_t group) {
     struct __user_cap_data_struct before[2], after[2];
     CHECK(syscall(SYS_capget, &header, before) == 0);
     for (int i = 0; i < 4; ++i) {
+        CHECK(syscall(SYS_setuid, user) == 0 && syscall(SYS_setgid, group) == 0);
+        CHECK(syscall(SYS_setreuid, -1, user) == 0 && syscall(SYS_setregid, group, -1) == 0);
         CHECK(syscall(SYS_setresuid, user, -1, user) == 0);
         CHECK(syscall(SYS_setresgid, -1, group, -1) == 0);
         CHECK(setfsuid(user) == (int)user && setfsgid(group) == (int)group);
@@ -182,6 +185,18 @@ static void test_virtual_files(void) {
     CHECK(fd >= 0 && fstatfs(fd, &fs) == 0);
     CHECK(fs.f_bsize > 0 && fs.f_fsid.__val[0] == 0 && fs.f_fsid.__val[1] == 0);
     CHECK(close(fd) == 0);
+
+    char file[96], value[32];
+    snprintf(file, sizeof(file), "/tmp/attr-%u-%d", getuid(), getpid());
+    fd = open(file, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+    CHECK(fd >= 0);
+    CHECK(fsetxattr(fd, "user.sample", "abc", 3, XATTR_CREATE) == 0);
+    CHECK(getxattr(file, "user.sample", value, sizeof(value)) == 3 && !memcmp(value, "abc", 3));
+    CHECK(listxattr(file, value, sizeof(value)) == 12 && !strcmp(value, "user.sample"));
+    CHECK(setxattr(file, "user.sample", "four", 4, XATTR_REPLACE) == 0);
+    CHECK(unlink(file) == 0);
+    CHECK(fgetxattr(fd, "user.sample", value, sizeof(value)) == 4 && !memcmp(value, "four", 4));
+    CHECK(fremovexattr(fd, "user.sample") == 0 && close(fd) == 0);
 }
 
 static void test_files(void) {
@@ -201,6 +216,7 @@ static void test_files(void) {
         CHECK(fd >= 0 && write(fd, "a", 1) == 1);
         CHECK(fstat(fd, &st) == 0 && st.st_uid == 123 && st.st_gid == 456);
         CHECK((st.st_mode & 0777) == 0640 && close(fd) == 0);
+        CHECK(setxattr("/tmp/actor/new", "user.mode", "abc", 3, XATTR_CREATE) == 0);
         CHECK(rename("/tmp/actor/new", file) == 0);
         CHECK(symlink("file", "/tmp/actor/link") == 0);
         int directory = open(dir, O_DIRECTORY | O_RDONLY);
@@ -223,13 +239,21 @@ static void test_files(void) {
         change(124, 457, 1);
         CHECK(readlink("/tmp/actor/link", target, 2) == 2 && !memcmp(target, "fi", 2));
         CHECK(faccessat(AT_FDCWD, file, R_OK, AT_EACCESS) == 0);
+        CHECK(getxattr("/tmp/actor/link", "user.mode", target, sizeof(target)) == 3);
+        CHECK(!memcmp(target, "abc", 3));
+        CHECK(setxattr(file, "user.mode", "xyz", 3, 0) == -1 && errno == EACCES);
         CHECK(faccessat(AT_FDCWD, file, W_OK, AT_EACCESS) == -1 && errno == EACCES);
         CHECK(access(file, W_OK) == 0);
         fd = open(file, O_RDONLY);
         CHECK(fd >= 0);
         CHECK(open(file, O_WRONLY) == -1 && errno == EACCES);
         CHECK(unlink(file) == -1 && errno == EACCES);
+        CHECK(fgetxattr(fd, "user.mode", target, sizeof(target)) == 3);
+        CHECK(fremovexattr(fd, "user.mode") == -1 && errno == EACCES);
         change(124, 457, 0);
+        CHECK(fgetxattr(fd, "user.mode", target, sizeof(target)) == -1 && errno == EACCES);
+        CHECK(getxattr(file, "user.mode", target, sizeof(target)) == -1 && errno == EACCES);
+        CHECK(listxattr(file, target, sizeof(target)) == -1 && errno == EACCES);
         CHECK(open(file, O_RDONLY) == -1 && errno == EACCES);
         CHECK(stat(file, &st) == -1 && errno == EACCES);
         CHECK(readlink("/tmp/actor/link", target, 2) == -1 && errno == EACCES);
@@ -240,7 +264,10 @@ static void test_files(void) {
         change(0, 0, 0);
         CHECK(setfsuid(124) == 0);
         CHECK(open(file, O_RDONLY) == -1 && errno == EACCES);
+        CHECK(getxattr(file, "user.mode", target, sizeof(target)) == -1 && errno == EACCES);
         CHECK(setfsuid(123) == 124);
+        CHECK(getxattr(file, "user.mode", target, sizeof(target)) == 3 && !memcmp(target, "abc", 3));
+        CHECK(removexattr(file, "user.mode") == 0);
         fd = open(file, O_WRONLY);
         CHECK(fd >= 0 && close(fd) == 0);
         CHECK(setfsuid(0) == 123);
@@ -480,6 +507,35 @@ static void expect_caps(unsigned effective, unsigned permitted, unsigned inherit
     CHECK(!caps[1].effective && !caps[1].permitted && !caps[1].inheritable);
 }
 
+static void test_saved_ids(void) {
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        // The requested effective IDs already match. While privileged,
+        // setuid and setgid must also overwrite real and saved IDs.
+        CHECK(setresgid(456, 0, 457) == 0 && setgid(0) == 0);
+        CHECK(setresuid(123, 0, 124) == 0 && setuid(0) == 0);
+        identity(0, 0, 0, 0);
+        CHECK(setresgid(456, 456, 0) == 0 && setresuid(123, 123, 0) == 0);
+        // The same setters now lack SETUID and SETGID. Neither may
+        // replace the saved IDs. Supplying the real ID to setreuid
+        // and setregid does replace them, even if no other ID moves.
+        CHECK(setuid(123) == 0 && setgid(456) == 0);
+        CHECK(setreuid(-1, 123) == 0 && setregid(-1, 456) == 0);
+        uid_t u, e, s;
+        gid_t g, eg, sg;
+        CHECK(getresuid(&u, &e, &s) == 0 && u == 123 && e == 123 && s == 0);
+        CHECK(getresgid(&g, &eg, &sg) == 0 && g == 456 && eg == 456 && sg == 0);
+        CHECK(setreuid(123, -1) == 0 && setregid(456, -1) == 0);
+        identity(123, 123, 456, 456);
+        CHECK(setuid(0) == -1 && errno == EPERM);
+        CHECK(setgid(0) == -1 && errno == EPERM);
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+}
+
 static void test_cap_transitions(void) {
     pid_t child = fork();
     CHECK(child >= 0);
@@ -591,6 +647,7 @@ static void test_group_and_capability_changes(void) {
         gid_t groups[2048];
         for (int i = 0; i < 2048; ++i) groups[i] = 65535 - i;
         CHECK(setgroups(2048, groups) == 0);
+        CHECK(setgroups(2048, groups) == 0);
         CHECK(getgroups(2048, groups) == 2048);
         for (int i = 0; i < 2048; ++i) CHECK(groups[i] == (gid_t)(65535 - 2047 + i));
         test_large_group_access(groups);
@@ -615,6 +672,8 @@ static void test_group_and_capability_changes(void) {
         CHECK(syscall(SYS_capset, &h, caps) == 0);
         CHECK(setgroups(0, NULL) == -1 && errno == EPERM);
         CHECK(getgroups(0, NULL) == 2048);
+        CHECK(getgroups(2048, groups) == 2048);
+        CHECK(setgroups(2048, groups) == -1 && errno == EPERM);
         CHECK(syscall(SYS_capget, &h, caps) == 0);
         CHECK(!(caps[0].effective & group) && (caps[0].permitted & group));
         caps[0].effective |= group;
@@ -867,11 +926,14 @@ int main(int argc, char **argv) {
     test_files();
     test_signals();
     test_transitions();
+    test_saved_ids();
     test_cap_transitions();
     test_ipc_membership();
     test_group_and_capability_changes();
     gid_t groups[] = {789, 456, 456};
     CHECK(setgroups(3, groups) == 0);
+    gid_t same[] = {456, 789, 456};
+    CHECK(setgroups(3, same) == 0);
     CHECK(getgroups(0, NULL) == 3);
     CHECK(getgroups(2, groups) == -1 && errno == EINVAL);
     CHECK(getgroups(3, groups) == 3);

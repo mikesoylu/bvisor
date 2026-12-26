@@ -4,17 +4,25 @@ fn application_statfs(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: I
     needs { Linux } fails { std.os.Errno } {
     let held = if r.nr == 138 { k.vfs.tables.borrow(tasks, r)? }
         else {
-            if !application_paths(k) { r.direct(); return }
+            // On a fixed-ID proxy mount, a path-only lookup already
+            // goes through the mounted filesystem server. No data
+            // descriptor is reopened or installed in the guest.
+            if !application_metadata_paths(k) { r.direct(); return }
             let name = r.string_bytes(r.a, 4096)?
             if name.is_empty() { fail std.os.Errno { code: 2 } }
             statfs_pin(mut k.vfs, r, tasks, name, k.proc)?
         }
     if held.fd < 0 { r.direct(); return }
-    defer held.release()
-    let words = mount_info(held.fd)?
-    let data = application_fs_info(words)
+    // Let go of temporary pipe and socket ends before the caller
+    // can close its descriptor and observe the other end.
+    let data = borrowed_fs_info(held)?
     r.respond(0, window.output(tasks, r, r.b, data))
     k.vfs.descriptors = k.vfs.descriptors + 1
+}
+
+priv fn borrowed_fs_info(held: FileBorrow) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    defer held.release()
+    application_fs_info(mount_info(held.fd)?)
 }
 
 // Linux/amd64 struct statfs has eleven data words followed by four
@@ -44,11 +52,7 @@ priv fn statfs_pin(mut v: ApplicationVfs, r: Request, tasks: Vec<Task>, name: [u
     // A relative ".." or absolute symlink may leave the initial
     // RESOLVE_BENEATH directory. Retry from a checked guest cwd,
     // confined to the same guest root as an absolute lookup.
-    let absolute = checked_directory_name(mut v, r) ?? { return FileBorrow { fd: -1 } }
-    if absolute.len() + name.len() >= 4096 { return FileBorrow { fd: -1 } }
-    absolute.resize(absolute.len() - 1, 0)
-    absolute.push_byte(47)
-    absolute.push_bytes(name)
+    let absolute = checked_relative_name(mut v, r, name) ?? { return FileBorrow { fd: -1 } }
     let result = v.pin(r, absolute, CHANGE_CWD, false, 0) ?? -1
     FileBorrow { fd: result, temporary: true }
 }
@@ -59,9 +63,9 @@ priv fn statfs_pin(mut v: ApplicationVfs, r: Request, tasks: Vec<Task>, name: [u
 // Never forward the supplied string to the supervisor's procfs.
 priv fn statfs_self(mut v: ApplicationVfs, r: Request, tasks: Vec<Task>, path: str)
     -> FileBorrow needs { Linux } fails { std.os.Errno } {
-    let ids = caller_ids(proc_numeric("/proc/${r.tid}/status")) ?? { return FileBorrow { fd: -1 } }
+    let status = proc_numeric("/proc/${r.tid}/status")
+    let ids = caller_ids(status) ?? { return FileBorrow { fd: -1 } }
     let thread = path.starts_with("/proc/thread-self")
-    if !thread && ids.0 != ids.1 { return FileBorrow { fd: -1 } }
     let start = if thread { 17u64 } else { 10u64 }
     let suffix = path[start..path.len()]
     let prefix = if thread { "/proc/${ids.0}/task/${ids.1}" } else { "/proc/${ids.0}" }
@@ -74,6 +78,18 @@ priv fn statfs_self(mut v: ApplicationVfs, r: Request, tasks: Vec<Task>, path: s
     if (stat_words(target)?[3] & 0xf000) != 0xa000 {
         release = false
         return FileBorrow { fd: target, temporary: true }
+    }
+    // A nonleader's /proc/self points at its group leader. For a
+    // magic link, use the calling thread only while Linux confirms
+    // that both still share the relevant resource. A thread can
+    // unshare its descriptor table independently of its cwd.
+    if !thread && ids.0 != ids.1 {
+        let leader = id_number(descriptor_info(status, "Tgid:") ?? "") ?? 0
+        let kind = if suffix.starts_with("/fd/") { 2i64 }
+            else if suffix == "/exe" { 1i64 } else { 3i64 }
+        if leader <= 0 || !r.valid() ||
+            (Linux.compare_files(312, leader.to_i64(), r.tid.to_i64(), kind, 0, 0) ?? -1) != 0 ||
+            !r.valid() { return FileBorrow { fd: -1 } }
     }
     if suffix == "/cwd" { return v.directory_base(r, CHANGE_CWD)? }
     if suffix == "/root" { return FileBorrow { fd: v.root(r)? } }

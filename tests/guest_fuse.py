@@ -69,6 +69,10 @@ with concurrent.futures.ThreadPoolExecutor(18) as pool:
     unique, _ = receive(14)
     reply(unique, struct.pack("<QII", 42, 0, 0))
     fd = opened.result(2)
+    # The backing marker is a socket. File cache hints must use the
+    # regular file represented by the handle and send no daemon IO.
+    assert libc.syscall(187, fd, 0, 32) == 0, ctypes.get_errno()
+    os.posix_fadvise(fd, 0, 32, os.POSIX_FADV_WILLNEED)
     if "--compat" in sys.argv:
         # A receiving process can land a file in an arbitrary slot.
         left, right = socket.socketpair()

@@ -116,4 +116,41 @@ for family in (socket.AF_INET, socket.AF_INET6):
         assert stream.getsockopt(socket.SOL_SOCKET, 29) == 1
         stream.setsockopt(socket.SOL_SOCKET, 29, 0)
         assert stream.getsockopt(socket.SOL_SOCKET, 29) == 0
+
+
+def mapped_packets():
+    # A dual-stack resolver can request both the IPv6 socket view and
+    # the IPv4 wire fields on the same received message.
+    local = "127.0.0.1"
+    mapped = "::ffff:127.0.0.1"
+    v4 = socket.inet_pton(socket.AF_INET, local)
+    v6 = socket.inet_pton(socket.AF_INET6, mapped)
+    level4 = socket.IPPROTO_IP
+    level6 = socket.IPPROTO_IPV6
+    for family in (socket.AF_INET, socket.AF_INET6):
+        with socket.socket(family, 2) as sender, socket.socket(socket.AF_INET6, 2) as receiver:
+            receiver.setsockopt(level6, socket.IPV6_V6ONLY, 0)
+            receiver.bind(("::", 0))
+            receiver.settimeout(2)
+            for key in (8, 12, 13):
+                receiver.setsockopt(level4, key, 1)
+            for key in (49, 51, 66):
+                receiver.setsockopt(level6, key, 1)
+            host = local if family == socket.AF_INET else mapped
+            sender.connect((host, receiver.getsockname()[1]))
+            control = [(level4, 8, number(1) + v4 + bytes(4)), (level4, 2, number(43)), (level4, 1, number(8))]
+            assert sender.sendmsg([b"dual"], control) == 4
+            data, ancillary, flags, source = receiver.recvmsg(16, 256)
+            assert data == b"dual" and not flags
+            assert source[:2] == (mapped, sender.getsockname()[1])
+            assert ancillary == [
+                (level6, 50, v6 + number(1)),
+                (level4, 8, number(1) + v4 + v4),
+                (level4, 2, number(43)),
+                (level4, 1, bytes([8])),
+            ], ancillary
+            invalid(sender, [(level4, 8, number(65000) + v4 + bytes(4))], errno.ENODEV)
+
+
+mapped_packets()
 print("Datagram controls passed")

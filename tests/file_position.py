@@ -52,9 +52,23 @@ for fd in (os.memfd_create("data", os.MFD_ALLOW_SEALING),
         assert area[:5] == b"start"
         assert lib.syscall(17, fd, c.c_void_p(at + 4096), 1, 0) == -1 and c.get_errno() == errno.EFAULT
         assert lib.mprotect(c.c_void_p(at + 4096), 4096, 3) == 0
+    for hint in (os.RWF_HIPRI, os.RWF_DSYNC, os.RWF_SYNC, os.RWF_DSYNC | os.RWF_SYNC):
+        a, b = bytearray(2), bytearray(3)
+        assert os.preadv(fd, [a, b], 0, hint) == 5 and a + b == b"start"
+        assert os.pwritev(alias, [b"st", b"art"], 0, hint) == 5
+    before = os.lseek(fd, 0, 1)
     fcntl.fcntl(fd, fcntl.F_SETFL, os.O_APPEND)
     assert os.pwrite(alias, b"tail", 0) == 4
-    assert os.pread(fd, 4, len(payload)) == b"tail" and os.pread(fd, 5, 0) == b"start"
+    assert os.pwritev(alias, [b"+", b"more"], 1, os.RWF_SYNC) == 5
+    assert os.lseek(fd, 0, 1) == before
+    assert os.writev(fd, [b"en", b"d"]) == 3
+    assert os.lseek(alias, 0, 1) == len(payload) + 12
+    assert os.pread(fd, 12, len(payload)) == b"tail+moreend" and os.pread(fd, 5, 0) == b"start"
+    # A per-call append does not change the open description flags.
+    fcntl.fcntl(fd, fcntl.F_SETFL, 0)
+    assert os.pwritev(fd, [b"!"], 0, os.RWF_APPEND) == 1
+    assert os.pread(fd, 1, len(payload) + 12) == b"!"
+    assert not (fcntl.fcntl(alias, fcntl.F_GETFL) & os.O_APPEND)
     os.close(alias)
     os.close(fd)
 

@@ -4,9 +4,11 @@ import concurrent.futures
 import socket
 
 GUEST = r"""
+import errno
 import os
 import select
 import socket
+import struct
 import sys
 
 family, port = map(int, sys.argv[1:3])
@@ -37,7 +39,20 @@ with socket.socket(family, 2) as client, socket.socket(family, 2) as private:
         else:
             client.connect(target)
             with client.dup() as alias:
-                assert alias.sendmsg([data[:1], data[1:]]) == len(data)
+                level, field = (0, 8) if family == 2 else (41, 50)
+                def fields(link):
+                    index = struct.pack("=I", link)
+                    addr = socket.inet_pton(family, local)
+                    info = index + addr + bytes(4) if family == 2 else addr + index
+                    return [(level, field, info)]
+                for link, code in ((1, errno.ENETUNREACH), (65000, errno.ENODEV)):
+                    try:
+                        alias.sendmsg([b"wrong"], fields(link))
+                    except OSError as error:
+                        assert error.errno == code, error
+                    else:
+                        raise AssertionError("unexpected source interface")
+                assert alias.sendmsg([data[:1], data[1:]], fields(2)) == len(data)
         ready = select.poll()
         ready.register(client, select.POLLIN)
         assert ready.poll(2000) == [(client.fileno(), select.POLLIN)]

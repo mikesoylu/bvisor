@@ -17,24 +17,22 @@ struct SessionRing {
     gid: u32 = 0xffffffff
 }
 
+@derive(Copy)
 struct RingActor {
     uid: u32 = 0xffffffff
     gid: u32 = 0xffffffff
     fsuid: u32 = 0xffffffff
     fsgid: u32 = 0xffffffff
-    groups: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-fn ring_actor(status: str) -> RingActor fails { std.os.Errno } {
-    let uids = credential_ids(status, "Uid:")?
-    let gids = credential_ids(status, "Gid:")?
-    RingActor { uid: uids[0], gid: gids[0], fsuid: uids[3], fsgid: gids[3], groups: credential_groups(status)? }
+fn ring_actor(ids: PrimaryIds) -> RingActor {
+    RingActor { uid: ids.users[0], gid: ids.gids[0], fsuid: ids.users[3], fsgid: ids.gids[3] }
 }
 
-fn RingActor.member(actor: RingActor, gid: u32) -> bool {
+fn RingActor.member(actor: RingActor, groups: [u8], gid: u32) -> bool {
     if actor.fsgid == gid { return true }
-    for i in 0..actor.groups.len() / 4 {
-        if std.bytes.load_u32_le(actor.groups, 4 * i) == gid { return true }
+    for i in 0..groups.len() / 4 {
+        if std.bytes.load_u32_le(groups, 4 * i) == gid { return true }
     }
     false
 }
@@ -67,18 +65,18 @@ fn ring_serial(rings: Vec<SessionRing>) -> u32 needs { Linux } fails { std.os.Er
 
 // Ring ownership uses the creator's real IDs. Access checks use the
 // caller's filesystem credentials, with possession adding the high byte.
-fn ring_permits(ring: SessionRing, actor: RingActor, current: u32, right: u32) -> bool {
+fn ring_permits(ring: SessionRing, actor: RingActor, groups: [u8], current: u32, right: u32) -> bool {
     let allowed = if ring.uid == actor.fsuid { ring.perms >> 16 }
-        else if (ring.perms & 0x3f00) != 0 && actor.member(ring.gid) { ring.perms >> 8 }
+        else if (ring.perms & 0x3f00) != 0 && actor.member(groups, ring.gid) { ring.perms >> 8 }
         else { ring.perms }
     if current == ring.serial { allowed = allowed | (ring.perms >> 24) }
     (allowed & right) != 0
 }
 
-fn ring_named(rings: Vec<SessionRing>, name: [u8], actor: RingActor, current: u32) -> u64 {
+fn ring_named(rings: Vec<SessionRing>, name: [u8], actor: RingActor, groups: [u8], current: u32) -> u64 {
     for i in 0..rings.len() {
         let candidate = rings[i].name.view_of()
-        if candidate.len() != name.len() || !ring_permits(rings[i], actor, current, 8) { continue }
+        if candidate.len() != name.len() || !ring_permits(rings[i], actor, groups, current, 8) { continue }
         let j = 0u64
         while j < name.len() && name[j] == candidate[j] { j = j + 1 }
         if j == name.len() { return i }
@@ -136,26 +134,58 @@ fn inherited_ring(store: Keyrings, r: Request) -> u32 needs { Linux } {
     0
 }
 
+// Session ownership uses real IDs while permission checks use the
+// caller's filesystem IDs. Borrow the same complete group list used by
+// getgroups and SysV IPC. A cold query reads one status record, even
+// for tasks with enough groups to exceed the shared snapshot budget.
+fn scoped_session(mut k: Kernel, r: Request, mut tracer: CloneTracer) needs { Linux } fails { std.os.Errno } {
+    let traced = tracer.signals >= 0
+    if !k.docker && !k.system_guest {
+        actor_session(mut k, r, traced, RingActor {}, b"")?
+        return
+    }
+    let tid = r.tid.to_i32()
+    let tracked = k.docker && !k.system_guest && traced && tracer.backend.traced()
+    if tracked && tracer.credentials.ids.lookup(tid) is .Some(ids) &&
+        tracer.credentials.versions.lookup(tid) is .Some(key) {
+        if tracer.credentials.groups.get_view(key) is .Some(list) {
+            actor_session(mut k, r, traced, ring_actor(ids), list.bytes)?
+            return
+        }
+    }
+    if !r.valid() { return }
+    let status = guest_credential_status(r.tid)
+    let ids = primary_ids(status)?
+    let groups = credential_groups(status)?
+    if !r.valid() { return }
+    actor_session(mut k, r, traced, ring_actor(ids), groups)?
+    if tracked {
+        tracer.credentials.ids.insert(tid, ids)
+        if !tracer.credentials.versions.contains(tid) { tracer.credentials.set_groups(tid, move groups) }
+    }
+}
+
 // Named lookup, direct serial lookup and quota all use one table per
 // pinned PID namespace. The tracer owns nested thread lifetimes, so no
 // extra pidfds or controller membership slots are needed for those tasks.
-fn scoped_session(mut k: Kernel, r: Request, traced: bool) needs { Linux } fails { std.os.Errno } {
+priv fn actor_session(mut k: Kernel, r: Request, traced: bool, actor: RingActor, groups: [u8])
+    needs { Linux } fails { std.os.Errno } {
     let tid = r.tid.to_i32()
     let space = k.pids.nested.group(tid)
     let serial = 0u32
-    let actor = if k.docker || k.system_guest { ring_actor(guest_credential_status(r.tid))? } else { RingActor {} }
     if space == 0 {
-        session_call(mut k.rings, r, actor, k.queues.uid, k.queues.gid, traced, mut serial)?
+        session_call(mut k.rings, r, actor, groups, k.queues.uid, k.queues.gid, traced, mut serial)?
         return
     }
     let local = Keyrings { nested: true, rings: k.pids.rings.remove(space) ?? Vec.new<SessionRing>() }
     defer { k.pids.rings.insert(space, local.rings) }
     serial = k.pids.sessions.lookup(tid) ?? 0
-    session_call(mut local, r, actor, k.queues.uid, k.queues.gid, true, mut serial)?
+    session_call(mut local, r, actor, groups, k.queues.uid, k.queues.gid, true, mut serial)?
     if serial != 0 { k.pids.sessions.insert(tid, serial) }
 }
 
-fn session_call(mut store: Keyrings, r: Request, actor: RingActor, uid: u32, gid: u32, traced: bool, mut serial_out: u32) needs { Linux } fails { std.os.Errno } {
+fn session_call(mut store: Keyrings, r: Request, actor: RingActor, groups: [u8], uid: u32, gid: u32,
+    traced: bool, mut serial_out: u32) needs { Linux } fails { std.os.Errno } {
     let op = r.a & 0xffffffff
     if op != 0 && op != 1 && op != 5 && op != 6 { fail std.os.Errno { code: 38 } }
     let id = (r.b & 0xffffffff).to_u32()
@@ -173,7 +203,7 @@ fn session_call(mut store: Keyrings, r: Request, actor: RingActor, uid: u32, gid
     let name = std.bytes.Bytes.new()
     if named {
         name = r.string_bytes(r.b, 4096)?
-        index = ring_named(store.rings, name, actor, current)
+        index = ring_named(store.rings, name, actor, groups, current)
     } else if op != 1 {
         let serial = if id == SESSION_RING { current } else { id }
         index = ring_index(store.rings, serial)
@@ -188,7 +218,7 @@ fn session_call(mut store: Keyrings, r: Request, actor: RingActor, uid: u32, gid
     } else { store.rings[index].clone() }
     if op == 1 || (id == SESSION_RING && current == 0) { current = ring.serial }
     let right = match op { 5 => 32u32, 6 => 1u32, _ => 8u32 }
-    if !ring_permits(ring, actor, current, right) { fail std.os.Errno { code: 13 } }
+    if !ring_permits(ring, actor, groups, current, right) { fail std.os.Errno { code: 13 } }
     if op == 5 {
         if (r.c & 0xc0c0c0c0) != 0 { fail std.os.Errno { code: 22 } }
         if actor.fsuid != ring.uid { fail std.os.Errno { code: 13 } }
@@ -246,29 +276,32 @@ fn validate_rings(data: KernelImage, task: TaskImage) -> u64 fails { Error } {
 test "only current possession augments owner permissions on guest keyrings" {
     let ring = SessionRing { serial: 162, name: [97], perms: 0x3f130000 }
     let actor = RingActor {}
-    assert ring_permits(ring, actor, 162, 32)
-    assert !ring_permits(ring, actor, 163, 32)
-    assert ring_permits(ring, actor, 163, 2)
-    assert !ring_permits(ring, actor, 163, 8)
+    assert ring_permits(ring, actor, b"", 162, 32)
+    assert !ring_permits(ring, actor, b"", 163, 32)
+    assert ring_permits(ring, actor, b"", 163, 2)
+    assert !ring_permits(ring, actor, b"", 163, 8)
     let rings: Vec<SessionRing> = [ring.clone()]
-    assert ring_named(rings, "a", actor, 162) == 0
-    assert ring_named(rings, "a", actor, 163) == 1
-    assert ring_named(rings, "ab", actor, 162) == 1
+    assert ring_named(rings, "a", actor, b"", 162) == 0
+    assert ring_named(rings, "a", actor, b"", 163) == 1
+    assert ring_named(rings, "ab", actor, b"", 162) == 1
     let desc = ring_description(ring, 10, 20)
     assert desc.len() == 25
     assert std.text.from_utf8_slice(desc.view_range(0, 24))? == "keyring;10;20;3f130000;a"
 }
 
 test "Docker session ownership survives dropping IDs and permissions follow filesystem IDs" {
-    let actor = ring_actor("Uid:\t123\t20\t20\t44\nGid:\t456\t22\t22\t55\nGroups:\t1 456 \nNStgid:\t42\t1\n")?
+    let status = "Uid:\t123\t20\t20\t44\nGid:\t456\t22\t22\t55\nGroups:\t1 456 \nNStgid:\t42\t1\n"
+    let actor = ring_actor(primary_ids(status)?)
+    let groups = credential_groups(status)?
     assert actor.uid == 123 && actor.gid == 456 && actor.fsuid == 44 && actor.fsgid == 55
     let ring = SessionRing { serial: 90, uid: actor.uid, gid: actor.gid, name: [120], perms: 0x203f0801 }
-    assert ring_permits(ring, actor, 90, 32) && !ring_permits(ring, actor, 91, 32)
-    assert ring_permits(ring, actor, 91, 8) && !ring_permits(ring, actor, 91, 1)
+    assert ring_permits(ring, actor, groups, 90, 32) && !ring_permits(ring, actor, groups, 91, 32)
+    assert ring_permits(ring, actor, groups, 91, 8) && !ring_permits(ring, actor, groups, 91, 1)
+    assert !ring_permits(ring, actor, b"", 91, 8) && ring_permits(ring, actor, b"", 91, 1)
     ring.gid = 55
-    assert ring_permits(ring, actor, 91, 8)
+    assert ring_permits(ring, actor, groups, 91, 8)
     ring.gid = 22
-    assert !ring_permits(ring, actor, 91, 8) && ring_permits(ring, actor, 91, 1)
+    assert !ring_permits(ring, actor, groups, 91, 8) && ring_permits(ring, actor, groups, 91, 1)
     let data = ring_description(ring, 0, 0)
     assert data.to_str_range(0, data.len() - 1)? == "keyring;123;22;203f0801;x"
 }

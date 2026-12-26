@@ -47,7 +47,27 @@ def reap(pid):
 try:
     assert lib.msgget(KEY, 0) == queue
     expect_error(errno.EEXIST, lib.msgget, KEY, 0o3600)
+    expect_error(errno.EINVAL, lib.syscall, 71, queue, 256, None)
+    assert lib.msgget(KEY, 0) == queue
     expect_error(errno.ENOMSG, receive, 0, 1, NOWAIT)
+    expect_error(errno.ENOMSG, lib.msgrcv, queue, None, 0, 0, COPY | NOWAIT)
+    expect_error(errno.EFAULT, lib.msgrcv, queue, None, 8, 0, COPY | NOWAIT)
+    expect_error(errno.EINVAL, lib.msgrcv, queue, None, 8, 0, COPY | NOWAIT | EXCEPT)
+    assert send(1, b"data") == 0
+    expect_error(errno.EFAULT, lib.msgrcv, queue, None, 8, 0, COPY | NOWAIT)
+    meta = C.create_string_buffer(120)
+    assert lib.msgctl(queue, 2, meta) == 0
+    assert struct.unpack_from("=QQ", meta.raw, 72) == (4, 1)
+    assert struct.unpack_from("=I", meta.raw, 100)[0] == 0
+    child = os.fork()
+    if not child:
+        failed = lib.msgrcv(queue, None, 8, 0, NOWAIT) == -1 and C.get_errno() == errno.EFAULT
+        os._exit(0 if failed else 1)
+    reap(child)
+    assert lib.msgctl(queue, 2, meta) == 0
+    assert struct.unpack_from("=QQ", meta.raw, 72) == (0, 0)
+    assert struct.unpack_from("=I", meta.raw, 100)[0] == child
+    assert struct.unpack_from("=Q", meta.raw, 56)[0] > 0
     expect_error(errno.EINVAL, send, 0, b"")
     assert send(3, b"first") == send(2, b"second") == send(2, b"third") == 0
     expect_error(errno.E2BIG, receive, 0, 1, NOWAIT)
@@ -58,7 +78,6 @@ try:
     assert receive(-3) == (2, b"second")
     assert receive(3, 64, EXCEPT) == (2, b"third")
     assert receive(0, 2, NOERROR) == (3, b"fi")
-    meta = C.create_string_buffer(120)
     assert lib.msgctl(queue, 2, meta) == 0
     assert struct.unpack_from("=QQQ", meta.raw, 72) == (0, 0, 16384)
     struct.pack_into("=Q", meta, 88, 4)
@@ -106,6 +125,13 @@ def values():
 try:
     assert lib.semget(KEY, 0, 0) == semid
     expect_error(errno.EEXIST, lib.semget, KEY, 2, 0o3600)
+    expect_error(errno.EACCES, lib.semget, KEY, 2, 0o777)
+    expect_error(errno.EINVAL, lib.semget, KEY, 3, 0o777)
+    expect_error(errno.EEXIST, lib.semget, KEY, 3, 0o3777)
+    expect_error(errno.EINVAL, lib.syscall, 66, semid, 0, 256 | 16, 9)
+    assert lib.semctl(semid, 0, 12) == 0
+    expect_error(errno.EINVAL, lib.syscall, 66, semid, 0, 256, 0)
+    assert lib.semget(KEY, 0, 0) == semid
     assert lib.semctl(semid, 0, 17, struct.pack("=HH", 1, 0)) == 0
     assert values() == (1, 0)
     expect_error(errno.EAGAIN, semop, (0, -1, 0), (1, -1, NOWAIT))

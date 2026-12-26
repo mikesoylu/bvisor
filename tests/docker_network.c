@@ -83,6 +83,20 @@ static void named_packets(int sender, int reader, const struct sockaddr *target,
     assert(batch[0].msg_len == 7 && batch[1].msg_len == 3);
     assert(recv(reader, data, sizeof(data), 0) == 7 && !memcmp(data, "one-two", 7));
     assert(recv(reader, data, sizeof(data), 0) == 3 && !memcmp(data, "one", 3));
+
+    char bytes[64], received[64];
+    struct iovec segments[64];
+    for (int i = 0; i < 64; ++i) {
+        bytes[i] = (char)i;
+        segments[i] = (struct iovec){bytes + i, 1};
+    }
+    msg.msg_iov = segments;
+    msg.msg_iovlen = 64;
+    assert(sendmsg(sender, &msg, 0) == 64);
+    assert(recv(reader, received, sizeof(received), 0) == 64 && !memcmp(received, bytes, 64));
+    segments[31].iov_base = NULL;
+    assert(sendmsg(sender, &msg, 0) == -1 && errno == EFAULT);
+    assert(recv(reader, data, sizeof(data), MSG_DONTWAIT) == -1 && errno == EAGAIN);
 }
 
 static void local_exchange(int family, int type) {
