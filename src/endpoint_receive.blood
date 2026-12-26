@@ -19,10 +19,13 @@ fn EndpointRead.accepted(ep: EndpointRead) -> bool {
         (ep.family == 2 && ep.protocol == 1) || (ep.family == 10 && ep.protocol == 58)))
 }
 
-priv fn endpoint_packet(mut w: RouteWait, ep: EndpointRead) -> u64 needs { Linux } fails { std.os.Errno } {
-    if w.request.nr != 45 { return endpoint_message(w, ep)? }
+priv fn endpoint_packet(mut w: RouteWait, ep: EndpointRead, mut pins: SubmissionPins) -> u64 needs { Linux } fails { std.os.Errno } {
+    if w.request.nr != 45 { return endpoint_message(w, ep, mut pins)? }
     let r = w.request
     let flags = w.io.flags
+    // A TCP marker has no IP error records. Passing MSG_ERRQUEUE
+    // through to its Unix queue could consume ordinary stream bytes.
+    if ep.local_stream && (flags & 0x2000) != 0 { fail std.os.Errno { code: 11 } }
     // One IP datagram fits in 64 KiB. Unix packet sockets permit
     // larger records. Never retain a payload allocation while waiting.
     let limit = if ep.family == 1 && ep.kind != 1 { 1048576u64 } else { AIO_TRANSFER }
@@ -36,8 +39,6 @@ priv fn endpoint_packet(mut w: RouteWait, ep: EndpointRead) -> u64 needs { Linux
     let result = Linux.receive_from(45, w.reader.to_i64(), mut data.slice_mut(0, size), size,
         64 | (flags & 0x2023).to_i64(), mut raw.slice_mut(0, 128), mut length)?.to_u64()
     if length[0] > 128 || (result > size && (flags & 32) == 0) { fail std.os.Errno { code: 5 } }
-    let pins = SubmissionPins {}
-    defer release_pins(pins)
     // TCP MSG_TRUNC discards stream bytes without writing the payload.
     if result != 0 && !(ep.protocol == 6 && (flags & 32) != 0) {
         if r.b > 0x7fffffffffffffff - w.progress { fail std.os.Errno { code: 14 } }
@@ -52,10 +53,10 @@ priv fn endpoint_packet(mut w: RouteWait, ep: EndpointRead) -> u64 needs { Linux
     result
 }
 
-priv fn endpoint_attempt(mut w: RouteWait, ep: EndpointRead) -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+priv fn endpoint_attempt(mut w: RouteWait, ep: EndpointRead, mut pins: SubmissionPins) -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     let flags = w.io.flags
     let wait_all = ep.kind == 1 && (flags & 0x2103) == 256
-    let n = try { endpoint_packet(mut w, ep)? } catch {
+    let n = try { endpoint_packet(mut w, ep, mut pins)? } catch {
         std.os.Errno { code: 11 } => {
             if (flags & 0x2041) != 0 || (Linux.fcntl(w.reader, 3, 0)? & 0x800) != 0 { fail std.os.Errno { code: 11 } }
             if ep.protocol == 17 && udp_read_closed(w.reader)? {
@@ -86,11 +87,13 @@ fn endpoint_error(w: RouteWait, code: u32) needs { Linux } {
 // Complete a batch up to the first blocked entry, without keeping any
 // guest buffer mapped during the wait. MSG_WAITFORONE sets DONTWAIT
 // on all but the first entry through mmsg_entry.
-priv fn drain_endpoint(mut w: RouteWait, ep: EndpointRead) -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
-    let pins = SubmissionPins {}
+priv fn drain_endpoint(mut w: RouteWait, ep: EndpointRead, access: InlineAccess) -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    // Share output pins only within this synchronous drain. A parked
+    // wakeup has no access to the leader handle or old memory maps.
+    let pins = SubmissionPins { access }
     defer release_pins(pins)
     while true {
-        if !endpoint_attempt(mut w, ep)? { return false }
+        if !endpoint_attempt(mut w, ep, mut pins)? { return false }
         if w.request.nr != 299 { w.request.respond(w.progress, 0); return true }
         route_length(mut pins, endpoint_entry(w)?, w.progress)?
         if !w.batch.advance() { w.batch.finish(w.request); return true }
@@ -101,15 +104,15 @@ priv fn drain_endpoint(mut w: RouteWait, ep: EndpointRead) -> bool needs { Linux
     false
 }
 
-fn endpoint_read(mut w: RouteWait, ep: EndpointRead) -> bool needs { Linux, std.sys.Clock } {
-    try { drain_endpoint(mut w, ep)? } catch {
+fn endpoint_read(mut w: RouteWait, ep: EndpointRead, access: InlineAccess) -> bool needs { Linux, std.sys.Clock } {
+    try { drain_endpoint(mut w, ep, access)? } catch {
         std.os.Errno { code } => { endpoint_error(w, code.to_u32()); true },
     }
 }
 
-priv fn start_endpoint_read(mut d: RouteDomain, channel: i32, r: Request, sixth: u64)
+priv fn start_endpoint_read(mut d: RouteDomain, channel: i32, r: Request, sixth: u64, access: InlineAccess)
     needs { Linux, std.sys.Clock } fails { std.os.Errno } {
-    let fd = r.held_file()?
+    let fd = access.hold(r)?
     let protocol = socket_scalar(fd, 38) ?? { close(fd); fail std.os.Errno { code: 88 } }
     let closer = if protocol == 6 { channel } else { -1 }
     let retained = false
@@ -127,16 +130,19 @@ priv fn start_endpoint_read(mut d: RouteDomain, channel: i32, r: Request, sixth:
             return
         }
     }
-    let ep = EndpointRead { family: socket_scalar(fd, 39)?, kind: socket_scalar(fd, 3)?, protocol, closer }
+    let ep = if d.bridge.factory >= 0 && (protocol == 6 || protocol == 17) {
+        let endpoint = d.bridge.descriptions.endpoint(fd, protocol, d.bridge.factory)?
+        EndpointRead { family: endpoint.family, kind: endpoint.kind(), protocol, closer }
+    } else { EndpointRead { family: socket_scalar(fd, 39)?, kind: socket_scalar(fd, 3)?, protocol, closer } }
     if !ep.accepted() { fail std.os.Errno { code: 97 } }
     // Linux must install Unix SCM_RIGHTS and translate SCM_CREDENTIALS
     // in the receiving task's descriptor table and PID/user namespaces.
     if r.nr != 45 && ep.family == 1 { r.direct(); return }
-    retained = queue_endpoint_read(mut d, ep, fd, r, sixth)?
+    retained = queue_endpoint_read(mut d, ep, fd, r, sixth, access)?
 }
 
 // The caller retains its reference unless the request is parked.
-fn queue_endpoint_read(mut d: RouteDomain, ep: EndpointRead, fd: i32, r: Request, sixth: u64)
+fn queue_endpoint_read(mut d: RouteDomain, ep: EndpointRead, fd: i32, r: Request, sixth: u64, access: InlineAccess)
     -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     let batch = RouteBatch {}
     let entry = r
@@ -149,14 +155,14 @@ fn queue_endpoint_read(mut d: RouteDomain, ep: EndpointRead, fd: i32, r: Request
     let io = if r.nr == 45 { RouteIO { name: r.e, size_ptr: sixth, flags: (r.d & 0xffffffff).to_u32() } }
         else { snapshot_vectors(entry, 0, if ep.local_stream { 1024 } else { 64 })? }
     let w = RouteWait { request: r, io, batch, reader: fd, cookie: 0, deadline: 0, endpoint: .Some(ep) }
-    if endpoint_read(mut w, ep) { return false }
+    if endpoint_read(mut w, ep, access) { return false }
     if d.waiting.len() >= 128 { endpoint_error(w, 11); return false }
     d.waiting.push(w)
     true
 }
 
-fn guest_receive(mut d: RouteDomain, channel: i32, r: Request, sixth: u64) needs { Linux, std.sys.Clock } {
-    try { start_endpoint_read(mut d, channel, r, sixth)? } catch {
+fn guest_receive(mut d: RouteDomain, channel: i32, r: Request, sixth: u64, access: InlineAccess) needs { Linux, std.sys.Clock } {
+    try { start_endpoint_read(mut d, channel, r, sixth, access)? } catch {
         std.os.Errno { code } => r.respond(0, code.to_u32()),
     }
 }

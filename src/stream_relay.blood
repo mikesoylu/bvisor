@@ -108,8 +108,24 @@ priv fn RelayHalf.flush(mut h: RelayHalf, dst: i32) needs { Linux } fails { std.
     if h.offset == h.queue.len() { h.queue.clear(); h.offset = 0 }
 }
 
-// At most LINK_READ in each direction. Stop reading when a short write
-// leaves bytes in the queue, and propagate FIN only after draining it.
+// A relay round can coalesce full reads, without buffering more than a
+// single block in either direction. Stop on every short read or write.
+// Each subsequent read therefore accounts for exactly one more block.
+const STREAM_BURST: u64 = 4
+
+priv fn RelayHalf.pump(mut h: RelayHalf, src: i32, dst: i32, mut buf: std.bytes.Bytes, budget: u64)
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    let total = 0u64
+    for _ in 0..budget {
+        if !h.wants() { break }
+        let n = h.transfer(src, dst, mut buf)?
+        total = total + n
+        if n < LINK_READ { break }
+    }
+    total
+}
+
+// Propagate FIN only after draining any remaining bytes.
 priv fn RelayHalf.transfer(mut h: RelayHalf, src: i32, dst: i32, mut buf: std.bytes.Bytes)
     -> u64 needs { Linux } fails { std.os.Errno } {
     let count = try { Linux.recv(src, mut buf.slice_mut(0, LINK_READ), 64)?.to_u64() } catch {
@@ -126,7 +142,8 @@ priv fn RelayHalf.transfer(mut h: RelayHalf, src: i32, dst: i32, mut buf: std.by
     count
 }
 
-priv fn RelayStream.progress(mut stream: RelayStream, net: u64, local: u64, mut buf: std.bytes.Bytes, now: u64)
+priv fn RelayStream.progress(mut stream: RelayStream, net: u64, local: u64, mut buf: std.bytes.Bytes,
+    now: u64, budget: u64)
     -> bool needs { Linux } fails { std.os.Errno } {
     if stream.connecting {
         if local != 0 { return false }
@@ -156,24 +173,21 @@ priv fn RelayStream.progress(mut stream: RelayStream, net: u64, local: u64, mut 
     if (local & 0x3c) != 0 && !stream.rx.queue.is_empty() { stream.rx.flush(stream.peer)? }
     let tx = 0u64
     let rx = 0u64
-    if (local & 0x39) != 0 && stream.tx.wants() {
-        tx = stream.tx.transfer(stream.peer, stream.fd, mut buf)?
-    }
-    if (net & 0x39) != 0 && stream.rx.wants() {
-        rx = stream.rx.transfer(stream.fd, stream.peer, mut buf)?
-    }
+    if (local & 0x39) != 0 { tx = stream.tx.pump(stream.peer, stream.fd, mut buf, budget)? }
+    if (net & 0x39) != 0 { rx = stream.rx.pump(stream.fd, stream.peer, mut buf, budget)? }
     if tx != 0 || rx != 0 {
         stream.seen = now
-        let progress = std.bytes.Bytes.new()
-        progress.push_u32_le(tx.to_u32())
-        progress.push_u32_le(rx.to_u32())
-        let _ = Linux.send(stream.status, progress, 0x4040) ?? -1
+        buf.put_u32_le(0, tx.to_u32())
+        buf.put_u32_le(4, rx.to_u32())
+        let _ = Linux.send(stream.status, buf.view_range(0, 8), 0x4040) ?? -1
     }
     !(stream.tx.closed && (stream.rx.closed || (local & 16) != 0))
 }
 
 fn service_streams(mut streams: Vec<RelayStream>, poll: Vec<u64>, start: u64, mut buf: std.bytes.Bytes, now: u64)
     needs { Linux } {
+    // Keep a single transfer per direction on busy channels.
+    let budget = if streams.len() <= 8 { STREAM_BURST } else { 1u64 }
     let i = streams.len()
     while i > 0 {
         i = i - 1
@@ -182,7 +196,7 @@ fn service_streams(mut streams: Vec<RelayStream>, poll: Vec<u64>, start: u64, mu
         } else {
             let net = poll[start + i*2] >> 48
             let local = poll[start + i*2 + 1] >> 48
-            if (net == 0 && local == 0) || (streams[i].progress(net, local, mut buf, now) ?? false) { continue }
+            if (net == 0 && local == 0) || (streams[i].progress(net, local, mut buf, now, budget) ?? false) { continue }
         }
         let expired = streams.swap_remove(i) ?? { continue }
         expired.drop_files()
@@ -219,30 +233,30 @@ test "the stream relay never forwards the readiness marker or writes before conn
         let flow = RelayStream { fd: net[0], peer: app[0], status: pair.0, seen: 0 }
         let buf = std.bytes.Bytes.zeroed(LINK_READ)
         assert Linux.send(app[1], b"gate", 0x4040)? == 4
-        assert flow.progress(4, 0, mut buf, 1)?
+        assert flow.progress(4, 0, mut buf, 1, STREAM_BURST)?
         assert flow.waiting && !flow.connecting
-        assert flow.progress(1, 0, mut buf, 2)?
+        assert flow.progress(1, 0, mut buf, 2, STREAM_BURST)?
         assert !readable(net[1], 0)
         let data: [u8; 4] = [0, 0, 0, 0]
         assert Linux.recv(pair.1, mut data, 0x60)? == 4
         assert std.bytes.load_u32_le(data, 0) == 0
         assert Linux.recv(app[0], mut data, 0x40)? == 4
         assert Linux.send(pair.1, [1u8], 0x4040)? == 1
-        assert flow.progress(0, 1, mut buf, 3)?
+        assert flow.progress(0, 1, mut buf, 3, STREAM_BURST)?
         assert !flow.waiting && !readable(net[1], 0)
         assert Linux.send(app[1], b"ping", 0x4040)? == 4
-        assert flow.progress(0, 1, mut buf, 4)?
+        assert flow.progress(0, 1, mut buf, 4, STREAM_BURST)?
         assert Linux.recv(net[1], mut data, 0x40)? == 4
         assert std.bytes.load_u32_be(data, 0) == 0x70696e67
         let _ = Linux.shutdown(app[1], 1)
-        assert flow.progress(0, 1, mut buf, 5)?
+        assert flow.progress(0, 1, mut buf, 5, STREAM_BURST)?
         assert flow.tx.closed && Linux.recv(net[1], mut data, 0x40)? == 0
         assert Linux.send(net[1], b"pong", 0x4040)? == 4
-        assert flow.progress(1, 0, mut buf, 6)?
+        assert flow.progress(1, 0, mut buf, 6, STREAM_BURST)?
         assert Linux.recv(app[1], mut data, 0x40)? == 4
         assert std.bytes.load_u32_be(data, 0) == 0x706f6e67
         let _ = Linux.shutdown(net[1], 1)
-        assert !flow.progress(1, 0, mut buf, 7)?
+        assert !flow.progress(1, 0, mut buf, 7, STREAM_BURST)?
         assert flow.rx.closed && Linux.recv(app[1], mut data, 0x40)? == 0
     }
 }
@@ -280,4 +294,41 @@ test "the stream relay preserves guest Landlock and packet transport choices" {
     o.qdisc.mode = "fifo"
     o.delayed_ack = false
     assert !sandbox_tcp_relay(o)
+}
+
+test "the stream relay coalesces only full reads and never passes a queued short write" {
+    provide { Linux } {
+        let net: [i32; 2] = [-1, -1]
+        let app: [i32; 2] = [-1, -1]
+        let _ = Linux.pair(1, 1 | CLOEXEC | 0x800, 0, mut net)?
+        defer { close(net[0]); close(net[1]) }
+        let _ = Linux.pair(1, 1 | CLOEXEC | 0x800, 0, mut app)?
+        defer { close(app[0]); close(app[1]) }
+        let pair = socket_pair()?
+        defer { close(pair.0); close(pair.1) }
+        let flow = RelayStream { fd: net[0], peer: app[0], status: pair.0, seen: 0, connecting: false }
+        let buf = std.bytes.Bytes.zeroed(LINK_READ)
+        let _ = Linux.set_sock_int(54, app[1].to_i64(), 1, 7, [131072], 4)?
+        let _ = Linux.set_sock_int(54, net[0].to_i64(), 1, 7, [131072], 4)?
+        let count = LINK_READ + 123
+        let data = std.bytes.Bytes.zeroed(count)
+        data.set(0, 5)
+        data.set(LINK_READ, 9)
+        assert Linux.send(app[1], data, 0x4040)? == count.to_i64()
+        let _ = Linux.shutdown(app[1], 1)
+        flow.tx.queue.push_bytes(b"queued")
+        assert flow.progress(0, 1, mut buf, 1, STREAM_BURST)?
+        assert !readable(net[1], 0) && !readable(pair.1, 0)
+        assert flow.progress(4, 1, mut buf, 2, STREAM_BURST)?
+        assert !flow.tx.closed && flow.tx.wants()
+        assert Linux.recv(net[1], mut buf.slice_mut(0, 6), 0x40)? == 6
+        assert Linux.compare(buf.view_range(0, 6), b"queued", 6) == 0
+        assert Linux.recv(net[1], mut data.slice_mut(0, count), 0x40)? == count.to_i64()
+        assert data.byte(0) == 5 && data.byte(LINK_READ) == 9
+        let info = std.bytes.Bytes.zeroed(8)
+        assert Linux.recv(pair.1, mut info.slice_mut(0, 8), 0x60)? == 8
+        assert std.bytes.load_u64_le(info, 0) == count
+        assert flow.progress(0, 1, mut buf, 3, STREAM_BURST)?
+        assert flow.tx.closed && Linux.recv(net[1], mut buf.slice_mut(0, 1), 0x40)? == 0
+    }
 }

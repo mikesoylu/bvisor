@@ -9,6 +9,7 @@ const SEM_UNDO: u16 = 4096
 struct SemOp { number: u64, delta: i32, flags: u16 }
 
 struct SemBatch {
+    view: IpcPidView = IpcPidView {}
     undo_id: u64 = 0
     adjusts: bool = false
     request: Request
@@ -24,6 +25,7 @@ struct SemBatch {
 // trace_undo at launch and again on restore. The tracer tracks list
 // membership. Notify-only sandboxes pin the owning process instead.
 struct Adjustment {
+    view: IpcPidView = IpcPidView {}
     undo_id: u64 = 0
     host: i32
     guest: u32
@@ -40,6 +42,7 @@ struct SemSet {
     operated: u64 = 0
     values: Vec<i32> = []
     pids: Vec<u32> = []
+    views: Vec<IpcPidView> = []
     undo: Vec<Adjustment> = []
     pending: PendingQueue<SemBatch> = PendingQueue {}
     next_deadline: u64 = 0
@@ -113,10 +116,12 @@ fn attempt_sem(mut s: SemSet, mut batch: SemBatch, now: u64) -> bool needs { Lin
         fd = handle.to_i32()
     }
     if !r.complete(0, 0) { close(fd); return true }
-    if create { s.undo.push(Adjustment { host: batch.host, guest: batch.guest, fd, undo_id: batch.undo_id }) }
+    if create {
+        s.undo.push(Adjustment { host: batch.host, guest: batch.guest, view: batch.view, fd, undo_id: batch.undo_id })
+    }
     for i in journal.values.keys_view() {
         s.values[i] = journal.values.lookup(i) ?? 0
-        s.pids[i] = batch.guest
+        s.record_pid(i, batch.guest, batch.view)
     }
     for i in journal.undo.keys_view() {
         let adjustment = journal.undo.lookup(i) ?? 0
@@ -198,7 +203,7 @@ fn apply_exit(mut s: SemSet, i: u64) needs { Linux } {
     for num in action.changes.keys_view() {
         let value = s.values[num] + (action.changes.lookup(num) ?? 0)
         s.values[num] = std.num.max(0, std.num.min(SEM_MAX, value))
-        s.pids[num] = action.guest
+        s.record_pid(num, action.guest, action.view)
     }
     s.operated = Linux.seconds(0).to_u64()
 }
@@ -273,12 +278,12 @@ fn sem_get(mut domain: SemDomain, scope: IpcScope, r: Request, mut d: TaskCreden
     domain.sets.push(s)
 }
 
-fn sem_op(mut d: SemDomain, index: u64, r: Request, access: u32, now: u64, undo_id: u64, process: Option<IpcProcess>)
+fn sem_op(mut d: SemDomain, index: u64, r: Request, access: u32, now: u64, undo_id: u64, scope: IpcScope)
     needs { Linux } {
     if r.c == 0 { r.respond(0, 22); return }
     let data = r.input(r.b, r.c * 6) ?? { r.respond(0, 14); return }
-    let ids = process ?? (ipc_process_ids(guest_credential_status(r.tid)) ?? { r.respond(0, 3); return })
-    let batch = SemBatch { request: r, host: ids.host, guest: ids.guest, undo_id }
+    let ids = scope.process ?? (ipc_process_ids(guest_credential_status(r.tid)) ?? { r.respond(0, 3); return })
+    let batch = SemBatch { request: r, host: ids.host, guest: ids.guest, undo_id, view: scope.pid_view() }
     if r.nr == 220 && r.d != 0 {
         let spec = r.input(r.d, 16) ?? { r.respond(0, 14); return }
         let sec = std.bytes.load_u64_le(spec, 0)
@@ -361,7 +366,7 @@ priv fn blocked_on(batches: Vec<SemBatch>, index: u64, cmd: u64) -> u64 needs { 
     count
 }
 
-fn sem_control(mut s: SemSet, r: Request, cmd: u64, access: u32, uid: u32, gid: u32, now: u64, process: Option<IpcProcess>)
+fn sem_control(mut s: SemSet, r: Request, cmd: u64, access: u32, uid: u32, gid: u32, now: u64, scope: IpcScope)
     needs { Linux } {
     let num = r.b & 0xffffffff
     if (cmd == 11 || cmd == 12 || cmd == 14 || cmd == 15 || cmd == 16) && num >= s.values.len() {
@@ -384,7 +389,7 @@ fn sem_control(mut s: SemSet, r: Request, cmd: u64, access: u32, uid: u32, gid: 
             let buf = sem_stat(s, uid, gid)
             r.respond(if cmd == 2 { 0 } else { s.id }, r.copy_out(r.d, buf))
         },
-        11 => r.respond(s.pids[num].to_u64(), 0),
+        11 => r.respond(s.visible_pid(num, scope.reader).to_u64(), 0),
         12 => r.respond(s.values[num].to_u64(), 0),
         13 => {
             let buf = std.bytes.Bytes.new()
@@ -398,11 +403,11 @@ fn sem_control(mut s: SemSet, r: Request, cmd: u64, access: u32, uid: u32, gid: 
         16 => {
             let value = r.d & 0xffffffff
             if value > 32767 { r.respond(0, 34); return }
-            let pid = if process is .Some(ids) { ids.guest } else { queue_pid(r) }
+            let pid = if scope.process is .Some(ids) { ids.guest } else { queue_pid(r) }
             if pid == 0 { r.respond(0, 3); return }
             if !r.complete(0, 0) { return }
             s.values[num] = value.to_i32()
-            s.pids[num] = pid
+            s.record_pid(num, pid, scope.pid_view())
             // SETVAL clears this index for every owner. Drop a now
             // empty journal so we stop polling its pidfd as well.
             let i = s.undo.len()
@@ -422,12 +427,14 @@ fn sem_control(mut s: SemSet, r: Request, cmd: u64, access: u32, uid: u32, gid: 
             for i in 0..s.values.len() {
                 if std.bytes.load_u16_le(data, i * 2) > 32767 { r.respond(0, 34); return }
             }
-            let pid = if process is .Some(ids) { ids.guest } else { queue_pid(r) }
+            let pid = if scope.process is .Some(ids) { ids.guest } else { queue_pid(r) }
             if pid == 0 { r.respond(0, 3); return }
             if !r.complete(0, 0) { return }
+            let view = scope.pid_view()
+            if view.reader == 0 { s.views.clear() }
             for i in 0..s.values.len() {
                 s.values[i] = std.bytes.load_u16_le(data, i * 2).to_i32()
-                s.pids[i] = pid
+                s.record_pid(i, pid, view)
             }
             for undo in s.undo { close(undo.fd) }
             s.undo.clear()
@@ -457,14 +464,14 @@ fn sem_call(mut domain: SemDomain, scope: IpcScope, r: Request, uid: u32, gid: u
             else { owner.shift(scope, r, mut d) ?? { r.respond(0, 13); return } }
         let access = (domain.sets[i].mode >> shift) & 7
         if r.nr != 66 {
-            sem_op(mut domain, i, r, access, now, undo_id, scope.process)
+            sem_op(mut domain, i, r, access, now, undo_id, scope)
             return
         }
         if cmd == 0 {
             if r.complete(0, 0) { remove_semaphore_set(mut domain, i) }
         } else {
             let (user, group) = owner.owner(uid, gid)
-            sem_control(mut domain.sets[i], r, cmd, access, user, group, now, scope.process)
+            sem_control(mut domain.sets[i], r, cmd, access, user, group, now, scope)
         }
         return
     }

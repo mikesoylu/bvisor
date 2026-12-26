@@ -19,6 +19,7 @@
 #include <sys/sem.h>
 #include <sys/shm.h>
 #include <sys/signalfd.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
@@ -62,6 +63,39 @@ static void change(uid_t user, gid_t group, int keep_groups) {
     CHECK(setegid(group) == 0);
     CHECK(seteuid(user) == 0);
     identity(0, user, 0, group);
+}
+
+static void test_shm_pids(void) {
+    int id = shmget(IPC_PRIVATE, 4096, 0600);
+    CHECK(id >= 0);
+    struct shmid_ds ds;
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_cpid == getpid() && ds.shm_lpid == 0);
+    void *addr = shmat(id, NULL, 0);
+    CHECK(addr != (void *)-1);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) _exit(0);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 1);
+    CHECK(ds.shm_cpid == getpid() && ds.shm_lpid == child);
+    CHECK(shmdt(addr) == 0 && shmctl(id, IPC_RMID, NULL) == 0);
+}
+
+static void test_peer_credentials(void) {
+    int root = geteuid() == 0;
+    if (root) change(123, 456, 0);
+    int fds[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) == 0);
+    if (root) change(124, 457, 0);
+    int alias = dup(fds[0]);
+    CHECK(alias >= 0 && close(fds[0]) == 0);
+    struct ucred peer;
+    socklen_t size = sizeof(peer);
+    CHECK(getsockopt(alias, SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0);
+    CHECK(size == sizeof(peer) && peer.pid == getpid() && peer.uid == 123 && peer.gid == 456);
+    CHECK(close(alias) == 0 && close(fds[1]) == 0);
+    if (root) change(0, 0, 0);
 }
 
 static void unchanged_credentials(uid_t user, gid_t group) {
@@ -931,6 +965,33 @@ static void test_signals(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "pointer-changes") == 0) {
+        if (geteuid() == 0) {
+            unchanged_credentials(0, 0);
+            test_cap_transitions();
+            test_group_and_capability_changes();
+            // The final ID lies well beyond one 64 KiB request buffer.
+            static gid_t all[65536];
+            for (int i = 0; i < 65536; ++i) all[i] = 65535 - i;
+            CHECK(setgroups(65536, all) == 0);
+            CHECK(setgroups(65536, all) == 0);
+            all[65535] = 65536;
+            CHECK(setgroups(65536, all) == -1 && errno == EINVAL);
+            CHECK(getgroups(65536, all) == 65536);
+            for (int i = 0; i < 65536; ++i) CHECK(all[i] == (gid_t)i);
+            CHECK(setgroups(0, NULL) == 0);
+        } else {
+            unchanged_credentials(123, 456);
+            CHECK(setgroups(0, NULL) == -1 && errno == EPERM);
+        }
+        struct __user_cap_header_struct header = {0};
+        CHECK(syscall(SYS_capset, &header, NULL) == -1 && errno == EINVAL);
+        CHECK(header.version == _LINUX_CAPABILITY_VERSION_3);
+        test_peer_credentials();
+        test_shm_pids();
+        puts("Docker pointer credential checks passed");
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "after-thread-exec") == 0) {
         thread_ids(123, 456);
         puts("Docker thread credentials passed");
@@ -965,6 +1026,8 @@ int main(int argc, char **argv) {
         test_virtual_files();
         test_timers();
         test_wait_uid();
+        test_peer_credentials();
+        test_shm_pids();
         test_queues(0);
         return 0;
     }
@@ -974,6 +1037,8 @@ int main(int argc, char **argv) {
     test_virtual_files();
     test_timers();
     test_wait_uid();
+    test_peer_credentials();
+    test_shm_pids();
     test_thread_credentials();
     test_files();
     test_signals();

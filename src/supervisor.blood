@@ -226,11 +226,18 @@ fn handle(mut s: Supervisor, fd: i32, r: Control, fds: Vec<i32>) -> bool
             let t = launch_exec(s.launcher, r, fds)?
             errdefer { terminate(t.runner); release(t) }
             if files.docker && p.terminal { provision_console("${s.dir}/fs", s.kernel.devpts, t, files, p.consoleSize)? }
+            let private_view = files.new_pidns && !s.config.system_guest && !s.kernel.queues.shared
+            let table = if private_view { receive_shm_view(t.gate)? } else { -1 }
+            errdefer close(table)
             ready_task(mut t, s.config, files)?
             start_task(mut t, s.kernel.launch)?
             s.tracer.grants.start(t.pid, p)
             if s.config.system_guest { set_rights(mut s.kernel, t.pid, SYSTEM_ADMIN) }
             attach_listener(s.kernel.broker, t.notify)?
+            if private_view {
+                s.kernel.queues.new_reader(t.notify)?
+                if table >= 0 { s.kernel.shm.readers.insert(t.notify, table) }
+            }
             success(fd, Response { pid: t.pid, internal: t.internal })
             if !r.detach { t.client = fd }
             let _ = s.exited.remove(t.internal)
@@ -495,7 +502,7 @@ priv fn poll_supervisor(mut s: Supervisor, mut fds: Vec<u64>, base: u64, tracing
 fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
     fails { std.os.Errno, std.sys.IoError } {
     defer { s.tracer.window.invalidate() }
-    defer { s.tracer.identities.child_poll.release() }
+    defer { s.tracer.identities.release_child_poll() }
     defer { finish_references(s.kernel.audit) }
     defer { release_trees(s.kernel.mount_handles) }
     defer { s.kernel.pids.flush(-2); s.kernel.pids.release() }
@@ -711,6 +718,7 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
             } else if events != 0 {
                 let fd = s.listeners.swap_remove(i) ?? { continue }
                 forget_requests(mut s.kernel.queues, fd)
+                if s.kernel.shm.readers.remove(fd) is .Some(table) { close(table) }
                 forget_sem_requests(mut s.kernel.sems, fd)
                 forget_posix_queues(mut s.kernel.posix, fd)
                 forget_aio(mut s.kernel.aio, fd)
@@ -763,6 +771,76 @@ priv fn tag_supervisor() needs { Linux } fails { Error } {
     ensure(tag[0] != 0, "Linux core scheduling returned an empty core tag")?
 }
 
+// Select the application policy before any service or guest starts.
+// This stage does not create workers or take ownership of descriptors.
+priv fn configure_application(mut kernel: Kernel, c: Config, o: Options, m: Membership, shared: bool)
+    needs { Linux } fails { Error, std.os.Errno } {
+    kernel.numa.initial = launch_policy(c.linux.memoryPolicy)?
+    kernel.linux32 = domain32(c.linux)
+    kernel.stubs = o.stubs.clone()
+    kernel.system_guest = o.system_guest
+    kernel.docker = o.shim_docker
+    kernel.proc_listings = o.proc_listings
+    kernel.gvisor_marker = o.gvisor_marker
+    if o.guest_landlock != 0 {
+        let host = Linux.landlock_version(444, 0, 0, 1)?
+        ensure(host >= o.guest_landlock.to_i64(), "requested guest Landlock ABI unavailable")?
+        kernel.landlock_abi = o.guest_landlock
+    }
+    kernel.user_log.fd = o.user_log_fd
+    kernel.user_log.debug = o.logs.debug_user && debug_selected(o.logs.commands, o.command)
+    if o.coverage_fd >= 0 { kernel.coverage = std.bytes.Bytes.zeroed(512) }
+    if o.trace { kernel.trace_output = o.logs.debug.clone() }
+    kernel.trace_size = o.trace_size
+    kernel.trace_event = o.trace_event
+    if o.diagnostics.references != "disabled" {
+        kernel.audit = RefAudit { fd: o.diagnostics.fd, trace: o.diagnostics.references == "log-traces" }
+    }
+    if o.trace || !o.trace_calls.is_empty() {
+        kernel.trace_filter = strace_filter(o.trace_calls, o.backend, o.guest_fuse)?
+    }
+    if m.owner >= 0 { kernel.boot = m.boot }
+    kernel.queues = QueueDomain { uid: c.process.user.uid, gid: c.process.user.gid, shared }
+    if !kernel.queues.shared && !c.linux.sysctl.is_empty() {
+        let ipc = ipc_limits(c.linux.sysctl)?
+        kernel.queues.limits = ipc.0
+        kernel.sems.limits = ipc.1
+    }
+}
+
+priv fn check_network_setup(o: Options, m: Membership) fails { Error } {
+    ensure(!o.pause_network || (o.sandbox_network && m.owner < 0 && !o.shim_cni && o.execution.ports.is_empty()),
+        "external networking pause needs a sandbox link owned by this container without port mappings")?
+    ensure(o.qdisc.mode != "tbf" || (o.sandbox_network && m.owner < 0),
+        "tbf requires a sandbox link owned by this container")?
+    ensure(o.execution.ports.is_empty() || (m.owner < 0 && !o.host_network && !o.shim_cni),
+        "port mappings require a private network namespace")?
+    ensure((o.pcap_log.is_empty() && !o.log_packets) || (o.sandbox_network && m.owner < 0),
+        "packet capture requires a sandbox link owned by this container")?
+    ensure(o.netgofer == "off" || (o.sandbox_network && m.owner < 0 && !o.shim_cni && !o.host_network &&
+        o.network_proxy.is_empty()), "--netgofer requires its own sandbox link without CNI or an external proxy")?
+    ensure((o.network_proxy.is_empty() && o.passt.is_empty()) || (o.sandbox_network && m.owner < 0 && !o.shim_cni && !o.host_network &&
+        o.execution.ports.is_empty() && o.network_queues == 1 && !o.host_loopback && !o.checksums.gso && !o.gro),
+        "network proxy needs its own sandbox link without CNI, mapped ports, host loopback or segmentation offload")?
+}
+
+priv fn setup_private_memory(mut k: Kernel, mut filters: GuestFilters, policy: FilterConfig, ipc: i32) needs { Linux } {
+    k.shm.application = policy.application_shm()
+    filters.private_shm = !policy.system_guest && !policy.shared_ipc
+    if k.shm.application { k.shm.ceilings = private_shm_limits() }
+    if k.shm.application && k.docker { k.shm.channel = ipc }
+}
+
+priv fn init_memory_view(mut memory: SystemMemory, filters: GuestFilters, gate: i32)
+    needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
+    if !filters.private_shm { return }
+    memory.meter = receive_shm_view(gate)?
+    memory.guest_meter = memory.meter >= 0
+    if memory.application && memory.guest_meter {
+        memory.forced = proc_text("/proc/sys/kernel/shm_rmid_forced").trim() == "1"
+    }
+}
+
 fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, listener: i32, startup: i32, lock: i32) -> u8
     needs { Linux, std.sys.Clock, std.sys.Fs } fails { Error, std.os.Errno, std.sys.IoError, std.Malformed } {
     supervisor_handles(o, listener, startup, lock)?
@@ -794,37 +872,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     config.domainname = m.domain.clone()
     if m.owner >= 0 { config.annotations.insert(PRODUCT_NAME.clone(), m.product.clone()) }
     let kernel = Kernel.new(m.hostname, m.domain, m.boot_id, o.trace)
-    kernel.numa.initial = launch_policy(c.linux.memoryPolicy)?
-    kernel.linux32 = domain32(c.linux)
-    kernel.stubs = o.stubs.clone()
-    kernel.system_guest = o.system_guest
-    kernel.docker = o.shim_docker
-    kernel.proc_listings = o.proc_listings
-    kernel.gvisor_marker = o.gvisor_marker
-    if o.guest_landlock != 0 {
-        let host = Linux.landlock_version(444, 0, 0, 1)?
-        ensure(host >= o.guest_landlock.to_i64(), "requested guest Landlock ABI unavailable")?
-        kernel.landlock_abi = o.guest_landlock
-    }
-    kernel.user_log.fd = o.user_log_fd
-    kernel.user_log.debug = o.logs.debug_user && debug_selected(o.logs.commands, o.command)
-    if o.coverage_fd >= 0 { kernel.coverage = std.bytes.Bytes.zeroed(512) }
-    if o.trace { kernel.trace_output = o.logs.debug.clone() }
-    kernel.trace_size = o.trace_size
-    kernel.trace_event = o.trace_event
-    if o.diagnostics.references != "disabled" {
-        kernel.audit = RefAudit { fd: o.diagnostics.fd, trace: o.diagnostics.references == "log-traces" }
-    }
-    if o.trace || !o.trace_calls.is_empty() {
-        kernel.trace_filter = strace_filter(o.trace_calls, o.backend, o.guest_fuse)?
-    }
-    if m.owner >= 0 { kernel.boot = m.boot }
-    kernel.queues = QueueDomain { uid: c.process.user.uid, gid: c.process.user.gid, shared: !sandbox.is_empty() }
-    if !kernel.queues.shared && !c.linux.sysctl.is_empty() {
-        let ipc = ipc_limits(c.linux.sysctl)?
-        kernel.queues.limits = ipc.0
-        kernel.sems.limits = ipc.1
-    }
+    configure_application(mut kernel, c, o, m, !sandbox.is_empty())?
     let guard = protect_devices(o.device_cgroup, group, c.linux.device_access)?
     defer guard.release()
     kernel.dir = dir.clone()
@@ -841,20 +889,8 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         let mask = o.inherited_cpus.clone()
         configure_cpus(mut kernel, mut mask)?
     }
-    ensure(!o.pause_network || (o.sandbox_network && m.owner < 0 && !o.shim_cni && o.execution.ports.is_empty()),
-        "external networking pause needs a sandbox link owned by this container without port mappings")?
-    ensure(o.qdisc.mode != "tbf" || (o.sandbox_network && m.owner < 0),
-        "tbf requires a sandbox link owned by this container")?
-    ensure(o.execution.ports.is_empty() || (m.owner < 0 && !o.host_network && !o.shim_cni),
-        "port mappings require a private network namespace")?
+    check_network_setup(o, m)?
     let ports = MappedPorts {}
-    ensure((o.pcap_log.is_empty() && !o.log_packets) || (o.sandbox_network && m.owner < 0),
-        "packet capture requires a sandbox link owned by this container")?
-    ensure(o.netgofer == "off" || (o.sandbox_network && m.owner < 0 && !o.shim_cni && !o.host_network &&
-        o.network_proxy.is_empty()), "--netgofer requires its own sandbox link without CNI or an external proxy")?
-    ensure((o.network_proxy.is_empty() && o.passt.is_empty()) || (o.sandbox_network && m.owner < 0 && !o.shim_cni && !o.host_network &&
-        o.execution.ports.is_empty() && o.network_queues == 1 && !o.host_loopback && !o.checksums.gso && !o.gro),
-        "network proxy needs its own sandbox link without CNI, mapped ports, host loopback or segmentation offload")?
     let _ = Linux.prctl(38, 1, 0, 0, 0)? // PR_SET_NO_NEW_PRIVS, including workers
     let capture = start_capture(o)?
     close(o.packet_stderr)
@@ -1099,9 +1135,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     kernel.routes.sysctl = controls.channel
     let contexts = start_system_helper(o.system_guest, .MountContext)?
     defer stop_broker(contexts)
-    kernel.shm.application = policy.application_shm()
-    if kernel.shm.application { kernel.shm.ceilings = private_shm_limits() }
-    if kernel.shm.application && kernel.docker { kernel.shm.channel = ipc_helper.channel }
+    setup_private_memory(mut kernel, mut filter, policy, ipc_helper.channel)
     let shm = start_system_helper(o.system_guest, .SharedMemory)?
     defer stop_broker(shm)
     let allocators = start_system_helper(o.system_guest, .MemoryFactory)?
@@ -1219,6 +1253,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         send(task.gate, "ok")?
     }
     if files.docker && c.process.terminal { provision_console(root, kernel.devpts, task, files, c.process.consoleSize)? }
+    init_memory_view(mut kernel.shm, filter, task.gate)?
     ready_task(mut task, c, files)?
     if kernel.vfs.tables.limit != 0 {
         for dev in kernel.filesystems.temporary.items_view() {

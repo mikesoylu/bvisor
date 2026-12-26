@@ -340,7 +340,7 @@ os.close(source)
 os.close(response)
 assert os.read(ready, 1) == b"r"
 fd = os.pidfd_open(child)
-selectors = ((os.P_PID, child), (os.P_PIDFD, fd))
+selectors = ((os.P_PID, child), (os.P_PIDFD, fd), (os.P_ALL, 0), (os.P_PGID, child))
 
 
 def stopped(event, sig):
@@ -405,6 +405,160 @@ os.close(command)
 assert os.waitpid(child, 0) == (child, 35 << 8)
 os.close(ready)
 os.close(fd)
+"""
+
+
+MIXED = r"""
+import os, signal, sys, threading, time
+rounds = int(sys.argv[1])
+peek = os.WNOWAIT
+both = os.WSTOPPED | os.WEXITED | peek
+all_events = both | os.WCONTINUED
+stop_options = (both, both | os.WNOHANG, all_events, os.WSTOPPED | os.WCONTINUED | peek)
+exit_options = (both, both | os.WNOHANG, all_events, os.WEXITED | os.WCONTINUED | peek)
+read, command = os.pipe()
+child = os.fork()
+if child == 0:
+    os.setpgid(0, 0)
+    os.close(command)
+    os.kill(os.getpid(), signal.SIGSTOP)
+    os.read(read, 1)
+    os._exit(23)
+os.close(read)
+assert os.waitid(os.P_PID, child, os.WSTOPPED | peek).si_status == signal.SIGSTOP
+fd = os.pidfd_open(child)
+exact = ((os.P_PID, child), (os.P_PIDFD, fd))
+jobs = ((os.P_ALL, 0), (os.P_PGID, child))
+
+
+def check_event(target, code, status, event):
+    assert (event.si_pid, event.si_uid, event.si_code, event.si_status) == (
+        target, os.getuid(), code, status), event
+
+
+def verify(options, code, status):
+    done = []
+    def sibling():
+        for kind, target in exact:
+            check_event(child, code, status, os.waitid(kind, target, all_events))
+        done.append(True)
+    t = threading.Thread(target=sibling)
+    t.start()
+    t.join()
+    assert done == [True]
+    time.sleep(.015)
+    for turn in range(rounds):
+        for kind, target in exact + jobs:
+            for flags in options:
+                check_event(child, code, status, os.waitid(kind, target, flags))
+
+
+# The first child has a pending group stop. A later child in its job
+# has already exited. A mixed peek must follow the child list.
+second = os.fork()
+if second == 0:
+    os.setpgid(0, child)
+    os._exit(17)
+check_event(second, os.CLD_EXITED, 17, os.waitid(os.P_PID, second, os.WEXITED | peek))
+verify(stop_options, os.CLD_STOPPED, signal.SIGSTOP)
+check_event(child, os.CLD_STOPPED, signal.SIGSTOP, os.waitid(os.P_ALL, 0, os.WSTOPPED))
+for kind, target in jobs:
+    check_event(second, os.CLD_EXITED, 17, os.waitid(kind, target, all_events))
+for kind, target in exact:
+    assert os.waitid(kind, target, all_events | os.WNOHANG) is None
+os.kill(child, signal.SIGCONT)
+for kind, target in exact + jobs:
+    check_event(child, os.CLD_CONTINUED, signal.SIGCONT, os.waitid(kind, target, all_events))
+check_event(child, os.CLD_CONTINUED, signal.SIGCONT, os.waitid(os.P_PID, child, os.WCONTINUED))
+assert os.waitpid(second, 0) == (second, 17 << 8)
+os.close(command)
+check_event(child, os.CLD_EXITED, 23, os.waitid(os.P_PID, child, os.WEXITED | peek))
+verify(exit_options, os.CLD_EXITED, 23)
+assert os.waitpid(child, 0) == (child, 23 << 8)
+os.close(fd)
+"""
+
+
+STOPPED_JOB = r"""
+import ctypes as c, errno, os, signal, sys, threading, time
+rounds = int(sys.argv[1])
+lib = c.CDLL(None, use_errno=True)
+peek = os.WSTOPPED | os.WNOWAIT
+flags = peek | os.WNOHANG
+
+
+def start(job):
+    ready, announce = os.pipe()
+    command, send = os.pipe()
+    pid = os.fork()
+    if not pid:
+        os.close(ready)
+        os.close(send)
+        os.setpgid(0, job)
+        parked = threading.Event()
+        for _ in range(2):
+            threading.Thread(target=parked.wait, daemon=True).start()
+        os.write(announce, b"r")
+        os.read(command, 1)
+        os._exit(17)
+    os.close(announce)
+    os.close(command)
+    assert os.read(ready, 1) == b"r"
+    os.close(ready)
+    return pid, send
+
+
+# Stop two multithreaded processes in reverse birth order. Linux
+# scans the caller's child list, not stop arrival order.
+first, send1 = start(0)
+second, send2 = start(first)
+for pid in (second, first):
+    os.kill(pid, signal.SIGSTOP)
+    assert os.waitid(os.P_PID, pid, peek).si_status == signal.SIGSTOP
+fd = os.pidfd_open(first)
+jobs = ((os.P_ALL, 0), (os.P_PGID, first))
+selectors = jobs + ((os.P_PID, first), (os.P_PIDFD, fd))
+observed = []
+
+
+def sibling():
+    for kind, target in selectors:
+        info = (c.c_uint * 32)()
+        assert lib.syscall(247, kind, target, info, flags | 0x20000000, 0) == -1
+        assert c.get_errno() == errno.ECHILD
+        assert os.waitid(kind, target, flags).si_pid == first
+    observed.append(True)
+
+
+worker = threading.Thread(target=sibling)
+worker.start()
+worker.join()
+assert observed == [True]
+# Allow the tracer to receive each worker's independent group stop.
+time.sleep(0.025)
+info = (c.c_uint * 32)()
+for turn in range(rounds):
+    for kind, target in selectors:
+        for options in (peek, flags, flags | 0x20000000, flags | 0x40000000):
+            assert lib.syscall(247, kind, target, info, options, 0) == 0
+            assert info[2] == os.CLD_STOPPED and info[4] == first and info[6] == signal.SIGSTOP, info[:]
+for kind, target in jobs:
+    assert os.waitid(kind, target, flags).si_pid == first
+assert os.waitid(os.P_PGID, first, os.WSTOPPED).si_pid == first
+# The first child is still stopped, but only the second event remains.
+for kind, target in jobs:
+    assert os.waitid(kind, target, flags).si_pid == second
+assert os.waitid(os.P_ALL, 0, os.WSTOPPED).si_pid == second
+for kind, target in selectors:
+    assert os.waitid(kind, target, flags) is None
+os.killpg(first, signal.SIGCONT)
+for pid in (first, second):
+    assert os.waitid(os.P_PID, pid, os.WCONTINUED).si_status == signal.SIGCONT
+os.close(fd)
+for pid, send in ((first, send1), (second, send2)):
+    os.write(send, b"x")
+    assert os.waitpid(pid, 0) == (pid, 17 << 8)
+    os.close(send)
 """
 
 
@@ -540,7 +694,7 @@ if not child:
     os._exit(status)
 assert child == 2, child
 fd = os.pidfd_open(child)
-for kind, target in ((os.P_PID, child), (os.P_PIDFD, fd)):
+for kind, target in ((os.P_PID, child), (os.P_PIDFD, fd), (os.P_ALL, 0)):
     event = os.waitid(kind, target, os.WSTOPPED | os.WNOWAIT)
     assert (event.si_pid, event.si_uid, event.si_code, event.si_status) == (
         2, os.getuid(), os.CLD_STOPPED, signal.SIGSTOP), event

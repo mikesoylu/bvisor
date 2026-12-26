@@ -621,13 +621,32 @@ error(errno.EINVAL, 128, c.byref(bits), 0, poll_time, 16)
 error(errno.EFAULT, 128, 1, 0, poll_time, 8)
 error(errno.EINVAL, 128, c.byref(bits), 0, (c.c_long * 2)(0, 10**9), 8)
 error(errno.EAGAIN, 128, c.byref(bits), 0, poll_time, 8)
+# The output consists only of the requested low bytes. A pending
+# bit beyond the prefix must leave the rest of the destination intact.
+def pending_bytes(expected):
+    for size in range(1, 9):
+        raw = (c.c_ubyte * 9)(*([0xA5] * 9))
+        assert lib.syscall(127, raw, size) == 0
+        assert bytes(raw) == expected.to_bytes(8, "little")[:size] + b"\xa5" * (9 - size)
+
+pending_bytes(0)
 os.kill(1, s.SIGUSR2)
-short = c.c_ulong(-1)
-assert lib.syscall(127, c.byref(short), 2) == 0
-assert short.value == 0xffffffffffff0000 | bit
+pending_bytes(bit)
+for empty in (0, unmaskable):
+    error(errno.EAGAIN, 128, c.byref(c.c_ulong(empty)), 1, poll_time, 8)
 assert s.sigpending() == {s.SIGUSR2}
 assert lib.syscall(128, c.byref(bits), 0, poll_time, 8) == s.SIGUSR2
 assert not s.sigpending()
+assert lib.syscall(14, 2, c.byref(c.c_ulong(0)), 0, 8) == 0
+assert mask() == 0
+pending_bytes(0)
+error(errno.EFAULT, 127, 1, 8)
+highest = c.c_ulong(1 << 63)
+assert lib.syscall(14, 2, c.byref(highest), 0, 8) == 0
+os.kill(1, 64)
+pending_bytes(highest.value)
+assert lib.syscall(128, c.byref(highest), 0, poll_time, 8) == 64
+assert lib.syscall(14, 2, c.byref(c.c_ulong(bit)), 0, 8) == 0
 
 # A delivered signal interrupts the temporary suspend mask. Returning
 # from the handler must restore the blocked mask for this thread.

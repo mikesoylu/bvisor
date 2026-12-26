@@ -1,0 +1,69 @@
+namespace bvisor
+
+// A vector call reaches the descriptor dispatcher only when the
+// workload policy already requests it. Keep blocking operations and
+// TCP writes (including SIGPIPE) in the issuing thread.
+priv fn bridge_vector_kind(r: Request, protocol: u32, flags: i32) -> bool {
+    if r.c < 2 || r.c > 64 || (flags & 0x800) == 0 || (flags & O_PATH) != 0 { return false }
+    if r.nr == 19 { return protocol == 6 || protocol == 17 }
+    r.nr == 20 && protocol == 17
+}
+
+// The UDP actor rechecks the carrier and all credentials on every
+// operation. No guest header, address or control crosses this channel.
+priv fn write_bridge_vector(mut d: RouteDomain, fd: i32, r: Request, t: AioTransfer)
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    let (channel, family) = d.datagrams.ip_writer(r, fd, 17, mut d.bridge.descriptions)?
+    let writer = MessageWriter { completion: -1, datagram: channel, family }
+    defer { if writer.failed { d.datagrams.reset() } }
+    let packet = std.bytes.Bytes.zeroed(5)
+    packet.set(0, 77)
+    packet.push_bytes(ip_payload(r, t.buffers, 65535, false)?)
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let code = writer.exchange(packet, [fd])?.to_u64()
+    if code >= 0xfffff001 { fail std.os.Errno { code: (0x100000000 - code).to_i32() } }
+    if code != t.size { fail std.os.Errno { code: 5 } }
+    d.bridge.descriptions.vector_writes = d.bridge.descriptions.vector_writes + 1
+    code
+}
+
+// Called with a temporary file-table pin. The caller has checked that
+// the receiver is alone in its address space. Validate all destinations
+// before consuming bytes. Neither a pin nor a user pointer survives.
+fn bridge_vector(mut d: RouteDomain, fd: i32, protocol: u32, r: Request, request: FileOperation,
+    tasks: Vec<Task>, mut window: InitMemory) -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    if !bridge_vector_kind(r, protocol, Linux.fcntl(fd, 3, 0)?) { return .None }
+    let t = aio_transfer(r, request) ?? { return .None }
+    if t.size == 0 { return .None }
+    if t.write {
+        if d.datagrams.factory < 0 || t.size > 65535 { return .None }
+        return .Some(write_bridge_vector(mut d, fd, r, t)?)
+    }
+    let _ = d.bridge.descriptions.endpoint(fd, protocol, d.bridge.factory)?
+    let pins = SubmissionPins { access: output_access(tasks, r) }
+    defer release_pins(pins)
+    if !sequential_outputs(r, t, mut pins, mut window, tasks[0].notify == r.fd) { return .None }
+    let data = std.bytes.Bytes.zeroed(t.size)
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let n = Linux.recv(fd, mut data.slice_mut(0, t.size), 0x40)?.to_u64()
+    if n > t.size { fail std.os.Errno { code: 5 } }
+    let amount = copy_read(mut pins, r, data.view_range(0, n), position_outputs(t.buffers))?
+    d.bridge.descriptions.vector_reads = d.bridge.descriptions.vector_reads + 1
+    .Some(amount)
+}
+
+test "Docker IP vectors keep blocking operations and stream writes in the caller" {
+    let r = Request { fd: 0, id: 1, tid: 1, nr: 19, a: 3, b: 0, c: 2 }
+    for nr in [0u32, 1, 19, 20, 295, 296] {
+        r.nr = nr
+        for count in [0u64, 1, 2, 64, 65, 0x100000002] {
+            r.c = count
+            let vector = count >= 2 && count <= 64
+            assert bridge_vector_kind(r, 17, 0x800) == (vector && (nr == 19 || nr == 20))
+            assert bridge_vector_kind(r, 6, 0x800) == (vector && nr == 19)
+            assert !bridge_vector_kind(r, 17, 0)
+            assert !bridge_vector_kind(r, 0, 0x800)
+            assert !bridge_vector_kind(r, 17, O_PATH | 0x800)
+        }
+    }
+}

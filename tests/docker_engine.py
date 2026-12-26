@@ -42,6 +42,7 @@ SETUP = linux_vm.INIT + r"""
     fi
     cat >/etc/start-engine <<'ENGINE'
     set -e
+    if [ -f /etc/notify-credentials ]; then export BVISOR_SHIM_PLATFORM=notify; fi
     if [ -e /etc/bridge.ko ]; then
         # Both the host and an independent HTTP origin have TEST-NET
         # addresses. Everything stays inside the diskless, offline VM.
@@ -239,6 +240,16 @@ CHECKS = r"""
     cat /tmp/release
     grep -qxF '6.1.0-bvisor' /tmp/release
     test "$(guest /bin/busybox id -G)" = "0 1 10"
+    if [ -f /etc/notify-credentials ]; then
+        task=$(timeout 45 docker run -d --network=none local/busybox:demo /bin/busybox sleep 120)
+        pid=$(docker inspect --format '{{.State.Pid}}' "$task")
+        test "$(awk '/^TracerPid:/ {print $2}' /proc/"$pid"/status)" = 0
+        timeout 45 docker exec --user 123:456 "$task" /bin/credentials pointer-changes
+        docker rm -f "$task"
+        guest /bin/credentials pointer-changes
+        echo 'Docker checks passed'
+        exit 0
+    fi
     guest /bin/credentials
     timeout 45 docker run --rm --network=none --user 123:456 local/busybox:demo /bin/credentials identity
     guest /bin/credentials notify
@@ -294,6 +305,18 @@ CHECKS = r"""
         done
         timeout 45 docker exec --user 0:0 "$net_task" /bin/network
         timeout 45 docker exec --user 123:456 "$net_task" /bin/network
+        # Both daemon modes use the task bundle as the shim state root.
+        # Require mediated queries, including aliases and accepted TCP.
+        bundle="${XDG_RUNTIME_DIR:-/run}/docker/containerd/daemon/io.containerd.runtime.v2.task/moby/$net_task"
+        runb --root "$bundle/.bvisor/tasks" export-metrics "$net_task" >/tmp/net-metrics
+        awk '
+            /^bvisor_bridge_endpoints_total[{]/ && $NF >= 8 { adopted=1 }
+            /^bvisor_bridge_queries_total[{]/ && $NF >= 72 { queries=1 }
+            /^bvisor_bridge_connects_total[{]/ && $NF >= 4 { connected=1 }
+            /^bvisor_bridge_vector_reads_total[{]/ && $NF >= 1 { reads=1 }
+            /^bvisor_bridge_vector_writes_total[{]/ && $NF >= 1 { writes=1 }
+            END { exit !(adopted && queries && connected && reads && writes) }
+        ' /tmp/net-metrics || { cat /tmp/net-metrics; exit 1; }
         docker rm -f "$net_task"
         echo "Docker IP identity changes passed"
     fi
@@ -630,6 +653,8 @@ def build_image(args, tmp):
     subprocess.run(["cc", "-static", "-O2", "-pthread", "-o", root / "bin/credentials",
                     Path(__file__).with_name("docker_credentials.c")], timeout=30, check=True)
     (root / "etc/storage-driver").write_text(args.storage_driver)
+    if args.notify_credentials:
+        (root / "etc/notify-credentials").touch()
     modules = args.bridge_modules or Path("/lib/modules") / Path(args.kernel).name.removeprefix("vmlinuz-") / "kernel"
     with lzma.open(modules / "fs/overlayfs/overlay.ko.xz") as module:
         (root / "etc/overlay.ko").write_bytes(module.read())
@@ -674,6 +699,8 @@ def main():
     parser.add_argument("--rootless", action="store_true", help="run the daemon and client as UID 1000 with RootlessKit")
     parser.add_argument("--user-systemd", action="store_true", help="run a systemd user manager for rootless Docker")
     parser.add_argument("--storage-driver", choices=("vfs", "overlay2"), default="vfs")
+    parser.add_argument("--notify-credentials", action="store_true",
+                        help="run only the credential suite on the notify backend")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         image = build_image(args, Path(directory))

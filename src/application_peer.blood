@@ -1,9 +1,8 @@
 namespace bvisor
 
-// A sender may repeatedly wake the same sibling. Keep one verified
-// thread route for that sender's lifetime. No descriptor pins or
-// guest pointers are retained. Another process, a reused TID, or a
-// task in another PID namespace never inherits this route.
+// Keep the sender's last sibling and one verified route per active
+// worker. All senders in this thread group see the same PID namespace.
+// No descriptor pins or guest pointers are retained.
 @derive(Copy)
 struct SignalPeer {
     receiver: i32 = 0
@@ -11,18 +10,30 @@ struct SignalPeer {
     visible: u32 = 0
 }
 
+// A valid TID occupies 31 bits. Use the remaining 33 bits for the
+// private group generation. After the last representable generation,
+// remember only the last sibling and never truncate the group.
+priv fn signal_route_key(group: u64, visible: u32) -> u64 {
+    (group << 31) | visible.to_u64()
+}
+
 // Only paired, already checked TGID + TID calls reach this point.
 // Never derive a task's own visible IDs from a different sender's
 // arguments. Lookup in the original PID namespace and the actual
 // group check must have succeeded before a route can be installed.
 fn TaskIdentities.note_peer(mut table: TaskIdentities, tid: i32, tgid: u32, visible: u32, receiver: i32) {
-    if tid == receiver || visible == 0 || receiver <= 0 { return }
+    if tid == receiver || visible == 0 || visible > 0x7fffffff || receiver <= 0 { return }
     let ids = table.members.lookup(tid) ?? { return }
     if tgid != ids.pid || visible == ids.tid || visible == ids.pid { return }
     let sender = table.births.lookup(tid) ?? { return }
     let worker = table.births.lookup(receiver) ?? { return }
     if sender.group != worker.group || !(worker.wait_class is .Worker) { return }
     sender.peer = SignalPeer { receiver, serial: worker.serial, visible }
+    if worker.routed_tid == 0 && worker.group <= 0x1ffffffff {
+        worker.routed_tid = visible
+        table.signal_routes.insert(signal_route_key(worker.group, visible), sender.peer)
+        table.births.insert(receiver, worker)
+    }
     table.births.insert(tid, sender)
 }
 
@@ -32,9 +43,12 @@ fn TaskIdentities.note_peer(mut table: TaskIdentities, tid: i32, tgid: u32, visi
 fn TaskIdentities.same_peer(table: TaskIdentities, tid: i32, visible: u32) -> bool {
     let sender = table.births.lookup(tid) ?? { return false }
     let peer = sender.peer
-    if peer.visible != visible || peer.serial == 0 { return false }
+    if peer.visible != visible || peer.serial == 0 {
+        if sender.group > 0x1ffffffff || visible == 0 || visible > 0x7fffffff { return false }
+        peer = table.signal_routes.lookup(signal_route_key(sender.group, visible)) ?? { return false }
+    }
     let worker = table.births.lookup(peer.receiver) ?? { return false }
-    worker.serial == peer.serial && worker.group == sender.group
+    peer.visible == visible && worker.serial == peer.serial && worker.group == sender.group
 }
 
 test "signal peers stay local to the sending and receiving generations" {
@@ -51,14 +65,45 @@ test "signal peers stay local to the sending and receiving generations" {
     table.note_peer(64, 1, 4, 81)
     assert !table.same_peer(64, 4)
     table.note_peer(64, 1, 4, 67)
-    assert table.same_peer(64, 4) && !table.same_peer(64, 5) && !table.same_peer(68, 4)
+    assert table.same_peer(64, 4) && !table.same_peer(64, 5) && table.same_peer(68, 4)
+    assert !table.same_peer(80, 4) && table.signal_routes.len() == 1
     table.forget(67)
-    assert !table.same_peer(64, 4)
+    assert !table.same_peer(64, 4) && !table.same_peer(68, 4) && table.signal_routes.is_empty()
     table.born(64, 67, .Worker)
     assert !table.same_peer(64, 4)
     table.note_peer(64, 1, 4, 67)
     table.note_peer(64, 1, 5, 68)
-    assert !table.same_peer(64, 4) && table.same_peer(64, 5)
+    assert table.same_peer(64, 4) && table.same_peer(64, 5)
+    assert table.signal_routes.len() == 2
     table.executed(64, fresh_group(), .None)
-    assert !table.same_peer(64, 5)
+    assert !table.same_peer(64, 5) && !table.same_peer(64, 4)
+    for tid in [67i32, 68] { table.forget(tid) }
+    assert table.signal_routes.is_empty()
+}
+
+test "thread route keys separate nested PID views and fall back after the last packed generation" {
+    let table = TaskIdentities {}
+    for index in 0..2 {
+        let leader = 200i32 + index.to_i32() * 10
+        table.new_group(leader, fresh_group())
+        table.born(leader, leader + 1, .Worker)
+        table.born(leader, leader + 2, .Worker)
+        table.members.insert(leader, TaskNumbers { pid: 1, tid: 1 })
+        table.note_peer(leader, 1, 2, leader + 1)
+    }
+    assert table.signal_routes.len() == 2
+    assert table.same_peer(202, 2) && table.same_peer(212, 2)
+    table.forget(201)
+    assert !table.same_peer(202, 2) && table.same_peer(212, 2)
+    assert table.signal_routes.len() == 1
+    table.serial = 0x1ffffffff
+    table.new_group(230, fresh_group())
+    table.born(230, 231, .Worker)
+    table.born(230, 232, .Worker)
+    table.members.insert(230, TaskNumbers { pid: 1, tid: 1 })
+    table.note_peer(230, 1, 2, 231)
+    assert table.same_peer(230, 2) && !table.same_peer(232, 2)
+    assert table.signal_routes.len() == 1
+    table.forget(211)
+    assert table.signal_routes.is_empty()
 }

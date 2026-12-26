@@ -3,30 +3,52 @@ namespace bvisor
 // A ptrace group stop outlives the waitable event. The consuming
 // parent clears field 52 while the task remains in PTRACE_LISTEN.
 // SIGCONT clears it too, before the tracer sees the wakeup.
-priv fn waitable_stop(line: str, owner: i32, signal: u32) -> bool {
-    if owner <= 0 || signal < 19 || signal > 22 { return false }
+priv fn waitable_stop(line: str, owner: i32, signal: u32, users: u64) -> bool {
+    if owner <= 0 || users == 0 || signal < 19 || signal > 22 { return false }
     let from = stat_start(std.bytes.of_str(line))
     if from >= line.len() { return false }
     let fields = line[from..line.len()].trim().split(" ")
-    fields.len() >= 50 && fields[0] == "t" && fields[1] == "$owner" && fields[17] == "1" &&
+    fields.len() >= 50 && fields[0] == "t" && fields[1] == "$owner" && fields[17] == "$users" &&
         fields[35] == "17" && fields[49] == "$signal"
 }
 
-// Only a single-threaded SIGCHLD child at a verified group stop can
-// supply CLD_STOPPED. A seized newborn, a signal delivery stop, an
-// orphan, and waits selecting other events still use Linux's queue.
+// A verified group stop can satisfy a mixed request. Alternate
+// children retain their own wait class unless __WALL overrides it.
+priv fn observing_stop(r: Request) -> bool {
+    observing_child(r, 2) && matches_wait(.Process, r.d)
+}
+
+// The leader has reported this signal. For a threaded child, require
+// matching group-stop reports from every other traced member of the
+// same generation. Limit the scan before checking live membership.
+priv fn stopped_members(table: TaskIdentities, group: u64, signal: u32, users: u64) -> bool {
+    if users == 1 { return true }
+    if users == 0 || users > 64 || table.listening.len() < users || table.listening.len() > 512 { return false }
+    let count = 0u64
+    for tid in table.listening.keys_view() {
+        let task = table.births.lookup(tid) ?? { continue }
+        if task.group != group { continue }
+        if table.listening.lookup(tid) != .Some(signal) { return false }
+        count = count + 1
+    }
+    count == users
+}
+
+// Only a SIGCHLD child at a verified group stop can supply CLD_STOPPED.
+// Newborns, signal delivery stops and orphans still use Linux's queue.
 priv fn observed_stop(table: TaskIdentities, r: Request, child: i32, borrowed: i32) -> Option<WaitEvent> needs { Linux } {
-    if r.nr != 247 || r.e != 0 || (r.d & 0xfffffffe) != 0x01000002 { return .None }
+    if !observing_stop(r) { return .None }
     let signal = table.listening.lookup(child) ?? { return .None }
     if signal < 19 || signal > 22 { return .None }
     let tid = r.tid.to_i32()
     let task = table.births.lookup(child) ?? { return .None }
     if !(task.wait_class is .Process) || task.group != task.serial { return .None }
     let group = table.groups.lookup(task.group) ?? { return .None }
-    if group.users != 1 { return .None }
+    if !stopped_members(table, task.group, signal, group.users) { return .None }
     let creator = table.births.lookup(task.creator_tid) ?? { return .None }
     let caller = table.births.lookup(tid) ?? { return .None }
     if creator.serial != task.creator || creator.group != caller.group { return .None }
+    if wait_needs_creator(r) && creator.serial != caller.serial { return .None }
     let parent = request_group(r)
     let owner = table.births.lookup(parent) ?? { return .None }
     if owner.group != caller.group || owner.serial != owner.group { return .None }
@@ -34,31 +56,33 @@ priv fn observed_stop(table: TaskIdentities, r: Request, child: i32, borrowed: i
     if (descriptor_info(status, "PPid:") ?? "") != "$parent" ||
         (descriptor_info(status, "Tgid:") ?? "") != "$child" ||
         (descriptor_info(status, "TracerPid:") ?? "") != "${Linux.pid()}" ||
-        (descriptor_info(status, "Threads:") ?? "") != "1" { return .None }
+        (descriptor_info(status, "Threads:") ?? "") != "${group.users}" { return .None }
     let uid = credential_ids(status, "Uid:") ?? { return .None }
     let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0) ?? { return .None }
     defer close(ns)
     let pid = Linux.ioctl_arg(ns, 0x8004b708, child) ?? 0
     if pid <= 0 || pid > 0x7fffffff { return .None }
-    if borrowed >= 0 {
-        if (r.a & 0xffffffff) != 3 || (host_pidfd(borrowed) ?? 0) != child { return .None }
-    } else if (r.a & 0xffffffff) != 1 || (r.b & 0xffffffff) != pid.to_u64() { return .None }
+    let selector = r.a & 0xffffffff
+    if selector == 3 {
+        if borrowed < 0 || (host_pidfd(borrowed) ?? 0) != child { return .None }
+    } else if selector == 1 && (r.b & 0xffffffff) != pid.to_u64() { return .None }
     // The last lookup tests both the actual state and the unconsumed
     // signal. No successful peek alters the next waiter's result.
-    if !waitable_stop(proc_numeric("/proc/$child/stat"), parent, signal) { return .None }
+    if !waitable_stop(proc_numeric("/proc/$child/stat"), parent, signal, group.users) { return .None }
     .Some(WaitEvent { pid: pid.to_u32(), uid: uid[0], status: signal, code: 5 })
 }
 
 test "a group stop alone cannot establish a pending parent wait" {
     let line = "31 (x) t ) t 9 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 19\n"
-    assert waitable_stop(line, 9, 19)
-    assert !waitable_stop(line, 9, 20) && !waitable_stop(line, 8, 19)
-    assert !waitable_stop(line.replace("19\n", "0\n"), 9, 19)
-    assert !waitable_stop(line.replace("19\n", "0\n"), 9, 0)
-    assert !waitable_stop(line.replace("t 9", "S 9"), 9, 19)
-    assert !waitable_stop(line.replace(" 1 ", " 2 "), 9, 19)
-    assert !waitable_stop(line.replace(" 17 ", " 10 "), 9, 19)
-    assert !waitable_stop("31 (x) t 9", 9, 19)
+    assert waitable_stop(line, 9, 19, 1)
+    assert !waitable_stop(line, 9, 20, 1) && !waitable_stop(line, 8, 19, 1)
+    assert !waitable_stop(line.replace("19\n", "0\n"), 9, 19, 1)
+    assert !waitable_stop(line.replace("19\n", "0\n"), 9, 0, 1)
+    assert !waitable_stop(line.replace("t 9", "S 9"), 9, 19, 1)
+    assert !waitable_stop(line.replace(" 1 ", " 2 "), 9, 19, 1)
+    assert !waitable_stop(line.replace(" 17 ", " 10 "), 9, 19, 1)
+    assert !waitable_stop("31 (x) t 9", 9, 19, 1)
+    assert waitable_stop(line.replace(" 1 ", " 2 "), 9, 19, 2)
 }
 
 test "a stop belongs to one traced lifetime" {
@@ -74,4 +98,31 @@ test "a stop belongs to one traced lifetime" {
     table.listening.insert(91, 21)
     table.new_group(91, fresh_group())
     assert !table.listening.contains(91)
+}
+
+
+test "a stopped group needs a matching report from each current worker" {
+    let table = TaskIdentities {}
+    table.new_group(1, fresh_group())
+    table.born(1, 2, .Process)
+    let leader = table.births.lookup(2) ?? { assert false; return }
+    table.born(2, 3, .Worker)
+    table.born(2, 4, .Worker)
+    table.born(1, 5, .Process)
+    table.listening.insert(2, 19)
+    table.listening.insert(5, 19)
+    table.listening.insert(3, 19)
+    assert !stopped_members(table, leader.group, 19, 3)
+    table.listening.insert(4, 0)
+    assert !stopped_members(table, leader.group, 19, 3)
+    table.listening.insert(4, 20)
+    assert !stopped_members(table, leader.group, 19, 3)
+    table.listening.insert(4, 19)
+    assert stopped_members(table, leader.group, 19, 3)
+    assert !stopped_members(table, leader.group, 19, 65)
+    table.forget(3)
+    table.born(1, 3, .Process)
+    table.listening.insert(3, 19)
+    assert !stopped_members(table, leader.group, 19, 3)
+    assert stopped_members(table, leader.group, 19, 2)
 }

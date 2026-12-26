@@ -28,6 +28,7 @@ struct BridgeConnect {
 }
 
 struct DockerAddresses {
+    descriptions: BridgeDescriptions = BridgeDescriptions {}
     pending: Vec<BridgeConnect> = []
     idle: Option<BridgePort> = .None
     generation: u64 = 0
@@ -137,24 +138,34 @@ priv fn bridge_address(nr: u32, family: u32, raw: [u8]) -> std.bytes.Bytes fails
     endpoint_destination(family, raw)?
 }
 
-fn DockerAddresses.handle(mut d: DockerAddresses, r: Request, mut log: ShutdownLog)
+fn DockerAddresses.handle(mut d: DockerAddresses, r: Request, tasks: Vec<Task>, mut log: ShutdownLog)
     -> bool needs { Linux } {
     if d.factory < 0 { return false }
     if r.nr != 42 && r.nr != 48 && r.nr != 49 && r.nr != 50 &&
-        !udp_option_call(r) && !stream_option_call(r) { return false }
-    try { d.dispatch(r, mut log)? } catch {
+        !udp_option_call(r) && !stream_option_call(r) && !immutable_ip_query(r) { return false }
+    try { d.dispatch(r, output_access(tasks, r), mut log)? } catch {
         std.os.Errno { code } => { r.respond(0, code.to_u32()); true },
     }
 }
 
-priv fn DockerAddresses.dispatch(mut d: DockerAddresses, r: Request, mut log: ShutdownLog)
+priv fn DockerAddresses.dispatch(mut d: DockerAddresses, r: Request, access: InlineAccess, mut log: ShutdownLog)
     -> bool needs { Linux } fails { std.os.Errno } {
-    let fd = r.held_file() ?? { return false }
-    let tcp = (socket_scalar(fd, 38) ?? 0) == 6
+    let fd = access.hold(r) ?? { return false }
+    let protocol = socket_scalar(fd, 38) ?? 0
+    let tcp = protocol == 6
     defer { if tcp { release_tcp(d.completions, fd) } else { close(fd) } }
-    let family = bridge_ip(fd) ?? { return false }
-    if family == 0 || !d.credentials(r)? { return false }
-    if network_cookie(fd)? != network_cookie(d.factory)? { fail std.os.Errno { code: 13 } }
+    if !tcp && protocol != 17 { return false }
+    let endpoint = d.descriptions.endpoint(fd, protocol, d.factory)?
+    if immutable_ip_query(r) {
+        endpoint.query(r, access)?
+        d.descriptions.queries = d.descriptions.queries + 1
+        r.respond(0, 0)
+        return true
+    }
+    // Never derive the current caller's authorization from the task
+    // that created the socket. Revalidate the actor on every operation.
+    if !d.credentials(r)? { return false }
+    let family = endpoint.family
     let data = std.bytes.Bytes.new()
     data.push_u32_le(r.nr)
     let limit = 0u64
@@ -168,6 +179,7 @@ priv fn DockerAddresses.dispatch(mut d: DockerAddresses, r: Request, mut log: Sh
     if !r.valid() { fail std.os.Errno { code: 2 } }
     if tcp && r.nr == 42 {
         d.connect(r, fd, data)?
+        d.descriptions.connects = d.descriptions.connects + 1
         return true
     }
     errdefer d.reset()
@@ -179,7 +191,7 @@ priv fn DockerAddresses.dispatch(mut d: DockerAddresses, r: Request, mut log: Sh
     }
     if !r.valid() { fail std.os.Errno { code: 2 } }
     transfer_binary_rights(d.channel, data, [fd], 0x4040)?
-    let code = bridge_result(d.channel, r, limit)?
+    let code = bridge_result(d.channel, r, limit, access)?
     // UDP can change shutdown state even if the socket has no peer.
     if record && (code == 0 || code == 107) { log.record(inode) }
     r.respond(0, code)
@@ -189,10 +201,10 @@ priv fn DockerAddresses.dispatch(mut d: DockerAddresses, r: Request, mut log: Sh
 // A sender is bound to this caller's current identity and profile.
 // Regenerate it before the next use if either changes. Only the
 // capability-free child receives the socket and sanitized packet.
-fn DockerAddresses.datagram_writer(mut d: DockerAddresses, r: Request, fd: i32)
+fn DockerAddresses.ip_writer(mut d: DockerAddresses, r: Request, fd: i32, protocol: u32, mut table: BridgeDescriptions)
     -> (i32, u32) needs { Linux } fails { std.os.Errno } {
     if !d.credentials(r)? { fail std.os.Errno { code: 13 } }
-    let family = bridge_datagram(fd, network_cookie(d.factory)?)?
+    let family = table.endpoint(fd, protocol, d.factory)?.family
     if d.channel < 0 {
         errdefer d.reset()
         let port = d.spawn(.DockerDatagram)?
@@ -413,10 +425,11 @@ fn DockerAddresses.finish(mut d: DockerAddresses, fds: Vec<u64>, start: u64) nee
 
 // A Docker bridge owns the interface and publishes service ports on
 // Linux sockets created by the workload. Use the same Blood receive
-// queue for selected connected UDP requests and named receives.
-// A non-UDP recv() remains a native call in the task's own context.
+// queue for packet requests, explicit truncation and error queues.
+// Ordinary connected byte-stream reads retain the native fast path.
 fn bridge_receive(mut d: RouteDomain, r: Request, tasks: Vec<Task>) needs { Linux, std.sys.Clock } {
-    let fd = output_access(tasks, r).hold(r) ?? { r.direct(); return }
+    let access = output_access(tasks, r)
+    let fd = access.hold(r) ?? { r.direct(); return }
     let protocol = socket_scalar(fd, 38) ?? 0
     let retained = false
     defer {
@@ -425,14 +438,13 @@ fn bridge_receive(mut d: RouteDomain, r: Request, tasks: Vec<Task>) needs { Linu
             else { close(fd) }
         }
     }
-    if protocol != 17 { r.direct(); return }
+    let stream = protocol == 6 && (r.d & 0x2020) != 0 && (r.d & 0xffffde9c) == 0
+    if protocol != 17 && !stream { r.direct(); return }
     try {
-        let family = bridge_ip(fd)?
-        if family == 0 || network_cookie(fd)? != network_cookie(d.bridge.factory)? {
-            fail std.os.Errno { code: 13 }
-        }
-        let ep = EndpointRead { family, kind: 2, protocol, closer: -1 }
-        retained = queue_endpoint_read(mut d, ep, fd, r, 0)?
+        let endpoint = d.bridge.descriptions.endpoint(fd, protocol, d.bridge.factory)?
+        let ep = EndpointRead { family: endpoint.family, kind: endpoint.kind(), protocol,
+            closer: if stream { d.bridge.completions } else { -1 } }
+        retained = queue_endpoint_read(mut d, ep, fd, r, 0, access)?
     } catch {
         std.os.Errno { code } => r.respond(0, code.to_u32()),
     }
@@ -444,7 +456,7 @@ test "Docker UDP packet length and error queue requests stay mediated" {
     data.put_u32_le(4, 0xc000003e)
     for docker in [false, true] {
         for limited in [false, true] {
-            let config = FilterConfig { docker, virtual_udp: true, virtual_tcp: true, landlock: limited }
+            let config = FilterConfig { docker, virtual_udp: true, landlock: limited }
             let filter = workload_filter(config)
             for fd in [3u32, FUSE_FIRST, FUSE_END] {
                 data.put_u32_le(16, fd)

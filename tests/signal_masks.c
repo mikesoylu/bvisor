@@ -87,6 +87,16 @@ static void stop_continue(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "pending") == 0) {
+        uint64_t pending = UINT64_MAX;
+        replace(0);
+        CHECK(syscall(SYS_rt_sigpending, &pending, 8) == 0 && !pending);
+        replace(BIT(SIGUSR2));
+        send_self(SIGUSR2);
+        CHECK(syscall(SYS_rt_sigpending, &pending, 1) == 0 && !pending);
+        CHECK(syscall(SYS_rt_sigpending, &pending, 8) == 0 && pending == BIT(SIGUSR2));
+        return 0;
+    }
     struct sigaction action = {.sa_sigaction = handler, .sa_flags = SA_SIGINFO};
     CHECK(sigemptyset(&action.sa_mask) == 0);
     CHECK(sigaddset(&action.sa_mask, SIGALRM) == 0);

@@ -89,6 +89,59 @@ print(json.dumps(samples))
 '''
 
 
+FILE_IO = r'''
+import json, os, time
+
+samples = {}
+n = 1024
+file = os.open("/tmp/data", os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+alias = os.dup2(file, 520)
+assert os.write(file, b"x" * (4096 * n)) == 4096 * n
+
+def measure(name, operation, size, sequential):
+    # Seek outside the timed interval, then check the shared position.
+    os.lseek(file, 0, os.SEEK_SET)
+    for _ in range(16):
+        operation()
+    os.lseek(file, 0, os.SEEK_SET)
+    start = time.perf_counter_ns()
+    for _ in range(n):
+        operation()
+    samples[name] = (time.perf_counter_ns() - start) / (1000 * n)
+    assert os.lseek(alias, 0, os.SEEK_CUR) == (size * n if sequential else 0)
+
+for size in (128, 4096):
+    data = b"x" * size
+    parts = [bytearray(size // 2), bytearray(size // 2)]
+    wide = [bytearray(size // 32) for _ in range(32)]
+    for label, fd in (("low", file), ("high", alias)):
+        def read():
+            assert os.read(fd, size) == data
+
+        def write():
+            assert os.write(fd, data) == size
+
+        def positioned():
+            assert os.pread(fd, size, 0) == data
+
+        def vector():
+            assert os.readv(fd, parts) == size
+
+        def scatter():
+            assert os.readv(fd, wide) == size
+
+        def gather():
+            assert os.writev(fd, wide) == size
+
+        for op in (read, write, positioned, vector, scatter, gather):
+            measure(f"{label}_{op.__name__}_{size}", op, size, op != positioned)
+        assert b"".join(parts) == b"".join(wide) == data
+os.close(alias)
+os.close(file)
+print(json.dumps(samples))
+'''
+
+
 MAPPINGS = r'''
 import ctypes as c, json, time
 
@@ -344,6 +397,7 @@ def main():
     parser.add_argument("--runs", type=int, default=9)
     parser.add_argument("--erofs", action="store_true", help="use a read-only EROFS root and the same stdlib bind")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--file-io", action="store_true", help="time reads and writes via two aliases of the same tmpfs file")
     modes.add_argument("--mappings", action="store_true", help="time mapping reuse, replacement, remapping and protection")
     modes.add_argument("--multishot", action="store_true", help="time io_uring READ_MULTISHOT from a prefilled pipe")
     modes.add_argument("--tcp", action="store_true", help="time io_uring TCP RECV and two-vector RECVMSG")
@@ -375,6 +429,9 @@ def main():
         bundle, config = fixture(work)
         scanning = args.scan or args.list_only
         config["process"]["args"][-1] = f"names_only = {args.list_only}\n" + SCAN if scanning else GUEST
+        if args.file_io:
+            config["process"]["rlimits"] = [{"type": "RLIMIT_NOFILE", "soft": 1024, "hard": 1024}]
+            config["process"]["args"][-1] = FILE_IO
         if args.proc:
             config["process"]["args"][-1] = PROC
         if args.uname:

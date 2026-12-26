@@ -103,6 +103,14 @@ priv fn snapshot_message(d: GuestFuse, r: Request, writer: MessageWriter, mut fd
         packet.push_bytes(ip_payload(r, io.buffers, 65535, false)?)
         return packet
     }
+    if writer.stream >= 0 && packet.len() == 5 && io.control_size == 0 {
+        // Reuse the actor's existing per-call bound. A larger message
+        // still fits the original bounded completion protocol.
+        let data = ip_payload(r, io.buffers, MESSAGE_PAYLOAD, false)?
+        if data.len() <= 65535 { packet.set(0, BRIDGE_STREAM) }
+        packet.push_bytes(data)
+        return packet
+    }
     let left = MESSAGE_PAYLOAD
     for part in io.buffers {
         if part.size > left { fail std.os.Errno { code: 90 } }
@@ -118,14 +126,26 @@ struct MessageWriter {
     completion: i32
     family: u32
     datagram: i32 = -1
+    stream: i32 = -1
+    partial: bool = false
     failed: bool = false
 }
 
-// The Docker sender sees one UDP pin and no control bytes. Keep
+// The Docker sender sees one IP pin and no control bytes. Keep
 // auxiliary operations on the separate bounded completion path.
 // Poison a failed channel, never a well-formed application error.
-priv fn MessageWriter.exchange(mut w: MessageWriter, packet: std.bytes.Bytes, fds: Vec<i32>)
+fn MessageWriter.exchange(mut w: MessageWriter, packet: std.bytes.Bytes, fds: Vec<i32>)
     -> u32 needs { Linux } fails { std.os.Errno } {
+    if packet.byte(0) == BRIDGE_STREAM {
+        if w.stream < 0 || fds.len() != 1 || packet.len() > 5 + 65535 ||
+            std.bytes.load_u32_le(packet, 1) != 0 { fail std.os.Errno { code: 22 } }
+        errdefer { w.failed = true }
+        let sent = exchange_message(w.stream, packet, fds)?
+        if sent < 0xfffff001 {
+            if sent.to_u64() > packet.len() - 5 { fail std.os.Errno { code: 5 } }
+        }
+        return sent
+    }
     if w.datagram < 0 || packet.byte(2) != 0 || packet.byte(3) != 0 || packet.byte(4) != 0 {
         return exchange_message(w.completion, packet, fds)?
     }
@@ -143,7 +163,11 @@ priv fn send_snapshot(d: GuestFuse, mut writer: MessageWriter, fd: i32, r: Reque
     if !r.valid() { fail std.os.Errno { code: 2 } }
     let code = writer.exchange(packet, fds)?.to_u64()
     if code >= 0xfffff001 { fail std.os.Errno { code: (0x100000000 - code).to_i32() } }
-    if code > MESSAGE_PAYLOAD { fail std.os.Errno { code: 5 } }
+    // Linux stops a batch after a short stream write. Use the
+    // captured address and control lengths for either worker.
+    let header = 5 + packet.byte(1).to_u64() + packet.byte(3).to_u64()
+    if header > packet.len() || code > packet.len() - header { fail std.os.Errno { code: 5 } }
+    writer.partial = code < packet.len() - header
     code
 }
 
@@ -171,6 +195,7 @@ fn send_messages(d: GuestFuse, mut writer: MessageWriter, fd: i32, cookie: u64, 
             let entry = mmsg_entry(r, i)?
             let n = send_snapshot(d, mut writer, fd, entry)?
             route_length(mut pins, entry, n)?
+            if writer.partial { return i + 1 }
         } catch {
             std.os.Errno { code } => {
                 if i == 0 { fail std.os.Errno { code } }

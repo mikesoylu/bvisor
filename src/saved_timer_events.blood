@@ -50,55 +50,89 @@ fn occupied_signals(events: Vec<PendingSignal>) -> u64 fails { Error } {
     mask
 }
 
-// Preserve queue order by requiring an unambiguous signal number for
-// each replayed expiry. Two realtime events on the same number could
-// otherwise arrive in the wrong order when timers are recreated by ID.
-priv fn expiry_count(timers: Vec<PosixTimer>, occupied: u64) -> u64 fails { Error } {
-    let seen = occupied
+// Private queues belong to distinct threads. The shared queue uses
+// key zero, which cannot identify a thread. Recreating timers by ID
+// cannot preserve order between two events with the same number in
+// one queue, but cannot reorder events in two different queues.
+priv fn expiry_count(timers: Vec<PosixTimer>, leader: i32, events: Vec<PendingSignal>, workers: Vec<SavedWorker>)
+    -> u64 fails { Error } {
+    if timers.is_empty() { return 0 }
+    let occupied = Map.new<i32, u64>()
+    for e in events {
+        let target = if e.local { leader } else { 0i32 }
+        let prior = occupied.lookup(target) ?? 0
+        occupied.insert(target, prior | pending_bit(e.number)?)
+    }
+    for w in workers {
+        if w.group != leader || w.pending.is_empty() { continue }
+        let prior = occupied.lookup(w.tid) ?? 0
+        occupied.insert(w.tid, prior | occupied_signals(w.pending)?)
+    }
     let count = 0u64
     for t in timers {
         if !t.pending { continue }
+        let target = if t.notify == 4 { t.target } else { 0i32 }
         let bit = pending_bit(t.signal)?
-        ensure((seen & bit) == 0, "ambiguous pending timer signal")?
-        seen = seen | bit
+        let prior = occupied.lookup(target) ?? 0
+        ensure((prior & bit) == 0, "ambiguous pending timer signal")?
+        occupied.insert(target, prior | bit)
         count = count + 1
     }
     count
 }
 
 fn timer_events(task: TaskImage) -> u64 fails { Error } {
-    let mask = occupied_signals(task.pending)?
-    for w in task.workers { if w.group == 1 { mask = mask | occupied_signals(w.pending)? } }
-    let count = expiry_count(task.posix, mask)?
+    let count = expiry_count(task.posix, 1, task.pending, task.workers)?
     for f in task.forks {
-        mask = occupied_signals(f.process.pending)?
-        for w in task.workers { if w.group == f.process.tid { mask = mask | occupied_signals(w.pending)? } }
-        count = count + expiry_count(f.posix, mask)?
+        count = count + expiry_count(f.posix, f.process.tid, f.process.pending, task.workers)?
     }
     count
+}
+
+// Ordinary queued records were verified before timers were armed.
+// Check again at this stopped boundary. A timer signal must not hide,
+// replace or reorder a previously restored ordinary record.
+priv fn ordinary_queue_matches(actual: Vec<PendingSignal>, saved: Vec<PendingSignal>) -> bool {
+    let index = 0u64
+    for e in actual {
+        if e.timer.is_some() { continue }
+        if index >= saved.len() { return false }
+        let original = saved[index]
+        if original.timer.is_some() || original.local != e.local || original.number != e.number ||
+            original.uid != e.uid || original.value != e.value { return false }
+        index = index + 1
+    }
+    index == saved.len()
+}
+
+priv fn expiry_for(t: PosixTimer, group: i32, tid: i32) -> bool {
+    t.pending && (if t.notify == 0 { group == tid } else { t.target == tid })
 }
 
 // Arm the original one-shot for one nanosecond in the guest. Wait for
 // the kernel to enqueue the event while all restored tasks are stopped.
 // A stale ID, payload mismatch or dropped signal aborts restoration.
-priv fn verify_expirations(timers: Vec<PosixTimer>, host: i32, group: i32, tid: i32) needs { Linux }
-    fails { Error, std.os.Errno } {
+priv fn verify_expirations(timers: Vec<PosixTimer>, saved: Vec<PendingSignal>, host: i32, group: i32, tid: i32)
+    needs { Linux } fails { Error, std.os.Errno } {
     let expected = 0u64
     for t in timers {
-        if t.pending && (if t.notify == 0 { group == tid } else { t.target == tid }) {
-            expected = expected + 1
-        }
+        if expiry_for(t, group, tid) { expected = expected + 1 }
     }
     if expected == 0 { return }
     ensure(internal_pid(host) == tid, "unexpected restored timer target")?
     let delay = [0u64]
     for _ in 0..32 {
         let events = capture_pending(host, group, group == tid, proc_numeric("/proc/$host/status"))?
+        ensure(ordinary_queue_matches(events, saved), "ordinary signal queue changed during timer replay")?
         let found = 0u64
         for t in timers {
-            if !t.pending { continue }
+            if !expiry_for(t, group, tid) { continue }
+            let seen = false
             for e in events {
-                if matches_expiry(t, e, tid) { found = found + 1; break }
+                if e.number != t.signal || e.local != (t.notify == 4) { continue }
+                ensure(!seen && matches_expiry(t, e, tid), "unexpected timer signal in restored queue")?
+                seen = true
+                found = found + 1
             }
         }
         if found == expected { return }
@@ -111,23 +145,23 @@ fn verify_timer_events(task: TaskImage, leader: i32, children: Vec<i32>) needs {
     fails { std.os.Errno, Error } {
     if timer_events(task)? == 0 { return }
     ensure(children.len() == task.workers.len() + task.forks.len(), "missing timer owner")?
-    verify_expirations(task.posix, leader, 1, 1)?
+    verify_expirations(task.posix, task.pending, leader, 1, 1)?
     for i in 0..task.workers.len() {
         let w = task.workers[i]
-        if w.group == 1 { verify_expirations(task.posix, children[i], 1, w.tid)? }
+        if w.group == 1 { verify_expirations(task.posix, w.pending, children[i], 1, w.tid)? }
         else {
             for f in task.forks {
-                if f.process.tid == w.group { verify_expirations(f.posix, children[i], w.group, w.tid)?; break }
+                if f.process.tid == w.group { verify_expirations(f.posix, w.pending, children[i], w.group, w.tid)?; break }
             }
         }
     }
     for i in 0..task.forks.len() {
         let f = task.forks[i]
-        verify_expirations(f.posix, children[task.workers.len() + i], f.process.tid, f.process.tid)?
+        verify_expirations(f.posix, f.process.pending, children[task.workers.len() + i], f.process.tid, f.process.tid)?
     }
 }
 
-test "timer signals require a matching expired timer and unique signal number" {
+test "timer signals require a matching expiry and an unambiguous number in each queue" {
     let task = TaskImage { cwd: "/", umask: 0, blocked: action_bit(34) }
     let timer = PosixTimer { id: 3, clock: 1, signal: 34, payload: 42, notify: 4, target: 1 }
     let e = PendingSignal { number: 34, local: true, uid: 0, timer: .Some(3), value: .Some(42) }
@@ -145,7 +179,33 @@ test "timer signals require a matching expired timer and unique signal number" {
     assert timer_events(task)? == 1 && validate_pending(task, 0)? == 1
     assert posix_count(task)? == 1
     task.pending.push(PendingSignal { number: 34, local: false, uid: 0 })
+    assert validate_pending(task, 0)? == 2
+    task.pending[0].local = true
+    assert (try validate_pending(task, 0)).is_err()
+    task.pending.clear()
+    task.posix.push(PosixTimer { id: 4, clock: 1, signal: 34, payload: 43, notify: 0, target: 0, pending: true })
+    assert validate_pending(task, 0)? == 2
+    task.posix[1].notify = 4
+    task.posix[1].target = 1
     assert (try validate_pending(task, 0)).is_err()
     task.blocked = 0
     assert (try posix_count(task)).is_err()
+}
+
+test "checking timers preserves local and shared ordinary queue records in order" {
+    let a = PendingSignal { number: 34, local: true, uid: 1, value: .Some(12) }
+    let b = PendingSignal { number: 34, local: true, uid: 1, value: .Some(14) }
+    let c = PendingSignal { number: 10, local: false, uid: 1 }
+    let t = PendingSignal { number: 34, local: false, uid: 0, timer: .Some(3), value: .Some(42) }
+    let saved: Vec<PendingSignal> = [a, b, c]
+    assert ordinary_queue_matches([a, b, c, t], saved)
+    assert !ordinary_queue_matches([b, a, c, t], saved)
+    assert !ordinary_queue_matches([a, b, t], saved)
+    assert !ordinary_queue_matches([a, b, c, c], saved)
+    let other = c
+    other.local = true
+    assert !ordinary_queue_matches([a, b, other, t], saved)
+    other.local = false
+    other.uid = 2
+    assert !ordinary_queue_matches([a, b, other, t], saved)
 }

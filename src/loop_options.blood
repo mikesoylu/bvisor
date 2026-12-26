@@ -11,6 +11,17 @@ fn stream_option_call(r: Request) -> bool {
     }
 }
 
+// Selectors that cannot be resumed on native sandbox sockets. The
+// stream dispatcher only uses the local option table for these.
+fn private_stream_option(r: Request) -> bool {
+    if (r.nr != 54 && r.nr != 55) || (r.b & 0xffffffff) != 6 { return false }
+    match r.c & 0xffffffff {
+        8 | 9 | 10 => true,
+        13 => r.nr == 54,
+        _ => false,
+    }
+}
+
 // A local peer acknowledges FIN when the private queue closes for
 // writing. A local read shutdown alone never sends or receives a FIN.
 fn LoopStream.state(s: LoopStream, received: bool) -> u8 {
@@ -28,7 +39,7 @@ fn LoopStream.option(s: LoopStream, key: u32) -> u32 {
     }
 }
 
-priv fn LoopStream.get_tcp(s: LoopStream, r: Request, level: u32, key: u32)
+priv fn LoopStream.get_tcp(s: LoopStream, r: Request, level: u32, key: u32, access: InlineAccess)
     needs { Linux } fails { std.os.Errno } {
     let size = std.bytes.load_u32_le(r.input(r.e, 4)?, 0).to_u64()
     if size > 0x7fffffff { fail std.os.Errno { code: 22 } }
@@ -50,7 +61,7 @@ priv fn LoopStream.get_tcp(s: LoopStream, r: Request, level: u32, key: u32)
     } else if key == 11 {
         out = s.info(s.state(s.peer_fin))
     } else { out.push_u32_le(s.option(key)) }
-    udp_value(r, size, out)?
+    udp_value(r, size, out, access)?
 }
 
 fn deferred_seconds(value: u32) -> u32 {
@@ -78,13 +89,13 @@ priv fn tcp_scalar(key: u32, value: u32, active: bool) -> u32 fails { std.os.Err
     }
 }
 
-fn LoopStream.control(mut s: LoopStream, fd: i32, r: Request) needs { Linux } fails { std.os.Errno } {
+fn LoopStream.control(mut s: LoopStream, fd: i32, r: Request, access: InlineAccess) needs { Linux } fails { std.os.Errno } {
     let level = (r.b & 0xffffffff).to_u32()
     let key = (r.c & 0xffffffff).to_u32()
     // Like runsc, a stream retains the SO_TIMESTAMP toggle without
     // emitting a datagram record or inheriting it on accept.
     if receive_option(r) && key != 29 { fail std.os.Errno { code: 92 } }
-    if level == 1 && r.nr == 55 && (key == 7 || key == 8) { s.get_tcp(r, level, key)?; return }
+    if level == 1 && r.nr == 55 && (key == 7 || key == 8) { s.get_tcp(r, level, key, access)?; return }
     if level == 1 && key == 42 {
         if r.nr == 54 && !s.ip.connected { fail std.os.Errno { code: 107 } }
         if r.nr == 55 {
@@ -92,7 +103,7 @@ fn LoopStream.control(mut s: LoopStream, fd: i32, r: Request) needs { Linux } fa
             if size > 0x7fffffff { fail std.os.Errno { code: 22 } }
             let value = std.bytes.Bytes.new()
             value.push_u32_le(socket_scalar(fd, 42)?)
-            udp_value(r, size, value)?
+            udp_value(r, size, value, access)?
         } else {
             if (r.e & 0xffffffff) < 4 { fail std.os.Errno { code: 22 } }
             let value = r.input(r.d, 4)?
@@ -110,7 +121,7 @@ fn LoopStream.control(mut s: LoopStream, fd: i32, r: Request) needs { Linux } fa
         }
         let length = if level == 1 && r.nr == 54 { queue_option_size(key) } else { 0u64 }
         if length == 0 {
-            udp_option(mut s.ip, fd, r)?
+            udp_option(mut s.ip, fd, r, access)?
             // TCP owns the ECN bits of the IP traffic class.
             if r.nr == 54 && ((level == 0 && key == 1) || (level == 41 && key == 67)) {
                 let traffic = s.ip.setting(level, key) & 252
@@ -140,7 +151,7 @@ fn LoopStream.control(mut s: LoopStream, fd: i32, r: Request) needs { Linux } fa
         }
         return
     }
-    if r.nr == 55 { s.get_tcp(r, level, key)?; return }
+    if r.nr == 55 { s.get_tcp(r, level, key, access)?; return }
     let size = r.e & 0xffffffff
     if size == 0 || size > 0x7fffffff { fail std.os.Errno { code: 22 } }
     let result = 0u32
@@ -162,6 +173,27 @@ fn LoopStream.control(mut s: LoopStream, fd: i32, r: Request) needs { Linux } fa
         return
     }
     s.ip.options.insert((level.to_u64() << 32) | key.to_u64(), result)
+}
+
+test "private stream options only notify on a complete socket relay" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(24, 6)
+    for config in [FilterConfig {}, FilterConfig { sandbox: true, virtual_udp: true },
+        FilterConfig { docker: true, virtual_udp: true, virtual_tcp: true },
+        FilterConfig { sandbox: true, virtual_udp: true, virtual_tcp: true, socket_only: true }] {
+        let program = workload_filter(config)
+        for nr in [54u32, 55] {
+            data.put_u32_le(0, nr)
+            for key in [8u32, 9, 10, 13] {
+                let r = Request { fd: 0, id: 1, tid: 1, nr, a: 0, b: 6, c: key.to_u64() }
+                data.put_u32_le(32, key)
+                if key == 13 && nr == 55 { assert !private_stream_option(r); continue }
+                assert private_stream_option(r) && !stream_option_call(r) && !native_resume(r)
+                assert evaluate(program, data)? == (if config.socket_only { NOTIFY } else { EPERM })
+            }
+        }
+    }
 }
 
 test "virtual stream timeouts and buffer limits share the Linux ABI" {

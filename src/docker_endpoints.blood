@@ -1,0 +1,121 @@
+namespace bvisor
+
+// Docker attributes a carrier socket to the cgroup that created it.
+// The only operation needed to allocate it is the admitted socket(2)
+// in that task. Resolve the description lazily from the first pin, so
+// accepts, inherited descriptors and cross-thread aliases work too.
+const BRIDGE_DESCRIPTIONS: u64 = 256
+
+@derive(Copy)
+struct BridgeEndpoint {
+    family: u32
+    protocol: u32
+}
+
+fn BridgeEndpoint.kind(ep: BridgeEndpoint) -> u32 { if ep.protocol == 6 { 1 } else { 2 } }
+
+struct BridgeDescriptions {
+    net: u64 = 0
+    endpoints: Map<u64, BridgeEndpoint> = Map.new<u64, BridgeEndpoint>()
+    order: Vec<u64> = []
+    next: u64 = 0
+    adopted: u64 = 0
+    queries: u64 = 0
+    connects: u64 = 0
+    vector_reads: u64 = 0
+    vector_writes: u64 = 0
+}
+
+// The cookie identifies the open socket across dup and fork. Keep no
+// descriptor pin, user pointer, credential or mutable option after
+// servicing a call. Eviction simply requires another full validation.
+priv fn BridgeDescriptions.attach(mut table: BridgeDescriptions, cookie: u64, entry: BridgeEndpoint) {
+    if table.order.len() == BRIDGE_DESCRIPTIONS {
+        let prior = table.order[table.next]
+        let _ = table.endpoints.remove(prior)
+        table.order[table.next] = cookie
+        table.next = (table.next + 1) % BRIDGE_DESCRIPTIONS
+    } else { table.order.push(cookie) }
+    table.endpoints.insert(cookie, entry)
+    table.adopted = table.adopted + 1
+}
+
+// The host never accepts IPV6_ADDRFORM on this path. Consequently
+// domain, transport protocol and type remain fixed on each carrier.
+// Authority to mutate it is checked separately for every caller.
+fn BridgeDescriptions.endpoint(mut table: BridgeDescriptions, fd: i32, protocol: u32, factory: i32)
+    -> BridgeEndpoint needs { Linux } fails { std.os.Errno } {
+    if protocol != 6 && protocol != 17 { fail std.os.Errno { code: 97 } }
+    if table.net == 0 { table.net = network_cookie(factory)? }
+    if table.net == 0 || network_cookie(fd)? != table.net { fail std.os.Errno { code: 13 } }
+    let cookie = route_cookie(fd)?
+    if cookie == 0 { fail std.os.Errno { code: 13 } }
+    if table.endpoints.lookup(cookie) is .Some(ep) {
+        if ep.protocol != protocol { fail std.os.Errno { code: 13 } }
+        return ep
+    }
+    let family = socket_scalar(fd, 39)?
+    let entry = BridgeEndpoint { family, protocol }
+    if (family != 2 && family != 10) || socket_scalar(fd, 3)? != entry.kind() ||
+        socket_scalar(fd, 38)? != protocol { fail std.os.Errno { code: 13 } }
+    table.attach(cookie, entry)
+    entry
+}
+
+fn immutable_ip_query(r: Request) -> bool {
+    r.nr == 55 && (r.b & 0xffffffff) == 1 &&
+        (match r.c & 0xffffffff { 3 | 38 | 39 => true, _ => false })
+}
+
+fn BridgeEndpoint.query(ep: BridgeEndpoint, r: Request, access: InlineAccess) needs { Linux } fails { std.os.Errno } {
+    let size = std.bytes.load_u32_le(r.input(r.e, 4)?, 0).to_u64()
+    if size > 0x7fffffff { fail std.os.Errno { code: 22 } }
+    let value = match r.c & 0xffffffff {
+        3 => ep.kind(), 38 => ep.protocol, 39 => ep.family,
+        _ => fail std.os.Errno { code: 92 },
+    }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let data = std.bytes.Bytes.new()
+    data.push_u32_le(value)
+    udp_value(r, size, data, access)?
+}
+
+test "Docker IP endpoint registration follows the open socket and validates the network" {
+    provide { Linux } {
+        let table = BridgeDescriptions {}
+        let stream = Linux.socket(2, 1 | CLOEXEC, 0)?
+        defer close(stream)
+        let alias = Linux.fcntl(stream, 1030, 3)?
+        defer close(alias)
+        let udp = Linux.socket(2, 2 | CLOEXEC, 0)?
+        defer close(udp)
+        let ep = table.endpoint(stream, 6, udp)?
+        assert ep.family == 2 && ep.kind() == 1 && ep.protocol == 6
+        assert table.endpoint(alias, 6, udp)?.protocol == 6 && table.adopted == 1
+        assert (try table.endpoint(alias, 17, udp)).is_err()
+        assert (try table.endpoint(udp, 6, udp)).is_err()
+        assert table.endpoint(udp, 17, udp)?.kind() == 2 && table.adopted == 2
+        table.net = table.net + 1
+        assert (try table.endpoint(stream, 6, udp)).is_err()
+        assert (try table.endpoint(udp, 17, udp)).is_err()
+    }
+}
+
+test "Docker IP endpoint turnover is bounded and never answers mutable options" {
+    let table = BridgeDescriptions {}
+    let entry = BridgeEndpoint { family: 10, protocol: 6 }
+    for i in 1..(BRIDGE_DESCRIPTIONS * 2 + 4) { table.attach(i, entry) }
+    assert table.order.len() == BRIDGE_DESCRIPTIONS && table.endpoints.len() == BRIDGE_DESCRIPTIONS
+    assert !table.endpoints.contains(BRIDGE_DESCRIPTIONS + 3) && table.endpoints.contains(BRIDGE_DESCRIPTIONS + 4)
+    let r = Request { fd: 0, id: 0, tid: 0, nr: 55, a: 0, b: 1, c: 0 }
+    for key in 0..96 {
+        r.c = key
+        assert immutable_ip_query(r) == (key == 3 || key == 38 || key == 39)
+        r.nr = 54
+        assert !immutable_ip_query(r)
+        r.nr = 55
+        r.b = 6
+        assert !immutable_ip_query(r)
+        r.b = 1
+    }
+}

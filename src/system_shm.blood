@@ -15,6 +15,8 @@ struct SystemSegment {
     mode: u32
     bytes: u64
     creator: i32
+    creator_pid: u32 = 0
+    creator_view: IpcPidView = IpcPidView {}
     creator_pin: i32 = -1
     mapped_creator: bool = false
     scope: IpcScope
@@ -23,6 +25,8 @@ struct SystemSegment {
 
 struct SystemMemory {
     application: bool = false
+    guest_meter: bool = false
+    readers: Map<i32, i32> = Map.new<i32, i32>()
     ceilings: Option<ShmLimits> = .None
     forced: bool = false
     channel: i32 = -1
@@ -176,6 +180,9 @@ priv fn shm_exchange(channel: i32, cmd: u32, id: u32, size: u64, mode: u32, uid:
 
 fn SystemMemory.release(d: SystemMemory) needs { Linux } {
     close(d.meter)
+    for listener in d.readers.keys_view() {
+        if d.readers.lookup(listener) is .Some(fd) { close(fd) }
+    }
     for id in d.services.keys_view() {
         if d.services.lookup(id) is .Some(backend) { close(backend.channel); close(backend.meter) }
     }
@@ -281,7 +288,19 @@ priv fn system_shm_get(mut d: SystemMemory, scope: IpcScope, r: Request, budget:
         used.set(seg.id % SYSTEM_SHM_MAX, 1)
     }
     if count >= slots { fail std.os.Errno { code: 28 } }
-    let creator = request_group(r)
+    let creator = 0i32
+    let creator_pid = 0u32
+    let creator_view = IpcPidView {}
+    if d.application {
+        if !r.valid() { return }
+        let ids = ipc_process_ids(guest_credential_status(r.tid)) ?? { fail std.os.Errno { code: 3 } }
+        creator = ids.host
+        creator_pid = ids.guest
+        if scope.reader != 0 {
+            if ids.inner == 0 { fail std.os.Errno { code: 3 } }
+            creator_view = IpcPidView { reader: scope.reader, inner: ids.inner }
+        }
+    } else { creator = request_group(r) }
     if creator <= 0 || !r.valid() { fail std.os.Errno { code: 3 } }
     let held = scope.retain()?
     let published = false
@@ -314,11 +333,12 @@ priv fn system_shm_get(mut d: SystemMemory, scope: IpcScope, r: Request, budget:
     let id = if d.application { physical.to_u64() } else { slot + (scope.serial(mut d.generation, mut d.serials) << 15) }
     if !r.complete(id, 0) { return }
     d.segments.push(SystemSegment { id, physical, key, mode, bytes: r.b, creator, creator_pin: pin,
-        mapped_creator: d.application && channel >= 0, scope: held })
+        creator_pid, creator_view, mapped_creator: d.application && channel >= 0, scope: held })
     published = true
 }
 
-priv fn scoped_shm_stat(channel: i32, seg: SystemSegment, ns: i32) -> Option<std.bytes.Bytes> needs { Linux } fails { std.os.Errno } {
+priv fn scoped_shm_stat(channel: i32, seg: SystemSegment, view: ShmViewer, known: Option<ShmUsage>)
+    -> Option<std.bytes.Bytes> needs { Linux } fails { std.os.Errno } {
     let .Some(stat) = backing_stat(channel, seg)? else { return .None }
     if seg.creator_pin >= 0 && readable(seg.creator_pin, 0) && std.bytes.load_u64_le(stat, 88) == 0 { return .None }
     stat.put_u32_le(0, if seg.removed { 0 } else { seg.key })
@@ -327,9 +347,17 @@ priv fn scoped_shm_stat(channel: i32, seg: SystemSegment, ns: i32) -> Option<std
     stat.put_u32_le(16, cgid)
     stat.put_u16_le(24, (seg.id >> 15).to_u16())
     let last = std.bytes.load_u32_le(stat, 84)
-    let owner = seg.creator
-    stat.put_u32_le(80, (ipc_guest_pid(ns, "$owner") ?? 0).to_u32())
-    stat.put_u32_le(84, (ipc_guest_pid(ns, "$last") ?? 0).to_u32())
+    let creator = if seg.creator_pid != 0 { seg.creator_view.visible(view.reader, seg.creator_pid) }
+        else { (ipc_guest_pid(view.ns, "${seg.creator}") ?? 0).to_u32() }
+    stat.put_u32_le(80, creator)
+    if last != 0 {
+        if view.meter >= 0 {
+            let usage = known ?? (shm_usage(view.meter, .Some(seg.physical))?.lookup(seg.physical) ?? {
+                fail std.os.Errno { code: 22 }
+            })
+            stat.put_u32_le(84, usage.last)
+        } else { stat.put_u32_le(84, (ipc_guest_pid(view.ns, "$last") ?? 0).to_u32()) }
+    }
     .Some(stat)
 }
 
@@ -347,11 +375,14 @@ fn shm_meter(channel: i32) -> i32 needs { Linux } fails { std.os.Errno } {
     fd
 }
 
-priv fn shm_usage(fd: i32) -> Map<u32, (u64, u64)> needs { Linux } fails { std.os.Errno } {
+@derive(Copy)
+struct ShmUsage { rss: u64 = 0, swap: u64 = 0, last: u32 = 0 }
+
+priv fn shm_usage(fd: i32, selected: Option<u32>) -> Map<u32, ShmUsage> needs { Linux } fails { std.os.Errno } {
     let _ = Linux.seek(fd, 0, 0)?
     let buf = std.bytes.Bytes.zeroed(1024)
     let text = read_proc_records(fd, mut buf, 131072, false) ?? { fail std.os.Errno { code: 5 } }
-    let usage = Map.new<u32, (u64, u64)>()
+    let usage = Map.new<u32, ShmUsage>()
     let first = true
     for row in text.lines() {
         if row.is_empty() { continue }
@@ -363,9 +394,12 @@ priv fn shm_usage(fd: i32) -> Map<u32, (u64, u64)> needs { Linux } fails { std.o
             continue
         }
         let id = id_number(fields[1]) ?? { fail std.os.Errno { code: 5 } }
+        if selected is .Some(wanted) && id.to_u32() != wanted { continue }
+        let last = id_number(fields[5]) ?? { fail std.os.Errno { code: 5 } }
         let rss = number(fields[14]) ?? { fail std.os.Errno { code: 5 } }
         let swap = number(fields[15]) ?? { fail std.os.Errno { code: 5 } }
-        usage.insert(id.to_u32(), (rss, swap))
+        usage.insert(id.to_u32(), ShmUsage { rss, swap, last: last.to_u32() })
+        if selected.is_some() { break }
     }
     if first { fail std.os.Errno { code: 5 } }
     usage
@@ -373,7 +407,7 @@ priv fn shm_usage(fd: i32) -> Map<u32, (u64, u64)> needs { Linux } fails { std.o
 
 priv fn system_shm_info(d: SystemMemory, space: u64, r: Request, budget: u64, live: bool) needs { Linux } fails { std.os.Errno } {
     let meter = d.backend(space).meter
-    let usage = if live && meter >= 0 { shm_usage(meter)? } else { Map.new<u32, (u64, u64)>() }
+    let usage = if live && meter >= 0 { shm_usage(meter, .None)? } else { Map.new<u32, ShmUsage>() }
     let rss = 0u64
     let swap = 0u64
     let high = 0u64
@@ -382,8 +416,8 @@ priv fn system_shm_info(d: SystemMemory, space: u64, r: Request, budget: u64, li
     for seg in d.segments {
         if seg.scope.id != space { continue }
         if usage.lookup(seg.physical) is .Some(pair) {
-            rss = rss + pair.0 / 4096
-            swap = swap + pair.1 / 4096
+            rss = rss + pair.rss / 4096
+            swap = swap + pair.swap / 4096
         }
         high = std.num.max(high, seg.id & 32767)
         pages = pages + (seg.bytes + 4095) / 4096
@@ -412,6 +446,7 @@ priv fn system_shm_info(d: SystemMemory, space: u64, r: Request, budget: u64, li
 priv fn shm_scope(k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapPlatform)
     -> IpcScope needs { Linux } fails { std.os.Errno } {
     let scope = ipc_scope(k, r, mut d, platform)?
+    scope.reader = k.queues.reader(.Some(r))
     if scope.uid == 0xffffffff { scope.uid = k.queues.uid; scope.gid = k.queues.gid }
     scope
 }
@@ -465,9 +500,9 @@ fn system_shm_call(mut k: Kernel, r: Request, mut d: TaskCredentials, platform: 
             return
         }
         if cmd != 15 && ((seg.mode >> seg.scope.shift(scope, r, mut d)?) & 4) == 0 { fail std.os.Errno { code: 13 } }
-        let ns = ipc_reader(k.init_pid, .Some(r)) ?? { fail std.os.Errno { code: 3 } }
-        defer close(ns)
-        let .Some(data) = scoped_shm_stat(channel, seg, ns)? else {
+        let view = shm_viewer(k, .Some(r))?
+        defer close(view.ns)
+        let .Some(data) = scoped_shm_stat(channel, seg, view, .None)? else {
             forget_segment(mut k.shm, i)
             fail std.os.Errno { code: 22 }
         }
@@ -479,15 +514,15 @@ fn system_shm_call(mut k: Kernel, r: Request, mut d: TaskCredentials, platform: 
 
 fn system_shm_table(k: Kernel, request: Option<Request>) -> str needs { Linux } fails { std.os.Errno } {
     let space = ipc_view(k, request) ?? { fail std.os.Errno { code: 3 } }
-    let ns = ipc_reader(k.init_pid, request) ?? { fail std.os.Errno { code: 3 } }
-    defer close(ns)
+    let view = shm_viewer(k, request)?
+    defer close(view.ns)
     let backend = k.shm.backend(space)
     if backend.meter < 0 { return ipc_layout(.Memory).header }
-    let usage = shm_usage(backend.meter)?
+    let usage = shm_usage(if view.meter >= 0 { view.meter } else { backend.meter }, .None)?
     let text = ipc_layout(.Memory).header
     for seg in k.shm.segments {
         if seg.scope.id != space { continue }
-        let .Some(data) = scoped_shm_stat(backend.channel, seg, ns)? else { continue }
+        let .Some(data) = scoped_shm_stat(backend.channel, seg, view, usage.lookup(seg.physical))? else { continue }
         let mode = std.bytes.load_u32_le(data, 20)
         let uid = seg.scope.uid
         let gid = seg.scope.gid
@@ -498,8 +533,8 @@ fn system_shm_table(k: Kernel, request: Option<Request>) -> str needs { Linux } 
         let (cuid, cgid) = seg.scope.creator(uid, gid)
         text.push("$uid $gid $cuid $cgid ")
         for pos in [56u64, 64, 72] { text.push("${std.bytes.load_u64_le(data, pos)} ") }
-        let pair = usage.lookup(seg.physical) ?? (0u64, 0u64)
-        text.push("${pair.0} ${pair.1}\n")
+        let pair = usage.lookup(seg.physical) ?? ShmUsage {}
+        text.push("${pair.rss} ${pair.swap}\n")
     }
     text
 }

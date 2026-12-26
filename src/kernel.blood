@@ -33,6 +33,7 @@ struct Kernel {
     signal_wait_receipts: u64 = 0
     task_fast_stops: u64 = 0
     credential_queries: u64 = 0
+    peer_credential_queries: u64 = 0
     peer_pending: u64 = 0
     peer_release: u64 = 0
     peer_mask_until: u64 = 0
@@ -441,14 +442,14 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         }
     }
     if k.routes.udp.enabled && serve_udp(mut k.routes, r, buf[9], k.completions, k.restricted.contains(r.fd), tasks, mut tracer.window) { return }
-    if k.routes.udp.external && k.routes.bridge.handle(r, mut k.shutdowns) { return }
+    if k.routes.udp.external && k.routes.bridge.handle(r, tasks, mut k.shutdowns) { return }
     // Path opens and stat already have a single-copy dispatch below.
     // No other virtual operation can succeed before opening the device.
     if k.fuse.enabled && (k.fuse.peer >= 0 || k.fuse.detached != 0 || r.nr == 85) &&
         serve_guest_fuse(mut k.fuse, r, k.restricted.contains(r.fd)) { return }
     match r.nr {
         26 => {
-            let single = tracer.only_init && !k.shared_vm && r.tid.to_i32() == k.init_pid
+            let single = tracer.spaces.alone(r.tid.to_i32())
             application_msync(mut k, r, single)
         },
         27 => {
@@ -542,7 +543,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         },
         0 | 1 | 17 | 18 | 19 | 20 | 295 | 296 | 327 | 328 => {
             if !k.vfs.can_change() || k.restricted.contains(r.fd) || k.system_guest { r.direct(); return }
-            try { application_position(mut k, r, tasks, tracer.only_init)? } catch {
+            try { application_position(mut k, r, tasks, tracer.spaces, mut tracer.window)? } catch {
                 std.os.Errno { code } => r.respond(0, code.to_u32()),
             }
         },
@@ -687,13 +688,21 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
             let level = r.b & 0xffffffff
             let socket_key = r.c & 0xffffffff
             let route_key = level == 1 && (socket_key == 16 || socket_key == 7 || socket_key == 8)
+            if !k.system_guest && r.nr == 55 && level == 1 && socket_key == 17 {
+                if peer_credentials(k, r, tasks) { k.peer_credential_queries = k.peer_credential_queries + 1 }
+                return
+            }
+            // Only a verified Blood stream can handle private TCP
+            // settings outside the isolated loopback namespace. Never
+            // pass an unrecognized alias to the native option helper.
+            if !k.private_tcp_options && private_stream_option(r) { r.respond(0, 1); return }
             if k.routes.udp.tcp.enabled && stream_option_call(r) { r.direct(); return }
             if k.routes.udp.enabled && udp_option_call(r) && !route_key {
                 r.direct()
                 return
             }
             if !k.system_guest && r.nr == 55 && level == 1 && endpoint_keys().contains(socket_key.to_u32()) {
-                guest_endpoint_query(mut k.routes, k.completions, r)
+                guest_endpoint_query(mut k.routes, k.completions, r, output_access(tasks, r))
                 return
             }
             if level != 0 && level != 6 && level != 41 && !(level == 1 && (socket_key == 6 || socket_key == 10 || socket_key == 25 || socket_key == 42)) {
@@ -710,14 +719,14 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         },
         51 | 52 => {
             if k.system_guest { route_call(mut k.routes, r, buf[9], 0) }
-            else { guest_endpoint_query(mut k.routes, k.completions, r) }
+            else { guest_endpoint_query(mut k.routes, k.completions, r, output_access(tasks, r)) }
         },
         45 | 47 | 299 => {
             if r.nr == 45 && r.e == 0 {
                 if k.routes.udp.external && k.routes.bridge.factory >= 0 { bridge_receive(mut k.routes, r, tasks) }
                 else { r.direct() }
             } else if k.system_guest { route_call(mut k.routes, r, buf[9], 0) }
-            else { guest_receive(mut k.routes, k.completions, r, buf[9]) }
+            else { guest_receive(mut k.routes, k.completions, r, buf[9], output_access(tasks, r)) }
         },
         44 => {
             if r.e == 0 && k.routes.sockets.is_empty() && !k.system_guest { r.direct() }
@@ -730,7 +739,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
             if k.vfs.can_change() && !k.system_guest && !k.restricted.contains(r.fd) {
                 if r.nr == 40 {
                     if application_sendfile(mut k, r, tasks, mut tracer.window) { return }
-                } else if application_pipe_transfer(mut k.vfs, tasks, r) { return }
+                } else if application_pipe_transfer(mut k, tasks, r, mut tracer.window) { return }
             }
             if r.nr == 276 { r.direct(); return }
             ip_transfer(k.routes.udp, r, k.completions)
@@ -762,8 +771,14 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         102 | 104 | 107 | 108 | 115 | 118 | 120 => {
             if credential_query(k, r, mut tracer, tasks) { k.credential_queries = k.credential_queries + 1 }
         },
-        125 | 126 => if k.system_guest { system_capget(k, r) }
-            else { guest_caps(mut tracer, r, k.docker, tasks) },
+        116 | 125 | 126 => {
+            if r.nr == 116 || (r.nr == 126 && k.docker && !k.system_guest) {
+                try { docker_pointer_change(k, tracer.backend, r, tasks)? } catch {
+                    std.os.Errno { code } => r.respond(0, code.to_u32()),
+                }
+            } else if k.system_guest { system_capget(k, r) }
+            else { guest_caps(mut tracer, r, k.docker, tasks) }
+        },
         137 | 138 => {
             if k.restricted.contains(r.fd) { r.direct(); return }
             let stats = image_stats(r, k.image_device) ?? .None
@@ -774,7 +789,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
                 }
             } else { r.direct() }
         },
-        140 | 141 | 144 | 145 | 314 | 315 => {
+        140 | 141 | 142 | 144 | 145 | 314 | 315 => {
             try { guest_scheduling(mut k.schedules, r, tracer.signals >= 0)? } catch {
                 std.os.Errno { code } => r.respond(0, code.to_u32()),
             }

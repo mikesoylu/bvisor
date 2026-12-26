@@ -1,4 +1,5 @@
-"""Finite TCP polls with low water marks use the original timeout."""
+"""TCP readiness, mixed sockets and SO_RCVLOWAT timeouts on IP queues."""
+import ctypes
 import errno
 import select
 import socket
@@ -88,6 +89,16 @@ for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
                 assert poller.poll(0) == [(udp.fileno(), select.POLLIN)]
                 assert select.select([server, udp, listener], [], [], 0)[0] == [udp]
                 assert udp.recv(16) == b'first'
+                # An untimed poll must still honor SO_RCVLOWAT on the
+                # connected socket when another descriptor wakes it.
+                for nr in (7, 271):
+                    task = writer_at(sender, b'next')
+                    entries = (ctypes.c_int * 4)(alias.fileno(), 1, udp.fileno(), 1)
+                    limit = -1 if nr == 7 else None
+                    n = ctypes.CDLL(None).syscall(nr, entries, 2, limit, None, 8)
+                    assert n == 1 and entries[1] == 1 and entries[3] == 0x10001, (n, list(entries))
+                    task.join()
+                    assert udp.recv(16) == b'next'
                 task = writer_at(c, b'bcd')
                 assert ep.poll(1) == [(alias.fileno(), select.EPOLLIN)]
                 task.join()

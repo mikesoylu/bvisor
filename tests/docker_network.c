@@ -8,12 +8,70 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <stdio.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+/* Verify a carrier through the current descriptor, including aliases
+ * and short option lengths. Replacing the number changes identity. */
+static void ip_description(int fd, int family, int type) {
+    int protocol = type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP;
+    int keys[] = {SO_DOMAIN, SO_TYPE, SO_PROTOCOL};
+    int values[] = {family, type, protocol};
+    for (int i = 0; i < 3; ++i) {
+        int result = -1;
+        socklen_t n = sizeof(result);
+        assert(!getsockopt(fd, SOL_SOCKET, keys[i], &result, &n));
+        assert(n == sizeof(result) && result == values[i]);
+        n = 1;
+        unsigned char prefix[2] = {0, 0xa5};
+        assert(!getsockopt(fd, SOL_SOCKET, keys[i], prefix, &n));
+        assert(n == 1 && prefix[0] == values[i] && prefix[1] == 0xa5);
+        n = 0;
+        assert(!getsockopt(fd, SOL_SOCKET, keys[i], NULL, &n) && n == 0);
+    }
+}
+
+/* Existing sockets can outlive their creator's credentials. Never
+ * reuse a mutation worker with the creator's identity for a child. */
+static void inherited_socket(void) {
+    int client = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP);
+    assert(client >= 0);
+    int alias = dup(client);
+    assert(alias >= 0);
+    ip_description(alias, AF_INET, SOCK_DGRAM);
+    int ttl = 15;
+    assert(!setsockopt(alias, IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl)));
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        if (!geteuid()) {
+            assert(!setgid(456) && !setuid(123));
+            assert(geteuid() == 123 && getegid() == 456);
+        }
+        close(alias);
+        ip_description(client, AF_INET, SOCK_DGRAM);
+        int value = 18;
+        assert(!setsockopt(client, IPPROTO_IP, IP_TTL, &value, sizeof(value)));
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && !status);
+    socklen_t n = sizeof(ttl);
+    assert(!getsockopt(alias, IPPROTO_IP, IP_TTL, &ttl, &n) && ttl == 18);
+    int stream = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP);
+    assert(stream >= 0 && dup2(stream, alias) == alias);
+    close(stream);
+    ip_description(alias, AF_INET, SOCK_STREAM);
+    ip_description(client, AF_INET, SOCK_DGRAM);
+    close(alias);
+    close(client);
+}
 
 /* No bind or connect happens here. The host-side check verifies that
  * even these operations ran under a confined address worker. */
@@ -23,6 +81,8 @@ static void socket_controls(int family, int type) {
     assert(client >= 0);
     int alias = dup(client);
     assert(alias >= 0);
+    ip_description(client, family, type);
+    ip_description(alias, family, type);
     int v = 1;
     assert(setsockopt(client, SOL_SOCKET, SO_REUSEADDR, &v, sizeof(v)) == 0);
     int level = family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
@@ -123,6 +183,43 @@ static void named_packets(int sender, int reader, const struct sockaddr *target,
     assert(recv(reader, data, sizeof(data), MSG_DONTWAIT) == -1 && errno == EAGAIN);
 }
 
+/* The first and last bytes of this scatter lie outside the payload.
+ * Aliases share O_NONBLOCK, even if a different fd set it. */
+static void socket_vectors(int sender, int receiver, int type) {
+    int reader = dup(receiver), writer = dup(sender);
+    assert(reader >= 0 && writer >= 0);
+    int rf = fcntl(receiver, F_GETFL), wf = fcntl(sender, F_GETFL);
+    assert(rf >= 0 && wf >= 0);
+    assert(!fcntl(receiver, F_SETFL, rf | O_NONBLOCK));
+    assert(!fcntl(sender, F_SETFL, wf | O_NONBLOCK));
+    char data[9] = "--------";
+    struct iovec in[] = {{data + 1, 3}, {NULL, 0}, {data + 4, 3}};
+    struct iovec out[] = {{"ab", 2}, {"cde", 3}, {"f", 1}};
+    assert(readv(reader, in, 3) == -1 && errno == EAGAIN);
+    assert(writev(writer, out, 3) == 6);
+    struct pollfd wait = {.fd=reader, .events=POLLIN};
+    assert(poll(&wait, 1, 2000) == 1 && wait.revents & POLLIN);
+    assert(readv(reader, in, 3) == 6);
+    assert(!memcmp(data, "-abcdef-", 8));
+    assert(readv(receiver, in, 3) == -1 && errno == EAGAIN);
+    if (type == SOCK_DGRAM) {
+        /* A fault in the last fragment cannot transmit a prefix. */
+        out[2].iov_base = NULL;
+        assert(writev(sender, out, 3) == -1 && errno == EFAULT);
+        assert(readv(reader, in, 3) == -1 && errno == EAGAIN);
+        memset(data, '-', 8);
+        out[2].iov_base = "finish";
+        out[2].iov_len = 6;
+        assert(writev(sender, out, 3) == 11);
+        assert(readv(receiver, in, 3) == 6);
+        assert(!memcmp(data, "-abcdef-", 8));
+        assert(readv(reader, in, 3) == -1 && errno == EAGAIN);
+    }
+    assert(!fcntl(reader, F_SETFL, rf) && !fcntl(writer, F_SETFL, wf));
+    close(reader);
+    close(writer);
+}
+
 static void local_exchange(int family, int type) {
     struct sockaddr_storage target = {0};
     socklen_t size;
@@ -168,6 +265,9 @@ static void local_exchange(int family, int type) {
     char data[5];
     assert(receiver >= 0 && recv(receiver, data, 5, MSG_WAITALL) == 5);
     assert(!memcmp(data, "hello", 5));
+    ip_description(client, family, type);
+    ip_description(receiver, family, type);
+    socket_vectors(client, receiver, type);
     assert(shutdown(client, SHUT_WR) == 0);
     if (receiver != srv) {
         assert(recv(receiver, data, 1, 0) == 0);
@@ -250,6 +350,90 @@ static void bridge_datagrams(void) {
     close(reader);
 }
 
+static volatile sig_atomic_t pipe_signals;
+
+static void record_pipe(int sig) {
+    if (sig == SIGPIPE) pipe_signals++;
+}
+
+/* A short stream write must leave the next vector untouched. Keep
+ * buffers small and drain only after the writer shuts down. */
+static void stream_messages(void) {
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    assert(listener >= 0 && client >= 0);
+    int small = 4096;
+    assert(!setsockopt(listener, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small)));
+    assert(!setsockopt(client, SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)));
+    struct sockaddr_in dst = {.sin_family=AF_INET, .sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+    socklen_t n = sizeof(dst);
+    assert(!bind(listener, (void *)&dst, n));
+    assert(!getsockname(listener, (void *)&dst, &n) && !listen(listener, 1));
+    assert(!connect(client, (void *)&dst, n));
+    int peer = accept(listener, NULL, NULL);
+    assert(peer >= 0);
+    close(listener);
+    struct iovec pieces[2] = {{"he", 2}, {"llo", 3}};
+    struct msghdr message = {.msg_iov=pieces, .msg_iovlen=2};
+    assert(sendmsg(client, &message, MSG_NOSIGNAL) == 5);
+    char data[4096] = {0};
+    assert(recv(peer, data, 1, MSG_TRUNC | MSG_PEEK) == 1 && !data[0]);
+    assert(recv(peer, data, 1, MSG_TRUNC) == 1 && !data[0]);
+    assert(recv(peer, data, 4, MSG_WAITALL) == 4 && !memcmp(data, "ello", 4));
+    struct mmsghdr pair[2] = {{.msg_hdr=message}, {.msg_hdr=message}};
+    pair[1].msg_hdr.msg_iov = NULL;
+    assert(sendmmsg(client, pair, 2, MSG_NOSIGNAL) == 1 && pair[0].msg_len == 5);
+    assert(recv(peer, data, 5, MSG_WAITALL) == 5 && !memcmp(data, "hello", 5));
+
+    static char payload[65535];
+    memset(payload, 'p', sizeof(payload));
+    struct iovec body = {payload, sizeof(payload)};
+    struct msghdr packet = {.msg_iov=&body, .msg_iovlen=1};
+    size_t sent = 0;
+    int partial = 0, blocked = 0;
+    for (int i = 0; i < 64; ++i) {
+        struct mmsghdr batch[2] = {{.msg_hdr=packet}, {.msg_hdr=packet, .msg_len=0xfeed}};
+        int count = sendmmsg(client, batch, 2, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (count < 0) {
+            assert(errno == EAGAIN);
+            blocked = 1;
+            break;
+        }
+        assert(count == 1 || count == 2);
+        for (int j = 0; j < count; ++j) {
+            assert(batch[j].msg_len && batch[j].msg_len <= sizeof(payload));
+            sent += batch[j].msg_len;
+            if (batch[j].msg_len != sizeof(payload)) {
+                assert(j + 1 == count);
+                if (!j) assert(batch[1].msg_len == 0xfeed);
+                partial = 1;
+            }
+        }
+    }
+    assert(partial && blocked && sent > 0);
+    assert(!shutdown(client, SHUT_WR));
+    size_t received = 0;
+    for (;;) {
+        ssize_t got = recv(peer, data, sizeof(data), 0);
+        assert(got >= 0);
+        if (!got) break;
+        assert(!memcmp(data, payload, (size_t)got));
+        received += got;
+    }
+    assert(received == sent);
+    struct sigaction action = {.sa_handler=record_pipe}, old;
+    sigemptyset(&action.sa_mask);
+    assert(!sigaction(SIGPIPE, &action, &old));
+    assert(sendmsg(client, &message, MSG_NOSIGNAL) == -1 && errno == EPIPE);
+    assert(sendmmsg(client, pair, 2, MSG_NOSIGNAL) == -1 && errno == EPIPE);
+    assert(!pipe_signals);
+    assert(send(client, "x", 1, 0) == -1 && errno == EPIPE);
+    assert(pipe_signals == 1);
+    assert(!sigaction(SIGPIPE, &old, NULL));
+    close(client);
+    close(peer);
+}
+
 int main(int argc, char **argv) {
     alarm(20);
     int hold = argc == 2 && !strcmp(argv[1], "hold");
@@ -261,7 +445,11 @@ int main(int argc, char **argv) {
             local_exchange(family, SOCK_DGRAM);
         }
     }
-    if (!hold) bridge_datagrams();
+    if (!hold) {
+        inherited_socket();
+        stream_messages();
+        bridge_datagrams();
+    }
     puts("Docker socket checks passed");
     if (hold) {
         int fd = open("/tmp/addresses-ready", O_WRONLY | O_CREAT | O_EXCL, 0600);

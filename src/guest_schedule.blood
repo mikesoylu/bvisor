@@ -148,19 +148,39 @@ priv fn live_schedule(r: Request, tid: u32) -> bool needs { Linux } fails { std.
 
 fn guest_scheduling(mut owners: Vec<ScheduleOwner>, r: Request, traced: bool) needs { Linux } fails { std.os.Errno } {
     let query = traced && (r.nr == 140 || r.nr == 145 || r.nr == 315)
-    if (r.nr == 140 && (r.a & 0xffffffff) != 0) || (!query && r.nr != 314 && owners.is_empty()) {
+    let setter = r.nr == 141 || r.nr == 142 || r.nr == 144
+    let id = if r.nr == 140 || r.nr == 141 { r.b } else { r.a }
+    let selector = (id & 0xffffffff).to_u32()
+    // Check before the direct path, including when no advisory policy
+    // exists yet. A group leader's PID is not a worker's own TID.
+    if setter && selector != 0 && request_target(r, selector) != r.tid { fail std.os.Errno { code: 1 } }
+    if (r.nr == 140 && (r.a & 0xffffffff) != 0) ||
+        (!query && r.nr != 142 && r.nr != 314 && owners.is_empty()) {
         r.direct()
         return
     }
     if r.nr == 314 && ((r.c & 0xffffffff) != 0 || r.b == 0 || (r.a & 0x80000000) != 0) {
         fail std.os.Errno { code: 22 }
     }
-    let id = if r.nr == 140 || r.nr == 141 { r.b } else { r.a }
-    let tid = request_target(r, (id & 0xffffffff).to_u32())
+    let tid = if setter { r.tid } else { request_target(r, selector) }
     if r.nr == 314 && tid != r.tid { fail std.os.Errno { code: 1 } }
     let i = live_schedule_index(mut owners, tid)
     let current: Option<GuestSchedule> = if i < owners.len() { .Some(owners[i].value) }
         else if !traced && tid == r.tid { inherited_schedule(owners, r) } else { .None }
+    if r.nr == 142 {
+        // sched_setparam cannot change policy. Normal, batch and idle
+        // have a single legal priority and setting it is a no-op.
+        // Never submit a caller-provided priority to the host scheduler.
+        if r.b == 0 { fail std.os.Errno { code: 22 } }
+        if current.is_none() {
+            if !r.valid() { return }
+            let mode = Linux.get_scheduler(145, tid.to_i64())?
+            if !ordinary_policy(mode.to_u32() & 0xbfffffff) { fail std.os.Errno { code: 1 } }
+        }
+        if std.bytes.load_u32_le(r.input(r.b, 4)?, 0) != 0 { fail std.os.Errno { code: 22 } }
+        r.respond(0, 0)
+        return
+    }
     if r.nr == 314 {
         let value = try { read_guest_schedule(r)? } catch {
             std.os.Errno { code: 7 } => {
@@ -247,4 +267,28 @@ test "guest schedule attributes bound the versioned ABI before reading extension
     assert (try decode_guest_schedule(extended)).is_err()
     assert (try validate_schedule_image(.Some(GuestSchedule { policy: 1, nice: 0 }))).is_err()
     assert (try validate_schedule_image(.Some(GuestSchedule { policy: 3, nice: 20 }))).is_err()
+}
+
+test "ordinary scheduling parameters never call a host setter or select a system peer" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for system_guest in [false, true] {
+        for backend in [TrapPlatform.Systrap, TrapPlatform.Ptrace, TrapPlatform.Notify] {
+            let config = FilterConfig { backend, system_guest }
+            let program = workload_filter(config)
+            data.put_u32_le(0, 142)
+            assert evaluate(supervisor_filter(config), data)? == EPERM
+            assert evaluate(runtime_policy(config, true), data)? == (if system_guest { EPERM } else { VIRTUAL_ONLY })
+            for nr in [141u32, 142, 144] {
+                data.put_u32_le(0, nr)
+                for target in [0u32, 1, 100, 0x7fffffff, 0x80000000] {
+                    data.put_u32_le(16, if nr == 141 { 0 } else { target })
+                    data.put_u32_le(24, if nr == 141 { target } else { 0 })
+                    let denied = if nr == 142 { system_guest }
+                        else { target > 0x7fffffff || (system_guest && target != 0) }
+                    assert evaluate(program, data)? == (if denied { EPERM } else { NOTIFY })
+                }
+            }
+        }
+    }
 }

@@ -68,7 +68,7 @@ priv fn positioned_request(r: Request) -> Option<FileOperation> {
 
 // Page boundaries are possible short-read boundaries. Split before
 // scattering so a fault on a later page returns the completed prefix.
-priv fn position_outputs(parts: Vec<AioSlice>) -> Vec<AioSlice> {
+fn position_outputs(parts: Vec<AioSlice>) -> Vec<AioSlice> {
     let out = Vec.with_capacity<AioSlice>(parts.len())
     for part in parts {
         let pos = 0u64
@@ -86,89 +86,150 @@ priv fn position_outputs(parts: Vec<AioSlice>) -> Vec<AioSlice> {
 // for one traced task writing into its own writable anonymous memory.
 // A file-backed VMA can fault past EOF even if its permissions match.
 // Any uncertainty keeps the entire operation in the caller.
-priv fn sequential_outputs(r: Request, t: AioTransfer) -> bool needs { Linux } {
+fn sequential_outputs(r: Request, t: AioTransfer, mut pins: SubmissionPins, mut window: InitMemory,
+    init: bool) -> bool needs { Linux } {
     if !r.valid() { return false }
-    let maps = open("/proc/${r.tid}/maps", CLOEXEC, 0) ?? { return false }
-    defer close(maps)
+    let maps = if init && pins.access.use_vm && window.traced { window.init_maps(r) }
+        else { pins.output_maps(r) ?? -1 }
+    if maps < 0 { return false }
+    let low = 0u64
+    let high = 0u64
     for part in t.buffers {
         let start = part.address
         if start == 0 || start >= 0x8000000000000000 || part.size > 0x8000000000000000 - start { return false }
+        // A scatter often targets many adjacent buffers in one VMA.
+        // This caller cannot change the mappings during the snapshot.
+        if start >= low && start + part.size <= high { continue }
         let query: [u64; 13] = [104, 2, start, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         if (Linux.ioctl_words(maps, 0xc0686611, mut query) ?? -1) != 0 ||
             query[3] > start || query[4] < start + part.size || (query[5] & 10) != 2 || query[8] != 0 { return false }
+        low = query[3]
+        high = query[4]
+    }
+    // A descendant can be reaped by its parent. Pin the exact address
+    // space before consuming any bytes, as for positioned copyout.
+    // Never make a numeric process_vm_writev call for that descendant.
+    if !pins.access.use_vm {
+        pins.memory = open("/proc/${r.tid}/mem", 1 | CLOEXEC, 0) ?? { return false }
     }
     r.valid()
 }
 
-fn application_position(mut k: Kernel, r: Request, tasks: Vec<Task>, single: bool)
+fn application_position(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: TaskSpaces, mut window: InitMemory)
     needs { Linux } fails { std.os.Errno } {
-    let amount = private_transfer(mut k, r, tasks, single)? ?? { r.direct(); return }
+    let amount = private_transfer(mut k, r, tasks, spaces, mut window)? ?? { r.direct(); return }
     r.respond(amount, 0)
+}
+
+// Snapshot all payload vectors with one process_vm_readv. If any byte
+// is unavailable, the caller must perform the whole write so partial
+// progress and file limits are applied to the original operation.
+priv fn file_write_snapshot(r: Request, t: AioTransfer) -> u64 needs { Linux } fails { std.os.Errno } {
+    if !t.write || t.size == 0 || t.size > POSITION_WRITE || t.buffers.len() > 64 {
+        fail std.os.Errno { code: 22 }
+    }
+    let remote = Vec.with_capacity<u64>(t.buffers.len() * 2)
+    let total = 0u64
+    for part in t.buffers {
+        if part.size == 0 || part.size > t.size - total || part.address == 0 ||
+            part.address >= 0x8000000000000000 || part.size > 0x8000000000000000 - part.address {
+            fail std.os.Errno { code: 14 }
+        }
+        remote.push(part.address)
+        remote.push(part.size)
+        total = total + part.size
+    }
+    if total != t.size || !r.valid() { fail std.os.Errno { code: 14 } }
+    let ptr = checked_alloc(total)?
+    errdefer Linux.free(ptr)
+    let count = Linux.peek(r.tid.to_i32(), [ptr, total], 1, remote, remote.len() / 2, 0)?
+    if count != total.to_i64() || !r.valid() { fail std.os.Errno { code: 14 } }
+    ptr
 }
 
 // Release temporary file references before either reply. In particular,
 // a pipe may occupy a slot in the virtual descriptor range. Never keep
 // a pipe end alive while the caller resumes a blocking read or write.
-priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, single: bool)
+priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: TaskSpaces, mut window: InitMemory)
     -> Option<u64> needs { Linux } fails { std.os.Errno } {
     let request = positioned_request(r) ?? { return .None }
     let write = request.op == 1 || request.op == 8
     let override = r.nr == 328 && (r.flags6 & (POSITION_APPEND | POSITION_NOAPPEND)) != 0
     if override && k.docker { return .None }
-    if request.current && !write && (!single || k.shared_vm || r.tid.to_i32() != k.init_pid ||
-        !output_access(tasks, r).use_vm) { return .None }
+    if request.current && !write && !spaces.alone(r.tid.to_i32()) { return .None }
     let holder = k.vfs.tables.borrow(tasks, r) ?? { return .None }
-    defer holder.release()
+    let closer = -1i32
+    defer { if closer >= 0 { release_tcp(closer, holder.fd) } else { holder.release() } }
     let fd = holder.fd
     let st = stat_words(fd)?
-    if (st[3] & 0xf000) != 0x8000 || !private_memory_file(k.filesystems, fd, st, fs_type(fd)?) {
-        return .None
+    if (st[3] & 0xf000) == 0xc000 && holder.temporary && k.docker && k.routes.udp.external &&
+        k.routes.bridge.factory >= 0 && (r.nr == 19 || r.nr == 20) {
+        let protocol = socket_scalar(fd, 38) ?? 0
+        if protocol == 6 { closer = k.completions }
+        if protocol != 6 && protocol != 17 { return .None }
+        return bridge_vector(mut k.routes, fd, protocol, r, request, tasks, mut window)?
     }
+    let kind = st[3] & 0xf000
+    let pipe = kind == 0x1000 && request.current && !write
+    if kind != 0x8000 && !pipe { return .None }
+    let info = mount_info(fd)?
+    let readonly = !pipe && !write && local_read_mount(info)
+    if pipe {
+        // Only a stream read, with no guest-supplied I/O hints. Named
+        // FIFOs and positioned operations keep their caller semantics.
+        if info[0] != 0x50495045 || (r.nr == 327 && r.flags6 != 0) { return .None }
+    } else if !readonly && !private_memory_file(k.filesystems, fd, st, info[0]) { return .None }
+    let cached = readonly && info[0] != 0x01021994
+    let nowait = cached || pipe
     if write && !shared_charge_domain(k.group) { return .None }
     let flags = Linux.fcntl(fd, 3, 0)?
-    if (flags & 0x4000) != 0 { return .None }
+    if !pipe && (flags & 0x4000) != 0 { return .None }
     if (flags & O_PATH) != 0 { fail std.os.Errno { code: 9 } }
     let t = aio_transfer(r, request) ?? { return .None }
     if t.size == 0 || (write && t.size > POSITION_WRITE) || !k.vfs.file_actor(r)? { return .None }
     let packet = std.bytes.Bytes.new()
-    if (write || k.docker) && !override {
+    if (write || k.docker || nowait) && !override {
         packet = std.bytes.Bytes.with_capacity(16 + (if write { t.size } else { 0u64 }))
-        packet.push_u32_le(if write { 18u32 } else { 17u32 })
+        packet.push_u32_le(if write { 18u32 } else if nowait { 327u32 } else { 17u32 })
         packet.push_u32_le(t.size.to_u32())
         packet.push_u64_le(if t.current { 0xffffffffffffffff } else { t.offset })
     }
-    if write {
+    let payload = if write {
         // The worker holds the same open description. One write or
         // pwrite preserves atomic O_APPEND and only write advances
         // the shared file position. Never emulate append with a seek.
         // Keep SIGXFSZ and fault-driven partial writes in the caller.
         if (io_file_limit(r) ?? 0) != 0xffffffffffffffff { return .None }
-        if override { packet = std.bytes.Bytes.with_capacity(t.size) }
-        for part in t.buffers {
-            let bytes = r.input(part.address, part.size) ?? { return .None }
-            packet.push_bytes(bytes)
-        }
+        file_write_snapshot(r, t) ?? { return .None }
+    } else { 0u64 }
+    defer { if payload != 0 { Linux.free(payload) } }
+    if write && !override {
+        packet.resize(16 + t.size, 0)
+        let _ = Linux.get(mut packet.slice_mut(16, 16 + t.size), payload, t.size)
     }
     if !r.valid() { return .None }
     let amount = if override {
         // Use the same pinned pwritev2 interface as private AIO. This
         // keeps the file worker's byte-count filter intact. Never
         // toggle shared O_APPEND, or emulate an append with two calls.
-        let ptr = copy_in(packet)?
-        defer Linux.free(ptr)
         let off = if t.current { -1i64 } else { t.offset.to_i64() }
-        Linux.write_vector(328, fd.to_i64(), [ptr, t.size], 1, off, 0, r.flags6.to_i64())?.to_u64()
+        Linux.write_vector(328, fd.to_i64(), [payload, t.size], 1, off, 0, r.flags6.to_i64())?.to_u64()
     } else if write {
         let reply = file_reply(k.vfs.worker, fd, packet, 4, true)?
         let n = std.bytes.load_u32_le(reply, 4).to_u64()
         if n > t.size { fail std.os.Errno { code: 5 } }
         n
     } else {
-        if t.current && !sequential_outputs(r, t) { return .None }
-        let parts = position_outputs(t.buffers)
         let pins = SubmissionPins { access: output_access(tasks, r) }
         defer release_pins(pins)
-        if k.docker {
+        if t.current && !sequential_outputs(r, t, mut pins, mut window, tasks[0].notify == r.fd) { return .None }
+        let parts = position_outputs(t.buffers)
+        if nowait {
+            let reply = file_reply(k.vfs.worker, fd, packet, t.size + 1, false)?
+            if reply.len() == 5 && reply.byte(4) == 1 { return .None }
+            if reply.len() < 5 || reply.byte(4) != 0 { fail std.os.Errno { code: 5 } }
+            copy_read(mut pins, r, reply.view_range(5, reply.len()), parts)?
+        } else if k.docker {
             let reply = file_reply(k.vfs.worker, fd, packet, t.size, false)?
             copy_read(mut pins, r, reply.view_range(4, reply.len()), parts)?
         } else {
@@ -177,6 +238,12 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, single: bo
         }
     }
     k.vfs.descriptors = k.vfs.descriptors + 1
+    if readonly { k.vfs.readonly_reads = k.vfs.readonly_reads + 1 }
+    if pipe {
+        k.vfs.pipe_reads = k.vfs.pipe_reads + 1
+        return .Some(amount)
+    }
+    if cached { k.vfs.cached_reads = k.vfs.cached_reads + 1 }
     if t.current { k.vfs.sequential = k.vfs.sequential + 1 }
     else { k.vfs.positioned = k.vfs.positioned + 1 }
     .Some(amount)
@@ -189,13 +256,13 @@ fn worker_position(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Linux 
     let off = std.bytes.load_u64_le(data, 8)
     let current = off == 0xffffffffffffffff
     if size == 0 || size > AIO_TRANSFER || (!current && off > 0x7fffffffffffffff - size) ||
-        (nr != 17 && nr != 18) || (nr == 17 && data.len() != 16) ||
+        (nr != 17 && nr != 18 && nr != 327) || (nr != 18 && data.len() != 16) ||
         (nr == 18 && (data.len() != 16 + size || size > POSITION_WRITE)) {
         fail std.os.Errno { code: 22 }
     }
-    if (stat_words(2)?[3] & 0xf000) != 0x8000 || fs_type(2)? != 0x01021994 {
-        fail std.os.Errno { code: 13 }
-    }
+    let kind = stat_words(2)?[3] & 0xf000
+    if nr == 327 { return worker_nowait_read(size, off, kind)? }
+    if kind != 0x8000 || fs_type(2)? != 0x01021994 { fail std.os.Errno { code: 13 } }
     if nr == 18 {
         let out = std.bytes.Bytes.zeroed(8)
         let n = if current { Linux.write(2, data[16..data.len()])? }
@@ -211,6 +278,7 @@ fn worker_position(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Linux 
 }
 
 fn worker_position_filter(mut b: std.bytes.Bytes, docker: bool) {
+    cached_read_filter(mut b)
     for nr in [0u32, 1, 17, 18] {
         let read = nr == 0 || nr == 17
         if read && !docker { continue }

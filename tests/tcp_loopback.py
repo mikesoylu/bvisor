@@ -1,7 +1,9 @@
 """Native Linux and userspace TCP loopback behavior."""
+import ctypes as ct
 import errno
 import os
 import select
+import signal
 import socket
 import struct
 import threading
@@ -17,6 +19,23 @@ def error(op, expected):
         assert exc.errno == expected, (exc, expected)
     else:
         raise AssertionError(expected)
+
+
+def broken_pipe(endpoint):
+    mask = {signal.SIGPIPE}
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, mask)
+    original = signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    try:
+        error(lambda: endpoint.sendmsg([b'x'], [], socket.MSG_NOSIGNAL), errno.EPIPE)
+        error(lambda: endpoint.send(b'x', socket.MSG_NOSIGNAL), errno.EPIPE)
+        assert not (signal.sigpending() & mask)
+        error(lambda: endpoint.send(b'x'), errno.EPIPE)
+        info = signal.sigtimedwait(mask, 0)
+        assert info and info.si_signo == signal.SIGPIPE and info.si_code == 0
+        assert info.si_pid == os.getpid() and info.si_uid == os.getuid()
+    finally:
+        signal.signal(signal.SIGPIPE, original)
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
 def stream(family):
@@ -139,6 +158,18 @@ for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
             buffers = [bytearray(1) for _ in vectors]
             assert child.recvmsg_into(buffers, 0, socket.MSG_WAITALL)[0] == 1024
             assert b''.join(buffers) == b''.join(vectors)
+            # Neither the accepted low alias nor a high client queue
+            # may expose Unix-stream behavior for TCP receive flags.
+            for sender, receiver in ((client, child), (child, client)):
+                sender.sendall(b'abcdefgh')
+                with receiver.dup() as alias:
+                    data = bytearray(b'-' * 8)
+                    error(lambda: alias.recv_into(data, 8, socket.MSG_ERRQUEUE | socket.MSG_DONTWAIT), errno.EAGAIN)
+                    assert alias.recv_into(data, 5, socket.MSG_TRUNC | socket.MSG_PEEK) == 5
+                    assert data == b'--------'
+                    assert receiver.recv_into(data, 3, socket.MSG_TRUNC) == 3
+                    assert data == b'--------'
+                    assert alias.recv(5, socket.MSG_WAITALL) == b'defgh'
             assert client.sendmsg([b'one', b'two']) == 6
             assert child.recv(3, socket.MSG_PEEK) == b'one'
             assert child.recvmsg(6, 64, socket.MSG_WAITALL) == (b'onetwo', [], 0, None)
@@ -187,6 +218,7 @@ for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
                 error(lambda: client.sendmsg([b'x'], [(S, socket.SCM_RIGHTS, rights)]), errno.EPERM)
             tcp_state(child, 1)
             client.shutdown(socket.SHUT_WR)
+            broken_pipe(client)
             assert child.recv(2) == b''
             tcp_state(client, 5)
             assert int(rows(client)[3], 16) == 5
@@ -194,6 +226,7 @@ for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
             tcp_state(child, 8)
             child.sendall(b'end')
             child.shutdown(socket.SHUT_WR)
+            broken_pipe(child)
             assert client.recv(3) == b'end' and client.recv(1) == b''
             tcp_state(child, 7)
             tcp_state(client, 7)
@@ -300,6 +333,24 @@ with stream(socket.AF_INET) as server, stream(socket.AF_INET) as client:
                 amount = write(payload)
                 assert 0 < amount <= len(payload)
                 assert child.recv(amount, socket.MSG_WAITALL) == payload[:amount]
+            # If one item is short, sendmmsg must leave the next
+            # entry untouched, even when its byte would fit.
+            body = ct.create_string_buffer(payload + b'z')
+            address = ct.addressof(body)
+            first = (ct.c_ulong * 2)(address, len(payload))
+            last = (ct.c_ulong * 2)(address + len(payload), 1)
+            batch = (ct.c_ulong * 16)()
+            batch[2], batch[3] = ct.addressof(first), 1
+            batch[10], batch[11], batch[15] = ct.addressof(last), 1, 0xfeed
+            count = ct.CDLL(None).syscall(307, client.fileno(), batch, 2, socket.MSG_DONTWAIT)
+            assert 0 < batch[7] <= len(payload)
+            if batch[7] < len(payload):
+                assert count == 1 and batch[15] == 0xfeed, (count, batch[7], batch[15])
+            else:
+                assert count in (1, 2)
+            expected = payload[:batch[7]] + (b'z' if count == 2 else b'')
+            assert child.recv(len(expected), socket.MSG_WAITALL) == expected
+            error(lambda: child.recv(1, socket.MSG_DONTWAIT), errno.EAGAIN)
             assert os.sendfile(client.fileno(), doc, 0, 6) == 6
             assert child.recv(6) == b"header"
             os.write(wr, b'abcdefg')

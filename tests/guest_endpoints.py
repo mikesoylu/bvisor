@@ -2,6 +2,7 @@
 
 import ctypes as c
 import errno
+import mmap
 import os
 import socket
 import struct
@@ -41,6 +42,41 @@ def check_option(endpoint, option, want):
                               data, c.byref(size)) == 0
         used = min(capacity, len(want))
         assert size.value == used and data.raw == want[:used].ljust(32, b"Z")
+
+
+def check_output_pages(endpoint, raw):
+    # A short output can use the existing leader pin. The same calls
+    # must work from a different thread and across a page boundary.
+    page = mmap.PAGESIZE
+    with mmap.mmap(-1, page * 2) as buf:
+        base = c.addressof(c.c_char.from_buffer(buf))
+        fd = endpoint.fileno()
+        n = c.c_uint(len(raw))
+        for offset in (page - len(raw), page - 1):
+            dest = c.c_void_p(base + offset)
+            assert lib.getsockname(fd, dest, c.byref(n)) == 0
+            assert n.value == len(raw) and buf[offset:offset + n.value] == raw
+        results = []
+
+        def query():
+            results.append(lib.getsockname(fd, dest, c.byref(n)))
+            results.append(endpoint.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE))
+
+        thread = threading.Thread(target=query)
+        thread.start()
+        thread.join()
+        assert results == [0, endpoint.type]
+        end = c.c_void_p(base + page)
+        assert lib.mprotect(end, page, mmap.PROT_READ) == 0
+        try:
+            for ptr in (dest, end):
+                n.value = len(raw)
+                check_error(lib.getsockname(fd, ptr, c.byref(n)), errno.EFAULT)
+                n.value = 4
+                check_error(lib.getsockopt(fd, socket.SOL_SOCKET, socket.SO_TYPE,
+                                            ptr, c.byref(n)), errno.EFAULT)
+        finally:
+            assert lib.mprotect(end, page, mmap.PROT_READ | mmap.PROT_WRITE) == 0
 
 
 def check_datagrams(left, right):
@@ -127,6 +163,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as left, \
         check_name(alias, b"\x01\x00" + binary_name, peer=True)
         check_option(alias, socket.SO_TYPE, struct.pack("i", socket.SOCK_DGRAM))
     check_name(right, b"\x01\x00" + binary_name)
+    check_output_pages(right, b"\x01\x00" + binary_name)
     check_datagrams(left, right)
 
 for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
@@ -152,6 +189,7 @@ for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
             with server.accept()[0] as accepted:
                 check_name(client, raw, peer=True)
                 check_name(accepted, raw)
+                check_output_pages(accepted, raw)
                 client.sendall(b"stream")
                 assert accepted.recvfrom(8) == (b"stream", None)
                 client.sendall(b"split")

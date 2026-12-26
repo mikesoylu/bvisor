@@ -231,6 +231,94 @@ os.write(1, b"worker received\n")
 """
 
 
+THREAD_POOL = r"""
+import ctypes as c, errno, os, signal, sys, threading, time
+lib = c.CDLL(None, use_errno=True)
+pid = os.getpid()
+sig = int(signal.SIGRTMIN) + 4
+signal.pthread_sigmask(signal.SIG_BLOCK, [sig])
+
+
+def expect_error(code, *args):
+    assert lib.syscall(*args) == -1 and c.get_errno() == code, c.get_errno()
+
+
+def expect_gone(tid):
+    for _ in range(100):
+        if lib.syscall(234, pid, tid, 0) != 0:
+            break
+        time.sleep(.001)
+    expect_error(errno.ESRCH, 234, pid, tid, 0)
+
+
+def wave(base):
+    gate = threading.Event()
+    done = []
+    def receive(slot):
+        assert gate.wait(3)
+        bits = c.c_ulong(1 << (sig - 1))
+        info = (c.c_int * 32)()
+        for seq in range(3):
+            assert lib.syscall(128, c.byref(bits), info, (c.c_long * 2)(2, 0), 8) == sig
+            assert info[2] == -1 and info[4] == pid and info[5] == os.getuid(), info[:7]
+            assert info[6] == base + seq * 10 + slot, info[:7]
+        done.append(slot)
+    pool = [threading.Thread(target=receive, args=(i,)) for i in range(6)]
+    for worker in pool:
+        worker.start()
+    tids = [worker.native_id for worker in pool]
+    for tid in tids:
+        assert lib.syscall(234, pid, tid, 0) == 0
+    def send(seq):
+        assert os.getpid() == pid
+        for slot, tid in enumerate(tids):
+            expect_error(errno.ESRCH, 234, pid + 99999, tid, 0)
+            info = (c.c_int * 32)(sig, 0, 0, 0, pid, os.getuid(), base + seq * 10 + slot)
+            expect_error(errno.EPERM, 297, pid, tid, sig, info)
+            info[2] = -1
+            assert lib.syscall(297, pid, tid, sig, info) == 0
+    send(0)
+    sibling = threading.Thread(target=send, args=(1,))
+    sibling.start()
+    sibling.join()
+    send(2)
+    gate.set()
+    for worker in pool:
+        worker.join()
+    assert sorted(done) == list(range(len(pool)))
+    for tid in tids:
+        expect_gone(tid)
+
+
+if sys.argv[1] == "after":
+    assert pid == int(sys.argv[2])
+    for tid in sys.argv[3:]:
+        expect_gone(int(tid))
+    wave(300)
+    print("received")
+else:
+    if sys.argv[1] == "nested":
+        assert pid == 1
+    wave(100)
+    wave(200)
+    # Exec from a worker while other active siblings still have routes.
+    blocked = threading.Event()
+    peers = [threading.Thread(target=blocked.wait, daemon=True) for _ in range(3)]
+    for worker in peers:
+        worker.start()
+    tids = [worker.native_id for worker in peers]
+    for tid in tids:
+        assert lib.syscall(234, pid, tid, 0) == 0
+    def replace():
+        command = sys.orig_argv[sys.orig_argv.index("-c") + 1]
+        os.execv(sys.executable, [sys.executable, "-ISB", "-c", command, "after", str(pid), *map(str, tids)])
+    thread = threading.Thread(target=replace)
+    thread.start()
+    thread.join()
+    raise AssertionError("worker exec returned")
+"""
+
+
 THREAD_TARGETS = r"""
 import ctypes as c, errno, os, signal, threading, time
 lib = c.CDLL(None, use_errno=True)

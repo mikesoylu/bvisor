@@ -120,25 +120,44 @@ fn capset_word(data: [u8], offset: u64) -> u64 {
     (low | (high << 32)) & ((1u64 << (LAST_CAPABILITY.to_u32() + 1)) - 1)
 }
 
-priv fn docker_capset(before: DockerAuthority, r: Request, status: str) -> DockerAuthority needs { Linux } fails { std.os.Errno } {
-    let tid = r.tid.to_i32()
-    let magic = stopped_bytes(tid, r.a, 4) ?? { fail std.os.Errno { code: 14 } }
+// The pointer arguments are bounded by the largest mapped supplementary
+// group list. A ptrace stop pins its TID, a listener must check its token
+// on both sides of the copy. Never use stopped_output on a listener.
+priv fn change_input(r: Request, address: u64, size: u64) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    if size == 0 || size > 4 * 65536 || address == 0 || address > 0x8000000000000000 - size {
+        fail std.os.Errno { code: 14 }
+    }
+    if r.fd >= 0 && !r.valid() { fail std.os.Errno { code: 3 } }
+    let data = stopped_bytes(r.tid.to_i32(), address, size) ?? { fail std.os.Errno { code: 14 } }
+    if r.fd >= 0 && !r.valid() { fail std.os.Errno { code: 3 } }
+    data
+}
+
+priv fn docker_capset(before: DockerAuthority, r: Request, status: str, access: InlineAccess)
+    -> DockerAuthority needs { Linux } fails { std.os.Errno } {
+    let magic = change_input(r, r.a, 4)?
     let size = match std.bytes.load_u32_le(magic, 0) {
         0x19980330 => 12u64,
         0x20071026 | 0x20080522 => 24u64,
         _ => {
             magic.put_u32_le(0, 0x20080522)
-            stopped_output(tid, r.a, magic)?
+            if r.fd < 0 { stopped_output(r.tid.to_i32(), r.a, magic)? }
+            else {
+                let pins = SubmissionPins { access: access }
+                defer release_pins(pins)
+                let error = pins.output(r, r.a, magic)
+                if error != 0 { fail std.os.Errno { code: error.to_i32() } }
+            }
             fail std.os.Errno { code: 22 }
         },
     }
-    let owner = stopped_bytes(tid, r.a + 4, 4) ?? { fail std.os.Errno { code: 14 } }
+    let owner = change_input(r, r.a + 4, 4)?
     let pid = std.bytes.load_u32_le(owner, 0)
     if pid != 0 {
         let ids = caller_ids(status) ?? { fail std.os.Errno { code: 3 } }
         if pid.to_u64() != ids.1 { fail std.os.Errno { code: 1 } }
     }
-    let data = stopped_bytes(tid, r.b, size) ?? { fail std.os.Errno { code: 14 } }
+    let data = change_input(r, r.b, size)?
     let requested = DockerAuthority { effective: capset_word(data, 0), permitted: capset_word(data, 4),
         inheritable: capset_word(data, 8), bound: before.bound }
     if !before.admits(requested) { fail std.os.Errno { code: 1 } }
@@ -151,6 +170,38 @@ priv fn docker_group_ids(count: u32, groups: [u8]) -> bool {
         if std.bytes.load_u32_le(groups, i * 4) >= DOCKER_ID_COUNT { return false }
     }
     true
+}
+
+priv fn docker_setgroups(before: DockerAuthority, r: Request) -> CredentialChange needs { Linux } fails { std.os.Errno } {
+    if r.nr != 116 || (before.effective & 64) == 0 { fail std.os.Errno { code: 1 } }
+    let count = (r.a & 0xffffffff).to_u32()
+    if count > 65536 { fail std.os.Errno { code: 22 } }
+    let groups = if count != 0 {
+        let data = change_input(r, r.b, count.to_u64() * 4)?
+        if !docker_group_ids(count, data) { fail std.os.Errno { code: 22 } }
+        group_order(data)
+    } else { Vec.new<u32>() }
+    CredentialChange { caps: before, groups: .Some(groups) }
+}
+
+// A notify-only listener has no exit stop. Reject impossible changes
+// and answer equivalent requests here. Linux must re-read all pointers
+// and enforce the caller's own mapping, authority and LSM on a mutation.
+// Neither the request nor a predicted result can populate a task cache.
+fn docker_pointer_change(k: Kernel, platform: TrapPlatform, r: Request, tasks: Vec<Task>) needs { Linux } fails { std.os.Errno } {
+    if !docker_pointer_call(k, platform, r) { fail std.os.Errno { code: 1 } }
+    if !r.valid() { return }
+    let status = guest_credential_status(r.tid)
+    if !r.valid() { return }
+    let before = docker_authority(status)?
+    if r.nr == 126 {
+        let desired = docker_capset(before, r, status, output_access(tasks, r))?
+        if desired.same(before) { r.respond(0, 0); return }
+    } else {
+        let change = docker_setgroups(before, r)?
+        if change.matches(before, credential_groups(status)?) { r.respond(0, 0); return }
+    }
+    continue_docker_change(k, platform, r)
 }
 
 fn docker_credential_call(nr: u64) -> bool {
@@ -288,20 +339,12 @@ fn docker_change_entry(mut d: TaskCredentials, r: Request) -> Option<u64>
         return scalar_identity(r, current, before.effective)?
     }
     if r.nr == 126 {
-        let caps = docker_capset(before, r, status)?
+        let caps = docker_capset(before, r, status, InlineAccess {})?
         if caps.same(before) { return .Some(0) }
         d.changes.stage(tid, CredentialChange { caps })?
         return .None
     }
-    if r.nr != 116 || (before.effective & 64) == 0 { fail std.os.Errno { code: 1 } }
-    let count = (r.a & 0xffffffff).to_u32()
-    if count > 65536 { fail std.os.Errno { code: 22 } }
-    let groups = if count != 0 {
-        let data = stopped_bytes(r.tid.to_i32(), r.b, count.to_u64() * 4) ?? { fail std.os.Errno { code: 14 } }
-        if !docker_group_ids(count, data) { fail std.os.Errno { code: 22 } }
-        group_order(data)
-    } else { Vec.new<u32>() }
-    let change = CredentialChange { caps: before, groups: .Some(groups) }
+    let change = docker_setgroups(before, r)?
     // SETGID, size, mapping and input checks above still apply when a
     // program repeats its current groups. Compare the complete snapshot
     // including duplicates. Keep Linux's original order for getgroups.
@@ -495,6 +538,34 @@ test "cached Docker authority drives local set-ID decisions until a mutation" {
     }
     let saved = d.ids.lookup(tid) ?? PrimaryIds { users: [0, 0, 0, 0], gids: [0, 0, 0, 0] }
     assert saved.users == ids.users && saved.gids == ids.gids
+}
+
+test "notify-only Docker gates pointer changes without widening ordinary fallback" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    let filter = workload_filter(FilterConfig { backend: .Notify, docker: true })
+    let plain = workload_filter(FilterConfig { backend: .Notify })
+    let k = provide { std.sys.Clock.Fixed } { Kernel.new("", "", "", false) }
+    let r = Request { fd: 4, id: 1, tid: 7, nr: 116, a: 0, b: 0, c: 0 }
+    for nr in [116u32, 126] {
+        r.nr = nr
+        data.put_u32_le(0, nr)
+        assert evaluate(filter, data)? == NOTIFY
+        assert evaluate(plain, data)? == (if nr == 116 { EPERM } else { NOTIFY })
+        assert !native_resume(r) && !docker_pointer_call(k, .Notify, r)
+        k.docker = true
+        assert docker_pointer_call(k, .Notify, r)
+        assert !docker_pointer_call(k, .Ptrace, r) && !docker_pointer_call(k, .Systrap, r)
+        k.system_guest = true
+        assert !docker_pointer_call(k, .Notify, r)
+        k.system_guest = false
+        k.docker = false
+    }
+    k.docker = true
+    for nr in [105u32, 125, 157, 165, 250, 0x40000074] {
+        r.nr = nr
+        assert !docker_pointer_call(k, .Notify, r)
+    }
 }
 
 test "Docker credential changes require paired stops on every traced backend" {

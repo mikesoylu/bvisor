@@ -52,6 +52,30 @@ def observe_guest(samples, include_differences=False):
                 elapsed.append((time.perf_counter_ns() - start) / (loops * 1000))
         timings[f"{name} {size:5d} B"] = elapsed
 
+    def bench_queries(sender, receiver):
+        if not samples:
+            return
+        loops = 192
+        payload = b"peek"
+        sender.sendall(payload)
+        for label, query, expected in (
+            ("peer name", receiver.getpeername, sender.getsockname()),
+            ("socket type", lambda: receiver.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE),
+             socket.SOCK_STREAM),
+            ("recvmsg peek", lambda: receiver.recvmsg(len(payload), 0, socket.MSG_PEEK)[0], payload),
+        ):
+            elapsed = []
+            for step in range(samples + 1):
+                start = time.perf_counter_ns()
+                for _ in range(loops):
+                    if query() != expected:
+                        raise ValueError(f"{label} mismatch")
+                if step:
+                    elapsed.append((time.perf_counter_ns() - start) / (loops * 1000))
+            timings[label] = elapsed
+        if receiver.recv(len(payload), socket.MSG_WAITALL) != payload:
+            raise ValueError("peek consumed data")
+
     def bench_epoll(sender, receiver):
         if not samples:
             return
@@ -149,6 +173,25 @@ def observe_guest(samples, include_differences=False):
             seen[name + " idle readable"] = read == [idle]
             if include_differences:
                 seen[name + " idle writable"] = write == [idle]
+        with socket.socket(family) as server, socket.socket(family) as client:
+            server.bind((ip, 0))
+            server.listen()
+            client.connect(server.getsockname())
+            with server.accept()[0] as peer:
+                client.sendall(b"abcdefgh")
+                if not select.select([peer], [], [], 1)[0]:
+                    raise ValueError("missing TCP payload")
+                data = bytearray(b"--------")
+                observe(name + " truncate peek", lambda: peer.recv_into(
+                    data, 4, socket.MSG_TRUNC | socket.MSG_PEEK | socket.MSG_DONTWAIT))
+                seen[name + " truncate output"] = data.decode()
+                observe(name + " error queue", lambda: peer.recv_into(
+                    data, 8, socket.MSG_ERRQUEUE | socket.MSG_DONTWAIT))
+                # Check queue isolation in both modes. Compare errno
+                # only on request, since Linux and runsc differ here.
+                if not include_differences:
+                    seen.pop(name + " error queue")
+                observe(name + " ordinary queue", lambda: peer.recv(8, socket.MSG_DONTWAIT).decode())
         with socket.socket(family) as passive, socket.socket(family) as client:
             passive.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, 2)
             passive.bind((ip, 0))
@@ -205,6 +248,7 @@ def observe_guest(samples, include_differences=False):
                     for size in (128, 4096, 32768):
                         bench("TCP", client, peer, size, True)
                     bench_epoll(client, peer)
+                    bench_queries(client, peer)
                 client.shutdown(socket.SHUT_WR)
                 peer.sendall(b"ok")
                 seen[name + " half-close"] = [peer.recv(1).hex(), client.recv(2, socket.MSG_WAITALL).decode()]
@@ -335,7 +379,7 @@ def main():
     parser.add_argument("--nofile", type=int, choices=[128, 512, 1024], default=1024)
     parser.add_argument("--samples", type=int, default=0, help="benchmark repetitions, zero skips timing")
     parser.add_argument("--include-differences", action="store_true",
-                        help="also compare idle TCP write readiness where Linux and runsc differ")
+                        help="also compare idle TCP write readiness and TCP error-queue errno where Linux and runsc differ")
     parser.add_argument("--strict", action="store_true", help="fail on different observations")
     args = parser.parse_args()
     if args.samples < 0:
@@ -352,7 +396,7 @@ def main():
             print("DIFFERENCE", name, left.get(name), "vs", right.get(name))
     print(f"{len(names) - mismatches}/{len(names)} matching observations")
     if args.samples:
-        print(f"Median transfer or request and reply in μs across {args.samples} samples")
+        print(f"Median operation or round trip in μs across {args.samples} samples")
         print(f"{'payload':12} {'runb':>10} {'runsc':>10}")
         for name in sorted(left_times.keys() & right_times.keys()):
             print(f"{name:12} {statistics.median(left_times[name]):10.2f} {statistics.median(right_times[name]):10.2f}")

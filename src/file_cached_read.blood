@@ -1,0 +1,106 @@
+namespace bvisor
+
+// Serve regular data only from a read-only mount. On ext4 and XFS,
+// a hot page can be read by the file worker without waiting for disk.
+// The worker sees the caller's live description and a byte limit. It
+// never receives the guest vectors, a pathname or a writable mapping.
+const FILE_NOWAIT: u32 = 8
+
+fn local_read_mount(info: [u64]) -> bool {
+    (info[10] & 1) != 0 && (info[0] == 0xef53 || info[0] == 0x58465342 || info[0] == 0x01021994)
+}
+
+// A pipe has no second position. One read preserves packet boundaries.
+// RWF_NOWAIT also applies when another writer keeps a blocking pipe open.
+// Never change O_NONBLOCK on the shared description.
+priv fn nowait_source(kind: u64, info: [u64], current: bool) -> bool {
+    if kind == 0x1000 { return current && info[0] == 0x50495045 }
+    kind == 0x8000 && local_read_mount(info) && info[0] != 0x01021994
+}
+
+fn worker_nowait_read(size: u64, offset: u64, kind: u64) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    let current = offset == 0xffffffffffffffff
+    if size == 0 || size > AIO_TRANSFER || (!current && offset > 0x7fffffffffffffff - size) {
+        fail std.os.Errno { code: 22 }
+    }
+    let info = mount_info(2)?
+    if !nowait_source(kind, info, current) { fail std.os.Errno { code: 13 } }
+    let buffer = checked_alloc(size)?
+    defer Linux.free(buffer)
+    let out = std.bytes.Bytes.zeroed(4)
+    let off = if current { -1i64 } else { offset.to_i64() }
+    let n = try {
+        Linux.read_vector(327, 2, [buffer, size], 1, off, 0, FILE_NOWAIT.to_i64())?.to_u64()
+    } catch {
+        // The reply tag is separate from the transport errno. A lost
+        // response must never repeat a possibly completed read.
+        std.os.Errno { code: 11 } | std.os.Errno { code: 95 } | std.os.Errno { code: 22 } => {
+            out.push_byte(1)
+            return out
+        },
+        _ => ?,
+    }
+    if n > size { fail std.os.Errno { code: 5 } }
+    out.push_byte(0)
+    out.resize(5 + n, 0)
+    if n > 0 { let _ = Linux.get(mut out.slice_mut(5, 5 + n), buffer, n) }
+    out
+}
+
+fn cached_read_filter(mut b: std.bytes.Bytes) {
+    let op = std.bytes.Bytes.new()
+    require_scalar(mut op, 16, 2)
+    require_scalar(mut op, 20, 0)
+    require_scalar(mut op, 32, 1)
+    require_scalar(mut op, 36, 0)
+    require_scalar(mut op, 48, 0)
+    require_scalar(mut op, 52, 0)
+    require_scalar(mut op, 56, FILE_NOWAIT)
+    require_scalar(mut op, 60, 0)
+    ret(mut op, ALLOW)
+    guarded(mut b, 327, op)
+}
+
+test "cached reads require read-only local filesystems" {
+    let info = [0u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for kind in [0xef53u64, 0x58465342, 0x01021994, 0x794c7630, 0x65735546, 0x9fa0] {
+        info[0] = kind
+        info[10] = 0
+        assert !local_read_mount(info)
+        info[10] = 1
+        assert local_read_mount(info) == (kind == 0xef53 || kind == 0x58465342 || kind == 0x01021994)
+    }
+}
+
+test "only anonymous pipes at the current offset permit NOWAIT stream reads" {
+    let info = [0u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for magic in [0x50495045u64, 0x01021994, 0xef53, 0x58465342, 0x65735546] {
+        info[0] = magic
+        for current in [true, false] {
+            assert nowait_source(0x1000, info, current) == (magic == 0x50495045 && current)
+            assert !nowait_source(0xc000, info, current)
+            assert !nowait_source(0x8000, info, current)
+        }
+    }
+}
+
+test "cache reads require one worker vector, a single pin and NOWAIT" {
+    let args = std.bytes.Bytes.zeroed(64)
+    args.put_u32_le(4, 0xc000003e)
+    args.put_u32_le(0, 327)
+    args.put_u32_le(16, 2)
+    args.put_u32_le(32, 1)
+    args.put_u32_le(56, FILE_NOWAIT)
+    for role in [Worker.FileChanges, Worker.DockerFileSetup, Worker.DockerFileAccess] {
+        let policy = worker_policy(role)
+        assert evaluate(policy, args)? == ALLOW
+        for at in [16u64, 20, 32, 36, 48, 52, 56, 60] {
+            let original = std.bytes.load_u32_le(args, at)
+            for value in [0u32, 1, 2, 3, 4, 8, 9, 0xffffffff] {
+                args.put_u32_le(at, value)
+                assert evaluate(policy, args)? == (if value == original { ALLOW } else { EPERM })
+            }
+            args.put_u32_le(at, original)
+        }
+    }
+}

@@ -8,6 +8,7 @@ import sys
 def restrict():
     number, field, op = {
         "tun": (16, 24, 0x400454CA),  # ioctl(TUNSETIFF)
+        "signal-mask": (101, 16, 0x420A),  # ptrace(PTRACE_GETSIGMASK)
         "syscall-info": (101, 16, 0x420E),  # ptrace(PTRACE_GET_SYSCALL_INFO)
     }[sys.argv[1]]
     libc = ctypes.CDLL(None, use_errno=True)

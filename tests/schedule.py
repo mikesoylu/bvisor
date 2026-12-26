@@ -72,5 +72,64 @@ def common():
     check(3, 12)
 
 
+def explicit_thread():
+    import concurrent.futures
+    lib.pthread_self.restype = c.c_ulong
+    priority = c.byref(c.c_int(0))
+    leader = os.getpid()
+    initial = (os.getpriority(os.PRIO_PROCESS, 0), os.sched_getscheduler(0))
+
+    def denied(peer):
+        assert peer != threading.get_native_id()
+        call(141, os.PRIO_PROCESS, peer, 19, error=errno.EPERM)
+        call(142, peer, priority, error=errno.EPERM)
+        call(144, peer, os.SCHED_BATCH, priority, error=errno.EPERM)
+
+    def own():
+        tid = threading.get_native_id()
+        for target in (0, tid, c.c_ulong((1 << 32) | tid)):
+            call(142, target, priority)
+            call(142, target, None, error=errno.EINVAL)
+            call(142, target, 1, error=errno.EFAULT)
+            call(142, target, c.byref(c.c_int(1)), error=errno.EINVAL)
+        call(141, os.PRIO_PGRP, 0, 19, error=errno.EPERM)
+        call(141, os.PRIO_PROCESS, tid, -1, error=errno.EPERM)
+        call(144, tid, os.SCHED_RR, priority, error=errno.EPERM)
+        # libc spells the calling thread as a positive TID.
+        me = c.c_ulong(lib.pthread_self())
+        assert lib.pthread_setschedparam(me, os.SCHED_BATCH, priority) == 0
+        assert lib.pthread_setschedprio(me, 0) == 0
+        os.sched_setparam(tid, os.sched_param(0))
+        os.setpriority(os.PRIO_PROCESS, tid, 19)
+        assert os.sched_getscheduler(tid) == os.SCHED_BATCH
+        assert os.getpriority(os.PRIO_PROCESS, 0) == 19
+        assert os.sched_getparam(tid).sched_priority == 0
+        return tid
+
+    def worker():
+        denied(leader)
+        tid = own()
+        # The same selector operates on an existing advisory policy.
+        call(314, tid, attrs(0, 6), 0)
+        call(142, tid, priority)
+        check(0, 6, tid)
+        os.sched_setscheduler(tid, os.SCHED_BATCH, os.sched_param(0))
+        os.setpriority(os.PRIO_PROCESS, tid, 14)
+        check(3, 14, 0)
+        denied(leader)
+        return tid
+
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        tid = pool.submit(worker).result()
+        denied(tid)
+        assert (os.getpriority(0, 0), os.sched_getscheduler(0)) == initial
+        assert own() == leader
+        assert pool.submit(threading.get_native_id).result() == tid
+        pool.submit(check, 3, 14, tid).result()
+
+
 if __name__ == "__main__":
-    common()
+    if sys.argv[1:] == ["thread"]:
+        explicit_thread()
+    else:
+        common()

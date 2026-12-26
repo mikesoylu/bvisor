@@ -1,0 +1,79 @@
+namespace bvisor
+
+// Linux ties /proc/sysvipc/shm to the PID and IPC namespaces of its
+// opener. A descriptor opened by the trusted launch stub can therefore
+// report the last actor after exit, including implicit detach on exit.
+// It is sent and closed before hooks or guest code can run.
+fn publish_shm_view(gate: i32) needs { Linux } fails { std.os.Errno } {
+    let fd = open("/proc/sysvipc/shm", NOFOLLOW | CLOEXEC, 0) ?? {
+        // Absence of proc IPC accounting should not prevent launching
+        // an application with no System V shared memory.
+        send(gate, "shm-unavailable")?
+        return
+    }
+    defer close(fd)
+    send_fds(gate, "shm-view", [fd])?
+}
+
+fn receive_shm_view(gate: i32) -> i32 needs { Linux } fails { Error, std.os.Errno, std.Malformed } {
+    ensure(readable(gate, 10000), "timed out waiting for shared memory accounting")?
+    let msg = receive_fds(gate, 4096)?
+    errdefer close_all(msg.fds)
+    if msg.body == "shm-unavailable" && msg.fds.is_empty() { return -1 }
+    ensure(msg.body == "shm-view" && msg.fds.len() == 1,
+        if msg.body.is_empty() { "missing shared memory accounting" } else { msg.body.clone() })?
+    let fd = msg.fds[0]
+    // Both sides still have the same trusted proc mount. Compare the
+    // object and reject writable and path-only descriptors.
+    let expected = open("/proc/sysvipc/shm", O_PATH | NOFOLLOW | CLOEXEC, 0)?
+    defer close(expected)
+    ensure(fs_type(fd)? == 0x9fa0 && node_kind(stat_words(fd)?) == 0x8000 &&
+        (Linux.fcntl(fd, 3, 0)? & (O_PATH | 3)) == 0 && same_namespace(fd, expected)?,
+        "invalid shared memory accounting descriptor")?
+    fd
+}
+
+@derive(Copy)
+struct ShmViewer {
+    reader: u32 = 0
+    meter: i32 = -1
+    ns: i32 = -1
+}
+
+fn private_shm_table(k: Kernel, request: Option<Request>) -> i32 {
+    if k.system_guest || k.queues.shared { return -1 }
+    if k.queues.reader(request) == 0 { return if k.shm.guest_meter { k.shm.meter } else { -1 } }
+    let .Some(r) = request else { return -1 }
+    k.shm.readers.lookup(r.fd) ?? -1
+}
+
+fn shm_viewer(k: Kernel, request: Option<Request>) -> ShmViewer needs { Linux } fails { std.os.Errno } {
+    let reader = k.queues.reader(request)
+    let meter = private_shm_table(k, request)
+    if meter >= 0 { return ShmViewer { reader, meter } }
+    // A system guest has its own namespace services. A missing private
+    // table can only use the live translation for this precise reader.
+    let ns = ipc_reader(k.init_pid, request) ?? { fail std.os.Errno { code: 3 } }
+    ShmViewer { reader, ns }
+}
+
+test "shared memory readers require the registered listener, never a sibling's table" {
+    provide { Linux, std.sys.Clock.Fixed } {
+        let k = Kernel.new("", "", "", false)
+        k.shm.application = true
+        k.shm.guest_meter = true
+        k.shm.meter = 30
+        let r = Request { fd: 7, tid: 10, id: 1, nr: 31, a: 0, b: 2, c: 0 }
+        assert shm_viewer(k, .None)?.meter == 30 && shm_viewer(k, .Some(r))?.meter == 30
+        k.queues.new_reader(r.fd)?
+        k.shm.readers.insert(r.fd, 31)
+        assert shm_viewer(k, .Some(r))?.meter == 31 && shm_viewer(k, .None)?.meter == 30
+        r.fd = 8
+        k.queues.new_reader(r.fd)?
+        assert private_shm_table(k, .Some(r)) == -1
+        k.shm.readers.insert(r.fd, 32)
+        assert shm_viewer(k, .Some(r))?.meter == 32
+        k.queues.shared = true
+        assert private_shm_table(k, .Some(r)) == -1 && private_shm_table(k, .None) == -1
+    }
+}
