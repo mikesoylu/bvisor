@@ -14,6 +14,9 @@ struct FileTable {
     // Set only at an observed CLONE_FILES from a known private
     // table. Starting to track a slot is no proof of membership.
     tracked_sharing: bool = false
+    // Records how the table was shared. It does not establish an
+    // immutable slot or permit reusing any descriptor flags.
+    threads_only: bool = false
     // Each return to one member invalidates every cached descriptor
     // flag. Do this in constant time even for large file tables.
     epoch: u64 = 0
@@ -456,7 +459,11 @@ fn FileTables.created_memory(mut t: FileTables, tid: i32, result: u64, flags: u3
     true
 }
 
-fn FileTables.born(mut t: FileTables, parent: i32, child: i32, share: bool) needs { Linux } {
+@derive(Copy)
+enum FileSharing { CopySlots, SameProcess, OtherProcess }
+
+fn FileTables.born(mut t: FileTables, parent: i32, child: i32, mode: FileSharing) needs { Linux } {
+    let share = !(mode is .CopySlots)
     if t.limit == 0 { return }
     t.leave(child)
     let private_parent = t.exclusive.contains(parent)
@@ -467,6 +474,7 @@ fn FileTables.born(mut t: FileTables, parent: i32, child: i32, share: bool) need
     let .Some(table) = t.tables.remove(id) else { return }
     if share {
         if private_parent { table.tracked_sharing = table.members == 1 }
+        table.threads_only = (mode is .SameProcess) && table.tracked_sharing && (table.members == 1 || table.threads_only)
         table.members = table.members + 1
         t.owners.insert(child, id)
     } else if t.used + table.slots.len() <= FILE_SLOTS {
@@ -491,6 +499,15 @@ fn FileTables.sole_stopped_task(t: FileTables, tid: i32) -> bool {
     let .Some(id) = t.owners.lookup(tid) else { return false }
     let .Some(table) = t.tables.get_view(id) else { return false }
     table.tracked_sharing && table.members == 1
+}
+
+// This test is specific to an unaddressed send in the issuing task.
+// A sibling may still change the slot right up to the kernel lookup.
+fn FileTables.thread_sender(t: FileTables, tid: i32) -> bool {
+    if t.limit == 0 || tid <= 0 { return false }
+    let .Some(id) = t.owners.lookup(tid) else { return false }
+    let .Some(table) = t.tables.get_view(id) else { return false }
+    table.tracked_sharing && table.threads_only && table.members > 1
 }
 
 // Use these checks only for a task held in a verified ptrace stop.
@@ -739,7 +756,7 @@ test "path-only pipe identities never supply a data or duplication handle" {
         t.pipe_marks.insert(fd, PipeIdentity { mount: 1, inode: 2 })
         t.record(12, 4, fd, .Some(1))
         let _ = t.exclusive.insert(12)
-        t.born(12, 13, false)
+        t.born(12, 13, .CopySlots)
         assert t.tracked_flag(12, 4) && !t.tracked(12, 4)
         assert t.tracked_flag(13, 4) && t.pin(13, 4) < 0
         t.remove_slots(12, 4, 4)
@@ -769,8 +786,8 @@ test "sparse aliases share descriptions and invalidate independent range flags" 
         }
         assert t.refs.len() == 1 && t.used == 5
         let _ = t.shmem.insert(pin)
-        t.born(12, 13, false)
-        t.born(12, 14, true)
+        t.born(12, 13, .CopySlots)
+        t.born(12, 14, .OtherProcess)
         t.remove_slots(14, FUSE_FIRST, FUSE_END)
         assert t.pin(12, FUSE_FIRST) < 0 && t.pin(13, FUSE_FIRST) == pin && t.used == 7
         t.remove_slots(13, 0, 0xffffffff)
@@ -782,6 +799,31 @@ test "sparse aliases share descriptions and invalidate independent range flags" 
     }
 }
 
+test "thread senders cannot imply exclusive slots or cross a shared process" {
+    provide { Linux } {
+        let t = FileTables { limit: 3 }
+        defer t.release()
+        t.born(8, 9, .SameProcess)
+        assert !t.thread_sender(8) && !t.thread_sender(9)
+        t.detach(11, 11, true)
+        t.born(11, 12, .SameProcess)
+        t.born(12, 13, .SameProcess)
+        assert t.thread_sender(11) && t.thread_sender(13)
+        assert !t.sole_stopped_task(11) && !t.sole_stopped_task(12)
+        t.born(13, 14, .OtherProcess)
+        assert !t.thread_sender(11) && !t.thread_sender(14)
+        t.leave(14)
+        assert !t.thread_sender(13)
+        t.leave(12)
+        t.leave(13)
+        assert !t.thread_sender(11) && t.sole_stopped_task(11)
+        t.born(11, 15, .SameProcess)
+        assert t.thread_sender(15)
+        t.detach(15, 15, false)
+        assert !t.thread_sender(15) && !t.thread_sender(11)
+    }
+}
+
 test "only a tracked private origin proves sole use after a sharing lifetime" {
     provide { Linux } {
         let t = FileTables { limit: 3 }
@@ -790,22 +832,22 @@ test "only a tracked private origin proves sole use after a sharing lifetime" {
         // owner and a valid pin, cannot establish exclusivity.
         t.record(9, 5, open("/dev/null", CLOEXEC, 0)?, .Some(1))
         assert !t.sole_stopped_task(9)
-        t.born(9, 10, true)
+        t.born(9, 10, .OtherProcess)
         t.leave(10)
         assert !t.sole_stopped_task(9)
         t.leave(9)
         t.detach(11, 11, true)
         assert t.sole_stopped_task(11)
-        t.born(11, 12, true)
-        t.born(12, 13, true)
+        t.born(11, 12, .OtherProcess)
+        t.born(12, 13, .OtherProcess)
         t.leave(12)
         assert !t.sole_stopped_task(11) && !t.sole_stopped_task(13)
         t.detach(13, 13, false)
         assert t.sole_stopped_task(11) && t.sole_stopped_task(13)
         assert !t.exclusive.contains(11)
-        t.born(11, 14, true)
-        t.born(14, 15, true)
-        t.born(11, 16, true)
+        t.born(11, 14, .OtherProcess)
+        t.born(14, 15, .OtherProcess)
+        t.born(11, 16, .OtherProcess)
         // A nonleader exec retires two members from the original
         // table. A separate peer still owns it.
         t.detach(15, 14, true)
@@ -834,13 +876,13 @@ test "fork copies references and CLONE_FILES shares the slot map" {
         let kept = t.entry(11, 5) ?? { assert false; return }
         assert cleared.cloexec.is_none() && kept.cloexec == .Some(1u32)
         let _ = t.exclusive.insert(11)
-        t.born(11, 14, false)
+        t.born(11, 14, .CopySlots)
         let copied = t.entry(14, 5) ?? { assert false; return }
         assert t.exclusive.contains(14) && copied.cloexec == .Some(1u32)
         t.leave(14)
-        t.born(11, 12, true)
+        t.born(11, 12, .OtherProcess)
         assert !t.exclusive.contains(11) && !t.exclusive.contains(12)
-        t.born(12, 13, false)
+        t.born(12, 13, .CopySlots)
         let unknown = t.entry(13, 5) ?? { assert false; return }
         assert t.exclusive.contains(13) && unknown.cloexec.is_none()
         assert t.used == 4 && t.refs.lookup(one) == .Some(4u64)
@@ -866,8 +908,8 @@ test "slot flags have a fresh lifetime after the final sharing peer leaves" {
         let r = Request { fd: -4, id: 20u64 << 32, tid: 20, nr: 72, a: 3, b: 1, c: 0 }
         assert t.flag_reader(r)
         for i in 0..3 {
-            t.born(20, 21, true)
-            t.born(21, 22, true)
+            t.born(20, 21, .OtherProcess)
+            t.born(21, 22, .OtherProcess)
             t.leave(21)
             assert !t.flag_reader(r)
             if i == 1 { t.detach(22, 22, false) }

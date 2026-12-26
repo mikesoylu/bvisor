@@ -27,6 +27,20 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
     name = root + "/lock"
     with open(name, "wb") as out:
         out.write(b"abcdef")
+    if limit > 1025:
+        # Both endpoints can be above the dispatch range. The alias
+        # must survive replacement of its original slot and a failed
+        # dup3, retaining its own per-slot close-on-exec bit.
+        fd = os.open(name, os.O_RDONLY)
+        for old, new in [(1024, 1025), (1025, 1024), (1024, 510)]:
+            assert os.dup2(fd, old, inheritable=False) == old
+            assert os.dup2(old, new) == new
+            assert lib.syscall(292, old, new, 1) == -1 and ctypes.get_errno() == errno.EINVAL
+            assert not os.get_inheritable(old) and os.get_inheritable(new)
+            os.close(old)
+            assert os.lseek(new, 1, 0) == 1 and os.read(fd, 1) == b"b"
+            os.close(new)
+        os.close(fd)
     for slot in (511, 512, 520, 1023, 1024, 4096):
         if slot >= limit:
             continue

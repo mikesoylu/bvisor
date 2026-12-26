@@ -64,10 +64,14 @@ def timestamps(family, host):
         sender.connect(reader.getsockname())
         reader.settimeout(3)
         with reader.dup() as alias:
-            for key, scale in ((29, 1_000), (35, 1)):
+            # Linux supports both classic and explicit time64 selectors.
+            # The time64 base toggle is visible in nanosecond mode too.
+            modes = ((29, 1_000), (35, 1), (63, 1_000), (64, 1))
+            for key, scale in modes:
                 alias.setsockopt(level, key, 1)
-                assert reader.getsockopt(level, key) == 1
-                assert reader.getsockopt(level, 35 if key == 29 else 29) == 0
+                for option, _ in modes:
+                    enabled = option == key or (option == 63 and key == 64)
+                    assert reader.getsockopt(level, option) == enabled
                 start = time.time_ns()
                 sender.send(b"timestamp")
                 end = time.time_ns()
@@ -81,7 +85,7 @@ def timestamps(family, host):
                 assert reader.recvmsg(64, 128)[1] == controls
                 sender.send(b"truncate")
                 assert reader.recvmsg(64, 1)[2] & socket.MSG_CTRUNC
-            reader.setsockopt(level, 35, 0)
+            reader.setsockopt(level, 64, 0)
             sender.send(b"off")
             assert reader.recvmsg(64, 128)[1] == []
         reader.setsockopt(level, 40, 1)
@@ -107,6 +111,44 @@ def timestamps(family, host):
         assert not reader.recvmsg(8, 128)[1]
 
 
+def software_timestamps(family, host):
+    level = socket.SOL_SOCKET
+    receive = 8 | 16  # SOF_TIMESTAMPING_RX_SOFTWARE | SOF_TIMESTAMPING_SOFTWARE
+    with socket.socket(family, socket.SOCK_DGRAM) as sender, socket.socket(family, socket.SOCK_DGRAM) as reader:
+        reader.bind((host, 0))
+        sender.connect(reader.getsockname())
+        with reader.dup() as alias:
+            for selected, short, active in ((37, 0, 37), (65, 0, 65), (37, 64, 65), (65, 29, 37)):
+                mode = receive if short == 0 else struct.pack("=II", receive, 0)
+                alias.setsockopt(level, selected, mode)
+                if short:
+                    reader.setsockopt(level, short, 1)
+                assert reader.getsockopt(level, 37) == receive
+                assert reader.getsockopt(level, 65) == (receive if active == 65 else 0)
+                assert struct.unpack("=II", alias.getsockopt(level, active, 8)) == (receive, 0)
+                start = time.time_ns()
+                sender.send(b"software time")
+                end = time.time_ns()
+                data, records, flags, _ = reader.recvmsg(32, 128, socket.MSG_PEEK)
+                assert not flags and data == b"software time"
+                assert alias.recvmsg(32, 128)[1] == records
+                assert records[-1][:2] == (level, active)
+                sec, ns, a, b, c, d = struct.unpack("=6Q", records[-1][2])
+                assert start <= sec * 1_000_000_000 + ns <= end
+                assert (a, b, c, d) == (0, 0, 0, 0)
+                if short:
+                    assert len(records) == 2 and records[0][:2] == (level, short)
+                    assert struct.unpack("=QQ", records[0][2]) == (sec, ns // (1000 if short == 29 else 1))
+                    alias.setsockopt(level, short, 0)
+                else:
+                    assert len(records) == 1
+                reader.setsockopt(level, active, 0)
+            sender.send(b"done")
+            assert reader.recvmsg(32, 128)[1] == []
+
+
+software_timestamps(socket.AF_INET, "127.0.0.1")
+software_timestamps(socket.AF_INET6, "::1")
 timestamps(socket.AF_INET, "127.0.0.1")
 timestamps(socket.AF_INET6, "::1")
 

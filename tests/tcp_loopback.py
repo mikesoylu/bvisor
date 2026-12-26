@@ -68,7 +68,52 @@ def rows(s):
     return data
 
 
+def handshake_information(family, host):
+    def value(row, offset):
+        return struct.unpack_from("I", row, offset)[0]
+
+    def info(s):
+        return s.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 248)
+
+    with stream(family) as listener, stream(family) as writer:
+        writer.setsockopt(6, socket.TCP_MAXSEG, 1200)
+        listener.setsockopt(6, socket.TCP_MAXSEG, 1440)
+        assert writer.getsockopt(6, socket.TCP_MAXSEG) == 1200
+        listener.bind((host, 0))
+        listener.listen(5)
+        writer.connect(listener.getsockname())
+        listener.setsockopt(6, socket.TCP_MAXSEG, 1000)
+        with listener.accept()[0] as reader, writer.dup() as alias:
+            row = info(writer)
+            overhead = 12 if row[5] & 1 else 0
+            send_size = 1200 - overhead
+            for current, local in ((alias, 1200), (reader, 1440)):
+                row = info(current)
+                assert len(row) == 248 and row[0] == 1
+                assert value(row, 8) >= 200000
+                assert value(row, 16) == current.getsockopt(6, socket.TCP_MAXSEG) == send_size
+                assert value(row, 60) == (65535 if family == 2 else 65536)
+                assert value(row, 80) >= 10 and value(row, 76) > value(row, 80)
+                assert value(row, 84) == local - overhead, (value(row, 84), local, overhead)
+                short = current.getsockopt(6, socket.TCP_INFO, 20)
+                assert len(short) == 20 and value(short, 16) == send_size
+            alias.setsockopt(6, socket.TCP_MAXSEG, 900)
+            assert writer.getsockopt(6, socket.TCP_MAXSEG) == send_size
+            data = b"z" * (send_size * 2 + 9)
+            assert alias.sendmsg([data[:100], data[100:]]) == len(data)
+            assert reader.recv(len(data), socket.MSG_WAITALL) == data
+            tx, rx = info(writer), info(reader)
+            assert value(tx, 156) >= 3 and value(rx, 152) >= 3
+            assert value(tx, 136) >= value(tx, 156) and value(rx, 140) >= value(rx, 152)
+            assert value(rx, 20) <= send_size
+        with stream(family) as second:
+            second.connect(listener.getsockname())
+            with listener.accept()[0] as child:
+                assert child.getsockopt(6, socket.TCP_MAXSEG) == 1000 - overhead
+
+
 for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
+    handshake_information(family, host)
     # A second client's data can wake accept before an earlier idle
     # connection. The deferred FIN must later make that client visible.
     with stream(family) as server, stream(family) as idle, stream(family) as ready:

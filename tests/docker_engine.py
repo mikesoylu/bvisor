@@ -311,7 +311,8 @@ CHECKS = r"""
     runb --root "$bundle/.bvisor/tasks" export-metrics "$actor" >/tmp/queue-metrics
     awk '/^bvisor_mqueue_owned_messages_total[{]/ && $NF >= 2 { seen=1 }
          /^bvisor_vfs_masks_total[{]/ && $NF >= 2 { reused=1 }
-         END { exit !(seen && reused) }' /tmp/queue-metrics || { cat /tmp/queue-metrics; exit 1; }
+         /^bvisor_vfs_actor_credentials_total[{]/ && $NF >= 2 { checked=1 }
+         END { exit !(seen && reused && checked) }' /tmp/queue-metrics || { cat /tmp/queue-metrics; exit 1; }
     docker rm -f "$actor"
     # First taskset runs in a child targeting the shell. The second
     # replaces that same shell, so its explicit PID now selects itself.

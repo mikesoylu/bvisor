@@ -14,10 +14,15 @@ struct DockerFiles {
     ceiling: u32 = 0
     identity: std.bytes.Bytes = std.bytes.Bytes.new()
     inodes: [u64; 2] = [0, 0]
+    // The group version identifies an immutable, verified group list
+    // used to start the current worker. Zero means no verified binding.
+    group_version: u64 = 0
+    claim: FileClaim = FileClaim {}
+    credential_hits: u64 = 0
 }
 
-// Credentials are not cached by PID. Read every ID and capability
-// from one complete status record while the thread is stopped. Linux
+// On a miss read every ID and capability from one complete status
+// record while the thread is stopped. Linux
 // uses the fsuid and fsgid for traversal, permission and ownership.
 priv fn file_identity(status: str, ceiling: u32) -> std.bytes.Bytes fails { std.os.Errno } {
     let users = credential_ids(status, "Uid:")?
@@ -57,11 +62,9 @@ priv fn validate_file_identity(data: [u8], ceiling: u32) fails { std.os.Errno } 
 priv fn same_access_identity(status: str) -> bool {
     let users = credential_ids(status, "Uid:") ?? { return false }
     let gids = credential_ids(status, "Gid:") ?? { return false }
-    if users[0] != users[3] || gids[0] != gids[3] { return false }
     let effective = system_capabilities(status, "CapEff:") ?? { return false }
     let permitted = system_capabilities(status, "CapPrm:") ?? { return false }
-    let access = if users[0] == 0 { permitted } else { 0 }
-    ((access ^ effective) & FILE_ACTOR_CAPS.to_u64()) == 0
+    matching_access(PrimaryIds { users, gids }, effective, permitted)
 }
 
 fn ApplicationVfs.file_actor(mut v: ApplicationVfs, r: Request) -> bool needs { Linux } fails { std.os.Errno } {
@@ -69,12 +72,27 @@ fn ApplicationVfs.file_actor(mut v: ApplicationVfs, r: Request) -> bool needs { 
     if !r.valid() { fail std.os.Errno { code: 2 } }
     let label = docker_worker_label("/proc/${r.tid}/attr/apparmor/current") ?? 0
     if label == 0 || label != v.docker.label { return false }
+    if v.worker >= 0 && v.docker.claim.reuse && v.docker.claim.accepts(r) {
+        if !r.valid() { fail std.os.Errno { code: 2 } }
+        v.docker.credential_hits = v.docker.credential_hits + 1
+        return true
+    }
     let status = guest_credential_status(r.tid)
-    if (r.nr == 21 || r.nr == 269 || (r.nr == 439 && (r.d & 512) == 0)) &&
-        !same_access_identity(status) { return false }
+    if real_access(r) && !same_access_identity(status) { return false }
     let identity = file_identity(status, v.docker.ceiling) ?? { return false }
     if !r.valid() { fail std.os.Errno { code: 2 } }
-    if v.worker >= 0 && v.docker.identity.view_of() == identity.view_of() { return true }
+    if v.worker < 0 || v.docker.identity.view_of() != identity.view_of() {
+        v.docker.group_version = 0
+        v.docker.claim.reuse = false
+        v.docker.claim.status = ""
+        v.replace_file_actor(move identity)?
+    }
+    if v.docker.claim.accepts(r) { v.docker.claim.status = status }
+    true
+}
+
+priv fn ApplicationVfs.replace_file_actor(mut v: ApplicationVfs, move identity: std.bytes.Bytes)
+    needs { Linux } fails { std.os.Errno } {
     close(v.worker)
     v.worker = -1
     v.docker.inodes = [0, 0]
@@ -94,7 +112,6 @@ fn ApplicationVfs.file_actor(mut v: ApplicationVfs, r: Request) -> bool needs { 
     if Linux.recv(pair.0, mut ready, 0x20)? != 1 || ready[0] != 1 { fail std.os.Errno { code: 5 } }
     v.docker.identity = identity
     v.worker = pair.0
-    true
 }
 
 // The guest's PID-only proc mount has no entry for this worker. Keep a
@@ -190,6 +207,80 @@ test "the filesystem actor checks for matching real access credentials" {
     assert !same_access_identity("Uid:\t0\t0\t0\t0\nGid:\t1\t2\t1\t2\n${caps}")
     assert !same_access_identity("Uid:\t1\t1\t1\t1\nGid:\t0\t0\t0\t0\n${caps}")
     assert !same_access_identity("")
+}
+
+test "filesystem claims require a live matching task and immutable group membership" {
+    let ids = "Uid:\t0\t0\t0\t0\nGid:\t4\t4\t4\t4\nGroups:\t5 7 7 \nNStgid:\t1\n"
+    let status = "${ids}CapInh:\t0\nCapPrm:\t1b\nCapEff:\t1b\nCapBnd:\t1b\nCapAmb:\t0\n"
+    let f = DockerFiles { identity: file_identity(status, FILE_ACTOR_CAPS)? }
+    let tracer = CloneTracer { backend: .Systrap }
+    let r = Request { fd: 7, id: 1, tid: 10, nr: 257, a: 0, b: 0, c: 0 }
+    tracer.identities.new_group(10, TaskGroup {})
+    f.start_claim(tracer, r)
+    assert f.claim.accepts(r) && !f.claim.reuse
+    f.claim.status = status
+    f.finish_claim(mut tracer.credentials)
+    assert !f.claim.accepts(r) && f.group_version != 0
+    f.start_claim(tracer, r)
+    assert f.claim.reuse && f.claim.accepts(r)
+    r.id = 2
+    assert !f.claim.accepts(r)
+    f.finish_claim(mut tracer.credentials)
+
+    tracer.identities.new_group(11, TaskGroup {})
+    tracer.credentials.born(10, 11)
+    r.tid = 11
+    f.start_claim(tracer, r)
+    assert f.claim.reuse
+    f.finish_claim(mut tracer.credentials)
+    tracer.credentials.set_groups(11, std.bytes.Bytes.new())
+    f.start_claim(tracer, r)
+    assert !f.claim.reuse
+    f.finish_claim(mut tracer.credentials)
+    r.tid = 10
+    tracer.calls.insert(10, PendingTranslation { original: std.bytes.Bytes.new(), tid_output: 0 })
+    f.start_claim(tracer, r)
+    assert !f.claim.accepts(r)
+    let _ = tracer.calls.remove(10)
+    tracer.credentials.forget(10)
+    f.start_claim(tracer, r)
+    assert !f.claim.reuse
+}
+
+test "filesystem claims compare real IDs, fsids, capabilities and access mode" {
+    let ids = "Uid:\t0\t0\t0\t0\nGid:\t4\t4\t4\t4\nGroups:\t5 7 7 \nNStgid:\t1\n"
+    let status = "${ids}CapInh:\t0\nCapPrm:\t1b\nCapEff:\t1\nCapBnd:\t1b\nCapAmb:\t0\n"
+    let f = DockerFiles { identity: file_identity(status, FILE_ACTOR_CAPS)? }
+    let tracer = CloneTracer { backend: .Ptrace }
+    let r = Request { fd: 7, id: 1, tid: 10, nr: 439, a: 0, b: 0, c: 0 }
+    tracer.identities.new_group(10, TaskGroup {})
+    r.d = 512
+    f.start_claim(tracer, r)
+    f.claim.status = status.clone()
+    f.finish_claim(mut tracer.credentials)
+    f.start_claim(tracer, r)
+    assert f.claim.reuse && f.claim.accepts(r)
+    r.d = 0
+    assert !f.claim.accepts(r)
+    f.finish_claim(mut tracer.credentials)
+    f.start_claim(tracer, r)
+    assert !f.claim.reuse
+    f.finish_claim(mut tracer.credentials)
+    r.d = 512
+    let previous = primary_ids(status)?
+    for which in [0u32, 1, 2, 3] {
+        let current = previous
+        let caps = docker_authority(status)?
+        if which == 0 { current.users[0] = 5 }
+        if which == 1 { current.users[3] = 5 }
+        if which == 2 { current.gids[3] = 5 }
+        if which == 3 { caps.effective = 0 }
+        tracer.credentials.ids.insert(10, current)
+        tracer.credentials.authorities.insert(10, caps)
+        f.start_claim(tracer, r)
+        assert !f.claim.reuse
+        f.finish_claim(mut tracer.credentials)
+    }
 }
 
 test "filesystem actor uses fsids and exact supplementary membership" {

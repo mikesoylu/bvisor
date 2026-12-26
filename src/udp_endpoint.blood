@@ -74,6 +74,7 @@ struct UdpEndpoint {
     relayed: bool = false
     echo: bool = false
     echo_order: u64 = 0
+    retain_source: bool = false
     bound: bool = false
     connected: bool = false
     closed: u32 = 0
@@ -84,7 +85,7 @@ struct UdpEndpoint {
     notified: bool = false
     error: u32 = 0
     drops: u32 = 0
-    stamp_mode: u32 = 0
+    stamps: DatagramStamps = DatagramStamps {}
     report_drops: bool = false
     segment: u32 = 0
     gro: bool = false
@@ -294,28 +295,54 @@ test "binding a private low port follows the effective bind capability" {
 
 // A specific IPv6 bind implicitly makes the description IPv6-only.
 // A dual-stack wildcard can still select ::1 at connect or accept.
+// A zero-port bind can hold just the source address. The option
+// controls future binds. Turning it off does not undo an existing bind.
+fn UdpEndpoint.defer_port(mut ep: UdpEndpoint, address: UdpAddress, mode: IpBind) -> bool {
+    if mode is .Automatic || address.port != 0 || ep.setting(0, 24) == 0 { return false }
+    ep.bound_address(address, mode)
+    true
+}
+
+fn UdpEndpoint.private_port_options(ep: UdpEndpoint) -> bool {
+    ep.retain_source || ep.setting(0, 24) != 0 || ep.setting(0, 51) != 0
+}
+
+// Linux accepts IP_LOCAL_PORT_RANGE as a host-order integer with
+// two 16-bit limits. Only limits inside the namespace range apply.
+// Zero restores the corresponding namespace default.
+fn UdpEndpoint.port_range(ep: UdpEndpoint, first: u64, last: u64) -> (u64, u64) {
+    let value = ep.setting(0, 51).to_u64()
+    let low = value & 65535
+    let high = value >> 16
+    let start = if low >= first && low <= last { low } else { first }
+    (start, if high >= start && high <= last { high } else { last })
+}
+
 fn UdpEndpoint.bound_address(mut ep: UdpEndpoint, address: UdpAddress, mode: IpBind) {
     ep.local = address
-    ep.bound = !(mode is .Automatic)
+    if !(mode is .Automatic) { ep.retain_source = address.port == 0 }
+    ep.bound = !(mode is .Automatic) && address.port != 0
     if ep.family == 10 && !address.wild() && !address.ipv4() { ep.v6only = true }
 }
 
 fn UdpDomain.assign(mut d: UdpDomain, index: u64, address: UdpAddress, mode: IpBind) fails { std.os.Errno } {
     let explicit = !(mode is .Automatic)
-    let addr = address
+    let addr = if !explicit && d.endpoints[index].retain_source { d.endpoints[index].local } else { address }
     if d.endpoints[index].local.port != 0 { fail std.os.Errno { code: 22 } }
     if d.endpoints[index].echo { d.echo_bind(index, address, mode)?; return }
     if !addr.wild() && !addr.loopback() && !addr.multicast() && !addr.broadcast() &&
         !(!d.link.channels.is_empty() && addr.on_link()) { fail std.os.Errno { code: 99 } }
+    if d.endpoints[index].defer_port(addr, mode) { return }
     if addr.port != 0 {
         if addr.port.to_u64() < d.floor && !(mode is .Service) { fail std.os.Errno { code: 13 } }
         if !d.free_port(index, addr, false) { fail std.os.Errno { code: 98 } }
     } else {
         if d.last < d.first { fail std.os.Errno { code: 11 } }
-        let count = d.last - d.first + 1
-        if d.next == 0 { d.next = d.endpoints[index].cookie % count }
+        let ports = d.endpoints[index].port_range(d.first, d.last)
+        let count = ports.1 - ports.0 + 1
+        if d.next == 0 || d.next >= count { d.next = d.endpoints[index].cookie % count }
         for _ in 0..count {
-            addr.port = (d.first + d.next).to_u16()
+            addr.port = (ports.0 + d.next).to_u16()
             d.next = (d.next + 1) % count
             if d.free_port(index, addr, true) { break }
             addr.port = 0
@@ -381,7 +408,8 @@ fn UdpDomain.change(mut d: UdpDomain, index: u64, r: Request) needs { Linux } fa
     if r.nr == 42 && std.bytes.load_u16_le(raw, 0) == 0 {
         d.endpoints[index].connected = false
         d.endpoints[index].peer = udp_any(family)
-        if !d.endpoints[index].bound { d.endpoints[index].local = udp_any(family) }
+        if d.endpoints[index].retain_source { d.endpoints[index].local.port = 0 }
+        else if !d.endpoints[index].bound { d.endpoints[index].local = udp_any(family) }
         return
     }
     let addr = d.endpoints[index].address(raw, r.nr == 49)?
@@ -405,6 +433,38 @@ fn UdpEndpoint.name(ep: UdpEndpoint, r: Request, access: InlineAccess) needs { L
     let pins = SubmissionPins { access }
     defer release_pins(pins)
     socket_sized(mut pins, r, r.b, size, r.c, addr.sockaddr(ep.family))?
+}
+
+test "local port ranges honor both per-socket and namespace limits" {
+    let d = UdpDomain { first: 10000, last: 10999, next: 800, reserved: [(10200, 10200)] }
+    let ep = UdpEndpoint { cookie: 1, writer: -1, inode: 0, uid: 0, family: 2, local: udp_any(2) }
+    assert ep.port_range(d.first, d.last) == (10000, 10999)
+    ep.options.insert(51, (12000u32 << 16) | 10100)
+    assert ep.port_range(d.first, d.last) == (10100, 10999)
+    ep.options.insert(51, 10300u32 << 16)
+    assert ep.port_range(d.first, d.last) == (10000, 10300)
+    ep.options.insert(51, (10201u32 << 16) | 10200)
+    d.insert(move ep)
+    d.assign(0, udp_any(2), .Automatic)?
+    assert d.endpoints[0].local.port == 10201
+}
+
+test "UDP can defer selecting an ephemeral port without losing the source address" {
+    let d = UdpDomain { first: 10000, last: 10001 }
+    let addr = UdpAddress { low: UDP_MAPPED | 0x7f000002 }
+    for i in 0..2 {
+        let ep = UdpEndpoint { cookie: i+1, writer: -1, inode: 0, uid: 0, family: 2, local: udp_any(2) }
+        ep.options.insert(24, 1)
+        d.insert(move ep)
+        d.assign(i, addr, .Explicit)?
+        assert d.endpoints[i].local.same_ip(addr) && d.endpoints[i].local.port == 0
+    }
+    for i in 0..2 {
+        d.endpoints[i].options.insert(24, 0)
+        d.assign(i, udp_any(2), .Automatic)?
+        assert d.endpoints[i].local.same_ip(addr) && d.endpoints[i].local.port != 0
+    }
+    assert d.endpoints[0].local.port != d.endpoints[1].local.port
 }
 
 test "UDP dual stack and reserved ephemeral ports use one local port table" {

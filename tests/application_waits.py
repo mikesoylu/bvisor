@@ -2045,3 +2045,180 @@ def observe_children():
     seen["signal consume"] = [pid == child, os.waitstatus_to_exitcode(status)]
     seen["final accounting"] = all(a >= b for a, b in zip(totals(), final))
     print(json.dumps(seen, sort_keys=True))
+
+
+CONTINUED_JOB = r'''
+import os, select, signal, sys, threading
+
+turns = int(sys.argv[1])
+ready, started = os.pipe()
+read, write = os.pipe()
+child = os.fork()
+if not child:
+    for _ in range(2):
+        os.kill(os.getpid(), signal.SIGSTOP)
+        os.write(started, b"c")
+        # Leave the child in a readiness wait. A competing read
+        # syscall stop is also visible to the tracer's waitid and
+        # deliberately sends an ambiguous observation back to Linux.
+        select.select([read], [], [])
+        assert os.read(read, 1) == b"r"
+    os._exit(23)
+fd = os.pidfd_open(child)
+targets = ((os.P_PID, child), (os.P_PIDFD, fd))
+peek = os.WCONTINUED | os.WNOWAIT
+
+def continued(event):
+    assert event.si_pid == child and event.si_uid == os.getuid(), event
+    assert event.si_signo == signal.SIGCHLD and event.si_code == os.CLD_CONTINUED, event
+    assert event.si_status == signal.SIGCONT, event
+
+def no_event():
+    for kind, value in targets:
+        assert os.waitid(kind, value, peek | os.WNOHANG) is None
+
+for cycle in range(2):
+    observed, state = os.waitpid(child, os.WUNTRACED)
+    assert observed == child and os.WSTOPSIG(state) == signal.SIGSTOP
+    no_event()
+    os.kill(child, signal.SIGCONT)
+    assert os.read(ready, 1) == b"c"
+    for _ in range(turns):
+        for kind, target in targets:
+            continued(os.waitid(kind, target, peek))
+            continued(os.waitid(kind, target, peek | os.WEXITED | os.WSTOPPED | os.WNOHANG))
+    if not cycle:
+        observed, state = os.waitpid(child, os.WCONTINUED | os.WNOHANG)
+        assert observed == child and os.WIFCONTINUED(state)
+    else:
+        result = []
+        thread = threading.Thread(target=lambda: result.append(os.waitid(os.P_PIDFD, fd, os.WCONTINUED)))
+        thread.start()
+        thread.join()
+        continued(result.pop())
+    no_event()
+    os.kill(child, signal.SIGCONT)
+    no_event()
+    assert os.write(write, b"r") == 1
+assert os.waitpid(child, 0) == (child, 23 << 8)
+os.close(fd)
+'''
+
+
+CONTINUED_GROUPS = r'''
+import os, select, signal, sys
+
+repeats = int(sys.argv[1])
+ready, started = os.pipe()
+read, release = os.pipe()
+children = []
+for i in range(2):
+    child = os.fork()
+    if not child:
+        os.setpgid(0, 0)
+        os.kill(os.getpid(), signal.SIGSTOP)
+        os.write(started, b"c")
+        # Leave the child in a readiness wait. A competing read
+        # syscall stop is also visible to the tracer's waitid and
+        # deliberately sends an ambiguous observation back to Linux.
+        select.select([read], [], [])
+        assert os.read(read, 1) == b"r"
+        os._exit(17 + i)
+    children.append(child)
+    got, state = os.waitpid(child, os.WUNTRACED)
+    assert got == child and os.WSTOPSIG(state) == signal.SIGSTOP
+
+first, second = children
+peek = os.WCONTINUED | os.WNOWAIT
+mixed = peek | os.WEXITED | os.WSTOPPED | os.WNOHANG
+
+def check(kind, target, flags, child):
+    event = os.waitid(kind, target, flags)
+    assert event and (event.si_pid, event.si_uid) == (child, os.getuid()), event
+    assert (event.si_signo, event.si_code, event.si_status) == (signal.SIGCHLD, os.CLD_CONTINUED, signal.SIGCONT), event
+
+# The first child is stopped and has no continuation. It must not
+# hide the second child's event from the all-children selector.
+os.kill(second, signal.SIGCONT)
+assert os.read(ready, 1) == b"c"
+check(os.P_ALL, 0, peek, second)
+for _ in range(repeats):
+    check(os.P_PGID, second, peek, second)
+    check(os.P_PGID, second, mixed, second)
+check(os.P_PGID, second, os.WCONTINUED, second)
+assert os.waitid(os.P_PGID, second, mixed) is None
+
+# Move the first child before consuming its continuation. The old
+# group must not keep the event and the new selector must find it.
+os.kill(first, signal.SIGCONT)
+assert os.read(ready, 1) == b"c"
+os.setpgid(first, second)
+try:
+    os.waitid(os.P_PGID, first, mixed)
+except ChildProcessError:
+    pass
+else:
+    raise AssertionError("wait after moving child out of process group")
+for _ in range(repeats):
+    check(os.P_PGID, second, peek, first)
+    check(os.P_PGID, second, mixed, first)
+    check(os.P_ALL, 0, peek, first)
+    check(os.P_ALL, 0, mixed, first)
+check(os.P_ALL, 0, os.WCONTINUED, first)
+assert os.waitid(os.P_PGID, second, mixed) is None
+assert os.waitid(os.P_ALL, 0, mixed) is None
+assert os.write(release, b"rr") == 2
+for i, child in enumerate(children):
+    assert os.waitpid(child, 0) == (child, (17 + i) << 8)
+'''
+
+
+CONTINUED_WORKER = r"""
+import os, select, signal, sys, threading
+
+ready, started = os.pipe()
+read, release = os.pipe()
+child = os.fork()
+if not child:
+    os.setpgid(0, 0)
+    parked = threading.Event()
+    def task():
+        # A worker starts the group stop. A continuation is a process
+        # event even when the stopped leader did not send the signal.
+        signal.pthread_kill(threading.get_ident(), signal.SIGSTOP)
+        parked.set()
+        select.select([read], [], [])
+        assert os.read(read, 1) == b"j"
+    worker = threading.Thread(target=task)
+    worker.start()
+    parked.wait()
+    os.write(started, b"w")
+    worker.join()
+    os.write(started, b"l")
+    select.select([read], [], [])
+    assert os.read(read, 1) == b"r"
+    os._exit(8)
+
+fd = os.pidfd_open(child)
+status = os.waitpid(child, os.WUNTRACED)
+assert status[0] == child and os.WSTOPSIG(status[1]) == signal.SIGSTOP
+os.kill(child, signal.SIGCONT)
+targets = ((os.P_PID, child), (os.P_PIDFD, fd), (os.P_ALL, 0), (os.P_PGID, child))
+peek = os.WNOWAIT | os.WCONTINUED
+for phase in range(2):
+    assert os.read(ready, 1) == (b"l" if phase else b"w")
+    for _ in range(int(sys.argv[1])):
+        for kind, target in targets:
+            for extra in (0, os.WNOHANG):
+                event = os.waitid(kind, target, peek | extra)
+                assert event.si_pid == child and event.si_uid == os.getuid(), event
+                assert (event.si_code, event.si_status) == (os.CLD_CONTINUED, signal.SIGCONT), event
+    if not phase:
+        os.write(release, b"j")
+assert os.waitid(os.P_PID, child, os.WCONTINUED).si_code == os.CLD_CONTINUED
+for kind, target in targets:
+    assert os.waitid(kind, target, peek | os.WNOHANG) is None
+os.write(release, b"r")
+assert os.waitpid(child, 0) == (child, 8 << 8)
+os.close(fd)
+"""

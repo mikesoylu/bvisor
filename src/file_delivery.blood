@@ -1,0 +1,225 @@
+namespace bvisor
+
+// Creating a name or truncating an existing file must not be repeated
+// if a signal arrives before ADDFD|SEND returns the new descriptor.
+// Check for competing signals before committing a filesystem change.
+// Finish the operation while stopped, then use a notification only
+// for placement. A failed or unsupported open releases its mask here.
+const OPEN_LISTENER: u32 = 0x52424f50
+
+@derive(Copy)
+struct FileDelivery {
+    listener: i32 = -1
+    file: i32 = -1
+    flags: u32 = 0
+    mask: u64 = 0
+}
+
+fn FileDelivery.release(d: FileDelivery) needs { Linux } {
+    if d.file >= 0 { close(d.file) }
+}
+
+fn open_call(nr: u32) -> bool { nr == 2 || nr == 85 || nr == 257 || nr == 437 }
+
+// The sixth argument is unused by the Linux ABI. Never change an
+// argument that the caller's OCI policy might inspect on recheck.
+fn open_recheck(profile: Option<Profile>) -> bool {
+    sixth_unused(profile, ["open", "creat", "openat", "openat2"])
+}
+
+fn write_open_filter(mut b: std.bytes.Bytes) {
+    for nr in [2u32, 85, 257, 437] {
+        let open = std.bytes.Bytes.new()
+        if nr == 2 || nr == 257 {
+            insn(mut open, 0x20, 0, 0, if nr == 2 { 24 } else { 32 })
+            insn(mut open, 0x45, 1, 0, 0x240)
+            ret(mut open, NOTIFY)
+        }
+        insn(mut open, 0x20, 0, 0, 56)
+        rule(mut open, OPEN_LISTENER, NOTIFY)
+        ret(mut open, TRACE_SCALAR | nr)
+        guarded(mut b, nr, open)
+    }
+}
+
+@derive(Copy)
+priv struct HeldOpenMask { original: u64 = 0, changed: bool = false }
+
+priv fn prepare_delivery(mut k: Kernel, r: Request, mut held: HeldOpenMask)
+    -> FileDelivery needs { Linux } fails { std.os.Errno } {
+    let listener = r.file_listener()
+    if listener < 0 || !r.at_transfer_stop() || !application_paths(k) || !k.vfs.can_change() ||
+        k.restricted.contains(listener) || !k.fuse.target.is_empty() { return FileDelivery {} }
+    let flags = if r.nr == 85 { 0x241u64 } else if r.nr == 2 { r.b } else { r.c }
+    let mode = if r.nr == 85 { r.b } else if r.nr == 2 { r.c } else { r.d }
+    let resolve = 0u64
+    if r.nr == 437 {
+        if r.d < 24 || r.d > 4096 { return FileDelivery {} }
+        let how = r.input(r.c, r.d)?
+        if !application_write_how(how) { return FileDelivery {} }
+        flags = std.bytes.load_u64_le(how, 0)
+        mode = std.bytes.load_u64_le(how, 8)
+        resolve = std.bytes.load_u64_le(how, 16)
+    }
+    if (flags & 0x240) == 0 || !r.valid() { return FileDelivery {} }
+    let path = r.string_bytes(if r.nr == 2 || r.nr == 85 { r.a } else { r.b }, 4096)?
+    // Preserve the same virtual-device lookup as serve_open.
+    if k.fuse.enabled {
+        let name = path.to_str() ?? ""
+        if name.ends_with("fuse") || name.ends_with("/") { return FileDelivery {} }
+    }
+    // Verify the signal mask is available before committing a change.
+    let mask = [0u64]
+    if (Linux.trace_vec(101, 0x420a, r.tid.to_i64(), 8, mut mask) ?? -1) != 0 { return FileDelivery {} }
+    // Ptrace resume can set but does not clear an already pending
+    // signal flag. A notification could be interrupted immediately,
+    // before ADDFD. Change the mask first and decline the worker if a
+    // signal is already pending. No path has changed at this point.
+    delivery_mask(r.tid.to_i32(), 0xfffffffffffbfeff)?
+    held.original = mask[0]
+    held.changed = true
+    if !no_queued_signals(r.tid) { return FileDelivery {} }
+    let .Some(file) = prepare_write(mut k.vfs, r, path, flags, mode, resolve)? else { return FileDelivery {} }
+    FileDelivery { file, listener, flags: flags.to_u32(), mask: mask[0] }
+}
+
+priv fn delivery_mask(tid: i32, mask: u64) needs { Linux } fails { std.os.Errno } {
+    let next = [mask]
+    let _ = Linux.trace_vec(101, 0x420b, tid.to_i64(), 8, mut next)?
+}
+
+fn redirect_open(mut tracer: CloneTracer, tid: i32, move regs: std.bytes.Bytes, delivery: FileDelivery)
+    needs { Linux } fails { std.os.Errno } {
+    let frame = regs.clone()
+    frame.put_u64_le(64, OPEN_LISTENER.to_u64())
+    let _ = tracer.calls.insert(tid, PendingTranslation { original: regs, tid_output: 0, redirected: true, delivery })
+    platform_set(tid, mut frame)?
+    let _ = Linux.trace(101, 24, tid.to_i64(), 0, 0)?
+}
+
+fn stopped_open(mut tracer: CloneTracer, mut kernel: Kernel, r: Request, move regs: std.bytes.Bytes, exec: bool)
+    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let tid = r.tid.to_i32()
+    let held = HeldOpenMask {}
+    let delivery = try { prepare_delivery(mut kernel, r, mut held)? } catch {
+        std.os.Errno { code } => {
+            if held.changed { delivery_mask(tid, held.original)? }
+            observe_call(mut kernel, r, exec)
+            regs.put_u64_le(120, 0xffffffffffffffff)
+            regs.put_u64_le(80, 0xffffffffffffffff - code.to_u64() + 1)
+            platform_set(tid, mut regs)?
+            let _ = Linux.trace(101, 7, tid.to_i64(), 0, 0)?
+            return
+        },
+    }
+    if delivery.file >= 0 { observe_call(mut kernel, r, exec) }
+    else if held.changed { delivery_mask(tid, held.original)? }
+    redirect_open(mut tracer, tid, move regs, delivery)?
+}
+
+priv fn matches_open(call: PendingTranslation, r: Request, site: u64) -> bool {
+    let original = call.original
+    if !call.redirected || call.delivery.file < 0 || original.len() != REG_SIZE ||
+        r.fd < 0 || call.delivery.listener != r.fd || r.flags6 != OPEN_LISTENER || !open_call(r.nr) { return false }
+    std.bytes.load_u64_le(original, 120) == r.nr.to_u64() && std.bytes.load_u64_le(original, 128) == site &&
+        std.bytes.load_u64_le(original, 112) == r.a && std.bytes.load_u64_le(original, 104) == r.b &&
+        std.bytes.load_u64_le(original, 96) == r.c && std.bytes.load_u64_le(original, 56) == r.d &&
+        std.bytes.load_u64_le(original, 72) == r.e
+}
+
+// A marker alone takes the ordinary listener path. A matching pending
+// call can publish its already validated file once, without a path walk.
+fn deliver_open(mut tracer: CloneTracer, mut v: ApplicationVfs, r: Request, site: u64) -> bool needs { Linux } {
+    let tid = r.tid.to_i32()
+    let call = tracer.calls.remove(tid) ?? { return false }
+    let found = call.delivery.file >= 0
+    if found {
+        if matches_open(call, r, site) {
+            let file = call.delivery.file
+            call.delivery.file = -1
+            let owned = false
+            defer { if !owned { close(file) } }
+            try {
+                owned = v.tables.publish(r, file, call.delivery.flags)?
+                v.created = v.created + 1
+                v.changes = v.changes + 1
+            } catch {
+                std.os.Errno { code } => r.respond(0, code.to_u32()),
+            }
+        } else { r.respond(0, 5) }
+    }
+    tracer.calls.insert(tid, call)
+    found
+}
+
+fn finish_open(tid: i32, call: PendingTranslation) needs { Linux } fails { Error, std.os.Errno } {
+    defer call.delivery.release()
+    if call.delivery.listener >= 0 { delivery_mask(tid, call.delivery.mask)? }
+    let regs = platform_regs(tid)?
+    ensure(std.bytes.load_u64_le(regs, 128) == std.bytes.load_u64_le(call.original, 128) &&
+        std.bytes.load_u64_le(regs, 120) == std.bytes.load_u64_le(call.original, 120), "unexpected open exit")?
+    // An unmaskable stop can still cancel delivery. Once a worker
+    // committed the mutation, never restart it from the beginning.
+    let result = std.bytes.load_u64_le(regs, 80)
+    if call.delivery.listener >= 0 && (result == 0xfffffffffffffe00 || result == 0xfffffffffffffdff ||
+        result == 0xfffffffffffffdfe || result == 0xfffffffffffffdfc) {
+        regs.put_u64_le(80, 0xfffffffffffffffc)
+    }
+    regs.put_u64_le(64, std.bytes.load_u64_le(call.original, 64))
+    platform_set(tid, mut regs)?
+}
+
+test "only create and truncate opens redirect from the descriptor worker" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for backend in [TrapPlatform.Systrap, .Ptrace, .Notify] {
+        let config = FilterConfig { backend, guest_fuse: true, file_worker: true }
+        let filter = workload_filter(config)
+        let plain = workload_filter(config, FileRecheck { opens: false })
+        for nr in [2u32, 85, 257, 437] {
+            data.put_u32_le(0, nr)
+            for flags in [0u32, 1, 2, 0x80002, 0x800c1, 0x242, 0x202] {
+                data.put_u32_le(if nr == 2 { 24 } else { 32 }, flags)
+                data.put_u64_le(56, 0)
+                let stop = backend.traced() && (nr == 85 || nr == 437 || (flags & 0x240) != 0)
+                assert evaluate(filter, data)? == (if stop { TRACE_SCALAR | nr } else { NOTIFY })
+                assert evaluate(plain, data)? == NOTIFY
+                data.put_u64_le(56, OPEN_LISTENER.to_u64())
+                assert evaluate(filter, data)? == NOTIFY
+            }
+        }
+    }
+    let profile = Profile { defaultAction: "SCMP_ACT_ALLOW", syscalls: [
+        Syscall { names: ["openat"], action: "SCMP_ACT_ERRNO",
+            args: [Argument { index: 5, op: "SCMP_CMP_EQ", value: 1 }] }] }
+    assert !open_recheck(.Some(profile.clone()))
+    profile.syscalls[0].args[0].index = 2
+    assert open_recheck(.Some(profile)) && open_recheck(.None)
+}
+
+test "file placement requires the pending listener, call, arguments and return site" {
+    let regs = std.bytes.Bytes.zeroed(REG_SIZE)
+    regs.put_u64_le(120, 257)
+    regs.put_u64_le(128, 100)
+    regs.put_u64_le(112, 3)
+    regs.put_u64_le(104, 128)
+    regs.put_u64_le(96, 0xc1)
+    let call = PendingTranslation { original: regs, tid_output: 0, redirected: true,
+        delivery: FileDelivery { file: 12, listener: 11, flags: 0xc1 } }
+    let r = Request { tid: 14, id: 17, fd: 11, nr: 257, a: 3, b: 128, c: 0xc1, flags6: OPEN_LISTENER }
+    assert matches_open(call, r, 100) && !matches_open(call, r, 101)
+    r.fd = 13
+    assert !matches_open(call, r, 100)
+    r.fd = 11
+    r.flags6 = 0
+    assert !matches_open(call, r, 100)
+    r.flags6 = OPEN_LISTENER
+    for offset in [112u64, 104, 96, 56, 72, 120] {
+        let old = std.bytes.load_u64_le(call.original, offset)
+        call.original.put_u64_le(offset, old + 1)
+        assert !matches_open(call, r, 100)
+        call.original.put_u64_le(offset, old)
+    }
+    call.delivery.file = -1
+    assert !matches_open(call, r, 100)
+}

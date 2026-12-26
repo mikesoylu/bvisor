@@ -154,8 +154,21 @@ priv fn docker_capset(before: DockerAuthority, r: Request, status: str, access: 
     let owner = change_input(r, r.a + 4, 4)?
     let pid = std.bytes.load_u32_le(owner, 0)
     if pid != 0 {
-        let ids = caller_ids(status) ?? { fail std.os.Errno { code: 3 } }
-        if pid.to_u64() != ids.1 { fail std.os.Errno { code: 1 } }
+        // The common pid=0 form needs no namespace query. When a
+        // traced caller supplies a PID explicitly, compare its TID
+        // in the calling thread's own PID namespace.
+        let local = if status.is_empty() && r.fd == -1 && r.id == 0 {
+            let current: Option<TaskNumbers> = try task_numbers(r.tid.to_i32())
+            if current is .Some(numbers) { numbers.tid.to_u64() }
+            else {
+                let ids = caller_ids(guest_credential_status(r.tid)) ?? { fail std.os.Errno { code: 3 } }
+                ids.1
+            }
+        } else {
+            let ids = caller_ids(status) ?? { fail std.os.Errno { code: 3 } }
+            ids.1
+        }
+        if pid.to_u64() != local { fail std.os.Errno { code: 1 } }
     }
     let data = change_input(r, r.b, size)?
     let requested = DockerAuthority { effective: capset_word(data, 0), permitted: capset_word(data, 4),
@@ -207,7 +220,7 @@ fn docker_pointer_change(k: Kernel, platform: TrapPlatform, r: Request, tasks: V
 fn docker_credential_call(nr: u64) -> bool {
     match nr {
         105 | 106 | 113 | 114 | 116 | 117 | 119 | 122 | 123 | 126 => true,
-        _ => docker_id_output(nr) || nr == 125,
+        _ => credential_id_output(nr) || nr == 125,
     }
 }
 
@@ -314,7 +327,7 @@ priv fn scalar_identity(r: Request, ids: [u32; 4], caps: u64) -> Option<u64> fai
 // continues, and even that remains stopped until its result is checked.
 fn docker_change_entry(mut d: TaskCredentials, r: Request) -> Option<u64>
     needs { Linux } fails { std.os.Errno } {
-    if docker_id_output(r.nr.to_u64()) || r.nr == 125 { return .Some(stopped_credential_query(mut d, r)?) }
+    if credential_id_output(r.nr.to_u64()) || r.nr == 125 { return .Some(stopped_credential_query(mut d, r)?) }
     let tid = r.tid.to_i32()
     let fs = r.nr == 122 || r.nr == 123
     let pointer = r.nr == 116 || r.nr == 126
@@ -329,6 +342,9 @@ fn docker_change_entry(mut d: TaskCredentials, r: Request) -> Option<u64>
                 return scalar_identity(r, current, caps.effective)?
             }
         }
+    } else if r.fd == -1 && r.id == 0 && d.ids.contains(tid) && !d.changes.pending.contains(tid) &&
+        (r.nr == 126 || d.versions.contains(tid)) && d.authorities.lookup(tid) is .Some(caps) {
+        return stopped_pointer_entry(mut d, r, caps, "")?
     }
     let status = guest_credential_status(r.tid)
     let before = docker_authority(status)?
@@ -339,6 +355,15 @@ fn docker_change_entry(mut d: TaskCredentials, r: Request) -> Option<u64>
         let current = if user_transition(r.nr) { ids.users } else { ids.gids }
         return scalar_identity(r, current, before.effective)?
     }
+    stopped_pointer_entry(mut d, r, before, status)?
+}
+
+// The same verified pre-change authority serves unchanged and mutating
+// requests. Always read the new operands at this stop. A mutation must
+// still pass Linux's checks and a fresh status comparison at exit.
+priv fn stopped_pointer_entry(mut d: TaskCredentials, r: Request, before: DockerAuthority, status: str)
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    let tid = r.tid.to_i32()
     if r.nr == 126 {
         let caps = docker_capset(before, r, status, InlineAccess {})?
         if caps.same(before) { return .Some(0) }
@@ -349,10 +374,18 @@ fn docker_change_entry(mut d: TaskCredentials, r: Request) -> Option<u64>
     // SETGID, size, mapping and input checks above still apply when a
     // program repeats its current groups. Compare the complete snapshot
     // including duplicates. Keep Linux's original order for getgroups.
-    // Without a verified snapshot, use the normal paired stops.
+    // At the first stop the live status already includes the complete
+    // list. Learn it only on a verified match, leaving altered requests
+    // to the paired entry and exit checks.
     if d.versions.lookup(tid) is .Some(key) {
         if d.groups.get_view(key) is .Some(list) {
             if change.matches(before, list.bytes) { return .Some(0) }
+        }
+    } else if !status.is_empty() {
+        let current: Option<std.bytes.Bytes> = try credential_groups(status)
+        if current is .Some(groups) && change.matches(before, groups) {
+            d.set_groups(tid, move groups)
+            return .Some(0)
         }
     }
     d.changes.stage(tid, move change)?
@@ -539,6 +572,32 @@ test "cached Docker authority drives local set-ID decisions until a mutation" {
     }
     let saved = d.ids.lookup(tid) ?? PrimaryIds { users: [0, 0, 0, 0], gids: [0, 0, 0, 0] }
     assert saved.users == ids.users && saved.gids == ids.gids
+}
+
+test "traced repeated groups require verified authority and every requested group" {
+    provide { Linux } {
+        let d = TaskCredentials {}
+        let ids = [0u32, 0, 0, 0]
+        let actor = DockerAuthority { effective: 64, permitted: 64, bound: 64 }
+        let r = Request { fd: -1, id: 0, tid: 7, nr: 116, a: 0, b: 0, c: 0 }
+        let empty = "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t\nNStgid:\t1\n"
+        d.ids.insert(7, PrimaryIds { users: ids, gids: ids })
+        d.authorities.insert(7, actor)
+        assert stopped_pointer_entry(mut d, r, actor, empty)? == .Some(0u64)
+        assert d.versions.contains(7) && d.changes.pending.is_empty()
+        assert docker_change_entry(mut d, r)? == .Some(0u64)
+        d.authorities.insert(7, DockerAuthority {})
+        assert (try docker_change_entry(mut d, r)).is_err()
+        d.authorities.insert(7, actor)
+        r.a = 65537
+        assert (try docker_change_entry(mut d, r)).is_err()
+        r.a = 0
+        d.set_groups(7, std.bytes.Bytes.zeroed(4))
+        assert docker_change_entry(mut d, r)?.is_none()
+        assert d.changes.pending.contains(7)
+        d.forget(7)
+        assert d.versions.is_empty() && d.changes.pending.is_empty()
+    }
 }
 
 test "notify-only Docker gates pointer changes without widening ordinary fallback" {

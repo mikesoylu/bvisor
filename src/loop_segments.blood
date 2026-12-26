@@ -1,0 +1,91 @@
+namespace bvisor
+
+// A private stream has no packet headers on its byte queue. Report
+// logical TCP segments to users of TCP_INFO. The peer's offer limits
+// the send MSS, while the advertised MSS follows the local offer.
+@derive(Copy)
+struct LocalSegments {
+    size: u32 = 0
+    advertised: u32 = 0
+    sent: u64 = 0
+    received: u64 = 0
+    sent_max: u32 = 0
+    received_max: u32 = 0
+}
+
+fn local_segments(family: u32, features: u32, local: u32, limit: u32, child: bool) -> LocalSegments {
+    // The loopback MTUs are 65,535 for IPv4 and 65,536 for IPv6.
+    // Deduct the IP header, the fixed TCP header and two NOPs plus
+    // ten timestamp bytes if timestamps were negotiated.
+    let payload = if family == 2 { 65495u32 } else { 65476u32 }
+    let extra = if (features & 1) != 0 { 12u32 } else { 0u32 }
+    let offer = if local == 0 { payload } else { std.num.max(88u32, std.num.min(local, payload)) }
+    let advertised = offer - extra
+    let size = if limit != 0 { std.num.max(88u32, std.num.min(offer, limit)) - extra }
+        else if local != 0 { advertised } else if child { 32768u32 } else { advertised / 2 }
+    LocalSegments { size, advertised }
+}
+
+fn LoopStream.establish_segments(mut s: LoopStream, limit: u32) {
+    if !s.ip.connected || s.ip.peer.outbound() { return }
+    let family = if s.ip.peer.ipv4() { 2u32 } else { s.ip.family }
+    let local = s.ip.options.lookup((6u64 << 32) | 2) ?? 0u32
+    s.segments = local_segments(family, s.option(11), local, limit, s.child)
+}
+
+// Count a bounded accepted prefix once. Byte delivery remains a
+// single queue operation regardless of the number of logical segments.
+fn LocalSegments.transmit(mut stats: LocalSegments, bytes: u64) -> u64 {
+    if bytes == 0 || stats.size == 0 { return 0 }
+    let n = if bytes <= stats.size.to_u64() { 1u64 } else { 1 + (bytes - 1) / stats.size.to_u64() }
+    stats.sent = stats.sent + n
+    stats.sent_max = std.num.max(stats.sent_max, std.num.min(bytes, stats.size.to_u64()).to_u32())
+    n
+}
+
+fn LocalSegments.receive(mut stats: LocalSegments, count: u64, largest: u32) {
+    stats.received = stats.received + count
+    stats.received_max = std.num.max(stats.received_max, largest)
+}
+
+fn LocalSegments.describe(stats: LocalSegments, mut out: std.bytes.Bytes, child: bool) {
+    // No loss or competing congestion controller on the local queue.
+    // Use the initial TCP window and the transport's minimum RTO.
+    out.put_u32_le(8, (RTO_MIN / 1000).to_u32())
+    let initial = std.num.max(88u32, std.num.min(INITIAL_MSS, stats.size))
+    out.put_u32_le(20, std.num.max(initial, stats.received_max))
+    out.put_u32_le(76, 0x7fffffff)
+    out.put_u32_le(80, 10)
+    out.put_u32_le(84, stats.advertised)
+    out.put_u32_le(88, 3)
+    // The active open sends SYN and ACK. The passive open sends
+    // SYN-ACK. Data counters exclude these connection setup records.
+    let opening = if child { 1u64 } else { 2u64 }
+    out.put_u32_le(136, ((stats.sent + opening) & 0xffffffff).to_u32())
+    out.put_u32_le(140, ((stats.received + 3 - opening) & 0xffffffff).to_u32())
+    out.put_u32_le(152, (stats.received & 0xffffffff).to_u32())
+    out.put_u32_le(156, (stats.sent & 0xffffffff).to_u32())
+    out.put_u32_le(192, ((stats.sent + 1) & 0xffffffff).to_u32())
+}
+
+test "loopback MSS honors both offers, timestamps and logical segment counts" {
+    for features in [0u32, 1, 7] {
+        let timestamp = if features == 0 { 0u32 } else { 12u32 }
+        let client = local_segments(2, features, 1200, 1200, false)
+        let server = local_segments(2, features, 1440, 1200, true)
+        assert client.size == 1200 - timestamp && server.size == client.size
+        assert client.advertised == client.size && server.advertised == 1440 - timestamp
+        assert local_segments(10, features, 0, 0, false).size == (65476 - timestamp) / 2
+        assert local_segments(2, features, 0, 88, true).size == 88 - timestamp
+        assert client.transmit(0) == 0 && client.transmit(9) == 1
+        let size = 2 * client.size.to_u64() + 1
+        let n = client.transmit(size)
+        assert n == 3 && client.sent == 4
+        server.receive(client.sent, client.sent_max)
+        let row = std.bytes.Bytes.zeroed(248)
+        server.describe(mut row, true)
+        assert std.bytes.load_u32_le(row, 20) == client.size
+        assert std.bytes.load_u32_le(row, 84) == server.advertised
+        assert std.bytes.load_u32_le(row, 152) == 4 && std.bytes.load_u32_le(row, 156) == 0
+    }
+}

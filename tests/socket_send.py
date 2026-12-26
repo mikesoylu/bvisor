@@ -195,7 +195,7 @@ def sequenced():
                 thread.join()
             data, info, flags, _ = right.recvmsg(64, socket.CMSG_SPACE(12), socket.MSG_DONTWAIT)
             assert data == payload and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
-            expected = 0 if os.uname().release.endswith('-bvisor') else os.getpid()
+            expected = os.getpid() if globals().get('original_sender', True) else 0
             cred = struct.pack('iII', expected, os.getuid(), os.getgid())
             assert info == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, cred)], info
             assert not select.select([right], [], [], .02)[0]

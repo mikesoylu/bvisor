@@ -12,6 +12,7 @@ priv fn application_registration_filter(mut b: std.bytes.Bytes) {
         insn(mut block, 0x15, 1, 0, 0)
         ret(mut block, 0x50016)
         if nr == 13 { action_queries(mut block) }
+        else if nr == 273 { ret(mut block, TRACE_SCALAR | nr) }
         else { ret(mut block, ALLOW) }
         guarded(mut b, nr, block)
     }
@@ -95,6 +96,7 @@ fn resume_identities(mut table: TaskIdentities, leader: i32, task: TaskImage, ch
         untouched: if task.interval.is_some() { 6u8 } else { 7u8 } })
     if task.init_parent_signal is .Some(value) { table.note_init_death(leader, value) }
     table.note_keep_caps(leader, task.keep_caps)
+    table.note_robust(leader, .Some(task.thread.robust))
     restored_timers(mut table, leader, task.posix, log)
     table.actions.restored(leader, task.ignored, task.handlers)
     if task.thread.clear_tid != 0 { table.clear_tid.insert(leader, task.thread.clear_tid) }
@@ -111,6 +113,7 @@ fn resume_identities(mut table: TaskIdentities, leader: i32, task: TaskImage, ch
         if item.signals is .Some(signals) { table.actions.restored(child, signals.ignored, signals.handlers) }
         else { table.actions.born(leader, child, false) }
         table.clear_tid.insert(child, item.process.state.clear_tid)
+        table.note_robust(child, .Some(item.process.state.robust))
         table.note_death(child, .Some(item.controls.parent_signal))
         table.note_keep_caps(child, item.process.keep_caps)
     }
@@ -121,6 +124,7 @@ fn resume_identities(mut table: TaskIdentities, leader: i32, task: TaskImage, ch
             table.actions.born(owner, children[i], true)
         }
         table.clear_tid.insert(children[i], w.state.clear_tid)
+        table.note_robust(children[i], .Some(w.state.robust))
         table.note_death(children[i], .Some(w.parent_signal))
         table.note_keep_caps(children[i], w.keep_caps)
         if w.group == 1 && w.init_parent_signal is .Some(value) { table.note_init_death(children[i], value) }
@@ -152,20 +156,48 @@ test "restored controls bind to actual stopped tasks and expire on TID reuse" {
     assert table.death_signal(405) == .Some(0) && !table.clear_tid.contains(405)
 }
 
-// The existing self-only policy never accepts a peer selector. Read
-// the head at the stop, including after exec or a restored task. The
-// two output stores have a defined order even when they alias.
-priv fn application_robust(r: Request) needs { Linux } fails { std.os.Errno } {
-    if (r.a & 0xffffffff) != 0 { fail std.os.Errno { code: 1 } }
-    let tid = r.tid.to_i32()
+// A robust list belongs to one task generation, independently of
+// shared memory and signal dispositions. A new thread or exec cannot
+// inherit a known address by reusing an earlier task number.
+fn TaskIdentities.note_robust(mut table: TaskIdentities, tid: i32, value: Option<u64>) {
+    let task = table.births.lookup(tid) ?? { return }
+    task.robust = value
+    table.births.insert(tid, task)
+}
+
+priv fn TaskIdentities.robust_head(table: TaskIdentities, tid: i32) -> Option<u64> {
+    let task = table.births.lookup(tid) ?? { return .None }
+    task.robust
+}
+
+// Leave changed registrations in Linux for exit-time futex recovery.
+// Reuse a head only after observing a successful setter or live query.
+fn TaskIdentities.repeat_robust(mut table: TaskIdentities, tid: i32, head: u64) -> bool {
+    if table.robust_head(tid) == .Some(head) { return true }
+    table.note_robust(tid, .None)
+    false
+}
+
+priv fn read_robust(mut table: TaskIdentities, tid: i32) -> u64 needs { Linux } fails { std.os.Errno } {
+    if table.robust_head(tid) is .Some(head) { return head }
     let head = [0u64]
     let size = [0u64]
     let _ = Linux.robust_list(274, tid.to_i64(), mut head, mut size)?
     if size[0] != 24 { fail std.os.Errno { code: 5 } }
+    table.note_robust(tid, .Some(head[0]))
+    head[0]
+}
+
+// The existing self-only policy never accepts a peer selector. Preserve
+// the order of both stores, including for aliased or invalid pointers.
+priv fn application_robust(mut table: TaskIdentities, r: Request) needs { Linux } fails { std.os.Errno } {
+    if (r.a & 0xffffffff) != 0 { fail std.os.Errno { code: 1 } }
+    let tid = r.tid.to_i32()
+    let head = read_robust(mut table, tid)?
     let result = std.bytes.Bytes.new()
-    result.push_u64_le(size[0])
+    result.push_u64_le(24)
     stopped_output(tid, r.c, result)?
-    result.put_u64_le(0, head[0])
+    result.put_u64_le(0, head)
     stopped_output(tid, r.b, result)?
 }
 
@@ -189,7 +221,8 @@ test "thread registration ABI checks gate only exact amd64 sizes and self" {
             data.put_u64_le(24, 0x100000000)
             assert evaluate(b, data)? == (TRACE_SCALAR | 13)
             data.put_u32_le(16, 0)
-        } else { assert evaluate(b, data)? == ALLOW }
+        } else if nr == 273 { assert evaluate(b, data)? == (TRACE_SCALAR | 273) }
+        else { assert evaluate(b, data)? == ALLOW }
     }
     data.put_u32_le(0, 274)
     assert evaluate(b, data)? == (TRACE_SCALAR | 274)
@@ -231,4 +264,24 @@ test "signal probes and segment reads only emulate exact getter arguments" {
             else if op == 0x1012 { EPERM } else { ALLOW }
         assert evaluate(filter, data)? == expected
     }
+}
+
+test "robust list confirmation belongs to a single thread generation" {
+    let table = TaskIdentities {}
+    table.new_group(1, TaskGroup {})
+    assert !table.repeat_robust(1, 0)
+    table.note_robust(1, .Some(0x12000))
+    table.born(1, 2, .Worker)
+    assert !table.repeat_robust(2, 0x12000)
+    table.note_robust(2, .Some(0))
+    assert table.repeat_robust(2, 0)
+    assert table.repeat_robust(1, 0x12000)
+    assert !table.repeat_robust(1, 0x14000)
+    assert table.robust_head(1).is_none()
+    table.forget(2)
+    table.born(1, 2, .Worker)
+    assert table.robust_head(2).is_none()
+    table.note_robust(1, .Some(0x15000))
+    table.executed(1, TaskGroup {}, .None)
+    assert table.robust_head(1).is_none()
 }

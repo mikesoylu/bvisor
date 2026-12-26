@@ -314,6 +314,9 @@ def observe_guest(samples, include_differences=False):
                 if not include_differences:
                     seen.pop(name + " error queue")
                 observe(name + " ordinary queue", lambda: peer.recv(8, socket.MSG_DONTWAIT).decode())
+        with socket.socket(family) as offered, offered.dup() as alias:
+            alias.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, 1200)
+            seen[name + " advertised segment setting"] = offered.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG)
         with socket.socket(family) as passive, socket.socket(family) as client:
             passive.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, 2)
             passive.bind((ip, 0))
@@ -355,6 +358,16 @@ def observe_guest(samples, include_differences=False):
                 seen[name + " accept epoll"] = [mask for _, mask in events.poll(1)]
             peer, addr = listener.accept()
             with peer:
+                # Both runtimes expose the standard TCP_INFO prefix.
+                # Compare invariants instead of choosing a fixed path MSS.
+                rows = [s.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 88) for s in (client, peer)]
+                seen[name + " send segment"] = all(
+                    struct.unpack_from("=I", raw, 16)[0] == s.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG) > 0
+                    for raw, s in zip(rows, (client, peer)))
+                seen[name + " retransmission timeout"] = all(
+                    struct.unpack_from("=I", raw, 8)[0] >= 200000 for raw in rows)
+                seen[name + " initial congestion window"] = all(
+                    struct.unpack_from("=I", raw, 76)[0] > struct.unpack_from("=I", raw, 80)[0] >= 10 for raw in rows)
                 seen[name + " timestamp inheritance"] = peer.getsockopt(socket.SOL_SOCKET, 29)
                 seen[name + " address"] = (peer.getpeername() == addr == client.getsockname()
                                            and client.getpeername() == peer.getsockname() == listener.getsockname())

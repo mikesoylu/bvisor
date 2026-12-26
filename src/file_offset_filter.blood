@@ -1,0 +1,82 @@
+namespace bvisor
+
+// A high slot can still belong to an ordinary file or directory.
+// These calls can change the open description's position or contents.
+fn offset_call(nr: u32) -> bool {
+    match nr {
+        8 | 18 | 78 | 217 | 296 | 327 | 328 => true,
+        _ => false,
+    }
+}
+
+// Linux uses the low word for preadv2 and pwritev2 flags. The tracer
+// can use the upper word to select the listener on seccomp recheck
+// unless the caller's OCI filter inspects this argument.
+const OFFSET_LISTENER: u32 = 0x52424f46
+
+fn offset_recheck(profile: Option<Profile>) -> bool {
+    sixth_unused(profile, ["lseek", "pwrite64", "getdents", "getdents64", "pwritev", "preadv2", "pwritev2"])
+}
+
+fn offset_filter(mut b: std.bytes.Bytes, config: FilterConfig, nr: u32) {
+    let high = std.bytes.Bytes.new()
+    insn(mut high, 0x20, 0, 0, 60)
+    rule(mut high, OFFSET_LISTENER, NOTIFY)
+    if nr == 18 {
+        // Apply the identical full-width bound to high pwrite calls.
+        let limit = if !config.docker && config.file_sends { FILE_TRANSFER_LIMIT } else { WORKER_WRITE }
+        insn(mut high, 0x20, 0, 0, 36)
+        insn(mut high, 0x15, 1, 0, 0)
+        ret(mut high, NOTIFY)
+        insn(mut high, 0x20, 0, 0, 32)
+        insn(mut high, 0x25, 0, 1, limit.to_u32())
+        ret(mut high, NOTIFY)
+    }
+    if nr == 328 {
+        insn(mut high, 0x20, 0, 0, 48)
+        rule(mut high, 0xffffffff, NOTIFY)
+    }
+    ret(mut high, TRACE_SCALAR | nr)
+    let slot = std.bytes.Bytes.new()
+    let length = (high.len() / 8).to_u8()
+    insn(mut slot, 0x20, 0, 0, 16)
+    insn(mut slot, 0x35, 0, length + 1, FUSE_FIRST)
+    insn(mut slot, 0x35, length, 0, FUSE_END)
+    slot.push_bytes(high)
+    insn(mut slot, 0x20, 0, 0, 0)
+    guarded(mut b, nr, slot)
+}
+
+test "high offset calls keep size, launcher and argument policy checks" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    let cfg = FilterConfig { backend: .Systrap, file_worker: true, guest_fuse: true }
+    let policy = workload_filter(cfg)
+    let checked = workload_filter(cfg, FileRecheck { offsets: false })
+    let names = syscall_table()
+    for n in 0..453 {
+        let nr = n.to_u32()
+        if !offset_call(nr) { continue }
+        let profile = Profile { defaultAction: "SCMP_ACT_ALLOW", syscalls: [
+            Syscall { names: [names[n].clone()], action: "SCMP_ACT_ERRNO",
+                args: [Argument { index: 5, op: "SCMP_CMP_EQ", value: 1 }] }] }
+        assert !offset_recheck(.Some(profile))
+        data.put_u32_le(0, nr)
+        for fd in [FUSE_FIRST, FUSE_END - 1] {
+            data.put_u64_le(16, 0xff00000000 | fd.to_u64())
+            for length in [0u64, 1, WORKER_WRITE, WORKER_WRITE + 1, 0x100000001] {
+                data.put_u64_le(32, length)
+                data.put_u64_le(56, 16)
+                let stop = nr != 18 || length <= WORKER_WRITE
+                assert evaluate(policy, data)? == (if stop { TRACE_SCALAR | nr } else { NOTIFY })
+                assert evaluate(checked, data)? == NOTIFY
+                data.put_u64_le(56, (OFFSET_LISTENER.to_u64() << 32) | 16)
+                assert evaluate(policy, data)? == NOTIFY
+            }
+        }
+    }
+    data.put_u32_le(0, 328)
+    data.put_u32_le(48, 0xffffffff)
+    data.put_u64_le(56, 0)
+    assert evaluate(policy, data)? == NOTIFY
+}

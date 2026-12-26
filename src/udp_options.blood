@@ -21,7 +21,24 @@ fn udp_option_call(r: Request) -> bool {
 // or any worker's getsockopt/setsockopt allowlist.
 fn receive_option(r: Request) -> bool {
     if (r.nr != 54 && r.nr != 55) || (r.b & 0xffffffff) != 1 { return false }
-    match r.c & 0xffffffff { 29 | 35 | 40 => true, _ => false }
+    let key = (r.c & 0xffffffff).to_u32()
+    timestamp_key(key) || key == 37 || key == 40 || key == 65
+}
+
+// Linux's old and time64 selectors share one timestamp mode. On
+// amd64 their layouts are identical, but the control type follows
+// the selected ABI. The time64 getter also reports the base toggle
+// when nanosecond precision is active.
+fn timestamp_key(key: u32) -> bool {
+    key == 29 || key == 35 || key == 63 || key == 64
+}
+
+fn timestamp_setting(mode: u32, key: u32) -> u32 {
+    if mode == key || (mode == 64 && key == 63) { 1 } else { 0 }
+}
+
+fn timestamp_fraction(mode: u32, nanos: u64) -> u64 {
+    if mode == 29 || mode == 63 { nanos / 1000 } else { nanos }
 }
 
 fn UdpEndpoint.setting(ep: UdpEndpoint, level: u32, key: u32) -> u32 {
@@ -50,6 +67,12 @@ priv fn udp_get_option(mut ep: UdpEndpoint, fd: i32, r: Request, level: u32, key
     let value = ep.setting(level, key)
     let out = std.bytes.Bytes.new()
     if level == 1 {
+        if key == 37 || key == 65 {
+            out.push_u32_le(ep.stamps.flags_for(key))
+            out.push_u32_le(0) // no hardware clock binding
+            udp_value(r, size, out, access)?
+            return
+        }
         if key == 17 {
             // Internet sockets have no local Unix peer credentials.
             out.push_u32_le(0)
@@ -69,7 +92,7 @@ priv fn udp_get_option(mut ep: UdpEndpoint, fd: i32, r: Request, level: u32, key
             3 => 2,
             4 => ep.error,
             7 => ep.sndbuf,
-            29 | 35 => if ep.stamp_mode == key { 1u32 } else { 0u32 },
+            29 | 35 | 63 | 64 => timestamp_setting(ep.stamps.mode, key),
             40 => if ep.report_drops { 1u32 } else { 0u32 },
             30 => 0,
             38 => if !ep.echo { 17 } else if ep.family == 2 { 1 } else { 58 },
@@ -120,6 +143,17 @@ priv fn udp_scalar(r: Request, level: u32, key: u32, size: u64) -> u32 needs { L
     if size == 0 || (level != 0 && size < 4) { fail std.os.Errno { code: 22 } }
     let raw = r.input(r.d, if size < 4 { 1 } else { 4 })?
     let v = if size < 4 { raw.byte(0).to_u32() } else { std.bytes.load_u32_le(raw, 0) }
+    if level == 1 && (key == 37 || key == 65) {
+        // int flags or struct so_timestamping. No PTP hardware
+        // clock is selected, so only the leading word is consumed.
+        if size != 4 && size != 8 { fail std.os.Errno { code: 22 } }
+        if (v & 0x20018) != v { fail std.os.Errno { code: 95 } }
+        return v
+    }
+    if level == 0 && key == 51 {
+        if size != 4 || ((v >> 16) != 0 && (v & 65535) > (v >> 16)) { fail std.os.Errno { code: 22 } }
+        return v
+    }
     if level == 0 && key == 1 { return v & 255 }
     if level == 1 && key == 42 { return v }
     if level == 41 && key == 17 { return interface_mode(raw, true)?.to_u32() }
@@ -161,7 +195,7 @@ fn udp_option(mut ep: UdpEndpoint, fd: i32, r: Request, access: InlineAccess) ne
         fail std.os.Errno { code: 1 }
     }
     if level != 1 && level != 0 && level != 41 { fail std.os.Errno { code: 92 } }
-    if (level == 41 && ep.family != 10) || (level == 0 && ep.family != 2 && !udp_option_call(r)) {
+    if (level == 41 && ep.family != 10) || (level == 0 && ep.family != 2 && key != 24 && key != 51 && !udp_option_call(r)) {
         fail std.os.Errno { code: 1 }
     }
     if r.nr == 55 { udp_get_option(mut ep, fd, r, level, key, access)?; return }
@@ -189,8 +223,8 @@ fn udp_option(mut ep: UdpEndpoint, fd: i32, r: Request, access: InlineAccess) ne
     let value = udp_scalar(r, level, key, size)?
     if level == 0 && key == 2 && value == 0xffffffff { value = ep.default_ttl }
     if level == 1 {
-        if key == 29 || key == 35 {
-            ep.stamp_mode = if value == 0 { 0u32 } else { key }
+        if timestamp_key(key) || key == 37 || key == 65 {
+            ep.stamps.select(key, value)
             return
         }
         if key == 40 { ep.report_drops = value != 0; return }
@@ -204,4 +238,15 @@ fn udp_option(mut ep: UdpEndpoint, fd: i32, r: Request, access: InlineAccess) ne
     }
     if value == 0 && ((level == 0 && key == 11) || (level == 41 && key == 25)) { ep.clear_errors() }
     ep.options.insert((level.to_u64() << 32) | key.to_u64(), value)
+}
+
+test "UDP timestamps report the selected Linux time ABI and precision" {
+    for mode in [29u32, 35, 63, 64] {
+        assert timestamp_key(mode) && timestamp_setting(mode, mode) == 1
+        assert timestamp_setting(0, mode) == 0
+        let expected = if mode == 29 || mode == 63 { 123456u64 } else { 123456789u64 }
+        assert timestamp_fraction(mode, 123456789) == expected
+    }
+    assert timestamp_setting(64, 63) == 1 && timestamp_setting(35, 29) == 0
+    assert timestamp_setting(63, 64) == 0 && timestamp_setting(29, 35) == 0
 }

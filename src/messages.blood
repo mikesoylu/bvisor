@@ -15,6 +15,7 @@ const QUEUE_COUNT: u64 = 256
 struct Delivery {
     shift: u32 = 6
     pid: u32 = 0
+    traced_actor: bool = false
     view: IpcPidView = IpcPidView {}
     request: Request
     body: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -112,7 +113,7 @@ fn queue_pid(r: Request) -> u32 needs { Linux } {
 }
 
 // Return false only if the request must remain pending.
-fn deliver(mut q: MsgQueue, op: Delivery, tasks: Vec<Task>) -> bool needs { Linux } {
+fn deliver(mut q: MsgQueue, mut op: Delivery, tasks: Vec<Task>) -> bool needs { Linux } {
     let r = op.request
     if !r.valid() { return true }
     if r.nr == 69 {
@@ -124,7 +125,9 @@ fn deliver(mut q: MsgQueue, op: Delivery, tasks: Vec<Task>) -> bool needs { Linu
         }
         let sender = if op.pid != 0 { op.pid } else { queue_pid(r) }
         if r.complete(0, 0) {
-            q.inbox.insert(q.next, op.body.clone())
+            // The original snapshot stays with a blocked sender until
+            // the reply succeeds. Hand it to the inbox exactly once.
+            q.inbox.insert(q.next, std.mem.replace(mut op.body, std.bytes.Bytes.new()))
             q.next = q.next + 1
             q.bytes = q.bytes + r.c
             q.sent = Linux.seconds(0).to_u64()
@@ -164,7 +167,7 @@ fn deliver(mut q: MsgQueue, op: Delivery, tasks: Vec<Task>) -> bool needs { Linu
     true
 }
 
-fn wake_queue(mut q: MsgQueue, transferred: bool, tasks: Vec<Task>) needs { Linux } {
+fn wake_queue(mut q: MsgQueue, transferred: bool, tasks: Vec<Task>, d: TaskCredentials) needs { Linux } {
     // Each pass either removes a completed/cancelled request, or exits.
     // A receive can make space for a sender earlier in FIFO order.
     let refresh = transferred
@@ -176,9 +179,9 @@ fn wake_queue(mut q: MsgQueue, transferred: bool, tasks: Vec<Task>) needs { Linu
             // A blocked sender or receiver can cease to be an owner on
             // IPC_SET. Reclassify before delivering any queued request.
             if refresh {
-                op.shift = q.scope.waiter(op.request) ?? { op.request.respond(0, 13); continue }
+                op.shift = q.scope.waiter(op, d) ?? { op.request.respond(0, 13); continue }
             }
-            if deliver(mut q, op, tasks) { progress = true }
+            if deliver(mut q, mut op, tasks) { progress = true }
             else { q.waiting.push(move op) }
         }
         if !progress { break }
@@ -276,7 +279,7 @@ fn queue_call(mut domain: QueueDomain, scope: IpcScope, r: Request, mut d: TaskC
                 domain.queues[index].mode = std.bytes.load_u32_le(data, 20) & 511
                 domain.queues[index].limit = size
                 domain.queues[index].changed = Linux.seconds(0).to_u64()
-                wake_queue(mut domain.queues[index], owner.uid != next.uid || owner.gid != next.gid, tasks)
+                wake_queue(mut domain.queues[index], owner.uid != next.uid || owner.gid != next.gid, tasks, d)
             },
             2 | 11 | 13 => {
                 let q = domain.queues[index]
@@ -292,7 +295,7 @@ fn queue_call(mut domain: QueueDomain, scope: IpcScope, r: Request, mut d: TaskC
         return
     }
     let shift = owner.shift(scope, r, mut d) ?? { r.respond(0, 13); return }
-    let op = Delivery { request: r, shift, view: scope.pid_view() }
+    let op = Delivery { request: r, shift, view: scope.pid_view(), traced_actor: scope.fsgid != 0xffffffff }
     if scope.process is .Some(process) { op.pid = process.guest }
     if r.nr == 69 {
         if r.c > domain.limits.message { r.respond(0, 22); return }
@@ -300,8 +303,8 @@ fn queue_call(mut domain: QueueDomain, scope: IpcScope, r: Request, mut d: TaskC
         let kind = std.bytes.load_u64_le(op.body, 0)
         if kind == 0 || kind > 0x7fffffffffffffff { r.respond(0, 22); return }
     }
-    if deliver(mut domain.queues[index], op, tasks) {
-        wake_queue(mut domain.queues[index], false, tasks)
+    if deliver(mut domain.queues[index], mut op, tasks) {
+        wake_queue(mut domain.queues[index], false, tasks, d)
     } else {
         if !domain.may_wait() { r.respond(0, 11); return }
         domain.queues[index].waiting.push(move op)

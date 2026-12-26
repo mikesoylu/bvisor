@@ -100,6 +100,10 @@ priv fn observing_stop(r: Request) -> bool {
     observing_child(r, 2) && matches_wait(.Process, r.d)
 }
 
+priv fn observing_continue(r: Request) -> bool {
+    observing_child(r, 8) && matches_wait(.Process, r.d)
+}
+
 // The leader has reported this signal. For a threaded child, require
 // matching group-stop reports from every other traced member of the
 // same generation. Limit the scan before checking live membership.
@@ -116,18 +120,54 @@ priv fn stopped_members(table: TaskIdentities, group: u64, signal: u32, users: u
     count == users
 }
 
+// A resumed process does not prove it has a continuation queued.
+// Another thread can consume it, and the child may have been sent
+// SIGCONT while already running. Ask for a non-consuming witness
+// from Linux on a pinned, direct tracee. The supervisor never waits
+// for a new event here, and never returns its own PID view.
+priv fn continued_status(info: [u8], child: i32, uid: u32) -> bool {
+    child > 0 && info.len() == 128 && std.bytes.load_u32_le(info, 0) == 17 &&
+        std.bytes.load_u32_le(info, 4) == 0 && std.bytes.load_u32_le(info, 8) == 6 &&
+        std.bytes.load_u32_le(info, 16) == child.to_u32() && std.bytes.load_u32_le(info, 20) == uid &&
+        std.bytes.load_u32_le(info, 24) == 18
+}
+
+priv fn continued_child(child: i32, borrowed: i32, uid: u32) -> bool needs { Linux } {
+    let fd = if borrowed >= 0 { borrowed } else { (Linux.pidfd(434, child.to_i64(), 0) ?? -1).to_i32() }
+    if fd < 0 { return false }
+    defer { if borrowed < 0 { close(fd) } }
+    if readable(fd, 0) { return false }
+    let info = std.bytes.Bytes.zeroed(128)
+    let result = Linux.wait_info(247, 3, fd.to_i64(), mut info.slice_mut(0, 128), 0x1000009, 0) ?? -1
+    result == 0 && continued_status(info, child, uid)
+}
+
+// A worker can start a group stop without the leader receiving the
+// stopping signal. The continuation flag and its consumption belong
+// to the whole process. For a threaded child leave ordering relative
+// to stops and exits to Linux, including after the last worker exits.
+priv fn continued_group(flags: u64, users: u64, threaded: bool, stop_free: bool) -> bool {
+    if users == 0 || users > 64 { return false }
+    if !threaded { return users == 1 && !stop_free }
+    (flags & 6) == 0
+}
+
 // Only a SIGCHLD child at a verified group stop can supply CLD_STOPPED.
 // For adopted children require a current list entry in addition to
 // the live PPid. Newborns and signal delivery stops stay native.
-priv fn observed_stop(table: TaskIdentities, r: Request, child: i32, borrowed: i32) -> Option<WaitEvent> needs { Linux } {
-    if !observing_stop(r) { return .None }
-    let signal = table.listening.lookup(child) ?? { return .None }
-    if signal < 19 || signal > 22 { return .None }
+priv fn observed_job(table: TaskIdentities, r: Request, child: i32, borrowed: i32) -> Option<WaitEvent> needs { Linux } {
+    let selector = r.a & 0xffffffff
+    let signal = table.listening.lookup(child) ?? 0
+    if signal == 0 {
+        if !observing_continue(r) || table.listening.contains(child) { return .None }
+    } else if !observing_stop(r) || signal < 19 || signal > 22 { return .None }
     let tid = r.tid.to_i32()
     let task = table.births.lookup(child) ?? { return .None }
     if !(task.wait_class is .Process) || task.group != task.serial { return .None }
     let group = table.groups.lookup(task.group) ?? { return .None }
-    if !stopped_members(table, task.group, signal, group.users) { return .None }
+    if signal == 0 {
+        if !continued_group(r.d, group.users, group.threaded, task.stop_free) { return .None }
+    } else if !stopped_members(table, task.group, signal, group.users) { return .None }
     let caller = table.births.lookup(tid) ?? { return .None }
     let direct = false
     if table.births.lookup(task.creator_tid) is .Some(creator) {
@@ -135,7 +175,7 @@ priv fn observed_stop(table: TaskIdentities, r: Request, child: i32, borrowed: i
             (!wait_needs_creator(r) || creator.serial == caller.serial)
     }
     let parent = request_group(r)
-    if !direct && !adopted_observer(table, r, parent, child) { return .None }
+    if !direct && (signal == 0 || !adopted_observer(table, r, parent, child)) { return .None }
     let owner = table.births.lookup(parent) ?? { return .None }
     if owner.group != caller.group || owner.serial != owner.group { return .None }
     let status = proc_numeric("/proc/$child/status")
@@ -148,14 +188,37 @@ priv fn observed_stop(table: TaskIdentities, r: Request, child: i32, borrowed: i
     defer close(ns)
     let pid = Linux.ioctl_arg(ns, 0x8004b708, child) ?? 0
     if pid <= 0 || pid > 0x7fffffff { return .None }
-    let selector = r.a & 0xffffffff
     if selector == 3 {
         if borrowed < 0 || (host_pidfd(borrowed) ?? 0) != child { return .None }
     } else if selector == 1 && (r.b & 0xffffffff) != pid.to_u64() { return .None }
     // The last lookup tests both the actual state and the unconsumed
     // signal. No successful peek alters the next waiter's result.
+    if signal == 0 {
+        if !continued_child(child, borrowed, uid[0]) { return .None }
+        return .Some(WaitEvent { pid: pid.to_u32(), uid: uid[0], status: 18, code: 6 })
+    }
     if !waitable_stop(proc_numeric("/proc/$child/stat"), parent, signal, group.users) { return .None }
     .Some(WaitEvent { pid: pid.to_u32(), uid: uid[0], status: signal, code: 5 })
+}
+
+test "continuation witnesses must identify the selected task, UID and exact event" {
+    let info = std.bytes.Bytes.zeroed(128)
+    assert !continued_status(info, 91, 0)
+    info.put_u32_le(0, 17)
+    info.put_u32_le(8, 6)
+    info.put_u32_le(16, 91)
+    info.put_u32_le(20, 32)
+    info.put_u32_le(24, 18)
+    assert continued_status(info, 91, 32)
+    assert !continued_status(info, 92, 32)
+    assert !continued_status(info, 91, 0)
+    assert !continued_status(info.view_range(0, 24), 91, 32)
+    for offset in [0u64, 4, 8, 16, 20, 24] {
+        let value = std.bytes.load_u32_le(info, offset)
+        info.put_u32_le(offset, value + 1)
+        assert !continued_status(info, 91, 32)
+        info.put_u32_le(offset, value)
+    }
 }
 
 test "a group stop alone cannot establish a pending parent wait" {
@@ -211,4 +274,19 @@ test "a stopped group needs a matching report from each current worker" {
     table.listening.insert(3, 19)
     assert !stopped_members(table, leader.group, 19, 3)
     assert stopped_members(table, leader.group, 19, 2)
+}
+
+test "a worker-started continuation needs a process-only event selection" {
+    let flags = 0x01000008u64
+    for users in [1u64, 2, 64] {
+        assert continued_group(flags, users, true, true)
+        assert continued_group(flags | 1, users, true, false)
+        assert !continued_group(flags | 2, users, true, true)
+        assert !continued_group(flags | 4, users, true, false)
+    }
+    assert !continued_group(flags, 0, true, false)
+    assert !continued_group(flags, 65, true, false)
+    assert !continued_group(flags, 1, false, true)
+    assert !continued_group(flags, 2, false, false)
+    assert continued_group(flags | 7, 1, false, false)
 }

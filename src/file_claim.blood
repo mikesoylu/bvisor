@@ -1,0 +1,90 @@
+namespace bvisor
+
+// A claim exists only during one synchronous dispatch. It never
+// accompanies a queued request or survives a return to the event loop.
+// The AppArmor label and request liveness are checked in file_actor,
+// including when the existing worker can be reused.
+struct FileClaim {
+    tid: i32 = 0
+    fd: i32 = -1
+    id: u64 = 0
+    nr: u32 = 0
+    real: bool = false
+    reuse: bool = false
+    status: str = ""
+}
+
+fn real_access(r: Request) -> bool {
+    r.nr == 21 || r.nr == 269 || (r.nr == 439 && (r.d & 512) == 0)
+}
+
+fn matching_access(ids: PrimaryIds, effective: u64, permitted: u64) -> bool {
+    if ids.users[0] != ids.users[3] || ids.gids[0] != ids.gids[3] { return false }
+    let access = if ids.users[0] == 0 { permitted } else { 0 }
+    ((access ^ effective) & FILE_ACTOR_CAPS.to_u64()) == 0
+}
+
+fn FileClaim.accepts(c: FileClaim, r: Request) -> bool {
+    c.tid > 0 && c.tid.to_u32() == r.tid && c.fd == r.fd && c.id == r.id &&
+        c.nr == r.nr && c.real == real_access(r)
+}
+
+// The actor packet is immutable. A version number is linked to that
+// packet only by a successful live observation below. Group snapshots
+// are bounded, shared by verified clone events and replaced on change.
+// Forgetting a task or running out of snapshot space forces a miss.
+priv fn DockerFiles.represents(f: DockerFiles, d: TaskCredentials, r: Request) -> bool {
+    if f.group_version == 0 || f.identity.len() < FILE_ACTOR_HEADER { return false }
+    let tid = r.tid.to_i32()
+    let .Some(version) = d.versions.lookup(tid) else { return false }
+    if version != f.group_version || !d.groups.contains(version) { return false }
+    let .Some(ids) = d.ids.lookup(tid) else { return false }
+    let .Some(caps) = d.authorities.lookup(tid) else { return false }
+    if real_access(r) && !matching_access(ids, caps.effective, caps.permitted) { return false }
+    let effective = (caps.effective & FILE_ACTOR_CAPS.to_u64()).to_u32()
+    std.bytes.load_u32_le(f.identity, 0) == ids.users[0] &&
+        std.bytes.load_u32_le(f.identity, 4) == effective &&
+        std.bytes.load_u32_le(f.identity, 12) == ids.users[3] &&
+        std.bytes.load_u32_le(f.identity, 16) == ids.gids[3]
+}
+
+fn DockerFiles.start_claim(mut f: DockerFiles, tracer: CloneTracer, r: Request) {
+    if !tracer.backend.traced() { return }
+    if !transfer_call(r.nr, r.b) && !file_query_call(r.nr) && !real_access(r) &&
+        !(r.nr >= 188 && r.nr <= 199) && r.nr != 4 && r.nr != 6 && r.nr != 89 && r.nr != 319 { return }
+    let tid = r.tid.to_i32()
+    if tid <= 0 || !tracer.identities.births.contains(tid) || tracer.calls.contains(tid) ||
+        tracer.credentials.changes.pending.contains(tid) { return }
+    let reuse = f.represents(tracer.credentials, r)
+    f.claim = FileClaim { tid, fd: r.fd, id: r.id, nr: r.nr, real: real_access(r), reuse }
+}
+
+// No new ptrace event can be processed between the live read, the
+// second validity check and this dispatch's cleanup. Reuse exactly
+// that record, even if the notification reply woke the caller.
+fn DockerFiles.finish_claim(mut f: DockerFiles, mut d: TaskCredentials) {
+    if f.claim.tid == 0 { return }
+    let tid = f.claim.tid
+    let status = std.mem.replace(mut f.claim.status, "")
+    f.claim = FileClaim {}
+    if status.is_empty() { return }
+    f.group_version = 0
+    let ids = primary_ids(status) ?? { return }
+    let caps = docker_authority(status) ?? { return }
+    let groups = credential_groups(status) ?? { return }
+    // Never bind an existing version to a second, different group
+    // list. A missing or inconsistent snapshot discards its version.
+    if d.versions.lookup(tid) is .Some(version) {
+        if d.groups.get_view(version) is .Some(list) && list.bytes.view_of() == groups.view_of() {
+            f.group_version = version
+        } else {
+            d.forget(tid)
+            return
+        }
+    } else {
+        d.set_groups(tid, move groups)
+        f.group_version = d.versions.lookup(tid) ?? 0
+    }
+    d.ids.insert(tid, ids)
+    d.authorities.insert(tid, caps)
+}

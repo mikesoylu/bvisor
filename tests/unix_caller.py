@@ -27,7 +27,7 @@ def check(receiver, body, pid):
     assert control == [(level, creds, struct.pack("=iII", pid, os.getuid(), os.getgid()))], control
 
 
-def identities(want_direct):
+def identities(want_direct, shared=False):
     for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM, socket.SOCK_SEQPACKET):
         tx, rx = socket.socketpair(type=kind)
         with tx, rx:
@@ -46,15 +46,27 @@ def identities(want_direct):
                 check(rx, want, 0 if sandbox else os.getpid())
             assert tx.sendmsg([b"spl", b"it"], [], now) == 5
             check(rx, b"split", 0 if sandbox else os.getpid())
+            current = (os.getpid(), os.getuid(), os.getgid())
+            if want_direct and not shared:
+                same = [(level, creds, struct.pack("=iII", *current))]
+                assert tx.sendmsg([b"same"], same, now) == 4
+                check(rx, b"same", os.getpid())
             if sandbox:
-                try:
-                    tx.sendmsg([b"skip"], [(level, creds, struct.pack("=iII", os.getpid(),
-                                                                     os.getuid(), os.getgid()))], now)
-                except PermissionError as error:
-                    assert error.errno == errno.EPERM
-                else:
-                    raise AssertionError("explicit credential record accepted")
-                assert not select.select([rx], [], [], 0)[0]
+                # An explicit record must name the caller. A worker
+                # cannot supply the caller's PID even for exact IDs.
+                rejected = [] if want_direct and not shared else [current]
+                for field in range(3):
+                    different = list(current)
+                    different[field] += 1
+                    rejected.append(different)
+                for record in rejected:
+                    try:
+                        tx.sendmsg([b"skip"], [(level, creds, struct.pack("=iII", *record))], now)
+                    except PermissionError as error:
+                        assert error.errno == errno.EPERM
+                    else:
+                        raise AssertionError(("unexpected credential record", record))
+                    assert not select.select([rx], [], [], 0)[0]
             assert tx.sendmsg([b"next"]) == 4
             check(rx, b"next", os.getpid() if want_direct else 0)
 
@@ -203,13 +215,13 @@ else:
             interrupted(False, split)
             interrupted(True, split)
         if sandbox:
-            # A shared table cannot authorize a checked slot. The same
-            # calls use the worker even if the peer thread is idle.
+            # A table shared only within this process can still send
+            # plain bytes in the caller. Controls require a sole user.
             gate = threading.Event()
             thread = threading.Thread(target=gate.wait)
             thread.start()
             try:
-                identities(False)
+                identities(True, shared=True)
             finally:
                 gate.set()
                 thread.join()

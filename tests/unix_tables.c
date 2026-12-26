@@ -1,5 +1,5 @@
 // Connection credentials expose which task sent each message. A table
-// shared with a live peer always needs the worker. Tracking only a
+// shared with a separate process needs the worker. Tracking only a
 // particular slot would miss the peer's ability to replace that slot.
 #define _GNU_SOURCE
 #include <errno.h>

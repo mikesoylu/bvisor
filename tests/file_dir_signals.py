@@ -1,6 +1,8 @@
 """A timer must not skip or duplicate a record in a shared directory."""
 import ctypes as c
 import errno
+import fcntl
+import sys
 import os
 import signal
 import struct
@@ -35,7 +37,13 @@ def scan(nr, directory, alias):
 
 with tempfile.TemporaryDirectory() as root:
     directory = os.open(root, os.O_DIRECTORY)
-    alias = os.dup(directory)
+    if "high" in sys.argv:
+        low = directory
+        directory = fcntl.fcntl(low, fcntl.F_DUPFD_CLOEXEC, 520)
+        os.close(low)
+        alias = fcntl.fcntl(directory, fcntl.F_DUPFD_CLOEXEC, 520)
+    else:
+        alias = os.dup(directory)
     for i in range(256):
         os.close(os.open(str(i), os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory))
     expected = scan(217, directory, alias)

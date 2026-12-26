@@ -35,6 +35,29 @@ priv fn unix_iovec(data: [u8]) -> Option<u64> {
     .Some(address)
 }
 
+// On Linux the default SCM_CREDENTIALS are the sender's process
+// ID and real UID and GID. Recognize a single redundant record.
+// Never grant the caller a choice of sender, pass a control pointer
+// to Linux or translate the kernel's identity into an asserted one.
+priv fn redundant_ucred(data: [u8], status: str) -> bool {
+    if data.len() < 28 || data.len() > 32 || std.bytes.load_u64_le(data, 0) != 28 ||
+        std.bytes.load_u32_le(data, 8) != 1 || std.bytes.load_u32_le(data, 12) != 2 { return false }
+    let task = caller_ids(status) ?? { return false }
+    let ids = primary_ids(status) ?? { return false }
+    task.0 == std.bytes.load_u32_le(data, 16).to_u64() &&
+        ids.users[0] == std.bytes.load_u32_le(data, 20) && ids.gids[0] == std.bytes.load_u32_le(data, 24)
+}
+
+priv fn credential_header(r: Request, mut header: std.bytes.Bytes) needs { Linux } fails { std.os.Errno } {
+    let length = std.bytes.load_u64_le(header, 40)
+    if length == 0 { return }
+    if length < 28 || length > 32 { fail std.os.Errno { code: 95 } }
+    let data = change_input(r, std.bytes.load_u64_le(header, 32), length)?
+    if !redundant_ucred(data, guest_credential_status(r.tid)) { fail std.os.Errno { code: 95 } }
+    header.put_u64_le(32, 0)
+    header.put_u64_le(40, 0)
+}
+
 // A byte sequence split across adjacent iovecs can be represented by
 // one immutable address and length. Never ask Linux to reread an iovec
 // array after this proof. A gap, an overlap or a reversed element needs
@@ -62,9 +85,12 @@ priv fn caller_unix_part(k: Kernel, ids: TaskCredentials, r: Request)
     // for descendants of an independently launched exec. Keep it
     // whenever a session is recording that information.
     if !k.sessions.is_empty() && k.init_pid != tid { fail std.os.Errno { code: 95 } }
-    if !k.vfs.tables.sole_stopped_task(tid) || r.a > 0x7fffffff || virtual_slot(r.a.to_u32()) ||
+    let sole = k.vfs.tables.sole_stopped_task(tid)
+    if (!sole && !k.vfs.tables.thread_sender(tid)) || r.a > 0x7fffffff || virtual_slot(r.a.to_u32()) ||
         (r.c & 0x4040) != r.c { fail std.os.Errno { code: 95 } }
     let header = change_input(r, r.b, 56)?
+    if !sole && std.bytes.load_u64_le(header, 40) != 0 { fail std.os.Errno { code: 95 } }
+    credential_header(r, mut header)?
     let position = unix_iovec(header) ?? { fail std.os.Errno { code: 95 } }
     let raw = change_input(r, position, std.bytes.load_u64_le(header, 24) * 16)?
     let part = unix_span(raw) ?? { fail std.os.Errno { code: 95 } }
@@ -85,8 +111,11 @@ priv fn caller_unix_part(k: Kernel, ids: TaskCredentials, r: Request)
         fuse_file_index(k.fuse, cookie).is_some() || k.routes.udp.index(cookie).is_some() ||
         k.routes.udp.tcp.by_cookie.contains(cookie) { fail std.os.Errno { code: 95 } }
     for item in k.routes.sockets { if item.cookie == cookie { fail std.os.Errno { code: 95 } } }
-    // A stopped thread with a private table cannot replace its own
-    // slot before this call. Confirm both the pin and its lifetime.
+    // The pin establishes the socket class here, never authority.
+    // Another thread can still replace the slot before the send. Only
+    // an unaddressed scalar call already permitted for ANY description
+    // in this slot may run, under the stopped caller's own credentials.
+    // Never carry a parsed name, control, or privileged pin into it.
     if !same_stopped_file(tid, r.a.to_u32(), file) || readable(task.to_i32(), 0) {
         fail std.os.Errno { code: 95 }
     }
@@ -118,6 +147,30 @@ fn stopped_unix_send(mut tracer: CloneTracer, mut k: Kernel, tid: i32,
     tracer.calls.insert(tid, PendingTranslation { original, tid_output: 0, redirected: part.is_none() })
     platform_set(tid, mut regs)?
     let _ = Linux.trace(101, 24, tid.to_i64(), 0, 0)?
+}
+
+test "explicit Unix credentials must match the process and both real IDs" {
+    let ids = "\nUid:\t41\t42\t43\t44\nGid:\t21\t22\t23\t24\nGroups:\t\n"
+    let tasks = "NStgid:\t1002\t17\nNSpid:\t1003\t18\nNSpgid:\t1002\t17\n"
+    let status = "${ids}${tasks}"
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u64_le(0, 28)
+    data.put_u32_le(8, 1)
+    data.put_u32_le(12, 2)
+    data.put_u32_le(16, 17)
+    data.put_u32_le(20, 41)
+    data.put_u32_le(24, 21)
+    for size in 0..65 {
+        assert redundant_ucred(data.view_range(0, size), status) == (size >= 28 && size <= 32)
+    }
+    for offset in [0u64, 4, 8, 12, 16, 20, 24] {
+        let old = std.bytes.load_u32_le(data, offset)
+        data.put_u32_le(offset, old + 1)
+        assert !redundant_ucred(data.view_range(0, 32), status)
+        data.put_u32_le(offset, old)
+    }
+    assert !redundant_ucred(data.view_range(0, 32), ids)
+    assert !redundant_ucred(data.view_range(0, 32), tasks)
 }
 
 test "connected Unix send translation refuses every name and control pointer" {
@@ -181,6 +234,9 @@ test "OCI send translations require both unrestricted interfaces" {
 test "sendmsg stops never permit raw mutable headers and redirects always notify" {
     for config in [FilterConfig { backend: .Systrap, high_socket_mask: PROFILE_SENDMSG, file_worker: true },
         FilterConfig { backend: .Ptrace, high_socket_mask: PROFILE_SENDMSG, docker: true },
+        FilterConfig { backend: .Systrap, high_socket_mask: 255, docker: true, guest_fuse: true, virtual_udp: true },
+        FilterConfig { backend: .SystrapSlow, high_socket_mask: 255, file_worker: true, virtual_udp: true, guest_fuse: true },
+        FilterConfig { backend: .Systrap, high_socket_mask: 255, file_worker: true, virtual_udp: true, virtual_tcp: true },
         FilterConfig { backend: .Notify, high_socket_mask: PROFILE_SENDMSG, docker: true },
         FilterConfig { backend: .Systrap, high_socket_mask: PROFILE_SENDMSG, file_worker: true, udp_compat: true },
         FilterConfig { backend: .Systrap, high_socket_mask: PROFILE_SENDMSG, file_worker: true, netlink_route: true },
@@ -191,10 +247,21 @@ test "sendmsg stops never permit raw mutable headers and redirects always notify
         data.put_u32_le(0, 46)
         for fd in [0u32, FUSE_FIRST, FUSE_END, 0xffffffff] {
             data.put_u32_le(16, fd)
-            let stopped = config.caller_messages() && !virtual_slot(fd)
+            let stopped = config.caller_messages() && (!virtual_slot(fd) || config.high_socket_slots())
             assert evaluate(program, data)? == if stopped { TRACE_SCALAR | 46 } else { NOTIFY }
         }
         data.put_u32_le(0, 44)
+        if config.caller_messages() {
+            // Every scalar substitution for a shared slot must be
+            // valid independently of which file now occupies it.
+            for fd in [0u32, 2, 3, FUSE_FIRST - 1, FUSE_END, 0x7fffffff] {
+                data.put_u32_le(16, fd)
+                for flags in [0u32, 0x40, 0x4000, 0x4040] {
+                    data.put_u32_le(40, flags)
+                    assert evaluate(program, data)? == ALLOW
+                }
+            }
+        }
         data.put_u64_le(16, REDIRECT_INVALID)
         data.put_u64_le(48, REDIRECT_INVALID)
         data.put_u64_le(56, REDIRECT_INVALID)

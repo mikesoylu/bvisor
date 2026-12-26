@@ -132,6 +132,11 @@ static void unchanged_credentials(uid_t user, gid_t group) {
         CHECK(setfsuid(user) == (int)user && setfsgid(group) == (int)group);
         CHECK(syscall(SYS_capset, &header, before) == 0);
     }
+    header.pid = (int)syscall(SYS_gettid);
+    CHECK(syscall(SYS_capset, &header, before) == 0);
+    header.pid++;
+    CHECK(syscall(SYS_capset, &header, before) == -1 && errno == EPERM);
+    header.pid = 0;
     CHECK(syscall(SYS_capget, &header, after) == 0);
     CHECK(memcmp(before, after, sizeof(before)) == 0);
     identity(user, user, group, group);
@@ -216,9 +221,9 @@ static void test_thread_credentials(void) {
         pthread_barrier_wait(&changed);
         identity(0, 0, 0, 0);
         CHECK(getgroups(2, groups) == 2 && groups[0] == 456 && groups[1] == 789);
-        // The sibling has a different identity and still shares the
-        // descriptor table. Keep the pinned completion path.
-        test_unix_caller(0);
+        // The sibling shares the table but has different credentials.
+        // Contiguous sends must identify this process and this thread's IDs.
+        test_unix_caller(getpid());
         pthread_barrier_wait(&changed);
         CHECK(pthread_join(worker, NULL) == 0);
         CHECK(0);
@@ -985,6 +990,49 @@ static void test_group_and_capability_changes(void) {
     CHECK(waitpid(child, &status, 0) == child && status == 0);
 }
 
+// A reader initially owns the queue. After a second transfer it has
+// group access only through a supplementary GID, or no access at all.
+// The empty queue ensures a receive cannot finish before the transfer.
+static void test_queue_transfer(int member) {
+    int queue = msgget(IPC_PRIVATE, 0600);
+    struct msqid_ds state;
+    CHECK(queue >= 0 && msgctl(queue, IPC_STAT, &state) == 0);
+    state.msg_perm.uid = 124;
+    state.msg_perm.gid = 457;
+    CHECK(msgctl(queue, IPC_SET, &state) == 0);
+    int ready[2];
+    CHECK(pipe(ready) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    struct { long type; char payload[4]; } message = {1, "msg"};
+    if (child == 0) {
+        CHECK(close(ready[0]) == 0);
+        gid_t groups[] = {456, 789};
+        CHECK(setgroups(2, groups) == 0);
+        change(124, 457, 1);
+        CHECK(getgroups(0, NULL) == 2);
+        CHECK(msgctl(queue, IPC_STAT, &state) == 0 && state.msg_perm.uid == 124);
+        memset(&message, 0, sizeof(message));
+        CHECK(write(ready[1], "!", 1) == 1);
+        ssize_t got = msgrcv(queue, &message, 4, 0, 0);
+        if (member) CHECK(got == 4 && message.type == 1 && !memcmp(message.payload, "msg", 4));
+        else CHECK(got == -1 && errno == EACCES);
+        _exit(0);
+    }
+    char marker;
+    CHECK(close(ready[1]) == 0);
+    CHECK(read(ready[0], &marker, 1) == 1 && marker == '!');
+    CHECK(close(ready[0]) == 0);
+    state.msg_perm.uid = 125;
+    state.msg_perm.gid = member ? 789 : 788;
+    state.msg_perm.mode = 0240;
+    CHECK(msgctl(queue, IPC_SET, &state) == 0);
+    CHECK(msgsnd(queue, &message, 4, IPC_NOWAIT) == 0);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    CHECK(msgctl(queue, IPC_RMID, NULL) == 0);
+}
+
 // A fork gets a fresh adjustment list. CLONE_SYSVSEM shares it even
 // across different process IDs, until the last participant exits.
 static void test_sem_undo(int semid) {
@@ -1715,6 +1763,10 @@ int main(int argc, char **argv) {
         change(124, 457, 1);
         int fd = open("/tmp/actor-groups", O_CREAT | O_EXCL | O_RDWR, 0600);
         CHECK(fd >= 0);
+        for (int i = 0; i < 3; ++i) {
+            int repeated = open("/tmp/actor-groups", O_RDWR);
+            CHECK(repeated >= 0 && close(repeated) == 0);
+        }
         // Keep this exact identity active for the VM's worker check.
         sleep(60);
         return 0;
@@ -1755,6 +1807,8 @@ int main(int argc, char **argv) {
     test_peer_credentials();
     test_shm_pids();
     test_thread_credentials();
+    test_queue_transfer(1);
+    test_queue_transfer(0);
     test_files();
     test_signals();
     test_transitions();
