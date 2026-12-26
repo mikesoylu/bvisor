@@ -1,0 +1,60 @@
+namespace bvisor
+
+// A controller joining a running workload selects IPC, UTS and network
+// before choosing the PID namespace for its next child. Require one live
+// reaper with exactly that tuple. No component may belong to a sibling.
+@derive(Copy)
+struct NestedTarget {
+    host: i32 = 0
+    local: i32 = 0
+    id: u64 = 0
+}
+
+fn nested_exec_target(k: Kernel, tid: i32, slot: u64) -> NestedTarget needs { Linux } fails { std.os.Errno } {
+    if k.pids.nested.pins.is_empty() || k.pids.nested.members.contains(tid) || admin_rights(k, tid) != SYSTEM_ADMIN {
+        return NestedTarget {}
+    }
+    let fd = stopped_nsfd(tid, slot)?
+    defer close(fd)
+    if (namespace_type(fd) ?? 0) != PID_NAMESPACE { return NestedTarget {} }
+    let id = stat_words(fd)?[1]
+    let pin = k.pids.nested.pins.lookup(id) ?? { return NestedTarget {} }
+    if !same_namespace(fd, pin)? { fail std.os.Errno { code: 1 } }
+    let host = Linux.ioctl_arg(pin, 0x8004b706, 1)?
+    if host <= 1 || k.pids.nested.group(host) != id || k.routes.space.group(tid) != k.routes.space.group(host) ||
+        k.system_names.group(tid) != k.system_names.group(host) || k.system_ipc.group(tid) != k.system_ipc.group(host) {
+        fail std.os.Errno { code: 1 }
+    }
+    let ns = open("/proc/$tid/ns/pid", CLOEXEC, 0)?
+    defer close(ns)
+    let local = Linux.ioctl_arg(ns, 0x8004b708, host)?
+    if local <= 1 || stat_words(ns)?[1] != k.pids.space.root { fail std.os.Errno { code: 1 } }
+    NestedTarget { host, local, id }
+}
+
+// Separate the descriptor and filesystem tables before acquiring a
+// process handle. Check the handle in the supervisor before the atomic
+// switch. No other thread can replace its slot while the caller stops.
+fn join_step(k: Kernel, tid: i32, mut gate: NestedGate, result: u64) needs { Linux } fails { std.os.Errno } {
+    if gate.call == 272 && result == 0 {
+        gate.call = 434
+        gate.first = gate.target.local.to_u64()
+        gate.second = 0
+    } else if gate.call == 434 && result <= 0x7fffffff {
+        let fd = stopped_nsfd(tid, result)?
+        defer close(fd)
+        let host = gate.target.host
+        let ns = k.pids.nested.pins.lookup(gate.target.id) ?? { fail std.os.Errno { code: 3 } }
+        if fs_type(fd)? != 0x50494446 || (host_pidfd(fd) ?? 0) != host || k.pids.nested.group(host) != gate.target.id ||
+            Linux.ioctl_arg(ns, 0x8004b706, 1)? != host || (host_pidfd(fd) ?? 0) != host {
+            fail std.os.Errno { code: 1 }
+        }
+        gate.call = 308
+        gate.first = result
+        gate.second = NESTED_JOIN.to_u64()
+    } else if gate.call == 308 && result == 0 {
+        gate.call = 3
+        gate.second = 0
+    } else { fail std.os.Errno { code: 5 } }
+    gate_call(tid, mut gate)?
+}

@@ -1,0 +1,221 @@
+namespace bvisor
+
+// A full namespace split is one transaction. The Linux user namespace
+// is internal to Blood. A workload cannot ask for a user namespace, or
+// run a single syscall with the initial rights of a new user namespace.
+const NESTED_FLAGS: u32 = PID_NAMESPACE | NET_NAMESPACE | MOUNT_NAMESPACE | IPC_NAMESPACE | UTS_NAMESPACE
+const NESTED_USER: u32 = 0x10000000
+const NESTED_JOIN: u32 = NESTED_FLAGS | CGROUP_NAMESPACE | NESTED_USER
+const NESTED_CREATE: u32 = NESTED_JOIN | 0x400
+
+struct NestedGate {
+    target: NestedTarget
+    original: std.bytes.Bytes
+    mask: u64
+    leaf: str
+    phase: u32 = 0
+    cap: u32 = 0
+    call: u64 = 272
+    first: u64
+    second: u64 = 0
+    entered: bool = true
+    scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn bootstrap_rights(status: str) -> bool {
+    if (descriptor_info(status, "Threads:") ?? "") != "1" || (descriptor_info(status, "NoNewPrivs:") ?? "") != "1" {
+        return false
+    }
+    for name in ["Uid:", "Gid:"] {
+        for i in 0..4 { if (ipc_identity(status, name, i) ?? 1) != 0 { return false } }
+    }
+    for name in ["CapBnd:", "CapEff:", "CapPrm:", "CapInh:", "CapAmb:"] {
+        let expected = if name == "CapInh:" || name == "CapAmb:" { 0u64 } else { SYSTEM_CAPS.to_u64() }
+        if (system_capabilities(status, name) ?? 1) != expected { return false }
+    }
+    true
+}
+
+priv fn nested_fail(tid: i32) needs { Linux } fails { std.os.Errno } {
+    let pin = Linux.pidfd(434, tid.to_i64(), 128)?
+    defer close(pin.to_i32())
+    let _ = platform_regs(tid)?
+    let _ = Linux.signal_fd(424, pin, 9, 0, 0)?
+}
+
+fn start_nested(mut k: Kernel, tid: i32, regs: std.bytes.Bytes, target: NestedTarget) needs { Linux } fails { std.os.Errno } {
+    let status = proc_numeric("/proc/$tid/status")
+    if admin_rights(k, tid) != SYSTEM_ADMIN || !bootstrap_rights(status) ||
+        k.pids.nested.members.contains(tid) || k.pids.space.members.contains(tid) ||
+        k.pids.future(tid) != k.pids.space.root || k.mount_space.members.contains(tid) {
+        fail std.os.Errno { code: 1 }
+    }
+    let leaf = if target.host > 0 {
+        k.pids.leaves.lookup(target.id) ?? { fail std.os.Errno { code: 3 } }
+    } else {
+        k.pids.nested.check_slot(tid)?
+        nested_leaf(k, tid)?
+    }
+    let site = std.bytes.load_u64_le(regs, 128)
+    if site < 2 || (stopped_bytes(tid, site - 2, 2) ?? std.bytes.Bytes.new()).view_of() != b"\x0f\x05" {
+        fail std.os.Errno { code: 14 }
+    }
+    let mask = [0u64]
+    let _ = Linux.trace_vec(101, 0x420a, tid.to_i64(), 8, mut mask)?
+    let gate = NestedGate { target, leaf, original: regs.clone(), mask: mask[0], first: if target.host > 0 { 0x600 } else { NESTED_CREATE.to_u64() } }
+    mask[0] = 0xfffffffffffbfeff
+    let _ = Linux.trace_vec(101, 0x420b, tid.to_i64(), 8, mut mask)?
+    let entry = regs.clone()
+    entry.put_u64_le(120, 272)
+    entry.put_u64_le(112, gate.first)
+    gate.second = std.bytes.load_u64_le(regs, 104)
+    platform_set(tid, mut entry)?
+    k.pids.gates.insert(tid, gate)
+    let _ = Linux.trace(101, 24, tid.to_i64(), 0, 0)?
+}
+
+priv fn nested_stack(tid: i32, at: u64, data: [u8]) needs { Linux } fails { std.os.Errno } {
+    let ptr = copy_in(data)?
+    defer Linux.free(ptr)
+    if Linux.write_init(tid, [ptr, data.len()], 1, [at, data.len()], 1, 0)? != data.len().to_i64() {
+        fail std.os.Errno { code: 14 }
+    }
+}
+
+priv fn gate_call(tid: i32, mut gate: NestedGate) needs { Linux } fails { std.os.Errno } {
+    let regs = gate.original.clone()
+    let site = std.bytes.load_u64_le(regs, 128)
+    if (stopped_bytes(tid, site - 2, 2) ?? std.bytes.Bytes.new()).view_of() != b"\x0f\x05" {
+        fail std.os.Errno { code: 14 }
+    }
+    gate.entered = false
+    regs.put_u64_le(120, 0xffffffffffffffff)
+    regs.put_u64_le(128, site - 2)
+    regs.put_u64_le(80, gate.call)
+    regs.put_u64_le(112, gate.first)
+    regs.put_u64_le(104, gate.second)
+    for off in [96u64, 56, 72, 64] { regs.put_u64_le(off, 0) }
+    platform_set(tid, mut regs)?
+    let _ = Linux.trace(101, 24, tid.to_i64(), 0, 0)?
+}
+
+priv fn next_nested_drop(tid: i32, mut gate: NestedGate) needs { Linux } fails { std.os.Errno } {
+    while gate.cap <= LAST_CAPABILITY.to_u32() {
+        let cap = gate.cap
+        gate.cap = cap + 1
+        if (SYSTEM_CAPS.to_u64() & (1u64 << cap)) != 0 { continue }
+        gate.phase = 1
+        gate.call = 157
+        gate.first = 24
+        gate.second = cap.to_u64()
+        gate_call(tid, mut gate)?
+        return
+    }
+    let sp = std.bytes.load_u64_le(gate.original, 152)
+    if sp < 4352 || sp >= 0x800000000000 { fail std.os.Errno { code: 14 } }
+    gate.phase = 2
+    gate.call = 126
+    gate.first = sp - 160
+    gate.second = sp - 152
+    gate.scratch = stopped_bytes(tid, gate.first, 32) ?? { fail std.os.Errno { code: 14 } }
+    let data = std.bytes.Bytes.zeroed(32)
+    data.put_u32_le(0, 0x20080522)
+    data.put_u32_le(8, SYSTEM_CAPS)
+    data.put_u32_le(12, SYSTEM_CAPS)
+    nested_stack(tid, gate.first, data)?
+    gate_call(tid, mut gate)?
+}
+
+priv fn native_member(mut table: SystemSpace, tid: i32, name: str, base: [u8]) needs { Linux } fails { std.os.Errno } {
+    // pid_for_children is an empty proc link before the first fork.
+    let fd = if table.kind == PID_NAMESPACE {
+        let task = Linux.pidfd(434, tid.to_i64(), 0)?
+        defer close(task.to_i32())
+        Linux.ioctl_arg(task.to_i32(), PIDFD_GET_CHILD_PID_NAMESPACE.to_u64(), 0)?
+    } else { open("/proc/$tid/ns/$name", CLOEXEC, 0)? }
+    defer close(fd)
+    namespace_owner(tid, fd, table.kind, false)?
+    let id = stat_words(fd)?[1]
+    if id == table.root { fail std.os.Errno { code: 1 } }
+    if !table.pins.contains(id) {
+        table.check_slot(tid)?
+        table.join(tid, id, tid, base, true)
+        table.pins.insert(id, Linux.fcntl(fd, 1030, 3)?)
+    } else { table.join(tid, id, tid, base, false) }
+}
+
+priv fn register_nested(mut k: Kernel, tid: i32) needs { Linux } fails { std.os.Errno } {
+    native_member(mut k.pids.nested, tid, "pid_for_children", b"")?
+    native_member(mut k.mount_space, tid, "mnt", b"")?
+    native_member(mut k.routes.space, tid, "net", b"")?
+    native_member(mut k.system_ipc, tid, "ipc", b"")?
+    native_member(mut k.system_names, tid, "uts", k.uts)?
+    native_member(mut k.system_groups, tid, "cgroup", b"")?
+    k.sems.owners.leave(tid)
+}
+
+priv fn gate_step(mut k: Kernel, tid: i32, mut gate: NestedGate, event: u32, sig: u32) -> bool
+    needs { Linux } fails { std.os.Errno } {
+    let regs = platform_regs(tid)?
+    if std.bytes.load_u64_le(regs, 120) != gate.call || std.bytes.load_u64_le(regs, 112) != gate.first ||
+        std.bytes.load_u64_le(regs, 104) != gate.second ||
+        std.bytes.load_u64_le(regs, 128) != std.bytes.load_u64_le(gate.original, 128) {
+        fail std.os.Errno { code: 22 }
+    }
+    if event == 7 && gate.entered && (gate.call == 157 || gate.call == 126 || gate.call == 434 || gate.call == 308 || gate.call == 3) {
+        let _ = Linux.trace(101, 24, tid.to_i64(), 0, 0)?
+        return false
+    }
+    if event != 0 || sig != 133 { fail std.os.Errno { code: 5 } }
+    if !gate.entered {
+        gate.entered = true
+        let _ = Linux.trace(101, 24, tid.to_i64(), 0, 0)?
+        return false
+    }
+    let result = std.bytes.load_u64_le(regs, 80)
+    if gate.phase == 0 && gate.target.host > 0 && gate.call != 3 {
+        join_step(k, tid, mut gate, result)?
+        return false
+    }
+    if result != 0 {
+        fail std.os.Errno { code: 1 }
+    }
+    if gate.phase == 0 && gate.target.host == 0 {
+        nested_parent(k, tid)?
+        if nested_leaf(k, tid)? != gate.leaf { fail std.os.Errno { code: 1 } }
+        populate_nested_maps(k.pids.mapper, tid)?
+    }
+    if gate.phase < 2 {
+        next_nested_drop(tid, mut gate)?
+        return false
+    }
+    nested_stack(tid, gate.first, gate.scratch)?
+    if !bootstrap_rights(proc_numeric("/proc/$tid/status")) { fail std.os.Errno { code: 13 } }
+    register_nested(mut k, tid)?
+    let id = k.pids.nested.group(tid)
+    if gate.target.host > 0 {
+        if id != gate.target.id || (k.pids.leaves.lookup(id) ?? "") != gate.leaf { fail std.os.Errno { code: 1 } }
+    } else {
+        if k.pids.leaves.contains(id) { fail std.os.Errno { code: 1 } }
+        k.pids.leaves.insert(id, gate.leaf.clone())
+    }
+    let original = gate.original.clone()
+    original.put_u64_le(80, 0)
+    platform_set(tid, mut original)?
+    let mask = [gate.mask]
+    let _ = Linux.trace_vec(101, 0x420b, tid.to_i64(), 8, mut mask)?
+    let _ = Linux.trace(101, 7, tid.to_i64(), 0, 0)?
+    true
+}
+
+fn nested_stop(mut k: Kernel, tid: i32, event: u32, sig: u32) needs { Linux } fails { std.os.Errno } {
+    let gate = k.pids.gates.remove(tid) ?? { fail std.os.Errno { code: 5 } }
+    let done = try { gate_step(mut k, tid, mut gate, event, sig)? } catch {
+        std.os.Errno { code } => {
+            if k.trace { print(2, "nested error $tid ${gate.phase} ${gate.cap} $event $sig $code\n") }
+            nested_fail(tid)?
+            return
+        },
+    }
+    if !done { k.pids.gates.insert(tid, gate) }
+}

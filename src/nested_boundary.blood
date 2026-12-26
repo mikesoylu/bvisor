@@ -1,0 +1,75 @@
+namespace bvisor
+
+// The delegated leaf is chosen by the outer service manager. Never
+// bootstrap at the root of the hierarchy, or in a controller's group.
+fn docker_leaf(name: str) -> bool {
+    let path = name.split("/")
+    if path.len() != 3 || path[2] != "cgroup.procs" { return false }
+    if path[0] == "docker" { return docker_hex(path[1], 64) }
+    let scope = path[1]
+    path[0] == "system.slice" && scope.len() == 77 && scope.starts_with("docker-") &&
+        scope.ends_with(".scope") && docker_hex(scope[7..71], 64)
+}
+
+fn nested_leaf(k: Kernel, tid: i32) -> str needs { Linux } fails { std.os.Errno } {
+    let leaf = membership_path(k.group, proc_text("/proc/$tid/cgroup"))?
+    if !docker_leaf(leaf) { fail std.os.Errno { code: 1 } }
+    leaf
+}
+
+fn nested_parent(k: Kernel, tid: i32) needs { Linux } fails { std.os.Errno } {
+    let user = open("/proc/$tid/ns/user", CLOEXEC, 0)?
+    defer close(user)
+    let parent = Linux.ioctl_arg(user, 0xb702, 0)?
+    defer close(parent)
+    let controller = open("/proc/${k.init_pid}/ns/user", CLOEXEC, 0)?
+    defer close(controller)
+    if !same_namespace(controller, parent)? { fail std.os.Errno { code: 1 } }
+}
+
+priv fn verify_membership(table: SystemSpace, tid: i32, kind: str) needs { Linux } fails { std.os.Errno } {
+    let id = table.members.lookup(tid) ?? { fail std.os.Errno { code: 1 } }
+    let pin = table.pins.lookup(id) ?? { fail std.os.Errno { code: 1 } }
+    let actual = open("/proc/$tid/ns/$kind", CLOEXEC, 0)?
+    defer close(actual)
+    if !same_namespace(pin, actual)? { fail std.os.Errno { code: 1 } }
+}
+
+// Check at the exec stop, before the first instruction of the image.
+// This also covers docker exec, where the cgroup migration happens
+// after setns, and proves that PID_FOR_CHILDREN became the active PID
+// namespace and that the OCI pivot detached the controller's root.
+fn verify_nested_exec(k: Kernel, tid: i32) needs { Linux } fails { std.os.Errno } {
+    let id = k.pids.nested.group(tid)
+    if (k.pids.leaves.lookup(id) ?? "") != nested_leaf(k, tid)? { fail std.os.Errno { code: 1 } }
+    nested_parent(k, tid)?
+    verify_membership(k.pids.nested, tid, "pid")?
+    verify_membership(k.mount_space, tid, "mnt")?
+    verify_membership(k.system_names, tid, "uts")?
+    verify_membership(k.system_groups, tid, "cgroup")?
+    verify_membership(k.routes.space, tid, "net")?
+    verify_membership(k.system_ipc, tid, "ipc")?
+    let controller = open("/proc/${k.init_pid}/root", O_PATH | DIRECTORY | CLOEXEC, 0)?
+    defer close(controller)
+    let root = open("/proc/$tid/root", O_PATH | DIRECTORY | CLOEXEC, 0)?
+    defer close(root)
+    if same_namespace(root, controller)? { fail std.os.Errno { code: 1 } }
+    let status = proc_numeric("/proc/$tid/status")
+    if (descriptor_info(status, "NoNewPrivs:") ?? "") != "1" ||
+        (descriptor_info(status, "Seccomp:") ?? "") != "2" { fail std.os.Errno { code: 1 } }
+    for field in ["CapBnd:", "CapEff:", "CapPrm:", "CapAmb:", "CapInh:"] {
+        let value = system_capabilities(status, field) ?? { fail std.os.Errno { code: 1 } }
+        if (value & SYSTEM_CAPS.to_u64()) != value { fail std.os.Errno { code: 1 } }
+    }
+}
+
+test "Docker launch requires an exact, private delegated leaf" {
+    let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let scope = "system.slice/docker-$id.scope"
+    assert docker_leaf("$scope/cgroup.procs")
+    assert docker_leaf("docker/$id/cgroup.procs")
+    for path in ["cgroup.procs", "system.slice/containerd.service/cgroup.procs", "$scope/child/cgroup.procs",
+        "user.slice/docker-$id.scope/cgroup.procs", "docker/${id}f/cgroup.procs", "system.slice/docker-short.scope/cgroup.procs"] {
+        assert !docker_leaf(path)
+    }
+}

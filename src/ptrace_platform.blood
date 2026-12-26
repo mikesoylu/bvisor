@@ -69,6 +69,18 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32)
     let regs = platform_regs(tid)?
     ensure(event[0] <= 0xffff && std.bytes.load_u64_le(regs, 120) == event[0] &&
         !tracer.calls.contains(tid), "unexpected ptrace filter stop")?
+    if kernel.system_guest && (event[0] == 317 || (event[0] == 157 && std.bytes.load_u32_le(regs, 112) == 22)) {
+        // A new SECCOMP_RET_TRACE rule can fabricate events for the
+        // shared tracer. Only the controller and pre-exec runc stack
+        // filters. A workload cannot use either installation API.
+        if kernel.pids.payload.contains(tid) {
+            regs.put_u64_le(120, 0xffffffffffffffff)
+            regs.put_u64_le(80, 0xffffffffffffffff)
+            platform_set(tid, mut regs)?
+        }
+        let _ = Linux.trace(101, 7, pid, 0, 0)?
+        return
+    }
     if event[0] == 3 {
         let slot = std.bytes.load_u32_le(regs, 112)
         ensure(kernel.fuse.enabled && !kernel.fuse.compat && (slot < FUSE_FIRST || slot >= FUSE_END),
@@ -133,6 +145,19 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32)
     if kernel.system_guest && (event[0] == 56 || event[0] == 272 || event[0] == 308) {
         let original = regs.clone()
         let error = 0u64
+        let flags = std.bytes.load_u64_le(regs, 112)
+        let target = if event[0] == 308 && std.bytes.load_u32_le(regs, 104) == PID_NAMESPACE {
+            nested_exec_target(kernel, tid, flags) ?? NestedTarget {}
+        } else { NestedTarget {} }
+        if (event[0] == 272 && flags == NESTED_FLAGS.to_u64() && admin_rights(kernel, tid) == SYSTEM_ADMIN) || target.host > 0 {
+            try { start_nested(mut kernel, tid, regs, target)? } catch {
+                std.os.Errno { code } => {
+                    if kernel.trace { print(2, "denied nested launch $tid $code\n") }
+                    nested_fail(tid)?
+                },
+            }
+            return
+        }
         let native = try { system_transition(mut kernel, tid, event[0], mut regs)? } catch {
             std.os.Errno { code } => { error = code.to_u64(); false },
         }
@@ -354,6 +379,10 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, sta
     let pid = tid.to_i64()
     let event = status >> 8
     let sig = status & 255
+    if kernel.system_guest && kernel.pids.gates.contains(tid) {
+        nested_stop(mut kernel, tid, event, sig)?
+        return
+    }
     if switching_root(kernel, tid) { root_stop(mut kernel, tid, event, sig)?; return }
     if event == 7 { platform_syscall(mut tracer, mut kernel, tid)?; return }
     if event == 1 || event == 2 || event == 3 {
@@ -369,7 +398,20 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tid: i32, sta
             kernel.mount_space.exec(old, tid)
             kernel.pids.exec(old, tid)
             let rights = kernel.rights.remove(old) ?? 0
-            set_rights(mut kernel, tid, rights)
+            // The administrative grant ends with the trusted OCI setup.
+            // It must never cross into a user-supplied executable.
+            if kernel.pids.nested.members.contains(tid) {
+                set_rights(mut kernel, tid, 0)
+                if kernel.pids.payload.insert(tid) {
+                    try { verify_nested_exec(kernel, tid)? } catch {
+                        std.os.Errno { code } => {
+                            if kernel.trace { print(2, "runb: rejected incomplete nested exec tid=$tid errno=$code\n") }
+                            nested_fail(tid)?
+                            return
+                        },
+                    }
+                }
+            } else { set_rights(mut kernel, tid, rights) }
             kernel.sems.owners.exec(old, tid)
             let _ = kernel.shm.attaching.remove(old)
         }

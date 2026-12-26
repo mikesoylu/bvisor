@@ -1,0 +1,82 @@
+namespace bvisor
+
+// Only this worker opens namespace maps. Its user namespace is the
+// immediate parent of the new one. The two extents never include an ID
+// outside the operator's existing rootless mapping. Mapping parent UID 0
+// requires SETFCAP. The worker cannot change its own IDs or capabilities.
+const MAP_WRITER_CAPS: u32 = 0x800000c0
+const NESTED_MAP: str = "0 0 1\n1 1 65535\n"
+
+priv fn nested_maps() needs { Linux } fails { std.os.Errno } {
+    for name in [c"uid_map", c"gid_map"] {
+        let fd = Linux.openat(1, name, 1 | CLOEXEC | NOFOLLOW, 0)?
+        defer close(fd)
+        if fd != 2 || Linux.write(fd, NESTED_MAP)?.to_u64() != NESTED_MAP.len() { fail std.os.Errno { code: 5 } }
+    }
+}
+
+fn map_writer_loop(channel: i32) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let _ = Linux.prctl(15, c"rb-maps".as_ptr(), 0, 0, 0)?
+    let _ = Linux.dup(channel, 0)?
+    let _ = Linux.close_range(1, 0xffffffff, 0)?
+    let setup = receive_binary_fds(0, 1)?
+    if setup.body.view_of() != b"+" || setup.fds.len() != 2 { fail std.os.Errno { code: 22 } }
+    let _ = Linux.setns(setup.fds[0], 0x10000000)?
+    let _ = Linux.prctl(28, 3, 0, 0, 0)?
+    for cap in 0..(LAST_CAPABILITY + 1) { let _ = Linux.prctl(24, cap, 0, 0, 0)? }
+    let _ = Linux.caps([0x20080522, 0], [MAP_WRITER_CAPS, MAP_WRITER_CAPS, 0, 0, 0, 0])?
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let _ = Linux.prctl(38, 1, 0, 0, 0)?
+    let policy = Linux.landlock_new(444, [FILE_RIGHTS], 8, 0)?
+    permit_tree(policy, setup.fds[1], WRITE_DATA)?
+    let _ = Linux.landlock_enter(446, policy, 0)?
+    close(policy.to_i32())
+    close_all(setup.fds)
+    confine_worker(.MapWriter)?
+    send(0, "+")?
+    while true {
+        let packet = receive_binary_fds(0, 1)?
+        defer close_all(packet.fds)
+        if packet.body.is_empty() { return }
+        if packet.body.view_of() != b"M" || packet.fds.len() != 1 || packet.fds[0] != 1 {
+            fail std.os.Errno { code: 22 }
+        }
+        let result = try { nested_maps()?; 0i32 } catch { std.os.Errno { code } => 0 - code }
+        context_reply(result)?
+    }
+}
+
+fn populate_nested_maps(channel: i32, tid: i32) needs { Linux } fails { std.os.Errno } {
+    let dir = open("/proc/$tid", O_PATH | DIRECTORY | NOFOLLOW, 0)?
+    defer close(dir)
+    if fs_type(dir)? != 0x9fa0 { fail std.os.Errno { code: 1 } }
+    send_binary_rights(channel, b"M", [dir])?
+    let _ = context_result(channel, false)?
+}
+
+test "nested map writer only opens relative to the stopped task and writes one fixed map" {
+    let profile = worker_policy(.MapWriter)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [0u32, 2, 39, 41, 46, 56, 57, 59, 101, 105, 106, 116, 117, 119, 126, 165, 272, 308, 437, 438] {
+        data.put_u32_le(0, nr)
+        assert evaluate(profile, data)? == EPERM
+    }
+    for fd in 0..6 {
+        data.put_u32_le(16, fd.to_u32())
+        data.put_u32_le(0, 257)
+        for flags in [0u32, 1, 0x80001, 0xa0001, 0xa0041] {
+            data.put_u32_le(32, flags)
+            assert (evaluate(profile, data)? == ALLOW) == (fd == 1 && flags == 0xa0001)
+        }
+        data.put_u32_le(0, 1)
+        for size in [0u64, 1, NESTED_MAP.len(), NESTED_MAP.len() + 1, NESTED_MAP.len() + 0x100000000] {
+            data.put_u64_le(32, size)
+            assert (evaluate(profile, data)? == ALLOW) == (fd == 2 && size == NESTED_MAP.len())
+        }
+        data.put_u64_le(32, 0)
+    }
+}

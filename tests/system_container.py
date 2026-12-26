@@ -60,12 +60,16 @@ def check_inner(group, init, guest, name, ceiling):
             except (FileNotFoundError, ProcessLookupError):
                 continue
             ns = next((line.split()[1:] for line in lines if line.startswith("NSpid:")), [])
-            if len(ns) == depth + 1 and ns[depth] == target:
-                check_identity(pid, "busybox", int(target), ceiling)
+            if len(ns) == depth + 2 and ns[depth] == target:
+                assert ns[-1] == "1", ns
+                check_identity(pid, "busybox", 1, ceiling)
                 # Check the real namespaces and the guest view independently.
-                for kind in ("uts", "cgroup", "ipc", "net", "mnt", "pid"):
-                    assert os.readlink(f"/proc/{pid}/ns/{kind}") == os.readlink(f"/proc/{init}/ns/{kind}")
+                namespaces = {}
+                for kind in ("user", "uts", "cgroup", "ipc", "net", "mnt", "pid"):
+                    namespaces[kind] = os.readlink(f"/proc/{pid}/ns/{kind}")
+                    assert namespaces[kind] != os.readlink(f"/proc/{init}/ns/{kind}"), (name, kind)
                     nested = guest("readlink", f"/proc/{target}/ns/{kind}")
+                    assert nested == namespaces[kind], (kind, nested, namespaces[kind])
                     assert nested != guest("readlink", f"/proc/1/ns/{kind}")
                     view = guest("docker", "exec", name, "/bin/busybox", "readlink", f"/proc/self/ns/{kind}")
                     assert view == nested, (name, kind, view, nested)
@@ -74,11 +78,11 @@ def check_inner(group, init, guest, name, ceiling):
                 assert guest("docker", "exec", name, "/bin/busybox", "cat", "/proc/self/cgroup") == "0::/"
                 ps = guest("docker", "exec", name, "/bin/busybox", "ps").splitlines()
                 assert len(ps) == 3 and ps[1].split()[0] == "1" and "sleep 90" in ps[1], ps
-                assert ps[2].split()[0] != target and "busybox ps" in ps[2], ps
+                assert int(ps[2].split()[0]) > 1 and "busybox ps" in ps[2], ps
                 stat = guest("docker", "exec", name, "/bin/busybox", "cat", "/proc/1/stat").split()
-                assert stat[0] == "1" and stat[3] == "0" and stat[25:30] == ["0"] * 5
-                assert stat[34] == "0" and stat[44:52] == ["0"] * 8
-                return
+                assert stat[0] == "1" and stat[3] == "0"
+                assert stat[4:6] == ["1", "1"]
+                return namespaces
     raise AssertionError(f"missing nested Docker process {name}")
 
 
@@ -87,7 +91,7 @@ def check_helpers(pid):
     # from the host and make sure each has only its assigned rights.
     parent = next(line.split()[1] for line in Path(f"/proc/{pid}/status").read_text().splitlines()
                   if line.startswith("PPid:"))
-    expected = {"rb-route": 0x1000, "rb-sysctl": 0x201000,
+    expected = {"rb-maps": 0x800000c0, "rb-route": 0x1000, "rb-sysctl": 0x201000,
                 "rb-fsctx": 0x200000, "rb-nsfs": 0x200000, "rb-cgns": 0x200000, "rb-pidns": 0x200000,
                 "rb-netview": 0x200000, "rb-socket": 0x2000C0, "rb-mqueue": 0x2000CA, "rb-shm": 0, "rb-layers": 0x20001B,
                 "rb-mntattr": 0x240000, "rb-move": 0x240000,
@@ -1133,15 +1137,18 @@ def exercise(binary, rootfs, base, online):
             test "$(docker exec -u 123:456 worker /bin/busybox id -g)" = 456
             docker run --rm -d --network none --cap-drop ALL --name dropped local:probe /bin/busybox sleep 90
         """)
-        check_inner(group.parent, pid, guest, "worker", 0x405FB)
-        check_inner(group.parent, pid, guest, "dropped", 0)
+        worker_ns = check_inner(group.parent, pid, guest, "worker", 0x405FB)
+        dropped_ns = check_inner(group.parent, pid, guest, "dropped", 0)
+        assert all(worker_ns[k] != dropped_ns[k] for k in worker_ns), (worker_ns, dropped_ns)
         check_interactive_shell(guest, "local:probe")
-        # The inner Docker host is the isolated system guest.
-        assert guest("docker", "run", "--rm", "--network", "none", "--pid=host", "local:probe",
-                     "/bin/busybox", "cat", "/proc/1/comm") == "systemd"
-        shared = guest("docker", "run", "--rm", "--network", "none", "--pid=container:worker",
-                       "local:probe", "/bin/busybox", "ps").splitlines()
-        assert len(shared) == 3 and shared[1].split()[0] == "1" and "sleep 90" in shared[1], shared
+        for option in ("--pid=host", "--pid=container:worker", "--uts=host", "--ipc=host", "--network=host"):
+            failed = subprocess.run([*cmd, "exec", name, "docker", "run", "--rm", option,
+                                     "local:probe", "/bin/busybox", "true"],
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+            # Docker 26 maps a rejected bind of the host network to
+            # ENOENT (127), and OCI setup errors to 125.
+            assert failed.returncode in (125, 127) and b"Error response from daemon" in failed.stderr, (option, failed)
+        assert guest("docker", "exec", "worker", "/bin/busybox", "hostname") == "nested"
         # Use the system guest's perl-base to seed all three IPC tables
         # inside each container without giving either container any rights.
         for inner, key in (("worker", 1234001), ("dropped", 1234002)):
