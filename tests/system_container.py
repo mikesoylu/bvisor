@@ -92,7 +92,7 @@ def check_helpers(pid):
     parent = next(line.split()[1] for line in Path(f"/proc/{pid}/status").read_text().splitlines()
                   if line.startswith("PPid:"))
     expected = {"rb-maps": 0x800000c0, "rb-route": 0x1000, "rb-sysctl": 0x201000,
-                "rb-netguard": 0x201000,
+                "rb-netguard": 0x201000, "rb-shm-factory": 0x200000,
                 "rb-fsctx": 0x200000, "rb-nsfs": 0x200000, "rb-cgns": 0x200000, "rb-pidns": 0x200000,
                 "rb-netview": 0x200000, "rb-socket": 0x2000C0, "rb-mqueue": 0x2000CA, "rb-shm": 0, "rb-layers": 0x20001B,
                 "rb-mntattr": 0x240000, "rb-move": 0x240000,
@@ -1183,6 +1183,25 @@ def exercise(binary, rootfs, base, online):
             # ENOENT (127), and OCI setup errors to 125.
             assert failed.returncode in (125, 127) and b"Error response from daemon" in failed.stderr, (option, failed)
         assert guest("docker", "exec", "worker", "/bin/busybox", "hostname") == "nested"
+        # Two active workloads reuse one key. Hold each segment until
+        # both have been created, then reattach from new exec processes.
+        for inner in ("worker", "dropped"):
+            guest("docker", "exec", inner, "/bin/perl", "-e", r"""
+                my $id = syscall(29, 1234567, 4096, 03600);
+                die "shmget: $!" if $id < 0;
+                my $ptr = syscall(30, $id, 0, 0);
+                die "shmat: $!" if $ptr < 0;
+                shmwrite($id, $ARGV[0], 0, 16) or die "shmwrite: $!";
+                die "shmdt: $!" if syscall(67, $ptr) < 0;
+            """, inner)
+        for inner in ("worker", "dropped"):
+            guest("docker", "exec", inner, "/bin/perl", "-e", r"""
+                my $id = syscall(29, 1234567, 0, 0);
+                die "shmget: $!" if $id < 0;
+                shmread($id, my $bytes, 0, 16) or die "shmread: $!";
+                die "foreign contents" unless unpack("Z*", $bytes) eq $ARGV[0];
+                die "shmctl: $!" if syscall(31, $id, 0, 0) < 0;
+            """, inner)
         # Use the system guest's perl-base to seed all three IPC tables
         # inside each container without giving either container any rights.
         for inner, key in (("worker", 1234001), ("dropped", 1234002)):

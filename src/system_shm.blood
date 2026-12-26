@@ -1,8 +1,8 @@
 namespace bvisor
 
 // System containers keep the key space, object IDs and ownership in
-// Blood. Only this helper allocates backing segments in the original
-// private IPC namespace. After setup it cannot attach them or open files.
+// Blood. Each allocator creates backing segments in its own private
+// IPC namespace. After setup it cannot attach them or open files.
 const SYSTEM_SHM_MAX: u64 = 256
 const SHM_ALLOCATE: u32 = 29
 const SHM_REPORT: u32 = 15
@@ -22,8 +22,10 @@ struct SystemSegment {
 struct SystemMemory {
     channel: i32 = -1
     meter: i32 = -1
+    factory: i32 = -1
+    services: Map<u64, MemoryService> = Map.new<u64, MemoryService>()
     segments: Vec<SystemSegment> = []
-    attaching: Map<i32, u32> = Map.new<i32, u32>()
+    attaching: Map<i32, (i32, u32)> = Map.new<i32, (i32, u32)>()
     generation: u64 = 0
 }
 
@@ -70,10 +72,14 @@ fn shm_loop(channel: i32) needs { Linux } fails { std.os.Errno } {
     let _ = Linux.caps([0x20080522, 0], [0, 0, 0, 0, 0, 0])?
     let _ = Linux.prctl(1, 9, 0, 0, 0)?
     let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    run_shm_allocator(true)?
+}
+
+fn run_shm_allocator(controller: bool) needs { Linux } fails { std.os.Errno } {
     let table = open("/proc/sysvipc/shm", CLOEXEC, 0)?
     send_binary_rights(0, b"P", [table])?
     close(table)
-    confine_network_worker()?
+    if controller { confine_network_worker()? }
     confine_worker(.SharedMemory)?
     send(0, "+")?
     let req = std.bytes.Bytes.zeroed(28)
@@ -113,6 +119,9 @@ priv fn shm_exchange(channel: i32, cmd: u32, id: u32, size: u64, mode: u32, uid:
 
 fn SystemMemory.release(d: SystemMemory) needs { Linux } {
     close(d.meter)
+    for id in d.services.keys_view() {
+        if d.services.lookup(id) is .Some(backend) { close(backend.channel); close(backend.meter) }
+    }
     for seg in d.segments { close(seg.scope.pin) }
 }
 
@@ -140,7 +149,7 @@ priv fn collect_segments(mut d: SystemMemory) needs { Linux } fails { std.os.Err
     let i = d.segments.len()
     while i > 0 {
         i = i - 1
-        if d.segments[i].removed && backing_stat(d.channel, d.segments[i])?.is_none() { forget_segment(mut d, i) }
+        if d.segments[i].removed && backing_stat(d.backend(d.segments[i].scope.id).channel, d.segments[i])?.is_none() { forget_segment(mut d, i) }
     }
 }
 
@@ -185,23 +194,25 @@ priv fn system_shm_get(mut d: SystemMemory, scope: IpcScope, r: Request, budget:
     let held = scope.retain()?
     let published = false
     defer { if !published { close(held.pin) } }
-    let data = shm_exchange(d.channel, SHM_ALLOCATE, (r.c & 4096).to_u32(), r.b, 0, 0, 0)?
+    d.prepare(scope)?
+    let channel = d.backend(scope.id).channel
+    let data = shm_exchange(channel, SHM_ALLOCATE, (r.c & 4096).to_u32(), r.b, 0, 0, 0)?
     let physical = std.bytes.load_u32_le(data, 0)
     defer {
-        if !published { let _ = try shm_exchange(d.channel, 0, physical, 0, 0, 0, 0) }
+        if !published { let _ = try shm_exchange(channel, 0, physical, 0, 0, 0, 0) }
     }
     // A concurrent attach may already have passed the policy check.
     // Keep this slot inaccessible even if a native sequence wraps.
     for tid in d.attaching.keys_view() {
-        if d.attaching.lookup(tid) == .Some(physical) { fail std.os.Errno { code: 11 } }
+        if d.attaching.lookup(tid) == .Some((channel, physical)) { fail std.os.Errno { code: 11 } }
     }
     let index = 0u64
     while index < d.segments.len() {
-        if d.segments[index].physical != physical { index = index + 1; continue }
+        if d.segments[index].physical != physical || d.backend(d.segments[index].scope.id).channel != channel { index = index + 1; continue }
         if !d.segments[index].removed { fail std.os.Errno { code: 5 } }
         forget_segment(mut d, index)
     }
-    set_backing(d.channel, physical, scope, mode)?
+    set_backing(channel, physical, scope, mode)?
     let slot = std.bytes.find_byte(used, 0, SYSTEM_SHM_MAX, 0)
     let id = slot + (d.generation << 15)
     if !r.complete(id, 0) { return }
@@ -262,7 +273,8 @@ priv fn shm_usage(fd: i32) -> Map<u32, (u64, u64)> needs { Linux } fails { std.o
 }
 
 priv fn system_shm_info(d: SystemMemory, space: u64, r: Request, budget: u64, live: bool) needs { Linux } fails { std.os.Errno } {
-    let usage = if live { shm_usage(d.meter)? } else { Map.new<u32, (u64, u64)>() }
+    let meter = d.backend(space).meter
+    let usage = if live && meter >= 0 { shm_usage(meter)? } else { Map.new<u32, (u64, u64)>() }
     let rss = 0u64
     let swap = 0u64
     let high = 0u64
@@ -306,7 +318,7 @@ fn system_shm_call(mut k: Kernel, r: Request) needs { Linux } fails { std.os.Err
     }
     let id = r.a & 0xffffffff
     let indexed = cmd == 13 || cmd == 15
-    let channel = k.shm.channel
+    let channel = k.shm.backend(scope.id).channel
     for i in 0..k.shm.segments.len() {
         let seg = k.shm.segments[i]
         if seg.scope.id != scope.id || (if indexed { seg.id % SYSTEM_SHM_MAX } else { seg.id }) != id { continue }
@@ -348,11 +360,13 @@ fn system_shm_table(k: Kernel, r: Request) -> str needs { Linux } fails { std.os
     let scope = ipc_scope(k, r)?
     let ns = ipc_reader(k.init_pid, .Some(r)) ?? { fail std.os.Errno { code: 3 } }
     defer close(ns)
-    let usage = shm_usage(k.shm.meter)?
+    let backend = k.shm.backend(scope.id)
+    if backend.meter < 0 { return ipc_layout(.Memory).header }
+    let usage = shm_usage(backend.meter)?
     let text = ipc_layout(.Memory).header
     for seg in k.shm.segments {
         if seg.scope.id != scope.id { continue }
-        let .Some(data) = scoped_shm_stat(k.shm.channel, seg, ns)? else { continue }
+        let .Some(data) = scoped_shm_stat(backend.channel, seg, ns)? else { continue }
         let mode = std.bytes.load_u32_le(data, 20)
         let uid = seg.scope.uid
         let gid = seg.scope.gid

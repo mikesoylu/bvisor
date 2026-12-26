@@ -1,0 +1,136 @@
+namespace bvisor
+
+// SHM IDs are local to an IPC namespace. Blood owns the keys and
+// permissions. Only the backing allocator has to run in that namespace.
+// Start it on demand so workloads that never use shmat pay no fork.
+@derive(Copy)
+struct MemoryService {
+    channel: i32 = -1
+    meter: i32 = -1
+}
+
+fn SystemMemory.backend(d: SystemMemory, space: u64) -> MemoryService {
+    d.services.lookup(space) ?? MemoryService { channel: d.channel, meter: d.meter }
+}
+
+fn SystemMemory.prepare(mut d: SystemMemory, scope: IpcScope) needs { Linux } fails { std.os.Errno } {
+    if d.backend(scope.id).channel >= 0 { return }
+    let pair = socket_pair()?
+    defer close(pair.1)
+    errdefer close(pair.0)
+    send_binary_rights(d.factory, b"S", [scope.pin, pair.1])?
+    let _ = context_result(d.factory, false)?
+    let meter = shm_meter(pair.0)?
+    errdefer close(meter)
+    let ack = std.bytes.Bytes.zeroed(1)
+    if !readable(pair.0, 1000) || Linux.recv(pair.0, mut ack.slice_mut(0, 1), 0x20)? != 1 || ack.byte(0) != 43 {
+        fail std.os.Errno { code: 5 }
+    }
+    d.services.insert(scope.id, MemoryService { channel: pair.0, meter })
+}
+
+// The parent's only filesystem grant is the shm accounting file.
+// Each child loses the factory channel before switching IPC namespaces
+// and drops SYS_ADMIN before opening the meter or serving any request.
+fn memory_factory(channel: i32) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let _ = Linux.prctl(15, c"rb-shm-factory".as_ptr(), 0, 0, 0)?
+    let _ = Linux.dup(channel, 0)?
+    let _ = Linux.close_range(1, 0xffffffff, 0)?
+    let setup = receive_binary_fds(0, 1)?
+    if setup.body.view_of() != b"+" || setup.fds.len() != 1 { fail std.os.Errno { code: 22 } }
+    let _ = Linux.setns(setup.fds[0], NESTED_USER.to_i32())?
+    close_all(setup.fds)
+    let _ = Linux.prctl(28, 3, 0, 0, 0)?
+    for cap in 0..(LAST_CAPABILITY + 1) { let _ = Linux.prctl(24, cap, 0, 0, 0)? }
+    let _ = Linux.caps([0x20080522, 0], [0x200000, 0x200000, 0, 0, 0, 0])?
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let file = open("/proc/sysvipc/shm", O_PATH | CLOEXEC | NOFOLLOW, 0)?
+    let rules = Linux.landlock_new(444, [FILE_RIGHTS], 8, 0)?
+    permit_tree(rules, file, FILE_READ)?
+    let _ = Linux.landlock_enter(446, rules, 0)?
+    close(rules.to_i32())
+    close(file)
+    // No wait queue or zombies. The child's socket lifetime is owned
+    // by the supervisor and PR_SET_PDEATHSIG covers factory failure.
+    if Linux.signal(17, 1) == 0xffffffffffffffff { fail std.os.Errno { code: 5 } }
+    confine_worker(.MemoryFactory)?
+    send(0, "+")?
+    while true {
+        let msg = receive_binary_fds(0, 1)?
+        defer close_all(msg.fds)
+        if msg.body.is_empty() { return }
+        if msg.body.view_of() != b"S" || msg.fds.len() != 2 || msg.fds[0] != 1 || msg.fds[1] != 2 {
+            fail std.os.Errno { code: 22 }
+        }
+        let child = try { Linux.fork_peer(56, 17, 0, 0, 0, 0)?.to_i32() } catch {
+            std.os.Errno { code } => { context_reply(0 - code)?; continue },
+        }
+        if child == 0 {
+            try {
+                let _ = Linux.dup(2, 0)?
+                close(2)
+                let _ = Linux.setns(1, IPC_NAMESPACE.to_i32())?
+                close(1)
+                let _ = Linux.caps([0x20080522, 0], [0, 0, 0, 0, 0, 0])?
+                let _ = Linux.prctl(1, 9, 0, 0, 0)?
+                let _ = Linux.prctl(4, 0, 0, 0, 0)?
+                run_shm_allocator(false)?
+            } catch { std.os.Errno { .. } => worker_exit(1) }
+            worker_exit(0)
+        }
+        context_reply(0)?
+    }
+}
+
+// A stopped container cannot keep a service or global IPC slots by
+// leaving objects behind. Wake controller observers with EIDRM.
+fn retire_nested_ipc(mut k: Kernel, space: u64) needs { Linux } {
+    let .Some(service) = k.shm.services.remove(space) else { return }
+    close(service.channel)
+    close(service.meter)
+    let i = k.shm.segments.len()
+    while i > 0 {
+        i = i - 1
+        if k.shm.segments[i].scope.id == space { forget_segment(mut k.shm, i) }
+    }
+    i = k.queues.queues.len()
+    while i > 0 {
+        i = i - 1
+        if k.queues.queues[i].scope.id == space { remove_message_queue(mut k.queues, i) }
+    }
+    i = k.sems.sets.len()
+    while i > 0 {
+        i = i - 1
+        if k.sems.sets[i].scope.id == space { remove_semaphore_set(mut k.sems, i) }
+    }
+}
+
+test "memory factory can join only an IPC namespace supplied on the private channel" {
+    let b = worker_policy(.MemoryFactory)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [1u32, 2, 16, 30, 41, 57, 59, 67, 101, 117, 119, 155, 165, 166, 272, 321, 437, 438] {
+        data.put_u32_le(0, nr)
+        assert evaluate(b, data)? == EPERM
+    }
+    data.put_u32_le(0, 308)
+    for fd in 0..4 {
+        data.put_u32_le(16, fd.to_u32())
+        for kind in [0u32, IPC_NAMESPACE, MOUNT_NAMESPACE, NESTED_USER, NET_NAMESPACE] {
+            data.put_u32_le(24, kind)
+            assert (evaluate(b, data)? == ALLOW) == (kind == IPC_NAMESPACE && fd == 1)
+        }
+    }
+}
+
+test "an idle nested IPC namespace never borrows the controller allocator" {
+    let d = SystemMemory { channel: 4, meter: 5 }
+    d.services.insert(100, MemoryService {})
+    d.services.insert(101, MemoryService { channel: 7, meter: 8 })
+    assert d.backend(100).channel == -1 && d.backend(100).meter == -1
+    assert d.backend(101).channel == 7 && d.backend(101).meter == 8
+    assert d.backend(102).channel == 4 && d.backend(102).meter == 5
+}
