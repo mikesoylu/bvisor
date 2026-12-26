@@ -479,6 +479,99 @@ else:
 """
 
 
+PROCESS_TARGETS = r"""
+import ctypes as c, errno, os, signal, struct, sys, threading
+lib = c.CDLL(None, use_errno=True)
+thread_sig, shared_sig = signal.SIGUSR1, signal.SIGUSR2
+private, shared = int(signal.SIGRTMIN) + 4, int(signal.SIGRTMIN) + 5
+blocked = {thread_sig, shared_sig, private, shared}
+signal.pthread_sigmask(signal.SIG_BLOCK, blocked)
+parent = os.getpid()
+ready, ack = os.pipe()
+start, go = os.pipe()
+child = os.fork()
+
+def expect(code, *args):
+    assert lib.syscall(*args) == -1 and c.get_errno() == code, c.get_errno()
+
+if not child:
+    os.close(go)
+    os.close(ready)
+    gate = threading.Event()
+    done = []
+    def receive():
+        assert gate.wait(4)
+        assert signal.sigpending().intersection(blocked) == {thread_sig, private}
+        for sig, value in [(thread_sig, 0)] + [(private, n) for n in range(41, 45)]:
+            bits = c.c_ulong(1 << (sig - 1))
+            info = (c.c_int * 32)()
+            assert lib.syscall(128, c.byref(bits), info, (c.c_long * 2)(2, 0), 8) == sig
+            assert info[2] == (-6 if value == 0 else -1)
+            assert (info[4], info[5], info[6]) == (parent, os.getuid(), value), info[:7]
+        assert not signal.sigpending().intersection(blocked)
+        done.append(True)
+    worker = threading.Thread(target=receive)
+    worker.start()
+    os.write(ack, struct.pack("I", worker.native_id))
+    assert os.read(start, 1) == b"s"
+    assert signal.sigpending().intersection(blocked) == {shared_sig, shared}
+    bits = c.c_ulong(sum(1 << (sig - 1) for sig in blocked))
+    fd = lib.syscall(289, -1, c.byref(bits), 8, os.O_NONBLOCK)
+    assert fd >= 0
+    for sig, value in [(shared_sig, 0)] + [(shared, n) for n in range(61, 65)]:
+        record = os.read(fd, 128)
+        assert struct.unpack_from("IiiII", record) == (sig, 0, -1 if value else 0, parent, os.getuid())
+        assert struct.unpack_from("i", record, 44)[0] == value
+    os.close(fd)
+    assert not signal.sigpending().intersection(blocked)
+    gate.set()
+    worker.join()
+    assert done == [True]
+    os.set_inheritable(ack, True)
+    os.execl(sys.executable, sys.executable, "-ISB", "-c", sys.argv[1], str(ack), str(parent))
+
+os.close(ack)
+os.close(start)
+tid, = struct.unpack("I", os.read(ready, 4))
+assert tid != child
+assert lib.syscall(200, tid, 0) == 0
+expect(errno.ESRCH, 234, parent, tid, 0)
+for _ in range(16):
+    assert lib.syscall(234, child, tid, 0) == 0
+    assert lib.syscall(200, tid, 0) == 0
+for _ in range(3):
+    assert lib.syscall(200, tid, thread_sig) == 0
+for n in range(41, 45):
+    info = (c.c_int * 32)(private, 0, -1, 0, parent, os.getuid(), n)
+    assert lib.syscall(297, child, tid, private, info) == 0
+    expect(errno.ESRCH, 297, parent, tid, private, info)
+
+for _ in range(3):
+    os.kill(child, shared_sig)
+for n in range(61, 65):
+    info = (c.c_int * 32)(shared, 0, -1, 0, parent, os.getuid(), n)
+    assert lib.syscall(129, child, shared, info) == 0
+assert lib.syscall(234, child, tid, 0) == 0
+os.write(go, b"s")
+assert os.read(ready, 1) == b"e"
+expect(errno.ESRCH, 234, child, tid, 0)
+expect(errno.ESRCH, 200, tid, 0)
+os.kill(child, shared_sig)
+assert os.waitpid(child, 0) == (child, 0)
+expect(errno.ESRCH, 62, child, 0)
+os.close(ready)
+os.close(go)
+"""
+
+PROCESS_TARGET_EXEC = r"""
+import os, signal, sys
+assert signal.SIGUSR2 in signal.pthread_sigmask(signal.SIG_BLOCK, [])
+os.write(int(sys.argv[1]), b"e")
+event = signal.sigtimedwait([signal.SIGUSR2], 3)
+assert event and event.si_pid == int(sys.argv[2]) and event.si_uid == os.getuid()
+"""
+
+
 THREAD_TARGETS = r"""
 import ctypes as c, errno, os, signal, threading, time
 lib = c.CDLL(None, use_errno=True)
@@ -533,9 +626,113 @@ for turn in range(4):
 """
 
 
+SIGNAL_INSTALL = r"""
+import ctypes as c, errno, os, signal, sys, threading
+lib = c.CDLL(None, use_errno=True)
+lib.syscall.restype = c.c_long
+Action = c.c_ulong * 4
+Stack = c.c_ulong * 3
+first = signal.SIGUSR1
+
+
+def call(nr, *args, error=0):
+    c.set_errno(0)
+    rc = lib.syscall(nr, *args)
+    assert (rc, c.get_errno()) == (-int(bool(error)), error), (nr, rc, c.get_errno())
+
+
+def action():
+    old = Action()
+    call(13, first, None, old, 8)
+    return old[:]
+
+
+def stack():
+    old = Stack()
+    call(131, None, old)
+    return old[:]
+
+
+def cycle_stack():
+    original = stack()
+    area = c.create_string_buffer(65536)
+    expected = [c.addressof(area), 0, len(area)]
+    saved = Stack(*expected)
+    call(131, saved, saved)
+    assert saved[:] == original and stack() == expected
+    call(131, Stack(1, 0, 1), None, error=errno.ENOMEM)
+    assert stack() == expected
+    call(131, saved, None)
+    assert stack() == original
+
+
+counts = []
+signal.signal(first, lambda sig, frame: counts.append(sig))
+before = action()
+both = Action(1, 0, 0, (1 << 64)-1)
+call(13, first, both, both, 8)
+assert both[:] == before
+installed = action()
+assert installed == [1, 0, 0, 0xfffffffffffbfeff], installed
+call(13, first, c.c_void_p(1), None, 8, error=errno.EFAULT)
+assert action() == installed
+call(13, first, both, c.c_void_p(1), 8, error=errno.EFAULT)
+assert action() == before
+os.kill(os.getpid(), first)
+assert counts == [first]
+cycle_stack()
+success = []
+def worker():
+    cycle_stack()
+    assert action() == before
+    success.append(True)
+
+job = threading.Thread(target=worker)
+job.start()
+job.join()
+assert success == [True]
+if sys.argv[1] == "stress":
+    ticks = []
+    signal.signal(signal.SIGALRM, lambda sig, frame: ticks.append(sig))
+    signal.siginterrupt(signal.SIGALRM, True)
+    update = Action(1, 0, 0, 0)
+    disable = Stack(0, 2, 0)
+    signal.setitimer(signal.ITIMER_REAL, .0003, .0003)
+    try:
+        for _ in range(256):
+            call(13, signal.SIGUSR2, update, None, 8)
+            call(131, disable, None)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    assert set(ticks) <= {signal.SIGALRM}
+"""
+
+
+REGISTRATION_ROLLBACK = r"""
+import ctypes as c, errno
+lib = c.CDLL(None, use_errno=True)
+seen = []
+signal.signal(signal.SIGUSR1, lambda sig, frame: seen.append(sig))
+area = c.create_string_buffer(65536)
+Stack = c.c_ulong * 3
+original = Stack(c.addressof(area), 0, len(area))
+assert lib.sigaltstack(original, None) == 0
+bad = c.c_void_p(1)
+assert lib.syscall(13, signal.SIGUSR1, bad, None, 8) == -1 and c.get_errno() == errno.EFAULT
+assert lib.syscall(131, bad, None) == -1 and c.get_errno() == errno.EFAULT
+barrier()
+actual = Stack()
+assert lib.sigaltstack(None, actual) == 0 and actual[:] == original[:]
+os.kill(os.getpid(), signal.SIGUSR1)
+assert seen == [signal.SIGUSR1]
+os.write(1, b'old handler and stack preserved\n')
+"""
+
+
 SIGNAL_POLL = r"""
 import signal
-guest = sys.argv[1:] == ['guest']
+guest = sys.argv[1:] in (['guest'], ['notify'])
+tracked = sys.argv[1:] == ['guest']
 first, second = int(signal.SIGUSR1), int(signal.SIGRTMIN) + 2
 signal.pthread_sigmask(signal.SIG_BLOCK, {first, second})
 
@@ -606,24 +803,62 @@ def exercise(child):
         observe()
         assert receive(second) == 121
         unavailable()
-        if guest:
-            # Never substitute a different thread's queue or register
-            # a wait on the supervisor's signalfd wait queue.
-            started = threading.Event()
-            released = threading.Event()
-            def other():
-                started.set()
-                released.wait(5)
-            worker = threading.Thread(target=other)
-            worker.start()
-            try:
-                assert started.wait(3)
-                os.kill(os.getpid(), second)
+        # Two aliases and both poll APIs must observe the issuing thread.
+        # Leave a private notification queued to the worker throughout
+        # the parent checks. Neither poll consumes a notification.
+        def private_ready():
+            if tracked or not guest:
+                observe()
+            else:
                 unavailable()
+
+        started = threading.Event()
+        work = threading.Event()
+        done = threading.Event()
+        released = threading.Event()
+        result = []
+        def other():
+            started.set()
+            try:
+                assert work.wait(5)
+                private_ready()
                 receive(second)
+                private_ready()
+                receive(second)
+                unavailable()
+                result.append(True)
             finally:
-                released.set()
-                worker.join()
+                done.set()
+                released.wait(5)
+        worker = threading.Thread(target=other)
+        worker.start()
+        try:
+            assert started.wait(3)
+            os.kill(os.getpid(), second)
+            unavailable()
+            receive(second)
+            for _ in range(2):
+                signal.pthread_kill(worker.ident, second)
+            unavailable()
+            signal.pthread_kill(threading.get_ident(), second)
+            assert selector(alias, first) == alias
+            unavailable()
+            assert selector(fd, second) == fd
+            private_ready()
+            receive(second)
+            unavailable()
+            work.set()
+            assert done.wait(5) and result == [True]
+            # A changed shared action, even if set to its old value,
+            # prevents virtual readiness while a sibling can change it.
+            signal.signal(second, signal.SIG_DFL)
+            signal.pthread_kill(threading.get_ident(), second)
+            unavailable()
+            receive(second)
+        finally:
+            work.set()
+            released.set()
+            worker.join()
     call(207, context)
     os.close(counter)
     ring.close()

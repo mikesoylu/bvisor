@@ -255,7 +255,9 @@ CHECKS = r"""
             /bin/busybox nc -w 1 10.2.0.54 53 2>&1 | /bin/busybox grep -i "permission denied"
         '
         echo 'Docker bridge, resolver, host and private route checks passed'
-        timeout 45 docker run --rm --user 123:456 local/busybox:demo /bin/credentials unix-credentials
+        sender_mode=unix-credentials
+        if [ -f /etc/notify-credentials ]; then sender_mode=unix-credentials-notify; fi
+        timeout 45 docker run --rm --user 123:456 local/busybox:demo /bin/credentials "$sender_mode"
     fi
     guest() {
         timeout 45 docker run --rm --network=none local/busybox:demo "$@"

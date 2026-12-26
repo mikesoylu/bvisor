@@ -1,29 +1,71 @@
 namespace bvisor
 
-// A signalfd does not own the pending queue. A supervisor poll on
-// the duplicate would see the supervisor's own signals. For a single
-// stopped issuer, a blocked signal present across the selector read
-// cannot have been consumed by a sibling. Stop and continue signals
-// can remove one another even while the issuer is stopped.
-priv fn ready_signal_mask(tid: u32, status: str, info: str) -> u64 fails { Error } {
-    if descriptor_info(status, "Pid:")? != "$tid" || descriptor_info(status, "Tgid:")? != "$tid" ||
-        descriptor_info(status, "Threads:")? != "1" { return 0 }
+// A signalfd stores a selector. Its queues belong to the caller.
+// A sibling can remove a shared signal or reset its disposition.
+// It cannot consume a signal queued to this thread. Every action
+// setter invalidates its entry in the shared CLONE_SIGHAND table
+// before continuation, including setters which ultimately fail.
+priv fn TaskActions.local_poll_bits(actions: TaskActions, tid: i32) -> u64 {
+    let id = actions.owners.lookup(tid) ?? { return 0 }
+    let state = actions.tables.lookup(id) ?? { return 0 }
+    ~state.changed & MASKABLE_SIGNALS
+}
+
+priv fn local_blocked(status: str) -> u64 fails { Error } {
+    let blocked = image_number(descriptor_info(status, "SigBlk:")?)?
+    image_number(descriptor_info(status, "SigPnd:")?)? & blocked
+}
+
+priv fn lone_issuer(tid: u32, status: str) -> bool fails { Error } {
+    descriptor_info(status, "Tgid:")? == "$tid" && descriptor_info(status, "Threads:")? == "1"
+}
+
+// Stop and continue signals can cancel one another even while the
+// issuer is stopped. A multithreaded issuer can prove only its own
+// blocked, private signals whose dispositions haven't been touched.
+priv fn ready_signal_mask(tid: u32, status: str, info: str, stable: u64 = 0) -> u64 fails { Error } {
+    if descriptor_info(status, "Pid:")? != "$tid" { return 0 }
     let selector = image_number(descriptor_info(info, "sigmask:")?)?
     if (selector & ~MASKABLE_SIGNALS) != 0 { return 0 }
-    pending_mask(status)? & selector & ~0x3e0000u64
+    let queued = if lone_issuer(tid, status)? { pending_mask(status)? }
+        else { local_blocked(status)? & stable }
+    queued & selector & ~0x3e0000u64
 }
 
 // The original notification pins the identity on both sides of the
 // two queue snapshots. Only POLLIN can be reported. Nothing is read
 // from the file, no signal is consumed, and no wait is registered.
-priv fn ready_signal_poll(r: Request, fd: i32) -> bool needs { Linux } {
+priv fn ready_signal_poll(r: Request, fd: i32, actions: TaskActions) -> bool needs { Linux } {
     if !r.valid() { return false }
     let status = guest_credential_status(r.tid)
     let info = proc_text("/proc/self/fdinfo/$fd")
-    let before = ready_signal_mask(r.tid, status, info) ?? 0
+    let alone = lone_issuer(r.tid, status) ?? { return false }
+    let stable = if alone { 0u64 } else { actions.local_poll_bits(r.tid.to_i32()) }
+    let before = ready_signal_mask(r.tid, status, info, stable) ?? 0
     if before == 0 { return false }
-    let after = live_pending(r.tid, true) ?? 0
+    let after = if alone { live_pending(r.tid, true) ?? 0 }
+        else { local_blocked(guest_credential_status(r.tid)) ?? 0 }
     (before & after) != 0 && r.valid()
+}
+
+test "a worker can observe only a private signal with stable shared disposition" {
+    let origin = "Pid:\t34\nTgid:\t31\nThreads:\t2\n"
+    let pending = "SigPnd:\t00000000003e0a00\nShdPnd:\t8000000000000000\nSigBlk:\t80000000003e0200\n"
+    let status = "$origin$pending"
+    let selected = "sigmask:\t80000000003a0a00\n"
+    let actions = TaskActions {}
+    assert ready_signal_mask(34, status, selected, actions.local_poll_bits(34))? == 0
+    actions.start(31, DispositionTable {})
+    actions.born(31, 34, true)
+    actions.born(34, 42, false)
+    assert ready_signal_mask(34, status, selected, actions.local_poll_bits(34))? == 0x200
+    assert ready_signal_mask(31, status, selected, actions.local_poll_bits(31))? == 0
+    assert ready_signal_mask(34, status, "sigmask:\t8000000000000000\n", actions.local_poll_bits(34))? == 0
+    actions.change(31, 10)
+    assert ready_signal_mask(34, status, selected, actions.local_poll_bits(34))? == 0
+    assert (actions.local_poll_bits(42) & 0x200) == 0x200
+    actions.leave(34)
+    assert actions.local_poll_bits(34) == 0
 }
 
 test "an immediate signal poll uses only the blocked queues of its sole issuer" {

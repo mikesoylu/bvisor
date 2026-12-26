@@ -79,8 +79,14 @@ fn record_stack(mut log: ThreadLog, pid: i32, stack: Option<SignalStack>) needs 
     }
 }
 
-fn read_signal_stack(r: Request) -> Option<SignalStack> needs { Linux } fails { Error, std.os.Errno } {
-    let data = r.input(r.a, 24)?
+fn read_signal_stack(r: Request, sample: SignalSample) -> Option<SignalStack>
+    needs { Linux } fails { Error, std.os.Errno } {
+    if sample is .Stack(saved) { return saved }
+    if !(sample is .Listener) { fail std.os.Errno { code: 14 } }
+    parse_signal_stack(r.input(r.a, 24)?)?
+}
+
+fn parse_signal_stack(data: std.bytes.Bytes) -> Option<SignalStack> fails { Error } {
     let flags = std.bytes.load_u32_le(data, 8)
     ensure((flags & 0x7ffffffd) == 0, "unsupported signal stack flags")?
     if (flags & 2) != 0 { Option<SignalStack>.None } else {
@@ -88,12 +94,13 @@ fn read_signal_stack(r: Request) -> Option<SignalStack> needs { Linux } fails { 
     }
 }
 
-fn observe_stack(mut log: ThreadLog, r: Request, leader: i32) needs { Linux } fails { Error, std.os.Errno } {
-    let value = read_signal_stack(r)?
+fn observe_stack(mut log: ThreadLog, r: Request, leader: i32, sample: SignalSample)
+    needs { Linux } fails { Error, std.os.Errno } {
+    let value = read_signal_stack(r, sample)?
     if r.tid == leader.to_u32() { log.stack = value; log.unknown_stack = false }
     else {
         record_stack(mut log, r.tid.to_i32(), value)?
-        ensure(r.valid(), "thread changed during alternate stack registration")?
+        ensure(sample.current(r), "thread changed during alternate stack registration")?
     }
 }
 
@@ -133,17 +140,22 @@ fn observe_registration(mut family: ForkLog, mut identities: TaskIdentities, r: 
         }
     }
     if tasks.is_empty() || tasks[0].notify != r.fd { return }
-    let pid = tasks[0].pid
+    observe_record(mut family, r, tasks[0].pid, .Listener)
+}
+
+// Callers either hold a live listener notification or have consumed
+// the matching syscall exit of the original task generation.
+fn observe_record(mut family: ForkLog, r: Request, pid: i32, sample: SignalSample) needs { Linux } {
     if r.tid != pid.to_u32() && (r.nr == 56 || r.nr == 131 || r.nr == 218) {
         let group = request_group(r)
         if group != pid && (r.nr == 56 || r.tid != group.to_u32()) {
-            if group <= 0 || !r.valid() { family.leader.child_changed = true; return }
+            if group <= 0 || !sample.current(r) { family.leader.child_changed = true; return }
             let threads = family.threads.remove(group) ?? {
                 if family.threads.len() >= FORK_LIMIT { family.prune_threads() }
                 if family.threads.len() >= FORK_LIMIT { family.leader.child_changed = true; return }
                 ThreadLog {}
             }
-            observe_leader(mut threads, r, group)
+            observe_leader(mut threads, r, group, sample)
             family.threads.insert(group, threads)
             return
         }
@@ -151,7 +163,7 @@ fn observe_registration(mut family: ForkLog, mut identities: TaskIdentities, r: 
     if r.tid != pid.to_u32() && family.init != 0 && r.nr != 56 {
         let tid = r.tid.to_i32()
         if family.children.remove(tid) is .Some(child) {
-            observe_child_signal(mut child, r)
+            observe_child_signal(mut child, r, sample)
             family.children.insert(tid, child)
             return
         }
@@ -162,18 +174,23 @@ fn observe_registration(mut family: ForkLog, mut identities: TaskIdentities, r: 
             if group != pid { let _ = family.children.remove(group) }
         }
     }
-    observe_leader(mut family.leader, r, pid)
+    observe_leader(mut family.leader, r, pid, sample)
 }
 
-fn read_action(r: Request, number: u32) -> Option<SavedAction> needs { Linux } fails { std.os.Errno } {
-    let data = r.input(r.b, 32)?
+fn read_action(r: Request, number: u32, sample: SignalSample) -> Option<SavedAction> needs { Linux } fails { std.os.Errno } {
+    if sample is .Action(saved) { return saved }
+    if !(sample is .Listener) { fail std.os.Errno { code: 14 } }
+    parse_action(r.input(r.b, 32)?, number)
+}
+
+fn parse_action(data: std.bytes.Bytes, number: u32) -> Option<SavedAction> {
     let handler = std.bytes.load_u64_le(data, 0)
     if handler <= 1 { return .None }
     .Some(SavedAction { number, handler, flags: std.bytes.load_u64_le(data, 8),
         restorer: std.bytes.load_u64_le(data, 16), mask: std.bytes.load_u64_le(data, 24) & 0xfffffffffffbfeff })
 }
 
-priv fn observe_leader(mut log: ThreadLog, r: Request, pid: i32) needs { Linux } {
+priv fn observe_leader(mut log: ThreadLog, r: Request, pid: i32, sample: SignalSample) needs { Linux } {
     if r.tid != pid.to_u32() && (r.nr == 131 || r.nr == 218) && request_group(r) != pid {
         log.child_changed = true
         return
@@ -184,7 +201,7 @@ priv fn observe_leader(mut log: ThreadLog, r: Request, pid: i32) needs { Linux }
         if !leader && request_group(r) != pid { return }
         if thread_space(mut log, pid) {
             log.had_stack = true
-            let observed = try { observe_stack(mut log, r, pid)?; true } catch {
+            let observed = try { observe_stack(mut log, r, pid, sample)?; true } catch {
                 Error { .. } | std.os.Errno { .. } => false,
             }
             if observed { return }
@@ -215,7 +232,7 @@ priv fn observe_leader(mut log: ThreadLog, r: Request, pid: i32) needs { Linux }
     if r.b == 0 || r.d != 8 || !user_signal(number) { return }
     if r.tid != pid.to_u32() {
         log.ambiguous = log.ambiguous | action_bit(number)
-        if !log.caught.is_empty() && r.valid() && (Linux.compare_files(312, pid.to_i64(), r.tid.to_i64(), 4, 0, 0) ?? -1) <= 0 {
+        if !log.caught.is_empty() && sample.current(r) && (Linux.compare_files(312, pid.to_i64(), r.tid.to_i64(), 4, 0, 0) ?? -1) <= 0 {
             let _ = log.caught.remove(number)
         }
         return
@@ -223,9 +240,9 @@ priv fn observe_leader(mut log: ThreadLog, r: Request, pid: i32) needs { Linux }
     if !thread_space(mut log, pid) { let _ = log.caught.remove(number); return }
     let old = log.caught.remove(number)
     let bit = action_bit(number)
-    let value = read_action(r, number) ?? { log.ambiguous = log.ambiguous | bit; return }
+    let value = read_action(r, number, sample) ?? { log.ambiguous = log.ambiguous | bit; return }
     let .Some(saved) = value else { return }
-    if !r.valid() { log.ambiguous = log.ambiguous | bit; return }
+    if !sample.current(r) { log.ambiguous = log.ambiguous | bit; return }
     if (log.seen_actions & bit) != 0 && !same_action(old, saved) { log.ambiguous = log.ambiguous | bit }
     log.seen_actions = log.seen_actions | bit
     log.caught.insert(number, saved)

@@ -1,0 +1,170 @@
+namespace bvisor
+
+// A notification can be interrupted by the very signal whose timer
+// the caller is trying to disable. Traced callers instead keep their
+// syscall live and publish state only after the matching exit stop.
+@derive(Copy)
+struct IntervalSetting {
+    serial: u64
+    when: u64
+    value: Option<SavedInterval>
+    pin: i32
+    tid: i32
+    which: u32
+    nr: u32
+    old_known: bool = false
+    conflict: bool = false
+    immutable_clear: bool = false
+    output: bool = false
+}
+
+// Only the primary launch belongs to the checkpoint. Direct exec
+// jobs and their descendants change their own live timers but cannot
+// use up the main workload's observation slots.
+fn TaskIdentities.separate_launch(table: TaskIdentities, tasks: Vec<Task>, old: i32, leader: i32) -> bool {
+    if tasks.len() > 1 {
+        for i in 1..tasks.len() { if tasks[i].pid == leader { return true } }
+    }
+    let thread = table.births.lookup(old) ?? { return false }
+    thread.separate_launch
+}
+
+fn TaskIdentities.setting_interval(table: TaskIdentities, tid: i32) -> u64 {
+    for item in table.intervals { if item.tid == tid { return item.nr.to_u64() } }
+    0
+}
+
+fn TaskIdentities.take_interval(mut table: TaskIdentities, tid: i32) -> Option<IntervalSetting> {
+    for i in 0..table.intervals.len() {
+        if table.intervals[i].tid == tid {
+            let value = table.intervals.swap_remove(i) ?? { return .None }
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+// The unknown bit also keeps the owner pin live. Unfinished changes
+// cannot be checkpointed. Two workers racing on the same timer can
+// exit in either order, so neither observation is a final deadline.
+priv fn TaskIdentities.track_interval(mut table: TaskIdentities, mut owner: ProcessOwner, entry: IntervalSetting) {
+    let change = entry
+    let bit = 1u32 << change.which
+    change.old_known = (owner.unknown & bit) == 0
+    owner.unknown = owner.unknown | bit
+    for i in 0..table.intervals.len() {
+        let other = table.intervals[i]
+        if other.pin == owner.pin && other.which == change.which {
+            table.intervals[i].conflict = true
+            change.conflict = true
+        }
+    }
+    table.intervals.push(change)
+}
+
+fn TaskIdentities.begin_interval(mut table: TaskIdentities, mut log: ProcessLog, r: Request, init: i32) needs { Linux } {
+    let which = if r.nr == 37 { 0u32 } else { (r.a & 0xffffffff).to_u32() }
+    if which > 2 { return }
+    table.arm(r)
+    if log.incomplete { return }
+    let tid = r.tid.to_i32()
+    let thread = table.births.lookup(tid) ?? { log.incomplete = true; return }
+    if thread.separate_launch { return }
+    let pid = if tid == init { tid } else { request_group(r) }
+    let index = log.owner(pid) ?? { log.incomplete = true; return }
+    let value = try { Option.Some(read_interval(r)?) } catch {
+        std.os.Errno { .. } | Error { .. } => Option<SavedInterval>.None,
+    }
+    let now = interval_now() ?? { log.incomplete = true; return }
+    let record = IntervalSetting { serial: thread.serial, tid, pin: log.owners[index].pin, which, nr: r.nr, value, when: now,
+        immutable_clear: if r.nr == 37 { (r.a & 0xffffffff) == 0 } else { r.b == 0 },
+        output: r.nr == 38 && r.c != 0 }
+    table.track_interval(mut log.owners[index], record)
+}
+
+// setitimer can commit and then fault writing the old value. Preserve
+// the old record on unambiguous input failure. Never use an observed
+// guest timeval to answer a query or make a delivery decision.
+fn TaskIdentities.finish_interval(mut table: TaskIdentities, mut log: ProcessLog, tid: i32, result: u64) needs { Linux } {
+    let change = table.take_interval(tid) ?? { return }
+    if change.conflict { return }
+    let thread = table.births.lookup(tid) ?? { return }
+    if thread.serial != change.serial { return }
+    for i in 0..log.owners.len() {
+        if log.owners[i].pin != change.pin { continue }
+        let accepted = if change.nr == 37 { result <= 0xffffffff } else { result == 0 }
+        if accepted {
+            log.owners[i].set(change.which, change.value, change.when)
+            if change.immutable_clear {
+                let state = table.groups.lookup(thread.group) ?? { return }
+                state.untouched = state.untouched | (1u8 << change.which.to_u8())
+                table.groups.insert(thread.group, state)
+            }
+        } else if change.old_known && (!change.output || result != 0xfffffffffffffff2) {
+            log.owners[i].unknown = log.owners[i].unknown & ~(1u32 << change.which)
+        }
+        log.release_idle(i)
+        return
+    }
+}
+
+test "alarm and setitimer receipts publish only isolated commits from the same worker" {
+    provide { Linux } {
+        let table = TaskIdentities {}
+        table.new_group(30, fresh_group())
+        table.born(30, 31, .Worker)
+        let leader = table.births.lookup(30) ?? { assert false; return }
+        let worker = table.births.lookup(31) ?? { assert false; return }
+        let log = ProcessLog { owners: [ProcessOwner { pid: 30, pin: -1, controls: ChildControls { subreaper: true } }] }
+        let one = IntervalSetting { tid: 30, serial: leader.serial, pin: -1, which: 0, nr: 37,
+            value: .Some(SavedInterval { remaining: 1000000, period: 0 }), when: 200 }
+        let two = IntervalSetting { tid: 31, serial: worker.serial, pin: -1, which: 0, nr: 38,
+            value: .Some(SavedInterval { remaining: 0, period: 0 }), when: 230, immutable_clear: true }
+        let r = Request { fd: -1, nr: 37, id: 0, tid: 30, a: 1, b: 0, c: 0 }
+        table.arm(r)
+        table.track_interval(mut log.owners[0], one)
+        assert table.setting_interval(30) == 37 && table.setting_interval(31) == 0
+        table.finish_interval(mut log, 30, 12)
+        assert log.owners[0].deadline == 1000200 && log.owners[0].unknown == 0
+        table.track_interval(mut log.owners[0], two)
+        table.finish_interval(mut log, 31, 0xffffffffffffffea)
+        assert log.owners[0].deadline == 1000200 && log.owners[0].unknown == 0
+        two.output = true
+        table.track_interval(mut log.owners[0], two)
+        table.finish_interval(mut log, 31, 0xfffffffffffffff2)
+        assert log.owners[0].unknown == 1
+        table.track_interval(mut log.owners[0], one)
+        table.track_interval(mut log.owners[0], two)
+        table.finish_interval(mut log, 31, 0)
+        table.finish_interval(mut log, 30, 0)
+        assert log.owners[0].unknown == 1 && table.intervals.is_empty()
+        let state = table.group_state(31) ?? { assert false; return }
+        assert state.untouched == 6
+        table.track_interval(mut log.owners[0], two)
+        table.finish_interval(mut log, 31, 0)
+        let cleared = table.group_state(30) ?? { assert false; return }
+        assert cleared.untouched == 7 && log.owners[0].unknown == 0 && log.owners[0].deadline == 0
+        table.track_interval(mut log.owners[0], two)
+        table.forget(31)
+        table.born(30, 31, .Worker)
+        table.finish_interval(mut log, 31, 0)
+        assert log.owners[0].unknown == 1 && table.intervals.is_empty()
+    }
+}
+
+test "separate timer owners follow descendants and worker exec" {
+    let init = Task { pid: 12, runner: 11, pidfd: 2, gate: 3, notify: 4 }
+    let job = Task { pid: 22, runner: 21, pidfd: 5, gate: 6, notify: 7 }
+    let tasks: Vec<Task> = [init, job]
+    let table = TaskIdentities {}
+    assert !table.separate_launch(tasks, 12, 12)
+    assert table.separate_launch(tasks, 22, 22)
+    table.executed(22, fresh_group(), .None, true)
+    table.born(22, 23, .Process)
+    table.born(23, 24, .Worker)
+    table.forget(22)
+    assert table.separate_launch(tasks, 24, 23)
+    table.forget(24)
+    table.new_group(24, fresh_group())
+    assert !table.separate_launch(tasks, 24, 24)
+}

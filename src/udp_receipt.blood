@@ -1,0 +1,133 @@
+namespace bvisor
+
+// A notification can disappear while copying a payload, address, or
+// control record. Until the reply succeeds, borrow the queue in place.
+// Only this supervisor can change the queue during synchronous dispatch.
+@derive(Copy)
+struct UdpReceipt {
+    count: u64 = 0
+    errors: bool = false
+    error: u32
+}
+
+priv fn queued_error(q: PendingQueue<UdpPacket>, index: u64) -> u32 {
+    if index >= q.len() { return 0 }
+    if index < q.ready.len() { q.ready[q.ready.len() - 1 - index].error }
+    else { q.backlog[index - q.ready.len()].error }
+}
+
+fn UdpReceipt.reserve(mut p: UdpReceipt, ep: UdpEndpoint, flags: u32) -> u64 fails { std.os.Errno } {
+    let index = p.count
+    if (flags & 0x2000) != 0 {
+        if index >= ep.errors.len() { fail std.os.Errno { code: 11 } }
+        p.count = index + 1
+        p.errors = true
+        p.error = queued_error(ep.errors, p.count)
+        return index
+    }
+    if p.error != 0 {
+        let code = p.error
+        p.error = 0
+        fail std.os.Errno { code: code.to_i32() }
+    }
+    if index >= ep.queue.len() { fail std.os.Errno { code: 11 } }
+    if (flags & 2) == 0 { p.count = index + 1 }
+    index
+}
+
+// Update the private readiness marker before waking the receiver.
+// Another task can poll the marker directly after the reply.
+priv fn UdpReceipt.readiness(p: UdpReceipt, mut ep: UdpEndpoint, reader: i32) needs { Linux } {
+    if p.error != 0 {
+        if p.error != ep.error { ep.wake() }
+        return
+    }
+    if !ep.notified || (ep.closed & 1) != 0 { return }
+    let consumed = if p.errors { 0u64 } else { p.count }
+    if consumed == ep.queue.len() { ep.unmark(reader) }
+}
+
+priv fn UdpReceipt.commit(p: UdpReceipt, mut ep: UdpEndpoint) {
+    ep.error = p.error
+    for _ in 0..p.count {
+        let packet = if p.errors { ep.errors.pop() } else { ep.queue.pop() }
+        let value = packet ?? { break }
+        ep.charge = ep.charge - value.charge()
+    }
+}
+
+fn UdpReceipt.reply(p: UdpReceipt, mut ep: UdpEndpoint, reader: i32, r: Request, size: u64, code: u32)
+    needs { Linux } {
+    let before = ep.notified
+    p.readiness(mut ep, reader)
+    let accepted = r.complete(size, code)
+    if accepted {
+        p.commit(mut ep)
+    } else if before != ep.notified {
+        if before { ep.wake() } else { ep.unmark(reader) }
+    }
+    if ep.prefix.listener >= 0 { ep.finish_prefix(r, accepted) }
+}
+
+// A blocking recvmmsg can park between entries. Reserve only packets
+// already copied into the earlier entries, never addresses or indices.
+fn UdpReceipt.park(p: UdpReceipt, mut ep: UdpEndpoint, reader: i32, r: Request) -> bool needs { Linux } {
+    if p.count == 0 { return true }
+    if r.nr != 299 || p.errors || p.count > ep.queue.len() || !ep.prefix_room(r) || !r.valid() { return false }
+    p.readiness(mut ep, reader)
+    ep.hold_prefix(r, p.count)
+    true
+}
+
+test "a cancelled datagram reply preserves payload, empty packet, readiness and charge" {
+    provide { Linux } {
+        let pair = socket_pair()?
+        defer close(pair.0)
+        defer close(pair.1)
+        let ep = UdpEndpoint { cookie: 1, writer: pair.1, family: 2, uid: 0, inode: 3, rcvbuf: 65536, local: udp_any(2) }
+        let empty = UdpPacket { src: udp_any(2), dst: udp_any(2), hops: 64, class: 0, payload: std.bytes.Bytes.new() }
+        let byte = empty.clone()
+        byte.payload.push_byte(9)
+        ep.enqueue(move byte, false)
+        ep.enqueue(move empty, false)
+        let receipt = UdpReceipt { error: 0 }
+        assert receipt.reserve(ep, 2)? == 0 && receipt.count == 0
+        assert receipt.reserve(ep, 0)? == 0 && receipt.reserve(ep, 0)? == 1
+        assert (try receipt.reserve(ep, 0)).is_err()
+        let expired = Request { fd: -1, id: 0, tid: 1, nr: 299, a: 3, b: 1, c: 2 }
+        for _ in 0..3 {
+            receipt.reply(mut ep, pair.0, expired, 2, 0)
+            assert ep.notified && readable(pair.0, 0)
+            assert ep.charge == UDP_OVERHEAD * 2 + 1 && ep.queue.len() == 2 && ep.available() == 1
+        }
+        let first = UdpReceipt { count: 1, error: 0 }
+        first.commit(mut ep)
+        assert ep.charge == UDP_OVERHEAD && ep.queue.len() == 1 && ep.available() == 0
+        first.readiness(mut ep, pair.0)
+        first.commit(mut ep)
+        assert ep.charge == 0 && ep.queue.is_empty() && !ep.notified && !readable(pair.0, 0)
+    }
+}
+
+test "a pending socket error and MSG_ERRQUEUE keep independent receipt state" {
+    provide { Linux } {
+        let ep = UdpEndpoint { cookie: 1, writer: -1, family: 2, uid: 0, inode: 3, rcvbuf: 65536, local: udp_any(2),
+            notified: true, error: 111 }
+        for code in [111u32, 113, 101] {
+            ep.enqueue(UdpPacket { src: udp_any(2), dst: udp_any(2), hops: 64, class: 0,
+                error: code, payload: std.bytes.Bytes.new() }, true)
+        }
+        let expired = Request { fd: -1, id: 0, tid: 1, nr: 47, a: 3, b: 1, c: 2 }
+        let ordinary = UdpReceipt { error: ep.error }
+        assert (try ordinary.reserve(ep, 0)).is_err() && ordinary.error == 0
+        ordinary.reply(mut ep, -1, expired, 0, 111)
+        assert ep.error == 111 && ep.errors.len() == 3
+        let receipt = UdpReceipt { error: ep.error }
+        assert receipt.reserve(ep, 0x2000)? == 0 && receipt.error == 113
+        assert receipt.reserve(ep, 0x2000)? == 1 && receipt.error == 101
+        receipt.reply(mut ep, -1, expired, 2, 0)
+        assert ep.error == 111 && ep.charge == UDP_OVERHEAD * 3 && ep.errors.len() == 3
+        receipt.commit(mut ep)
+        assert ep.error == 101 && ep.charge == UDP_OVERHEAD && ep.errors.len() == 1
+    }
+}

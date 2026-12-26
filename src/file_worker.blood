@@ -8,14 +8,19 @@ const CHANGE_REOPEN: u32 = 0x88f03 | FILE_SYNC
 const CHANGE_PACKET: u64 = 8224
 const CHANGE_HEADER: u64 = 20
 
-fn start_changes(root: str, c: Config, docker: bool) -> Broker needs { Linux } fails { std.os.Errno } {
+// Only Docker reads are issued through this worker. Image backing
+// is fixed by the launcher, never by a per-operation request.
+@derive(Copy)
+enum FileActor { Standalone, Docker(bool) }
+
+fn start_changes(root: str, c: Config, actor: FileActor) -> Broker needs { Linux } fails { std.os.Errno } {
     let pair = socket_pair()?
     errdefer close(pair.0)
     errdefer close(pair.1)
     let pid = Linux.fork()?
     if pid == 0 {
         close(pair.0)
-        try { change_loop(root, c, pair.1, docker)? } catch {
+        try { change_loop(root, c, pair.1, actor)? } catch {
             std.os.Errno { code } => worker_exit(code),
             std.Malformed { .. } => worker_exit(1),
         }
@@ -25,13 +30,13 @@ fn start_changes(root: str, c: Config, docker: bool) -> Broker needs { Linux } f
     Broker { pid, channel: pair.0 }
 }
 
-priv fn change_loop(root: str, c: Config, channel: i32, docker: bool) needs { Linux } fails { std.os.Errno, std.Malformed } {
+priv fn change_loop(root: str, c: Config, channel: i32, actor: FileActor) needs { Linux } fails { std.os.Errno, std.Malformed } {
     let _ = Linux.prctl(1, 9, 0, 0, 0)?
     let _ = Linux.prctl(15, c"rb-files".as_ptr(), 0, 0, 0)?
     if recv(channel)? != "pivot" { return }
     let _ = Linux.dup(channel, 0)?
     let _ = Linux.close_range(1, 0xffffffff, 0)?
-    if docker { docker_file_loop(root, c)?; return }
+    if actor is .Docker(memory_image) { docker_file_loop(root, c, memory_image)?; return }
     // Retain a handle only to the worker's own fd directory. The
     // sole reopen path after lockdown is the fixed slot "2".
     if open("/proc/self/fd", O_PATH | DIRECTORY | CLOEXEC, 0)? != 1 { fail std.os.Errno { code: 5 } }
@@ -44,10 +49,12 @@ priv fn change_loop(root: str, c: Config, channel: i32, docker: bool) needs { Li
     let _ = Linux.prctl(4, 0, 0, 0, 0)?
     confine_worker(.FileChanges)?
     send(0, "ready")?
-    serve_file_changes(false)?
+    serve_file_changes(.Standalone)?
 }
 
-fn serve_file_changes(docker: bool) needs { Linux } fails { std.os.Errno } {
+fn serve_file_changes(actor: FileActor) needs { Linux } fails { std.os.Errno } {
+    let docker = actor is .Docker(_)
+    let memory_image = if actor is .Docker(memory) { memory } else { false }
     while true {
         let msg = receive_binary_fds(0, CHANGE_PACKET)?
         if msg.body.is_empty() { close_all(msg.fds); return }
@@ -61,7 +68,7 @@ fn serve_file_changes(docker: bool) needs { Linux } fails { std.os.Errno } {
                     else if op == 328 { worker_pipe_write(msg.body, msg.fds)? }
                     else if op == 275 || op == 276 { worker_pipe_transfer(msg.body, msg.fds)? }
                     else if record_lock { worker_record_lock(msg.body, msg.fds)? }
-                    else if position { worker_position(msg.body, msg.fds)? }
+                    else if position { worker_position(msg.body, msg.fds, memory_image)? }
                     else { worker_query(msg.body, msg.fds)? }
             } catch {
                 std.os.Errno { code } => reply.put_u32_le(0, code.to_u32()),

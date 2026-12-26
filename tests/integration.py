@@ -8831,6 +8831,50 @@ os.write(1,b'woke\\n')
         self.assertTrue(select.select([proc.stdout], [], [], 3)[0])
         self.assertEqual(proc.stdout.readline(), "woke\n")
 
+    def test_checkpoint_pending_unix_send(self):
+        # Exercise both the translated caller and the notification
+        # fallback. No image can replay either in-flight send safely.
+        proc = self.checkpoint_guest(r"""
+import select, socket
+def cancel(*args):
+    raise InterruptedError
+signal.signal(signal.SIGUSR1, cancel)
+for vectors in ([b'direct'], [b'fall', b'back']):
+    tx, rx = socket.socketpair()
+    with tx, rx:
+        tx.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        total = 0
+        while True:
+            try:
+                total += tx.send(b'x' * 1024, socket.MSG_DONTWAIT)
+            except BlockingIOError:
+                break
+        os.write(1, b'ready\n')
+        try:
+            tx.sendmsg(vectors, [], socket.MSG_NOSIGNAL)
+        except InterruptedError:
+            pass
+        else:
+            raise AssertionError('unexpected completion')
+        assert rx.recv(total, socket.MSG_WAITALL) == b'x' * total
+        assert not select.select([rx], [], [], .02)[0]
+        os.write(1, b'canceled\n')
+        assert os.read(0, 1) == b'r'
+""")
+        for method in ("direct", "worker"):
+            if method == "worker":
+                proc.stdin.write("r")
+                proc.stdin.flush()
+                self.assertTrue(select.select([proc.stdout], [], [], 4)[0])
+                self.assertEqual(proc.stdout.readline(), "ready\n")
+            self.await_syscall("source", "44" if TRACED else "46")
+            image = self.dir / method
+            self.call("checkpoint", "--image-path", image, "source", code=1)
+            self.assertFalse((image / "state.img").exists())
+            self.call("kill", "source", "USR1")
+            self.assertTrue(select.select([proc.stdout], [], [], 4)[0])
+            self.assertEqual(proc.stdout.readline(), "canceled\n")
+
     def test_checkpoint_pending_tcp_send(self):
         program = Path(__file__).with_name("socket_send.py").read_text()
         proc = self.checkpoint_guest(program)
@@ -18663,12 +18707,12 @@ assert os.waitpid(parent, 0) == (parent, 0)
 assert os.read(read, 32) == b'signal'
 assert os.waitpid(-1, 0)[1] == 0
 """
-        initial = application_parent.INITIAL if TRACED else protected
+        initial = application_parent.INITIAL if TRACED else application_parent.NOTIFY_INITIAL
         self.call("do", "python3", "-c", initial + descendants)
         self.configure("sleep", "30")
         self.launch()
         for opts in ([], ["--new-pidns"]):
-            self.call("exec", *opts, "test", "python3", "-c", initial)
+            self.call("exec", *opts, "test", "python3", "-c", initial if TRACED else protected)
 
     @unittest.skipUnless(TRACED, "requires tracked application controls")
     def test_exec_parent_signal(self):
@@ -18687,6 +18731,7 @@ assert os.waitpid(-1, 0)[1] == 0
                 self.call("do", "python3", "-ISB", "-c", application_parent.EXEC,
                           application_parent.AFTER_EXEC, mode)
 
+    def test_init_parent_signal_policy(self):
         cfg = self.configure("python3", "-ISB", "-c", application_parent.CONTROL + """
 assert lib.prctl(1, signal.SIGUSR1, 0, 0, 0) == -1 and c.get_errno() == errno.EACCES
 assert death() == signal.SIGKILL
@@ -18698,7 +18743,26 @@ assert death() == signal.SIGKILL
         self.save(cfg)
         self.call("run", "-b", self.bundle, "init-policy")
 
-    @unittest.skipUnless(TRACED, "requires tracked application controls")
+    @unittest.skipIf(TRACED, "notify leader identity")
+    def test_notify_parent_exec(self):
+        for mode in ("leader", "worker"):
+            with self.subTest(mode=mode):
+                self.call("do", "python3", "-ISB", "-c", application_parent.NOTIFY_EXEC,
+                          application_parent.AFTER_EXEC, mode)
+
+    @unittest.skipIf(TRACED, "notify leader identity")
+    def test_checkpoint_notify_parent(self):
+        self.checkpoint_guest(application_parent.NOTIFY_CHECKPOINT)
+        self.await_syscall("source", "0")
+        target = self.dir / "notify-parent"
+        self.call("checkpoint", "--image-path", target, "source")
+        self.call("delete", "-f", "source")
+        path = target / "state.img"
+        self.assertEqual(path.read_bytes()[:4], b"R176")
+        self.assertEqual(self.call("statefile", "--get=parent_death_signals", path), "1\n")
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target, "back", stdin="r"),
+                         "restored notify parent\n")
+
     def test_init_parent_signal_protection(self):
         # Pin both ends of this test instance. A guest clear cannot
         # turn supervisor loss into survival or a catchable signal.
@@ -19943,8 +20007,14 @@ assert not Path('/proc/net/igmp').exists()
 assert not Path('/proc/net/dev_snmp6/lo').exists()
 assert Path('/proc/net/igmp6').exists()
 assert Path('/proc/net/packet').exists()
+for alias in ("self", "thread-self", "1"):
+    net = Path("/proc") / alias / "net"
+    for name in ("netstat", "igmp", "dev_snmp6/lo"):
+        assert not (net / name).exists(), (net, name)
+    assert (net / "dev").read_bytes() == Path("/proc/net/dev").read_bytes()
+    assert (net / "igmp6").read_bytes() == Path("/proc/net/igmp6").read_bytes()
 """)
-        cfg["linux"]["maskedPaths"] = ["/proc/net/netstat", "/proc/self/net/igmp", "/proc/net/dev_snmp6"]
+        cfg["linux"]["maskedPaths"] = ["/proc/net/netstat", "/proc/self/net/igmp", "/proc/thread-self/net/dev_snmp6"]
         self.save(cfg)
         self.call("run", "-b", self.bundle, "masked")
 
@@ -20803,10 +20873,12 @@ for path in ["/proc", "/./proc", "//proc", "/tmp/../proc", "/proc/"]:
             self.call("exec", *flags, "test", "python3", "-ISB", "-c", code)
 
     def test_proc_root(self):
-        for opts in ([], ["--fuse=false"], ["--proc-listings"], ["--override-procs=version"]):
+        for opts in ([], ["--fuse=false"], ["--fuse=compat"], ["--proc-listings"], ["--override-procs=version"]):
             calls = self.call(*opts, "help", "syscalls")
+            ordinary = TRACED and opts in ([], ["--fuse=false"])
+            action = "conditional" if ordinary else "supervisor"
             for nr, name in ((78, "getdents"), (217, "getdents64")):
-                self.assertIn(f"{nr}\t{name}\tsupervisor\n", calls)
+                self.assertIn(f"{nr}\t{name}\t{action}\n", calls)
         self.cmd.append("--proc-listings")
         code = r"""
 import os, ctypes, errno, struct
@@ -21550,13 +21622,41 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
 
     @unittest.skipUnless(TRACED, "requires traced POSIX timer calls")
     def test_checkpoint_application_timers(self):
-        self.checkpoint_guest(application_timers.RESTORED)
+        self.checkpoint_guest(application_timers.with_host_disarm(application_timers.RESTORED))
         self.await_syscall("source", "61")
         target = self.dir / "silent"
         self.call("checkpoint", "--image-path", target, "source")
         self.call("delete", "-f", "source")
         self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target, "back",
                                    stdin="r"), "restored timer groups\n")
+
+    def test_signal_changes(self):
+        self.call("do", "python3", "-ISB", "-c", application_delivery.SIGNAL_INSTALL,
+                  "stress" if TRACED else "once")
+
+    def test_signal_setter_policy(self):
+        spec = self.configure("python3", "-ISB", "-c", """
+import ctypes as c, errno, signal
+lib = c.CDLL(None, use_errno=True)
+bad = c.c_void_p(1)
+assert lib.syscall(13, signal.SIGUSR1, bad, None, 8) == -1 and c.get_errno() == errno.EACCES
+assert lib.syscall(131, bad, None) == -1 and c.get_errno() == errno.EACCES
+""")
+        spec["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=[name], action="SCMP_ACT_ERRNO", errnoRet=13,
+                 args=[dict(index=index, op="SCMP_CMP_EQ", value=1)])
+            for name, index in (("rt_sigaction", 1), ("sigaltstack", 0))])
+        self.save(spec)
+        self.call("run", "-b", self.bundle, "registration-policy")
+
+    @unittest.skipUnless(TRACED, "requires signal registration syscall results")
+    def test_checkpoint_signal_input_fault(self):
+        self.checkpoint_guest(application_delivery.REGISTRATION_ROLLBACK)
+        target = self.dir / "registration-input"
+        self.call("checkpoint", "--image-path", target, "source")
+        self.call("delete", "-f", "source")
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target,
+                                   "back", stdin="r"), "old handler and stack preserved\n")
 
     def test_signal_mask_state(self):
         config = bundle_at(self.bundle, ["/bin/masks"])
@@ -21606,6 +21706,16 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
 
     def test_process_signal_groups(self):
         self.call("do", "python3", "-ISB", "-c", application_delivery.GROUP_TARGETS)
+
+    def test_process_signal_targets(self):
+        command = ("python3", "-ISB", "-c", application_delivery.PROCESS_TARGETS,
+                   application_delivery.PROCESS_TARGET_EXEC)
+        self.call("do", *command)
+        self.configure("sleep", "30")
+        self.launch()
+        for opts in ([], ["--new-pidns"]):
+            with self.subTest(opts=opts):
+                self.call("exec", *opts, "test", *command)
 
     def test_thread_signal_pool(self):
         args = ["python3", "-ISB", "-c", application_delivery.THREAD_POOL]
@@ -21692,8 +21802,22 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
         receipts = next(int(row.split()[-1]) for row in entries if row.startswith("bvisor_signal_wait_receipts_total"))
         self.assertEqual(receipts, 2)
 
+    def test_interval_changes(self):
+        self.call("do", "python3", "-ISB", "-c", application_timers.INTERVALS,
+                  "256" if TRACED else "0")
+
+    @unittest.skipUnless(TRACED, "requires interval timer syscall results")
+    def test_checkpoint_interval_input_fault(self):
+        self.checkpoint_guest(application_timers.INTERVAL_ROLLBACK)
+        target = self.dir / "interval-input"
+        self.call("checkpoint", "--image-path", target, "source")
+        self.call("delete", "-f", "source")
+        self.assertEqual(self.call("statefile", "--get=interval_timers", target / "state.img"), "1\n")
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target,
+                                   "back", stdin="r"), "old interval preserved\n")
+
     def test_application_timers(self):
-        spec = self.configure("python3", "-ISB", "-c", application_timers.GUEST)
+        spec = self.configure("python3", "-ISB", "-c", application_timers.with_host_disarm(application_timers.GUEST))
         spec["linux"]["namespaces"].append({"type": "time"})
         spec["linux"]["timeOffsets"] = {"monotonic": {"secs": 17, "nanosecs": 100000000},
                                         "boottime": {"secs": -9, "nanosecs": 500000000}}
@@ -21706,7 +21830,7 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
         for repeats in (0, 80):
             path = self.dir / f"timers-{repeats}"
             self.call("--final-metrics-log", path, "do", "python3", "-ISB", "-c",
-                      application_timers.COUNTER, str(repeats))
+                      application_timers.with_host_disarm(application_timers.COUNTER), str(repeats))
             counts.append(next(int(row.split()[-1]) for row in path.read_text().splitlines()
                                if row.startswith("bvisor_task_completions_total")))
         # Both queries and timer_settime should complete inside Blood.
@@ -21718,7 +21842,7 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
         names = ("timer_create", "timer_settime", "timer_gettime", "timer_getoverrun",
                  "timer_delete", "clock_nanosleep")
         result = subprocess.run([*self.cmd, "--strace", "--strace-syscalls=" + ",".join(names),
-                                 "do", "python3", "-ISB", "-c", application_timers.GUEST],
+                                 "do", "python3", "-ISB", "-c", application_timers.with_host_disarm(application_timers.GUEST)],
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         for name in names:
@@ -21727,7 +21851,7 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
     def test_timer_policy(self):
         spec = self.configure("python3", "-ISB", "-c", application_timers.POLICY)
         spec["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[dict(
-            names=["timer_gettime", "timer_getoverrun", "timer_delete"],
+            names=["alarm", "setitimer", "timer_gettime", "timer_getoverrun", "timer_delete"],
             action="SCMP_ACT_ERRNO", errnoRet=13)])
         self.save(spec)
         self.call("run", "-b", self.bundle, "timer-policy")
@@ -22386,6 +22510,59 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 output = self.call(*flags, "do", "python3", "-ISB", "-", stdin=program)
                 self.assertEqual(output, "filesystem metadata passed\n")
 
+    def test_file_tmp_overlay(self):
+        from compare import fixture
+
+        bundle, spec = fixture(self.bundle)
+        spec["root"]["readonly"] = False
+        spec["process"]["rlimits"][0]["soft"] = 1024
+        lower = bundle / "rootfs" / "lower"
+        lower.mkdir()
+        paths = []
+        if not PROXY:
+            volume = self.dir / "volume"
+            volume.mkdir()
+            (bundle / "rootfs" / "volume").mkdir()
+            spec["mounts"].append(dict(type="bind", source=str(volume), destination="/volume", options=["rw"]))
+            paths.append("/volume")
+        program = Path(__file__).with_name("file_tmp_overlay.py").read_text()
+        spec["process"]["args"] = ["/usr/bin/python3", "-ISB", "-c", program, *paths]
+        (bundle / "config.json").write_text(json.dumps(spec))
+        for i, flags in enumerate(([], ["--ignore-cgroups"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"anon{i}"
+                result = self.call(*flags, "--overlay2=root:memory", "--final-metrics-log", report,
+                                   "run", "-b", bundle, f"anon{i}")
+                self.assertEqual(result, f"anonymous files {16 + len(paths) * 8}\n")
+                self.assertFalse(list(lower.iterdir()))
+                self.assertFalse((bundle / "rootfs" / "upper").exists())
+                if paths:
+                    self.assertFalse(list(volume.iterdir()))
+                self.assertEqual(self.file_metrics(report)["upper_tmpfiles_total"], 16)
+
+    def test_file_children(self):
+        from compare import fixture
+
+        bundle, spec = fixture(self.bundle)
+        spec["root"]["readonly"] = False
+        spec["process"]["rlimits"][0]["soft"] = 1024
+        lower = bundle / "rootfs" / "data"
+        lower.write_bytes(b"lower")
+        program = Path(__file__).with_name("file_children.py").read_text()
+        spec["process"]["args"] = ["/usr/bin/python3", "-ISB", "-c", program]
+        (bundle / "config.json").write_text(json.dumps(spec))
+        for i, flags in enumerate(([], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"children{i}"
+                result = self.call(*flags, "--ignore-cgroups", "--overlay2=root:memory",
+                                   "--final-metrics-log", report, "run", "-b", bundle, f"children{i}")
+                self.assertEqual(result, "child transfers passed\n")
+                self.assertEqual(lower.read_bytes(), b"lower")
+                # One parent pread plus exactly 96 writes by descendants
+                # if their register stops inherit the verified listener.
+                self.assertEqual(self.file_metrics(report)["upper_transfers_total"],
+                                 97 if self.transfer_stops(flags) else 1)
+
     def test_file_upper(self):
         from compare import fixture
 
@@ -22396,6 +22573,10 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
         lower.write_bytes(b"original")
         controls = bundle / "rootfs" / "controls"
         controls.write_bytes(b"saved")
+        # A proxy publishes a FUSE mount even when the original host
+        # directory lives on tmpfs. Only the actual lowerdir pin counts.
+        memory = not PROXY and subprocess.check_output(
+            ["stat", "-f", "-c", "%t", lower], text=True).strip() == "1021994"
         paths = []
         volume = self.dir / "external"
         if not PROXY:
@@ -22428,8 +22609,14 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 self.assertFalse((bundle / "rootfs" / "created").exists())
                 if not PROXY:
                     self.assertEqual((volume / "held").read_bytes(), b"x" * 8192 + b"yend")
-                count = next(int(row.split()[-1]) for row in report.read_text().splitlines()
-                             if row.startswith("bvisor_vfs_upper_transfers_total"))
+                images = totals["bvisor_vfs_image_reads_total"]
+                if memory:
+                    # Positioned reads work on every platform. A stopped
+                    # caller also permits the duplicate to share an offset.
+                    self.assertGreaterEqual(images, 22 + (16 if self.transfer_stops(flags) else 0))
+                else:
+                    self.assertEqual(images, 0)
+                count = totals["bvisor_vfs_upper_transfers_total"]
                 # The two writable opens, their replacements and the
                 # controls file qualify. The old read-only description
                 # and the bind must stay separate.
@@ -22487,6 +22674,31 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                     self.assertEqual(imports, 6)
                 else:
                     self.assertEqual(imports, 0)
+
+    def test_file_directory_stream(self):
+        from compare import fixture
+
+        bundle, spec = fixture(self.bundle)
+        spec["root"]["readonly"] = False
+        spec["process"]["rlimits"][0]["soft"] = 1024
+        paths = ["/tmp/stream", "/stream"]
+        if not PROXY:
+            external = self.dir / "volume"
+            external.mkdir()
+            (bundle / "rootfs" / "volume").mkdir()
+            spec["mounts"].append(dict(type="bind", source=str(external), destination="/volume", options=["rw"]))
+            paths.append("/volume/stream")
+        program = Path(__file__).with_name("file_directory_stream.py").read_text()
+        spec["process"]["args"] = ["/usr/bin/python3", "-ISB", "-c", program, *paths]
+        (bundle / "config.json").write_text(json.dumps(spec))
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"stream{i}"
+                out = self.call(*flags, "--overlay2=root:memory", "--final-metrics-log", report,
+                                "run", "-b", bundle, f"stream{i}")
+                self.assertEqual(out, "directory streams passed\n")
+                tracked = TRACED and i < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024
+                self.assertEqual(self.file_metrics(report)["directory_stream_imports_total"], 4 * tracked)
 
     def test_file_dirfd(self):
         program = Path(__file__).with_name("file_dirfd.py").read_text()
@@ -22976,6 +23188,20 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                              if row.startswith("bvisor_vfs_stream_controls_total"))
                 self.assertGreaterEqual(count, 120)
 
+    def test_file_watch_signals(self):
+        program = Path(__file__).with_name("file_watch_signals.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"watchsignals{i}"
+                result = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(result, "watch signals passed\n")
+                totals = self.file_metrics(report)
+                if TRACED:
+                    self.assertGreaterEqual(totals["watch_operations_total"], 4 * 512)
+                    self.assertEqual(totals["watch_caller_total"], 0)
+                else:
+                    self.assertGreaterEqual(totals["watch_caller_total"], 4 * 512)
+
     def test_file_watch(self):
         program = Path(__file__).with_name("file_watch.py").read_text()
         for n, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
@@ -22985,7 +23211,12 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 self.assertEqual(result, "file watches passed\n")
                 count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
                              if row.startswith("bvisor_vfs_watch_operations_total"))
-                self.assertGreaterEqual(count, 39)
+                # Both paths complete 29 lock operations. The traced
+                # worker also commits nine epoll and three inotify updates.
+                # Notify counts all 14 epoll and six inotify attempts,
+                # including the invalid ones and the signalfd pair.
+                self.assertEqual(count, 41 if TRACED else 29)
+                self.assertEqual(self.file_metrics(final)["watch_caller_total"], 0 if TRACED else 20)
 
     def test_application_file_io(self):
         program = Path(__file__).with_name("application_file_io.py").read_text()
@@ -23482,6 +23713,19 @@ with socket.socket() as s:
         cfg["linux"]["seccomp"] = {"defaultAction": "SCMP_ACT_ALLOW", "syscalls": []}
         self.save(cfg)
         self.call("run", "-b", self.bundle, "allow")
+
+    def test_file_dir_signals(self):
+        program = Path(__file__).with_name("file_dir_signals.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=compat"], ["--proc-listings"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"dirs{i}"
+                out = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "directory signals passed\n")
+                count = self.file_metrics(report)["directory_reads_total"]
+                if self.transfer_stops(flags) and "--proc-listings" not in flags:
+                    self.assertGreaterEqual(count, 9 * 259)
+                else:
+                    self.assertEqual(count, 0)
 
     def test_file_dirents(self):
         program = Path(__file__).with_name("file_dirents.py").read_text()
@@ -25018,7 +25262,7 @@ assert out.value == 0
     def test_signal_aio_poll(self):
         helpers = Path(__file__).with_name("uring.py").read_text().split("def layouts(")[0]
         self.call("--iouring", "do", "python3", "-ISB", "-c",
-                  self.aio_helpers() + helpers + application_delivery.SIGNAL_POLL, "guest")
+                  self.aio_helpers() + helpers + application_delivery.SIGNAL_POLL, "guest" if TRACED else "notify")
 
     def test_aio_poll_lifetime(self):
         proc = self.checkpoint_guest(self.aio_helpers() + """
@@ -25916,6 +26160,14 @@ print(os.getpid())
                 else:
                     self.assertEqual((count, scalars), (0, 0))
 
+    @unittest.skipUnless(TRACED, "synchronous private socket stops require a traced backend")
+    def test_socket_send_stop(self):
+        source = Path(__file__).with_name("socket_send_stop.py").read_text()
+        for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=source),
+                                 "Private sends passed\n")
+
     def test_stream_writes(self):
         program = Path(__file__).with_name("stream_writes.py").read_text()
         for n, flags in enumerate(([], ["--fuse=compat"], ["--ignore-cgroups", "--network=sandbox"])):
@@ -25976,6 +26228,25 @@ print(os.getpid())
             self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
                              "TCP readiness passed\n")
 
+    def test_unix_caller(self):
+        script = Path(__file__).with_name("unix_caller.py").read_text()
+        for opts in ([], ["--fuse=false"], ["--fuse=compat"], ["--netlink-route"]):
+            direct = TRACED and opts in ([], ["--fuse=false"])
+            with self.subTest(opts=opts):
+                self.assertEqual(self.call(*opts, "do", "python3", "-ISB", "-", "direct" if direct else "worker",
+                                           stdin=script), "Unix sender checks passed\n")
+
+    def test_unix_caller_oci(self):
+        script = Path(__file__).with_name("unix_caller.py").read_text()
+        for name in ("sendmsg", "sendto"):
+            (self.bundle / "config.json").unlink(missing_ok=True)
+            mode = "blocked" if name == "sendmsg" else "worker"
+            cfg = self.configure("python3", "-ISB", "-c", script, mode)
+            cfg["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+                dict(names=[name], action="SCMP_ACT_ERRNO", errnoRet=13)])
+            self.save(cfg)
+            self.assertEqual(self.call("run", "-b", self.bundle, f"blocked-{name}"), "Unix sender checks passed\n")
+
     def test_unix_vectors(self):
         program = Path(__file__).with_name("unix_vectors.py").read_text()
         for flags in ([], ["--network=sandbox"]):
@@ -26024,6 +26295,13 @@ print(os.getpid())
         for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
             self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
                              "UDP corking passed\n")
+
+    def test_udp_receipts(self):
+        source = Path(__file__).with_name("udp_receipts.py").read_text()
+        for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=source),
+                                 "UDP receipt checks passed\n")
 
     def test_udp_batches(self):
         program = Path(__file__).with_name("udp_batch.py").read_text()

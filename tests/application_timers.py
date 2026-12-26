@@ -1,6 +1,33 @@
 """Process-local POSIX timer deadlines, ownership and signal delivery."""
 
 
+def with_host_disarm(program):
+    """Match the host's timer_gettime after disarm across Linux backports."""
+    import ctypes as c
+    import struct
+
+    lib = c.CDLL(None, use_errno=True)
+    event = struct.pack("Qii", 0, 0, 1).ljust(64, b"\0")
+    timer = c.c_int(-1)
+    spec = c.c_long * 4
+    assert lib.syscall(222, 1, event, c.byref(timer)) == 0
+    try:
+        assert lib.syscall(223, timer, 0, spec(0, 0, 60, 0), 0) == 0
+        assert lib.syscall(223, timer, 0, spec(), 0) == 0
+        result = spec()
+        assert lib.syscall(224, timer, result) == 0
+        return f"keep_expiry = {any(result[2:])}\n" + r"""
+def disarmed(value, seconds):
+    assert value[:2] == [0, 0], value[:]
+    if keep_expiry:
+        assert seconds - 15 <= value[2] <= seconds, value[:]
+    else:
+        assert value[2:] == [0, 0], value[:]
+""" + program
+    finally:
+        assert lib.syscall(226, timer) == 0
+
+
 GUEST = r"""
 import ctypes as c, errno, os, signal, struct, threading, time
 lib = c.CDLL(None, use_errno=True)
@@ -91,9 +118,9 @@ for clock in (0, 1, 7, 11):
     assert state(timer) == (0, 0)
     call(223, timer, 0, setting(0, period), 0)
     assert state(timer) == (0, 0)
-    # A disarm clears the interval and leaves the last calculated
-    # expiry counting down. Sampling an expired periodic timer moves
-    # it to the next boundary even if the final status copy fails.
+    # Some Linux kernels retain the last sampled expiry on disarm.
+    # Reading a periodic timer can advance that expiry even when
+    # the output copy fails. Newer backports clear it on disarm.
     for action in ("unsampled", "overrun", "get", "alias", "bad_get", "bad_old"):
         deadline = time.clock_gettime_ns(clock) - 2*period - ns
         call(223, timer, 1, setting(deadline, period), 0)
@@ -115,7 +142,7 @@ for clock in (0, 1, 7, 11):
             call(223, timer, 0, zero, 0)
         left, interval = state(timer)
         assert interval == 0
-        if action in ("unsampled", "overrun"):
+        if not keep_expiry or action in ("unsampled", "overrun"):
             assert left == 0, (action, left)
         else:
             assert 5*ns < left <= period, (action, left)
@@ -256,6 +283,78 @@ assert events and rest[0] >= 9 and 0 <= rest[1] < 10**9, rest[:]
 """
 
 
+INTERVALS = r"""
+import ctypes as c, errno, os, signal, sys, threading
+
+lib = c.CDLL(None, use_errno=True)
+lib.syscall.restype = c.c_long
+Value = c.c_long * 4
+seen = []
+signal.signal(signal.SIGALRM, lambda sig, frame: seen.append(sig))
+signal.siginterrupt(signal.SIGALRM, True)
+
+
+def change(which, new, old=None, error=0):
+    c.set_errno(0)
+    result = lib.syscall(38, which, new, old)
+    assert (result, c.get_errno()) == (-int(bool(error)), error), (result, c.get_errno())
+
+
+assert signal.alarm(30) == 0
+bad = c.c_void_p(1)
+change(0, bad, error=errno.EFAULT)
+change(0, Value(0, 0, 2, 1000000), error=errno.EINVAL)
+change(3, Value(), error=errno.EINVAL)
+left, period = signal.getitimer(signal.ITIMER_REAL)
+assert 15 < left <= 30 and not period
+# Linux commits before the old-value copy, even on EFAULT.
+change(0, Value(6, 1, 40, 0), bad, errno.EFAULT)
+left, period = signal.getitimer(signal.ITIMER_REAL)
+assert 30 < left <= 40 and abs(period - 6.000001) < 1e-7, (left, period)
+child = os.fork()
+if child == 0:
+    os._exit(int(signal.getitimer(signal.ITIMER_REAL) != (0, 0)))
+assert os.waitpid(child, 0) == (child, 0)
+results = []
+def worker():
+    results.append(signal.alarm(0))
+    results.append(signal.getitimer(signal.ITIMER_REAL))
+
+job = threading.Thread(target=worker)
+job.start()
+job.join()
+assert 25 < results[0] <= 40 and results[1] == (0, 0), results
+for which in (0, 1, 2):
+    change(which, Value(1, 0, 60, 0))
+    before = Value()
+    change(which, None, before)
+    assert before[2] > 40 and before[0] >= 1, before[:]
+    assert signal.getitimer(which) == (0, 0)
+
+for _ in range(int(sys.argv[1])):
+    # The initial expiration can occur between the entry and commit
+    # of the disarm syscall. Linux must still execute that syscall.
+    signal.setitimer(signal.ITIMER_REAL, .00001, .005)
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    assert signal.getitimer(signal.ITIMER_REAL) == (0, 0)
+assert set(seen) <= {signal.SIGALRM}
+"""
+
+
+INTERVAL_ROLLBACK = r"""
+import ctypes as c, errno
+lib = c.CDLL(None, use_errno=True)
+signal.signal(signal.SIGALRM, lambda sig, frame: None)
+assert signal.alarm(60) == 0
+bad = c.c_void_p(1)
+assert lib.syscall(38, 0, bad, None) == -1 and c.get_errno() == errno.EFAULT
+barrier()
+assert 30 < signal.alarm(0) <= 60
+assert signal.getitimer(0) == (0, 0)
+os.write(1, b'old interval preserved\n')
+"""
+
+
 COUNTER = r"""
 import ctypes as c, struct, sys
 lib = c.CDLL(None)
@@ -275,8 +374,10 @@ for _ in range(int(sys.argv[1])):
     assert lib.syscall(225, timer) == 0
 assert lib.syscall(223, timer, 0, new, 0) == 0
 assert lib.syscall(223, timer, 0, (c.c_long * 4)(), 0) == 0
-assert lib.syscall(224, timer, before) == 0 and before[:2] == [0, 0] and 80 < before[2] <= 100
-assert lib.syscall(223, timer, 0, new, before) == 0 and before[:2] == [0, 0] and 80 < before[2] <= 100
+assert lib.syscall(224, timer, before) == 0
+disarmed(before, 100)
+assert lib.syscall(223, timer, 0, new, before) == 0
+disarmed(before, 100)
 assert lib.syscall(226, timer) == 0
 """
 
@@ -289,7 +390,7 @@ timer = c.c_int(-1)
 spec = (c.c_long * 4)(0, 0, 100, 0)
 assert lib.syscall(222, 1, event, c.byref(timer)) == 0
 assert lib.syscall(223, timer, 0, spec, 0) == 0
-for nr in (224, 225, 226):
+for nr in (37, 38, 224, 225, 226):
     assert lib.syscall(nr, timer, spec) == -1 and c.get_errno() == errno.EACCES
 before = (c.c_long * 4)()
 assert lib.syscall(223, timer, 0, spec, before) == 0 and before[2] > 0
@@ -313,7 +414,7 @@ def check(timer, seconds):
     assert lib.syscall(223, timer, 0, Spec(), spec) == 0
     assert spec[0:2] == [7, 19] and seconds-15 <= spec[2] <= seconds, spec[:]
     assert lib.syscall(224, timer, spec) == 0
-    assert spec[:2] == [0, 0] and seconds-15 <= spec[2] <= seconds, spec[:]
+    disarmed(spec, seconds)
     assert lib.syscall(225, timer) == 0
     assert lib.syscall(226, timer) == 0
 
@@ -332,9 +433,9 @@ assert os.waitpid(child, 0) == (child, 23 << 8)
 check(parent, 90)
 before = Spec()
 assert lib.syscall(224, stopped, before) == 0
-assert before[:2] == [0, 0] and 165 <= before[2] <= 180, before[:]
+disarmed(before, 180)
 assert lib.syscall(223, stopped, 0, Spec(0, 0, 90, 0), before) == 0
-assert before[:2] == [0, 0] and 165 <= before[2] <= 180, before[:]
+disarmed(before, 180)
 assert lib.syscall(226, stopped) == 0
 check(arm(100), 100)
 os.write(1, b"restored timer groups\n")

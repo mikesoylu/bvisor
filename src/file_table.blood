@@ -38,6 +38,7 @@ struct FileTables {
     flag_hits: u64 = 0
     retained: u64 = 0
     directory_imports: u64 = 0
+    directory_stream_imports: u64 = 0
     path_imports: u64 = 0
     private_tmpfs: Set<u64> = Set.new<u64>()
     overlay_fsid: u64 = 0
@@ -177,8 +178,8 @@ fn FileTables.borrow(mut t: FileTables, tasks: Vec<Task>, r: Request)
     let file = application_file(tasks, r)?
     // Files opened with task-specific credentials (including Docker)
     // may enter through a native open, exec inheritance, or SCM_RIGHTS.
-    // Import only ordinary, linked files. Do not keep anonymous
-    // descriptors, privileged directory handles or transport peers.
+    // Keep ordinary linked files and private directory streams.
+    // Do not pin transport peers or anonymous descriptions.
     if t.refs.len() < t.limit && t.used < FILE_SLOTS && t.importable_file(r, file) {
         t.record(tid, slot, file, .None)
         return FileBorrow { fd: file }
@@ -215,31 +216,38 @@ fn FileTables.private_path(t: FileTables, r: Request, file: i32, device: u64, ma
     actual.id == expected
 }
 
-// Native O_PATH handles cannot be installed by seccomp ADDFD. On
-// the first relative lookup, retain the caller's own description only
-// for a linked directory on a private mount. The caller transfers
-// its pin on success. Later lookups still verify the live slot and use
-// the requesting thread's current filesystem credentials.
+// A path handle or a readable directory stream may arrive through
+// a native open, inheritance or a duplicate. Transfer the actual pin
+// so aliases keep their shared cursor and status flags. A directory
+// on a guest volume must never enter this cache.
+priv fn FileTables.keep_directory(mut t: FileTables, r: Request, file: i32, device: u64, flags: i32)
+    -> bool needs { Linux } {
+    if (flags & 3) != 0 || !t.exclusive.contains(r.tid.to_i32()) ||
+        !t.private_path(r, file, device, fs_type(file) ?? 0) || !r.valid() { return false }
+    if (flags & O_PATH) != 0 { t.directory_imports = t.directory_imports + 1 }
+    else { t.directory_stream_imports = t.directory_stream_imports + 1 }
+    true
+}
 fn FileTables.import_directory(mut t: FileTables, r: Request, slot: u64, file: i32)
     -> bool needs { Linux } {
     let tid = r.tid.to_i32()
     if slot > 0x7fffffff || t.refs.len() >= t.limit || t.used >= FILE_SLOTS ||
         !t.exclusive.contains(tid) || (t.private_tmpfs.is_empty() && t.overlay_ids.is_empty()) { return false }
     let flags = Linux.fcntl(file, 3, 0) ?? { return false }
-    if (flags & O_PATH) == 0 { return false }
     let st = stat_words(file) ?? { return false }
-    if st[2] == 0 || (st[3] & 0xf000) != 0x4000 ||
-        !t.private_path(r, file, st[0], fs_type(file) ?? 0) || !r.valid() { return false }
+    if st[2] == 0 || (st[3] & 0xf000) != 0x4000 || !t.keep_directory(r, file, st[0], flags) { return false }
     t.record(tid, slot.to_u32(), file, .None)
-    t.directory_imports = t.directory_imports + 1
     true
 }
 
 priv fn FileTables.importable_file(mut t: FileTables, r: Request, file: i32) -> bool needs { Linux } {
     let st = stat_words(file) ?? { return false }
     let kind = st[3] & 0xf000
-    if st[2] == 0 || (kind != 0x8000 && kind != 0xa000) { return false }
+    if st[2] == 0 || (kind != 0x8000 && kind != 0xa000 && kind != 0x4000) { return false }
     let flags = Linux.fcntl(file, 3, 0) ?? { return false }
+    if kind == 0x4000 {
+        return (flags & O_PATH) == 0 && t.keep_directory(r, file, st[0], flags)
+    }
     let magic = fs_type(file) ?? { return false }
     if (flags & O_PATH) == 0 { return kind == 0x8000 && !kernel_filesystem(magic) }
     // A path-only slot can identify the file or the symlink itself

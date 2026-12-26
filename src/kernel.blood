@@ -108,6 +108,7 @@ struct Kernel {
     memory: u64 = 0
     tasks: u64 = 1
     process_log: ProcessLog = ProcessLog {}
+    notify_parent: NotifyParent = NotifyParent {}
     schedules: Vec<ScheduleOwner> = []
     trace: bool = false
     trace_output: LogOutput = LogOutput {}
@@ -387,6 +388,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
     needs { Linux, std.sys.Fs, std.sys.Clock } {
     let buf: [u64; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     if (Linux.ioctl_words(fd, 0xc0502100, mut buf) ?? -1) != 0 { return }
+    if buf[4] == REDIRECT_INVALID { recover_redirect(tracer, mut buf) }
     let r = received_request(fd, buf)
     if k.fuse.factory >= 0 {
         k.devices.select(mut k.fuse, k.pids.nested.group(r.tid.to_i32()))
@@ -513,18 +515,15 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
             if !application_paths(k) || k.restricted.contains(r.fd) { r.direct(); return }
             application_cwd(mut k.vfs, r, tasks, mut tracer.window)
         },
-        254 | 255 => {
-            if k.restricted.contains(r.fd) || k.system_guest { r.direct(); return }
-            try { application_inotify(mut k, r, tasks)? } catch {
-                std.os.Errno { code } => r.respond(0, code.to_u32()),
-            }
+        233 | 254 | 255 => {
+            // A notification cannot atomically publish a watch and
+            // answer a blocked task. Only the register stop may do so.
+            k.vfs.watch_caller = k.vfs.watch_caller + 1
+            r.direct()
         },
-        73 | 233 => {
+        73 => {
             if !k.vfs.can_change() || k.restricted.contains(r.fd) || k.system_guest { r.direct(); return }
-            try {
-                if r.nr == 233 { application_watch(mut k.vfs, r, tasks)? }
-                else { application_lock(mut k.vfs, k.filesystems, r, tasks)? }
-            } catch {
+            try { application_lock(mut k.vfs, k.filesystems, r, tasks)? } catch {
                 std.os.Errno { code } => r.respond(0, code.to_u32()),
             }
         },
@@ -616,7 +615,10 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         },
         59 | 322 => {
             if !k.posix.notices.is_empty() { k.posix.exec_aliases(r) }
-            if fd == tasks[0].notify { tracer.window.before_exec() }
+            if fd == tasks[0].notify {
+                tracer.window.before_exec()
+                k.notify_parent.before_exec(k.init_pid, k.shared_vm, r)
+            }
             if k.shared_vm && !k.io_rings.is_empty() {
                 let group = request_group(r)
                 if group <= 0 { r.respond(0, 3); return }
@@ -816,8 +818,17 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         },
         157 => {
             match r.a & 0xffffffff {
-                1 => parent_death_signal(mut k.process_log, mut tracer.identities,
-                    tracer.signals >= 0 && !k.system_guest, r, tasks),
+                1 | 2 => {
+                    let query = (r.a & 0xffffffff) == 2
+                    if !k.system_guest && !k.docker && !tracer.backend.traced() &&
+                        (query || r.tid.to_i32() == k.init_pid) {
+                        k.notify_parent.control(k.init_pid, k.shared_vm, r, tasks, mut tracer.window)
+                    } else if query { r.direct() }
+                    else {
+                        parent_death_signal(mut k.process_log, mut tracer.identities,
+                            tracer.signals >= 0 && !k.system_guest, r, tasks)
+                    }
+                }
                 7 | 8 | 23 | 27 => credential_control(mut tracer, k, r),
                 36 => {
                     if observe_control(mut k.process_log, r, tasks, request_group(r)) {
@@ -851,7 +862,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
             let sigset = buf[9]
             let scope = k.pids.nested.group(r.tid.to_i32())
             let group = if k.pids.views.get_view(scope) is .Some(view) { view.group.clone() } else { k.group.clone() }
-            try { aio_call(mut k.aio, k.filesystems, scope, group, k.completions, r, sigset)? } catch {
+            try { aio_call(mut k.aio, k.filesystems, scope, group, k.completions, r, sigset, tracer.identities.actions)? } catch {
                 std.os.Errno { code } => r.respond(0, code.to_u32()),
             }
         },
@@ -902,7 +913,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
             let access = tasks[0].inline_access(r)
             try {
                 io_ring_call(mut k.io_rings, mut tracer.indices, mut k.attrs, k.filesystems, k.group, k.completions,
-                    k.offsets, r, arg_size, access, mut k.shutdowns)?
+                    k.offsets, r, arg_size, access, mut k.shutdowns, tracer.identities.actions)?
             } catch {
                 std.os.Errno { code } => r.respond(0, code.to_u32()),
             }

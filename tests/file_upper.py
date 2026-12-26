@@ -8,6 +8,18 @@ import sys
 
 image = os.open("/lower", os.O_RDONLY)
 assert os.pread(image, 8, 0) == b"original"
+duplicate = os.dup(image)
+for n in range(8):
+    assert os.lseek(image, 0, 0) == 0
+    a, b = bytearray(2), bytearray(6)
+    assert os.preadv(duplicate, [a, b], 0) == 8 and a + b == b"original"
+    assert os.lseek(image, 0, 1) == 0
+    assert os.read(image, 2) == b"or"
+    assert os.readv(duplicate, [b]) == 6 and b == b"iginal"
+    assert os.lseek(image, 0, 1) == 8
+    assert os.pread(duplicate, 8, 8) == b""
+assert os.lseek(duplicate, 0, 0) == 0
+os.close(duplicate)
 for path in ("/lower", "/created", *sys.argv[1:]):
     fd = os.open(path, os.O_RDWR | os.O_CREAT | (os.O_TRUNC if path in sys.argv[1:] else 0), 0o600)
     alias = os.dup(fd)
@@ -36,13 +48,14 @@ for path in ("/lower", "/created", *sys.argv[1:]):
         assert exc.errno == errno.EBADF
     else:
         raise AssertionError("read-only handle accepted write")
-    os.close(second)
     if path not in sys.argv[1:]:
         os.rename(path, path + ".moved")
         with open(path, "wb") as replacement:
             replacement.write(b"other")
         os.unlink(path + ".moved")
         assert os.fstat(fd).st_nlink == 0
+        assert os.pread(second, 3, 8191) == b"xy"
+    os.close(second)
     os.close(fd)
     fcntl.fcntl(alias, fcntl.F_SETFL, os.O_APPEND)
     assert os.pwrite(alias, b"end", 0) == 3

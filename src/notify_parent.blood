@@ -1,0 +1,120 @@
+namespace bvisor
+
+// The untraced application leader can set a guest-only value without
+// replacing the supervisor-death signal. A worker that execs becomes
+// the leader and takes its numeric PID and pidfd. Never use them alone
+// to carry the old leader's override across an exec.
+@derive(Copy)
+struct NotifyParent {
+    signal: Option<u32> = .None
+    maps: i32 = -1
+}
+
+fn FilterConfig.notify_parent(config: FilterConfig) -> bool {
+    !config.backend.traced() && !config.docker && !config.system_guest
+}
+
+fn notify_parent_image(task: TaskImage) -> bool {
+    for worker in task.workers { if worker.init_parent_signal.is_some() { return false } }
+    true
+}
+
+priv fn sole_notify_leader(pid: i32) -> bool needs { Linux } {
+    (descriptor_info(proc_numeric("/proc/$pid/status"), "Threads:") ?? "") == "1"
+}
+
+fn NotifyParent.release(mut state: NotifyParent) needs { Linux } {
+    close(state.maps)
+    state.maps = -1
+}
+
+// A maps handle observes the original address space, even if a new
+// program receives exactly the same mappings. The supervisor never
+// uses this handle for guest memory access. Failed worker execs leave
+// the original address space live. A separate CLONE_VM process can
+// keep it alive after replacement, so trust no override in that case.
+fn NotifyParent.project(mut state: NotifyParent, pid: i32, shared: bool) -> Option<u32> needs { Linux } {
+    if state.maps < 0 { return state.signal }
+    if shared || !live_space(state.maps) {
+        state.release()
+        state.signal = .None
+    } else if sole_notify_leader(pid) { state.release() }
+    state.signal
+}
+
+// Called only for exec attempts on the initial listener. The worker
+// might still be live at a subsequent leader request. Keep the witness
+// until it can no longer replace the leader. A leader exec, including
+// an unsuccessful attempt, never clears an unambiguous override.
+fn NotifyParent.before_exec(mut state: NotifyParent, pid: i32, shared: bool, r: Request) needs { Linux } {
+    if state.signal.is_none() || !r.valid() { return }
+    let group = request_group(r)
+    if group > 0 && group != pid { return }
+    if !r.valid() { return }
+    if state.project(pid, shared).is_none() || r.tid.to_i32() == pid || state.maps >= 0 { return }
+    if !shared { state.maps = open("/proc/$pid/maps", CLOEXEC, 0) ?? -1 }
+    if state.maps < 0 { state.signal = .None }
+}
+
+// Match the original task, not a nested namespace's PID 1, a direct
+// exec job or a worker sharing this listener. The caller still owns
+// the runner pidfd. Successful reply is the setter's commit point.
+fn NotifyParent.control(mut state: NotifyParent, pid: i32, shared: bool, r: Request,
+    tasks: Vec<Task>, mut window: InitMemory) needs { Linux } {
+    let query = (r.a & 0xffffffff) == 2
+    if query && state.signal.is_none() { r.direct(); return }
+    if !query && r.b > 64 { r.respond(0, 22); return }
+    if tasks.is_empty() || tasks[0].pid != pid || !tasks[0].inline_access(r).use_vm {
+        if query { r.direct() } else { r.respond(0, 1) }
+        return
+    }
+    if !r.valid() { return }
+    let pin = tasks[0].pidfd
+    if request_group(r) != pid || (host_pidfd(pin) ?? 0) != pid || readable(pin, 0) {
+        r.respond(0, 1)
+        return
+    }
+    if !r.valid() { return }
+    if query {
+        let value = state.project(pid, shared) ?? { r.direct(); return }
+        let result = std.bytes.Bytes.new()
+        result.push_u32_le(value)
+        r.respond(0, window.output(tasks, r, r.b, result))
+        return
+    }
+    // A worker exec might already have passed the listener before
+    // this SET. Arm the same identity check for that case.
+    let maps = -1i32
+    if !sole_notify_leader(pid) {
+        if shared { r.respond(0, 1); return }
+        maps = open("/proc/$pid/maps", CLOEXEC, 0) ?? -1
+        if maps < 0 { r.respond(0, 1); return }
+    }
+    if !r.complete(0, 0) { close(maps); return }
+    state.release()
+    state.maps = maps
+    state.signal = .Some(r.b.to_u32())
+}
+
+test "only an ordinary notify profile intercepts initial parent signal reads" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for config in [FilterConfig { backend: .Notify }, FilterConfig { backend: .Notify, docker: true },
+        FilterConfig { backend: .Notify, system_guest: true }] {
+        let policy = workload_filter(config)
+        data.put_u32_le(0, 157)
+        data.put_u32_le(16, 1)
+        assert evaluate(policy, data)? == NOTIFY
+        data.put_u32_le(16, 2)
+        assert evaluate(policy, data)? == (if config.notify_parent() { NOTIFY } else { ALLOW })
+        if config.notify_parent() {
+            for nr in [58u32, 59, 322] {
+                data.put_u32_le(0, nr)
+                assert evaluate(policy, data)? == NOTIFY
+            }
+            data.put_u32_le(0, 56)
+            data.put_u32_le(16, 0x111)
+            assert evaluate(policy, data)? == NOTIFY
+        }
+    }
+}

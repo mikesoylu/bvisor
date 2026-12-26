@@ -1,0 +1,153 @@
+namespace bvisor
+
+// A replacement syscall is valid only when the OCI profile permits
+// both complete interfaces without predicates. Preserve logging and
+// the exact original registers for every other profile.
+fn unfiltered_interface(profile: Profile, name: str) -> bool {
+    let allowed = profile.defaultAction == "SCMP_ACT_ALLOW"
+    for sc in profile.syscalls {
+        if !sc.names.contains(name) { continue }
+        if !sc.args.is_empty() || sc.action != "SCMP_ACT_ALLOW" { return false }
+        allowed = true
+    }
+    allowed
+}
+
+fn unix_call_profile(profile: Option<Profile>) -> bool {
+    let .Some(p) = profile else { return true }
+    unfiltered_interface(p, "sendmsg") && unfiltered_interface(p, "sendto")
+}
+
+fn FilterConfig.caller_messages(config: FilterConfig) -> bool {
+    config.unix_caller && config.file_tables() && !config.udp_compat && !config.iouring &&
+        !config.netlink_route && !config.netlink_diag && !config.netlink_uevent
+}
+
+// The checked fields are copied to registers. Never resume a native
+// sendmsg: the message header and iovec may live in shared memory.
+priv fn unix_iovec(data: [u8]) -> Option<u64> {
+    if data.len() != 56 || std.bytes.load_u64_le(data, 24) != 1 ||
+        std.bytes.load_u64_le(data, 0) != 0 || std.bytes.load_u32_le(data, 8) != 0 ||
+        std.bytes.load_u64_le(data, 32) != 0 || std.bytes.load_u64_le(data, 40) != 0 { return .None }
+    let address = std.bytes.load_u64_le(data, 16)
+    if address == 0 || address > 0x8000000000000000 - 16 { return .None }
+    .Some(address)
+}
+
+priv fn caller_unix_part(k: Kernel, ids: TaskCredentials, r: Request)
+    -> AioSlice needs { Linux } fails { std.os.Errno } {
+    let tid = r.tid.to_i32()
+    // The notification identifies the originating listener even
+    // for descendants of an independently launched exec. Keep it
+    // whenever a session is recording that information.
+    if !k.sessions.is_empty() && k.init_pid != tid { fail std.os.Errno { code: 95 } }
+    if !k.vfs.tables.exclusive.contains(tid) || r.a > 0x7fffffff || virtual_slot(r.a.to_u32()) ||
+        (r.c & 0x4040) != r.c { fail std.os.Errno { code: 95 } }
+    let header = change_input(r, r.b, 56)?
+    let position = unix_iovec(header) ?? { fail std.os.Errno { code: 95 } }
+    let raw = change_input(r, position, 16)?
+    let part = AioSlice { address: std.bytes.load_u64_le(raw, 0), size: std.bytes.load_u64_le(raw, 8) }
+    if part.size > UNIX_SNAPSHOT || part.address > 0x8000000000000000 - part.size {
+        fail std.os.Errno { code: 95 }
+    }
+    if k.docker {
+        let caller = ids.ids.lookup(tid) ?? { primary_ids(proc_numeric("/proc/$tid/status"))? }
+        if !uniform_sender(caller) || part.size > UNIX_PACKET - 5 { fail std.os.Errno { code: 95 } }
+    }
+    let task = Linux.pidfd(434, tid.to_i64(), 128)?
+    defer close(task.to_i32())
+    let file = Linux.get_task_fd(438, task, r.a.to_i64(), 0)?.to_i32()
+    defer close(file)
+    if socket_scalar(file, 39)? != 1 || socket_scalar(file, 38)? != 0 ||
+        !private_socket_namespace(file)? { fail std.os.Errno { code: 95 } }
+    let kind = socket_scalar(file, 3)?
+    if kind != 1 && kind != 2 && kind != 5 { fail std.os.Errno { code: 95 } }
+    let cookie = route_cookie(file)?
+    if cookie == 0 || cookie == k.fuse.cookie || cookie == k.fuse.detached ||
+        fuse_file_index(k.fuse, cookie).is_some() || k.routes.udp.index(cookie).is_some() ||
+        k.routes.udp.tcp.by_cookie.contains(cookie) { fail std.os.Errno { code: 95 } }
+    for item in k.routes.sockets { if item.cookie == cookie { fail std.os.Errno { code: 95 } } }
+    // A stopped thread with a private table cannot replace its own
+    // slot before this call. Confirm both the pin and its lifetime.
+    if !same_stopped_file(tid, r.a.to_u32(), file) || readable(task.to_i32(), 0) {
+        fail std.os.Errno { code: 95 }
+    }
+    part
+}
+
+fn stopped_unix_send(mut tracer: CloneTracer, mut k: Kernel, tid: i32,
+    move original: std.bytes.Bytes) needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let r = docker_change_request(tid, original)
+    let regs = original.clone()
+    let part: Option<AioSlice> = try caller_unix_part(k, tracer.credentials, r)
+    if part is .Some(item) {
+        observe_call(mut k, r, false)
+        regs.put_u64_le(120, 44)
+        regs.put_u64_le(104, item.address)
+        regs.put_u64_le(96, item.size)
+        regs.put_u64_le(56, r.c)
+        regs.put_u64_le(72, 0)
+        regs.put_u64_le(64, 0)
+    } else {
+        redirect_to_listener(mut regs)
+    }
+    tracer.calls.insert(tid, PendingTranslation { original, tid_output: 0, redirected: part.is_none() })
+    platform_set(tid, mut regs)?
+    let _ = Linux.trace(101, 24, tid.to_i64(), 0, 0)?
+}
+
+test "connected Unix send translation refuses every name and control pointer" {
+    let header = std.bytes.Bytes.zeroed(56)
+    header.put_u64_le(16, 0x1000)
+    header.put_u64_le(24, 1)
+    assert unix_iovec(header) == .Some(0x1000u64)
+    for i in [0u64, 8, 32, 40] {
+        header.put_u64_le(i, 1)
+        assert unix_iovec(header).is_none()
+        header.put_u64_le(i, 0)
+    }
+    header.put_u64_le(24, 2)
+    assert unix_iovec(header).is_none()
+}
+
+test "OCI send translations require both unrestricted interfaces" {
+    assert unix_call_profile(.None)
+    for name in ["sendmsg", "sendto"] {
+        let p = Profile { defaultAction: "SCMP_ACT_ALLOW", syscalls: [
+            Syscall { names: [name.clone()], action: "SCMP_ACT_ERRNO", errnoRet: 13 }] }
+        assert !unix_call_profile(.Some(p.clone()))
+        p.syscalls[0].action = "SCMP_ACT_ALLOW"
+        assert unix_call_profile(.Some(p.clone()))
+        p.syscalls[0].args = [Argument { index: 0, op: "SCMP_CMP_EQ", value: 3 }]
+        assert !unix_call_profile(.Some(p))
+    }
+    let p = Profile { defaultAction: "SCMP_ACT_ERRNO", syscalls: [
+        Syscall { names: ["sendto"], action: "SCMP_ACT_ALLOW" }] }
+    assert !unix_call_profile(.Some(p.clone()))
+    p.syscalls[0].names.push("sendmsg")
+    assert unix_call_profile(.Some(p))
+}
+
+test "sendmsg stops never permit raw mutable headers and redirects always notify" {
+    for config in [FilterConfig { backend: .Systrap, unix_caller: true, file_worker: true },
+        FilterConfig { backend: .Ptrace, unix_caller: true, docker: true },
+        FilterConfig { backend: .Notify, unix_caller: true, docker: true },
+        FilterConfig { backend: .Systrap, unix_caller: true, file_worker: true, udp_compat: true },
+        FilterConfig { backend: .Systrap, unix_caller: true, file_worker: true, netlink_route: true },
+        FilterConfig { backend: .Systrap, file_worker: true }] {
+        let program = workload_filter(config)
+        let data = std.bytes.Bytes.zeroed(64)
+        data.put_u32_le(4, 0xc000003e)
+        data.put_u32_le(0, 46)
+        for fd in [0u32, FUSE_FIRST, FUSE_END, 0xffffffff] {
+            data.put_u32_le(16, fd)
+            let stopped = config.caller_messages() && !virtual_slot(fd)
+            assert evaluate(program, data)? == if stopped { TRACE_SCALAR | 46 } else { NOTIFY }
+        }
+        data.put_u32_le(0, 44)
+        data.put_u64_le(16, REDIRECT_INVALID)
+        data.put_u64_le(48, REDIRECT_INVALID)
+        data.put_u64_le(56, REDIRECT_INVALID)
+        assert evaluate(program, data)? == NOTIFY
+    }
+}

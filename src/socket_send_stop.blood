@@ -1,0 +1,142 @@
+namespace bvisor
+
+// Stop scalar sends only in the existing virtual socket range.
+// A named send keeps its address parser. Optional netlink sockets,
+// system mode and guest Landlock keep their original paths.
+fn socket_send_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
+    if !config.backend.traced() || !config.virtual_udp || config.system_guest || config.landlock ||
+        config.netlink_route || config.netlink_diag || config.netlink_uevent { return }
+    let span = std.bytes.Bytes.new()
+    insn(mut span, 0x20, 0, 0, 16)
+    if config.udp_compat {
+        // The invalid descriptor used by caller-message reentry
+        // must always reach its separate notification handler.
+        insn(mut span, 0x15, 1, 0, 0xffffffff)
+    } else {
+        insn(mut span, 0x35, 0, 2, FUSE_FIRST)
+        insn(mut span, 0x35, 1, 0, FUSE_END)
+    }
+    ret(mut span, TRACE_SCALAR | 44)
+    insn(mut span, 0x20, 0, 0, 0)
+    guarded(mut b, 44, span)
+}
+
+priv fn stopped_destination(mut k: Kernel, r: Request, fd: i32, cookie: u64, protocol: u32)
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    if cookie == 0 || cookie == k.fuse.cookie || cookie == k.fuse.detached ||
+        fuse_file_index(k.fuse, cookie).is_some() { fail std.os.Errno { code: 1 } }
+    let writer = k.routes.message_writer(r, k.completions, fd, protocol)?
+    // Never resolve a Unix name in the supervisor or pass it to a
+    // worker. Linux sees the original call with the caller's identity.
+    if writer.family == 1 { return .None }
+    defer { if writer.failed { k.routes.datagrams.reset() } }
+    .Some(scalar_ip_snapshot(k.fuse, mut writer, fd, r, mut k.posix.contents)?)
+}
+
+// Unlike mutable message headers, the scalar sendto argument list is
+// held in the caller's registers. Always identify the open description
+// with a live task pin. There is no notification to cancel or retry.
+fn stopped_socket_send(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitMemory)
+    -> Option<u64> needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if !r.at_transfer_stop() || r.nr != 44 || k.system_guest ||
+        !k.routes.udp.enabled || !k.routes.sockets.is_empty() || !r.valid() {
+        fail std.os.Errno { code: 1 }
+    }
+    if !k.routes.udp.compat && !virtual_slot((r.a & 0xffffffff).to_u32()) {
+        fail std.os.Errno { code: 1 }
+    }
+    let access = output_access(tasks, r)
+    let pin = if r.transfer_pin() >= 0 { r.transfer_pin() } else { access.pidfd }
+    if pin < 0 { fail std.os.Errno { code: 11 } }
+    let fd = r.held_by(pin.to_i64())?
+    let tcp = false
+    let completion = k.completions
+    defer { if tcp { release_tcp(completion, fd) } else { close(fd) } }
+    let cookie = route_cookie(fd)?
+    if cookie == 0 { fail std.os.Errno { code: 5 } }
+    if k.routes.udp.index(cookie) is .Some(index) {
+        // The send is nonblocking and can wake an already parked
+        // reader. It never retains the stopped task's state or pin.
+        if index >= k.routes.udp.endpoints.len() || k.routes.udp.endpoints[index].cookie != cookie {
+            fail std.os.Errno { code: 5 }
+        }
+        let error = 0i32
+        let n = try { k.routes.udp.send_packets(index, r, r.flags6.to_u64(), access)? } catch {
+            std.os.Errno { code } => { error = code; 0u64 },
+        }
+        k.routes.udp.endpoints[index].quiet(fd)
+        if !k.routes.waiting.is_empty() { k.routes.wake_datagram(tasks, mut window) }
+        if error != 0 { fail std.os.Errno { code: error } }
+        return .Some(n)
+    }
+    let index = k.routes.udp.tcp.by_cookie.lookup(cookie) ?? {
+        // Ordinary Unix and Linux IP sockets have no private endpoint.
+        // SO_LINGER on a native TCP socket can delay its final close.
+        let protocol = socket_scalar(fd, 38)?
+        tcp = protocol == 6
+        if r.e != 0 { return stopped_destination(mut k, r, fd, cookie, protocol)? }
+        return .None
+    }
+    if index >= k.routes.udp.tcp.sockets.len() || k.routes.udp.tcp.sockets[index].ip.cookie != cookie {
+        fail std.os.Errno { code: 5 }
+    }
+    if !k.routes.udp.tcp.sockets[index].ip.connected {
+        if k.routes.udp.tcp.sockets[index].relay.pin >= 0 { fail std.os.Errno { code: 11 } }
+        fail std.os.Errno { code: 32 }
+    }
+    if r.e == 0 && r.c > AIO_TRANSFER { return .None }
+    let n = try { local_send(fd, r)?.0 } catch {
+        // No prefix was committed. Preserve blocking, timeout and
+        // synchronous SIGPIPE delivery in the original calling thread.
+        std.os.Errno { code: 11 } | std.os.Errno { code: 32 } if r.e == 0 => return .None,
+        _ => ?,
+    }
+    k.routes.udp.stream_sent(index, n)
+    .Some(n)
+}
+
+test "scalar sends stop only for virtual slots and preserve invalid descriptor reentry" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(0, 44)
+    data.put_u32_le(4, 0xc000003e)
+    for backend in [TrapPlatform.Systrap, .Ptrace, .Notify] {
+        for all in [false, true] {
+            for mode in 0..4 {
+                let config = FilterConfig { backend, virtual_udp: mode != 1, virtual_tcp: mode != 1,
+                    udp_compat: all, landlock: mode == 2, netlink_diag: mode == 3 }
+                let policy = workload_filter(config)
+                for slot in [0u32, 3, FUSE_FIRST - 1, FUSE_FIRST, FUSE_END - 1, FUSE_END, 0xffffffff] {
+                    data.put_u64_le(16, 0x100000000 | slot.to_u64())
+                    for name in [0u64, 8, 0x100000000, 0x100000004] {
+                        data.put_u64_le(48, name)
+                        let action = evaluate(policy, data)?
+                        let watched = all || virtual_slot(slot)
+                        let traced = watched && slot != 0xffffffff && backend.traced() && mode == 0
+                        assert (action == (TRACE_SCALAR | 44)) == traced
+                        if mode == 0 && !traced && (watched || name != 0) { assert action == NOTIFY }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "unresolved virtual sends do not fall back to an unverified marker" {
+    provide { Linux, std.sys.Clock.Fixed } {
+        let k = Kernel { hostname: "", domain: "", boot_id: "", boot: 0, uts: std.bytes.Bytes.new() }
+        k.routes.udp.enabled = true
+        let request = Request { fd: -3, id: 3u64 << 32, tid: 3, nr: 44,
+            a: FUSE_FIRST.to_u64(), b: 0, c: 0 }
+        let window = InitMemory {}
+        let missing = try { stopped_socket_send(mut k, request, [], mut window)?; false } catch {
+            std.os.Errno { code: 11 } => true,
+            _ => ?,
+        }
+        assert missing
+        request.e = 0x100000000
+        assert (try stopped_socket_send(mut k, request, [], mut window)).is_err()
+        request.e = 0
+        request.id = 0
+        assert (try stopped_socket_send(mut k, request, [], mut window)).is_err()
+    }
+}

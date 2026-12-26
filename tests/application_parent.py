@@ -148,3 +148,61 @@ if not child:
     os._exit(0)
 assert os.waitpid(child, 0) == (child, 0)
 """
+
+
+NOTIFY_INITIAL = CONTROL + r"""
+assert death() == signal.SIGKILL
+for value in (0, 64, signal.SIGUSR1):
+    choose(value)
+assert lib.prctl(1, 65, 0, 0, 0) == -1 and c.get_errno() == errno.EINVAL
+assert lib.prctl(2, 1, 0, 0, 0) == -1 and c.get_errno() == errno.EFAULT
+assert death() == signal.SIGUSR1
+seen = []
+def worker():
+    seen.append(death())
+    assert lib.prctl(1, 0, 0, 0, 0) == -1 and c.get_errno() == errno.EPERM
+    seen.append(death())
+w = threading.Thread(target=worker)
+w.start()
+w.join()
+assert seen == [0, 0] and death() == signal.SIGUSR1
+child = os.fork()
+if not child:
+    os._exit(0 if death() == 0 else 1)
+assert os.waitpid(child, 0) == (child, 0)
+"""
+
+NOTIFY_EXEC = CONTROL + r"""
+def fail_exec():
+    try:
+        os.execl("/missing-exec", "missing-exec")
+    except FileNotFoundError:
+        return
+    raise AssertionError("unexpected exec")
+def replace(expected):
+    os.execl(sys.executable, sys.executable, "-ISB", "-c", sys.argv[1], str(int(expected)))
+choose(signal.SIGUSR1)
+fail_exec()
+assert death() == signal.SIGUSR1
+w = threading.Thread(target=fail_exec)
+w.start()
+w.join()
+assert death() == signal.SIGUSR1
+if sys.argv[2] == "leader":
+    replace(signal.SIGUSR1)
+else:
+    # A worker has no parent signal and inherits the numeric PID
+    # during successful exec. The prior leader's override must vanish.
+    w = threading.Thread(target=replace, args=(0,))
+    w.start()
+    w.join()
+    raise AssertionError("worker exec failed")
+"""
+
+NOTIFY_CHECKPOINT = CONTROL + r"""
+choose(signal.SIGUSR1)
+barrier()
+assert death() == signal.SIGUSR1
+choose(0)
+os.write(1, b"restored notify parent\n")
+"""

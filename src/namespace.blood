@@ -394,14 +394,15 @@ priv fn mount_for_platform(root: str, bundle: str, m: Mount, p: Platform, termin
 }
 
 fn filesystem(root: str, o: Options, c: Config, mut mounts: Map<str, PinnedMount>, mut attrs: GuestAttrs)
-    needs { Linux, std.sys.Fs } fails { std.os.Errno, Error } {
+    -> bool needs { Linux, std.sys.Fs } fails { std.os.Errno, Error } {
     let bundle = o.bundle
     let dir = std.path.parent(root) ?? { fail Error { message: "missing state directory" } }
     let empty = o.command == "sandboxexec" || (o.command == "bwrap" && o.wrap.root.is_empty())
     let input = if o.directfs || empty || c.root.path == "/" { c.root.path.clone() } else { "$dir/published/r" }
     let src = open(input, O_PATH | DIRECTORY, 0)?
     defer close(src)
-    ensure(!kernel_filesystem(fs_type(src)?), "kernel filesystem cannot be used as a root")?
+    let source_type = fs_type(src)?
+    ensure(!kernel_filesystem(source_type), "kernel filesystem cannot be used as a root")?
     let host = open("/", O_PATH | DIRECTORY, 0)?
     defer close(host)
     let a = stat_words(src)?
@@ -451,6 +452,10 @@ fn filesystem(root: str, o: Options, c: Config, mut mounts: Map<str, PinnedMount
             restrict_mount(root, NOSUID | NODEV | (if stage { 0 } else { 1 }))?
         }
     }
+    // This is the exact lowerdir pin passed to overlay(). A read-only
+    // description can keep the lower file even after another open copies
+    // it up. Both layers must be memory backed to service such a read.
+    o.overlay && !empty && !projected && source_type == 0x01021994
 }
 
 // Stage up to the next procfs. Only the namespace init can mount it.
@@ -552,6 +557,43 @@ fn enter_root(root: str, c: Config, worker: bool) needs { Linux } fails { std.os
     }
 }
 
+// Some kernels refuse a mountpoint below a process's net directory
+// even when the target is pinned. Only a canonical process alias on
+// this proc mount can use the empty parent cover. Leave other mount
+// errors fatal. Blood supplies the supported unmasked records.
+priv fn mask_net_parent(path: str) -> Option<str> {
+    if path != std.path.normalize(path) { return .None }
+    for parent in ["/proc/1/net", "/proc/self/net", "/proc/thread-self/net"] {
+        if path.starts_with("$parent/") { return .Some(parent.clone()) }
+    }
+    .None
+}
+
+priv fn cover_proc_net(base: i32, target: i32, path: str) needs { Linux } fails { std.os.Errno } {
+    let parent = mask_net_parent(path) ?? { fail std.os.Errno { code: 2 } }
+    if fs_type(target)? != 0x9fa0 { fail std.os.Errno { code: 2 } }
+    let pin = provide { std.mem.Arena } {
+        Linux.open_in(437, base.to_i64(), cstr(parent)?, [0x290000, 0, 0x12], 24)?.to_i32()
+    }
+    defer close(pin)
+    let child = mount_key(target) ?? { fail std.os.Errno { code: 2 } }
+    let directory = mount_key(pin) ?? { fail std.os.Errno { code: 2 } }
+    if child.id != directory.id || fs_type(pin)? != 0x9fa0 { fail std.os.Errno { code: 2 } }
+    mount("tmpfs", "/proc/self/fd/$pin", "tmpfs", 15, "mode=0555,size=4096")?
+}
+
+test "a proc net cover requires a canonical child of a launch alias" {
+    for name in ["/proc/1/net", "/proc/self/net", "/proc/thread-self/net"] {
+        assert mask_net_parent("$name/netlink") == .Some(name.clone())
+        assert mask_net_parent("$name/dev_snmp6/lo") == .Some(name.clone())
+        assert mask_net_parent(name).is_none()
+        assert mask_net_parent("$name/../status").is_none()
+    }
+    for path in ["/proc/2/net/dev", "/proc/self/network/dev", "/proc/self/fd/3", "/else/proc/1/net/udp"] {
+        assert mask_net_parent(path).is_none()
+    }
+}
+
 // Apply path restrictions after procfs is mounted and before any workload
 // starts. Missing paths need no mask. Reject unresolved magic links.
 fn protect(root: str, path: str, hide: bool, access: u32) needs { Linux } fails { std.os.Errno } {
@@ -567,12 +609,15 @@ fn protect(root: str, path: str, hide: bool, access: u32) needs { Linux } fails 
         defer close(fd)
         let dst = "/proc/self/fd/$fd"
         if hide {
-            if is_dir(fd)? {
-                mount("tmpfs", dst, "tmpfs", 15, "mode=000")?
-            } else {
-                mount("/dev/null", dst, "", BIND, "")?
-                if (access & 1) == 0 { restrict_target(root, path, NODEV, false)? }
+            let directory = is_dir(fd)?
+            try {
+                if directory { mount("tmpfs", dst, "tmpfs", 15, "mode=000")? }
+                else { mount("/dev/null", dst, "", BIND, "")? }
+            } catch {
+                std.os.Errno { code: 2 } => { cover_proc_net(base, fd, path)?; return },
+                _ => ?,
             }
+            if !directory && (access & 1) == 0 { restrict_target(root, path, NODEV, false)? }
         } else {
             mount(dst, dst, "", BIND | 0x4000, "")?
             restrict_target(root, path, 1, true)?

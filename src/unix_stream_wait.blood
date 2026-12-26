@@ -2,18 +2,22 @@ namespace bvisor
 
 // Only connected stream and sequenced-packet writes can wait. A
 // datagram alias can reconnect while the first call is asleep.
+priv fn captured_unix(packet: [u8]) -> bool {
+    if packet.len() < 5 || packet.len() > UNIX_SNAPSHOT + 5 { return false }
+    if packet.len() <= MESSAGE_PAYLOAD + 5 { return packet[0] == 77 }
+    packet[0] == LARGE_UNIX_MESSAGE
+}
+
 fn unix_stream_packet(packet: [u8]) -> bool {
-    packet.len() >= 5 && packet.len() <= MESSAGE_PAYLOAD + 5 &&
-        std.bytes.load_u32_le(packet, 1) == 0 &&
-        (packet[0] == 77 || unix_message_header(packet))
+    unix_message_header(packet) || (captured_unix(packet) && std.bytes.load_u32_le(packet, 1) == 0)
 }
 
 // The generic completion worker accepts only a single, complete
 // SCM_RIGHTS record. The Docker payload worker never receives grants.
 fn unix_wait_packet(packet: [u8], grants: u64) -> bool {
     if grants == 0 { return unix_stream_packet(packet) }
-    grants <= MESSAGE_GRANTS && packet.len() >= 5 && packet.len() <= MESSAGE_PAYLOAD + 5 &&
-        packet[0] == 77 && packet[1] == 0 && packet[2] == 1 && packet[3] == 0 &&
+    grants <= MESSAGE_GRANTS && captured_unix(packet) &&
+        packet[1] == 0 && packet[2] == 1 && packet[3] == 0 &&
         packet[4].to_u64() == grants
 }
 
@@ -23,6 +27,19 @@ priv fn grant_room(d: RouteDomain, count: u64) -> bool {
     held <= MESSAGE_GRANTS
 }
 
+// Preserve the previous aggregate byte limit, even if every remaining
+// slot later holds the largest TCP request. Count only excess over the
+// per-slot reservation so completion and cancellation need no accounting.
+priv fn unix_write_room(d: RouteDomain, size: u64) -> bool {
+    let reserved = 65540u64
+    if size <= reserved { return true }
+    let bytes = size - reserved
+    for w in d.waiting {
+        if w.sending is .Some(data) && data.len() > reserved { bytes = bytes + data.len() - reserved }
+    }
+    bytes <= STREAM_WRITERS * (MESSAGE_PAYLOAD + 5 - reserved)
+}
+
 fn park_unix_write(mut d: RouteDomain, r: Request, fd: i32, cookie: u64, move packet: std.bytes.Bytes,
     mut grants: Vec<i32>)
     needs { Linux, std.sys.Clock } fails { std.os.Errno } {
@@ -30,7 +47,8 @@ fn park_unix_write(mut d: RouteDomain, r: Request, fd: i32, cookie: u64, move pa
         fail std.os.Errno { code: 22 }
     }
     let kind = socket_scalar(fd, 3)?
-    if d.waiting.len() >= STREAM_WRITERS || (Linux.fcntl(fd, 3, 0)? & 0x800) != 0 ||
+    if d.waiting.len() >= STREAM_WRITERS || !unix_write_room(d, packet.len()) ||
+        (Linux.fcntl(fd, 3, 0)? & 0x800) != 0 ||
         (kind != 1 && kind != 5) || (kind == 1 && packet.len() == 5) ||
         socket_scalar(fd, 39)? != 1 || socket_scalar(fd, 38)? != 0 {
         fail std.os.Errno { code: 11 }
@@ -131,6 +149,42 @@ test "Unix stream waits keep only connected payloads without rights" {
     assert unix_stream_packet(data)
     data.resize(MESSAGE_PAYLOAD + 6, 0)
     assert !unix_stream_packet(data)
+    data.set(0, LARGE_UNIX_MESSAGE)
+    assert unix_stream_packet(data)
+    data.resize(UNIX_SNAPSHOT + 5, 0)
+    assert unix_stream_packet(data)
+    data.set(2, 1)
+    data.set(4, 1)
+    assert !unix_stream_packet(data) && unix_wait_packet(data, 1)
+    for i in [1u64, 3] {
+        data.set(i, 1)
+        assert !unix_wait_packet(data, 1)
+        data.set(i, 0)
+    }
+    data.push_byte(0)
+    assert !unix_wait_packet(data, 1)
+    data.resize(MESSAGE_PAYLOAD + 5, 0)
+    assert !unix_wait_packet(data, 1)
+}
+
+test "large Unix waits reserve space for all remaining TCP writers" {
+    let d = RouteDomain {}
+    let r = Request { fd: 1, tid: 2, id: 3, nr: 46, a: 4, b: 5, c: 0 }
+    let size = UNIX_SNAPSHOT + 5
+    let bytes = STREAM_WRITERS * (MESSAGE_PAYLOAD + 5 - 65540)
+    let slots = bytes / (size - 65540)
+    assert slots > 0 && slots < STREAM_WRITERS
+    for _ in 0..slots {
+        assert unix_write_room(d, size)
+        d.waiting.push(RouteWait { request: r, io: RouteIO { flags: 0 }, batch: RouteBatch {},
+            cookie: 1, reader: -1, deadline: 0, unix_kind: 1, sending: .Some(std.bytes.Bytes.zeroed(size)) })
+    }
+    assert !unix_write_room(d, size)
+    let left = 65540 + bytes % (size - 65540)
+    assert unix_write_room(d, left)
+    assert !unix_write_room(d, left + 1)
+    let _ = d.waiting.pop()?
+    assert unix_write_room(d, size)
 }
 
 test "parked Unix rights require the completion worker and the exact original count" {

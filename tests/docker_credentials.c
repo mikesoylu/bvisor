@@ -1004,9 +1004,16 @@ static void test_timers(void) {
     CHECK(old.it_value.tv_sec > 0 && old.it_value.tv_sec <= 60 && old.it_interval.tv_nsec == 51);
     CHECK(syscall(SYS_timer_settime, timer, 0, &(struct itimerspec){0}, NULL) == 0);
     CHECK(syscall(SYS_timer_gettime, timer, &old) == 0);
-    CHECK(old.it_value.tv_sec > 0 && old.it_value.tv_sec <= 60 && old.it_interval.tv_nsec == 0);
+    // Linux backports differ on whether the sampled expiry survives
+    // a disarm. Both queries must agree and the interval must be zero.
+    int retained = old.it_value.tv_sec > 0;
+    CHECK(old.it_interval.tv_sec == 0 && old.it_interval.tv_nsec == 0);
+    CHECK(retained ? old.it_value.tv_sec <= 60 :
+          (old.it_value.tv_sec == 0 && old.it_value.tv_nsec == 0));
     CHECK(syscall(SYS_timer_settime, timer, 0, &value, &old) == 0);
-    CHECK(old.it_value.tv_sec > 0 && old.it_value.tv_sec <= 60 && old.it_interval.tv_nsec == 0);
+    CHECK(old.it_interval.tv_sec == 0 && old.it_interval.tv_nsec == 0);
+    CHECK(retained ? (old.it_value.tv_sec > 0 && old.it_value.tv_sec <= 60) :
+          (old.it_value.tv_sec == 0 && old.it_value.tv_nsec == 0));
     CHECK(syscall(SYS_timer_getoverrun, timer) == 0);
     CHECK(syscall(SYS_timer_delete, timer) == 0);
     CHECK(syscall(SYS_timer_gettime, timer, &old) == -1 && errno == EINVAL);
@@ -1266,12 +1273,26 @@ static void check_unix_sender(int fd, pid_t expected) {
     CHECK(credentials.pid == expected);
 }
 
+static void test_unix_caller(pid_t expected) {
+    int kinds[] = {SOCK_DGRAM, SOCK_STREAM, SOCK_SEQPACKET};
+    for (unsigned i = 0; i < sizeof(kinds)/sizeof(kinds[0]); ++i) {
+        int pair[2], on = 1;
+        CHECK(socketpair(AF_UNIX, kinds[i] | SOCK_CLOEXEC, 0, pair) == 0);
+        CHECK(setsockopt(pair[1], SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) == 0);
+        struct iovec part = { .iov_base = "theirs", .iov_len = 6 };
+        struct msghdr msg = { .msg_iov = &part, .msg_iovlen = 1 };
+        CHECK(sendmsg(pair[0], &msg, MSG_NOSIGNAL) == 6);
+        check_unix_sender(pair[1], expected);
+        CHECK(close(pair[0]) == 0 && close(pair[1]) == 0);
+    }
+}
+
 static void test_completion_sender(void) {
     int pair[2], on = 1;
     CHECK(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair) == 0);
     CHECK(setsockopt(pair[1], SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) == 0);
-    struct iovec part = { .iov_base = "theirs", .iov_len = 6 };
-    struct msghdr msg = { .msg_iov = &part, .msg_iovlen = 1 };
+    struct iovec parts[] = { { "the", 3 }, { "irs", 3 } };
+    struct msghdr msg = { .msg_iov = parts, .msg_iovlen = 2 };
     for (int i = 0; i < 2; ++i) {
         CHECK(sendmsg(pair[0], &msg, 0) == 6);
         check_unix_sender(pair[1], 0);
@@ -1400,13 +1421,16 @@ static void test_unix_transitions(void) {
         int pair[2], on = 1;
         CHECK(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair) == 0);
         CHECK(setsockopt(pair[1], SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) == 0);
-        struct iovec part = { .iov_base = "theirs", .iov_len = 6 };
-        struct msghdr msg = { .msg_iov = &part, .msg_iovlen = 1 };
+        struct iovec parts[] = { { "the", 3 }, { "irs", 3 } };
+        struct msghdr msg = { .msg_iov = parts, .msg_iovlen = 2 };
         CHECK(setresgid(456, 456, 456) == 0);
         CHECK(sendmsg(pair[0], &msg, 0) == 6);
         check_unix_sender(pair[1], 0);
         CHECK(setegid(457) == 0);
         CHECK(sendmsg(pair[0], &msg, 0) == -1 && errno == EPERM);
+        msg.msg_iovlen = 1;
+        CHECK(sendmsg(pair[0], &msg, 0) == -1 && errno == EPERM);
+        msg.msg_iovlen = 2;
         CHECK(setegid(456) == 0);
         gid_t groups[2048];
         for (unsigned i = 0; i < 2048; ++i) groups[i] = 1000 + i;
@@ -1528,7 +1552,8 @@ static void test_fixed_groups(int count) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 2 && strcmp(argv[1], "unix-credentials") == 0) {
+    if (argc == 2 && (!strcmp(argv[1], "unix-credentials") || !strcmp(argv[1], "unix-credentials-notify"))) {
+        test_unix_caller(!strcmp(argv[1], "unix-credentials") ? getpid() : 0);
         test_unix_payload();
         puts("Docker mapped Unix sender checks passed");
         return 0;
@@ -1538,6 +1563,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "pointer-changes") == 0) {
+        test_unix_caller(0);
         // The notification-only backend cannot prove a bit's lifetime.
         CHECK(prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) == -1 && errno == EPERM);
         CHECK(prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) == 0);
@@ -1609,6 +1635,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 2) {
         identity(123, 123, 456, 456);
+        test_unix_caller(getpid());
         test_unix_payload();
         CHECK(prctl(PR_SET_PDEATHSIG, SIGUSR1, 0, 0, 0) == 0);
         check_death_signal(SIGUSR1);
@@ -1632,6 +1659,7 @@ int main(int argc, char **argv) {
     identity(0, 0, 0, 0);
     CHECK(prctl(PR_GET_SECUREBITS, 0, 0, 0, 0) == 2);
     unchanged_credentials(0, 0);
+    test_unix_caller(getpid());
     test_unix_transitions();
     test_virtual_files();
     test_timers();

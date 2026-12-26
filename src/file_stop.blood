@@ -32,7 +32,7 @@ fn Request.live_transfer(r: Request) -> bool needs { Linux } {
 // The sole tracer cannot reap or resume this thread during that call.
 fn transfer_call(nr: u32) -> bool {
     match nr {
-        0 | 1 | 8 | 18 | 19 | 20 | 40 | 275 | 276 | 296 | 326 | 327 | 328 => true,
+        0 | 1 | 8 | 18 | 19 | 20 | 40 | 44 | 78 | 217 | 233 | 254 | 255 | 275 | 276 | 296 | 326 | 327 | 328 => true,
         _ => false,
     }
 }
@@ -41,16 +41,22 @@ fn transfer_call(nr: u32) -> bool {
 // precedes the file filter and intercepts either operand when needed.
 // tee and copy_file_range cannot operate on network endpoints.
 priv fn transfer_slot(nr: u32, slot: u64) -> bool {
-    nr == 40 || nr == 275 || nr == 276 || nr == 326 || !virtual_slot((slot & 0xffffffff).to_u32())
+    nr == 233 || nr == 254 || nr == 255 || nr == 40 || nr == 44 || nr == 275 || nr == 276 || nr == 326 || !virtual_slot((slot & 0xffffffff).to_u32())
 }
 
 priv fn stopped_transfer(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Task>, r: Request)
-    -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    -> Option<u64> needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if r.nr == 44 { return stopped_socket_send(mut kernel, r, tasks, mut tracer.window)? }
     // A descendant may have a different filesystem policy. Never
     // assume it belongs to the main listener based on its numeric ID.
     let listener = r.file_listener()
     if !kernel.vfs.can_change() || (listener < 0 && !kernel.restricted.is_empty()) ||
         kernel.restricted.contains(listener) { return .None }
+    if r.nr == 233 { return stopped_watch(mut kernel.vfs, r, tasks)? }
+    if r.nr == 254 || r.nr == 255 { return stopped_inotify(mut kernel, r, tasks)? }
+    if r.nr == 78 || r.nr == 217 {
+        return stopped_directory(mut kernel, tasks, r, tracer.spaces, mut tracer.window)?
+    }
     if r.nr == 8 { return stopped_seek(mut kernel, tasks, r, mut tracer.window)? }
     if r.nr == 275 || r.nr == 276 {
         return pipe_copy(mut kernel, tasks, r, mut tracer.window)?
@@ -65,6 +71,54 @@ priv fn stopped_transfer(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
         if queue_transfer(kernel.posix, r, tasks)? is .Some(count) { return .Some(count) }
     }
     private_transfer(mut kernel, r, tasks, tracer.spaces, mut tracer.window)?
+}
+
+// Seccomp listeners are inherited at clone. A creator record survives
+// reparenting and carries a unique serial, even when TIDs are reused.
+// Follow only an unbroken chain to an unreaped launch leader. Missing
+// records and deep process trees retain the unbound transfer path.
+priv fn TaskIdentities.transfer_listener(table: TaskIdentities, tasks: Vec<Task>, tid: i32) -> i32 {
+    let child = table.births.lookup(tid) ?? { return -1 }
+    for _ in 0..8 {
+        if child.creator == 0 || child.creator_tid <= 1 { return -1 }
+        let parent = table.births.lookup(child.creator_tid) ?? { return -1 }
+        if parent.serial != child.creator { return -1 }
+        if parent.serial == parent.group {
+            for task in tasks {
+                if task.pid == child.creator_tid && task.runner == task.pid && task.pidfd >= 0 {
+                    return task.notify
+                }
+            }
+        }
+        child = parent
+    }
+    -1
+}
+
+test "file stops inherit only the listener of an unbroken launch generation" {
+    let table = TaskIdentities {}
+    let init = Task { pid: 11, runner: 11, pidfd: 3, notify: 5, gate: -1 }
+    let job = Task { pid: 21, runner: 21, pidfd: 4, notify: 6, gate: -1 }
+    let tasks: Vec<Task> = [init, job]
+    table.new_group(11, TaskGroup {})
+    table.new_group(21, TaskGroup {})
+    table.born(21, 22, .Worker)
+    table.born(22, 23, .Process)
+    table.born(23, 24, .Process)
+    assert table.transfer_listener(tasks, 22) == 6
+    assert table.transfer_listener(tasks, 24) == 6
+    assert table.transfer_listener([init], 24) == -1
+    let origin = table.exec_origin(24, 24)
+    table.executed(24, TaskGroup {}, origin)
+    assert table.transfer_listener(tasks, 24) == 6
+    table.forget(22)
+    assert table.transfer_listener(tasks, 24) == -1
+    table.born(11, 22, .Process)
+    assert table.transfer_listener(tasks, 22) == 5
+    assert table.transfer_listener(tasks, 24) == -1
+    for pid in 30..39 { table.born(if pid == 30 { 11 } else { pid.to_i32() - 1 }, pid.to_i32(), .Process) }
+    assert table.transfer_listener(tasks, 37) == 5
+    assert table.transfer_listener(tasks, 38) == -1
 }
 
 // Never pass this request to a wait queue or a notification reply.
@@ -89,8 +143,22 @@ fn transfer_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Task>, 
     defer { if pin >= 0 { close(pin) } }
     let regs = frame
     if !direct {
-        if pin < 0 { let _ = Linux.trace(101, 7, tid.to_i64(), 0, 0)?; return }
+        if pin < 0 {
+            // Never treat an unresolved virtual socket as an ordinary
+            // byte queue. Recheck this stop and return EAGAIN without
+            // touching a guest address or descriptor.
+            if info[3] == 44 {
+                let current = platform_regs(tid)?
+                ensure(std.bytes.load_u64_le(current, 120) == 44, "unexpected socket send stop")?
+                current.put_u64_le(120, 0xffffffffffffffff)
+                current.put_u64_le(80, 0xfffffffffffffff5)
+                platform_set(tid, mut current)?
+            }
+            let _ = Linux.trace(101, 7, tid.to_i64(), 0, 0)?
+            return
+        }
         task_frame(tid, info[3], mut regs)?
+        if listener < 0 { listener = tracer.identities.transfer_listener(tasks, tid) }
     }
     ensure(listener >= -1 && listener <= 0x7ffffffd, "invalid file listener")?
     let ticket = (tid.to_u64() << 32) | (pin.to_i64() + 1).to_u64()

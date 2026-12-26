@@ -1,0 +1,168 @@
+namespace bvisor
+
+// A traced setter runs in the stopped thread under its own credentials.
+// Snapshot the input before Linux can overwrite an overlapping old-value
+// buffer. The sample is used only for checkpoint observation. Live
+// disposition queries stay native after any attempted modification.
+@derive(Copy)
+enum SignalSample {
+    Listener,
+    Fault,
+    Action(Option<SavedAction>),
+    Stack(Option<SignalStack>),
+}
+
+fn SignalSample.current(sample: SignalSample, r: Request) -> bool needs { Linux } {
+    if sample is .Listener { return r.valid() }
+    r.fd < 0 && (r.nr == 13 || r.nr == 131)
+}
+
+priv fn sample_signal(r: Request) -> SignalSample needs { Linux } {
+    let tid = r.tid.to_i32()
+    if r.nr == 131 {
+        let data = stopped_bytes(tid, r.a, 24) ?? { return .Fault }
+        let stack = parse_signal_stack(data) ?? { return .Fault }
+        return .Stack(stack)
+    }
+    let data = stopped_bytes(tid, r.b, 32) ?? { return .Fault }
+    .Action(parse_action(data, (r.a & 0xffffffff).to_u32()))
+}
+
+struct SignalInstall {
+    serial: u64
+    owner: u64
+    request: Request
+    sample: SignalSample
+}
+
+fn TaskIdentities.installing(table: TaskIdentities, tid: i32) -> u64 {
+    for item in table.installs {
+        if item.request.tid == tid.to_u32() { return item.request.nr.to_u64() }
+    }
+    0
+}
+
+fn TaskIdentities.take_install(mut table: TaskIdentities, tid: i32) -> Option<SignalInstall> {
+    for i in 0..table.installs.len() {
+        if table.installs[i].request.tid == tid.to_u32() {
+            let item = table.installs.swap_remove(i) ?? { return .None }
+            return .Some(item)
+        }
+    }
+    .None
+}
+
+// A fork racing a disposition change can copy either version. A
+// thread-local alternate stack never changes another thread's stack.
+fn TaskIdentities.inflight_action(table: TaskIdentities, parent: i32) -> bool {
+    if table.installs.is_empty() { return false }
+    let owner = table.actions.owners.lookup(parent) ?? { return true }
+    for item in table.installs {
+        if item.request.nr == 13 && (item.owner == 0 || item.owner == owner) { return true }
+    }
+    false
+}
+
+priv fn TaskIdentities.stage_install(mut table: TaskIdentities, tid: i32, r: Request, input: SignalSample) {
+    let birth = table.births.lookup(tid) ?? { return }
+    if birth.separate_launch { return }
+    let owner = table.actions.owners.lookup(tid) ?? 0
+    let sample = input
+    if r.nr == 13 {
+        // Syscall exits do not order mutations of a shared table.
+        // Neither attempt proves the final record in this case.
+        if owner == 0 { sample = .Fault }
+        for i in 0..table.installs.len() {
+            let other = table.installs[i].request
+            if other.nr == 13 && table.installs[i].owner == owner &&
+                (r.a & 0xffffffff) == (other.a & 0xffffffff) {
+                table.installs[i].sample = .Fault
+                sample = .Fault
+            }
+        }
+    }
+    table.installs.push(SignalInstall { serial: birth.serial, owner, request: r, sample })
+}
+
+fn TaskIdentities.begin_install(mut table: TaskIdentities, r: Request) needs { Linux } {
+    let tid = r.tid.to_i32()
+    if r.nr == 13 {
+        let signal = (r.a & 0xffffffff).to_u32()
+        if !user_signal(signal) { return }
+        table.actions.change(tid, signal)
+    }
+    table.stage_install(tid, r, sample_signal(r))
+}
+
+// A failed input copy changes nothing. EFAULT with an old-value
+// pointer can instead mean a failed output after the new setting
+// took effect. Retire the prior record without guessing which won.
+priv fn SignalInstall.committed(item: SignalInstall, result: u64) -> Option<SignalSample> {
+    if result == 0 { return .Some(item.sample) }
+    let r = item.request
+    let output = if r.nr == 13 { r.c } else { r.b }
+    if result == 0xfffffffffffffff2 && output != 0 { return .Some(SignalSample.Fault) }
+    .None
+}
+
+fn TaskIdentities.finish_install(mut table: TaskIdentities, mut family: ForkLog, tid: i32, result: u64) needs { Linux } {
+    let item = table.take_install(tid) ?? { return }
+    let leader = family.init
+    if leader <= 0 { return }
+    let birth = table.births.lookup(tid) ?? { return }
+    if birth.serial != item.serial { return }
+    let sample = item.committed(result) ?? { return }
+    observe_record(mut family, item.request, leader, sample)
+}
+
+test "registration results follow the updating thread and the shared disposition owner" {
+    let table = TaskIdentities {}
+    table.executed(40, fresh_group(), .None)
+    table.born(40, 41, .Worker)
+    table.actions.born(40, 41, true)
+    table.born(40, 42, .Process)
+    table.actions.born(40, 42, false)
+    let change = Request { fd: -1, id: 0, nr: 13, tid: 40, a: 10, b: 1000, c: 0, d: 8 }
+    let action = SignalSample.Action(Option<SavedAction>.None)
+    table.stage_install(40, change, action)
+    assert table.inflight_action(41) && !table.inflight_action(42)
+    assert table.installing(40) == 13 && table.installing(41) == 0
+    change.tid = 42
+    table.stage_install(42, change, action)
+    change.tid = 41
+    table.stage_install(41, change, action)
+    let worker = table.take_install(41) ?? { assert false; return }
+    let parent = table.take_install(40) ?? { assert false; return }
+    let other = table.take_install(42) ?? { assert false; return }
+    assert worker.sample is .Fault && parent.sample is .Fault
+    assert !(other.sample is .Fault)
+    assert other.committed(0xfffffffffffffff2).is_none()
+    assert other.committed(0xffffffffffffffea).is_none()
+    change.nr = 131
+    table.stage_install(41, change, SignalSample.Stack(Option<SignalStack>.None))
+    assert !table.inflight_action(40) && table.installing(41) == 131
+    let stack = table.take_install(41) ?? { assert false; return }
+    let fault = stack.committed(0xfffffffffffffff2) ?? { assert false; return }
+    assert fault is .Fault
+    table.stage_install(41, change, action)
+    table.forget(41)
+    table.born(40, 41, .Worker)
+    assert table.installing(41) == 0 && table.installs.is_empty()
+}
+
+test "traced signal registrations preserve alternate stack queries and trap input pointers" {
+    for docker in [false, true] {
+        for backend in [TrapPlatform.Ptrace, TrapPlatform.Systrap, TrapPlatform.SystrapSlow] {
+            let b = workload_filter(FilterConfig { backend, docker })
+            let data = std.bytes.Bytes.zeroed(64)
+            data.put_u32_le(4, 0xc000003e)
+            data.put_u32_le(0, 131)
+            data.put_u64_le(24, 0x7fff0000)
+            assert evaluate(b, data)? == ALLOW
+            for bit in 0..64 {
+                data.put_u64_le(16, 1u64 << bit)
+                assert evaluate(b, data)? == (TRACE_SCALAR | 131)
+            }
+        }
+    }
+}

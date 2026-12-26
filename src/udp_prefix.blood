@@ -1,0 +1,113 @@
+namespace bvisor
+
+// recvmmsg can publish several lengths and then wait for another
+// datagram. Keep one such prefix per endpoint, still charged against
+// the receive limit. The notification key contains no guest address.
+struct UdpPrefix {
+    listener: i32 = -1
+    id: u64 = 0
+    packets: Vec<UdpPacket> = []
+}
+
+priv fn UdpPrefix.owns(p: UdpPrefix, r: Request) -> bool {
+    p.listener >= 0 && p.listener == r.fd && p.id == r.id
+}
+
+// Leave room for one maximum-size packet. A short batch is preferable
+// to blocking forever with the remaining receive budget exhausted.
+fn UdpEndpoint.prefix_room(ep: UdpEndpoint, r: Request) -> bool {
+    (ep.prefix.listener < 0 || ep.prefix.owns(r)) && ep.can_queue(65535 + UDP_OVERHEAD)
+}
+
+fn UdpEndpoint.hold_prefix(mut ep: UdpEndpoint, r: Request, count: u64) {
+    ep.prefix.listener = r.fd
+    ep.prefix.id = r.id
+    for _ in 0..count {
+        let packet = ep.queue.pop() ?? { break }
+        ep.prefix.packets.push(move packet)
+    }
+}
+
+fn UdpEndpoint.finish_prefix(mut ep: UdpEndpoint, r: Request, accepted: bool) needs { Linux } {
+    if !ep.prefix.owns(r) { return }
+    ep.prefix.listener = -1
+    ep.prefix.id = 0
+    while !ep.prefix.packets.is_empty() {
+        let packet = ep.prefix.packets.pop() ?? { break }
+        if accepted { ep.charge = ep.charge - packet.charge() }
+        else {
+            // The ready stack is consumed from the end. Pushing the
+            // prefix in reverse puts it before both halves of the FIFO.
+            ep.queue.ready.push(move packet)
+        }
+    }
+    if !accepted { ep.wake() }
+}
+
+// A restarted call, alias or local sender can run before the old
+// waiter has another poll event. Only a retired notification restores
+// the queued prefix. A transient ioctl error leaves the owner intact.
+fn UdpEndpoint.refresh_prefix(mut ep: UdpEndpoint) needs { Linux } {
+    if ep.prefix.listener < 0 { return }
+    let key = Request { fd: ep.prefix.listener, id: ep.prefix.id, nr: 299, tid: 0, a: 0, b: 0, c: 0 }
+    if key.ipc_interrupted() { ep.finish_prefix(key, false) }
+}
+
+fn UdpDomain.cancel_prefix(mut d: UdpDomain, w: RouteWait) needs { Linux } {
+    if !w.udp || w.batch.done == 0 { return }
+    let i = d.index(w.cookie) ?? { return }
+    d.endpoints[i].finish_prefix(w.request, false)
+}
+
+// A receive timeout or a full waiter table can return a successful
+// prefix. Keep the original charge until that response reaches Linux.
+fn UdpEndpoint.short_batch(mut ep: UdpEndpoint, w: RouteWait) needs { Linux } {
+    if w.batch.done == 0 { w.request.respond(0, 11); return }
+    let result = w.batch.result(w.request)
+    let accepted = w.request.complete(result.0, result.1)
+    ep.finish_prefix(w.request, accepted)
+}
+
+test "only the waiting datagram reader can settle a prefix and release its charge" {
+    provide { Linux } {
+        let pair = udp_marker(0x800)?
+        defer close(pair.0)
+        defer close(pair.1)
+        let ep = UdpEndpoint { cookie: 1, writer: pair.1, family: 2, uid: 0, inode: 3,
+            rcvbuf: 131072, local: udp_any(2) }
+        let r = Request { fd: pair.0, id: 1, tid: 1, nr: 299, a: 3, b: 0, c: 4 }
+        let other = r
+        other.id = 2
+        let packet = UdpPacket { src: udp_any(2), dst: udp_any(2), hops: 64, class: 0, payload: std.bytes.Bytes.new() }
+        for i in 1..5 {
+            packet.payload.push_byte(i.to_u8())
+            ep.enqueue(packet.clone(), false)
+        }
+        let budget = ep.charge
+        assert ep.prefix_room(r)
+        ep.hold_prefix(r, 2)
+        assert ep.available() == 3 && ep.charge == budget
+        assert ep.prefix_room(r) && !ep.prefix_room(other)
+        ep.finish_prefix(other, true)
+        other.id = r.id
+        other.fd = pair.1
+        ep.finish_prefix(other, false)
+        assert ep.available() == 3 && ep.charge == budget
+        ep.hold_prefix(r, 1)
+        ep.finish_prefix(r, false)
+        assert ep.charge == budget && ep.available() == 1
+        for i in 1..5 {
+            assert ep.available() == i.to_u32()
+            ep.hold_prefix(r, 1)
+        }
+        ep.quiet(pair.0)
+        assert !readable(pair.0, 0)
+        ep.finish_prefix(r, false)
+        assert ep.available() == 1 && ep.charge == budget && readable(pair.0, 0)
+        ep.rcvbuf = 4096
+        assert !ep.prefix_room(r)
+        ep.hold_prefix(r, 4)
+        ep.finish_prefix(r, true)
+        assert ep.charge == 0 && ep.queue.is_empty() && ep.prefix.packets.is_empty()
+    }
+}

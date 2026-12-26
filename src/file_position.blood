@@ -208,7 +208,24 @@ fn upper_access(flags: i32, write: bool) -> bool {
     (flags & (O_PATH | 0x4000)) == 0 && (mode == 2 || (write && mode == 1))
 }
 
-priv fn ApplicationVfs.root_upper(mut v: ApplicationVfs, r: Request, fd: i32, info: [u64]) -> bool needs { Linux } {
+// A disposable root backed entirely by tmpfs can serve a read from
+// either layer. Do not extend this to locks, copies, writes or truncation.
+priv fn image_read(memory_image: bool, flags: i32, writing: bool) -> bool {
+    memory_image && !writing && (flags & (O_PATH | 0x4000 | 3)) == 0
+}
+
+test "only a memory image can supply an overlay read-only data pin" {
+    for mode in [0i32, 1, 2, 3] {
+        let flags = mode | 0x8000 | 0x800
+        assert image_read(true, flags, false) == (mode == 0)
+        assert !image_read(false, flags, false)
+        assert !image_read(true, flags, true)
+        assert !image_read(true, flags | O_PATH, false)
+        assert !image_read(true, flags | 0x4000, false)
+    }
+}
+
+fn ApplicationVfs.root_upper(mut v: ApplicationVfs, r: Request, fd: i32, info: [u64]) -> bool needs { Linux } {
     if info[0] != 0x794c7630 || info[7] == 0 || info[7] != v.tables.overlay_fsid || (info[10] & 1) != 0 {
         return false
     }
@@ -249,7 +266,7 @@ fn worker_regular_control(allow_upper: bool) -> bool needs { Linux } fails { std
     magic == 0x01021994 || (allow_upper && magic == 0x794c7630 && upper_access(Linux.fcntl(2, 3, 0)?, true))
 }
 
-test "only a writable open on the memory upper can supply regular data" {
+test "only a writable open can establish upper-layer data" {
     for extra in [0i32, 0x400, 0x800, 0x8000, 0x20000, 0x101000] {
         for mode in [0i32, 1, 2, 3] {
             for writing in [true, false] {
@@ -343,7 +360,8 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
     let nowait = cached || pipe
     if write && !shared_charge_domain(k.group) { return .None }
     let flags = Linux.fcntl(fd, 3, 0)?
-    if upper && !upper_access(flags, write) { return .None }
+    let image = upper && image_read(k.vfs.memory_image, flags, write)
+    if upper && !image && !upper_access(flags, write) { return .None }
     if !pipe && (flags & 0x4000) != 0 { return .None }
     if (flags & O_PATH) != 0 { fail std.os.Errno { code: 9 } }
     // Large requests stay in the synchronous supervisor path. No
@@ -401,7 +419,8 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
         }
     }
     k.vfs.descriptors = k.vfs.descriptors + 1
-    if upper { k.vfs.upper_transfers = k.vfs.upper_transfers + 1 }
+    if image { k.vfs.image_reads = k.vfs.image_reads + 1 }
+    else if upper { k.vfs.upper_transfers = k.vfs.upper_transfers + 1 }
     if readonly { k.vfs.readonly_reads = k.vfs.readonly_reads + 1 }
     if pipe {
         k.vfs.pipe_reads = k.vfs.pipe_reads + 1
@@ -416,7 +435,7 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
     .Some(amount)
 }
 
-fn worker_position(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+fn worker_position(data: [u8], pins: Vec<i32>, memory_image: bool) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
     if data.len() < 16 || pins.len() != 1 || pins[0] != 2 { fail std.os.Errno { code: 22 } }
     let nr = std.bytes.load_u32_le(data, 0)
     let size = std.bytes.load_u32_le(data, 4).to_u64()
@@ -431,9 +450,12 @@ fn worker_position(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Linux 
     if nr == 327 { return worker_nowait_read(size, off, kind)? }
     if kind != 0x8000 { fail std.os.Errno { code: 13 } }
     let magic = fs_type(2)?
-    if magic != 0x01021994 && (magic != 0x794c7630 || !upper_access(Linux.fcntl(2, 3, 0)?, nr == 18)) {
-        fail std.os.Errno { code: 13 }
-    }
+    if magic == 0x794c7630 {
+        let flags = Linux.fcntl(2, 3, 0)?
+        if !upper_access(flags, nr == 18) && !image_read(memory_image, flags, nr == 18) {
+            fail std.os.Errno { code: 13 }
+        }
+    } else if magic != 0x01021994 { fail std.os.Errno { code: 13 } }
     if nr == 18 {
         let out = std.bytes.Bytes.zeroed(8)
         let n = if current { Linux.write(2, data[16..data.len()])? }

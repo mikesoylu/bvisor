@@ -6,6 +6,7 @@ namespace bvisor
 const PLATFORM_OPTIONS: u64 = EXITKILL | 0x9f
 
 struct PendingTranslation {
+    redirected: bool = false
     admin: u32 = 0
     peer: PeerDelivery = PeerDelivery {}
     queue_closes: Vec<u64> = []
@@ -244,6 +245,10 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
     if !task_call || kernel.peer_init_pin >= 0 || event[0] == 109 || event[0] == 112 || event[0] == 158 {
         task_frame(tid, event[0], mut regs)?
     }
+    if !kernel.system_guest && event[0] == 46 {
+        stopped_unix_send(mut tracer, mut kernel, tid, move regs)?
+        return
+    }
     if !kernel.system_guest && kernel.docker && docker_credential_call(event[0]) {
         let r = docker_change_request(tid, regs)
         observe_call(mut kernel, r, false)
@@ -352,6 +357,8 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
             return
         }
         let waiting = (event[0] == 128 && (tracer.identities.at_wait(tid) || (tid == kernel.init_pid && kernel.init_wait != 0))) ||
+            ((event[0] == 13 || event[0] == 131) && tracer.identities.installing(tid) == event[0]) ||
+            ((event[0] == 37 || event[0] == 38) && tracer.identities.setting_interval(tid) == event[0]) ||
             (event[0] == 157 && tracer.identities.setting_control(tid) != 0) ||
             ((event[0] == 61 || event[0] == 247) && tracer.identities.reaping(tid) == event[0])
         if kernel.peer_init_pin >= 0 {
@@ -655,7 +662,12 @@ priv fn traced_child(mut tracer: CloneTracer, mut kernel: Kernel, parent: i32, f
         }
     }
     inherit_policies(mut kernel, parent, pid)?
-    if forked { tracer.siglog.inherit(parent, pid) }
+    if forked {
+        tracer.siglog.inherit(parent, pid)
+        if tracer.identities.inflight_action(parent) && tracer.siglog.children.contains(pid) {
+            tracer.siglog.children.insert(pid, ChildSignals { invalid: true })
+        }
+    }
     if tracer.grants.enabled {
         let inherited = tracer.grants.of_task(parent)
         tracer.grants.assign(pid, inherited)
@@ -757,6 +769,7 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Ta
         let death = tracer.identities.death_signal(old)
         let initial = tracer.identities.init_death(old)
         let origin = tracer.identities.exec_origin(old, tid)
+        let separate = tracer.identities.separate_launch(tasks, old, tid)
         let group = tracer.identities.group_state(old) ?? {
             if old == tid && !tracer.active.contains(tid) { fresh_group() } else { TaskGroup {} }
         }
@@ -764,7 +777,7 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Ta
         if old != tid { trace_forget(mut tracer, tid) }
         if !kernel.system_guest {
             tracer.spaces.start(tid)
-            tracer.identities.executed(tid, group, origin)
+            tracer.identities.executed(tid, group, origin, separate)
             // Only launch roots and their own workers can have an
             // explicit guest setting. Carry the execing thread's view.
             if initial is .Some(value) { tracer.identities.note_init_death(tid, value) }
@@ -785,6 +798,24 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Ta
             if tracer.identities.finish_reap(tid, std.bytes.load_u64_le(regs, 80)) {
                 kernel.child_wait_receipts = kernel.child_wait_receipts + 1
             }
+            let _ = Linux.trace(101, 7, pid, 0, 0)?
+            return
+        }
+        let install = tracer.identities.installing(tid)
+        if install != 0 {
+            ensure(!tracer.calls.contains(tid), "signal registration overlaps a syscall translation")?
+            let regs = platform_regs(tid)?
+            ensure(std.bytes.load_u64_le(regs, 120) == install, "unexpected signal registration result")?
+            tracer.identities.finish_install(mut tracer.siglog, tid, std.bytes.load_u64_le(regs, 80))
+            let _ = Linux.trace(101, 7, pid, 0, 0)?
+            return
+        }
+        let interval = tracer.identities.setting_interval(tid)
+        if interval != 0 {
+            ensure(!tracer.calls.contains(tid), "interval timer overlaps a syscall translation")?
+            let regs = platform_regs(tid)?
+            ensure(std.bytes.load_u64_le(regs, 120) == interval, "unexpected interval timer result")?
+            tracer.identities.finish_interval(mut kernel.process_log, tid, std.bytes.load_u64_le(regs, 80))
             let _ = Linux.trace(101, 7, pid, 0, 0)?
             return
         }
@@ -811,6 +842,11 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Ta
         }
         let call = tracer.calls.remove(tid) ?? { fail Error { message: "unexpected syscall stop" } }
         let nr = std.bytes.load_u64_le(call.original, 120)
+        if nr == 46 && !kernel.system_guest {
+            restore_redirect(tid, call.original)?
+            let _ = Linux.trace(101, 7, pid, 0, 0)?
+            return
+        }
         if !kernel.system_guest && (nr == 109 || nr == 112) {
             let result = std.bytes.load_u64_le(platform_regs(tid)?, 80)
             tracer.identities.finish_job(tid, result)
@@ -929,6 +965,7 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Ta
     }
     let waiting = tracer.identities.at_wait(tid) || (tid == kernel.init_pid && kernel.init_wait != 0)
     let mode = if waiting || tracer.identities.reaping(tid) != 0 || tracer.identities.setting_control(tid) != 0 ||
+        tracer.identities.installing(tid) != 0 || tracer.identities.setting_interval(tid) != 0 ||
         tracer.calls.contains(tid) { 24i64 } else { 7i64 }
     let deliver = if event == 0 && sig != 133 { sig.to_u64() } else { 0 }
     let _ = Linux.trace(101, mode, pid, 0, deliver)?

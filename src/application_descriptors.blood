@@ -10,9 +10,13 @@ fn descriptor_call(nr: u32) -> bool {
 }
 
 fn application_descriptor_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
-    let seek = transfer_action(mut b, config, 8)
-    rule(mut b, 8, seek)
-    for nr in [5u32, 26, 27, 32, 78, 137, 138, 187, 217, 221] { rule(mut b, nr, NOTIFY) }
+    for nr in [8u32, 78, 217] {
+        // A synthetic proc prefix needs notification dispatch just
+        // like a virtual directory or an all-slot FUSE listener.
+        let action = if nr != 8 && config.proc_listings { NOTIFY } else { transfer_action(mut b, config, nr) }
+        rule(mut b, nr, action)
+    }
+    for nr in [5u32, 26, 27, 32, 137, 138, 187, 221] { rule(mut b, nr, NOTIFY) }
     // A proxy task can close both aliases and try to reacquire a lock
     // before ADDFD returns to the supervisor. Serialize flock with the
     // release of that temporary pin, even without a file worker.
@@ -267,30 +271,63 @@ priv fn legacy_dirents(mut data: std.bytes.Bytes, start: u64, limit: u64) fails 
     }
 }
 
-fn application_directory(mut k: Kernel, tasks: Vec<Task>, r: Request, mut window: InitMemory)
-    needs { Linux } fails { std.os.Errno } {
-    if !application_paths(k) || !k.vfs.file_actor(r)? { r.direct(); return }
+// Both ABIs consume a shared cursor. A signal must not restart a
+// completed batch. Validate the entire anonymous output range and pin
+// a descendant's address space before advancing the description.
+fn stopped_directory(mut k: Kernel, tasks: Vec<Task>, r: Request, spaces: TaskSpaces, mut window: InitMemory)
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    if !r.at_transfer_stop() || (r.nr != 78 && r.nr != 217) { fail std.os.Errno { code: 22 } }
+    let length = std.num.min(AIO_TRANSFER, r.c & 0xffffffff)
+    if length < 24 || !application_paths(k) || !spaces.alone(r.tid.to_i32()) { return .None }
     let handle = k.vfs.tables.borrow(tasks, r)?
     defer handle.release()
     let file = handle.fd
-    if kernel_filesystem(fs_type(file)?) { r.direct(); return }
-    // Preserve the shared stream position. A short batch is valid for
-    // both Linux dirent layouts. Zero padding before copying records out.
-    let length = std.num.min(65536, r.c & 0xffffffff)
-    if !r.valid() { return }
+    if kernel_filesystem(fs_type(file)?) || !k.vfs.file_actor(r)? { return .None }
+    let pins = SubmissionPins { access: output_access(tasks, r) }
+    defer release_pins(pins)
+    let t = AioTransfer { offset: 0, write: false, current: true }
+    add_aio_slice(mut t, r.b, length)?
+    if !sequential_outputs(r, t, mut pins, mut window, tasks[0].notify == r.file_listener()) { return .None }
+    // No fall back to Linux beyond this point. A short batch is valid,
+    // but copyout may only return a whole sequence of complete records.
     let data = if k.docker { file_query(k.vfs.worker, file, 217, length.to_u32(), 0)? }
         else { std.bytes.Bytes.zeroed(length) }
     let start = if k.docker { 4u64 } else { 0u64 }
     let count = if k.docker { data.len() - start }
         else { Linux.getdents(217, file.to_i64(), mut data.slice_mut(0, length), length)?.to_u64() }
-    if count == 0 { r.respond(0, 0) }
-    else {
-        if count > length { fail std.os.Errno { code: 5 } }
+    if count > length { fail std.os.Errno { code: 5 } }
+    if count > 0 {
         if r.nr == 78 { legacy_dirents(mut data, start, start + count)? }
-        let error = window.output(tasks, r, r.b, data.view_range(start, start + count))
-        r.respond(if error == 0 { count } else { 0 }, error)
+        let copied = copy_read(mut pins, r, data.view_range(start, start + count), position_outputs(t.buffers))?
+        if copied != count { fail std.os.Errno { code: 14 } }
     }
     k.vfs.descriptors = k.vfs.descriptors + 1
+    k.vfs.directory_reads = k.vfs.directory_reads + 1
+    .Some(count)
+}
+
+test "directory stops keep virtual and synthetic handles on notification dispatch" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for backend in [TrapPlatform.Systrap, .Ptrace, .Notify] {
+        let config = FilterConfig { backend, file_worker: true, guest_fuse: true }
+        let ordinary = workload_filter(config)
+        config.proc_listings = true
+        let synthetic = workload_filter(config)
+        config.proc_listings = false
+        config.fuse_compat = true
+        let compat = workload_filter(config)
+        for nr in [78u32, 217] {
+            data.put_u32_le(0, nr)
+            for fd in [3u32, FUSE_FIRST - 1, FUSE_FIRST, FUSE_END - 1, FUSE_END, 65535] {
+                data.put_u64_le(16, 0xdead00000000 | fd.to_u64())
+                let stop = backend.traced() && !virtual_slot(fd)
+                assert evaluate(ordinary, data)? == (if stop { TRACE_SCALAR | nr } else { NOTIFY })
+                assert evaluate(synthetic, data)? == NOTIFY
+                assert evaluate(compat, data)? == NOTIFY
+            }
+        }
+    }
 }
 
 test "legacy directory records keep the worker prefix and raw names" {

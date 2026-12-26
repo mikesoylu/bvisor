@@ -53,7 +53,8 @@ def observe_unix(ipc_only=True):
             if method == "explicit":
                 info = struct.pack("=iII", os.getpid(), os.getuid(), os.getgid())
                 ancillary = [(level, creds, info)]
-            sender.sendmsg([b"x"], ancillary, now)
+            vectors = [b"", b"x"] if method == "gather" else [b"x"]
+            sender.sendmsg(vectors, ancillary, now)
         data, control, _, _ = receiver.recvmsg(16, socket.CMSG_SPACE(12), now)
         return [data == b"x", [identity(p) for l, t, p in control if (l, t) == (level, creds)]]
 
@@ -94,7 +95,7 @@ def observe_unix(ipc_only=True):
             for number in [fd, reader, writer] + received:
                 os.close(number)
 
-    def full(sender, receiver):
+    def full(sender, receiver, threaded):
         sender.setsockopt(level, socket.SO_SNDBUF, 4096)
         sender.setsockopt(level, socket.SO_SNDTIMEO, struct.pack("ll", 1, 0))
         total = 0
@@ -117,27 +118,54 @@ def observe_unix(ipc_only=True):
             while left:
                 left -= len(receiver.recv(min(1024, left), now))
 
-        worker = threading.Thread(target=release)
-        worker.start()
-        try:
-            n = sender.sendmsg([b"w"], [], socket.MSG_NOSIGNAL)
-        finally:
-            worker.join()
+        if threaded:
+            worker = threading.Thread(target=release)
+            worker.start()
+            try:
+                n = sender.sendmsg([b"w"], [], socket.MSG_NOSIGNAL)
+            finally:
+                worker.join()
+        else:
+            child = os.fork()
+            if not child:
+                try:
+                    release()
+                except OSError:
+                    os._exit(1)
+                os._exit(0)
+            try:
+                n = sender.sendmsg([b"w"], [], socket.MSG_NOSIGNAL)
+            finally:
+                _, status = os.waitpid(child, 0)
+                assert status == 0
         return [n, receiver.recv(1, now) == b"w"]
 
-    for kind, label in ((stream, "stream"), (socket.SOCK_DGRAM, "datagram"),
-                        (socket.SOCK_SEQPACKET, "sequenced")):
+    kinds = ((stream, "stream"), (socket.SOCK_DGRAM, "datagram"),
+             (socket.SOCK_SEQPACKET, "sequenced"))
+    for kind, label in kinds:
         observe("peer", lambda a, b: identity(b.getsockopt(level, socket.SO_PEERCRED, 12)))
         observe("peer groups match", groups)
-        for method in ("send", "sendmsg", "explicit"):
+        for method in ("send", "sendmsg", "explicit", "gather"):
             observe("credentials " + method, credentials, method)
         for n in (64, 65, 1024, 1025):
             observe("vectors " + str(n), vectors, n)
-        for size in (0, 65537, 131088, 131089):
+        for size in (0, 65537, 131088, 131089, 196608, 212960, 212961, 262144, 262145):
             observe("bytes " + str(size), record, size)
         observe("batch", batch)
         observe("descriptors", descriptors)
-        observe("backpressure", full)
+        observe("private backpressure", full, False)
+    # A shared table can change beneath a stopped sender. Measure
+    # that case separately, retaining the original threaded waits.
+    ready = threading.Event()
+    helper = threading.Thread(target=ready.wait)
+    helper.start()
+    try:
+        for kind, label in kinds:
+            observe("credentials shared sendmsg", credentials, "sendmsg")
+            observe("backpressure", full, True)
+    finally:
+        ready.set()
+        helper.join()
     print(json.dumps(results, sort_keys=True))
 
 
@@ -152,7 +180,7 @@ def main():
     options = dict(nofile=1024, nonroot=args.nonroot, observer=observe_unix)
     left = probe(args.runtime, args.platform, ipc_only=True, **options)
     right = probe(args.runsc, None, ipc_only=True, **options) if args.runsc else linux_probe(**options)
-    if len(left) != 48 or left.keys() != right.keys():
+    if len(left) != 72 or left.keys() != right.keys():
         raise SystemExit("incomplete Unix comparison")
     differences = [key for key in left if left[key] != right[key]]
     for key in differences:

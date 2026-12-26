@@ -1,0 +1,72 @@
+namespace bvisor
+
+// A tracer may need to hand a call back to the notification path.
+// Use an operation that is inert on its own. In a private application
+// sendto(-1, NULL, 0, 0, (void *) -1, -1) always selects the listener.
+// If the seccomp recheck fails, an invalid fd cannot send anything.
+const REDIRECT_INVALID: u64 = 0xffffffffffffffff
+
+fn redirect_to_listener(mut regs: std.bytes.Bytes) {
+    regs.put_u64_le(120, 44)
+    regs.put_u64_le(112, REDIRECT_INVALID)
+    for offset in [104u64, 96, 56] { regs.put_u64_le(offset, 0) }
+    for offset in [72u64, 64] { regs.put_u64_le(offset, REDIRECT_INVALID) }
+}
+
+// Only a pending translation in this exact stopped task can authorize
+// this conversion. An identical call from guest code remains sendto.
+fn recover_redirect(tracer: CloneTracer, mut data: [u64; 10]) {
+    if data[2] != 0xc000003e0000002c || data[4] != REDIRECT_INVALID ||
+        (data[5] | data[6] | data[7]) != 0 || data[8] != REDIRECT_INVALID || data[9] != REDIRECT_INVALID { return }
+    let tid = (data[1] & 0xffffffff).to_i32()
+    let .Some(call) = tracer.calls.get_view(tid) else { return }
+    if !call.redirected || call.original.len() != REG_SIZE ||
+        std.bytes.load_u64_le(call.original, 128) != data[3] { return }
+    let nr = std.bytes.load_u64_le(call.original, 120)
+    if nr != 46 { return }
+    data[2] = 0xc000003e00000000 | nr
+    let offsets = [112u64, 104, 96, 56, 72, 64]
+    for i in 0..6 { data[4 + i] = std.bytes.load_u64_le(call.original, offsets[i]) }
+}
+
+// At a syscall exit stop, including ERESTARTSYS, Linux has not yet
+// built the signal frame. Preserve its return value and restore every
+// argument so a restarted call passes the original policy again.
+fn restore_redirect(tid: i32, original: [u8]) needs { Linux } fails { Error, std.os.Errno } {
+    let regs = platform_regs(tid)?
+    ensure(std.bytes.load_u64_le(regs, 128) == std.bytes.load_u64_le(original, 128), "unexpected redirect return site")?
+    for offset in [120u64, 112, 104, 96, 56, 72, 64] {
+        regs.put_u64_le(offset, std.bytes.load_u64_le(original, offset))
+    }
+    platform_set(tid, mut regs)?
+}
+
+test "a listener redirect must match the traced task and instruction" {
+    let data: [u64; 10] = [11u64, 40, 0xc000003e0000002c, 4000, REDIRECT_INVALID, 0, 0, 0,
+        REDIRECT_INVALID, REDIRECT_INVALID]
+    let tracer = CloneTracer {}
+    recover_redirect(tracer, mut data)
+    assert data[2] == 0xc000003e0000002c
+    let regs = std.bytes.Bytes.zeroed(REG_SIZE)
+    regs.put_u64_le(128, 4000)
+    regs.put_u64_le(120, 46)
+    regs.put_u64_le(112, 3)
+    regs.put_u64_le(104, 100)
+    regs.put_u64_le(96, 64)
+    let frame = regs.clone()
+    redirect_to_listener(mut frame)
+    assert std.bytes.load_u64_le(frame, 120) == 44
+    let offsets = [112u64, 104, 96, 56, 72, 64]
+    for i in 0..6 { assert std.bytes.load_u64_le(frame, offsets[i]) == data[4 + i] }
+    tracer.calls.insert(40, PendingTranslation { original: regs, tid_output: 0, redirected: true })
+    for i in 1..10 {
+        data[i] = data[i] ^ 1
+        let fd = data[4]
+        recover_redirect(tracer, mut data)
+        assert data[4] == fd
+        data[i] = data[i] ^ 1
+    }
+    recover_redirect(tracer, mut data)
+    assert data[0] == 11 && data[1] == 40 && data[2] == 0xc000003e0000002e && data[3] == 4000
+    assert data[4] == 3 && data[5] == 100 && data[6] == 64 && data[9] == 0
+}

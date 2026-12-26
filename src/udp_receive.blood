@@ -83,60 +83,53 @@ fn udp_metadata(mut out: DatagramOutput, header: u64, io: RouteIO, ep: UdpEndpoi
     out.record(header + 40, status)
 }
 
-priv fn UdpEndpoint.next_packet(mut ep: UdpEndpoint, flags: u32) -> UdpPacket fails { std.os.Errno } {
-    let errors = (flags & 0x2000) != 0
-    let packet = if errors {
-        if !ep.errors.prepare() { fail std.os.Errno { code: 11 } }
-        let result = ep.errors.ready.pop() ?? { fail std.os.Errno { code: 11 } }
-        ep.error = if ep.errors.prepare() { ep.errors.ready[ep.errors.ready.len() - 1].error } else { 0 }
-        result
-    } else {
-        if ep.error != 0 {
-            let code = ep.error
-            ep.error = 0
-            fail std.os.Errno { code: code.to_i32() }
-        }
-        if !ep.queue.prepare() { fail std.os.Errno { code: 11 } }
-        if (flags & 2) != 0 { return ep.queue.ready[ep.queue.ready.len() - 1].clone() }
-        ep.queue.ready.pop() ?? { fail std.os.Errno { code: 11 } }
-    }
-    ep.charge = ep.charge - packet.charge()
-    packet
-}
-
 // A direct leader reading one already queued payload needs neither
 // an iovec snapshot nor a parked request. Reuse the read-only init
 // maps for cross-page validation. Never retain a memory handle across
 // a wait or retry a failed permission-checked process_vm_writev.
-priv fn UdpEndpoint.single_read(mut ep: UdpEndpoint, r: Request, tasks: Vec<Task>, mut window: InitMemory)
-    -> Option<u64> needs { Linux } fails { std.os.Errno } {
-    if r.nr != 0 && !(r.nr == 45 && r.e == 0) { return .None }
-    let flags = if r.nr == 0 { 0u32 } else { (r.d & 0xffffffff).to_u32() }
-    if (flags & 0x2001) != 0 || ep.error != 0 || ep.queue.is_empty() { return .None }
-    if r.nr == 0 && r.c == 0 { return .Some(0) }
-    if !r.valid() { fail std.os.Errno { code: 2 } }
-    let packet = ep.next_packet(flags)?
+priv fn single_copy(packet: UdpPacket, r: Request, tasks: Vec<Task>, mut window: InitMemory, flags: u32)
+    -> u64 needs { Linux } fails { std.os.Errno } {
     let full = packet.payload.len()
     let count = std.num.min(r.c, full)
     if count > 0 {
         let code = window.output(tasks, r, r.b, packet.payload.view_range(0, count))
         if code != 0 { fail std.os.Errno { code: code.to_i32() } }
     }
-    .Some(if (flags & 32) != 0 { full } else { count })
+    if (flags & 32) != 0 { full } else { count }
 }
 
 fn UdpEndpoint.direct_read(mut ep: UdpEndpoint, r: Request, reader: i32, tasks: Vec<Task>, mut window: InitMemory)
     -> bool needs { Linux } {
+    if r.nr != 0 && !(r.nr == 45 && r.e == 0) { return false }
+    let flags = if r.nr == 0 { 0u32 } else { (r.d & 0xffffffff).to_u32() }
+    if (flags & 0x2001) != 0 || ep.error != 0 || !ep.queue.prepare() { return false }
+    if r.nr == 0 && r.c == 0 { r.respond(0, 0); return true }
+    if !r.valid() { return true }
+    let receipt = UdpReceipt { count: if (flags & 2) == 0 { 1u64 } else { 0u64 }, error: 0 }
     let errno = 0u32
-    let size = try { ep.single_read(r, tasks, mut window)? ?? { return false } } catch {
+    let size = try { single_copy(ep.queue.ready[ep.queue.ready.len() - 1], r, tasks, mut window, flags)? } catch {
         std.os.Errno { code } => { errno = code.to_u32(); 0u64 },
     }
-    ep.quiet(reader)
-    r.respond(size, errno)
+    receipt.reply(mut ep, reader, r, size, errno)
     true
 }
 
-fn udp_take(mut pins: SubmissionPins, mut ep: UdpEndpoint, io: RouteIO, r: Request)
+priv fn udp_copy_packet(mut pins: SubmissionPins, ep: UdpEndpoint, io: RouteIO, r: Request,
+    capacity: u64, packet: UdpPacket) -> u64 needs { Linux } fails { std.os.Errno } {
+    let full = packet.payload.len()
+    let count = std.num.min(capacity, full)
+    udp_reply(mut pins, r, io, ep, packet, count)?
+    if (io.flags & 0x2020) == 32 { full } else { count }
+}
+
+priv fn udp_copy_queue(mut pins: SubmissionPins, ep: UdpEndpoint, io: RouteIO, r: Request,
+    capacity: u64, q: PendingQueue<UdpPacket>, index: u64) -> u64 needs { Linux } fails { std.os.Errno } {
+    let split = q.ready.len()
+    if index < split { udp_copy_packet(mut pins, ep, io, r, capacity, q.ready[split - 1 - index])? }
+    else { udp_copy_packet(mut pins, ep, io, r, capacity, q.backlog[index - split])? }
+}
+
+fn udp_take(mut pins: SubmissionPins, ep: UdpEndpoint, io: RouteIO, r: Request, mut receipt: UdpReceipt)
     -> u64 needs { Linux } fails { std.os.Errno } {
     if (io.flags & 1) != 0 { fail std.os.Errno { code: 95 } }
     let capacity = 0u64
@@ -144,19 +137,18 @@ fn udp_take(mut pins: SubmissionPins, mut ep: UdpEndpoint, io: RouteIO, r: Reque
     for part in io.buffers { capacity = capacity + std.num.min(limit - capacity, part.size) }
     if capacity == 0 && (r.nr == 0 || r.nr == 19) { return 0 }
     if !r.valid() { fail std.os.Errno { code: 2 } }
-    let packet = ep.next_packet(io.flags)?
-    let full = packet.payload.len()
-    let count = std.num.min(capacity, full)
-    udp_reply(mut pins, r, io, ep, packet, count)?
-    if (io.flags & 0x2020) == 32 { full } else { count }
+    let index = receipt.reserve(ep, io.flags)?
+    if receipt.errors { udp_copy_queue(mut pins, ep, io, r, capacity, ep.errors, index)? }
+    else { udp_copy_queue(mut pins, ep, io, r, capacity, ep.queue, index)? }
 }
 
-priv fn udp_drain(mut w: RouteWait, mut ep: UdpEndpoint, access: InlineAccess) -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+priv fn udp_drain(mut w: RouteWait, mut ep: UdpEndpoint, access: InlineAccess, mut receipt: UdpReceipt)
+    -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     let pins = SubmissionPins { access }
     defer release_pins(pins)
     while true {
         let r = endpoint_entry(w)?
-        let n = try { udp_take(mut pins, mut ep, w.io, r)? } catch {
+        let n = try { udp_take(mut pins, ep, w.io, r, mut receipt)? } catch {
             std.os.Errno { code: 11 } => {
                 if (w.io.flags & 0x2040) != 0 || (Linux.fcntl(w.reader, 3, 0)? & 0x800) != 0 {
                     fail std.os.Errno { code: 11 }
@@ -164,15 +156,19 @@ priv fn udp_drain(mut w: RouteWait, mut ep: UdpEndpoint, access: InlineAccess) -
                 if (ep.closed & 1) != 0 { endpoint_shutdown(w)?; 0u64 }
                 else {
                     if w.deadline == 0 { w.deadline = route_deadline(w.reader)? }
+                    if !receipt.park(mut ep, w.reader, w.request) { fail std.os.Errno { code: 11 } }
                     return false
                 }
             },
             _ => ?,
         }
-        ep.quiet(w.reader)
-        if w.request.nr != 299 { w.request.respond(n, 0); return true }
+        if w.request.nr != 299 { receipt.reply(mut ep, w.reader, w.request, n, 0); return true }
         route_length(mut pins, r, n)?
-        if !w.batch.advance() { w.batch.finish(w.request); return true }
+        if !w.batch.advance() {
+            let result = w.batch.result(w.request)
+            receipt.reply(mut ep, w.reader, w.request, result.0, result.1)
+            return true
+        }
         w.io = udp_io(endpoint_entry(w)?, 0)?
         w.deadline = 0
     }
@@ -180,12 +176,15 @@ priv fn udp_drain(mut w: RouteWait, mut ep: UdpEndpoint, access: InlineAccess) -
 }
 
 fn udp_read(mut w: RouteWait, mut d: UdpDomain, i: u64, access: InlineAccess) -> bool needs { Linux, std.sys.Clock } {
-    try { udp_drain(mut w, mut d.endpoints[i], access)? } catch {
+    let receipt = UdpReceipt { error: d.endpoints[i].error }
+    try { udp_drain(mut w, mut d.endpoints[i], access, mut receipt)? } catch {
         std.os.Errno { code } => {
-            d.endpoints[i].batch_fault(w.batch.done, code.to_u32())
+            // A later fault reports the completed prefix and leaves
+            // EFAULT in SO_ERROR only if the caller gets that result.
+            if w.batch.done != 0 && code == 14 { receipt.error = 14 }
+            let result = if w.batch.done != 0 { w.batch.result(w.request) } else { (0u64, code.to_u32()) }
+            receipt.reply(mut d.endpoints[i], w.reader, w.request, result.0, result.1)
             if d.endpoints[i].error != 0 { d.error_probe = true }
-            d.endpoints[i].quiet(w.reader)
-            endpoint_error(w, code.to_u32())
             true
         },
     }
@@ -206,8 +205,9 @@ fn RouteDomain.wake_datagram(mut d: RouteDomain, tasks: Vec<Task>, mut window: I
         let access = output_access(tasks, r)
         if !(access.use_vm && d.udp.endpoints[i].direct_read(r, d.waiting[0].reader, tasks, mut window)) &&
             !udp_read(mut d.waiting[0], mut d.udp, i, access) { return }
-    }
+    } else if d.waiting[0].batch.done != 0 && !r.ipc_interrupted() { return }
     let w = d.waiting.pop() ?? { return }
+    d.udp.cancel_prefix(w)
     w.release()
 }
 
@@ -230,7 +230,7 @@ fn queue_udp_read(mut d: RouteDomain, i: u64, r: Request, fd: i32, sixth: u64, a
     // Borrow the caller's existing pidfd for synchronous copies only.
     // A blocked receive keeps no task identity or address-space handle.
     if udp_read(mut w, mut d.udp, i, access) { return false }
-    if d.waiting.len() >= 128 { endpoint_error(w, 11); return false }
+    if d.waiting.len() >= 128 { d.udp.endpoints[i].short_batch(w); return false }
     // Transfer the pinned open description to the waiter just once.
     // It remains live across guest close or descriptor-number reuse.
     d.waiting.push(w)

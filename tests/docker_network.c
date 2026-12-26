@@ -132,6 +132,14 @@ static void socket_controls(int family, int type) {
  * empty datagram. The receiver never depends on a public network. */
 static void named_packets(int sender, int reader, const struct sockaddr *target, socklen_t len) {
     char data[8];
+    /* A real bridge socket can share a numeric range with a private
+     * endpoint. A high alias still uses the same caller-bound sender. */
+    int high = fcntl(sender, F_DUPFD_CLOEXEC, 512);
+    assert(high >= 512 && high < 1024);
+    assert(sendto(high, "addr", 4, 0, target, len) == 4);
+    assert(recv(reader, data, sizeof(data), 0) == 4 && !memcmp(data, "addr", 4));
+    assert(sendto(high, "bad", 3, 0, target, 3) == -1 && errno == EINVAL);
+    close(high);
     assert(sendto(sender, "", 0, 0, target, len) == 0);
     assert(recv(reader, data, sizeof(data), 0) == 0);
     struct iovec vec[] = {{"one", 3}, {"-two", 4}};

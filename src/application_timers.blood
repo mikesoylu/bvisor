@@ -18,7 +18,28 @@ struct TaskTimer {
     arm: TimerArm = TimerArm {}
 }
 
+// Some Linux stable releases retained a previous SIGEV_NONE expiry
+// after disarm. Backports make the kernel release string unreliable.
+// Measure once before supervisor confinement. This fixed, silent
+// supervisor timer never uses a guest ID, setting or signal.
+fn legacy_silent_disarm() -> bool needs { Linux } {
+    let event: [u64; 8] = [0, 0x100000000, 0, 0, 0, 0, 0, 0] // SIGEV_NONE
+    let id = [-1i32]
+    let _ = Linux.probe_timer_create(222, 1, event, mut id) ?? { return false }
+    if id[0] < 0 { return false }
+    let timer = id[0].to_i64()
+    defer { let _ = Linux.probe_timer_delete(226, timer) ?? -1 }
+    let arm: [u64; 4] = [0, 0, 3600, 0]
+    let zero: [u64; 4] = [0, 0, 0, 0]
+    let old: [u64; 4] = [0, 0, 0, 0]
+    let _ = Linux.probe_timer_set(223, timer, 0, arm, mut old) ?? { return false }
+    let _ = Linux.probe_timer_set(223, timer, 0, zero, mut old) ?? { return false }
+    let _ = Linux.probe_timer_set(223, timer, 0, zero, mut old) ?? { return false }
+    old[2] > 0 || old[3] > 0
+}
+
 struct TaskTimers {
+    keep_expiry: bool = false
     groups: Map<u64, Vec<TaskTimer>> = Map.new<u64, Vec<TaskTimer>>()
 }
 
@@ -112,8 +133,8 @@ priv fn backing_timer(tid: i32, id: u64) -> TaskTimer needs { Linux } {
 
 // Silent periodic timers advance to the next expiry only when Linux
 // would sample the remaining time. Keep that expiry in the original
-// clock domain. Disarming later clears the interval while the last
-// sampled deadline continues counting down, without any callback.
+// clock domain so both old-value output and a legacy disarm see
+// the last sampled expiry, without scheduling a callback.
 priv fn time_left(mut arm: TimerArm, clock: u32, offsets: RingOffsets, now: u64) -> u64 {
     if arm.value == 0 { return 0 }
     let start = if clock == 7 { arm.boot } else { arm.mono }
@@ -171,6 +192,11 @@ priv fn new_setting(r: Request, clock: u32) -> TimerArm needs { Linux } fails { 
     arm
 }
 
+priv fn TaskTimer.commit_arm(mut timer: TaskTimer, next: TimerArm, keep_expiry: bool) {
+    if keep_expiry && next.value == 0 { timer.arm.period = 0 }
+    else { timer.arm = next }
+}
+
 // The ordinary application owns a timer only if the tracer observed
 // the group from birth, exec or sealed replay. Never use an observed
 // preflight copy to reconstruct a continued native timer.
@@ -209,8 +235,7 @@ fn application_posix(mut table: TaskIdentities, mut k: Kernel, r: Request) -> bo
         // copying the old one subsequently returns EFAULT.
         let code = if r.d == 0 { 0u32 } else { r.copy_out(r.d, timer_status(mut timer, k.offsets)?) }
         if !r.complete(0, code) { return true }
-        if arm.value == 0 { timer.arm.period = 0 }
-        else { timer.arm = arm }
+        timer.commit_arm(arm, table.timers.keep_expiry)
         table.timers.put(group, timer)
         if code == 0 { k.task_completions = k.task_completions + 1 }
     } catch { std.os.Errno { code } => r.respond(0, code.to_u32()) }
@@ -397,7 +422,16 @@ test "replayed timer queries require a matching arm and known expiration behavio
     }
 }
 
-test "silent disarm retains only the last sampled expiry" {
+test "silent disarm follows the host with or without a retained expiry" {
+    let timer = TaskTimer { id: 1, kind: .Silent, clock: 1 }
+    for legacy in [false, true] {
+        timer.commit_arm(TimerArm { value: 25, mono: 10, period: 7 }, legacy)
+        assert time_left(mut timer.arm, 1, RingOffsets {}, 42) == 7
+        timer.commit_arm(TimerArm {}, legacy)
+        assert timer.arm.period == 0
+        assert time_left(mut timer.arm, 1, RingOffsets {}, 43) == (if legacy { 6u64 } else { 0u64 })
+        assert time_left(mut timer.arm, 1, RingOffsets {}, 49) == 0
+    }
     let relative = TimerArm { value: 25, mono: 10, period: 7 }
     assert time_left(mut relative, 1, RingOffsets {}, 42) == 7
     assert relative.value == 39

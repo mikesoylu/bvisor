@@ -82,7 +82,12 @@ def single_owner():
             assert sink.sendto(b'a', client.getsockname()) == 1
             assert ep.poll(1) == [(client.fileno(), select.EPOLLIN)]
             assert client.recv(1) == b'a'
-            sink.close()
+            # An immediate send must retain a live duplicate and
+            # observe the actual last close before poll-list cleanup.
+            with sink.dup() as alias:
+                sink.close()
+                assert client.send(b'live') == 4
+                assert alias.recv(4) == b'live'
             assert client.send(b'x') == 1
             err = [(client.fileno(), select.POLLERR)]
             assert ep.poll(1) == err
