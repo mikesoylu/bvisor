@@ -92,6 +92,7 @@ def check_helpers(pid):
     parent = next(line.split()[1] for line in Path(f"/proc/{pid}/status").read_text().splitlines()
                   if line.startswith("PPid:"))
     expected = {"rb-maps": 0x800000c0, "rb-route": 0x1000, "rb-sysctl": 0x201000,
+                "rb-netguard": 0x201000,
                 "rb-fsctx": 0x200000, "rb-nsfs": 0x200000, "rb-cgns": 0x200000, "rb-pidns": 0x200000,
                 "rb-netview": 0x200000, "rb-socket": 0x2000C0, "rb-mqueue": 0x2000CA, "rb-shm": 0, "rb-layers": 0x20001B,
                 "rb-mntattr": 0x240000, "rb-move": 0x240000,
@@ -178,6 +179,29 @@ def check_interactive_shell(guest, image):
     result = guest("script", "-qec", f"docker run --rm -it --network none {image} /bin/sh -ic '{checks}'",
                    "/dev/null")
     assert "/dev/pts/" in result and "jobs-ok" in result and "can't" not in result, result
+
+
+def check_peer_networks(guest):
+    # Both peers have a live bridge endpoint. Check EACCES explicitly,
+    # so an absent server, timeout or DNS failure cannot count as isolation.
+    image = "local:probe"
+    guest("docker", "run", "--rm", "-d", "--name", "listener", image,
+          "/bin/busybox", "httpd", "-f", "-p", "8090", "-h", "/bin")
+    target = guest("docker", "inspect", "--format", "{{.NetworkSettings.IPAddress}}", "listener")
+    assert target
+    for network in ("bridge", "extra"):
+        guest("docker", "run", "--rm", "--network", network, image, "/bin/perl", "-e", r"""
+            my $dest = pack("snC4x8", 2, 8090, split(/\./, $ARGV[0]));
+            socket(my $tcp, 2, 1, 0) or die "socket: $!";
+            die "TCP: $!" if connect($tcp, $dest) || $! != 13;
+            socket(my $udp, 2, 2, 0) or die "socket: $!";
+            die "UDP: $!" if defined(send($udp, "probe", 0, $dest)) || $! != 13;
+            die "controller route" if connect($udp, pack("snC4x8", 2, 53, 192, 0, 2, 2)) || $! != 13;
+        """, target)
+    guest("docker", "exec", "listener", "/bin/busybox", "wget", "-T", "3", "-q",
+          "-O", "/dev/null", "http://127.0.0.1:8090/busybox")
+    guest("docker", "rm", "-f", "listener")
+    print("Nested TCP and UDP peer isolation on the same bridge and across bridges passed.")
 
 
 def wait_removed(leaf):
@@ -1089,6 +1113,13 @@ def exercise(binary, rootfs, base, online):
         shell("""
             mkdir -p /tmp/image/bin
             cp /bin/busybox /tmp/image/bin
+            # The trusted Debian fixture includes perl-base. Copy only
+            # its executable and runtime libraries for syscall checks.
+            mkdir -p /tmp/image/lib64
+            cp -L /usr/bin/perl /tmp/image/bin/
+            cp -L /lib64/ld-linux-x86-64.so.2 /tmp/image/lib64/
+            cp -L /lib/x86_64-linux-gnu/libm.so.6 /lib/x86_64-linux-gnu/libc.so.6 /lib/x86_64-linux-gnu/libcrypt.so.1 /tmp/image/lib64/
+            ln -s lib64 /tmp/image/lib
             ln -s busybox /tmp/image/bin/sh
             tar -C /tmp/image -cf /tmp/image.tar .
             docker import /tmp/image.tar local:probe
@@ -1117,6 +1148,9 @@ def exercise(binary, rootfs, base, online):
                 /bin/busybox grep -q "^CapEff:.*0000000000000000$" /proc/self/status
                 /bin/busybox ip route | /bin/busybox grep -q "^default via "
             '
+        """)
+        check_peer_networks(guest)
+        shell("""
             docker network rm extra
             docker run --rm --network none --user 123:456 local:probe /bin/sh -ec '
                 test "$$" = 1

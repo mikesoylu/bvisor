@@ -1,0 +1,159 @@
+namespace bvisor
+
+// Docker's bridge traffic must stay on prefixes prohibited by the
+// workload policy. Never accept a public or link-local bridge subnet
+// that could be mistaken for traffic to the public relay.
+fn bridge_subnet(addr: [u8], prefix: u8) -> bool {
+    if addr.len() != 4 || prefix > 32 { return false }
+    (prefix >= 8 && addr[0] == 10) ||
+        (prefix >= 12 && addr[0] == 172 && (addr[1] & 0xf0) == 16) ||
+        (prefix >= 16 && addr[0] == 192 && addr[1] == 168)
+}
+
+// Called only on a fully validated system_route_layout packet. A
+// nonzero IFLA_MASTER on an existing veth attaches it to a bridge.
+fn bridge_attachment(packet: [u8]) -> u32 {
+    let op = std.bytes.load_u16_le(packet, 4)
+    if op != 16 && op != 19 { return 0 }
+    let at = 32u64
+    while at < packet.len() {
+        if std.bytes.load_u16_le(packet, at + 2) == 10 && std.bytes.load_u32_le(packet, at + 4) != 0 {
+            return std.bytes.load_u32_le(packet, 20)
+        }
+        at = at + ((std.bytes.load_u16_le(packet, at).to_u64() + 3) & 0xfffffffc)
+    }
+    0
+}
+
+fn isolate_port(index: u32) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.zeroed(44)
+    m.put_u32_le(0, 44)
+    m.put_u16_le(4, 19) // RTM_SETLINK
+    m.put_u16_le(6, 5)
+    m.put_u32_le(8, index)
+    m.set(16, 7) // AF_BRIDGE
+    m.put_u32_le(20, index)
+    m.put_u16_le(32, 12)
+    m.put_u16_le(34, 0x800c) // IFLA_PROTINFO | NLA_F_NESTED
+    m.put_u16_le(36, 5)
+    m.put_u16_le(38, 33) // IFLA_BRPORT_ISOLATED
+    m.set(40, 1)
+    m
+}
+
+// The ephemeral netlink socket is never transferred. Nothing received
+// from an image specifies a route, rule, policy exception or destination.
+// Ports are isolated in the controller, before the veth can carry traffic.
+// Routes block forwarded traffic even across distinct Docker bridges.
+priv fn network_policy(msg: BinaryMessage, v6: bool) needs { Linux } fails { std.os.Errno, Error } {
+    if msg.body.len() != 4 { fail std.os.Errno { code: 22 } }
+    let port = std.bytes.load_u32_le(msg.body, 0)
+    if port == 0 {
+        if msg.fds.len() != 1 || msg.fds[0] != 1 { fail std.os.Errno { code: 22 } }
+        let _ = Linux.setns(1, NET_NAMESPACE.to_i32())?
+    } else if !msg.fds.is_empty() || port > 0x7fffffff { fail std.os.Errno { code: 22 } }
+    let fd = routing_socket()?
+    defer close(fd)
+    if port != 0 {
+        route_change(fd, isolate_port(port))?
+        return
+    }
+    docker_ranges(fd, v6)?
+    // The point-to-point link terminates in the controller.
+    prohibit_route(fd, "192.0.2.0", 24, EGRESS_TABLE, 60)?
+    route_change(fd, egress_rule(2, PrivateAddress {}, 0, 200))?
+    if v6 { route_change(fd, egress_rule(10, PrivateAddress {}, 0, 200))? }
+}
+
+fn network_policy_loop(channel: i32) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let _ = Linux.prctl(15, c"rb-netguard".as_ptr(), 0, 0, 0)?
+    let _ = Linux.dup(channel, 0)?
+    let _ = Linux.close_range(1, 0xffffffff, 0)?
+    let setup = receive_binary_fds(0, 1)?
+    if setup.body.view_of() != b"+" || setup.fds.len() != 2 || setup.fds[0] != 1 || setup.fds[1] != 2 {
+        fail std.os.Errno { code: 22 }
+    }
+    let _ = Linux.setns(1, NESTED_USER.to_i32())?
+    let _ = Linux.setns(2, NET_NAMESPACE.to_i32())?
+    close(1)
+    let v6 = ipv6_available()?
+    let _ = Linux.prctl(28, 3, 0, 0, 0)?
+    for cap in 0..(LAST_CAPABILITY + 1) { let _ = Linux.prctl(24, cap, 0, 0, 0)? }
+    let _ = Linux.caps([0x20080522, 0], [0x201000, 0x201000, 0, 0, 0, 0])?
+    let _ = Linux.prctl(1, 9, 0, 0, 0)?
+    let _ = Linux.prctl(4, 0, 0, 0, 0)?
+    let _ = Linux.limit(7, [4, 4])?
+    confine_network_worker()?
+    confine_worker(.NetworkPolicy)?
+    send(0, "+")?
+    while true {
+        let msg = receive_binary_fds(0, 4)?
+        defer close_all(msg.fds)
+        if msg.body.is_empty() { return }
+        let result = try { network_policy(msg, v6)?; 0i32 } catch {
+            std.os.Errno { code } => 0 - code,
+            Error { .. } => -5,
+        }
+        let _ = Linux.setns(2, NET_NAMESPACE.to_i32())?
+        context_reply(result)?
+    }
+}
+
+fn apply_network_policy(channel: i32, port: u32, fds: Vec<i32>) needs { Linux } fails { std.os.Errno } {
+    let data = std.bytes.Bytes.new()
+    data.push_u32_le(port)
+    if fds.is_empty() {
+        if Linux.send(channel, data, 0x4000)? != 4 { fail std.os.Errno { code: 5 } }
+    } else { send_binary_rights(channel, data, fds)? }
+    let _ = context_result(channel, false)?
+}
+
+test "nested bridge networks stay inside the destination policy" {
+    assert bridge_subnet(b"\x0a\0\0\x01", 8)
+    assert bridge_subnet(b"\xac\x1f\0\x01", 12)
+    assert !bridge_subnet(b"\xac\x20\0\x01", 16)
+    assert bridge_subnet(b"\xc0\xa8\0\x01", 24)
+    assert !bridge_subnet(b"\xc0\xa8\0\x01", 15)
+    assert !bridge_subnet(b"\xc0\0\x02\x02", 24)
+    let attach = std.bytes.Bytes.zeroed(32)
+    attach.put_u16_le(4, 19)
+    attach.put_u16_le(6, 5)
+    attach.put_u32_le(20, 42)
+    route_number(mut attach, 10, 12)
+    route_end(mut attach, 0)
+    assert system_route_layout(attach)? == 0 && bridge_attachment(attach) == 42
+    assert (try system_route_layout(isolate_port(42))).is_err()
+    attach.put_u32_le(36, 0)
+    assert bridge_attachment(attach) == 0
+}
+
+test "network policy worker accepts only route sockets and two network handles" {
+    let b = worker_policy(.NetworkPolicy)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [0u32, 1, 2, 16, 46, 49, 56, 57, 59, 101, 126, 155, 165, 166, 257, 272, 321, 437, 438] {
+        data.put_u32_le(0, nr)
+        assert evaluate(b, data)? == EPERM
+    }
+    data.put_u32_le(0, 308)
+    for fd in 0..5 {
+        data.put_u32_le(16, fd.to_u32())
+        for kind in [0u32, NET_NAMESPACE, MOUNT_NAMESPACE, NESTED_USER] {
+            data.put_u32_le(24, kind)
+            assert (evaluate(b, data)? == ALLOW) == (kind == NET_NAMESPACE && (fd == 1 || fd == 2))
+        }
+    }
+    data.put_u32_le(0, 41)
+    for family in [1u32, 2, 10, 16, 17] {
+        data.put_u32_le(16, family)
+        for ty in [1u32, 3, 0x80003] {
+            data.put_u32_le(24, ty)
+            for proto in [0u32, 4, 12, 15] {
+                data.put_u32_le(32, proto)
+                assert (evaluate(b, data)? == ALLOW) == (family == 16 && ty == 0x80003 && proto == 0)
+            }
+        }
+    }
+}
