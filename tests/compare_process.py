@@ -20,6 +20,7 @@ def observe_guest():
     import select
     import signal
     import threading
+    import time
 
     libc = c.CDLL(None, use_errno=True)
     libc.syscall.restype = c.c_long
@@ -77,6 +78,13 @@ def observe_guest():
     job = threading.Thread(target=worker)
     job.start()
     job.join()
+    # Python can finish join before Linux has released the worker TID.
+    # Start the fork cases only when the process has a single task.
+    deadline = time.monotonic() + 2
+    while str(job.native_id) in os.listdir("/proc/self/task"):
+        if time.monotonic() >= deadline:
+            raise RuntimeError("worker still listed after join")
+        time.sleep(.001)
     seen["coalesced send"] = [call(62, me, sig) for _ in range(2)]
     seen["coalesced pending"] = sig in signal.sigpending()
     seen["coalesced receive"] = [siginfo(sig, me), siginfo(sig, me)]

@@ -1,4 +1,4 @@
-"""Compare TCP and UDP socket behavior and loopback transfer costs with runsc."""
+"""Compare TCP and UDP sockets with private Linux loopback or runsc."""
 
 import argparse
 import inspect
@@ -368,7 +368,13 @@ def observe_guest(samples, include_differences=False):
                     struct.unpack_from("=I", raw, 8)[0] >= 200000 for raw in rows)
                 seen[name + " initial congestion window"] = all(
                     struct.unpack_from("=I", raw, 76)[0] > struct.unpack_from("=I", raw, 80)[0] >= 10 for raw in rows)
-                seen[name + " timestamp inheritance"] = peer.getsockopt(socket.SOL_SOCKET, 29)
+                inherited = peer.getsockopt(socket.SOL_SOCKET, 29)
+                if include_differences:
+                    seen[name + " timestamp inheritance"] = inherited
+                peer.setsockopt(socket.SOL_SOCKET, 29, 0)
+                seen[name + " timestamp independence"] = (
+                    peer.getsockopt(socket.SOL_SOCKET, 29), listener.getsockopt(socket.SOL_SOCKET, 29))
+                peer.setsockopt(socket.SOL_SOCKET, 29, inherited)
                 seen[name + " address"] = (peer.getpeername() == addr == client.getsockname()
                                            and client.getpeername() == peer.getsockname() == listener.getsockname())
                 with peer.dup() as alias:
@@ -537,6 +543,26 @@ def observe_guest(samples, include_differences=False):
     print(json.dumps([seen, timings], sort_keys=True))
 
 
+def linux_probe(nofile=1024, include_differences=True):
+    """Use only loopback in a fresh network namespace for the Linux baseline."""
+    original = Path("/proc/self/ns/net").stat().st_ino
+    program = f"""
+import os, resource, subprocess
+if os.stat("/proc/self/ns/net").st_ino == {original}:
+    raise RuntimeError("expected a private network namespace")
+subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+resource.setrlimit(resource.RLIMIT_NOFILE, ({nofile}, 1024))
+{inspect.getsource(observe_guest)}
+observe_guest(0, {include_differences})
+"""
+    result = subprocess.check_output(
+        ["unshare", "--user", "--map-root-user", "--net", "--fork", "--kill-child=SIGKILL",
+         "--", "/usr/bin/python3", "-ISB", "-c", program],
+        stdin=subprocess.DEVNULL, text=True, timeout=25,
+    )
+    return json.loads(result)[0]
+
+
 def probe(runtime, platform, samples, nofile, include_differences=False):
     with tempfile.TemporaryDirectory(prefix="rb-network-compare-") as directory:
         base = Path(directory)
@@ -560,20 +586,29 @@ def probe(runtime, platform, samples, nofile, include_differences=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", default="./runb")
-    parser.add_argument("--runsc", default="runsc")
+    reference = parser.add_mutually_exclusive_group()
+    reference.add_argument("--runsc", default="runsc")
+    reference.add_argument("--linux", action="store_true", help="compare all observations in a fresh Linux network namespace")
     parser.add_argument("--platform", choices=["systrap", "ptrace", "notify"], help="runb backend")
     parser.add_argument("--nofile", type=int, choices=[128, 512, 1024], default=1024)
     parser.add_argument("--samples", type=int, default=0, help="benchmark repetitions, zero skips timing")
     parser.add_argument("--include-differences", action="store_true",
-                        help="also compare idle TCP writes, TCP error queues and mixed low-water waits where Linux and runsc differ")
+                        help="also compare TCP timestamp inheritance, idle TCP writes, TCP error queues and mixed low-water waits where Linux and runsc differ")
     parser.add_argument("--strict", action="store_true", help="fail on different observations")
     args = parser.parse_args()
     if args.samples < 0:
         parser.error("--samples must be nonnegative")
-    for runtime in (args.runtime, args.runsc):
+    if args.linux and args.samples:
+        parser.error("timing samples require runsc")
+    for runtime in ([args.runtime] if args.linux else [args.runtime, args.runsc]):
         print(subprocess.check_output([runtime, "--version"], text=True).splitlines()[0], flush=True)
-    left, left_times = probe(args.runtime, args.platform, args.samples, args.nofile, args.include_differences)
-    right, right_times = probe(args.runsc, None, args.samples, args.nofile, args.include_differences)
+    extra = args.linux or args.include_differences
+    left, left_times = probe(args.runtime, args.platform, args.samples, args.nofile, extra)
+    if args.linux:
+        print("Linux", Path("/proc/sys/kernel/osrelease").read_text().strip(), flush=True)
+        right, right_times = linux_probe(args.nofile), {}
+    else:
+        right, right_times = probe(args.runsc, None, args.samples, args.nofile, extra)
     names = sorted(left.keys() | right.keys())
     mismatches = 0
     for name in names:

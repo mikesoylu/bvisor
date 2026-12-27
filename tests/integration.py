@@ -4667,7 +4667,7 @@ for (reader, sender, listener, client, host), (server, alias) in zip(groups, pai
     check(alias, 0)
     for endpoint in (listener, client, server):
         check(endpoint, 1)
-    assert listener.getsockopt(1, 29) == 1 and server.getsockopt(1, 29) == 0
+    assert listener.getsockopt(1, 29) == 1 and server.getsockopt(1, 29) == 1
     assert server.recv(4) == b"data" and server.getpeername() == client.getsockname()
     assert reader.recvfrom(32) == (b"payload", alias.getsockname())
     raw = ctypes.create_string_buffer(16)
@@ -4684,6 +4684,58 @@ os.write(1, b"deferred ports restored\n")
         self.checkpoint_again(first, second)
         self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second, "final", stdin="r"),
                          "deferred ports restored\n")
+
+    def test_checkpoint_tcp_timestamps(self):
+        self.checkpoint_guest(r"""
+import socket
+pairs = []
+for family, host in ((2, "127.0.0.1"), (10, "::1")):
+    for enabled in (0, 1):
+        listener = socket.socket(family)
+        listener.setsockopt(1, 29, enabled)
+        listener.bind((host, 0))
+        listener.listen()
+        client = socket.socket(family)
+        client.connect(listener.getsockname())
+        listener.setsockopt(1, 29, 1 - enabled)
+        pairs.append((listener, client, enabled))
+barrier()
+accepted = []
+for listener, client, enabled in pairs:
+    server, _ = listener.accept()
+    assert server.getsockopt(1, 29) == enabled
+    assert listener.getsockopt(1, 29) == 1 - enabled
+    assert client.getsockopt(1, 29) == 0
+    accepted.append(server)
+barrier()
+for (listener, client, enabled), server in zip(pairs, accepted):
+    assert server.getsockopt(1, 29) == enabled
+    with server.dup() as alias:
+        alias.setsockopt(1, 29, 1 - enabled)
+    assert server.getsockopt(1, 29) == 1 - enabled
+    listener.setsockopt(1, 29, enabled)
+    assert server.getsockopt(1, 29) == 1 - enabled
+    client.sendall(b"ready")
+    assert server.recv(5) == b"ready"
+print("TCP timestamps restored", flush=True)
+""")
+        first, second = self.dir / "first", self.dir / "second"
+        self.call("checkpoint", "--image-path", first, "source")
+        self.call("delete", "-f", "source")
+        self.checkpoint_again(first, second)
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second, "final", stdin="r"),
+                         "TCP timestamps restored\n")
+        path = first / "state.img"
+        raw = path.read_bytes()
+        self.assertEqual(raw[:4], b"R184")
+        path.write_bytes(b"R183" + raw[4:])
+        self.call("statefile", path, code=1)
+        image = self.checkpoint_core(raw)
+        entries = [f["inet"] for f in image["task"]["entries"] if f.get("inet")]
+        self.assertEqual(sum(bool(net.get("pending_timestamp")) for net in entries), 2)
+        next(net for net in entries if net["peer_port"])["pending_timestamp"] = True
+        path.write_bytes(self.replace_checkpoint_core(raw, image))
+        self.call("statefile", path, code=1)
 
     def test_checkpoint_udp_segments(self):
         self.checkpoint_guest(r"""
@@ -22746,6 +22798,10 @@ os.write(1, b'collected\\n')
         # polls, four stop peeks and eight job observations.
         self.assertGreaterEqual(counts[1] - counts[0], 48 * 32 - 4, counts)
 
+    def test_thread_abi(self):
+        program = Path(__file__).with_name("thread_abi.py").read_text()
+        self.call("do", "python3", "-ISB", "-c", program, "traced" if TRACED else "notify")
+
     def test_robust_threads(self):
         cfg = bundle_at(self.bundle, ["/bin/probe"])
         probe = self.bundle / "rootfs/bin/probe"
@@ -26606,7 +26662,7 @@ except PermissionError:
         overflow = int(Path("/proc/sys/kernel/overflowgid").read_text())
         inherited = [456 if g == os.getgid() else overflow for g in os.getgroups()]
         program = """
-import os, socket, struct
+import os, signal, socket, struct, sys
 assert os.getuid() == 123 and os.getgid() == 456
 groups = os.getgroups()
 with open('/proc/self/status') as status:
@@ -26615,11 +26671,16 @@ assert list(map(int, line.split()[1:])) == groups
 a, b = socket.socketpair(type=socket.SOCK_DGRAM)
 with a, b:
     b.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-    for _ in range(2):
-        assert a.sendmsg([b'one', b'two']) == 6
+    # The exec task has its own address space. Also exercise the
+    # isolated sender by requiring MSG_NOSIGNAL with SIGPIPE blocked.
+    blob = memoryview(b'one....two')
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGPIPE})
+    for flags in (0, socket.MSG_NOSIGNAL) * 2:
+        expected_pid = os.getpid() if not flags and sys.argv[1] == "traced" else 0
+        assert a.sendmsg([blob[:3], blob[7:]], [], flags) == 6
         data, controls, _, _ = b.recvmsg(6, socket.CMSG_SPACE(12))
         assert data == b'onetwo'
-        assert controls == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, struct.pack("iII", 0, 123, 456))]
+        assert controls == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, struct.pack("iII", expected_pid, 123, 456))], controls
 print(groups)
 """
         config = self.configure("sleep", "60")
@@ -26628,7 +26689,8 @@ print(groups)
             self.save(config)
             self.launch()
             expected = inherited if check.returncode else requested
-            actual = self.call("exec", "test", "python3", "-ISB", "-c", program)
+            actual = self.call("exec", "test", "python3", "-ISB", "-c", program,
+                               "traced" if TRACED else "notify")
             self.assertEqual(json.loads(actual), expected)
             self.call("delete", "--force", "test")
         config["process"]["user"]["additionalGids"] = [457]

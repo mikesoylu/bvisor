@@ -176,7 +176,9 @@ def credentials():
     head, length = c.c_void_p(), c.c_size_t()
     syscall(274, 0, c.byref(head), c.byref(length))
     assert head.value and length.value == 24
-    syscall(274, 1, c.byref(head), c.byref(length), error=errno.EPERM)
+    # PID 1 is the group leader and is a peer for every worker.
+    peer = 1 if threading.get_native_id() != 1 else 0x7fffffff
+    syscall(274, peer, c.byref(head), c.byref(length), error=errno.EPERM)
     syscall(274, 0, None, None, error=errno.EFAULT)
     header = (c.c_uint * 2)(0, 0)
     data = (c.c_uint * 6)()

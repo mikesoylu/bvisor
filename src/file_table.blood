@@ -312,7 +312,7 @@ priv fn pipe_reference(tid: i32, slot: u32) -> (i32, PipeIdentity)
 // Treat both integers as hints. Check the slots, direction and flags
 // against the stopped task before publishing a single reference.
 fn FileTables.created_pipe(mut t: FileTables, tid: i32, address: u64, options: u32,
-    before: Option<Vec<i32>>) needs { Linux } {
+    before: Option<(u32, u32)>) needs { Linux } {
     if !t.exclusive.contains(tid) || t.refs.len() >= t.limit || t.used + 2 > FILE_SLOTS { return }
     let .Some(pair) = stopped_bytes(tid, address, 8) else { return }
     let read = std.bytes.load_u32_le(pair, 0)
@@ -322,13 +322,16 @@ fn FileTables.created_pipe(mut t: FileTables, tid: i32, address: u64, options: u
     let kept = false
     defer { if !kept { close(fd) } }
     if !(same_pipe_slot(id, tid, write) ?? false) { return }
-    let first = fork_flags(proc_numeric("/proc/$tid/fdinfo/$read")) ?? { return }
-    let second = fork_flags(proc_numeric("/proc/$tid/fdinfo/$write")) ?? { return }
-    if !pipe_pair_flags(first, second, options) { return }
-    // Neither guest pointer contents nor the presence of both ends is
-    // proof of origin. Both slots must have been absent from a complete
-    // private table at entry to this successful pipe creation.
-    id.private_pair = new_pipe_slots(before, read, write)
+    // Linux allocates the reader and then the writer in the first
+    // available slots. When both were predicted independently, the
+    // successful call supplies their flags, even for a shared result
+    // buffer. Otherwise keep only metadata verified from both ends.
+    if before is .Some(slots) { id.private_pair = slots.0 == read && slots.1 == write }
+    if !id.private_pair {
+        let first = fork_flags(proc_numeric("/proc/$tid/fdinfo/$read")) ?? { return }
+        let second = fork_flags(proc_numeric("/proc/$tid/fdinfo/$write")) ?? { return }
+        if !pipe_pair_flags(first, second, options) { return }
+    }
     let bit = (options >> 19) & 1
     t.pipe_marks.insert(fd, id)
     t.record(tid, read, fd, .Some(bit))
@@ -337,9 +340,24 @@ fn FileTables.created_pipe(mut t: FileTables, tid: i32, address: u64, options: u
     kept = true
 }
 
-priv fn new_pipe_slots(before: Option<Vec<i32>>, read: u32, write: u32) -> bool {
-    let occupied = before ?? { return false }
-    read < write && write <= 0x7fffffff && !occupied.contains(read.to_i32()) && !occupied.contains(write.to_i32())
+// A table with at most 256 open descriptors has two free slots in
+// 0..257 inclusive. Ignore sparse high numbers and do not rely on
+// enumeration order. Retain only the expected pair at the return stop.
+fn next_pipe_slots(occupied: Vec<i32>) -> Option<(u32, u32)> {
+    if occupied.len() > 256 { return .None }
+    let bits: [u64; 5] = [0, 0, 0, 0, 0]
+    for n in occupied {
+        if n < 0 { return .None }
+        let slot = n.to_u64()
+        if slot < 258 { bits[slot / 64] = bits[slot / 64] | (1u64 << (slot % 64)) }
+    }
+    let first = 258u64
+    for slot in 0..258 {
+        if (bits[slot / 64] & (1u64 << (slot % 64))) != 0 { continue }
+        if first < slot { return .Some((first.to_u32(), slot.to_u32())) }
+        first = slot
+    }
+    .None
 }
 
 // A path-only pin excludes inode reuse. Continue just the unchanged
@@ -953,10 +971,17 @@ test "slot flags have a fresh lifetime after the final sharing peer leaves" {
 }
 
 test "guest pipe sizes require both new slots and a traced private table" {
-    assert new_pipe_slots(.Some([0, 1, 2, 5]), 3, 4)
-    assert !new_pipe_slots(.None, 3, 4) && !new_pipe_slots(.Some([3]), 3, 4)
-    assert !new_pipe_slots(.Some([4]), 3, 4) && !new_pipe_slots(.Some([]), 4, 3)
-    assert !new_pipe_slots(.Some([]), 3, 3)
+    assert next_pipe_slots([]) == .Some((0u32, 1u32))
+    assert next_pipe_slots([5, 1, 0, 3, 999999]) == .Some((2u32, 4u32))
+    assert next_pipe_slots([-1]).is_none()
+    let used = Vec.new<i32>()
+    for i in 0..256 {
+        assert next_pipe_slots(used) == .Some((i.to_u32(), i.to_u32() + 1))
+        used.push(i.to_i32())
+    }
+    assert next_pipe_slots(used) == .Some((256u32, 257u32))
+    used.push(256)
+    assert next_pipe_slots(used).is_none()
     let data = std.bytes.Bytes.zeroed(64)
     data.put_u32_le(0, 72)
     data.put_u32_le(4, 0xc000003e)

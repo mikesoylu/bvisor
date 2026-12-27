@@ -1,4 +1,4 @@
-.PHONY: build check check-isolation-vm
+.PHONY: build check check-workloads check-isolation-vm
 
 build:
 	blood build --release -o runb
@@ -11,6 +11,11 @@ check:
 
 KERNEL ?= /boot/vmlinuz-$(shell uname -r)
 RUNTIME ?= $(CURDIR)/runb
+RUNSC ?= runsc
+PLATFORM ?= systrap
+check-workloads:
+	python3 -B tests/compare_workloads.py --runtime "$(RUNTIME)" --runsc "$(RUNSC)" --platform "$(PLATFORM)"
+
 VM_ARGS ?=
 DOCKER_VM_ARGS ?=
 check-isolation-vm:

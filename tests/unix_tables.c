@@ -20,19 +20,21 @@
 
 static char *program, *mode;
 
-static pid_t sender(void) {
+static pid_t sender(int vector) {
     int pair[2], on = 1;
     CHECK(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair) == 0);
     CHECK(setsockopt(pair[1], SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) == 0);
-    char byte = 'a';
-    struct iovec part = { &byte, 1 };
-    struct msghdr msg = { .msg_iov = &part, .msg_iovlen = 1 };
-    CHECK(sendmsg(pair[0], &msg, MSG_NOSIGNAL) == 1);
+    char body[] = "a.b", received[2] = {0};
+    struct iovec parts[] = { {body, 1}, {body + 2, 1} };
+    int count = vector ? 2 : 1;
+    struct msghdr msg = { .msg_iov = parts, .msg_iovlen = count };
+    CHECK(sendmsg(pair[0], &msg, vector ? 0 : MSG_NOSIGNAL) == count);
     union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(struct ucred))]; } c;
     msg.msg_control = c.bytes;
     msg.msg_controllen = sizeof(c.bytes);
-    byte = 0;
-    CHECK(recvmsg(pair[1], &msg, MSG_DONTWAIT) == 1 && byte == 'a');
+    parts[0] = (struct iovec){received, sizeof(received)};
+    msg.msg_iovlen = 1;
+    CHECK(recvmsg(pair[1], &msg, MSG_DONTWAIT) == count && !memcmp(received, "ab", count));
     struct cmsghdr *h = CMSG_FIRSTHDR(&msg);
     CHECK(h && h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_CREDENTIALS);
     CHECK(h->cmsg_len == CMSG_LEN(sizeof(struct ucred)) && !CMSG_NXTHDR(&msg, h));
@@ -43,16 +45,20 @@ static pid_t sender(void) {
     return ids.pid;
 }
 
-static void verify(int sole) {
+static void verify_sender(int sole, int vector) {
     pid_t expected = !strcmp(mode, "native") || (sole && !strcmp(mode, "trace")) ? getpid() : 0;
     for (int i = 0;; ++i) {
-        pid_t pid = sender();
+        pid_t pid = sender(vector);
         if (pid == expected) return;
         // A delayed exit can briefly retain a dead member. There is
         // never a grace period for a table with a live sharer.
         CHECK(pid == 0 && expected == getpid() && i < 100);
         usleep(1000);
     }
+}
+
+static void verify(int sole) {
+    verify_sender(sole, 0);
 }
 
 enum action { HOLD, REFUSED, UNSHARE, RANGE, CLOEXEC_RANGE, EXEC };
@@ -69,6 +75,30 @@ static void wait_done(int ready, int done) {
     CHECK(write(ready, "x", 1) == 1);
     read_event(done);
     _exit(0);
+}
+
+static int share_memory(void *data) {
+    struct peer *p = data;
+    wait_done(p->ready[1], p->done[0]);
+    return 0;
+}
+
+static void check_memory_peer(void) {
+    // Separate descriptor tables do not imply separate address spaces.
+    static char stack[65536] __attribute__((aligned(16)));
+    struct peer p;
+    CHECK(!pipe(p.ready) && !pipe(p.done));
+    verify_sender(1, 1);
+    p.pid = clone(share_memory, stack + sizeof(stack), CLONE_VM | SIGCHLD, &p);
+    CHECK(p.pid > 0);
+    read_event(p.ready[0]);
+    verify(1);
+    verify_sender(0, 1);
+    CHECK(write(p.done[1], "x", 1) == 1);
+    int status;
+    CHECK(waitpid(p.pid, &status, 0) == p.pid && status == 0);
+    for (int i = 0; i < 2; ++i) CHECK(!close(p.ready[i]) && !close(p.done[i]));
+    verify_sender(1, 1);
 }
 
 static void *replace(void *data) {
@@ -130,6 +160,7 @@ int main(int argc, char **argv) {
     mode = argv[1];
     verify(1);
     if (argc == 4) wait_done(atoi(argv[2]), atoi(argv[3]));
+    check_memory_peer();
     struct peer a = launch(HOLD);
     struct peer b = launch(REFUSED);
     verify(0);

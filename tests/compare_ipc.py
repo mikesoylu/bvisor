@@ -10,7 +10,7 @@ import tempfile
 from compare import fixture
 
 
-def observe_guest(ipc_only=False):
+def observe_guest(ipc_only=False, *, session=True):
     import ctypes as c
     import errno
     import json
@@ -134,6 +134,9 @@ def observe_guest(ipc_only=False):
         except OSError as error:
             results["message credentials"] = errno.errorcode[error.errno]
 
+    # Session keyrings are virtual in both runtimes. Only compare
+    # those inside runb and runsc, separately from the Linux baseline.
+    if not ipc_only and session:
         serial = libc.syscall(250, 1, b"ipc-test")
         results["session ring"] = True if serial > 0 else result(serial)
         if serial > 0:
@@ -290,21 +293,37 @@ def probe(runtime, platform, nofile, nonroot, ipc_only=False, *, observer=observ
         return json.loads(completed.stdout)
 
 
-def linux_probe(nofile, nonroot, *, observer=observe_guest):
-    """Run the IPC subset only after entering a disposable Linux IPC namespace."""
+def linux_probe(nofile, nonroot, *, observer=observe_guest, credentials=False):
+    """Use a disposable namespace. Credential comparisons also match the launcher's single-ID policy."""
     uid, gid = (123, 456) if nonroot else (0, 0)
     ipc = Path("/proc/self/ns/ipc").stat().st_ino
+    setup, drop = [], []
+    program_body = guest_source(observer, True)
+    if credentials:
+        if observer != observe_guest:
+            raise ValueError("credentials require the credential probe")
+        program_body = inspect.getsource(observer) + "\nobserve_guest(session=False)\n"
+        # Keep only namespace privileges for setpriv to configure the
+        # locked NOROOT bit. Drop every capability before the probe.
+        setup = ["--keep-caps"]
+        drop = ["setpriv", "--bounding-set=-all", "--inh-caps=-all", "--ambient-caps=-all",
+                "--securebits=+noroot,+noroot_locked", "--no-new-privs"]
     program = f"""
 import os, resource
 if os.stat("/proc/self/ns/ipc").st_ino == {ipc} or (os.getuid(), os.getgid()) != ({uid}, {gid}):
     raise RuntimeError("expected a private Linux IPC namespace and mapped caller")
 resource.setrlimit(resource.RLIMIT_NOFILE, ({nofile}, 1024))
-{guest_source(observer, True)}
+if {credentials}:
+    with open("/proc/self/status") as source:
+        fields = dict(line.rstrip().split(":", 1) for line in source if ":" in line)
+    if any(int(fields["Cap" + key], 16) for key in ("Inh", "Prm", "Eff", "Bnd", "Amb")) or int(fields["NoNewPrivs"]) != 1:
+        raise RuntimeError("expected a capability-free Linux baseline")
+{program_body}
 """
     completed = subprocess.run(
         ["unshare", "--user", f"--map-user={uid}", f"--map-group={gid}", "--ipc", "--pid",
-         "--fork", "--kill-child=SIGKILL", "--mount", "--mount-proc", "--",
-         "/usr/bin/python3", "-ISB", "-c", program],
+         "--fork", "--kill-child=SIGKILL", "--mount", "--mount-proc", *setup, "--",
+         *drop, "/usr/bin/python3", "-ISB", "-c", program],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, timeout=20, check=True,
     )
     return json.loads(completed.stdout)

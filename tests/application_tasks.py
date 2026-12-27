@@ -625,7 +625,11 @@ assert lib.syscall(218, c.c_ulong(clear)) == 1
 assert registrations() == (head, clear)
 one = c.c_ulong()
 error(errno.EFAULT, 157, 40, 1, 0, 0, 0)
-error(errno.EPERM, 274, 1, c.byref(one), c.byref(one))
+if sys.argv[1:] == ["notify"]:
+    error(errno.EPERM, 274, 1, c.byref(one), c.byref(one))
+else:
+    assert lib.syscall(274, c.c_ulong(2**32 + 1), c.byref(one), c.byref(one)) == 0 and one.value == head
+error(errno.EPERM, 274, -1, c.byref(one), c.byref(one))
 error(errno.EFAULT, 274, 0, 1, c.byref(one))
 assert one.value == 24
 error(errno.EFAULT, 274, 0, c.byref(one), 1)

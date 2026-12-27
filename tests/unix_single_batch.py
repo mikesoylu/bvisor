@@ -76,6 +76,11 @@ def exercise(shared=False):
 
 
 exercise()
+child = os.fork()
+if child == 0:
+    exercise()
+    os._exit(0)
+assert os.waitpid(child, 0) == (child, 0)
 ready = threading.Event()
 helper = threading.Thread(target=ready.wait)
 helper.start()

@@ -1490,8 +1490,8 @@ static void test_unix_payload(pid_t expected) {
     CHECK(getuid() == 123 && getgid() == 456);
     test_unix_wait(SOCK_STREAM, expected);
     test_unix_wait(SOCK_SEQPACKET, expected);
-    // Only a sole traced init may use its private vector directly.
-    pid_t vector_pid = getpid() == 1 ? expected : 0;
+    // A traced exec task has a private vector in its own address space.
+    pid_t vector_pid = expected;
     int kinds[] = {SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET};
     for (unsigned i = 0; i < sizeof(kinds)/sizeof(kinds[0]); ++i) {
         int pair[2], on = 1;
@@ -1576,7 +1576,7 @@ static void test_unix_payload(pid_t expected) {
 
 // Send through the same descriptor before and after changes to the
 // primary IDs and group list. No callback may keep a previous identity.
-static void test_unix_transitions(void) {
+static void test_unix_transitions(int direct) {
     test_completion_sender();
     pid_t child = fork();
     CHECK(child >= 0);
@@ -1588,7 +1588,7 @@ static void test_unix_transitions(void) {
         struct msghdr msg = { .msg_iov = parts, .msg_iovlen = 2 };
         CHECK(setresgid(456, 456, 456) == 0);
         CHECK(sendmsg(pair[0], &msg, 0) == 6);
-        check_unix_sender(pair[1], 0);
+        check_unix_sender(pair[1], direct ? getpid() : 0);
         CHECK(setegid(457) == 0);
         CHECK(sendmsg(pair[0], &msg, 0) == -1 && errno == EPERM);
         msg.msg_iovlen = 1;
@@ -1599,14 +1599,14 @@ static void test_unix_transitions(void) {
         for (unsigned i = 0; i < 2048; ++i) groups[i] = 1000 + i;
         CHECK(setgroups(2048, groups) == 0);
         CHECK(sendmsg(pair[0], &msg, 0) == 6);
-        check_unix_sender(pair[1], 0);
+        check_unix_sender(pair[1], direct ? getpid() : 0);
         CHECK(setresgid(457, 457, 457) == 0);
         CHECK(sendmsg(pair[0], &msg, 0) == 6);
-        check_unix_sender(pair[1], 0);
+        check_unix_sender(pair[1], direct ? getpid() : 0);
         CHECK(setresuid(123, 123, 123) == 0);
         for (int i = 0; i < 8; ++i) {
             CHECK(sendmsg(pair[0], &msg, 0) == 6);
-            check_unix_sender(pair[1], 0);
+            check_unix_sender(pair[1], direct ? getpid() : 0);
         }
         _exit(0);
     }
@@ -1733,7 +1733,7 @@ int main(int argc, char **argv) {
         CHECK(prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) == 0);
         if (geteuid() == 0) {
             unchanged_credentials(0, 0);
-            test_unix_transitions();
+            test_unix_transitions(0);
             test_ipc_membership();
             test_shm_transfer();
             test_cap_transitions();
@@ -1829,7 +1829,7 @@ int main(int argc, char **argv) {
     CHECK(prctl(PR_GET_SECUREBITS, 0, 0, 0, 0) == 2);
     unchanged_credentials(0, 0);
     test_unix_caller(getpid());
-    test_unix_transitions();
+    test_unix_transitions(1);
     test_virtual_files();
     test_timers();
     test_parent_thread();

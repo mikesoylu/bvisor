@@ -155,7 +155,7 @@ def epipe():
             signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
 
-def interrupted(restart, split):
+def interrupted(restart, split, fragmented=False):
     tx, rx = socket.socketpair(type=socket.SOCK_DGRAM)
     with tx, rx:
         rx.setsockopt(level, socket.SO_PASSCRED, 1)
@@ -179,9 +179,10 @@ def interrupted(restart, split):
             os.close(reader)
             signal.signal(signal.SIGUSR1, lambda *_: None)
             signal.siginterrupt(signal.SIGUSR1, not restart)
-            body = c.create_string_buffer(b"sent")
+            body = c.create_string_buffer(b"s....ent" if fragmented else b"sent")
             address = c.addressof(body)
-            parts = (address, 1, 0, 0, address + 1, 3) if split else (address, 4)
+            offset = 5 if fragmented else 1
+            parts = (address, 1, 0, 0, address + offset, 3) if split else (address, 4)
             vector = (c.c_uint64 * len(parts))(*parts)
             header = (c.c_uint64 * 7)(0, 0, c.addressof(vector), len(parts) // 2, 0, 0, 0)
             os.write(writer, b"r")
@@ -219,12 +220,22 @@ elif mode == "blocked":
         assert not select.select([rx], [], [], .01)[0]
 else:
     identities(direct)
+    # The parent and child have different address spaces even while
+    # both are live. Exercise gaps, overlaps and control messages.
+    child = os.fork()
+    if child == 0:
+        identities(direct)
+        os._exit(0)
+    assert os.waitpid(child, 0) == (child, 0)
     reconnect()
     if direct:
         epipe()
         for split in (False, True):
             interrupted(False, split)
             interrupted(True, split)
+        if mode != "scalar":
+            interrupted(False, True, fragmented=True)
+            interrupted(True, True, fragmented=True)
         if sandbox:
             # A table shared only within this process can still send
             # plain bytes in the caller. Controls require a sole user.
