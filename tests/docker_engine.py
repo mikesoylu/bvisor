@@ -310,12 +310,13 @@ CHECKS = r"""
     bundle="${XDG_RUNTIME_DIR:-/run}/docker/containerd/daemon/io.containerd.runtime.v2.task/moby/$actor"
     runb --root "$bundle/.bvisor/tasks" export-metrics "$actor" >/tmp/queue-metrics
     awk '/^bvisor_mqueue_owned_messages_total[{]/ && $NF >= 2 { seen=1 }
+         /^bvisor_vfs_positioned_total[{]/ && $NF >= 24 { status_read=1 }
          /^bvisor_vfs_masks_total[{]/ && $NF >= 2 { reused=1 }
          /^bvisor_vfs_actor_credentials_total[{]/ && $NF >= 2 { checked=1 }
          /^bvisor_vfs_actor_inotify_total[{]/ && $NF == 4 { watched=1 }
          /^bvisor_mqueue_private_waiters[{]/ && $NF == 1 { pending=1 }
          /^bvisor_mqueue_native_waiters[{]/ && $NF == 0 { local_only=1 }
-         END { exit !(seen && reused && checked && watched && pending && local_only) }' /tmp/queue-metrics || { cat /tmp/queue-metrics; exit 1; }
+         END { exit !(seen && status_read && reused && checked && watched && pending && local_only) }' /tmp/queue-metrics || { cat /tmp/queue-metrics; exit 1; }
     docker rm -f "$actor"
     # First taskset runs in a child targeting the shell. The second
     # replaces that same shell, so its explicit PID now selects itself.

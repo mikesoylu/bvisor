@@ -49,20 +49,31 @@ priv fn queue_record(size: u64, event: MqEvent, owner: u32) -> std.bytes.Bytes {
     data
 }
 
-priv fn queue_buffers(r: Request) -> Vec<AioSlice> needs { Linux } fails { std.os.Errno } {
+// Bound the backing transfer to the full queue status record, independent
+// of how much space the application provided. A projected registration
+// can grow by a few digits beyond Linux's usual 60-byte record.
+const QUEUE_STATUS_LIMIT: u64 = 80
+
+priv fn queue_buffers(r: Request, checked: bool = false) -> Vec<AioSlice> needs { Linux } fails { std.os.Errno } {
     let parts = Vec.new<AioSlice>()
     if r.nr == 0 || r.nr == 17 {
-        parts.push(AioSlice { address: r.b, size: std.num.min(80, r.c) })
+        if checked && !file_output_range(r.b, r.c) { fail std.os.Errno { code: 14 } }
+        parts.push(AioSlice { address: r.b, size: std.num.min(QUEUE_STATUS_LIMIT, r.c) })
         return parts
     }
     if r.c == 0 { return parts }
     if r.c > 1024 { fail std.os.Errno { code: 22 } }
     let vectors = r.input(r.b, r.c * 16)?
-    let remaining = 80u64
+    let remaining = QUEUE_STATUS_LIMIT
+    let total = 0u64
     for i in 0..r.c {
         let base = std.bytes.load_u64_le(vectors, i * 16)
         let count = std.bytes.load_u64_le(vectors, i * 16 + 8)
         if count > 0x7fffffffffffffff { fail std.os.Errno { code: 22 } }
+        if checked {
+            if count > FILE_TRANSFER_LIMIT - total || !file_output_range(base, count) { fail std.os.Errno { code: 14 } }
+            total = total + count
+        }
         let size = std.num.min(count, remaining)
         if size != 0 {
             parts.push(AioSlice { address: base, size })
@@ -70,6 +81,33 @@ priv fn queue_buffers(r: Request) -> Vec<AioSlice> needs { Linux } fails { std.o
         }
     }
     parts
+}
+
+// A private queue without a projected owner still needs a backing
+// read. Linux updates the queue's access and change times on success.
+// Pass one bounded buffer, never a guest address or vector. A current
+// offset requires the same stopped-task checks as a regular file.
+fn queue_status_request(r: Request, request: FileOperation) -> Option<AioTransfer> needs { Linux } {
+    if request.op != 0 && request.op != 7 { return .None }
+    if r.nr == 327 && r.flags6 > 1 { return .None }
+    let t = AioTransfer { offset: request.offset, write: false, current: request.current }
+    t.buffers = queue_buffers(r, true) ?? { return .None }
+    for part in t.buffers { t.size = t.size + part.size }
+    if t.size == 0 || t.size > QUEUE_STATUS_LIMIT ||
+        t.offset > 0x7fffffffffffffff - FILE_TRANSFER_LIMIT { return .None }
+    .Some(t)
+}
+
+fn queue_status_worker(nr: u32, size: u64) -> bool {
+    nr == 17 && size > 0 && size <= QUEUE_STATUS_LIMIT
+}
+
+test "queue status workers accept a single bounded read and no writes" {
+    for nr in [0u32, 1, 17, 18, 19, WORKER_VECTOR, 327, 328] {
+        assert !queue_status_worker(nr, 0)
+        assert !queue_status_worker(nr, QUEUE_STATUS_LIMIT + 1)
+        assert queue_status_worker(nr, QUEUE_STATUS_LIMIT) == (nr == 17)
+    }
 }
 
 // The registration pins the process and the task's original TGID is

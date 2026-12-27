@@ -23215,7 +23215,7 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                               str(repeats), stdin=program)
                     counts.append(self.file_metrics(path)["descriptors_total"])
                 if self.transfer_stops(flags):
-                    self.assertGreaterEqual(counts[1] - counts[0], 36 * 5 - 4, counts)
+                    self.assertGreaterEqual(counts[1] - counts[0], 36 * 8 - 4, counts)
 
     def test_file_selects(self):
         program = Path(__file__).with_name("file_select.py").read_text()
@@ -28048,6 +28048,21 @@ print(os.uname().nodename)
                      if line.startswith("bvisor_mqueue_wait_decisions_total"))
         self.assertEqual(count, 49)
 
+    def test_posix_queue_status(self):
+        program = Path(__file__).with_name("posix_status.py").read_text()
+        config = self.configure("python3", "-ISB", "-c", program, "0")
+        for mode, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                totals = []
+                for repeats in (0, 24):
+                    path = self.dir / f"queue-status-{mode}-{repeats}"
+                    config["process"]["args"][-1] = str(repeats)
+                    self.save(config)
+                    self.call(*flags, "--final-metrics-log", path, "run", "-b", self.bundle,
+                              f"status-{mode}-{repeats}")
+                    totals.append(self.file_metrics(path)["positioned_total"])
+                self.assertGreaterEqual(totals[1] - totals[0], 24 * 4 - 2, totals)
+
     def test_posix_queue_ownership(self):
         path = self.dir / "payloads.log"
         program = Path(__file__).with_name("posix_owned.py").read_text()
@@ -28065,6 +28080,30 @@ print(os.uname().nodename)
         # Twelve lookups before the one-shot registration fires, one
         # before export, and ten on each queue under payload pressure.
         self.assertEqual(pinned, 43 if TRACED else 0)
+
+    def test_posix_queue_readiness(self):
+        program = Path(__file__).with_name("posix_readiness.py").read_text()
+        proc = self.checkpoint_guest(program)
+        for step, expected in enumerate(((1, 0, 0), (1, 0, 7), (0, 1, 7))):
+            if step:
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                self.assertEqual(proc.stdout.readline(), "ready\n")
+            end = time.monotonic() + 5
+            while True:
+                rows = self.call("export-metrics", "source").splitlines()
+                waits = {line.partition("{")[0]: int(line.split()[-1]) for line in rows
+                         if line.startswith("bvisor_mqueue_") and "_waiters{" in line}
+                counts = tuple(waits[f"bvisor_mqueue_{kind}_waiters"]
+                               for kind in ("private", "native", "readiness"))
+                if counts == expected:
+                    break
+                self.assertLess(time.monotonic(), end, (step, counts, expected))
+                time.sleep(.01)
+            proc.stdin.write("r")
+            proc.stdin.flush()
+        self.assertTrue(select.select([proc.stdout], [], [], 6)[0])
+        self.assertEqual(proc.stdout.readline(), "queue watchers passed\n")
+        self.assertEqual(json.loads(self.call("wait", "source"))["exitStatus"], 0)
 
     def test_posix_queue_mixed_waits(self):
         program = Path(__file__).with_name("posix_mixed.py").read_text()

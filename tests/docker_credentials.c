@@ -528,6 +528,14 @@ static void test_queue_metadata(void) {
     CHECK(!memcmp(buf, expected, (size_t)n));
     CHECK(mq_send(queue, "old", 3, 1) == 0);
     CHECK(mq_send(queue, "urgent", 6, 8) == 0);
+    // The original notice fired. Both descriptors refer to the same
+    // unlinked queue even under a different filesystem identity.
+    const char plain[] = "QSIZE:9          NOTIFY:0     SIGNO:0     NOTIFY_PID:0     \n";
+    for (int i = 0; i < 24; ++i) {
+        memset(buf, 0, sizeof(buf));
+        CHECK(preadv(i % 2 ? fd : queue, iov, 2, 0) == (ssize_t)sizeof(plain) - 1);
+        CHECK(!memcmp(buf, plain, sizeof(plain)));
+    }
     CHECK(mq_notify(queue, &none) == 0);
     change(123, 456, 0);
     struct mq_attr state;

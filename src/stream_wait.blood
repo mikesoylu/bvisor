@@ -355,7 +355,7 @@ priv fn StreamWait.sample(mut w: StreamWait, d: UdpDomain, files: SyncDomain, qu
         w.interests[j].mask = mask
     }
     if search.probes != 0 && w.registrations != w.epoll_info()? { fail std.os.Errno { code: 4 } }
-    (active, count)
+    (active || scan.private_queue, count)
 }
 
 fn StreamWait.remaining(w: StreamWait, now: u64, ptr: u64, mut pins: SubmissionPins) needs { Linux } {
@@ -480,12 +480,19 @@ priv fn StreamWait.interval(w: StreamWait) -> u64 {
     50000000
 }
 
+// A queue with a pinned generation can be the only virtual source in
+// a mixed wait. Enabling a scan does not authorize a wait. At least
+// one live interest must actually use private state on the first pass.
+fn queue_wait_scan(d: UdpDomain, queues: PosixQueues) -> bool {
+    !queues.contents.pinned.is_empty() && d.enabled && !d.external
+}
+
 // Readiness transitions can race a newly armed edge. Consume the initial
 // wake and perform another complete sample after arming. A timeout or a
 // signal never restarts the wait using the user's mutable timeout buffer.
 fn threshold_wait(mut d: UdpDomain, r: Request, closer: i32, solo: bool,
     files: SyncDomain, queues: PosixQueues, tables: FileTables, access: InlineAccess) -> bool needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
-    if !d.tcp.guarded_readiness() && !d.observe_errors(r, solo) { return false }
+    if !d.tcp.guarded_readiness() && !d.observe_errors(r, solo) && !queue_wait_scan(d, queues) { return false }
     let end = stream_deadline(r)?
     if end == 0 { return false }
     let w = StreamWait { request: r, closer, deadline: end }
@@ -501,6 +508,16 @@ fn threshold_wait(mut d: UdpDomain, r: Request, closer: i32, solo: bool,
     if !active { return false }
     let now = std.sys.Clock.now()
     if count != 0 || now >= end { w.finish(count, now, access, mut d.tcp.order); return true }
+    arm_reader(mut d, move w, files, queues, tables, access)?
+}
+
+// The edge is a wakeup hint, including when a registration fires or
+// a queue is exported while blocked. Recheck each description and use
+// the current depth source every time. Never retain the queue itself.
+priv fn arm_reader(mut d: UdpDomain, move w: StreamWait, files: SyncDomain, queues: PosixQueues,
+    tables: FileTables, access: InlineAccess) -> bool needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    let r = w.request
+    let end = w.deadline
     let total = w.interests.len()
     for p in d.tcp.readers { total = total + p.interests.len() }
     if total > UDP_POLL_BUDGET || d.tcp.readers.len() >= UDP_POLL_FILES { r.respond(0, 11); return true }
@@ -517,18 +534,21 @@ fn threshold_wait(mut d: UdpDomain, r: Request, closer: i32, solo: bool,
 }
 
 // With no IP endpoints the private file table can complete immediate
-// select calls on its own. Transfer no pins or task handles to a wait.
-// Linux still installs changed masks and sleeps when no file is ready.
-fn file_select(k: Kernel, tasks: Vec<Task>, r: Request) -> bool needs { Linux, std.sys.Clock }
+// selects and wait for pinned queues. Transfer no pins or task handles
+// to a wait. Linux still installs changed masks and handles other sleeps.
+fn file_select(mut k: Kernel, tasks: Vec<Task>, r: Request) -> bool needs { Linux, std.sys.Clock }
     fails { Error, std.os.Errno } {
     if !k.private_tcp_options || k.system_guest || k.restricted.contains(r.fd) ||
         !k.routes.udp.enabled || k.routes.udp.external { return false }
     let w = StreamWait { request: r, closer: k.completions, deadline: STREAM_UNTIMED }
     if !w.select_set()? { return false }
     let access = output_access(tasks, r)
-    let (_, count) = w.sample(k.routes.udp, k.filesystems, k.posix, k.vfs.tables, access)?
+    let (active, count) = w.sample(k.routes.udp, k.filesystems, k.posix, k.vfs.tables, access)?
     let now = std.sys.Clock.now()
-    if count == 0 && now < w.deadline { return false }
+    if count == 0 && now < w.deadline {
+        if !active { return false }
+        return arm_reader(mut k.routes.udp, move w, k.filesystems, k.posix, k.vfs.tables, access)?
+    }
     w.deliver(count, now, access)
     true
 }

@@ -67,18 +67,25 @@ assert libc.syscall(19, fd, trailing, 2) == -1 and c.get_errno() == errno.EFAULT
 # Updating a duplicate changes both masks. No peek consumes a private
 # signal outside the old selection or drops its original sender.
 signal.pthread_kill(threading.get_ident(), second)
-absent(os.readv, fd, buffers)
+os.kill(os.getpid(), second)
+for _ in range(int(sys.argv[1]) + 1):
+    absent(os.readv, fd, buffers)
+    absent(os.read, alias, 128)
 assert second in signal.sigpending()
 assert install(alias, second) == alias
 short(fd, [32, 32, 32, 31])
 assert libc.syscall(19, alias, zeros, 2) == 0 and second in signal.sigpending()
 assert os.readv(fd, fragments) == 128
 consume(b"".join(fragments), second)
-assert second not in signal.sigpending()
-
-os.kill(os.getpid(), second)
+assert second in signal.sigpending()
+assert install(fd, first) == fd
+for _ in range(int(sys.argv[1]) + 1):
+    absent(os.readv, alias, fragments)
+assert second in signal.sigpending()
+assert install(alias, second) == alias
 assert os.readv(alias, buffers) == 128
 consume(buffers[0], second)
+assert second not in signal.sigpending()
 assert buffers[1] == b"?" * 256
 absent(os.read, fd, 256)
 
