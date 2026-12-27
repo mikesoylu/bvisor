@@ -190,6 +190,41 @@ def observe_guest():
             seen[name + " read"] = call(228, clock, stamp)
             seen[name + " resolution"] = call(229, clock, stamp)
             seen[name + " sleep"] = call(230, clock, 0, (c.c_long * 2)(), 0)
+    # Isolate raw heap changes from the interpreter's allocator. The
+    # child never shrinks below its original program break.
+    def heap():
+        return call(12, c.c_void_p())
+    read_end, write_end = os.pipe()
+    child = os.fork()
+    if not child:
+        os.close(read_end)
+        old = heap()
+        high = old + 65543
+        grow = call(12, c.c_void_p(high))
+        again = heap()
+        refused = call(12, c.c_void_p(1))
+        lower = high - 3
+        shrink = call(12, c.c_void_p(lower))
+        final = heap()
+        os.write(write_end, bytes((grow == high, again == high, refused == high,
+                                   shrink == lower, final == lower)))
+        os._exit(0)
+    os.close(write_end)
+    data = os.read(read_end, 5)
+    os.close(read_end)
+    assert os.waitpid(child, 0) == (child, 0) and len(data) == 5
+    for name, value in zip(("growth", "read", "refusal", "same page", "reread"), data):
+        seen["program break " + name] = value
+
+    import mmap
+    with mmap.mmap(-1, 4096, flags=mmap.MAP_PRIVATE) as page:
+        ptr = c.c_void_p(c.addressof(c.c_char.from_buffer(page)))
+        for name, size, mode in (("none", 1, 0), ("read", 4096, 1), ("write", 4096, 3),
+                                 ("semaphore", 4096, 11), ("unknown", 4096, 32),
+                                 ("high", 4096, 1 << 32), ("empty", 0, 1 << 32),
+                                 ("both directions", 0, 0x3000000), ("wrap", -1, 1 << 32)):
+            seen["protection " + name] = call(10, ptr, c.c_ulong(size), c.c_ulong(mode))
+        seen["protection alignment"] = call(10, c.c_void_p(ptr.value + 1), 0, 3)
     print(json.dumps(seen, sort_keys=True))
 
 

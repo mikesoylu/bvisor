@@ -16277,6 +16277,74 @@ os.write(1, b"private maps restored\n")
             self.call("restore", "-b", self.bundle, "--image-path", first, "denied", stdin="rr", code=1)
             self.assertFalse((self.root / "denied").exists())
 
+    @unittest.skipUnless(TRACED, "exact program breaks use traced address spaces")
+    def test_checkpoint_program_break(self):
+        self.checkpoint_guest(r"""
+import ctypes as c
+lib = c.CDLL(None)
+lib.syscall.restype = c.c_long
+def brk(addr=0):
+    return lib.syscall(12, c.c_void_p(addr))
+base = brk()
+assert base % 4096 == 0
+top = base + 131072
+assert brk(top - 23) == top - 23
+c.memset(top - 30, 7, 1)
+child = os.fork()
+if not child:
+    assert brk() == top - 23
+    assert brk(top) == top
+    leaf = os.fork()
+    if not leaf:
+        high = top + 65537
+        assert brk(high) == high
+        c.memset(high - 1, 42, 1)
+        for i in range(2):
+            barrier()
+            assert brk() == high and c.string_at(high - 1, 1) == bytes([42])
+            assert brk(1) == high and brk() == high
+        os._exit(14)
+    assert os.waitpid(leaf, 0) == (leaf, 14 << 8)
+    assert brk() == top and brk(1) == top
+    os._exit(15)
+assert os.waitpid(child, 0) == (child, 15 << 8)
+assert brk() == top - 23 and brk(1) == top - 23
+assert c.string_at(top - 30, 1) == bytes([7])
+os.write(1, b"exact breaks restored\n")
+""")
+        self.await_syscall("source", "61")
+        first, second = self.dir / "one", self.dir / "two"
+        self.call("checkpoint", "--image-path", first, "source")
+        self.call("delete", "-f", "source")
+        self.checkpoint_again(first, second)
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second,
+                                   "back", stdin="r"), "exact breaks restored\n")
+        image = first / "state.img"
+        raw = image.read_bytes()
+        self.assertEqual(raw[:4], b"R185")
+        end = 16 + int.from_bytes(raw[8:16], "little")
+        meta = json.loads(raw[16:end])
+        root = meta["layout"]
+        child, leaf = meta["task"]["forks"]
+        top = root["heap_end"]
+        self.assertEqual((root["program_break"], child["program_break"], leaf["program_break"]),
+                         (top - 23, top, top + 65537))
+        self.assertEqual((child["heap_end"], leaf["heap_end"]), (0, top + 69632))
+        for obj, invalid in [(root, (1, top - 4096, top, top + 1)),
+                             (child, (top - 4096, top - 23, top + 1)),
+                             (leaf, (top, top + 65536, top + 69632, 1 << 63))]:
+            original = obj["program_break"]
+            for bad in invalid:
+                obj["program_break"] = bad
+                data = json.dumps(meta).encode()
+                image.write_bytes(raw[:8] + len(data).to_bytes(8, "little") + data + raw[end:])
+                self.call("statefile", image, code=1)
+                self.call("restore", "-b", self.bundle, "--image-path", first, "bad", code=1)
+            obj["program_break"] = original
+        image.write_bytes(b"RB65" + raw[4:])
+        self.call("statefile", image, code=1)
+        image.write_bytes(raw)
+
     def test_checkpoint_fork_heaps(self):
         self.checkpoint_guest(r"""
 import ctypes as c
@@ -19397,6 +19465,32 @@ finally:
         for opts in ([], ["--new-pidns"]):
             self.call("exec", *opts, "test", "python3", "-ISB", "-c", script)
 
+    @unittest.skipUnless(TRACED, "heap ownership needs traced address spaces")
+    def test_heap_page_reuse(self):
+        source = Path(shim_cases.__file__).with_name("numa.py").read_text().split("def checkpoint():")[0]
+        self.call("do", "python3", "-ISB", "-c", source + r"""
+def brk(x=0):
+    return lib.syscall(12, c.c_void_p(x))
+start = brk()
+top = start + 64 * p
+edge = top - p
+assert brk(top) == top
+call(237, c.c_void_p(edge - p), 2 * p, 2, mask, 192, 0)
+call(157, 0x53564d41, 0, c.c_void_p(edge), p, b"tail")
+def named():
+    with open("/proc/self/maps") as maps:
+        return "[anon:tail]" in maps.read()
+assert get(edge, 2) == (2, 1)
+# A refused shrink and a same-page shrink leave the page intact.
+assert brk(1) == top and brk(top - 13) == top - 13
+assert get(edge, 2) == (2, 1)
+assert brk(edge - 1) == edge - 1
+assert lib.syscall(9, c.c_void_p(edge), p, 3, 0x100022, -1, 0) == edge
+assert get(edge - 1, 2) == (2, 1)
+assert get(edge, 2) == (0, 0)
+assert not named()
+""")
+
     def test_mapping_flag_width(self):
         self.call("do", "python3", "-ISB", "-c", """
 import ctypes as c, errno, mmap
@@ -19414,6 +19508,12 @@ for bit in (1 << 32, 1 << 63):
     assert c.get_errno() == errno.EPERM
     assert call(25, ptr, page, page, c.c_ulong(bit), None) == -1
     assert c.get_errno() == errno.EPERM
+    assert call(10, ptr, page, c.c_ulong(bit | rw)) == -1 and c.get_errno() == errno.EINVAL
+    assert call(10, ptr, 0, c.c_ulong(bit)) == 0
+    assert call(10, ptr, c.c_ulong(-1), c.c_ulong(bit)) == -1 and c.get_errno() == errno.ENOMEM
+    assert call(10, ptr, 0, c.c_ulong(bit | 0x3000000)) == -1 and c.get_errno() == errno.EINVAL
+assert call(10, ptr, page, 0) == 0 and call(10, ptr, page, rw | 8) == 0
+assert call(10, c.c_void_p(addr + 1), 0, rw) == -1 and c.get_errno() == errno.EINVAL
 assert call(25, ptr, page, page, 0, None) == addr
 assert lib.munmap(ptr, page) == 0
 """)
