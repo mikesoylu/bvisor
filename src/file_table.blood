@@ -520,7 +520,7 @@ fn FileTables.flag_reader(t: FileTables, r: Request) -> bool {
 // A traced task with a private table cannot race another slot setter.
 // If that proof no longer holds, read the task's actual descriptor
 // state instead. A pin's own FD_CLOEXEC is unrelated to its guest slot.
-fn FileTables.cached_flag(mut t: FileTables, r: Request) -> Option<u32> needs { Linux } fails { std.os.Errno } {
+fn FileTables.cached_flag(mut t: FileTables, r: Request, initial_owner: bool) -> Option<u32> needs { Linux } fails { std.os.Errno } {
     let slot = (r.a & 0xffffffff).to_u32()
     let tid = r.tid.to_i32()
     if t.used == 0 || !t.flag_reader(r) { return .None }
@@ -532,6 +532,12 @@ fn FileTables.cached_flag(mut t: FileTables, r: Request) -> Option<u32> needs { 
     } else if t.weak_pin(item.pin) {
         if !r.valid() || !t.same_description(tid, slot, item.pin) || !r.valid() { return .None }
         t.count_weak_flag(item.pin)
+        // Only after a live identity match at a private register stop.
+        // Reuse the slot proof for this caller until a table mutation.
+        // Queue flags still need the separate queue ownership checks.
+        if initial_owner && t.anonymous_watches.contains(item.pin) {
+            t.publish_initial(tid, r.file_listener(), slot.to_u64(), bit)
+        }
     } else if t.verified_slot(r)? < 0 { return .None }
     t.flag_hits = t.flag_hits + 1
     if !t.exclusive.contains(tid) { t.recovered_flags = t.recovered_flags + 1 }
@@ -568,19 +574,26 @@ fn FileTables.set_flag(mut t: FileTables, tid: i32, slot: u32, bit: Option<u32>)
 
 fn FileTables.invalidate_flags(mut t: FileTables, tid: i32, first: u32, last: u32) {
     t.discard_initial(first, last)
-    if first > last || t.used == 0 { return }
-    let .Some(id) = t.owners.lookup(tid) else { return }
-    let .Some(table) = t.tables.remove(id) else { return }
+    let _ = t.range_flags(tid, first, last, .None)
+}
+
+// Only update records already in this file table. A hole in the
+// range has no flag, and a later installation starts with its own bit.
+fn FileTables.range_flags(mut t: FileTables, tid: i32, first: u32, last: u32, bit: Option<u32>) -> bool {
+    if first > last || t.used == 0 || (bit.is_some() && !t.exclusive.contains(tid)) { return false }
+    let .Some(id) = t.owners.lookup(tid) else { return false }
+    let .Some(table) = t.tables.remove(id) else { return false }
     let keys = Vec.new<u32>()
     for slot in table.slots.keys_view() {
         if slot >= first && slot <= last { keys.push(slot) }
     }
     for slot in keys {
         if table.slots.lookup(slot) is .Some(item) {
-            table.slots.insert(slot, FileSlot { pin: item.pin })
+            table.slots.insert(slot, FileSlot { pin: item.pin, cloexec: bit, epoch: table.epoch })
         }
     }
     t.tables.insert(id, table)
+    !keys.is_empty()
 }
 
 // At a memfd_create return stop the kernel has selected an unused
@@ -690,10 +703,19 @@ priv fn FileTables.count_weak_flag(mut t: FileTables, pin: i32) {
     } else { t.queue_flags = t.queue_flags + 1 }
 }
 
+// A watched description can also have an installation record. The
+// watch stays available after a clone discards the installation record.
+// Account for the object type as well as the method of verification.
+fn FileTables.count_installed(mut t: FileTables, tid: i32, slot: u32) {
+    t.flag_hits = t.flag_hits + 1
+    if !t.anonymous_watches.is_empty() && t.entry(tid, slot) is .Some(item) &&
+        t.anonymous_watches.contains(item.pin) { t.count_weak_flag(item.pin) }
+}
+
 // Keep the object's lifetime entirely in the guest. Only eventfd,
 // timerfd, inotify and pidfd descriptions opened by the supervisor qualify.
 // Another thread could already be replacing the new slot. Start only
-// with a solitary table and compare the live slot on every use.
+// with a solitary table and compare the live slot before reuse.
 fn FileTables.observe_anonymous(mut t: FileTables, r: Request, slot: u32, fd: i32, flags: u32) needs { Linux } {
     let tid = r.tid.to_i32()
     if t.refs.len() >= t.limit || t.used >= FILE_SLOTS || t.anonymous_watches.len() >= 64 ||
@@ -1179,6 +1201,31 @@ test "only a tracked private origin proves sole use after a sharing lifetime" {
         assert t.sole_stopped_task(11) && !t.exclusive.contains(11)
         t.leave(11)
         assert !t.sole_stopped_task(11)
+    }
+}
+
+test "a private close-on-exec range updates only existing slots and never a shared table" {
+    provide { Linux } {
+        let t = FileTables { limit: 8 }
+        defer t.release()
+        let pin = open("/dev/null", CLOEXEC, 0)?
+        let _ = t.exclusive.insert(11)
+        t.record(11, 4, pin, .Some(0))
+        t.alias(11, 7, pin, 0)
+        t.alias(11, 10, pin, 0)
+        assert !t.range_flags(11, 5, 6, .None)
+        assert !t.range_flags(11, 10, 7, .None)
+        assert t.range_flags(11, 6, 0xffffffff, .None)
+        assert t.entry(11, 7) is .Some(blank) && blank.cloexec.is_none()
+        assert t.range_flags(11, 6, 0xffffffff, .Some(1))
+        assert t.entry(11, 4) is .Some(low) && low.cloexec == .Some(0)
+        assert t.entry(11, 7) is .Some(mid) && mid.cloexec == .Some(1)
+        assert t.entry(11, 10) is .Some(high) && high.cloexec == .Some(1)
+        assert t.entry(11, 8).is_none() && t.used == 3
+        t.born(11, 12, .SameProcess)
+        assert t.range_flags(12, 4, 4, .None)
+        assert !t.range_flags(12, 4, 4, .Some(1))
+        assert t.entry(11, 4) is .Some(unknown) && unknown.cloexec.is_none()
     }
 }
 

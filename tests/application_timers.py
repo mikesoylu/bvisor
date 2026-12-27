@@ -216,6 +216,16 @@ sig = signal.SIGUSR1
 signal.pthread_sigmask(signal.SIG_BLOCK, [sig])
 event = struct.pack("Qiii", 123, sig, 0, 0).ljust(64, b"\0")
 loud = create(1, event)
+# Disarming an idle timer still validates both timespecs. A fault
+# writing the previous setting leaves the timer disarmed.
+call(223, loud, 0, Spec(-1, 0, 0, 0), 0, error=errno.EINVAL)
+call(223, loud, 0, Spec(0, ns, 0, 0), 0, error=errno.EINVAL)
+call(223, loud, 0, 1, 0, error=errno.EFAULT)
+call(223, loud, 0, Spec(), 1, error=errno.EFAULT)
+for flags in (0, 1):
+    same = Spec(2, 7, 0, 0)
+    call(223, loud, flags, same, same)
+    assert list(same) == [0, 0, 0, 0]
 assert state(loud) == (0, 0)
 call(225, loud)
 call(223, loud, 0, setting(1000000), 0)
@@ -368,10 +378,15 @@ for _ in range(130):
 assert lib.syscall(222, 1, event, c.byref(timer)) == 0
 before = (c.c_long * 4)()
 new = (c.c_long * 4)(0, 0, 100, 0)
+idle = c.c_int(-1)
+assert lib.syscall(222, 1, c.c_void_p(), c.byref(idle)) == 0
+off = (c.c_long * 4)(1, 0, 0, 0)
 for _ in range(int(sys.argv[1])):
+    assert lib.syscall(223, idle, 1, off, before) == 0 and not any(before)
     assert lib.syscall(223, timer, 0, new, 0) == 0
     assert lib.syscall(224, timer, before) == 0 and 0 < before[2] <= 100
     assert lib.syscall(225, timer) == 0
+assert lib.syscall(226, idle) == 0
 assert lib.syscall(223, timer, 0, new, 0) == 0
 assert lib.syscall(223, timer, 0, (c.c_long * 4)(), 0) == 0
 assert lib.syscall(224, timer, before) == 0

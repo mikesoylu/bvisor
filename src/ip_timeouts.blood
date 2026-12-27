@@ -1,0 +1,118 @@
+namespace bvisor
+
+// Linux reports {0,0} for both an unlimited wait and an immediate
+// timeout. Preserve the distinction at the setter. A positive timeout
+// is rounded once by the queue, using the host's actual tick interval.
+@derive(std.Json, Copy)
+struct IpTimeout {
+    seconds: u64 = 0
+    micros: u32 = 0
+    immediate: bool = false
+}
+
+@derive(std.Json, Copy)
+struct IpTimeouts {
+    receive: IpTimeout = IpTimeout {}
+    send: IpTimeout = IpTimeout {}
+}
+
+fn ip_timeout_key(key: u32) -> bool { key == 20 || key == 21 || key == 66 || key == 67 }
+
+fn IpTimeouts.option(t: IpTimeouts, key: u32) -> IpTimeout {
+    if key == 20 || key == 66 { t.receive } else { t.send }
+}
+
+fn IpTimeout.value(t: IpTimeout) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.with_capacity(16)
+    data.push_u64_le(t.seconds)
+    data.push_u64_le(t.micros.to_u64())
+    data
+}
+
+fn IpTimeout.same(a: IpTimeout, b: IpTimeout) -> bool {
+    a.seconds == b.seconds && a.micros == b.micros && a.immediate == b.immediate
+}
+
+fn IpTimeouts.same(a: IpTimeouts, b: IpTimeouts) -> bool {
+    a.receive.same(b.receive) && a.send.same(b.send)
+}
+
+fn IpTimeout.until(t: IpTimeout) -> u64 needs { std.sys.Clock } {
+    if t.immediate { return std.sys.Clock.now() }
+    if t.seconds == 0 && t.micros == 0 { return 0 }
+    std.sys.Clock.now() + std.num.min(t.seconds, 9223372035) * 1000000000 + t.micros.to_u64() * 1000
+}
+
+priv fn queue_timeout(fd: i32, key: u32, data: [u8]) -> IpTimeout needs { Linux } fails { std.os.Errno } {
+    if !ip_timeout_key(key) || data.len() != 16 { fail std.os.Errno { code: 22 } }
+    let sec = std.bytes.load_u64_le(data, 0)
+    let micros = std.bytes.load_u64_le(data, 8)
+    if micros >= 1000000 { fail std.os.Errno { code: 33 } }
+    let _ = Linux.set_sock_bytes(54, fd.to_i64(), 1, key.to_i64(), data, 16)?
+    if sec > 0x7fffffffffffffff { return IpTimeout { immediate: true } }
+    if sec == 0 && micros == 0 { return IpTimeout {} }
+    let words = socket_setting(fd, key.to_i32())?
+    if words[4] != 16 || words[3] != 0 || words[2] >= 1000000 { fail std.os.Errno { code: 5 } }
+    IpTimeout { seconds: words[0].to_u64() | (words[1].to_u64() << 32), micros: words[2] }
+}
+
+fn IpTimeouts.change(mut t: IpTimeouts, fd: i32, key: u32, data: [u8]) needs { Linux } fails { std.os.Errno } {
+    let next = queue_timeout(fd, key, data)?
+    if key == 20 || key == 66 { t.receive = next } else { t.send = next }
+}
+
+// Only the original setter and the inherited endpoint touch the
+// queue mirror. Never replay both the old and new name of one option.
+fn IpTimeout.mirror(t: IpTimeout, fd: i32, key: u32) needs { Linux } fails { std.os.Errno } {
+    if !t.immediate && t.seconds == 0 && t.micros == 0 { return }
+    let data = t.value()
+    if t.immediate { data.put_u64_le(0, 0xffffffffffffffff) }
+    if !t.same(queue_timeout(fd, key, data)?) { fail std.os.Errno { code: 22 } }
+}
+
+fn IpTimeouts.markers(t: IpTimeouts) -> u32 {
+    let mask = if t.receive.immediate { 1u32 } else { 0u32 }
+    if t.send.immediate { mask | 2 } else { mask }
+}
+
+fn IpTimeout.saved(t: IpTimeout) -> bool {
+    t.seconds <= 2147483647 && t.micros < 1000000 && (!t.immediate || (t.seconds == 0 && t.micros == 0))
+}
+
+fn IpTimeout.saved_us(t: IpTimeout) -> u64 fails { Error } {
+    ensure(t.saved(), "unsupported private socket timeout")?
+    t.seconds * 1000000 + t.micros.to_u64()
+}
+
+priv fn restored_timeout(us: u64, immediate: bool) -> IpTimeout {
+    IpTimeout { seconds: us / 1000000, micros: (us % 1000000).to_u32(), immediate }
+}
+
+fn SavedInet.ip_timeouts(n: SavedInet) -> IpTimeouts {
+    IpTimeouts { receive: restored_timeout(n.tuning.receive_us, (n.ip_immediate & 1) != 0),
+        send: restored_timeout(n.tuning.send_us, (n.ip_immediate & 2) != 0) }
+}
+
+fn SavedInet.check_timeouts(n: SavedInet) fails { Error } {
+    let current = n.ip_timeouts()
+    ensure(n.ip_immediate <= 3 && current.receive.saved() && current.send.saved(), "invalid private socket timeout")?
+    if n.pending_timeouts is .Some(times) {
+        ensure(n.pending && !current.same(times) && times.receive.saved() && times.send.saved(),
+            "invalid pending TCP timeouts")?
+    }
+}
+
+fn IpTimeouts.restore_immediate(t: IpTimeouts, fd: i32) needs { Linux } fails { std.os.Errno } {
+    if t.receive.immediate { t.receive.mirror(fd, 20)? }
+    if t.send.immediate { t.send.mirror(fd, 21)? }
+}
+
+test "private timeout records keep an immediate wait distinct from infinity" {
+    let t = IpTimeouts { receive: IpTimeout { immediate: true }, send: IpTimeout { seconds: 1, micros: 87 } }
+    assert t.option(20).immediate && t.option(66).immediate && t.markers() == 1
+    assert t.option(67).saved_us()? == 1000087 && t.option(21).same(t.send)
+    assert t.receive.saved_us()? == 0 && !t.receive.same(IpTimeout {})
+    assert !restored_timeout(1, true).saved()
+    assert !restored_timeout(MAX_SOCKET_US + 1, false).saved()
+    for key in [1u32, 7, 8, 18, 19, 22, 65, 68] { assert !ip_timeout_key(key) }
+}

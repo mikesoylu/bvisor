@@ -6098,6 +6098,73 @@ os.write(1,b"TCP ports restricted\n")
         self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target, "active", stdin="r"),
                          "TCP ports restricted\n")
 
+    def test_checkpoint_ip_timeouts(self):
+        self.checkpoint_guest(r"""
+import socket as s, struct
+def put(sk, key, secs):
+    sk.setsockopt(1, key, struct.pack("ll", secs, 0))
+def get(sk, key):
+    return struct.unpack("ll", sk.getsockopt(1, key, 16))
+def empty(sk):
+    try:
+        sk.recvmsg(8)
+    except BlockingIOError:
+        return
+    raise AssertionError("missing immediate timeout")
+
+listener = s.socket()
+listener.bind(("127.0.0.1", 0))
+listener.listen()
+put(listener, 20, 1)
+put(listener, 66, -1)
+put(listener, 67, 4)
+client = s.create_connection(listener.getsockname())
+put(listener, 20, 2)
+put(listener, 21, 3)
+udp = s.socket(s.AF_INET6, s.SOCK_DGRAM)
+udp.bind(("::1", 0))
+put(udp, 66, -1)
+put(udp, 21, -1)
+for _ in range(2):
+    barrier()
+    assert get(udp, 20) == get(udp, 67) == (0, 0)
+    assert get(listener, 66) == (2, 0) and get(listener, 21) == (3, 0)
+    empty(udp)
+with listener.accept()[0] as queued:
+    assert get(queued, 20) == (0, 0) and get(queued, 67) == (4, 0)
+    empty(queued)
+    client.sendall(b"ok")
+    assert queued.recvmsg(8)[0] == b"ok"
+os.write(1, b"IP timeouts replayed\n")
+""")
+        first, second = self.dir / "first", self.dir / "second"
+        self.call("checkpoint", "--image-path", first, "source")
+        self.call("delete", "-f", "source")
+        self.checkpoint_again(first, second)
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second, "last", stdin="r"),
+                         "IP timeouts replayed\n")
+        state = second / "state.img"
+        raw = state.read_bytes()
+        self.assertEqual(raw[:4], b"R192")
+        state.write_bytes(b"R191" + raw[4:])
+        self.call("statefile", state, code=1)
+        meta = self.checkpoint_core(raw)
+        rows = [entry["inet"] for entry in meta["task"]["entries"] if entry.get("inet")]
+        listener, = (net for net in rows if net.get("pending"))
+        udp, = (net for net in rows if not net.get("tcp"))
+        self.assertEqual(udp["ip_immediate"], 3)
+        queued = listener["pending_timeouts"]
+        self.assertTrue(queued["receive"]["immediate"])
+        self.assertEqual(queued["send"]["seconds"], 4)
+        for record, field, bad in ((listener, "ip_immediate", 1), (udp, "ip_immediate", 4),
+                                   (queued["receive"], "seconds", 1), (queued["send"], "micros", 1000000),
+                                   (udp, "pending_timeouts", queued)):
+            old = record.get(field)
+            record[field] = bad
+            state.write_bytes(self.replace_checkpoint_core(raw, meta))
+            self.call("statefile", state, code=1)
+            record[field] = old
+
     def test_checkpoint_tcp_receive_window(self):
         self.checkpoint_guest(r"""
 import select, socket as s
@@ -15453,6 +15520,39 @@ os.write(1, b'IPC limits preserved\n')
             path.write_bytes(raw[:8] + len(header).to_bytes(8, "little") + header + raw[16+n:])
             self.call("statefile", path, code=1)
 
+    def test_checkpoint_message_order(self):
+        self.checkpoint_guest(r"""
+import ctypes as c, struct
+lib = c.CDLL(None, use_errno=True)
+q = lib.msgget(0, 0o600)
+assert q >= 0
+def send(kind):
+    assert lib.msgsnd(q, struct.pack("qI", kind, kind), 4, 2048) == 0
+def receive(selector, expected, flags=0):
+    data = c.create_string_buffer(12)
+    assert lib.msgrcv(q, data, 4, selector, flags | 2048) == 4
+    assert data.raw == struct.pack("qI", expected, expected)
+for kind in range(1, 21):
+    send(kind)
+for kind in (6, 1, 20, 3, 14):
+    receive(kind, kind)
+for kind in (34, 21, 33):
+    send(kind)
+barrier()
+order = [2, 4, 5, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 34, 21, 33]
+for index, kind in enumerate(order):
+    receive(index, kind, 16384)
+for kind in order:
+    receive(0, kind)
+assert lib.msgctl(q, 0, 0) == 0
+os.write(1, b"message queue replayed\n")
+""")
+        target = self.dir / "queue"
+        self.call("checkpoint", "--image-path", target, "source")
+        self.call("delete", "-f", "source")
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target, "last", stdin="r"),
+                         "message queue replayed\n")
+
     def test_checkpoint_ipc(self):
         self.configure("/bin/sleep", "30")
         self.launch()
@@ -23479,9 +23579,9 @@ assert lib.syscall(131, bad, None) == -1 and c.get_errno() == errno.EACCES
                       application_timers.with_host_disarm(application_timers.COUNTER), str(repeats))
             counts.append(next(int(row.split()[-1]) for row in path.read_text().splitlines()
                                if row.startswith("bvisor_task_completions_total")))
-        # Both queries and timer_settime should complete inside Blood.
+        # Two queries, a silent arm and an idle signal disarm per loop.
         # Linux allocates the timer ID and removes the backing object.
-        self.assertGreaterEqual(counts[1] - counts[0], 235, counts)
+        self.assertGreaterEqual(counts[1] - counts[0], 315, counts)
 
     @unittest.skipUnless(TRACED, "requires traced POSIX timer calls")
     def test_timer_trace(self):
@@ -25557,6 +25657,20 @@ with tempfile.TemporaryDirectory(dir="/tmp") as base:
                 self.assertEqual(result.stdout, "pipe sizes passed\n")
                 self.assertEqual(fcntl.fcntl(w, fcntl.F_GETPIPE_SZ), original)
 
+    def test_range_flags(self):
+        program = Path(__file__).with_name("range_flags.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"range-flags{i}"
+                out = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "range flags passed\n")
+                counts = self.file_metrics(report)
+                if self.transfer_stops(flags):
+                    self.assertGreaterEqual(counts["installed_flags_total"], (5 + 5 + 4 + 5) * 12)
+                    self.assertGreaterEqual(counts["anonymous_flags_total"], 4 * 12)
+                else:
+                    self.assertEqual(counts["installed_flags_total"], 0)
+
     def test_installed_flags(self):
         program = Path(__file__).with_name("installed_flags.py").read_text()
         for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
@@ -25579,9 +25693,13 @@ with tempfile.TemporaryDirectory(dir="/tmp") as base:
                 report = self.dir / f"socket-flags{i}"
                 out = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=program)
                 self.assertEqual(out, "socket flags passed\n")
-                count = self.file_metrics(report)["socket_flags_total"]
+                metrics = self.file_metrics(report)
+                count = metrics["socket_flags_total"]
                 if self.transfer_stops(flags):
                     self.assertGreaterEqual(count, 3 * 7 * 10)
+                    # The private pair and its alias both get repeated
+                    # queries before the first fork discards slot records.
+                    self.assertGreaterEqual(metrics["installed_flags_total"], 12)
                 else:
                     self.assertEqual(count, 0)
 
@@ -25606,8 +25724,10 @@ with tempfile.TemporaryDirectory(dir="/tmp") as base:
                 report = self.dir / f"anonymous-flags{i}"
                 out = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=program)
                 self.assertEqual(out, "anonymous flags passed\n")
-                count = self.file_metrics(report)["anonymous_flags_total"]
+                metrics = self.file_metrics(report)
+                count = metrics["anonymous_flags_total"]
                 if self.transfer_stops(flags):
+                    self.assertGreaterEqual(metrics["installed_flags_total"], 6)
                     # Three types, two creation flags, three aliases,
                     # including live checks in separate file tables.
                     self.assertGreaterEqual(count, 3 * 2 * 3 * 12)
@@ -29778,6 +29898,20 @@ receipt_rounds = 6
                 self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
                                  "TCP timestamps passed\n")
 
+    def test_ip_batch_refresh(self):
+        program = Path(__file__).with_name("ip_batch_refresh.py").read_text()
+        for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
+                                 "batch refresh passed\n")
+
+    def test_ip_timeouts(self):
+        program = Path(__file__).with_name("ip_timeouts.py").read_text()
+        for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
+                                 "IP timeouts passed\n")
+
     def test_ip_socket_policy(self):
         program = Path(__file__).with_name("ip_socket_policy.py").read_text()
         for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
@@ -30689,6 +30823,10 @@ for command, error in ((258, errno.EACCES), (259, errno.EINVAL)):
             for index, names in ((1, ["msgctl", "shmctl"]), (2, ["semctl"]))])
         self.save(cfg)
         self.call("run", "-b", self.bundle, "control")
+
+    def test_message_order(self):
+        program = Path(__file__).with_name("message_order.py").read_text()
+        self.assertEqual(self.call("do", "python3", "-ISB", "-", stdin=program), "message order passed\n")
 
     def test_sysv_ipc(self):
         program = Path(__file__).with_name("sysv.py").read_text()
@@ -33648,6 +33786,27 @@ os._exit(0)
             self.call("delete", "-f", "test")
             self.assertEqual(proc.wait(timeout=5), 0)
             self.assertEqual(idle.recv(1), b"")
+
+    def test_forward_pending_shutdown(self):
+        remote = self.forwarding_service()
+        proc = self.forward_process("test", f"0:{remote}")
+        self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+        addr = ("127.0.0.1", int(proc.stdout.readline()))
+        with contextlib.ExitStack() as stack:
+            # Stop before accept so the clients and the exit notification
+            # are ready together. No guest relay exists to close these peers.
+            proc.send_signal(signal.SIGSTOP)
+            try:
+                self.assertEqual(os.waitid(os.P_PID, proc.pid, os.WSTOPPED).si_status,
+                                 signal.SIGSTOP)
+                peers = [stack.enter_context(socket.create_connection(addr, timeout=5))
+                         for _ in range(4)]
+                self.call("delete", "-f", "test")
+            finally:
+                proc.send_signal(signal.SIGCONT)
+            self.assertEqual(proc.wait(timeout=5), 0)
+            for peer in peers:
+                self.assertEqual(peer.recv(1), b"")
 
     def test_forward_capacity(self):
         limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]

@@ -35,8 +35,7 @@ struct MsgQueue {
     receiver_view: IpcPidView = IpcPidView {}
     bytes: u64 = 0
     limit: u64 = QUEUE_BYTES
-    next: u64 = 0
-    inbox: Map<u64, std.bytes.Bytes> = Map.new<u64, std.bytes.Bytes>()
+    inbox: MessageInbox = MessageInbox {}
     waiting: PendingQueue<Delivery> = PendingQueue {}
 }
 
@@ -87,17 +86,14 @@ fn get_queue(mut domain: QueueDomain, actor: IpcCaller, r: Request, mut d: TaskC
 // msgrcv chooses by position, exact type, excluded type, or lowest
 // positive type no greater than the magnitude of a negative selector.
 fn find_message(q: MsgQueue, selector: u64, flags: u64) -> Option<u64> {
-    let keys = q.inbox.keys_view()
-    if (flags & MSG_COPY) != 0 {
-        if selector >= keys.len() { return .None }
-        return .Some(keys[selector])
-    }
+    if (flags & MSG_COPY) != 0 { return q.inbox.at(selector) }
+    if q.inbox.first == NO_MESSAGE { return .None }
+    if selector == 0 { return .Some(q.inbox.first) }
     let best = Option<u64>.None
     let bound = if selector > 0x7fffffffffffffff { 0xffffffffffffffff - selector + 1 } else { 0u64 }
-    for key in keys {
-        if selector == 0 { return .Some(key) }
-        let .Some(body) = q.inbox.get_view(key) else { continue }
-        let kind = std.bytes.load_u64_le(body.view_range(0, 8), 0)
+    let key = q.inbox.first
+    while key != NO_MESSAGE {
+        let kind = std.bytes.load_u64_le(q.inbox.slots[key].body, 0)
         if bound != 0 {
             if kind <= bound {
                 best = .Some(key)
@@ -105,6 +101,7 @@ fn find_message(q: MsgQueue, selector: u64, flags: u64) -> Option<u64> {
                 bound = kind - 1
             }
         } else if (kind == selector) != ((flags & MSG_EXCEPT) != 0) { return .Some(key) }
+        key = q.inbox.slots[key].next
     }
     best
 }
@@ -128,8 +125,7 @@ fn deliver(mut q: MsgQueue, mut op: Delivery, tasks: Vec<Task>) -> bool needs { 
         if r.complete(0, 0) {
             // The original snapshot stays with a blocked sender until
             // the reply succeeds. Hand it to the inbox exactly once.
-            q.inbox.insert(q.next, std.mem.replace(mut op.body, std.bytes.Bytes.new()))
-            q.next = q.next + 1
+            q.inbox.push(std.mem.replace(mut op.body, std.bytes.Bytes.new()))
             q.bytes = q.bytes + r.c
             q.sent = Linux.seconds(0).to_u64()
             q.sender = sender
@@ -143,8 +139,7 @@ fn deliver(mut q: MsgQueue, mut op: Delivery, tasks: Vec<Task>) -> bool needs { 
         r.respond(0, 42)
         return true
     }
-    let .Some(data) = q.inbox.get_view(key) else { r.respond(0, 42); return true }
-    let bytes = data.len() - 8
+    let bytes = q.inbox.slots[key].body.len() - 8
     if bytes > r.c {
         if (r.e & MSG_NOERROR) == 0 { r.respond(0, 7); return true }
         // Linux can truncate a destructive receive. An indexed copy
@@ -153,13 +148,13 @@ fn deliver(mut q: MsgQueue, mut op: Delivery, tasks: Vec<Task>) -> bool needs { 
     }
     let size = std.num.min(bytes, r.c)
     let receiver = if op.pid != 0 { op.pid } else { queue_pid(r) }
-    let errno = r.ipc_output(tasks, r.b, data.view_range(0, size + 8))
+    let errno = r.ipc_output(tasks, r.b, q.inbox.slots[key].body.view_range(0, size + 8))
     // Linux dequeues the selected message before copying it to the
     // caller. Even EFAULT consumes a destructive receive and updates
     // receiver metadata. A cancelled request or MSG_COPY never does.
     if errno != 0 && errno != 14 { r.respond(0, errno); return true }
     if r.complete(if errno == 0 { size } else { 0 }, errno) && (r.e & MSG_COPY) == 0 {
-        let _ = q.inbox.shift_remove(key)
+        q.inbox.consume(key)
         q.bytes = q.bytes - bytes
         q.received = Linux.seconds(0).to_u64()
         q.receiver = receiver
@@ -318,7 +313,7 @@ test "SysV selectors preserve FIFO order and lowest negative type" {
     for kind in [9u64, 2u64, 2u64, 4u64] {
         let buf = std.bytes.Bytes.new()
         buf.push_u64_le(kind)
-        q.inbox.insert(q.inbox.len(), buf)
+        q.inbox.push(move buf)
     }
     assert find_message(q, 0, 0) == .Some(0)
     assert find_message(q, 2, 0) == .Some(1)

@@ -17,6 +17,13 @@ struct EndpointRead {
     stamps: DatagramStamps = DatagramStamps {}
 }
 
+// Snapshot the timeout on the request. A refreshed arrival or
+// low-water observation cannot change the duration of this wait.
+fn RouteWait.read_deadline(w: RouteWait, ep: EndpointRead) -> u64 needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if ep.local_stream { return w.ip_timeout.until() }
+    route_deadline(w.reader)?
+}
+
 fn EndpointRead.accepted(ep: EndpointRead) -> bool {
     if ep.family == 1 { return ep.protocol == 0 && (ep.kind == 1 || ep.kind == 2 || ep.kind == 5) }
     if ep.family != 2 && ep.family != 10 { return false }
@@ -64,7 +71,10 @@ priv fn endpoint_packet(mut w: RouteWait, ep: EndpointRead, mut pins: Submission
 priv fn endpoint_attempt(mut w: RouteWait, ep: EndpointRead, mut pins: SubmissionPins, mut replies: DatagramReplies,
     mut scratch: DatagramScratch)
     -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
-    let flags = w.io.flags
+    // Immediate timeouts still deliver any available prefix. Do
+    // not park the next entry of a recvmmsg or arm a low-water wait.
+    // Keep the original flags intact for the trace receipt.
+    let flags = if ep.local_stream && w.ip_timeout.immediate { w.io.flags | 64 } else { w.io.flags }
     w.read_check = 0
     let wait_all = ep.kind == 1 && (flags & 0x2103) == 256
     // A timed receive or WAITALL can consume bytes before the low
@@ -75,11 +85,12 @@ priv fn endpoint_attempt(mut w: RouteWait, ep: EndpointRead, mut pins: Submissio
     // control records which cannot be reconstructed after the fact.
     let collect = w.recoverable && (w.io.control_size == 0 || ep.local_stream) && (flags & 0x2043) == 0
     if collect && !wait_all && w.deadline == 0 && w.read_watch < 0 {
-        w.deadline = route_deadline(w.reader)?
+        w.deadline = w.read_deadline(ep)?
     }
     collect = collect && (wait_all || w.deadline != 0) && w.read_watch < 0
     let whole = (flags & 256) != 0 && ((flags & 2) != 0 || w.io.control_size != 0)
-    if !collect && ep.protocol == 6 && (w.lowat > 1 || whole) && stream_read_wait(mut w, ep)? { return false }
+    if !collect && ep.protocol == 6 && (flags & 64) == 0 && (w.lowat > 1 || whole) &&
+        stream_read_wait(mut w, ep)? { return false }
     let n = try { endpoint_packet(mut w, ep, mut pins, mut replies, mut scratch)? } catch {
         std.os.Errno { code: 11 } => {
             if (flags & 0x2041) != 0 || (Linux.fcntl(w.reader, 3, 0)? & 0x800) != 0 { fail std.os.Errno { code: 11 } }
@@ -87,7 +98,7 @@ priv fn endpoint_attempt(mut w: RouteWait, ep: EndpointRead, mut pins: Submissio
                 endpoint_shutdown(w)?
                 0u64
             } else {
-                if w.deadline == 0 { w.deadline = route_deadline(w.reader)? }
+                if w.deadline == 0 { w.deadline = w.read_deadline(ep)? }
                 if (wait_all || collect) && w.progress > 0 { w.check_stream_tail(ep) }
                 return false
             }
@@ -97,7 +108,7 @@ priv fn endpoint_attempt(mut w: RouteWait, ep: EndpointRead, mut pins: Submissio
     w.progress = w.progress + n
     if (wait_all || (collect && w.progress < std.num.min(w.lowat, AIO_TRANSFER))) && n != 0 && endpoint_more(w, ep) &&
         (flags & 64) == 0 && (Linux.fcntl(w.reader, 3, 0)? & 0x800) == 0 {
-        if w.deadline == 0 { w.deadline = route_deadline(w.reader)? }
+        if w.deadline == 0 { w.deadline = w.read_deadline(ep)? }
         // EOF has no new timestamp. Keep the last payload observation
         // until the next prefix or the end of this message.
         if ep.local_stream && ep.stamps.capture() { w.endpoint = .Some(ep) }
@@ -136,7 +147,8 @@ fn endpoint_error(w: RouteWait, code: u32) needs { Linux, std.sys.Clock } {
 // Complete a batch up to the first blocked entry, without keeping any
 // guest buffer mapped during the wait. MSG_WAITFORONE sets DONTWAIT
 // on all but the first entry through mmsg_entry.
-priv fn drain_endpoint(mut w: RouteWait, ep: EndpointRead, access: InlineAccess, mut replies: DatagramReplies)
+priv fn drain_endpoint(mut w: RouteWait, ep: EndpointRead, access: InlineAccess, mut replies: DatagramReplies,
+    streams: LoopStreams)
     -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     // Share output pins only within this synchronous drain. A parked
     // wakeup has no access to the leader handle or old memory maps.
@@ -144,6 +156,7 @@ priv fn drain_endpoint(mut w: RouteWait, ep: EndpointRead, access: InlineAccess,
     defer release_pins(pins)
     let scratch = DatagramScratch { base: 0, capacity: 0 }
     defer { if scratch.base != 0 { Linux.free(scratch.base) } }
+    let refresh = ep.local_stream && w.cookie != 0
     while true {
         if !endpoint_attempt(mut w, ep, mut pins, mut replies, mut scratch)? { return false }
         if w.request.nr != 299 { w.request.respond(w.progress, 0); return true }
@@ -155,6 +168,17 @@ priv fn drain_endpoint(mut w: RouteWait, ep: EndpointRead, access: InlineAccess,
         if !w.batch.advance() { return true }
         w.deadline = 0
         w.io = snapshot_vectors(endpoint_entry(w)?, 0, ip_iov_limit(ep.family))?
+        // An alias can change these settings while a receive is parked.
+        // Finish that entry under its original policy. The next entry
+        // starts a fresh receive, and the rest of this drain is synchronous.
+        if refresh && (w.io.flags & 0x2041) == 0 {
+            refresh = false
+            if streams.by_cookie.lookup(w.cookie) is .Some(i) {
+                w.ip_timeout = streams.sockets[i].ip.timeouts.receive
+                w.lowat = streams.sockets[i].ip.lowat.to_u64()
+                w.recoverable = (w.lowat > 1 || (w.io.flags & 256) != 0) && replies.tracked(w.request)
+            }
+        }
     }
     false
 }
@@ -164,7 +188,7 @@ fn endpoint_read(mut w: RouteWait, ep: EndpointRead, access: InlineAccess, mut r
     -> bool needs { Linux, std.sys.Clock } {
     let before = w.progress
     let failed = false
-    let done = try { drain_endpoint(mut w, ep, access, mut replies)? } catch {
+    let done = try { drain_endpoint(mut w, ep, access, mut replies, streams)? } catch {
         std.os.Errno { code } => {
             failed = true
             if ep.local_stream && w.request.nr == 299 && w.batch.done > 0 {
@@ -223,12 +247,12 @@ priv fn start_endpoint_read(mut d: RouteDomain, channel: i32, r: Request, sixth:
 // The stopped path and a parked call parse exactly the same vector,
 // address, control and low-water fields.
 priv fn endpoint_wait(ep: EndpointRead, fd: i32, r: Request, sixth: u64, batch: RouteBatch,
-    plan: DeferredTransfer = DeferredTransfer {}) -> RouteWait needs { Linux } fails { std.os.Errno } {
+    ip_timeout: IpTimeout = IpTimeout {}, plan: DeferredTransfer = DeferredTransfer {}) -> RouteWait needs { Linux } fails { std.os.Errno } {
     let entry = if r.nr == 299 { mmsg_entry(r, 0)? } else { r }
     let io = if r.nr == 45 { RouteIO { name: r.e, size_ptr: sixth, flags: (r.d & 0xffffffff).to_u32() } }
         else if r.nr == 0 || r.nr == 19 { plan.input(r)? }
         else { snapshot_vectors(entry, 0, ip_iov_limit(ep.family))? }
-    let w = RouteWait { request: r, io, batch, reader: fd, cookie: 0, deadline: 0, endpoint: .Some(ep) }
+    let w = RouteWait { request: r, io, batch, reader: fd, cookie: 0, deadline: 0, endpoint: .Some(ep), ip_timeout }
     if ep.protocol == 6 && (w.io.flags & 0x2041) == 0 {
         w.lowat = if ep.local_stream { ep.lowat.to_u64() } else { socket_scalar(fd, 18)?.to_u64() }
     }
@@ -254,14 +278,14 @@ fn ready_stream_sequence(count: u64, flags: u64, timeout: u64) -> bool {
 }
 
 fn LoopStreams.receive_sequence(mut streams: LoopStreams, ep: EndpointRead, cookie: u64, fd: i32,
-    r: Request, access: InlineAccess) -> Option<u64> needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    r: Request, access: InlineAccess, timeout: IpTimeout) -> Option<u64> needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     if !r.high_transfer() || !ep.local_stream || ep.protocol != 6 || cookie == 0 ||
         r.nr != 299 || !ready_stream_sequence(r.c, r.d, r.e) { return .None }
     let batch = RouteBatch { limit: mmsg_limit(r)? }
-    let w = endpoint_wait(ep, fd, r, 0, batch)?
+    let w = endpoint_wait(ep, fd, r, 0, batch, timeout)?
     defer close(w.read_watch)
     let replies = DatagramReplies {}
-    let done = try { drain_endpoint(mut w, ep, access, mut replies)? } catch {
+    let done = try { drain_endpoint(mut w, ep, access, mut replies, streams)? } catch {
         std.os.Errno { code } => {
             if w.batch.done == 0 { fail std.os.Errno { code } }
             streams.batch_error(cookie, code.to_u32())
@@ -294,7 +318,7 @@ test "synchronous stream sequences require nonblocking tails on every alias" {
 // Other IP reads can complete a single immediately available message.
 // the register stop. A blocked attempt has consumed no stream bytes.
 // Keep wait-all and timed batches on their existing queue from entry.
-fn ready_ip_message(ep: EndpointRead, fd: i32, r: Request, sixth: u64, access: InlineAccess)
+fn ready_ip_message(ep: EndpointRead, fd: i32, r: Request, sixth: u64, access: InlineAccess, timeout: IpTimeout = IpTimeout {})
     -> Option<u64> needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     if !r.high_transfer() || !ep.accepted() || (ep.protocol != 6 && ep.protocol != 17) ||
         (!(r.nr == 45 && ep.local_stream) && r.nr != 47 && r.nr != 299) { return .None }
@@ -306,7 +330,7 @@ fn ready_ip_message(ep: EndpointRead, fd: i32, r: Request, sixth: u64, access: I
         batch.limit = mmsg_limit(r)?
         if batch.limit != 1 { return .None }
     }
-    let w = endpoint_wait(ep, fd, r, sixth, batch)?
+    let w = endpoint_wait(ep, fd, r, sixth, batch, timeout)?
     ready_endpoint(mut w, ep, access)?
 }
 
@@ -331,7 +355,7 @@ priv fn ready_endpoint(mut w: RouteWait, ep: EndpointRead, access: InlineAccess)
 }
 
 fn queue_endpoint_read(mut d: RouteDomain, ep: EndpointRead, fd: i32, r: Request, sixth: u64, access: InlineAccess,
-    plan: DeferredTransfer = DeferredTransfer {}) -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    timeout: IpTimeout = IpTimeout {}, plan: DeferredTransfer = DeferredTransfer {}) -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     let batch = RouteBatch {}
     let cookie = 0u64
     let short = false
@@ -352,9 +376,9 @@ fn queue_endpoint_read(mut d: RouteDomain, ep: EndpointRead, fd: i32, r: Request
             short = d.udp.tcp.sockets[i].ip.error != 0
         }
     }
-    let w = endpoint_wait(ep, fd, r, sixth, batch, plan)?
+    let w = endpoint_wait(ep, fd, r, sixth, batch, timeout, plan)?
     w.cookie = cookie
-    if short { w.io.flags = w.io.flags | 64; w.lowat = 1 }
+    if short { w.ip_timeout = IpTimeout { immediate: true } }
     if plan.cookie != 0 {
         if !ep.local_stream || ep.protocol != 6 || plan.listener != r.fd ||
             !plan.local_bytes() || !d.udp.replies.tracked(r) { fail std.os.Errno { code: 5 } }
