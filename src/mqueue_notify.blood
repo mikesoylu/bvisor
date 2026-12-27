@@ -17,6 +17,7 @@ fn FilterConfig.queue_lifetime(config: FilterConfig) -> bool {
 
 @derive(Copy)
 struct MqEvent {
+    callback: Option<QueueCallback> = .None
     signal: u32 = 0
     value: u64 = 0
     signal_zero: bool = false
@@ -48,16 +49,20 @@ priv fn queue_event(data: [u8]) -> MqEvent fails { std.os.Errno } {
     if data.len() != 64 { fail std.os.Errno { code: 14 } }
     let kind = std.bytes.load_u32_le(data, 12)
     if kind == 1 { return MqEvent {} } // SIGEV_NONE
-    if kind == 2 { fail std.os.Errno { code: 1 } } // libc netlink callback
+    if kind == 2 { fail std.os.Errno { code: 1 } } // needs a verified private callback socket
     let signal = std.bytes.load_u32_le(data, 8)
     if kind != 0 || signal > 64 { fail std.os.Errno { code: 22 } }
     if signal == 0 { return MqEvent { signal_zero: true } }
     MqEvent { signal, value: std.bytes.load_u64_le(data, 0) }
 }
 
-fn PosixQueues.withdraw(mut q: PosixQueues, i: u64) needs { Linux } {
+fn PosixQueues.withdraw(mut q: PosixQueues, i: u64, fired: bool = false) needs { Linux } {
     let notice = q.notices.swap_remove(i) ?? { return }
     q.contents.release_depth(notice.device, notice.inode)
+    if notice.event.callback is .Some(callback) {
+        if !notice.event.muted && !readable(notice.pin, 0) { callback.send(fired) }
+        close(callback.writer)
+    }
     close(notice.pin)
     close(notice.receiver_ns)
     close(notice.queue)
@@ -81,11 +86,22 @@ fn PosixQueues.index(q: PosixQueues, fd: i32) -> Option<u64> needs { Linux } fai
     .None
 }
 
-fn register_queue(mut q: PosixQueues, r: Request, root: i32, reader: u32) needs { Linux } fails { std.os.Errno } {
+fn register_queue(mut q: PosixQueues, r: Request, root: i32, reader: u32, mut routes: RouteDomain,
+    tasks: TaskIdentities) needs { Linux } fails { std.os.Errno } {
     let adding = r.b != 0
-    let event = if adding { queue_event(r.input(r.b, 64)?)? } else { MqEvent {} }
-    let fd = r.held_file()?
     let keep = false
+    let event = MqEvent {}
+    let endpoint = 0u64
+    if adding {
+        let data = r.input(r.b, 64)?
+        if std.bytes.load_u32_le(data, 12) == 2 {
+            let (callback, index) = queue_callback(routes, r, tasks.callback_group(r.tid), data)?
+            event.callback = .Some(callback)
+            endpoint = index
+        } else { event = queue_event(data)? }
+    }
+    defer { if !keep && event.callback is .Some(callback) { close(callback.writer) } }
+    let fd = r.held_file()?
     defer { if !keep { close(fd) } }
     if fs_type(fd)? != MQUEUE_FS { fail std.os.Errno { code: 9 } }
     // A donated description from another IPC namespace could receive
@@ -126,6 +142,7 @@ fn register_queue(mut q: PosixQueues, r: Request, root: i32, reader: u32) needs 
     }
     if readable(pin, 0) || !r.valid() { fail std.os.Errno { code: 3 } }
     if !r.complete(0, 0) { return }
+    if event.callback.is_some() { routes.sockets[endpoint].callback_only = true }
     q.serial = q.serial + 1
     q.contents.retain_depth(st[0], st[1], QueueDepth { maximum: attr[1], size: attr[2], current: attr[3] })
     q.notices.push(MqNotice { serial: q.serial, listener: r.fd, owner, guest: process.guest, view, pin, receiver_ns, queue: fd,
@@ -180,7 +197,7 @@ fn PosixQueues.deliver(mut q: PosixQueues, sender: MqDelivery) needs { Linux } {
     for i in 0..q.notices.len() {
         let notice = q.notices[i]
         if notice.serial != sender.serial { continue }
-        defer q.withdraw(i)
+        defer q.withdraw(i, true)
         if notice.event.signal == 0 || notice.event.muted || readable(notice.pin, 0) { return }
         let ptr = copy_in(queue_signal(notice.event, sender)) ?? { return }
         defer Linux.free(ptr)

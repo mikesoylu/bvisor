@@ -11832,6 +11832,49 @@ os.write(1, b'legacy limits\\n')
         self.call("statefile", path, code=1)
 
     @unittest.skipUnless(TRACED, "requires private tracked queue registrations")
+    def test_checkpoint_queue_callbacks(self):
+        self.cmd.append("--netlink-route")
+        proc = self.checkpoint_guest(r"""
+import ctypes as c, socket, struct
+lib = c.CDLL(None, use_errno=True)
+fd = lib.mq_open(b'/callback', os.O_CREAT | os.O_EXCL | os.O_RDWR,
+                 0o600, (c.c_long * 8)(0, 2, 16))
+assert fd >= 0 and lib.mq_unlink(b'/callback') == 0
+cookie = c.create_string_buffer(bytes(range(32)), 32)
+def arm():
+    sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW | socket.SOCK_CLOEXEC, 0)
+    event = struct.pack("=Qii48x", c.addressof(cookie), sock.fileno(), 2)
+    assert lib.syscall(244, fd, event) == 0
+    return sock
+
+sock = arm()
+barrier()
+assert lib.syscall(244, fd, None) == 0
+assert sock.recv(32) == bytes(range(31)) + b'\x02'
+barrier()
+sock.close()
+arm().close()
+barrier()
+assert lib.syscall(244, fd, None) == 0
+barrier()
+assert lib.syscall(244, fd, struct.pack("=Qii48x", 0, 0, 1)) == 0
+os.write(1, b"released\n")
+""")
+        for i in range(3):
+            target = self.dir / f"refuse-{i}"
+            self.call("checkpoint", "--image-path", target, "source", code=1)
+            self.assertFalse((target / "state.img").exists())
+            proc.stdin.write("r")
+            proc.stdin.flush()
+            self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+            self.assertEqual(proc.stdout.readline(), "ready\n")
+        final = self.dir / "released"
+        self.call("checkpoint", "--image-path", final, "source")
+        self.call("delete", "-f", "source")
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", final,
+                                   "back", stdin="r"), "released\n")
+
+    @unittest.skipUnless(TRACED, "requires private tracked queue registrations")
     def test_checkpoint_mqueue_registration(self):
         self.checkpoint_guest(r"""
 import ctypes as c, errno, struct
@@ -22893,6 +22936,21 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
         self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target,
                                    "restored", stdin="r"), "returned stack restored\n")
 
+    def test_repeat_actions(self):
+        program = Path(__file__).with_name("repeat_actions.py").read_text()
+        self.assertEqual(self.call("do", "python3", "-ISB", "-", stdin=program),
+                         "Repeated signal actions passed\n")
+        counts = []
+        for repeats in (0, 48):
+            path = self.dir / f"repeat-actions-{repeats}"
+            out = self.call("--final-metrics-log", path, "do", "python3", "-ISB", "-", str(repeats),
+                            stdin=program)
+            self.assertEqual(out, "Repeated signal actions passed\n")
+            counts.append(next(int(row.split()[-1]) for row in path.read_text().splitlines()
+                               if row.startswith("bvisor_task_completions_total")))
+        if TRACED:
+            self.assertGreaterEqual(counts[1] - counts[0], 96, counts)
+
     def test_signal_records(self):
         self.call("do", "python3", "-ISB", "-c", application_delivery.SIGNAL_RECORDS, "family")
         for mode in ("private", "shared", "fault", "copy", "shared-output", "failed-output", "oneshot"):
@@ -24035,6 +24093,54 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                     else:
                         self.assertGreaterEqual(count, 22)
 
+    def test_epoll_tables(self):
+        source = Path(__file__).with_name("epoll_tables.py").read_text()
+        for mode in ("ordinary", "compat", "audit"):
+            with self.subTest(mode=mode):
+                path = self.dir / f"epoll-tables-{mode}"
+                flags = ["--fuse=compat"] if mode == "compat" else []
+                if mode == "audit":
+                    log = self.dir / "table-ref-log"
+                    flags = ["--ref-leak-mode=log-traces", "--panic-log", log]
+                out = self.call(*flags, "--final-metrics-log", path, "do", "python3", "-ISB", "-", stdin=source)
+                self.assertEqual(out, "Independent epoll tables passed\n")
+                metrics = self.file_metrics(path)
+                if TRACED:
+                    if mode == "audit":
+                        self.assertGreaterEqual(metrics["owned_epolls_total"], 56)
+                        self.assertEqual(metrics["ready_stops_total"], 0)
+                    else:
+                        self.assertGreaterEqual(metrics["owned_epolls_total"], 116)
+                        self.assertGreaterEqual(metrics["ready_stops_total"], 60)
+                else:
+                    self.assertEqual(metrics["owned_epolls_total"], 0)
+                if mode == "audit":
+                    records = [json.loads(line) for line in log.read_text().splitlines()]
+                    self.assertEqual([(r["event"], r["skipped"], r["suspected"]) for r in records],
+                                     [("ref-check", 0, 0)])
+
+    def test_epoll_deadlines(self):
+        program = Path(__file__).with_name("epoll_deadlines.py").read_text()
+        for filtered in (False, True):
+            with self.subTest(filtered=filtered):
+                path = self.dir / f"epoll-deadlines-{filtered}"
+                (self.bundle / "config.json").unlink(missing_ok=True)
+                spec = self.configure("python3", "-ISB", "-c", program)
+                if filtered:
+                    spec["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+                        dict(names=["epoll_wait", "epoll_pwait", "epoll_pwait2"], action="SCMP_ACT_ERRNO",
+                             errnoRet=13, args=[dict(index=5, op="SCMP_CMP_EQ", value=0x52425053)])])
+                self.save(spec)
+                out = self.call("--final-metrics-log", path, "run", "-b", self.bundle, f"epoll-time-{filtered}")
+                self.assertEqual(out, "Timed epoll waits passed\n")
+                metrics = self.file_metrics(path)
+                if TRACED and not filtered:
+                    self.assertGreaterEqual(metrics["file_waits_total"], 9)
+                    self.assertGreaterEqual(metrics["ready_stops_total"], 12)
+                else:
+                    self.assertEqual(metrics["file_waits_total"], 0)
+                    self.assertEqual(metrics["ready_stops_total"], 0)
+
     def test_epoll_file_waits(self):
         program = Path(__file__).with_name("epoll_file_waits.py").read_text()
         spec = self.configure("python3", "-ISB", "-c", program)
@@ -24055,6 +24161,36 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                                  ("ref-check", 0, 0))
                 self.assertEqual(self.file_metrics(path)["file_waits_total"],
                                  12 if TRACED and mode == "ordinary" else 0)
+
+    @unittest.skipUnless(TRACED, "requires a tracked epoll wait")
+    def test_checkpoint_epoll_deadlines(self):
+        # Refusing a finite timeout must leave the live wait untouched,
+        # even for an edge that is handled by the original caller.
+        for nr, flags in ((232, 0), (281, 0), (441, 0), (441, select.EPOLLET)):
+            with self.subTest(nr=nr, flags=flags):
+                (self.bundle / "config.json").unlink(missing_ok=True)
+                proc = self.checkpoint_guest(f"""
+import ctypes as c, select
+ep = select.epoll()
+ep.register(0, select.EPOLLIN | {flags})
+out = (c.c_uint * 3)()
+timeout = (c.c_long * 2)(25, 0) if {nr} == 441 else 25000
+os.write(1, b"ready\\n")
+n = c.CDLL(None, use_errno=True).syscall({nr}, ep.fileno(), out, 1, timeout, None, 8)
+assert n == 1 and out[0] & 1 and out[1] == 0, (n, c.get_errno(), list(out))
+os.write(1, b"woke " + os.read(0, 1) + b"\\n")
+""")
+                self.await_syscall("source", str(nr))
+                image = self.dir / f"timed-epoll-{nr}-{flags}"
+                self.call("checkpoint", "--image-path", image, "source", code=1)
+                self.assertFalse((image / "state.img").exists())
+                self.await_syscall("source", str(nr))
+                proc.stdin.write("x")
+                proc.stdin.flush()
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                self.assertEqual(proc.stdout.readline(), "woke x\n")
+                self.assertEqual(proc.wait(timeout=5), 0)
+                self.call("delete", "-f", "source")
 
     def test_checkpoint_epoll_file_wait(self):
         for nr in (232, 281, 441):
@@ -28055,6 +28191,21 @@ for version in (0x20071026, 0x20080522):
     assert lib.syscall(125, header, caps) == 0 and not any(caps)
 """)
 
+    def test_peer_group_views(self):
+        program = Path(__file__).with_name("peer_group_views.py").read_text()
+        for i, flags in enumerate(([], ["--netlink-route"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"groups-{i}"
+                count = int(self.call(*flags, "--final-metrics-log", report, "do",
+                                      "python3", "-ISB", "-", stdin=program))
+                totals = {row.partition("{")[0]: int(row.split()[-1])
+                          for row in report.read_text().splitlines() if row.startswith("bvisor_peer_group_")}
+                self.assertEqual(totals["bvisor_peer_group_stops_total"], 12 if TRACED else 0)
+                # Only streams and sequenced packets are fixed. One
+                # size probe per fixed socket also hits when nonempty.
+                hits = 2 * (3 + int(count != 0)) if count <= 8 else 0
+                self.assertEqual(totals["bvisor_peer_group_hits_total"], hits)
+
     def test_peer_groups(self):
         program = Path(__file__).with_name("peer_groups.py").read_text()
         config = self.configure("python3", "-ISB", "-c", program, "filtered")
@@ -29054,8 +29205,35 @@ assert libc.sendto(-1, None, 0, 0, None, 0) == -1 and c.get_errno() == errno.EAC
                 else:
                     self.assertEqual((count, batches), (0, 0))
 
+    @unittest.skipUnless(TRACED, "requires a syscall exit stop")
+    def test_message_policy_receipts(self):
+        source = Path(__file__).with_name("socket_send.py").read_text()
+        # Prove the original sendto policy is still active. A guest
+        # using the invalid message descriptor cannot create a receipt.
+        probe = """
+import ctypes, errno
+c = ctypes.CDLL(None, use_errno=True)
+for nr, err in [(44, errno.EACCES), (46, errno.EBADF), (307, errno.EBADF)]:
+    arg = ctypes.c_ulong(-1)
+    assert c.syscall(nr, arg, 0, 0, 0, arg, arg) == -1 and ctypes.get_errno() == err, (nr, ctypes.get_errno())
+receipt_rounds = 6
+"""
+        spec = self.configure("python3", "-ISB", "-c", probe + source)
+        spec["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=["sendto"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                 args=[dict(index=3, op="SCMP_CMP_EQ", value=0)])])
+        self.save(spec)
+        for i, flags in enumerate(([], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"policy-receipts-{i}"
+                self.assertEqual(self.call(*flags, "--final-metrics-log", report, "run",
+                                           "-b", self.bundle, f"receipts{i}"), "stream receipts passed\n")
+                count, = [int(line.split()[-1]) for line in report.read_text().splitlines()
+                          if line.startswith("bvisor_tcp_send_receipts_total")]
+                self.assertEqual(count, 12)
+
     def test_message_send_policy(self):
-        # A conditional sendto rule prevents the listener redirect.
+        # A conditional sendto rule precludes a sendto redirect.
         program = Path(__file__).with_name("socket_send.py").read_text()
         spec = self.configure("python3", "-ISB", "-c", program)
         spec["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
@@ -29126,6 +29304,13 @@ assert libc.sendto(-1, None, 0, 0, None, 0) == -1 and c.get_errno() == errno.EAC
                 args = ["--sandbox"] if "--network=sandbox" in flags else []
                 self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", *args, stdin=script),
                                  "UDP cursors passed\n")
+
+    def test_udp_cursor_waits(self):
+        script = Path(__file__).with_name("udp_cursor_wait.py").read_text()
+        for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
+            with self.subTest(flags=flags):
+                result = self.call(*flags, "do", "python3", "-ISB", "-", "--receipts", stdin=script)
+                self.assertEqual(result, "UDP cursor waits passed\n")
 
     def test_checkpoint_udp_cursor(self):
         self.cmd.append("--fuse=compat")
@@ -29206,6 +29391,21 @@ os.write(1, b"UDP cursors restored\n")
         config["process"]["rlimits"] = [{"type": "RLIMIT_NOFILE", "soft": 128, "hard": 128}]
         self.save(config)
         self.assertEqual(self.call("run", "-b", self.bundle, "low", stdin=program), "UDP loopback passed\n")
+
+    def test_ip_receive_sequences(self):
+        source = Path(__file__).with_name("ip_receive_sequences.py").read_text()
+        for i, flags in enumerate(([], ["--network=sandbox"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"recv-sequences-{i}"
+                program = f"mediated_bytes = {TRACED or '--fuse=compat' in flags}\n" + source
+                out = self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "TCP receive sequences passed\n")
+                total = next(int(line.split()[-1]) for line in final.read_text().splitlines()
+                             if line.startswith("bvisor_tcp_message_reads_total"))
+                if self.transfer_stops(flags):
+                    self.assertGreaterEqual(total, 4 * 8 * 3)
+                else:
+                    self.assertEqual(total, 0)
 
     def test_ip_message_vectors(self):
         program = Path(__file__).with_name("message_vectors.py").read_text()
@@ -29750,6 +29950,25 @@ os.write(1, b"alias waits passed\n")
     def test_posix_queue_operations(self):
         program = Path(__file__).with_name("posix_queues.py").read_text()
         self.assertEqual(self.call("do", "python3", "-ISB", "-", stdin=program), "POSIX queues passed\n")
+
+    @unittest.skipUnless(TRACED, "requires tracked registration and close events")
+    def test_posix_queue_threads(self):
+        bundle_at(self.bundle, ["/bin/queue-threads", "guest"])
+        probe = self.bundle / "rootfs/bin/queue-threads"
+        subprocess.run(["cc", "-O2", "-static", "-pthread", "-o", probe,
+                        Path(__file__).with_name("queue_threads.c"), "-lrt"], check=True)
+        for mode in ("ordinary", "compat", "audit"):
+            with self.subTest(mode=mode):
+                flags = ["--fuse=compat"] if mode == "compat" else []
+                if mode == "audit":
+                    log = self.dir / "mq-thread-refs"
+                    flags = ["--ref-leak-mode=log-traces", "--panic-log", log]
+                result = self.call(*flags, "--netlink-route", "run", "-b", self.bundle, f"mq-thread-{mode}")
+                self.assertEqual(result, "POSIX queue thread callbacks passed\n")
+                if mode == "audit":
+                    reports = [json.loads(line) for line in log.read_text().splitlines()]
+                    self.assertEqual([(r["event"], r["skipped"], r["suspected"]) for r in reports],
+                                     [("ref-check", 0, 0)])
 
     def test_posix_queue_notifications(self):
         program = Path(__file__).with_name("posix_notify.py").read_text()

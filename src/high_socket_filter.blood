@@ -95,6 +95,71 @@ fn Request.high_transfer(r: Request) -> bool {
     r.at_transfer_stop() && (r.id & 0xffffffff) != 0 && stopped_socket_call(r.nr.to_u64(), r.a, r.c, r.d, r.e)
 }
 
+// When an OCI rule restricts sendto, it cannot serve as the inert
+// marker for a blocked message. Keep the original message number and
+// use an invalid descriptor under its own unconditional policy.
+fn FilterConfig.message_marker_mask(config: FilterConfig, profile: Option<Profile>) -> u8 {
+    let .Some(p) = profile else { return 0 }
+    if !config.backend.traced() || config.system_guest || config.docker || config.landlock ||
+        config.iouring || !config.virtual_tcp || !config.virtual_udp || !config.read_domain() ||
+        config.netlink_route || config.netlink_diag || config.netlink_uevent ||
+        unfiltered_interface(p, "sendto") { return 0 }
+    let mask = 0u8
+    if unfiltered_interface(p, "sendmsg") { mask = mask | 1 }
+    if unfiltered_interface(p, "sendmmsg") { mask = mask | 2 }
+    mask
+}
+
+fn message_marker(mask: u8, nr: u64) -> bool {
+    (nr == 46 && (mask & 1) != 0) || (nr == 307 && (mask & 2) != 0)
+}
+
+priv fn message_marker_filter(mut b: std.bytes.Bytes, mask: u8) {
+    for nr in [46u32, 307] {
+        if !message_marker(mask, nr.to_u64()) { continue }
+        let entry = std.bytes.Bytes.new()
+        insn(mut entry, 0x20, 0, 0, 16)
+        rule(mut entry, 0xffffffff, NOTIFY)
+        if nr == 307 {
+            insn(mut entry, 0x20, 0, 0, 32)
+            rule(mut entry, 1, TRACE_SCALAR | nr)
+            ret(mut entry, NOTIFY)
+        } else { ret(mut entry, TRACE_SCALAR | nr) }
+        guarded(mut b, nr, entry)
+    }
+}
+
+test "restricted sendto leaves only unconditional message interfaces eligible for receipts" {
+    let config = FilterConfig { backend: .Ptrace, isolated: true, virtual_udp: true, virtual_tcp: true }
+    let p = Profile { defaultAction: "SCMP_ACT_ALLOW", syscalls: [
+        Syscall { names: ["sendto"], action: "SCMP_ACT_ERRNO",
+            args: [Argument { index: 3, op: "SCMP_CMP_EQ", value: 0 }] }] }
+    assert config.message_marker_mask(.None) == 0
+    assert config.message_marker_mask(.Some(p.clone())) == 3
+    let input = std.bytes.Bytes.zeroed(64)
+    input.put_u32_le(4, 0xc000003e)
+    for mask in [1u8, 2, 3] {
+        config.message_markers = mask
+        let policy = workload_filter(config)
+        for nr in [46u32, 307] {
+            input.put_u32_le(0, nr)
+            for slot in [3u32, FUSE_FIRST, 0xffffffff] {
+                input.put_u64_le(16, 0x100000000 | slot.to_u64())
+                for n in [0u64, 1, 2, 0x100000001] {
+                    input.put_u64_le(32, n)
+                    let trace = slot != 0xffffffff && message_marker(mask, nr.to_u64()) &&
+                        (nr == 46 || (n & 0xffffffff) == 1)
+                    assert evaluate(policy, input)? == (if trace { TRACE_SCALAR | nr } else { NOTIFY })
+                }
+            }
+        }
+    }
+    p.syscalls[0].names.push("sendmsg")
+    assert config.message_marker_mask(.Some(p.clone())) == 2
+    p.syscalls[0].names.push("sendmmsg")
+    assert config.message_marker_mask(.Some(p)) == 0
+}
+
 fn high_socket_profile(profile: Option<Profile>) -> u8 {
     let .Some(p) = profile else { return 255 }
     if !unfiltered_interface(p, "sendto") { return 0 }
@@ -115,6 +180,7 @@ fn FilterConfig.high_socket_slots(config: FilterConfig) -> bool {
 // Load the descriptor once. Every miss restores the syscall number
 // before the ordinary file, queue, socket and FUSE rules run.
 fn high_socket_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
+    if config.message_markers != 0 { message_marker_filter(mut b, config.message_markers) }
     // Compatibility mode puts private IP sockets in ordinary slots.
     // Use an exit stop to preserve a send accepted just as the listener
     // is cancelled. The original header is still handled by Blood.

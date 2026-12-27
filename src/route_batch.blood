@@ -78,11 +78,94 @@ priv fn RouteBatch.timeout(b: RouteBatch) -> std.bytes.Bytes {
 // on a new occupant of the descriptor or over a connection error.
 fn LoopStreams.interrupt_batch(mut t: LoopStreams, p: DatagramCommit) {
     if p.stream == 0 || p.interrupted == 0 || p.partial != 0 { return }
-    let i = t.by_cookie.lookup(p.stream) ?? { return }
-    if i < t.sockets.len() && t.sockets[i].ip.cookie == p.stream &&
+    t.batch_error(p.stream, p.interrupted)
+}
+
+// A failed entry after a successful length store leaves an error on
+// the socket, except for ordinary exhaustion. ENOENT here means the
+// supervisor lost its notification, never a TCP receive error.
+fn LoopStreams.batch_error(mut t: LoopStreams, cookie: u64, code: u32) {
+    if cookie == 0 || code == 0 || code == 2 || code == 11 { return }
+    let i = t.by_cookie.lookup(cookie) ?? { return }
+    if i < t.sockets.len() && t.sockets[i].ip.cookie == cookie &&
         t.sockets[i].ip.connected && t.sockets[i].ip.error == 0 {
-        t.sockets[i].ip.error = p.interrupted
+        t.sockets[i].ip.error = code
+        t.batch_errors = true
+        t.resample = !t.readers.is_empty()
     }
+}
+
+// Only a consumed or retired error needs a scan. Ordinary polls never
+// walk the connection table to decide whether the marker is sufficient.
+fn LoopStreams.refresh_errors(mut t: LoopStreams) {
+    t.resample = !t.readers.is_empty()
+    if !t.batch_errors { return }
+    for s in t.sockets { if s.ip.connected && s.ip.error != 0 { return } }
+    t.batch_errors = false
+}
+
+// A partial recvmmsg can leave one pending error on a connected
+// endpoint. Only the holder of this exact open description can take
+// it. A new batch takes it before importing the first message.
+fn LoopStreams.take_error(mut t: LoopStreams, i: u64, r: Request) needs { Linux } fails { std.os.Errno } {
+    let code = t.sockets[i].ip.error
+    if code == 0 || !t.sockets[i].ip.connected { return }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    t.sockets[i].ip.error = 0
+    t.refresh_errors()
+    fail std.os.Errno { code: code.to_i32() }
+}
+
+// Ordinary TCP receives first return queued bytes or FIN. A writer
+// sees the error before sending any payload. Validate vector shapes
+// before consuming it, but never copy a payload on the error path.
+fn LoopStreams.io_error(mut t: LoopStreams, i: u64, fd: i32, r: Request) needs { Linux } fails { std.os.Errno } {
+    if t.sockets[i].ip.error == 0 || !t.sockets[i].ip.connected { return }
+    match r.nr {
+        0 if r.c == 0 => return,
+        0 | 1 | 44 => {},
+        19 | 20 => {
+            let io = udp_io(r, 0)?
+            if !stream_remaining(io, 0) { return }
+        },
+        45 if (r.d & 0x2001) != 0 => return,
+        45 => {},
+        46 | 47 | 307 => {
+            if r.nr == 307 && mmsg_limit(r)? == 0 { return }
+            let entry = if r.nr == 307 { mmsg_entry(r, 0)? } else { r }
+            let io = snapshot_vectors(entry, 0, FILE_IOV_MAX)?
+            if r.nr == 47 && (io.flags & 0x2001) != 0 { return }
+            if r.nr != 47 && io.control_size != 0 { return }
+        },
+        _ => return,
+    }
+    if r.nr == 0 || r.nr == 19 || r.nr == 45 || r.nr == 47 {
+        let ready = [watch(fd) | (0x2000u64 << 32)]
+        if Linux.poll(mut ready, 1, 0)? != 0 && (ready[0] >> 48 & 0x2011) != 0 { return }
+    }
+    t.take_error(i, r)?
+}
+
+test "multiple TCP batch errors stay visible until each socket consumes its own" {
+    let t = LoopStreams {}
+    for cookie in [7u64, 11] {
+        let ip = UdpEndpoint { family: 2, local: udp_any(2), uid: 1, inode: cookie,
+            cookie, writer: -1, connected: true }
+        t.insert(LoopStream { ip })
+    }
+    for code in [0u32, 2, 11] { t.batch_error(7, code) }
+    t.batch_error(17, 14)
+    assert !t.guarded_readiness()
+    t.batch_error(7, 14)
+    t.batch_error(7, 4)
+    t.batch_error(11, 90)
+    assert t.guarded_readiness() && t.sockets[0].ip.error == 14 && t.sockets[1].ip.error == 90
+    t.sockets[0].ip.error = 0
+    t.refresh_errors()
+    assert t.guarded_readiness()
+    t.sockets[1].ip.error = 0
+    t.refresh_errors()
+    assert !t.guarded_readiness()
 }
 
 // A cancelled listener can no longer copy an interrupted partial

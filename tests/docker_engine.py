@@ -330,14 +330,24 @@ CHECKS = r"""
     '
     guest sh -ec "$affinity"
     if [ -x /bin/network ]; then
-        net_task=$(timeout 45 docker run -d --user 123:456 local/busybox:demo /bin/network hold)
+        network_failure() {
+            status=$1
+            echo "Docker network probe failed during $2 (exit $status)" >&2
+            if [ -n "$net_task" ]; then
+                timeout 5 docker inspect --format '{{json .State}}' "$net_task" >&2 || true
+                timeout 5 docker logs --tail 32 "$net_task" >&2 || true
+            fi
+            exit "$status"
+        }
+        net_task=$(timeout 45 docker run -d --user 123:456 local/busybox:demo /bin/network hold) ||
+            network_failure "$?" "container start"
         timeout 45 docker exec --user 123:456 "$net_task" sh -ec '
             for i in $(/bin/busybox seq 100); do
                 [ ! -f /tmp/addresses-ready ] || exit 0
                 /bin/busybox sleep 0.1
             done
             exit 1
-        '
+        ' || network_failure "$?" "address setup"
         for role in rb-docker-ip rb-docker-udp; do
             active=no
             for comm in $(/bin/busybox grep -l "^$role$" /proc/[0-9]*/comm 2>/dev/null); do
@@ -351,8 +361,10 @@ CHECKS = r"""
             done
             test "$active" = yes || { echo "missing confined Docker worker $role"; exit 1; }
         done
-        timeout 45 docker exec --user 0:0 "$net_task" /bin/network
-        timeout 45 docker exec --user 123:456 "$net_task" /bin/network
+        timeout 45 docker exec --user 0:0 "$net_task" /bin/network ||
+            network_failure "$?" "socket checks for 0:0"
+        timeout 45 docker exec --user 123:456 "$net_task" /bin/network ||
+            network_failure "$?" "socket checks for 123:456"
         # Both daemon modes use the task bundle as the shim state root.
         # Require mediated queries, including aliases and accepted TCP.
         bundle="${XDG_RUNTIME_DIR:-/run}/docker/containerd/daemon/io.containerd.runtime.v2.task/moby/$net_task"

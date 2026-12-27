@@ -7,10 +7,30 @@ struct UdpPrefix {
     listener: i32 = -1
     id: u64 = 0
     packets: Vec<UdpPacket> = []
+    cursor: UdpCursor = UdpCursor {}
 }
 
-priv fn UdpPrefix.owns(p: UdpPrefix, r: Request) -> bool {
+fn UdpPrefix.owns(p: UdpPrefix, r: Request) -> bool {
     p.listener >= 0 && p.listener == r.fd && p.id == r.id
+}
+
+fn UdpPrefix.pending(p: UdpPrefix, r: Request) -> UdpCursor {
+    if p.owns(r) { p.cursor } else { UdpCursor {} }
+}
+
+// End an earlier partial batch before a competing reader can change
+// queue order or an alias can reset the offset. Keep the poll slot
+// until the next dispatch so existing readiness indices remain valid.
+fn RouteDomain.finish_udp_cursor(mut d: RouteDomain, i: u64) needs { Linux } fails { std.os.Errno } {
+    if !d.udp.endpoints[i].prefix.cursor.changed() { return }
+    for w in mut d.waiting {
+        if !w.udp || w.cookie != d.udp.endpoints[i].cookie || !d.udp.endpoints[i].prefix.owns(w.request) { continue }
+        if !w.request.valid() { fail std.os.Errno { code: 11 } }
+        d.udp.endpoints[i].short_batch(mut d.udp.replies, w)
+        w.cursor_state = .Returned
+        return
+    }
+    fail std.os.Errno { code: 11 }
 }
 
 // Leave room for one maximum-size packet. A short batch is preferable
@@ -32,6 +52,7 @@ fn UdpEndpoint.finish_prefix(mut ep: UdpEndpoint, r: Request, accepted: bool) ne
     if !ep.prefix.owns(r) { return }
     ep.prefix.listener = -1
     ep.prefix.id = 0
+    ep.prefix.cursor = UdpCursor {}
     while !ep.prefix.packets.is_empty() {
         let packet = ep.prefix.packets.pop() ?? { break }
         if accepted { ep.charge = ep.charge - packet.charge() }
@@ -65,7 +86,14 @@ fn UdpEndpoint.short_batch(mut ep: UdpEndpoint, mut replies: DatagramReplies, w:
     if w.batch.done == 0 { w.request.respond(0, 11); return }
     let result = w.batch.result(w.request)
     let accepted = w.request.complete(result.0, result.1)
-    if accepted { replies.accept(w.request, result.0, result.1) }
+    if accepted {
+        replies.accept(w.request, result.0, result.1)
+        if ep.prefix.owns(w.request) && ep.prefix.cursor.changed() {
+            let cursor = ep.prefix.cursor
+            let consume = !ep.prefix.packets.is_empty()
+            cursor.apply(mut ep, consume)
+        }
+    }
     ep.finish_prefix(w.request, accepted)
 }
 

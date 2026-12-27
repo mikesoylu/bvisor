@@ -23,10 +23,11 @@ fn EndpointRead.accepted(ep: EndpointRead) -> bool {
         (ep.family == 2 && ep.protocol == 1) || (ep.family == 10 && ep.protocol == 58)))
 }
 
-priv fn endpoint_packet(mut w: RouteWait, ep: EndpointRead, mut pins: SubmissionPins, mut replies: DatagramReplies)
+priv fn endpoint_packet(mut w: RouteWait, ep: EndpointRead, mut pins: SubmissionPins, mut replies: DatagramReplies,
+    mut scratch: DatagramScratch)
     -> u64 needs { Linux } fails { std.os.Errno } {
     if w.stream_bytes != 0 { return replies.read_stream(w, ep)? }
-    if w.request.nr != 45 && w.request.nr != 0 { return endpoint_message(w, ep, mut pins)? }
+    if w.request.nr != 45 && w.request.nr != 0 { return endpoint_message(w, ep, mut pins, mut scratch)? }
     let r = w.request
     let flags = w.io.flags
     // A TCP marker has no IP error records. Passing MSG_ERRQUEUE
@@ -59,7 +60,8 @@ priv fn endpoint_packet(mut w: RouteWait, ep: EndpointRead, mut pins: Submission
     result
 }
 
-priv fn endpoint_attempt(mut w: RouteWait, ep: EndpointRead, mut pins: SubmissionPins, mut replies: DatagramReplies)
+priv fn endpoint_attempt(mut w: RouteWait, ep: EndpointRead, mut pins: SubmissionPins, mut replies: DatagramReplies,
+    mut scratch: DatagramScratch)
     -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     let flags = w.io.flags
     w.read_check = 0
@@ -77,7 +79,7 @@ priv fn endpoint_attempt(mut w: RouteWait, ep: EndpointRead, mut pins: Submissio
     collect = collect && (wait_all || w.deadline != 0) && w.read_watch < 0
     let whole = (flags & 256) != 0 && ((flags & 2) != 0 || w.io.control_size != 0)
     if !collect && ep.protocol == 6 && (w.lowat > 1 || whole) && stream_read_wait(mut w, ep)? { return false }
-    let n = try { endpoint_packet(mut w, ep, mut pins, mut replies)? } catch {
+    let n = try { endpoint_packet(mut w, ep, mut pins, mut replies, mut scratch)? } catch {
         std.os.Errno { code: 11 } => {
             if (flags & 0x2041) != 0 || (Linux.fcntl(w.reader, 3, 0)? & 0x800) != 0 { fail std.os.Errno { code: 11 } }
             if ep.protocol == 17 && udp_read_closed(w.reader)? {
@@ -139,28 +141,39 @@ priv fn drain_endpoint(mut w: RouteWait, ep: EndpointRead, access: InlineAccess,
     // wakeup has no access to the leader handle or old memory maps.
     let pins = SubmissionPins { access }
     defer release_pins(pins)
+    let scratch = DatagramScratch { base: 0, capacity: 0 }
+    defer { if scratch.base != 0 { Linux.free(scratch.base) } }
     while true {
-        if !endpoint_attempt(mut w, ep, mut pins, mut replies)? { return false }
+        if !endpoint_attempt(mut w, ep, mut pins, mut replies, mut scratch)? { return false }
         if w.request.nr != 299 { w.request.respond(w.progress, 0); return true }
         // A failed length copy must not be attempted again by
         // endpoint_error. Only a successful copy commits an entry.
         let length = w.progress
         w.progress = 0
         route_length(mut pins, endpoint_entry(w)?, length)?
-        if !w.batch.advance() { w.batch.finish(w.request); return true }
+        if !w.batch.advance() { return true }
         w.deadline = 0
         w.io = snapshot_vectors(endpoint_entry(w)?, 0, ip_iov_limit(ep.family))?
     }
     false
 }
 
-fn endpoint_read(mut w: RouteWait, ep: EndpointRead, access: InlineAccess, mut replies: DatagramReplies)
+fn endpoint_read(mut w: RouteWait, ep: EndpointRead, access: InlineAccess, mut replies: DatagramReplies,
+    mut streams: LoopStreams)
     -> bool needs { Linux, std.sys.Clock } {
     let before = w.progress
     let failed = false
     let done = try { drain_endpoint(mut w, ep, access, mut replies)? } catch {
-        std.os.Errno { code } => { failed = true; endpoint_error(w, code.to_u32()); true },
+        std.os.Errno { code } => {
+            failed = true
+            if ep.local_stream && w.request.nr == 299 && w.batch.done > 0 {
+                streams.batch_error(w.cookie, code.to_u32())
+            }
+            endpoint_error(w, code.to_u32())
+            true
+        },
     }
+    if done && !failed && w.request.nr == 299 { w.batch.finish(w.request) }
     if w.request.nr == 299 && (w.request.d & 2) == 0 && (ep.protocol == 6 || ep.protocol == 17) {
         replies.batch_progress(w.request, w.batch, w.progress, w.cookie, w.deadline, !done)
     } else if ep.protocol == 6 && w.stream_bytes == 0 && (w.io.flags & 2) == 0 && w.progress > before {
@@ -230,7 +243,54 @@ fn ready_address(ep: EndpointRead, fd: i32, r: Request, sixth: u64, access: Inli
     ready_endpoint(mut w, ep, access)?
 }
 
-// Only a single, immediately satisfiable message can complete within
+// Explicit DONTWAIT applies to the entire batch. WAITFORONE permits
+// a blocking first entry, then mmsg_entry adds DONTWAIT to every
+// remaining receive. O_NONBLOCK alone can change through an alias.
+// Timed batches, OOB, WAITALL and error-queue reads stay on the listener.
+fn ready_stream_sequence(count: u64, flags: u64, timeout: u64) -> bool {
+    let n = count & 0xffffffff
+    n > 1 && n <= ROUTE_MESSAGES && timeout == 0 && (flags & 0x10040) != 0 && (flags & 0x2101) == 0
+}
+
+fn LoopStreams.receive_sequence(mut streams: LoopStreams, ep: EndpointRead, cookie: u64, fd: i32,
+    r: Request, access: InlineAccess) -> Option<u64> needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if !r.high_transfer() || !ep.local_stream || ep.protocol != 6 || cookie == 0 ||
+        r.nr != 299 || !ready_stream_sequence(r.c, r.d, r.e) { return .None }
+    let batch = RouteBatch { limit: mmsg_limit(r)? }
+    let w = endpoint_wait(ep, fd, r, 0, batch, streams.thresholds)?
+    defer close(w.read_watch)
+    let replies = DatagramReplies {}
+    let done = try { drain_endpoint(mut w, ep, access, mut replies)? } catch {
+        std.os.Errno { code } => {
+            if w.batch.done == 0 { fail std.os.Errno { code } }
+            streams.batch_error(cookie, code.to_u32())
+            true
+        },
+    }
+    // Only the first entry may wait. No bytes have been consumed
+    // when it does. Never replay an already delivered prefix.
+    if !done && w.batch.done == 0 {
+        if w.progress != 0 { fail std.os.Errno { code: 5 } }
+        return .None
+    }
+    .Some(w.batch.done)
+}
+
+test "synchronous stream sequences require nonblocking tails on every alias" {
+    for flags in [64u64, 65536, 65536 | 64, 0x40000042, 0x1000000000040] {
+        for n in [2u64, 64, 0x100000002] {
+            assert ready_stream_sequence(n, flags, 0)
+            assert !ready_stream_sequence(n, flags, 1)
+            for extra in [1u64, 256, 8192] { assert !ready_stream_sequence(n, flags | extra, 0) }
+            let r = Request { fd: -1, id: 0, tid: 1, nr: 299, a: 17, b: 100, c: n, d: flags }
+            assert (mmsg_entry(r, 1)?.c & 64) != 0
+        }
+        for n in [0u64, 1, 65, 0xffffffff] { assert !ready_stream_sequence(n, flags, 0) }
+    }
+    for flags in [0u64, 2, 0x100000000] { assert !ready_stream_sequence(2, flags, 0) }
+}
+
+// Other IP reads can complete a single immediately available message.
 // the register stop. A blocked attempt has consumed no stream bytes.
 // Keep wait-all and timed batches on their existing queue from entry.
 fn ready_ip_message(ep: EndpointRead, thresholds: bool, fd: i32, r: Request, sixth: u64, access: InlineAccess)
@@ -256,7 +316,9 @@ priv fn ready_endpoint(mut w: RouteWait, ep: EndpointRead, access: InlineAccess)
     let pins = SubmissionPins { access }
     defer release_pins(pins)
     let replies = DatagramReplies {}
-    if !endpoint_attempt(mut w, ep, mut pins, mut replies)? {
+    let scratch = DatagramScratch { base: 0, capacity: 0 }
+    defer { if scratch.base != 0 { Linux.free(scratch.base) } }
+    if !endpoint_attempt(mut w, ep, mut pins, mut replies, mut scratch)? {
         if w.progress != 0 { fail std.os.Errno { code: 5 } }
         return .None
     }
@@ -270,12 +332,28 @@ priv fn ready_endpoint(mut w: RouteWait, ep: EndpointRead, access: InlineAccess)
 fn queue_endpoint_read(mut d: RouteDomain, ep: EndpointRead, fd: i32, r: Request, sixth: u64, access: InlineAccess,
     plan: DeferredTransfer = DeferredTransfer {}) -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     let batch = RouteBatch {}
+    let cookie = 0u64
+    let short = false
     if r.nr == 299 {
         batch.limit = mmsg_limit(r)?
         batch.end = relative_deadline(r, r.e)?
+        if ep.local_stream {
+            cookie = route_cookie(fd)?
+            if (r.d & 0x2000) == 0 && d.udp.tcp.by_cookie.lookup(cookie) is .Some(i) {
+                d.udp.tcp.take_error(i, r)?
+            }
+        }
         if batch.limit == 0 { r.respond(0, 0); return false }
+    } else if ep.local_stream && d.udp.tcp.batch_errors {
+        // A pending error terminates WAITALL and low-water waits
+        // after the available prefix. Leave the error for the next read.
+        if d.udp.tcp.by_cookie.lookup(route_cookie(fd)?) is .Some(i) {
+            short = d.udp.tcp.sockets[i].ip.error != 0
+        }
     }
     let w = endpoint_wait(ep, fd, r, sixth, batch, d.udp.tcp.thresholds, plan)?
+    w.cookie = cookie
+    if short { w.io.flags = w.io.flags | 64; w.lowat = 1 }
     if plan.cookie != 0 {
         if !ep.local_stream || ep.protocol != 6 || plan.listener != r.fd ||
             !plan.local_bytes() || !d.udp.replies.tracked(r) { fail std.os.Errno { code: 5 } }
@@ -283,19 +361,7 @@ fn queue_endpoint_read(mut d: RouteDomain, ep: EndpointRead, fd: i32, r: Request
     }
     w.recoverable = ep.protocol == 6 && (w.lowat > 1 || (ep.local_stream && (w.io.flags & 256) != 0)) &&
         d.udp.replies.tracked(r)
-    if ep.local_stream && r.nr == 299 {
-        // Use the already held description. A concurrent reuse of
-        // the guest descriptor must not move a pending error.
-        w.cookie = route_cookie(fd)?
-        if (r.d & 0x2000) == 0 && d.udp.tcp.by_cookie.lookup(w.cookie) is .Some(i) {
-            let code = d.udp.tcp.sockets[i].ip.error
-            if code == 4 || code == 512 {
-                d.udp.tcp.sockets[i].ip.error = 0
-                fail std.os.Errno { code: code.to_i32() }
-            }
-        }
-    }
-    if endpoint_read(mut w, ep, access, mut d.udp.replies) {
+    if endpoint_read(mut w, ep, access, mut d.udp.replies, mut d.udp.tcp) {
         if ep.refresh_cookie != 0 { d.udp.tcp.after_read(ep, fd) }
         close(w.read_watch)
         return false

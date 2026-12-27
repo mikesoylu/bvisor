@@ -1,0 +1,81 @@
+namespace bvisor
+
+// Linux passes a 32-byte cookie to the application's libc thread.
+// Treat all bytes as opaque. Only the last byte belongs to the ABI.
+// The writer is a duplicate of the private route transport, never a
+// guest-selected destination. No socket index survives registration.
+@derive(Copy)
+struct QueueCallback {
+    writer: i32
+    words: [u64; 4]
+}
+
+fn TaskIdentities.callback_group(t: TaskIdentities, tid: u32) -> u64 {
+    let birth = t.births.lookup(tid.to_i32()) ?? { return 0 }
+    birth.group
+}
+
+priv fn callback_packet(callback: QueueCallback, fired: bool) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.with_capacity(32)
+    for word in callback.words { data.push_u64_le(word) }
+    data.set(31, if fired { 1u8 } else { 2u8 })
+    data
+}
+
+// The queue send or close has already committed. A disconnected or
+// full endpoint cannot stall the dispatcher or trigger a second post.
+fn QueueCallback.send(callback: QueueCallback, fired: bool) needs { Linux } {
+    let packet = callback_packet(callback, fired)
+    let _ = Linux.send(callback.writer, packet, 0x4040) ?? -1
+}
+
+fn queue_callback(routes: RouteDomain, r: Request, group: u64, data: [u8]) -> (QueueCallback, u64)
+    needs { Linux } fails { std.os.Errno } {
+    if group == 0 || routes.links.is_empty() { fail std.os.Errno { code: 1 } }
+    let address = std.bytes.load_u64_le(data, 0)
+    if address == 0 { fail std.os.Errno { code: 1 } }
+    let cookie = r.input(address, 32)?
+    let target = r
+    target.a = std.bytes.load_u32_le(data, 8).to_u64()
+    let fd = target.held_file()?
+    defer close(fd)
+    let id = route_cookie(fd) ?? { fail std.os.Errno { code: 9 } }
+    let inode = stat_words(fd)?[1]
+    for i in 0..routes.sockets.len() {
+        let endpoint = routes.sockets[i]
+        if endpoint.cookie != id || endpoint.inode != inode { continue }
+        if endpoint.callback_group != group || endpoint.protocol != 0 || endpoint.kind != 3 ||
+            endpoint.port != 0 || endpoint.space != routes.space.group(r.tid.to_i32()) {
+            fail std.os.Errno { code: 1 }
+        }
+        if !r.valid() { fail std.os.Errno { code: 2 } }
+        let writer = Linux.fcntl(endpoint.writer, 1030, 3)?
+        return (QueueCallback { writer, words: [std.bytes.load_u64_le(cookie, 0), std.bytes.load_u64_le(cookie, 8),
+            std.bytes.load_u64_le(cookie, 16), std.bytes.load_u64_le(cookie, 24)] }, i)
+    }
+    fail std.os.Errno { code: 9 }
+}
+
+test "a queue callback preserves every opaque byte except the final disposition" {
+    let cb = QueueCallback { writer: -1, words: [0x0706050403020100, 0x0f0e0d0c0b0a0908,
+        0x1716151413121110, 0xff1e1d1c1b1a1918] }
+    for fired in [true, false] {
+        let data = callback_packet(cb, fired)
+        assert data.len() == 32 && data.byte(31) == if fired { 1u8 } else { 2u8 }
+        for i in 0..31 { assert data.byte(i) == i.to_u8() }
+    }
+}
+
+test "a notification socket is scoped to one thread group generation" {
+    let t = TaskIdentities {}
+    assert t.callback_group(33) == 0
+    t.executed(33, fresh_group(), .None)
+    let first = t.callback_group(33)
+    assert first != 0
+    t.born(33, 34, .Worker)
+    assert t.callback_group(34) == first
+    t.born(33, 35, .Process)
+    assert t.callback_group(35) != first
+    t.executed(33, fresh_group(), .None)
+    assert t.callback_group(33) != first
+}
