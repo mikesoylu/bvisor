@@ -111,7 +111,8 @@ priv fn StreamWait.epoll_set(mut w: StreamWait) -> bool needs { Linux } fails { 
 // Keep one task handle for a single pass over the set. Neither it
 // nor any sampled descriptor is retained across a wait. held_by
 // checks the notification before and after each descriptor lookup.
-priv fn StreamWait.owner(w: StreamWait) -> i64 needs { Linux } fails { std.os.Errno } {
+priv fn StreamWait.owner(w: StreamWait, access: InlineAccess) -> i64 needs { Linux } fails { std.os.Errno } {
+    if access.pidfd >= 0 { return access.pidfd.to_i64() }
     if !w.request.valid() { fail std.os.Errno { code: 2 } }
     Linux.pidfd(434, w.request.tid.to_i64(), 128)?
 }
@@ -147,11 +148,11 @@ priv fn StreamWait.pin(w: StreamWait, item: StreamInterest, task: i64, d: UdpDom
     (fd, cookie, wake)
 }
 
-priv fn StreamWait.arm(mut w: StreamWait, d: UdpDomain, files: SyncDomain, queues: PosixQueues)
+priv fn StreamWait.arm(mut w: StreamWait, d: UdpDomain, files: SyncDomain, queues: PosixQueues, access: InlineAccess)
     needs { Linux } fails { Error, std.os.Errno } {
     let record = std.bytes.Bytes.zeroed(12)
-    let task = w.owner()?
-    defer close(task.to_i32())
+    let task = w.owner(access)?
+    defer { if access.pidfd < 0 { close(task.to_i32()) } }
     let seen = Set.new<u64>()
     let writable = Set.new<u64>()
     let pipes = Set.new<u64>()
@@ -235,22 +236,49 @@ priv fn ip_interest(d: UdpDomain, cookie: u64, fd: i32, events: u32, mut live: S
     (mask & events, (mask & 8) != 0 || d.endpoints[index].expects_errors())
 }
 
-priv fn StreamWait.sample(mut w: StreamWait, d: UdpDomain, files: SyncDomain, queues: PosixQueues)
+// Consecutive aliases of a constant source need only a comparison of
+// their open descriptions. Bound misses to one per pass. This never
+// substitutes an inode, a descriptor number or a previous pass's pin.
+priv fn constant_alias(r: Request, pin: i32, item: StreamInterest) -> bool needs { Linux } {
+    if item.cookie != 0 || item.registration >= 0 || (item.wake != 0 && item.wake != WAIT_STATIC) { return false }
+    if !r.valid() { return false }
+    let match_fd = Linux.compare_files(312, Linux.pid().to_i64(), r.tid.to_i64(), 0,
+        pin.to_i64(), item.number.to_i64()) ?? -1
+    match_fd == 0 && r.valid()
+}
+
+priv fn StreamWait.sample(mut w: StreamWait, d: UdpDomain, files: SyncDomain, queues: PosixQueues, access: InlineAccess)
     -> (bool, u64) needs { Linux } fails { Error, std.os.Errno } {
     if w.edge >= 0 {
         for _ in 0..w.interests.len() { if read_edge(w.edge)? == 0 { break } }
         if !w.registrations.is_empty() && w.registrations != w.epoll_info()? { fail std.os.Errno { code: 4 } }
     }
-    let task = w.owner()?
-    defer close(task.to_i32())
+    let task = w.owner(access)?
+    defer { if access.pidfd < 0 { close(task.to_i32()) } }
     let active = false
     let count = 0u64
     let scan = ReadinessScan {}
+    let compare = w.interests.len() >= 4 && w.registrations.is_empty()
+    let constant = -1i32
+    defer close(constant)
     for j in 0..w.interests.len() {
         let item = w.interests[j]
         if item.events == 0 { continue }
+        if constant >= 0 {
+            if constant_alias(w.request, constant, item) {
+                let mask = item.events & 0x145
+                w.interests[j].wake = WAIT_STATIC
+                w.interests[j].mask = mask
+                if mask != 0 { count = count + 1 }
+                continue
+            }
+            close(constant)
+            constant = -1
+            compare = false
+        }
         let (fd, cookie, wake) = w.pin(item, task, d, files, queues)?
-        defer close(fd)
+        if compare && wake == WAIT_STATIC { constant = fd }
+        defer { if fd != constant { close(fd) } }
         let (mask, guarded) = if wake == 0 { ip_interest(d, cookie, fd, item.events, mut scan.live)? }
             else { (source_readiness(mut scan, w.request, fd, wake, item.events, queues)?, false) }
         if guarded { active = true }
@@ -271,10 +299,10 @@ fn StreamWait.remaining(w: StreamWait, now: u64, ptr: u64, mut pins: SubmissionP
     let _ = pins.output(w.request, ptr, data)
 }
 
-priv fn StreamWait.deliver(w: StreamWait, count: u64, now: u64) needs { Linux } {
+priv fn StreamWait.deliver(w: StreamWait, count: u64, now: u64, access: InlineAccess) needs { Linux } {
     let r = w.request
     if !r.valid() { return }
-    let pins = SubmissionPins {}
+    let pins = SubmissionPins { access }
     defer release_pins(pins)
     if r.nr == 23 || r.nr == 270 {
         // select counts ready bits, including two for a single
@@ -386,7 +414,7 @@ priv fn StreamWait.interval(w: StreamWait) -> u64 {
 // wake and perform another complete sample after arming. A timeout or a
 // signal never restarts the wait using the user's mutable timeout buffer.
 fn threshold_wait(mut d: UdpDomain, r: Request, closer: i32, solo: bool,
-    files: SyncDomain, queues: PosixQueues) -> bool needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    files: SyncDomain, queues: PosixQueues, access: InlineAccess) -> bool needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
     if !d.tcp.guarded_readiness() && !d.observe_errors(r, solo) { return false }
     let end = stream_deadline(r)?
     if end == 0 { return false }
@@ -398,28 +426,28 @@ fn threshold_wait(mut d: UdpDomain, r: Request, closer: i32, solo: bool,
         _ => false,
     }
     if !supported { return false }
-    let (active, count) = w.sample(d, files, queues)?
+    let (active, count) = w.sample(d, files, queues, access)?
     if !active { return false }
     let now = std.sys.Clock.now()
-    if count != 0 || now >= end { w.deliver(count, now); return true }
+    if count != 0 || now >= end { w.deliver(count, now, access); return true }
     let total = w.interests.len()
     for p in d.tcp.readers { total = total + p.interests.len() }
     if total > UDP_POLL_BUDGET || d.tcp.readers.len() >= UDP_POLL_FILES { r.respond(0, 11); return true }
     let edge = Linux.epoll_new(CLOEXEC)?
     errdefer close(edge)
     w.edge = edge
-    w.arm(d, files, queues)?
-    let (_, ready) = w.sample(d, files, queues)?
+    w.arm(d, files, queues, access)?
+    let (_, ready) = w.sample(d, files, queues, access)?
     let after = std.sys.Clock.now()
-    if ready != 0 || after >= end { close(edge); w.deliver(ready, after); return true }
+    if ready != 0 || after >= end { close(edge); w.deliver(ready, after, access); return true }
     w.check = after + w.interval()
     d.tcp.readers.push(move w)
     true
 }
 
 fn stream_probe(mut d: UdpDomain, r: Request, closer: i32, solo: bool,
-    files: SyncDomain, queues: PosixQueues) needs { Linux, std.sys.Clock } {
-    if !(threshold_wait(mut d, r, closer, solo, files, queues) ?? false) { r.direct() }
+    files: SyncDomain, queues: PosixQueues, access: InlineAccess) needs { Linux, std.sys.Clock } {
+    if !(threshold_wait(mut d, r, closer, solo, files, queues, access) ?? false) { r.direct() }
 }
 
 fn LoopStreams.watch_readers(t: LoopStreams, mut fds: Vec<u64>, timeout: i32) -> i32 needs { std.sys.Clock } {
@@ -434,7 +462,7 @@ fn LoopStreams.watch_readers(t: LoopStreams, mut fds: Vec<u64>, timeout: i32) ->
 }
 
 fn UdpDomain.service_readers(mut d: UdpDomain, fds: Vec<u64>, start: u64,
-    files: SyncDomain, queues: PosixQueues) needs { Linux, std.sys.Clock } {
+    files: SyncDomain, queues: PosixQueues, tasks: Vec<Task>) needs { Linux, std.sys.Clock } {
     if d.tcp.readers.is_empty() { return }
     let now = std.sys.Clock.now()
     let j = d.tcp.readers.len()
@@ -443,14 +471,17 @@ fn UdpDomain.service_readers(mut d: UdpDomain, fds: Vec<u64>, start: u64,
         if !d.tcp.resample && !ready(fds[start+j]) && now < d.tcp.readers[j].check && now < d.tcp.readers[j].deadline { continue }
         let w = d.tcp.readers.swap_remove(j) ?? { continue }
         if w.request.valid() {
+            // Resolve the leader again after a sleep. The queued
+            // interest set never borrows the pidfd or a memory handle.
+            let access = output_access(tasks, w.request)
             try {
-                let (_, count) = w.sample(d, files, queues)?
+                let (_, count) = w.sample(d, files, queues, access)?
                 if count == 0 && now < w.deadline {
                     w.check = now + w.interval()
                     d.tcp.readers.push(move w)
                     continue
                 }
-                w.deliver(count, now)
+                w.deliver(count, now, access)
             } catch {
                 Error { .. } => w.request.respond(0, 9),
                 std.os.Errno { code } => w.request.respond(0, code.to_u32()),

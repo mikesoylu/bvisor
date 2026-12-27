@@ -19466,6 +19466,13 @@ assert death() == signal.SIGKILL
                           application_parent.AFTER_EXEC, mode)
 
     @unittest.skipIf(TRACED, "notify leader identity")
+    def test_notify_parent_exec_overlap(self):
+        for mode in ("leader", "worker"):
+            with self.subTest(mode=mode):
+                self.call("do", "python3", "-ISB", "-c", application_parent.NOTIFY_EXEC,
+                          application_parent.AFTER_EXEC, mode, "overlap")
+
+    @unittest.skipIf(TRACED, "notify leader identity")
     def test_checkpoint_notify_parent(self):
         self.checkpoint_guest(application_parent.NOTIFY_CHECKPOINT)
         self.await_syscall("source", "0")

@@ -1,6 +1,7 @@
 """Mixed IP waits keep the short prefix hidden until a genuine wakeup."""
 import ctypes as c
 import errno
+import mmap
 import os
 import resource
 import select
@@ -94,6 +95,50 @@ def auxiliary(peer, fd, trigger, drain):
             assert not ep.poll(0)
     finally:
         os.close(alias)
+
+
+def copyout_faults(peer, fd):
+    # A successful first store is final when writefds is read-only.
+    width = (max(peer, fd) + 64) // 64
+    with mmap.mmap(-1, mmap.PAGESIZE, flags=mmap.MAP_PRIVATE) as page:
+        ptr = c.c_void_p(c.addressof(c.c_char.from_buffer(page)))
+        output = (c.c_ulong * width)()
+        output[fd // 64] = 1 << (fd % 64)
+        page[:c.sizeof(output)] = bytes(output)
+        assert libc.mprotect(ptr, mmap.PAGESIZE, mmap.PROT_READ) == 0
+        for nr in (23, 270):
+            read = (c.c_ulong * width).from_buffer_copy(output)
+            read[peer // 64] |= 1 << (peer % 64)
+            timeout = (c.c_long * 2)()
+            rc = libc.syscall(nr, max(peer, fd) + 1, read, ptr, None, timeout, None)
+            assert rc == -1 and c.get_errno() == errno.EFAULT, (nr, rc, c.get_errno())
+            assert bytes(read) == bytes(output) and page[:c.sizeof(output)] == bytes(output)
+
+
+def alias_wait(peer, fd):
+    slots = [os.dup(fd) for _ in range(8)]
+    reader, writer = os.pipe()
+    try:
+        for nr in (23, 270):
+            all_files = set(slots)
+            watched = slots + [peer]
+            assert select_bits(nr, watched, slots, [], 0) == [all_files, all_files, set()]
+            # Reuse the middle number for an unrelated, initially
+            # empty read end. An earlier file mask cannot survive.
+            number = slots[3]
+            os.dup2(reader, number)
+            ready = all_files - {number}
+            assert select_bits(nr, watched, slots, [], 0) == [ready, ready, set()]
+            os.write(writer, b'x')
+            assert select_bits(nr, watched, slots, [], 0) == [all_files, ready, set()]
+            assert os.read(number, 1) == b'x'
+            os.dup2(fd, number)
+            assert select_bits(nr, watched, slots, [], 0) == [all_files, all_files, set()]
+    finally:
+        os.close(reader)
+        os.close(writer)
+        for number in slots:
+            os.close(number)
 
 
 def memory_wait(peer, fd):
@@ -268,6 +313,8 @@ for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
             assert peer.recvmsg(2, 0, socket.MSG_PEEK | socket.MSG_WAITALL)[0] == b'ab'
             fd = peer.fileno()
             memory_wait(fd, file)
+            copyout_faults(fd, file)
+            alias_wait(fd, file)
             local_files(fd)
             watch_wait(fd)
             queue_wait(fd)

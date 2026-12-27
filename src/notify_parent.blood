@@ -4,8 +4,10 @@ namespace bvisor
 // replacing the supervisor-death signal. A worker that execs becomes
 // the leader and takes its numeric PID and pidfd. Never use them alone
 // to carry the old leader's override across an exec.
-@derive(Copy)
 struct NotifyParent {
+    // An open maps handle with no known issuers is conservative.
+    // This also covers SET racing an earlier untracked exec attempt.
+    issuers: Vec<u32> = []
     signal: Option<u32> = .None
     maps: i32 = -1
 }
@@ -26,6 +28,7 @@ priv fn sole_notify_leader(pid: i32) -> bool needs { Linux } {
 fn NotifyParent.release(mut state: NotifyParent) needs { Linux } {
     close(state.maps)
     state.maps = -1
+    state.issuers.clear()
 }
 
 // A maps handle observes the original address space, even if a new
@@ -42,18 +45,64 @@ fn NotifyParent.project(mut state: NotifyParent, pid: i32, shared: bool) -> Opti
     state.signal
 }
 
-// Called only for exec attempts on the initial listener. The worker
-// might still be live at a subsequent leader request. Keep the witness
-// until it can no longer replace the leader. A leader exec, including
-// an unsuccessful attempt, never clears an unambiguous override.
+// A nonleader that has returned to the listener in the original
+// address space cannot still be executing its previous execve. After
+// successful exec the surviving task has the leader's TID. Keep
+// unrelated or unverified attempts armed until the normal mm check.
+priv fn NotifyParent.retire(mut state: NotifyParent, tid: u32) needs { Linux } {
+    for i in 0..state.issuers.len() {
+        if state.issuers[i] != tid { continue }
+        let _ = state.issuers.swap_remove(i) ?? { return }
+        if state.issuers.is_empty() { state.release() }
+        return
+    }
+}
+
+fn NotifyParent.returned(mut state: NotifyParent, pid: i32, shared: bool, r: Request) needs { Linux } {
+    if shared || r.tid.to_i32() == pid || !state.issuers.contains(r.tid) { return }
+    if !r.valid() || request_group(r) != pid || !live_space(state.maps) || !r.valid() { return }
+    state.retire(r.tid)
+}
+
+// Never release an ambiguous witness on the strength of a later
+// unrelated notification. The bound applies only to precise tracking.
+priv fn NotifyParent.record(mut state: NotifyParent, first: bool, group: i32, tid: u32) {
+    if !first && state.issuers.is_empty() { return }
+    if group <= 0 || state.issuers.len() >= 64 { state.issuers.clear(); return }
+    if !state.issuers.contains(tid) { state.issuers.push(tid) }
+}
+
 fn NotifyParent.before_exec(mut state: NotifyParent, pid: i32, shared: bool, r: Request) needs { Linux } {
     if state.signal.is_none() || !r.valid() { return }
     let group = request_group(r)
     if group > 0 && group != pid { return }
     if !r.valid() { return }
-    if state.project(pid, shared).is_none() || r.tid.to_i32() == pid || state.maps >= 0 { return }
-    if !shared { state.maps = open("/proc/$pid/maps", CLOEXEC, 0) ?? -1 }
-    if state.maps < 0 { state.signal = .None }
+    if state.project(pid, shared).is_none() || r.tid.to_i32() == pid { return }
+    let first = state.maps < 0
+    if first && !shared { state.maps = open("/proc/$pid/maps", CLOEXEC, 0) ?? -1 }
+    if state.maps < 0 { state.signal = .None; return }
+    state.record(first, group, r.tid)
+}
+
+test "notify worker retries retire only their own pending exec" {
+    provide { Linux } {
+        let state = NotifyParent { signal: .Some(10) }
+        state.record(true, 7, 12)
+        state.record(false, 7, 13)
+        state.record(false, 7, 12)
+        state.retire(9)
+        assert state.issuers.len() == 2
+        state.retire(12)
+        assert state.issuers.len() == 1 && state.issuers[0] == 13
+        state.retire(13)
+        assert state.issuers.is_empty() && state.signal == .Some(10)
+        for i in 0..65 { state.record(i == 0, 7, (i + 8).to_u32()) }
+        state.record(false, 7, 12)
+        assert state.issuers.is_empty()
+        state.record(true, 7, 12)
+        state.record(false, 0, 13)
+        assert state.issuers.is_empty()
+    }
 }
 
 // Match the original task, not a nested namespace's PID 1, a direct
@@ -108,7 +157,7 @@ test "only an ordinary notify profile intercepts initial parent signal reads" {
         data.put_u32_le(16, 2)
         assert evaluate(policy, data)? == (if config.notify_parent() { NOTIFY } else { ALLOW })
         if config.notify_parent() {
-            for nr in [58u32, 59, 322] {
+            for nr in [58u32, 59, 60, 322] {
                 data.put_u32_le(0, nr)
                 assert evaluate(policy, data)? == NOTIFY
             }

@@ -95,6 +95,35 @@ def observe_guest(samples, include_differences=False):
         if receiver.recv(len(payload), socket.MSG_WAITALL) != payload:
             raise ValueError("peek consumed data")
 
+    def bench_select(peer):
+        if not samples:
+            return
+        # An empty stream and ready files give the same answer on
+        # Linux, runsc and runb. Keep the below-threshold prefix in
+        # the correctness probes, where a premature wake is visible.
+        files = [os.memfd_create("select")]
+        low = peer.getsockopt(socket.SOL_SOCKET, socket.SO_RCVLOWAT)
+        try:
+            peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVLOWAT, 4)
+            while len(files) < 15:
+                files.append(os.dup(files[0]))
+            for size in (2, 16):
+                expected = files[:size - 1]
+                readers = [peer, *expected]
+                elapsed = []
+                for step in range(samples + 1):
+                    start = time.perf_counter_ns()
+                    for _ in range(192):
+                        if select.select(readers, [], [], 0)[0] != expected:
+                            raise ValueError("mixed select returned the wrong readers")
+                    if step:
+                        elapsed.append((time.perf_counter_ns() - start) / 192_000)
+                timings[f"select {size}"] = elapsed
+        finally:
+            peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVLOWAT, low)
+            for fd in files:
+                os.close(fd)
+
     def bench_epoll(sender, receiver):
         if not samples:
             return
@@ -509,6 +538,7 @@ def observe_guest(samples, include_differences=False):
                         bench("TCP", client, peer, size, True)
                     bench_epoll(client, peer)
                     bench_queries(client, peer)
+                    bench_select(peer)
                 client.shutdown(socket.SHUT_WR)
                 peer.sendall(b"ok")
                 seen[name + " half-close"] = [peer.recv(1).hex(), client.recv(2, socket.MSG_WAITALL).decode()]

@@ -50,7 +50,8 @@ else:
 """
 
 AFTER_EXEC = CONTROL + r"""
-assert os.getpid() == 1 and death() == int(sys.argv[1])
+observed = os.getpid(), death()
+assert observed == (1, int(sys.argv[1])), observed
 choose(0)
 """
 
@@ -184,9 +185,23 @@ def replace(expected):
 choose(signal.SIGUSR1)
 fail_exec()
 assert death() == signal.SIGUSR1
-w = threading.Thread(target=fail_exec)
-w.start()
-w.join()
+if sys.argv[3:] == ["overlap"]:
+    # Both failed attempts have returned to the listener. The workers
+    # must remain alive across the next exec, even if it is the leader's.
+    ready = threading.Barrier(3, timeout=10)
+    release = threading.Event()
+    def blocked():
+        fail_exec()
+        assert death() == 0
+        ready.wait()
+        release.wait(15)
+    for _ in range(2):
+        threading.Thread(target=blocked, daemon=True).start()
+    ready.wait()
+else:
+    w = threading.Thread(target=fail_exec)
+    w.start()
+    w.join()
 assert death() == signal.SIGUSR1
 if sys.argv[2] == "leader":
     replace(signal.SIGUSR1)
