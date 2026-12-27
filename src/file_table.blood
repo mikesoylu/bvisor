@@ -55,6 +55,10 @@ struct FileTables {
     directory_imports: u64 = 0
     directory_stream_imports: u64 = 0
     path_imports: u64 = 0
+    import_aliases: u64 = 0
+    // Non-owning candidates. A collision or a recycled descriptor
+    // can only cause a missed hit. Every hit needs F_DUPFD_QUERY.
+    imports: Map<u64, i32> = Map.new<u64, i32>()
     private_tmpfs: Set<u64> = Set.new<u64>()
     overlay_fsid: u64 = 0
     overlay_ids: Map<i32, u64> = Map.new<i32, u64>()
@@ -193,6 +197,25 @@ fn FileTables.borrow(mut t: FileTables, tasks: Vec<Task>, r: Request)
     t.adopt_file(r, application_file(tasks, r)?)
 }
 
+// Aliases can arrive before either slot is tracked. Use one of 256
+// buckets to find a candidate without walking the entire file table.
+// Compare two supervisor pins, never a guest slot. A kernel without
+// F_DUPFD_QUERY keeps the independently acquired reference.
+priv fn FileTables.keep_import(mut t: FileTables, tid: i32, slot: u32, file: i32, st: [u64])
+    -> FileBorrow needs { Linux } {
+    let key = (st[0] ^ st[1] ^ (st[1] >> 8)) & 255
+    if t.imports.lookup(key) is .Some(pin) && pin != file && t.refs.contains(pin) &&
+        (Linux.fcntl(file, 1027, pin) ?? 0) == 1 {
+        t.record(tid, slot, pin, .None)
+        t.import_aliases = t.import_aliases + 1
+        close(file)
+        return FileBorrow { fd: pin }
+    }
+    t.record(tid, slot, file, .None)
+    t.imports.insert(key, file)
+    FileBorrow { fd: file }
+}
+
 // The caller owns the pidfd duplicate until this operation accepts it.
 // Socket classification and file dispatch can share one checked pin.
 fn FileTables.adopt_file(mut t: FileTables, r: Request, file: i32) -> FileBorrow needs { Linux } {
@@ -202,11 +225,11 @@ fn FileTables.adopt_file(mut t: FileTables, r: Request, file: i32) -> FileBorrow
     // may enter through a native open, exec inheritance, or SCM_RIGHTS.
     // Keep ordinary linked files and private directory streams.
     // Do not pin transport peers or anonymous descriptions.
-    if t.refs.len() < t.limit && t.used < FILE_SLOTS && t.importable_file(r, file) {
-        t.record(tid, slot, file, .None)
-        return FileBorrow { fd: file }
-    }
-    FileBorrow { fd: file, temporary: true }
+    let temp = FileBorrow { fd: file, temporary: true }
+    if t.refs.len() >= t.limit || t.used >= FILE_SLOTS { return temp }
+    let st = stat_words(file) ?? { return temp }
+    if !t.importable_file(r, file, st) { return temp }
+    t.keep_import(tid, slot, file, st)
 }
 
 fn FileTables.setup_mounts(mut t: FileTables, domain: SyncDomain) {
@@ -251,24 +274,23 @@ priv fn FileTables.keep_directory(mut t: FileTables, r: Request, file: i32, devi
     true
 }
 fn FileTables.import_directory(mut t: FileTables, r: Request, slot: u64, file: i32)
-    -> bool needs { Linux } {
+    -> FileBorrow needs { Linux } {
     let tid = r.tid.to_i32()
+    let temp = FileBorrow { fd: file, temporary: true }
     if slot > 0x7fffffff || t.refs.len() >= t.limit || t.used >= FILE_SLOTS ||
-        !t.exclusive.contains(tid) || (t.private_tmpfs.is_empty() && t.overlay_ids.is_empty()) { return false }
-    let flags = Linux.fcntl(file, 3, 0) ?? { return false }
-    let st = stat_words(file) ?? { return false }
-    if st[2] == 0 || (st[3] & 0xf000) != 0x4000 || !t.keep_directory(r, file, st[0], flags) { return false }
-    t.record(tid, slot.to_u32(), file, .None)
-    true
+        !t.exclusive.contains(tid) || (t.private_tmpfs.is_empty() && t.overlay_ids.is_empty()) { return temp }
+    let flags = Linux.fcntl(file, 3, 0) ?? { return temp }
+    let st = stat_words(file) ?? { return temp }
+    if st[2] == 0 || (st[3] & 0xf000) != 0x4000 || !t.keep_directory(r, file, st[0], flags) { return temp }
+    t.keep_import(tid, slot.to_u32(), file, st)
 }
 
-priv fn FileTables.importable_file(mut t: FileTables, r: Request, file: i32) -> bool needs { Linux } {
-    let st = stat_words(file) ?? { return false }
+priv fn FileTables.importable_file(mut t: FileTables, r: Request, file: i32, st: [u64]) -> bool needs { Linux } {
     let kind = st[3] & 0xf000
     if st[2] == 0 || (kind != 0x8000 && kind != 0xa000 && kind != 0x4000) { return false }
     let flags = Linux.fcntl(file, 3, 0) ?? { return false }
     if kind == 0x4000 {
-        return (flags & O_PATH) == 0 && t.keep_directory(r, file, st[0], flags)
+        return t.keep_directory(r, file, st[0], flags)
     }
     let magic = fs_type(file) ?? { return false }
     if (flags & O_PATH) == 0 { return kind == 0x8000 && !kernel_filesystem(magic) }
@@ -992,5 +1014,36 @@ test "guest pipe sizes require both new slots and a traced private table" {
             let expected = if policy.file_tables() { TRACE_SCALAR | 72 } else { EPERM }
             assert evaluate(workload_filter(policy), data)? == expected
         }
+    }
+}
+
+test "imported aliases share one pin and independent opens keep distinct slots" {
+    provide { Linux } {
+        let t = FileTables { limit: 8 }
+        defer t.release()
+        let path = "/dev/null"
+        let original = open(path, CLOEXEC, 0)?
+        let st = stat_words(original)?
+        let first = t.keep_import(101, 3, original, st)
+        let copy = Linux.fcntl(original, 1030, 3)?
+        let alias = t.keep_import(101, 4, copy, st)
+        let supported = (Linux.fcntl(original, 1027, original) ?? 0) == 1
+        assert (first.fd == alias.fd) == supported
+        assert t.refs.len() == (if supported { 1u64 } else { 2u64 })
+        t.set_flag(101, 3, .Some(1))
+        t.set_flag(101, 4, .Some(0))
+        let a = t.entry(101, 3) ?? { assert false; return }
+        let b = t.entry(101, 4) ?? { assert false; return }
+        assert a.cloexec == .Some(1) && b.cloexec == .Some(0)
+        let other = t.keep_import(101, 5, open(path, CLOEXEC, 0)?, st)
+        assert other.fd != first.fd && other.fd != alias.fd
+        t.remove_slots(101, 3, 3)
+        assert t.refs.contains(alias.fd)
+        t.leave(101)
+        assert t.refs.is_empty() && t.used == 0
+        // No candidate reserves a descriptor after the last close.
+        let fresh = t.keep_import(102, 3, open(path, CLOEXEC, 0)?, st)
+        assert t.refs.len() == 1 && t.refs.contains(fresh.fd)
+        assert t.import_aliases == (if supported { 1u64 } else { 0u64 })
     }
 }

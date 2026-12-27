@@ -1,0 +1,115 @@
+namespace bvisor
+
+// Keep one software timestamp for the current run of queued TCP
+// bytes. A newer send may coalesce with earlier unread data. An
+// alias or MSG_PEEK must see the same time as the consuming reader.
+@derive(std.Json, Copy)
+struct TcpArrival {
+    seconds: u64 = 0
+    nanos: u64 = 0
+}
+
+fn stream_now() -> TcpArrival needs { Linux } {
+    let stamp: [u64; 2] = [0, 0]
+    let _ = Linux.realtime(228, 0, mut stamp) ?? { return TcpArrival {} }
+    TcpArrival { seconds: stamp[0], nanos: stamp[1] }
+}
+
+// A client may send before the server calls accept. The pending
+// server end has a cookie but is not yet in the connected socket map.
+// Use the handshake's timestamp option even if the listener changed.
+fn LoopStreams.stamp_pending(mut t: LoopStreams, client: u64) needs { Linux } {
+    let listener = t.by_cookie.lookup(t.sockets[client].stamp_listener) ?? { return }
+    let sender = t.sockets[client].ip.cookie
+    for p in mut t.sockets[listener].pending {
+        if p.sender == sender && p.stamps.capture() { p.arrival = stream_now(); return }
+    }
+    for p in mut t.sockets[listener].deferred {
+        if p.sender == sender && p.stamps.capture() { p.arrival = stream_now(); return }
+    }
+}
+
+fn LoopStream.reader(mut s: LoopStream, fd: i32) -> EndpointRead needs { Linux } {
+    let ep = EndpointRead { family: s.ip.family, kind: 1, protocol: 6, closer: -1,
+        local_stream: true, inq: s.ip.setting(6, 36) != 0 }
+    if s.ip.stamps.capture() {
+        ep.stamps = s.ip.stamps
+        ep.stamp_cookie = s.ip.cookie
+        // A native write or an external relay can fill the queue
+        // without an observed send. Timestamp the first observation.
+        if (tcp_inq(fd) ?? 0) == 0 { s.arrival = TcpArrival {} }
+        else if s.arrival.seconds == 0 { s.arrival = stream_now() }
+        ep.arrival = s.arrival
+    }
+    ep
+}
+
+fn LoopStreams.after_read(mut t: LoopStreams, ep: EndpointRead, fd: i32) needs { Linux } {
+    if ep.stamp_cookie == 0 || (tcp_inq(fd) ?? 0) != 0 { return }
+    if t.by_cookie.lookup(ep.stamp_cookie) is .Some(i) { t.sockets[i].arrival = TcpArrival {} }
+}
+
+// Keep older checkpoint encodings for a lone SO_TIMESTAMP. Other
+// receive selectors must be validated before private socket replay.
+fn DatagramStamps.basic(stamps: DatagramStamps) -> bool {
+    stamps.mode == 29 && stamps.flags == 0
+}
+
+fn DatagramStamps.extended(stamps: DatagramStamps) -> Option<DatagramStamps> {
+    if stamps.capture() && !stamps.basic() { .Some(stamps) } else { .None }
+}
+
+fn stream_stamps(basic: bool, extra: Option<DatagramStamps>) -> DatagramStamps {
+    if basic { return DatagramStamps { mode: 29 } }
+    extra ?? DatagramStamps {}
+}
+
+priv fn valid_stream_stamps(basic: bool, extra: Option<DatagramStamps>, allowed: bool) -> bool {
+    if basic { return allowed && extra.is_none() }
+    let s = extra ?? { return true }
+    allowed && !s.basic() && s.capture() && s.valid_receive()
+}
+
+fn validate_stream_stamps(net: SavedInet) fails { Error } {
+    ensure(valid_stream_stamps(net.pending_timestamp, net.pending_stamps, net.tcp && net.pending),
+        "invalid queued TCP timestamp setting")?
+    if net.binding is .Some(state) {
+        ensure(valid_stream_stamps(state.tcp_timestamp, state.tcp_stamps, net.tcp), "unexpected TCP timestamp setting")?
+    }
+}
+
+fn valid_tcp_arrival(net: SavedInet) -> bool {
+    let .Some(time) = net.tcp_arrival else { return true }
+    let .Some(state) = net.binding else { return false }
+    net.tcp && net.peer_port != 0 && (state.tcp_timestamp || state.tcp_stamps.is_some()) &&
+        time.seconds != 0 &&
+        time.seconds <= 0x7fffffffffffffff && time.nanos < 1000000000
+}
+
+test "only a live timestamped stream can restore a receive time" {
+    let time = TcpArrival { seconds: 123, nanos: 999999999 }
+    let net = SavedInet { ipv6: false, wildcard: false, port: 1025, peer_port: 2000,
+        tcp: true, tcp_arrival: .Some(time) }
+    assert !valid_tcp_arrival(net)
+    net.binding = .Some(SavedIpBinding { tcp_timestamp: true })
+    assert valid_tcp_arrival(net)
+    net.tcp_arrival = .Some(TcpArrival { seconds: 123, nanos: 1000000000 })
+    assert !valid_tcp_arrival(net)
+    net.tcp_arrival = .Some(time)
+    net.peer_port = 0
+    assert !valid_tcp_arrival(net)
+}
+
+test "stream replay limits receive options and enforces one encoding" {
+    let s = DatagramStamps { mode: 64, flags: 24, time64: true }
+    assert valid_stream_stamps(false, .Some(s), true)
+    assert !valid_stream_stamps(true, .Some(s), true)
+    assert !valid_stream_stamps(false, .Some(s), false)
+    assert !valid_stream_stamps(false, .Some(DatagramStamps { mode: 29 }), true)
+    assert !valid_stream_stamps(false, .Some(DatagramStamps {}), true)
+    s.flags = 25
+    assert !valid_stream_stamps(false, .Some(s), true)
+    s.flags = 24
+    s.time64 = false
+    assert !valid_stream_stamps(false, .Some(s), true)
+}

@@ -375,6 +375,39 @@ def observe_guest(samples, include_differences=False):
                 seen[name + " timestamp independence"] = (
                     peer.getsockopt(socket.SOL_SOCKET, 29), listener.getsockopt(socket.SOL_SOCKET, 29))
                 peer.setsockopt(socket.SOL_SOCKET, 29, inherited)
+                if include_differences:
+                    peer.setsockopt(socket.SOL_SOCKET, 29, 1)
+                    client.sendmsg([b"sta", b"mp"])
+                    peek = peer.recvmsg(5, 64, socket.MSG_PEEK)
+                    short = peer.recvmsg(5, 8, socket.MSG_PEEK)
+                    with peer.dup() as alias:
+                        read = alias.recvmsg(5, 64, socket.MSG_WAITALL)
+                    records = [body for level, kind, body in peek[1] if (level, kind) == (1, 29)]
+                    valid = len(records) == 1 and len(records[0]) == 16
+                    if valid:
+                        sec, usec = struct.unpack("=qq", records[0])
+                        valid = sec > 0 and 0 <= usec < 10**6
+                    seen[name + " timestamp record"] = valid and peek[0] == b"stamp"
+                    seen[name + " timestamp peek"] = valid and read == peek
+                    seen[name + " timestamp truncation"] = [short[0].decode(), short[2]]
+                    for selector in (35, 63, 64, 37, 65):
+                        key = name + " timestamp selector " + str(selector)
+                        peer.setsockopt(1, 29, 0)
+                        try:
+                            peer.setsockopt(1, selector, 24 if selector in (37, 65) else 1)
+                        except OSError as exc:
+                            seen[key] = ["error", exc.errno]
+                            continue
+                        client.sendmsg([b"time"])
+                        data, records, flags, _ = peer.recvmsg(4, 96, socket.MSG_WAITALL)
+                        seen[key] = False
+                        if (data == b"time" and not flags and len(records) == 1 and
+                                records[0][:2] == (1, selector) and len(records[0][2]) >= 16):
+                            sec, subsec = struct.unpack_from("=qq", records[0][2])
+                            seen[key] = (sec > 0 and 0 <= subsec < (10**6 if selector == 63 else 10**9)
+                                         and records[0][2][16:] == bytes(32 if selector in (37, 65) else 0))
+                        peer.setsockopt(1, selector, 0)
+                    peer.setsockopt(socket.SOL_SOCKET, 29, inherited)
                 seen[name + " address"] = (peer.getpeername() == addr == client.getsockname()
                                            and client.getpeername() == peer.getsockname() == listener.getsockname())
                 with peer.dup() as alias:

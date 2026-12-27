@@ -4685,6 +4685,107 @@ os.write(1, b"deferred ports restored\n")
         self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second, "final", stdin="r"),
                          "deferred ports restored\n")
 
+    def test_checkpoint_tcp_arrival(self):
+        self.checkpoint_guest(r"""
+import socket
+pairs = []
+for family, host in ((2, "127.0.0.1"), (10, "::1")):
+    listener = socket.socket(family)
+    listener.setsockopt(1, 29 if family == 2 else 64, 1)
+    if family == 10:
+        listener.setsockopt(1, 65, 24)
+    listener.bind((host, 0))
+    listener.listen()
+    client = socket.socket(family)
+    client.connect(listener.getsockname())
+    server, _ = listener.accept()
+    client.sendmsg([b"before"])
+    before = server.recvmsg(6, 128, socket.MSG_PEEK)
+    assert before[0] == b"before"
+    assert [r[:2] for r in before[1]] == ([(1, 29)] if family == 2 else [(1, 64), (1, 65)])
+    pairs.append((listener, client, server, before))
+for i in range(2):
+    barrier()
+    for listener, client, server, before in pairs:
+        assert server.recvmsg(6, 128, socket.MSG_PEEK) == before
+for listener, client, server, before in pairs:
+    assert server.recvmsg(6, 128) == before
+    client.sendmsg([b"after"])
+    after = server.recvmsg(5, 128)
+    assert after[0] == b"after" and after[1][0][2] != before[1][0][2]
+print("TCP receive times restored", flush=True)
+""")
+        first, second = self.dir / "first", self.dir / "second"
+        self.call("checkpoint", "--image-path", first, "source")
+        self.call("delete", "-f", "source")
+        self.checkpoint_again(first, second)
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second, "final", stdin="r"),
+                         "TCP receive times restored\n")
+        path = first / "state.img"
+        raw = path.read_bytes()
+        self.assertEqual(raw[:4], b"R186")
+        path.write_bytes(b"R185" + raw[4:])
+        self.call("statefile", path, code=1)
+        for bad in ("nanos", "unarmed", "empty", "tx", "abi", "duplicate"):
+            image = self.checkpoint_core(raw)
+            entries = [f for f in image["task"]["entries"] if f.get("inet")]
+            queues = [f for f in entries if f["inet"].get("tcp_arrival")]
+            self.assertEqual(len(queues), 2)
+            net = next(f["inet"] for f in queues if f["inet"]["binding"].get("tcp_timestamp"))
+            other = next(f["inet"]["binding"] for f in queues if f["inet"]["binding"].get("tcp_stamps"))
+            if bad == "tx":
+                other["tcp_stamps"]["flags"] = 25
+            elif bad == "abi":
+                other["tcp_stamps"]["time64"] = False
+            elif bad == "duplicate":
+                other["tcp_timestamp"] = True
+            elif bad == "nanos":
+                net["tcp_arrival"]["nanos"] = 10**9
+            elif bad == "unarmed":
+                net["binding"]["tcp_timestamp"] = False
+            else:
+                next(f["inet"] for f in entries if not f["inet"]["peer_port"])["tcp_arrival"] = net["tcp_arrival"]
+            path.write_bytes(self.replace_checkpoint_core(raw, image))
+            self.call("statefile", path, code=1)
+            self.call("restore", "-b", self.bundle, "--image-path", first, "bad", code=1)
+        path.write_bytes(raw)
+
+    def test_checkpoint_tcp_stamp_selectors(self):
+        self.checkpoint_guest(r"""
+import socket
+listener, client = socket.socket(), socket.socket()
+listener.setsockopt(1, 64, 1)
+listener.setsockopt(1, 65, 24)
+listener.bind(("127.0.0.1", 0))
+listener.listen()
+client.connect(listener.getsockname())
+listener.setsockopt(1, 65, 0)
+listener.setsockopt(1, 64, 0)
+barrier()
+server, _ = listener.accept()
+assert listener.getsockopt(1, 65) == 0
+assert server.getsockopt(1, 65) == 24 and server.getsockopt(1, 64) == 1
+client.sendmsg([b"queued"])
+data, control, flags, _ = server.recvmsg(6, 96)
+assert data == b"queued" and not flags
+assert [r[:2] for r in control] == [(1, 64), (1, 65)]
+assert control[0][2] + bytes(32) == control[1][2]
+print("pending selectors restored", flush=True)
+""")
+        first = self.dir / "first"
+        self.call("checkpoint", "--image-path", first, "source")
+        self.call("delete", "-f", "source")
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", first, "final", stdin="r"),
+                         "pending selectors restored\n")
+        path = first / "state.img"
+        raw = path.read_bytes()
+        self.assertEqual(raw[:4], b"R186")
+        image = self.checkpoint_core(raw)
+        net = next(f["inet"] for f in image["task"]["entries"] if f.get("inet") and f["inet"].get("pending"))
+        net["pending_stamps"]["flags"] = 1
+        path.write_bytes(self.replace_checkpoint_core(raw, image))
+        self.call("statefile", path, code=1)
+
     def test_checkpoint_tcp_timestamps(self):
         self.checkpoint_guest(r"""
 import socket
@@ -23508,6 +23609,71 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 tracked = TRACED and i < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024
                 self.assertEqual(self.file_metrics(report)["directory_stream_imports_total"], 4 * tracked)
 
+    def test_file_import_aliases(self):
+        program = r"""
+import ctypes as c
+import fcntl
+import os
+import stat
+import tempfile
+
+libc = c.CDLL(None, use_errno=True)
+def pair(name, flags):
+    # Use raw openat and dup before the first metadata request, so no
+    # runtime has observed a relationship between the two slots.
+    a = libc.syscall(257, -100, os.fsencode(name), flags | os.O_CLOEXEC, 0)
+    b = libc.syscall(32, a)
+    assert a >= 0 and b >= 0
+    assert os.fstat(a) == os.fstat(b)
+    assert not os.get_inheritable(a) and os.get_inheritable(b)
+    assert fcntl.fcntl(a, 1027, b) == 1
+    return a, b
+
+with tempfile.TemporaryDirectory(dir="/tmp") as base:
+    folder = base + "/dir"
+    path = base + "/data"
+    os.mkdir(folder)
+    with open(path, "wb") as out:
+        out.write(b"abcdef")
+    # Both directory lookups use only the descriptor until after rename.
+    a, b = pair(folder, os.O_DIRECTORY | os.O_PATH)
+    os.rename(folder, base + "/moved")
+    os.mkdir(folder)
+    independent = os.open(base + "/moved", os.O_DIRECTORY | os.O_PATH)
+    assert fcntl.fcntl(a, 1027, independent) == 0
+    assert os.fstat(b).st_ino != os.stat(folder).st_ino
+    os.close(a)
+    assert stat.S_ISDIR(os.fstat(b).st_mode)
+    assert os.stat(".", dir_fd=b).st_ino == os.stat(base + "/moved").st_ino
+    os.close(b)
+    os.close(independent)
+
+    a, b = pair(path, os.O_PATH)
+    os.close(a)
+    assert os.fstat(b).st_size == 6
+    os.close(b)
+    # The regular no-follow open stays in the issuing task. An ordinary
+    # worker open of the same file must have an independent position.
+    a, b = pair(path, os.O_RDWR | os.O_NOFOLLOW)
+    other = os.open(path, os.O_RDWR)
+    assert os.read(a, 1) == b"a" and os.read(b, 1) == b"b"
+    assert os.lseek(other, 0, os.SEEK_CUR) == 0
+    assert fcntl.fcntl(other, 1027, b) == 0
+    os.close(a)
+    assert os.read(b, 1) == b"c"
+    os.close(b)
+    assert os.read(other, 1) == b"a"
+    os.close(other)
+"""
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                final = self.dir / f"imports{i}"
+                self.call(*flags, "--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=program)
+                totals = self.file_metrics(final)
+                tracked = TRACED and i < 2 and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024
+                self.assertEqual(totals["directory_imports_total"], 3 * tracked)
+                self.assertEqual(totals["import_aliases_total"], 3 * tracked)
+
     def test_file_dirfd(self):
         program = Path(__file__).with_name("file_dirfd.py").read_text()
         for n, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
@@ -27374,6 +27540,13 @@ print(os.getpid())
         for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
             self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
                              "TCP send waits passed\n")
+
+    def test_tcp_arrival(self):
+        program = Path(__file__).with_name("tcp_arrival.py").read_text()
+        for flags in ([], ["--fuse=false"], ["--fuse=compat"], ["--network=sandbox"]):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
+                                 "TCP timestamps passed\n")
 
     def test_tcp_loopback(self):
         program = Path(__file__).with_name("tcp_loopback.py").read_text()
