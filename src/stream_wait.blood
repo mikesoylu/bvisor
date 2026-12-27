@@ -683,9 +683,10 @@ priv fn StreamWait.file_sources(w: StreamWait) -> bool {
 // For a level-triggered set, inspecting a source consumes no event.
 // Use the same per-epoll rotation as virtual sockets, including when
 // a peer takes the next turn. Check the live registrations before
-// every sample. Leave edges, one-shot delivery and sleeping calls
-// to the issuing thread. A pending queue has its own wake protocol.
-fn file_epoll(mut k: Kernel, tasks: Vec<Task>, r: Request, solo: bool) -> bool
+// every sample. Only park an indefinite level wait with a verified
+// exit stop and no peers. Real edges and one-shot events must still
+// be consumed by the guest thread in its original epoll instance.
+priv fn file_epoll(mut k: Kernel, tasks: Vec<Task>, r: Request, solo: bool, marked: bool) -> bool
     needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
     if (r.nr != 232 && r.nr != 281 && r.nr != 441) || !epoll_result_range(r) ||
         !k.private_tcp_options || k.system_guest ||
@@ -696,7 +697,10 @@ fn file_epoll(mut k: Kernel, tasks: Vec<Task>, r: Request, solo: bool) -> bool
     let w = StreamWait { request: r, closer: k.completions, deadline: end }
     let access = output_access(tasks, r)
     let repeat = solo && access.use_vm && !k.shared_vm && !k.queues.shared && k.io_rings.is_empty() && k.aio.is_empty()
-    if repeat {
+    // Cached masks have no live wake sources. Rebuild from the
+    // original registrations before arming a private weak monitor.
+    let park = marked && repeat && end == STREAM_UNTIMED && tracks_epoll_slot(k, r)
+    if repeat && !park {
         let owned = k.vfs.tables.epoll.unchanged && k.vfs.tables.epoll.owns(r) && tracks_epoll_slot(k, r)
         if !owned {
             // This PID belongs to our unreaped direct child. Read the live
@@ -717,10 +721,20 @@ fn file_epoll(mut k: Kernel, tasks: Vec<Task>, r: Request, solo: bool) -> bool
     }
     if !w.epoll_set(false)? { return false }
     let watches = if repeat { level_monitor(w) } else { PollWatches {} }
-    errdefer watches.retire()
-    let (active, count) = w.scan(k.routes.udp, k.filesystems, k.posix, k.vfs.tables, access, mut watches)?
+    let (active, count) = try {
+        w.scan(k.routes.udp, k.filesystems, k.posix, k.vfs.tables, access, mut watches)?
+    } catch {
+        Error { .. } | std.os.Errno { .. } => { watches.retire(); return false },
+    }
     k.vfs.level_files.bind(w, move watches, mut k.vfs.tables.epoll)
-    if active || (count == 0 && now < end) { return false }
+    if active { return false }
+    if count == 0 && now < end {
+        if !park || !w.file_sources() { return false }
+        let before = k.routes.udp.tcp.readers.len()
+        let handled = arm_reader(mut k.routes.udp, move w, k.filesystems, k.posix, k.vfs.tables, access) ?? false
+        if k.routes.udp.tcp.readers.len() > before { k.vfs.file_waits = k.vfs.file_waits + 1 }
+        return handled
+    }
     w.deliver_epoll(count, mut k.routes.udp.tcp.order, access)
     k.vfs.file_epolls = k.vfs.file_epolls + 1
     true

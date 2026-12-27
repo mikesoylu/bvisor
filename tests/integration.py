@@ -19666,6 +19666,43 @@ pr(8, 2, error=errno.EINVAL)
 pr(7)
 """)
 
+    def test_capability_control_policy(self):
+        # Exercise the OCI rules before the tracer can answer or change
+        # per-thread state. The fifth argument is unused by a bound read.
+        cfg = self.configure("python3", "-ISB", "-c", """
+import ctypes as c, errno, os
+lib = c.CDLL(None, use_errno=True)
+def check(op, arg, b=0, d=0, e=0, error=0, value=0):
+    c.set_errno(0)
+    got = lib.prctl(op, *(c.c_ulong(n) for n in (arg, b, d, e)))
+    assert (got, c.get_errno()) == (-1 if error else value, error), (op, got, c.get_errno())
+def exercise():
+    check(8, 1, error=errno.EACCES)
+    check(7, 0)
+    check(27, 0, value=3)
+    check(23, 21)
+    check(23, 21, e=1 << 32, error=errno.EACCES)
+    check(23, 21 | (1 << 32), error=errno.EINVAL)
+    check(47, 1, 40, error=errno.EACCES)
+    check(47, 1, 39)
+    check(47, 1, 39, d=1 << 32, error=errno.EINVAL)
+    check(47, 2, 39, error=errno.EPERM)
+    check(47, 4)
+    check(8, 0)
+exercise()
+child = os.fork()
+if child == 0:
+    exercise()
+    os._exit(0)
+assert os.waitpid(child, 0) == (child, 0)
+""")
+        cfg["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=["prctl"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                 args=[dict(index=i, op="SCMP_CMP_EQ", value=v) for i, v in args])
+            for args in ([(0, 8), (1, 1)], [(0, 23), (4, 1 << 32)], [(0, 47), (1, 1), (2, 40)])])
+        self.save(cfg)
+        self.call("run", "-b", self.bundle, "controls")
+
     def test_keep_caps(self):
         script = Path(__file__).with_name("keep_caps.py").read_text()
         mode = "traced" if TRACED else "notify"
@@ -20008,6 +20045,14 @@ assert call(10, c.c_void_p(addr + 1), 0, rw) == -1 and c.get_errno() == errno.EI
 assert call(25, ptr, page, page, 0, None) == addr
 assert lib.munmap(ptr, page) == 0
 """)
+
+    def test_scattered_self_memory(self):
+        program = Path(__file__).with_name("self_scatter.py").read_text()
+        report = self.dir / "self-copies"
+        self.call("--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=program)
+        copied, = [int(line.split()[-1]) for line in report.read_text().splitlines()
+                   if line.startswith("bvisor_self_copies_total")]
+        self.assertEqual(copied, 10 if TRACED else 0)
 
     def test_self_memory_transfers(self):
         script = """
@@ -23884,7 +23929,7 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 self.assertEqual(out, "Ready file waits passed\n")
                 count = self.file_metrics(path)["ready_stops_total"]
                 if TRACED and mode in ("ordinary", "low", "compat"):
-                    self.assertGreaterEqual(count, 28)
+                    self.assertGreaterEqual(count, 28 + 24)
                 else:
                     self.assertEqual(count, 0)
 
@@ -23923,6 +23968,60 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                         self.assertGreaterEqual(count, 8 + 3 * 11)
                     else:
                         self.assertGreaterEqual(count, 22)
+
+    def test_epoll_file_waits(self):
+        program = Path(__file__).with_name("epoll_file_waits.py").read_text()
+        spec = self.configure("python3", "-ISB", "-c", program)
+        for mode in ("ordinary", "filtered"):
+            with self.subTest(mode=mode):
+                if mode == "filtered":
+                    spec["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+                        dict(names=["epoll_wait", "epoll_pwait", "epoll_pwait2"], action="SCMP_ACT_ERRNO",
+                             errnoRet=13, args=[dict(index=5, op="SCMP_CMP_EQ", value=0x52425053)])])
+                    self.save(spec)
+                path = self.dir / f"file-epoll-{mode}"
+                log = self.dir / f"epoll-refs-{mode}"
+                self.call("--final-metrics-log", path, "--panic-log", log, "--ref-leak-mode=log-traces",
+                          "run", "-b", self.bundle, mode)
+                reports = [json.loads(line) for line in log.read_text().splitlines()]
+                self.assertEqual(len(reports), 1, reports)
+                self.assertEqual((reports[0]["event"], reports[0]["skipped"], reports[0]["suspected"]),
+                                 ("ref-check", 0, 0))
+                self.assertEqual(self.file_metrics(path)["file_waits_total"],
+                                 12 if TRACED and mode == "ordinary" else 0)
+
+    def test_checkpoint_epoll_file_wait(self):
+        for nr in (232, 281, 441):
+            with self.subTest(nr=nr):
+                (self.bundle / "config.json").unlink(missing_ok=True)
+                proc = self.checkpoint_guest(f"""
+import ctypes as c, select, time
+# Use a restorable source. The external stdin pipe belongs to the
+# caller and is replaced when the image is restored.
+timer = os.timerfd_create(time.CLOCK_MONOTONIC)
+ep = select.epoll()
+ep.register(timer, select.EPOLLIN)
+os.timerfd_settime_ns(timer, initial=1_500_000_000)
+out = (c.c_uint * 3)()
+timeout = None if {nr} == 441 else -1
+os.write(1, b"ready\\n")
+n = c.CDLL(None).syscall({nr}, ep.fileno(), out, 1, timeout, None, c.c_ulong(0x1234567812345678))
+assert n == 1 and out[0] & 1 and out[1] == timer, (n, list(out))
+assert int.from_bytes(os.read(timer, 8), "little") == 1
+os.write(1, b"resumed " + os.read(0, 1) + b"\\n")
+""")
+                self.await_syscall("source", str(nr))
+                folder = self.dir / f"epoll-{nr}"
+                self.call("checkpoint", "--image-path", folder, "--leave-running", "source")
+                self.await_syscall("source", str(nr))
+                self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", folder,
+                                           f"replay-{nr}", stdin="x"), "resumed x\n")
+                proc.stdin.write("y")
+                proc.stdin.flush()
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                self.assertEqual(proc.stdout.readline(), "resumed y\n")
+                self.assertEqual(proc.wait(timeout=5), 0)
+                self.call("delete", "-f", "source")
 
     def test_file_epoll(self):
         source = Path(__file__).with_name("epoll_rotation.py").read_text()
@@ -28694,6 +28793,17 @@ assert libc.sendto(-1, None, 0, 0, None, 0) == -1 and c.get_errno() == errno.EAC
                          "TCP send waits passed\n")
         self.assertEqual(next(int(line.split()[-1]) for line in report.read_text().splitlines()
                               if line.startswith("bvisor_tcp_send_waits_total")), 0)
+
+    def test_ip_send_sequences(self):
+        source = Path(__file__).with_name("ip_send_sequences.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=compat"], ["--network=sandbox"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"sequence-{i}"
+                result = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=source)
+                self.assertEqual(result, "nonblocking IP batches passed\n")
+                count, = [int(line.split()[-1]) for line in report.read_text().splitlines()
+                          if line.startswith("bvisor_ip_batch_sends_total")]
+                self.assertEqual(count, 16 if self.transfer_stops(flags) else 0)
 
     def test_ip_single_batch(self):
         source = Path(__file__).with_name("ip_single_batch.py").read_text()

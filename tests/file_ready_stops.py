@@ -5,6 +5,7 @@ import fcntl
 import mmap
 import os
 import resource
+import select
 
 lib = c.CDLL(None, use_errno=True)
 ready = os.eventfd(1, os.EFD_NONBLOCK)
@@ -72,5 +73,31 @@ for nr in (7, 271):
     assert list(rows) == [row(ready, 1), row(idle)], list(rows)
     assert lib.mprotect(address, 4096, mmap.PROT_READ | mmap.PROT_WRITE) == 0
 
+# Prime a level-triggered set on the listener, then alternate between
+# three APIs with short output. Each must pick up the previous turn.
+with select.epoll() as ep:
+    ep.register(ready, select.EPOLLIN)
+    ep.register(alias, select.EPOLLIN)
+    ep.register(idle, select.EPOLLIN)
+    assert {fd for fd, _ in ep.poll(0)} == {ready, alias}
+    output = (c.c_uint * 3)()
+    order = []
+    for _ in range(8):
+        for nr in (232, 281, 441):
+            rc = lib.syscall(nr, ep.fileno(), output, 1, None if nr == 441 else -1, None, guard)
+            assert rc == 1 and output[0] == 1, (nr, rc, list(output))
+            order.append(output[1])
+    assert set(order[:2]) == {ready, alias} and order == order[:2] * 12, order
+    # Copying the first event fails. The next call must still be safe
+    # after a change via a duplicate of the original epoll handle.
+    assert lib.mprotect(address, 4096, mmap.PROT_READ) == 0
+    assert lib.syscall(232, ep.fileno(), address, 1, -1, None, guard) == -1
+    assert c.get_errno() == errno.EFAULT
+    assert lib.mprotect(address, 4096, mmap.PROT_READ | mmap.PROT_WRITE) == 0
+    with select.epoll.fromfd(os.dup(ep.fileno())) as other:
+        other.unregister(alias)
+    for _ in range(4):
+        rc = lib.syscall(281, ep.fileno(), output, 1, -1, None, guard)
+        assert rc == 1 and output[1] == ready
 assert os.eventfd_read(ready) == 1
 print("Ready file waits passed")

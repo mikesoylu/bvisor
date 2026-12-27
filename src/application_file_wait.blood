@@ -1,9 +1,37 @@
 namespace bvisor
 
+fn epoll_wait_call(nr: u64) -> bool { nr == 232 || nr == 281 || nr == 441 }
+
 // poll with a finite duration needs Linux's restart block. select
 // and mask-free ppoll instead expose their remaining duration in user
 // memory on interruption. pselect6 uses the sixth word for its mask.
-fn file_wait_call(nr: u64) -> bool { nr == 7 || nr == 23 || nr == 271 }
+fn file_wait_call(nr: u64) -> bool { nr == 7 || nr == 23 || nr == 271 || epoll_wait_call(nr) }
+
+// Only indefinite waits without a temporary signal mask can use a
+// listener selector in place of the ignored sixth argument. Leave
+// zero-timeout samples and finite deadlines on the original path.
+fn epoll_wait_actions(mut block: std.bytes.Bytes, nr: u32, eligible: bool) {
+    if !eligible { ret(mut block, NOTIFY); return }
+    if nr == 441 {
+        for offset in [40u32, 44] {
+            insn(mut block, 0x20, 0, 0, offset)
+            insn(mut block, 0x15, 1, 0, 0)
+            ret(mut block, NOTIFY)
+        }
+    } else {
+        insn(mut block, 0x20, 0, 0, 40)
+        insn(mut block, 0x45, 1, 0, 0x80000000)
+        ret(mut block, NOTIFY)
+    }
+    if nr != 232 {
+        for offset in [48u32, 52] {
+            insn(mut block, 0x20, 0, 0, offset)
+            insn(mut block, 0x15, 1, 0, 0)
+            ret(mut block, NOTIFY)
+        }
+    }
+    pause_actions(mut block, nr)
+}
 
 fn file_wait_actions(mut block: std.bytes.Bytes, nr: u32, eligible: bool) {
     if !eligible || !file_wait_call(nr.to_u64()) { ret(mut block, NOTIFY); return }
@@ -42,7 +70,9 @@ fn interrupted_poll(tid: i32, original: [u8]) -> bool needs { Linux } {
 // wait queue. A cancellation can remove the reader before the exit
 // stop. Never import the timeout again or touch a native wait's result.
 fn CloneTracer.file_timeout(mut t: CloneTracer, d: UdpDomain, r: Request, native: bool) {
-    if !((r.nr == 23 && r.e != 0) || (r.nr == 271 && r.c != 0)) { return }
+    if !((r.nr == 23 && r.e != 0) || (r.nr == 271 && r.c != 0) || (native && epoll_wait_call(r.nr.to_u64()))) {
+        return
+    }
     let deadline = 0u64
     if !d.tcp.readers.is_empty() {
         let i = d.tcp.readers.len() - 1
@@ -157,7 +187,9 @@ test "file waits require a spare sixth word, no temporary mask and no poll resta
 // The filter excludes pselect6, temporary masks and finite poll restart blocks.
 fn Request.readiness_stop(r: Request) -> bool {
     r.at_transfer_stop() && r.file_listener() >= 0 && r.tid > 0 && r.id == r.tid.to_u64() << 32 &&
-        (r.nr == 23 || (r.nr == 271 && r.d == 0) || (r.nr == 7 && (r.c & 0x80000000) != 0))
+        (r.nr == 23 || (r.nr == 271 && r.d == 0) || (r.nr == 7 && (r.c & 0x80000000) != 0) ||
+            ((r.nr == 232 || (r.nr == 281 && r.e == 0)) && (r.d & 0x80000000) != 0) ||
+            (r.nr == 441 && r.d == 0 && r.e == 0))
 }
 
 fn stopped_file_readiness(tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, tid: i32, mut regs: std.bytes.Bytes)
@@ -178,13 +210,16 @@ fn stopped_file_readiness(tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, 
     if !r.readiness_stop() { return false }
     let access = tasks[0].inline_access(r)
     if !access.use_vm || access.pidfd < 0 { return false }
-    let reply = if r.nr == 23 { ready_select(k, r, access) ?? .None } else {
+    let epoll = epoll_wait_call(r.nr.to_u64())
+    let reply = if epoll { stopped_level_epoll(mut k, r, access) }
+    else if r.nr == 23 { ready_select(k, r, access) ?? .None } else {
         r.b = r.b & 0xffffffff
         poll_files(mut k, tasks, r, true)
     }
     let result = reply ?? { return false }
     observe_call(mut k, r, false)
-    if r.nr == 23 { k.vfs.file_selects = k.vfs.file_selects + 1 }
+    if epoll { k.vfs.file_epolls = k.vfs.file_epolls + 1 }
+    else if r.nr == 23 { k.vfs.file_selects = k.vfs.file_selects + 1 }
     else { k.vfs.file_polls = k.vfs.file_polls + 1 }
     k.vfs.ready_stops = k.vfs.ready_stops + 1
     regs.put_u64_le(120, 0xffffffffffffffff)
@@ -207,6 +242,19 @@ test "only an unreaped direct leader can sample file readiness at a register sto
     r.d = 0
     r.nr = 270
     assert !r.readiness_stop()
+    r.nr = 441
+    assert r.readiness_stop()
+    r.e = 1
+    assert !r.readiness_stop()
+    r.nr = 281
+    r.d = 0xffffffff
+    assert !r.readiness_stop()
+    r.e = 0
+    assert r.readiness_stop()
+    r.nr = 232
+    assert r.readiness_stop()
+    r.d = 42
+    assert !r.readiness_stop()
     r.nr = 23
     r.id = r.id + 1
     assert !r.readiness_stop()
@@ -217,4 +265,31 @@ test "only an unreaped direct leader can sample file readiness at a register sto
     assert !r.readiness_stop()
     r.fd = 4
     assert !r.readiness_stop()
+}
+
+test "indefinite epoll traps require an unused selector and no mask" {
+    for backend in [TrapPlatform.Systrap, .Ptrace, .Notify] {
+        let config = FilterConfig { backend, isolated: true, virtual_tcp: true, virtual_udp: true }
+        let filter = workload_filter(config)
+        let unmarked = workload_filter(config, FileRecheck { file_wait: false })
+        for nr in [232u32, 281, 441] {
+            let data = std.bytes.Bytes.zeroed(64)
+            data.put_u32_le(4, 0xc000003e)
+            data.put_u32_le(0, nr)
+            data.put_u32_le(32, 1)
+            for timeout in [0u64, 1, 0x80000000, 0x1ffffffff, 0x100000000] {
+                data.put_u64_le(40, timeout)
+                let forever = if nr == 441 { timeout == 0 } else { (timeout & 0x80000000) != 0 }
+                for mask in [0u64, 1, 0x100000000] {
+                    data.put_u64_le(48, mask)
+                    for last in [0u32, PAUSE_LISTENER, 8] {
+                        data.put_u32_le(56, last)
+                        let trace = forever && backend.traced() && (nr == 232 || mask == 0) && last != PAUSE_LISTENER
+                        assert evaluate(filter, data)? == (if trace { TRACE_SCALAR | nr } else { NOTIFY })
+                        assert evaluate(unmarked, data)? == NOTIFY
+                    }
+                }
+            }
+        }
+    }
 }
