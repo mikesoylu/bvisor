@@ -23,16 +23,18 @@ struct StreamWait {
     deadline: u64
     interests: Vec<StreamInterest> = []
     registrations: str = ""
+    // Indexes of watches whose actual delivery requires Linux to
+    // consume an edge or disable an EPOLLONESHOT registration.
+    deferred: u64 = 0
     edge: i32 = -1
     check: u64 = 0
 }
 
-priv fn stream_deadline(r: Request) -> u64 needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+priv fn stream_deadline(r: Request, now: u64) -> u64 needs { Linux } fails { std.os.Errno } {
     // select collects its timeout together with its fd sets.
     if r.nr == 23 || r.nr == 270 || (r.nr == 271 && r.c == 0) || (r.nr == 441 && r.d == 0) {
         return STREAM_UNTIMED
     }
-    let now = std.sys.Clock.now()
     if r.nr == 232 || r.nr == 281 || r.nr == 7 {
         let ms = if r.nr == 7 { r.c } else { r.d }
         if (ms & 0x80000000) != 0 { return STREAM_UNTIMED }
@@ -150,7 +152,11 @@ priv fn StreamWait.epoll_info(w: StreamWait) -> str needs { Linux } fails { Erro
     bounded_proc_lines("/proc/self/fdinfo/$ep", 8192)?
 }
 
-priv fn StreamWait.epoll_set(mut w: StreamWait) -> bool needs { Linux } fails { Error, std.os.Errno } {
+// An immediate result can exclude an edge-triggered or one-shot
+// watch which is not ready. Only the calling thread can consume an
+// actual event from those watches.
+priv fn StreamWait.epoll_set(mut w: StreamWait, thresholds: bool) -> bool
+    needs { Linux } fails { Error, std.os.Errno } {
     let r = w.request
     let n = r.c & 0xffffffff
     if n == 0 || n > 178956970 || r.b == 0 || r.b > 0x7fffffffffff - n*12 { return false }
@@ -162,11 +168,15 @@ priv fn StreamWait.epoll_set(mut w: StreamWait) -> bool needs { Linux } fails { 
         if item.target < 0 || w.interests.len() >= UDP_POLL_FILES { return false }
         let occurrence = offsets.lookup(item.target) ?? 0u32
         offsets.insert(item.target, occurrence + 1)
-        // Do not consume an edge or remove a one-shot notification by
-        // observing the guest's ready list. Only level-triggered waits.
-        if (item.events & 0xffffdc20) != 0 { return false }
+        if (item.events & 0x3fffdc20) != 0 { return false }
+        if (item.events & 0xc0000000) != 0 {
+            if !thresholds || w.interests.len() >= 64 { return false }
+            w.deferred = w.deferred | (1u64 << w.interests.len())
+        }
+        // Linux keeps only the private bits on a disabled one-shot.
+        // The occurrence still participates in subsequent alias lookups.
         w.interests.push(StreamInterest { number: item.target.to_u32(), hint: item.target.to_u32(),
-            occurrence, events: item.events, data: item.data })
+            occurrence, events: item.events & 0xffff, data: item.data })
     }
     !w.interests.is_empty()
 }
@@ -412,7 +422,11 @@ priv fn StreamWait.deliver(w: StreamWait, count: u64, now: u64, access: InlineAc
 priv fn StreamWait.finish(w: StreamWait, count: u64, now: u64, access: InlineAccess, mut order: EpollOrder)
     needs { Linux } {
     if w.registrations.is_empty() { w.deliver(count, now, access) }
-    else { w.deliver_epoll(count, mut order, access) }
+    else if w.deferred != 0 && w.ready_edge() {
+        // Always consume an edge in the original epoll instance, in
+        // the guest thread. No finite timeout can reach this handoff.
+        w.request.direct()
+    } else { w.deliver_epoll(count, mut order, access) }
 }
 
 fn LoopStreams.guarded_readiness(t: LoopStreams) -> bool {
@@ -493,22 +507,61 @@ fn queue_wait_scan(d: UdpDomain, queues: PosixQueues) -> bool {
 fn threshold_wait(mut d: UdpDomain, r: Request, closer: i32, solo: bool,
     files: SyncDomain, queues: PosixQueues, tables: FileTables, access: InlineAccess) -> bool needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
     if !d.tcp.guarded_readiness() && !d.observe_errors(r, solo) && !queue_wait_scan(d, queues) { return false }
-    let end = stream_deadline(r)?
+    let start = std.sys.Clock.now()
+    let end = stream_deadline(r, start)?
     if end == 0 { return false }
     let w = StreamWait { request: r, closer, deadline: end }
     let supported = match r.nr {
         23 | 270 => w.select_set()?,
         7 | 271 => w.poll_set()?,
-        232 | 281 | 441 => w.epoll_set()?,
+        232 | 281 | 441 => w.epoll_set(d.tcp.thresholds)?,
         _ => false,
     }
     if !supported { return false }
     end = w.deadline
     let (active, count) = w.sample(d, files, queues, tables, access)?
     if !active { return false }
+    if w.deferred != 0 && w.ready_edge() { return false }
     let now = std.sys.Clock.now()
     if count != 0 || now >= end { w.finish(count, now, access, mut d.tcp.order); return true }
+    if w.deferred != 0 && !w.can_defer_edge(d) { return false }
     arm_reader(mut d, move w, files, queues, tables, access)?
+}
+
+// Handoff after a sleep can never restart a finite deadline or
+// reread a timeout pointer or replacement signal mask. One connected
+// TCP read watch cannot consume a different ready event in this set.
+priv fn StreamWait.can_defer_edge(w: StreamWait, d: UdpDomain) -> bool {
+    if w.deadline != STREAM_UNTIMED || w.deferred != 1 || w.interests.len() != 1 { return false }
+    if w.request.nr != 232 && w.request.e != 0 { return false }
+    let item = w.interests[0]
+    if item.wake != 0 || item.cookie == 0 || (item.events & 65) == 0 || (item.events & 0xffffdfa6) != 0 { return false }
+    let i = d.tcp.by_cookie.lookup(item.cookie) ?? { return false }
+    d.tcp.sockets[i].ip.connected && d.tcp.sockets[i].peer_cookie != 0
+}
+
+priv fn StreamWait.ready_edge(w: StreamWait) -> bool {
+    for i in 0..w.interests.len() {
+        if (w.deferred & (1u64 << i)) != 0 && w.interests[i].mask != 0 { return true }
+    }
+    false
+}
+
+test "only ready edges need the caller's epoll instance" {
+    let r = Request { tid: 1, fd: 0, id: 1, nr: 232, a: 3, b: 4096, c: 1 }
+    let w = StreamWait { request: r, closer: -1, deadline: 0 }
+    for i in 0..64 {
+        w.interests.push(StreamInterest { number: 3, occurrence: i.to_u32(), events: 1 })
+    }
+    w.deferred = 0x8000000000000001
+    w.interests[1].mask = 1
+    assert !w.ready_edge()
+    w.interests[63].mask = 8
+    assert w.ready_edge()
+    w.deferred = 1
+    assert !w.ready_edge()
+    w.interests[0].mask = 16
+    assert w.ready_edge()
 }
 
 // The edge is a wakeup hint, including when a registration fires or

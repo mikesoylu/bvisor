@@ -6,8 +6,10 @@ import time
 import mmap
 import os
 import select
+import signal
 import socket
 import struct
+import sys
 import threading
 
 libc = c.CDLL(None, use_errno=True)
@@ -154,6 +156,155 @@ def exercise(peer):
         finally:
             for fd in [first[1], second[1], *counters]:
                 os.close(fd)
+
+
+def blocking_edges():
+    # The real epoll instance owns the edge, including across a timeout
+    # of -1 and a NULL epoll_pwait2 timeout. A short prefix must not
+    # cause the wait to return or consume a one-shot notification.
+    def alarm(*args):
+        raise TimeoutError("edge wait did not wake")
+
+    signal.signal(signal.SIGALRM, alarm)
+    for nr, mode in zip(calls, (select.EPOLLONESHOT, select.EPOLLET, select.EPOLLONESHOT | select.EPOLLET)):
+        with socket.socket() as server, socket.socket() as client, select.epoll() as group:
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            client.connect(server.getsockname())
+            with server.accept()[0] as peer:
+                peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVLOWAT, 4)
+                group.register(peer, IN | mode)
+                client.sendall(b"ab")
+                ready = threading.Event()
+
+                def send():
+                    time.sleep(.04)
+                    ready.set()
+                    client.sendall(b"cd")
+
+                t = threading.Thread(target=send)
+                t.start()
+                signal.alarm(3)
+                try:
+                    buf = (c.c_ubyte * 12)()
+                    delay = c.c_void_p() if nr == 441 else c.c_long(-1)
+                    n = libc.syscall(nr, group.fileno(), buf, 1, delay, c.c_void_p(), c.c_size_t(8))
+                    assert n == 1 and ready.is_set(), (nr, mode, n, c.get_errno())
+                    assert record.unpack(buf)[0] == IN
+                    assert not group.poll(0, 1)
+                    assert peer.recv(4) == b"abcd"
+                finally:
+                    signal.alarm(0)
+                    t.join()
+
+
+if "blocking" in sys.argv:
+    blocking_edges()
+    print("blocking TCP edges passed")
+    sys.exit(0)
+
+
+def threshold_edges():
+    # There must be no early event or disarm for a below-threshold
+    # prefix, even with another ready level-triggered source.
+    for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        for mode in (select.EPOLLET, select.EPOLLONESHOT, select.EPOLLET | select.EPOLLONESHOT):
+            with socket.socket(family) as listener, socket.socket(family) as client:
+                listener.bind((host, 0))
+                listener.listen()
+                client.connect(listener.getsockname())
+                with listener.accept()[0] as peer, select.epoll() as group:
+                    peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVLOWAT, 4)
+                    ep = group.fileno()
+                    group.register(peer, IN | mode)
+                    alias = os.dup(peer.fileno())
+                    key = peer.fileno()
+                    trigger = os.eventfd(0, os.EFD_NONBLOCK)
+                    peer.close()
+                    try:
+                        watch(ep, trigger, 0xfee1)
+                        client.sendall(b"ab")
+                        for nr in calls:
+                            assert not wait(ep, 2, nr)
+                        os.eventfd_write(trigger, 1)
+                        for nr in calls:
+                            assert wait(ep, 1, nr) == [(IN, 0xfee1)]
+                        assert group.poll(.5, 2) == [(0xfee1, IN)]
+                        assert os.eventfd_read(trigger) == 1
+                        assert not wait(ep, 2)
+                        client.sendall(b"cd")
+                        assert group.poll(0, 2) == [(key, IN)]
+                        assert not wait(ep, 2)
+                        assert os.read(alias, 4) == b"abcd"
+                        client.sendall(b"efgh")
+                        if mode & select.EPOLLONESHOT:
+                            assert not wait(ep, 2)
+                            os.dup2(alias, key)
+                            try:
+                                group.modify(key, IN | mode)
+                            finally:
+                                os.close(key)
+                        assert group.poll(0, 2) == [(key, IN)]
+                        assert os.read(alias, 4) == b"efgh"
+                    finally:
+                        os.close(alias)
+                        os.close(trigger)
+
+
+if "edges" in sys.argv:
+    threshold_edges()
+    print("TCP epoll edges passed")
+    sys.exit(0)
+
+
+def file_only():
+    # No Internet socket has been created. An idle pipe takes the
+    # place of a below-threshold stream for the rotation checks.
+    rd, wr = os.pipe()
+    try:
+        exercise(rd)
+        with select.epoll() as group:
+            ep = group.fileno()
+            watch(ep, rd, 101)
+            alias = os.dup(rd)
+            os.close(rd)
+            rd = alias
+            for nr in calls:
+                assert not wait(ep, 2, nr)
+            os.write(wr, b"x")
+            for nr in calls:
+                assert wait(ep, 2, nr) == [(IN, 101)]
+            assert os.read(rd, 1) == b"x"
+            assert not wait(ep, 2)
+            os.close(wr)
+            wr = -1
+            assert wait(ep, 2) == [(select.EPOLLHUP, 101)]
+    finally:
+        os.close(rd)
+        if wr >= 0:
+            os.close(wr)
+
+    for mode in (select.EPOLLET, select.EPOLLONESHOT):
+        fd = os.eventfd(1, os.EFD_NONBLOCK)
+        try:
+            with select.epoll() as group:
+                group.register(fd, IN | mode)
+                assert group.poll(0) == [(fd, IN)]
+                assert not group.poll(0)
+                assert os.eventfd_read(fd) == 1
+                os.eventfd_write(fd, 1)
+                if mode == select.EPOLLONESHOT:
+                    assert not group.poll(0)
+                    group.modify(fd, IN | mode)
+                assert group.poll(0) == [(fd, IN)]
+        finally:
+            os.close(fd)
+
+
+if "files" in sys.argv:
+    file_only()
+    print("file epoll passed")
+    sys.exit(0)
 
 
 for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):

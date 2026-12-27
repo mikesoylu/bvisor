@@ -415,7 +415,13 @@ def observe_guest(samples, include_differences=False):
                 if peer.recvmsg(2, 0, socket.MSG_PEEK | socket.MSG_WAITALL)[0] != b"ab":
                     raise ValueError("missing short prefix")
                 reader, writer = os.pipe()
+                edges = {}
                 try:
+                    for label, mode in (("edge", select.EPOLLET), ("one-shot", select.EPOLLONESHOT),
+                                        ("edge one-shot", select.EPOLLET | select.EPOLLONESHOT)):
+                        events = edges[label] = select.epoll()
+                        events.register(peer, select.EPOLLIN | mode)
+                        seen[f"{name} {label} short"] = not events.poll(0)
                     poll = select.poll()
                     for target in (reader, peer):
                         poll.register(target, select.POLLIN)
@@ -434,10 +440,15 @@ def observe_guest(samples, include_differences=False):
                     client.sendall(b"cd")
                     if peer.recvmsg(4, 0, socket.MSG_WAITALL | socket.MSG_PEEK)[0] != b"abcd":
                         raise ValueError("missing complete record")
+                    for label, events in edges.items():
+                        seen[f"{name} {label} ready"] = events.poll(0) == [(peer.fileno(), select.EPOLLIN)]
+                        seen[f"{name} {label} consumed"] = not events.poll(0)
                     file_poll(name + " complete", peer)
                     if peer.recvmsg(4, 0, socket.MSG_WAITALL)[0] != b"abcd":
                         raise ValueError("short prefix changed")
                 finally:
+                    for events in edges.values():
+                        events.close()
                     os.close(reader)
                     os.close(writer)
 

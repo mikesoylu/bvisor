@@ -23281,6 +23281,25 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                     else:
                         self.assertGreaterEqual(count, 22)
 
+    def test_file_epoll(self):
+        source = Path(__file__).with_name("epoll_rotation.py").read_text()
+        for flags in ([], ["--fuse=compat"]):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", "files",
+                                           stdin=source), "file epoll passed\n")
+
+    def test_blocking_epoll_edges(self):
+        source = Path(__file__).with_name("epoll_rotation.py").read_text()
+        self.assertEqual(self.call("do", "python3", "-ISB", "-", "blocking",
+                                   stdin=source), "blocking TCP edges passed\n")
+
+    def test_threshold_epoll_edges(self):
+        source = Path(__file__).with_name("epoll_rotation.py").read_text()
+        for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", "edges",
+                                           stdin=source), "TCP epoll edges passed\n")
+
     def test_epoll_rotation(self):
         program = Path(__file__).with_name("epoll_rotation.py").read_text()
         for flags in ([], ["--fuse=false"], ["--fuse=compat"]):
