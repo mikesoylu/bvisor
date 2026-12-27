@@ -1,0 +1,70 @@
+namespace bvisor
+
+// A private TCP read has one stopped thread and a bounded, verified
+// destination. The socket stays pinned on the wait, never on the receipt.
+fn DeferredRead.local_bytes(plan: DeferredRead) -> bool {
+    plan.cookie != 0 && plan.listener >= 0 && plan.worker < 0 && plan.protocol == 0 &&
+        plan.size > 0 && plan.size <= AIO_TRANSFER && !plan.buffers.is_empty()
+}
+
+// Retain one allocation after the first prefix. A one-byte sender
+// must not make WAITALL clear the whole remaining tail on every wake.
+priv fn DatagramCommit.can_append(p: DatagramCommit, r: Request, progress: u64, size: u64) -> bool {
+    p.listener == r.fd && p.id == r.id && p.nr == r.nr && p.slot == r.a &&
+        p.value == progress && progress < size && size <= AIO_TRANSFER &&
+        p.accepted == (progress != 0) && p.prefix == p.accepted &&
+        (if progress == 0 { p.payload.is_empty() } else { p.payload.len() == size })
+}
+
+// A child can send and exit between recv and any slice of a readv.
+// Keep each prefix on the original notification. Even if that notification
+// disappears during recv, the same thread will pass the register exit
+// before it can run a handler or restart. Do not publish a partial vector.
+fn DatagramReplies.read_stream(mut d: DatagramReplies, w: RouteWait, ep: EndpointRead)
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    let r = w.request
+    let size = w.stream_bytes
+    if !ep.local_stream || ep.protocol != 6 || size == 0 || size > AIO_TRANSFER || w.progress >= size ||
+        (r.nr != 0 && r.nr != 19 && !scalar_stream_wait(r)) ||
+        (w.io.flags & 0xffffbeff) != 0 || w.io.control_size != 0 || w.io.name != 0 {
+        fail std.os.Errno { code: 5 }
+    }
+    let tid = r.tid.to_i32()
+    let receipt = d.pending.remove(tid) ?? { fail std.os.Errno { code: 5 } }
+    defer { d.pending.insert(tid, move receipt) }
+    let start = w.progress
+    if !receipt.can_append(r, start, size) || !r.valid() { fail std.os.Errno { code: 5 } }
+    if start == 0 { receipt.payload.resize(size, 0) }
+    // No buffer is needed for a notification that has not consumed data.
+    defer { if !receipt.accepted { receipt.payload = std.bytes.Bytes.new() } }
+    let n = Linux.recv(w.reader, mut receipt.payload.slice_mut(start, size), 64)?.to_u64()
+    if n > size - start { fail std.os.Errno { code: 5 } }
+    if n == 0 { return 0 }
+    receipt.accepted = true
+    receipt.prefix = true
+    receipt.value = start + n
+    n
+}
+
+test "a stream prefix can advance only on the same operation within the original byte limit" {
+    let r = Request { fd: 9, id: 30, tid: 31, nr: 19, a: 37, b: 800, c: 2 }
+    let p = DatagramCommit { listener: r.fd, id: r.id, nr: r.nr, slot: r.a, pc: 4200 }
+    assert p.can_append(r, 0, 8) && !p.can_append(r, 0, AIO_TRANSFER + 1)
+    p.payload.resize(8, 0)
+    p.accepted = true
+    p.prefix = true
+    p.value = 3
+    assert p.can_append(r, 3, 8)
+    for i in [0u64, 2, 4, 8] { assert !p.can_append(r, i, 8) }
+    for n in [0u64, 1, 3, 7, 9] { assert !p.can_append(r, 3, n) }
+    for i in 0..4 {
+        let other = r
+        if i == 0 { other.fd = 10 }
+        if i == 1 { other.id = 31 }
+        if i == 2 { other.nr = 0 }
+        if i == 3 { other.a = 4 }
+        assert !p.can_append(other, 3, 8)
+    }
+    p.prefix = false
+    assert !p.can_append(r, 3, 8)
+}

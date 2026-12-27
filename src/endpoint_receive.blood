@@ -10,7 +10,8 @@ struct EndpointRead {
     closer: i32
     local_stream: bool = false
     inq: bool = false
-    stamp_cookie: u64 = 0
+    inq_fin: bool = false
+    refresh_cookie: u64 = 0
     arrival: TcpArrival = TcpArrival {}
     stamps: DatagramStamps = DatagramStamps {}
 }
@@ -22,8 +23,10 @@ fn EndpointRead.accepted(ep: EndpointRead) -> bool {
         (ep.family == 2 && ep.protocol == 1) || (ep.family == 10 && ep.protocol == 58)))
 }
 
-priv fn endpoint_packet(mut w: RouteWait, ep: EndpointRead, mut pins: SubmissionPins) -> u64 needs { Linux } fails { std.os.Errno } {
-    if w.request.nr != 45 { return endpoint_message(w, ep, mut pins)? }
+priv fn endpoint_packet(mut w: RouteWait, ep: EndpointRead, mut pins: SubmissionPins, mut replies: DatagramReplies)
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    if w.stream_bytes != 0 { return replies.read_stream(w, ep)? }
+    if w.request.nr != 45 && w.request.nr != 0 { return endpoint_message(w, ep, mut pins)? }
     let r = w.request
     let flags = w.io.flags
     // A TCP marker has no IP error records. Passing MSG_ERRQUEUE
@@ -56,21 +59,25 @@ priv fn endpoint_packet(mut w: RouteWait, ep: EndpointRead, mut pins: Submission
     result
 }
 
-priv fn endpoint_attempt(mut w: RouteWait, ep: EndpointRead, mut pins: SubmissionPins) -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+priv fn endpoint_attempt(mut w: RouteWait, ep: EndpointRead, mut pins: SubmissionPins, mut replies: DatagramReplies)
+    -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     let flags = w.io.flags
     w.read_check = 0
     let wait_all = ep.kind == 1 && (flags & 0x2103) == 256
     // A timed receive or WAITALL can consume bytes before the low
     // water mark. A matching trace exit can publish that prefix when
     // a signal interrupts the wait. Recheck flags on each batch entry.
-    let collect = w.recoverable && w.io.control_size == 0 && (flags & 0x2043) == 0
+    // Private TCP builds its timestamp and in-queue hint from the
+    // pinned stream after each prefix. A host transport can return
+    // control records which cannot be reconstructed after the fact.
+    let collect = w.recoverable && (w.io.control_size == 0 || ep.local_stream) && (flags & 0x2043) == 0
     if collect && !wait_all && w.deadline == 0 && w.read_watch < 0 {
         w.deadline = route_deadline(w.reader)?
     }
     collect = collect && (wait_all || w.deadline != 0) && w.read_watch < 0
-    if !collect && ep.protocol == 6 && (w.lowat > 1 || (flags & 0x102) == 0x102) &&
-        stream_read_wait(mut w, ep)? { return false }
-    let n = try { endpoint_packet(mut w, ep, mut pins)? } catch {
+    let whole = (flags & 256) != 0 && ((flags & 2) != 0 || w.io.control_size != 0)
+    if !collect && ep.protocol == 6 && (w.lowat > 1 || whole) && stream_read_wait(mut w, ep)? { return false }
+    let n = try { endpoint_packet(mut w, ep, mut pins, mut replies)? } catch {
         std.os.Errno { code: 11 } => {
             if (flags & 0x2041) != 0 || (Linux.fcntl(w.reader, 3, 0)? & 0x800) != 0 { fail std.os.Errno { code: 11 } }
             if ep.protocol == 17 && udp_read_closed(w.reader)? {
@@ -85,9 +92,12 @@ priv fn endpoint_attempt(mut w: RouteWait, ep: EndpointRead, mut pins: Submissio
         _ => ?,
     }
     w.progress = w.progress + n
-    if (wait_all || (collect && w.progress < std.num.min(w.lowat, AIO_TRANSFER))) && n != 0 && endpoint_more(w) &&
+    if (wait_all || (collect && w.progress < std.num.min(w.lowat, AIO_TRANSFER))) && n != 0 && endpoint_more(w, ep) &&
         (flags & 64) == 0 && (Linux.fcntl(w.reader, 3, 0)? & 0x800) == 0 {
         if w.deadline == 0 { w.deadline = route_deadline(w.reader)? }
+        // EOF has no new timestamp. Keep the last payload observation
+        // until the next prefix or the end of this message.
+        if ep.local_stream && ep.stamps.capture() { w.endpoint = .Some(ep) }
         w.check_stream_tail(ep)
         return false
     }
@@ -123,13 +133,14 @@ fn endpoint_error(w: RouteWait, code: u32) needs { Linux, std.sys.Clock } {
 // Complete a batch up to the first blocked entry, without keeping any
 // guest buffer mapped during the wait. MSG_WAITFORONE sets DONTWAIT
 // on all but the first entry through mmsg_entry.
-priv fn drain_endpoint(mut w: RouteWait, ep: EndpointRead, access: InlineAccess) -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+priv fn drain_endpoint(mut w: RouteWait, ep: EndpointRead, access: InlineAccess, mut replies: DatagramReplies)
+    -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     // Share output pins only within this synchronous drain. A parked
     // wakeup has no access to the leader handle or old memory maps.
     let pins = SubmissionPins { access }
     defer release_pins(pins)
     while true {
-        if !endpoint_attempt(mut w, ep, mut pins)? { return false }
+        if !endpoint_attempt(mut w, ep, mut pins, mut replies)? { return false }
         if w.request.nr != 299 { w.request.respond(w.progress, 0); return true }
         // A failed length copy must not be attempted again by
         // endpoint_error. Only a successful copy commits an entry.
@@ -146,13 +157,19 @@ priv fn drain_endpoint(mut w: RouteWait, ep: EndpointRead, access: InlineAccess)
 fn endpoint_read(mut w: RouteWait, ep: EndpointRead, access: InlineAccess, mut replies: DatagramReplies)
     -> bool needs { Linux, std.sys.Clock } {
     let before = w.progress
-    let done = try { drain_endpoint(mut w, ep, access)? } catch {
-        std.os.Errno { code } => { endpoint_error(w, code.to_u32()); true },
+    let failed = false
+    let done = try { drain_endpoint(mut w, ep, access, mut replies)? } catch {
+        std.os.Errno { code } => { failed = true; endpoint_error(w, code.to_u32()); true },
     }
     if w.request.nr == 299 && (w.request.d & 2) == 0 && (ep.protocol == 6 || ep.protocol == 17) {
         replies.batch_progress(w.request, w.batch, w.progress, w.cookie, w.deadline, !done)
-    } else if ep.protocol == 6 && (w.io.flags & 2) == 0 && w.progress > before {
+    } else if ep.protocol == 6 && w.stream_bytes == 0 && (w.io.flags & 2) == 0 && w.progress > before {
         replies.received(w.request, w.progress)
+    } else if done && !failed && ep.protocol == 17 && (w.io.flags & 2) == 0 &&
+        (w.request.nr == 45 || w.request.nr == 47) {
+        // A redirected datagram can finish copying just as a signal
+        // cancels its notification. Even an empty packet was consumed.
+        replies.accept(w.request, w.progress, 0)
     }
     done
 }
@@ -191,10 +208,11 @@ priv fn start_endpoint_read(mut d: RouteDomain, channel: i32, r: Request, sixth:
 // The caller retains its reference unless the request is parked.
 // The stopped path and a parked call parse exactly the same vector,
 // address, control and low-water fields.
-priv fn endpoint_wait(ep: EndpointRead, fd: i32, r: Request, sixth: u64, batch: RouteBatch, thresholds: bool)
-    -> RouteWait needs { Linux } fails { std.os.Errno } {
+priv fn endpoint_wait(ep: EndpointRead, fd: i32, r: Request, sixth: u64, batch: RouteBatch, thresholds: bool,
+    plan: DeferredRead = DeferredRead {}) -> RouteWait needs { Linux } fails { std.os.Errno } {
     let entry = if r.nr == 299 { mmsg_entry(r, 0)? } else { r }
     let io = if r.nr == 45 { RouteIO { name: r.e, size_ptr: sixth, flags: (r.d & 0xffffffff).to_u32() } }
+        else if r.nr == 0 || r.nr == 19 { plan.input(r)? }
         else { snapshot_vectors(entry, 0, ip_iov_limit(ep.family))? }
     let w = RouteWait { request: r, io, batch, reader: fd, cookie: 0, deadline: 0, endpoint: .Some(ep) }
     if ep.protocol == 6 && (!ep.local_stream || thresholds) && (w.io.flags & 0x2041) == 0 {
@@ -237,7 +255,8 @@ priv fn ready_endpoint(mut w: RouteWait, ep: EndpointRead, access: InlineAccess)
     defer { close(w.read_watch) }
     let pins = SubmissionPins { access }
     defer release_pins(pins)
-    if !endpoint_attempt(mut w, ep, mut pins)? {
+    let replies = DatagramReplies {}
+    if !endpoint_attempt(mut w, ep, mut pins, mut replies)? {
         if w.progress != 0 { fail std.os.Errno { code: 5 } }
         return .None
     }
@@ -248,16 +267,22 @@ priv fn ready_endpoint(mut w: RouteWait, ep: EndpointRead, access: InlineAccess)
     .Some(w.progress)
 }
 
-fn queue_endpoint_read(mut d: RouteDomain, ep: EndpointRead, fd: i32, r: Request, sixth: u64, access: InlineAccess)
-    -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+fn queue_endpoint_read(mut d: RouteDomain, ep: EndpointRead, fd: i32, r: Request, sixth: u64, access: InlineAccess,
+    plan: DeferredRead = DeferredRead {}) -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     let batch = RouteBatch {}
     if r.nr == 299 {
         batch.limit = mmsg_limit(r)?
         batch.end = relative_deadline(r, r.e)?
         if batch.limit == 0 { r.respond(0, 0); return false }
     }
-    let w = endpoint_wait(ep, fd, r, sixth, batch, d.udp.tcp.thresholds)?
-    w.recoverable = ep.protocol == 6 && w.lowat > 1 && d.udp.replies.tracked(r)
+    let w = endpoint_wait(ep, fd, r, sixth, batch, d.udp.tcp.thresholds, plan)?
+    if plan.cookie != 0 {
+        if !ep.local_stream || ep.protocol != 6 || plan.listener != r.fd ||
+            !plan.local_bytes() || !d.udp.replies.tracked(r) { fail std.os.Errno { code: 5 } }
+        w.stream_bytes = plan.size
+    }
+    w.recoverable = ep.protocol == 6 && (w.lowat > 1 || (ep.local_stream && (w.io.flags & 256) != 0)) &&
+        d.udp.replies.tracked(r)
     if ep.local_stream && r.nr == 299 {
         // Use the already held description. A concurrent reuse of
         // the guest descriptor must not move a pending error.
@@ -271,7 +296,7 @@ fn queue_endpoint_read(mut d: RouteDomain, ep: EndpointRead, fd: i32, r: Request
         }
     }
     if endpoint_read(mut w, ep, access, mut d.udp.replies) {
-        if ep.stamp_cookie != 0 { d.udp.tcp.after_read(ep, fd) }
+        if ep.refresh_cookie != 0 { d.udp.tcp.after_read(ep, fd) }
         close(w.read_watch)
         return false
     }

@@ -56,13 +56,36 @@ fn CloneTracer.sole_application(tracer: CloneTracer, k: Kernel, tasks: Vec<Task>
     !k.shared_vm && tracer.sole_application_task(tid)
 }
 
+// A fork may run beside its parent while owning both a private
+// address space and a private signal table. Prove both identities
+// separately. A vfork, unidentified clone or pending birth is not
+// evidence of an independent process.
+priv fn CloneTracer.private_signal_owner(tracer: CloneTracer, tid: i32) -> bool {
+    if !tracer.active.contains(tid) || !tracer.early.is_empty() || !tracer.newborn.is_empty() ||
+        tracer.calls.contains(tid) || !tracer.spaces.alone(tid) { return false }
+    let task = tracer.identities.births.lookup(tid) ?? { return false }
+    if task.separate_launch { return false }
+    let owner = tracer.identities.actions.owners.lookup(tid) ?? { return false }
+    let state = tracer.identities.actions.tables.lookup(owner) ?? { return false }
+    state.users == 1
+}
+
+fn CloneTracer.private_signal_install(tracer: CloneTracer, k: Kernel, tasks: Vec<Task>, tid: i32) -> bool {
+    if tracer.only_init { return tracer.sole_application(k, tasks, tid) }
+    tasks.len() == 1 && tasks[0].pid == k.init_pid && !k.shared_vm &&
+        k.aio.is_empty() && k.io_rings.is_empty() && tracer.private_signal_owner(tid)
+}
+
 // A worker exiting while the kernel copies the new disposition
 // cannot make a previously shared input private retroactively. A
 // birth or exec between the two stops also changes the epoch.
 fn TaskIdentities.mark_install_entry(mut table: TaskIdentities, tid: i32) {
-    if table.installs.len() != 1 || (table.installs[0].request.nr != 13 && table.installs[0].request.nr != 131) ||
-        table.installs[0].request.tid != tid.to_u32() { return }
-    table.installs[0].epoch = table.serial
+    for i in 0..table.installs.len() {
+        let r = table.installs[i].request
+        if r.tid != tid.to_u32() { continue }
+        if r.nr == 13 || r.nr == 131 { table.installs[i].epoch = table.serial }
+        return
+    }
 }
 
 priv fn SignalInstall.sole_install(item: SignalInstall, table: TaskIdentities, single: bool) -> bool {
@@ -202,34 +225,45 @@ fn TaskIdentities.finish_install(mut table: TaskIdentities, mut family: ForkLog,
         return
     }
     if leader <= 0 { return }
-    if item.request.nr == 13 && item.request.b == 0 {
-        // A setter may have used shared memory, or failed while
-        // returning the old action. A later successful private query
-        // can establish the current record. Never log it as a setter.
-        let addr = item.request.c
-        if tid != leader || result != 0 || !item.sole_install(table, single) ||
-            !thread_space(mut family.leader, tid) || !private_task_input(family.leader.maps, addr, 32) { return }
-        let data = stopped_bytes(tid, addr, 32) ?? { return }
-        let action = action_record(data, (item.request.a & 0xffffffff).to_u32())
+    let query = (item.request.nr == 13 && item.request.b == 0) || (item.request.nr == 131 && item.request.a == 0)
+    if !query {
+        let sample = item.committed(result) ?? { return }
+        observe_record(mut family, item.request, leader, sample)
+    }
+    if !item.sole_install(table, single) || result != 0 { return }
+    if tid == leader {
+        table.verify_install(mut family.leader, item)
+    } else {
+        // A child may reuse the parent's virtual addresses. Never check
+        // it against the parent's maps or change the parent's stack log.
+        let private = ThreadLog {}
+        defer private.close_pins()
+        table.verify_install(mut private, item)
+    }
+}
+
+priv fn TaskIdentities.verify_install(mut table: TaskIdentities, mut log: ThreadLog, item: SignalInstall)
+    needs { Linux } {
+    let r = item.request
+    let tid = r.tid.to_i32()
+    if r.nr == 131 && r.a == 0 { table.confirm_stack(mut log, item); return }
+    // observe_record already refreshed the leader's maps for a
+    // successful setter. A query or a child needs its own check.
+    if (log.maps < 0 || (r.nr == 13 && r.b == 0)) && !thread_space(mut log, tid) { return }
+    if r.nr == 131 {
+        table.installed_stack(item, item.sample, log.maps)
+        return
+    }
+    if r.nr != 13 { return }
+    if r.b == 0 {
+        if !private_task_input(log.maps, r.c, 32) { return }
+        let data = stopped_bytes(tid, r.c, 32) ?? { return }
+        let action = action_record(data, (r.a & 0xffffffff).to_u32())
         table.actions.installed_action(tid, item.owner, action)
         return
     }
-    if item.request.nr == 131 && item.request.a == 0 {
-        if tid == leader && result == 0 && item.sole_install(table, single) {
-            table.confirm_stack(mut family.leader, item)
-        }
-        return
-    }
-    let sample = item.committed(result) ?? { return }
-    observe_record(mut family, item.request, leader, sample)
-    if !item.sole_install(table, single) || result != 0 || tid != leader { return }
-    if item.request.nr == 131 {
-        table.installed_stack(item, sample, family.leader.maps)
-        return
-    }
-    if item.request.nr != 13 { return }
-    if sample is .Action(saved) && saved is .Some(action) && stable_action(action) &&
-        private_task_input(family.leader.maps, item.request.b, 32) {
+    if item.sample is .Action(saved) && saved is .Some(action) && stable_action(action) &&
+        private_task_input(log.maps, r.b, 32) {
         table.actions.installed_action(tid, item.owner, action)
     }
 }
@@ -340,4 +374,31 @@ test "signal installation needs exclusive ownership at both stops and no interve
     tracer.identities.mark_install_entry(40)
     let fresh = tracer.identities.take_install(40) ?? { assert false; return }
     assert fresh.sole_install(tracer.identities, true)
+}
+
+test "concurrent signal installs require separate address spaces and disposition tables" {
+    let tracer = CloneTracer {}
+    tracer.identities.executed(40, fresh_group(), .None)
+    tracer.active.insert(40, true)
+    tracer.spaces.start(40)
+    assert tracer.private_signal_owner(40)
+    tracer.identities.born(40, 41, .Process)
+    tracer.identities.actions.born(40, 41, false)
+    tracer.active.insert(41, true)
+    tracer.spaces.born(40, 41, 58, 0)
+    assert !tracer.private_signal_owner(40) && !tracer.private_signal_owner(41)
+    tracer.spaces.born(40, 41, 57, 0)
+    tracer.identities.actions.born(40, 41, true)
+    assert !tracer.private_signal_owner(40) && !tracer.private_signal_owner(41)
+    tracer.identities.actions.born(40, 41, false)
+    assert tracer.private_signal_owner(40) && tracer.private_signal_owner(41)
+    for tid in [40i32, 41] {
+        let r = Request { tid: tid.to_u32(), fd: -1, id: 0, nr: 13, a: 10, b: 1, c: 0, d: 8 }
+        tracer.identities.stage_install(tid, r, .Fault)
+        tracer.identities.mark_install_entry(tid)
+    }
+    for tid in [41i32, 40] {
+        let item = tracer.identities.take_install(tid) ?? { assert false; return }
+        assert item.sole_install(tracer.identities, tracer.private_signal_owner(tid))
+    }
 }

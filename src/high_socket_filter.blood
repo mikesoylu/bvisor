@@ -12,17 +12,52 @@ fn high_socket_call(nr: u64, slot: u64) -> bool {
     }
 }
 
-// Traced message and named receives retain interrupted results in
-// every slot. An ordinary recv() needs this only with MSG_WAITALL.
-// A parked call must retain its original full-width arguments.
+// Match the enabled receive forms, including low aliases of private
+// sockets. Keep the launcher's six-byte unaddressed read on its
+// original path. The saved registers retain every full-width argument.
 fn stopped_socket_call(nr: u64, slot: u64, count: u64, flags: u64, name: u64) -> bool {
     nr == 47 || (nr == 299 && (count & 0xffffffff) != 0) ||
-        (nr == 45 && (name != 0 || (flags & 256) != 0)) || high_socket_call(nr, slot)
+        (nr == 45 && (name != 0 || (flags & 256) != 0 ||
+            (count != 0 && count != 6 && count <= AIO_TRANSFER && (flags & 0xffffbfbf) == 0))) ||
+        high_socket_call(nr, slot)
 }
 
-fn redirected_socket_call(nr: u64, original: [u8]) -> bool {
-    original.len() == REG_SIZE && stopped_socket_call(nr, std.bytes.load_u64_le(original, 112),
-        std.bytes.load_u64_le(original, 96), std.bytes.load_u64_le(original, 56), std.bytes.load_u64_le(original, 72))
+fn redirected_socket_call(nr: u64, original: [u8], stream: bool = false) -> bool {
+    original.len() == REG_SIZE && ((stream && (nr == 0 || nr == 19)) ||
+        stopped_socket_call(nr, std.bytes.load_u64_le(original, 112), std.bytes.load_u64_le(original, 96),
+            std.bytes.load_u64_le(original, 56), std.bytes.load_u64_le(original, 72)))
+}
+
+// A socket-only TCP relay and isolated loopback both own the guest
+// endpoint. Native TCP and a link shared by multiple sandboxes cannot
+// identify low aliases by that endpoint's cookie.
+priv fn FilterConfig.read_domain(config: FilterConfig) -> bool {
+    config.isolated || (config.sandbox && config.socket_only && config.virtual_tcp)
+}
+
+// Low aliases enter through file stops. Their marker and original
+// interface must have the same unconditional policy as a high slot.
+fn FilterConfig.traced_reads(config: FilterConfig) -> u8 {
+    if config.read_domain() && config.high_socket_slots() { config.high_socket_mask & 5 } else { 0u8 }
+}
+
+test "parked reads need an unconditional interface and a private network" {
+    let config = FilterConfig { backend: .Systrap, file_worker: true, virtual_udp: true, high_socket_mask: 255 }
+    assert config.traced_reads() == 0
+    config.isolated = true
+    for mask in [0u8, 1, 4, 5, 64, 255] {
+        config.high_socket_mask = mask
+        assert config.traced_reads() == (mask & 5)
+    }
+    config.isolated = false
+    for mode in 0..8 {
+        config.sandbox = (mode & 1) != 0
+        config.socket_only = (mode & 2) != 0
+        config.virtual_tcp = (mode & 4) != 0
+        assert config.traced_reads() == (if mode == 7 { 5 } else { 0 })
+    }
+    config.udp_compat = true
+    assert config.traced_reads() == 0
 }
 
 fn Request.high_transfer(r: Request) -> bool {
@@ -64,8 +99,7 @@ fn high_socket_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
         guarded(mut b, 299, batch)
     }
     if (config.high_socket_mask & 16) != 0 {
-        // Ordinary recv() keeps its fast path. Every non-null
-        // address can be serviced while the task is still stopped.
+        // Every non-null address can be serviced while stopped.
         let name = std.bytes.Bytes.new()
         insn(mut name, 0x20, 0, 0, 40)
         insn(mut name, 0x45, 0, 1, 256)
@@ -77,6 +111,23 @@ fn high_socket_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
         ret(mut name, TRACE_SCALAR | 45)
         insn(mut name, 0x20, 0, 0, 0)
         guarded(mut b, 45, name)
+        if config.read_domain() {
+            // Low aliases can block like the original private socket.
+            // Skip the launch packet, unbounded sizes and all flags
+            // except MSG_DONTWAIT and MSG_NOSIGNAL. WAITALL came first.
+            let scalar = std.bytes.Bytes.new()
+            insn(mut scalar, 0x20, 0, 0, 40)
+            insn(mut scalar, 0x45, 7, 0, 0xffffbfbf)
+            insn(mut scalar, 0x20, 0, 0, 36)
+            insn(mut scalar, 0x15, 0, 5, 0)
+            insn(mut scalar, 0x20, 0, 0, 32)
+            insn(mut scalar, 0x15, 3, 0, 0)
+            insn(mut scalar, 0x15, 2, 0, 6)
+            insn(mut scalar, 0x25, 1, 0, AIO_TRANSFER.to_u32())
+            ret(mut scalar, TRACE_SCALAR | 45)
+            insn(mut scalar, 0x20, 0, 0, 0)
+            guarded(mut b, 45, scalar)
+        }
     }
     let block = std.bytes.Bytes.new()
     let ops = high_socket_calls()
@@ -162,7 +213,7 @@ test "only enabled high socket operations trace before notification rules" {
     }
 }
 
-test "low socket stops select every message but only WAITALL on an unnamed recv" {
+test "without isolation only WAITALL selects an unnamed low recv" {
     let data = std.bytes.Bytes.zeroed(64)
     data.put_u32_le(4, 0xc000003e)
     data.put_u64_le(16, 3)
@@ -183,7 +234,31 @@ test "low socket stops select every message but only WAITALL on an unnamed recv"
     }
 }
 
-test "receive address stops require a name on ordinary slots" {
+test "private aliases trace bounded receives and preserve the launch gate" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 45)
+    data.put_u64_le(16, 7)
+    for mode in 0..9 {
+        let config = FilterConfig { backend: if mode == 1 { .Notify } else { .Systrap },
+            isolated: mode < 6 && mode != 2, sandbox: mode >= 6, virtual_tcp: mode == 6 || mode == 8,
+            socket_only: mode == 6 || mode == 7, file_worker: true, virtual_udp: true,
+            udp_compat: mode == 3, landlock: mode == 4,
+            high_socket_mask: if mode == 5 { 239 } else { 255 } }
+        let policy = workload_filter(config)
+        for size in [0u64, 1, 6, 8, AIO_TRANSFER, AIO_TRANSFER + 1, 0x100000008] {
+            data.put_u64_le(32, size)
+            for flags in [0u64, 2, 64, 0x4000, 0x4040, 0x100000000, 0x100000040] {
+                data.put_u64_le(40, flags)
+                let stop = size > 0 && size != 6 && size <= AIO_TRANSFER && flags != 2
+                assert stopped_socket_call(45, 7, size, flags, 0) == stop
+                assert (evaluate(policy, data)? == (TRACE_SCALAR | 45)) == ((mode == 0 || mode == 6) && stop)
+            }
+        }
+    }
+}
+
+test "six-byte receives need a name to stop on ordinary slots" {
     let data = std.bytes.Bytes.zeroed(64)
     data.put_u32_le(4, 0xc000003e)
     data.put_u32_le(0, 45)

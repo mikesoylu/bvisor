@@ -7,17 +7,22 @@ namespace bvisor
 enum HighTransfer { Complete(u64), Caller, Listener, Stream }
 
 priv fn high_bytes(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, r: Request, fd: i32,
-    protocol: u32) -> HighTransfer needs { Linux } fails { std.os.Errno } {
+    protocol: u32, cookie: u64, mut plan: DeferredRead) -> HighTransfer needs { Linux } fails { std.os.Errno } {
     if (r.nr == 0 || r.nr == 19) && !tracer.spaces.alone(r.tid.to_i32()) { return .Caller }
     let request = positioned_request(r) ?? { return .Caller }
     if k.routes.udp.isolated() {
         let sole = sole_stream_reader(tracer, k, tasks, r)
-        let n = local_vector(mut k.routes.udp, fd, r, request, tasks, mut tracer.window, sole)? ?? { return .Caller }
-        return .Complete(n)
+        if local_vector(mut k.routes.udp, fd, r, request, tasks, mut tracer.window, sole)? is .Some(n) {
+            return .Complete(n)
+        }
+        if plan.prepare(fd, cookie, r, request, tasks, mut tracer.window, k.vfs.tables)? {
+            return stream_listener(fd, r, k.routes.udp.tcp.thresholds)
+        }
+        return .Caller
     }
     if k.docker && k.routes.udp.external && k.routes.bridge.factory >= 0 && (protocol == 6 || protocol == 17) {
-        let n = bridge_vector(mut k.routes, fd, protocol, r, request, tasks, mut tracer.window)? ?? { return .Caller }
-        return .Complete(n)
+        if bridge_vector(mut k, fd, protocol, r, request, tasks, mut tracer.window, mut plan, cookie)? is .Some(n) { return .Complete(n) }
+        if plan.cookie != 0 { return .Listener }
     }
     .Caller
 }
@@ -25,16 +30,20 @@ priv fn high_bytes(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, r: 
 // A retained table entry can name only a file, never a socket or a
 // virtual device. For other slots, classify the live pidfd duplicate once.
 // Never close and reacquire the numeric slot after socket classification.
-priv fn high_file(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, r: Request, holder: FileBorrow)
-    -> HighTransfer needs { Linux } fails { std.os.Errno } {
+priv fn high_file(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, r: Request, holder: FileBorrow,
+    mut plan: DeferredRead) -> HighTransfer needs { Linux } fails { std.os.Errno } {
     let sole = sole_counter_writer(tracer, k, tasks, r)
-    let n = private_transfer(mut k, r, tasks, tracer.spaces, mut tracer.window, .Some(holder), sole)? ?? { return .Caller }
+    let n = private_transfer(mut k, r, tasks, tracer.spaces, mut tracer.window, mut plan, .Some(holder), sole,
+        tracer.only_init)? ?? {
+        if plan.worker >= 0 { return .Listener }
+        return .Caller
+    }
     k.vfs.high_transfers = k.vfs.high_transfers + 1
     .Complete(n)
 }
 
-priv fn high_transfer(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, r: Request, sixth: u64)
-    -> HighTransfer needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+priv fn high_transfer(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, r: Request, sixth: u64,
+    mut plan: DeferredRead) -> HighTransfer needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     if !r.high_transfer() || k.system_guest || !k.routes.udp.enabled || k.routes.udp.compat ||
         !k.routes.sockets.is_empty() || !r.valid() { fail std.os.Errno { code: 11 } }
     let bytes = r.nr <= 20
@@ -46,7 +55,7 @@ priv fn high_transfer(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, 
         !k.restricted.contains(listener)
     if file && k.vfs.tables.used > 0 {
         let pin = k.vfs.tables.verified_slot(r)?
-        if pin >= 0 { return high_file(mut tracer, mut k, tasks, r, FileBorrow { fd: pin })? }
+        if pin >= 0 { return high_file(mut tracer, mut k, tasks, r, FileBorrow { fd: pin }, mut plan)? }
     }
     let fd = r.held_by(r.transfer_pin().to_i64())?
     let completion = k.completions
@@ -58,7 +67,7 @@ priv fn high_transfer(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, 
             if !file { return .Caller }
             let holder = k.vfs.tables.adopt_file(r, fd)
             temporary = holder.temporary
-            return high_file(mut tracer, mut k, tasks, r, holder)?
+            return high_file(mut tracer, mut k, tasks, r, holder, mut plan)?
         },
         _ => ?,
     }
@@ -86,7 +95,7 @@ priv fn high_transfer(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, 
             if r.nr == 1 || r.nr == 20 { fail std.os.Errno { code: 32 } }
             fail std.os.Errno { code: 107 }
         }
-        if bytes { return high_bytes(mut tracer, mut k, tasks, r, fd, protocol)? }
+        if bytes { return high_bytes(mut tracer, mut k, tasks, r, fd, protocol, cookie, mut plan)? }
         if r.nr == 299 && k.routes.udp.tcp.sockets[i].ip.error != 0 { return .Listener }
         if r.nr == 45 && !tcp_packet_read(r) {
             if scalar_stream_receive(r) && k.routes.udp.isolated() && tracer.spaces.alone(r.tid.to_i32()) {
@@ -96,15 +105,17 @@ priv fn high_transfer(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, 
                 if k.routes.udp.tcp.read_vector(fd, r, request, tasks, mut tracer.window, sole)? is .Some(n) {
                     return .Complete(n)
                 }
-                if park_stream_wait(fd, r, request, tasks, mut tracer.window)? { return .Stream }
+                if plan.prepare(fd, cookie, r, request, tasks, mut tracer.window, k.vfs.tables)? {
+                    return stream_listener(fd, r, k.routes.udp.tcp.thresholds)
+                }
             }
             return .Caller
         }
         if tracer.spaces.alone(r.tid.to_i32()) {
-            let ep = k.routes.udp.tcp.sockets[i].reader(fd)
+            let ep = k.routes.udp.tcp.reader(i, fd)
             let access = output_access(tasks, r)
             if ready_ip_message(ep, k.routes.udp.tcp.thresholds, fd, r, sixth, access)? is .Some(n) {
-                if ep.stamp_cookie != 0 { k.routes.udp.tcp.after_read(ep, fd) }
+                if ep.refresh_cookie != 0 { k.routes.udp.tcp.after_read(ep, fd) }
                 k.routes.udp.tcp.message_reads = k.routes.udp.tcp.message_reads + 1
                 return .Complete(n)
             }
@@ -125,7 +136,7 @@ priv fn high_transfer(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, 
     }
     if bytes {
         if !k.routes.udp.external { return .Caller }
-        return high_bytes(mut tracer, mut k, tasks, r, fd, protocol)?
+        return high_bytes(mut tracer, mut k, tasks, r, fd, protocol, 0, mut plan)?
     }
     // Unix message receives install rights and translate peer IDs in
     // the caller. A named recvfrom already has a bounded listener.
@@ -160,9 +171,31 @@ priv fn high_transfer(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, 
         }
         return .Listener
     }
-    if k.routes.udp.external && k.routes.bridge.factory >= 0 &&
-        (protocol == 17 || (tcp && (r.d & 0xffffde9c) == 0 && tcp_packet_read(r))) { return .Listener }
+    if k.routes.udp.external && k.routes.bridge.factory >= 0 {
+        // Unaddressed recv has read semantics for these flags. Keep
+        // the original syscall for OCI policy, timeout and fallback.
+        if k.docker && (tcp || protocol == 17) && scalar_stream_receive(r) && (r.d & 256) == 0 &&
+            tracer.spaces.alone(r.tid.to_i32()) {
+            let request = FileOperation { target: (r.a & 0xffffffff).to_u32(), op: 0, address: r.b,
+                count: r.c, offset: 0, current: true }
+            if bridge_vector(mut k, fd, protocol, r, request, tasks, mut tracer.window, mut plan, cookie)? is .Some(n) {
+                return .Complete(n)
+            }
+            if plan.cookie != 0 { return .Listener }
+        }
+        if protocol == 17 || (tcp && (r.d & 0xffffde9c) == 0 && tcp_packet_read(r)) { return .Listener }
+    }
     .Caller
+}
+
+fn redirect_io(mut tracer: CloneTracer, tid: i32, move frame: std.bytes.Bytes, move plan: DeferredRead)
+    needs { Linux } fails { std.os.Errno } {
+    let regs = frame.clone()
+    redirect_to_listener(mut regs)
+    let receive_mask = if plan.defer_child { stream_child_mask(mut tracer, tid) } else { Option<u64>.None }
+    tracer.calls.insert(tid, PendingTranslation { original: frame, tid_output: 0, redirected: true, receive_mask, plan })
+    platform_set(tid, mut regs)?
+    let _ = Linux.trace(101, 24, tid.to_i64(), 0, 0)?
 }
 
 // Read the registers *after* obtaining the thread pin. A stale
@@ -189,16 +222,13 @@ fn high_socket_stop(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, ti
     let r = Request { fd: -3 - listener, id: ticket, tid: tid.to_u32(),
         nr: info[3].to_u32(), a: info[4], b: info[5], c: info[6], d: info[7], e: info[8],
         flags6: (info[9] & 0xffffffff).to_u32() }
-    let action = try { high_transfer(mut tracer, mut k, tasks, r, info[9])? } catch {
+    let plan = DeferredRead {}
+    let action = try { high_transfer(mut tracer, mut k, tasks, r, info[9], mut plan)? } catch {
         std.os.Errno { code } => HighTransfer.Complete(0xffffffffffffffff - code.to_u64() + 1),
     }
     if action is .Listener || action is .Stream {
-        let regs = frame.clone()
-        redirect_to_listener(mut regs)
-        let receive_mask = if action is .Stream { stream_child_mask(mut tracer, tid) } else { Option<u64>.None }
-        tracer.calls.insert(tid, PendingTranslation { original: frame, tid_output: 0, redirected: true, receive_mask })
-        platform_set(tid, mut regs)?
-        let _ = Linux.trace(101, 24, tid.to_i64(), 0, 0)?
+        plan.defer_child = action is .Stream
+        redirect_io(mut tracer, tid, move frame, move plan)?
         return
     }
     observe_call(mut k, r, listener >= 0 && !tasks.is_empty() && listener != tasks[0].notify)

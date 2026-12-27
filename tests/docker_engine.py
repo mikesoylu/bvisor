@@ -382,8 +382,16 @@ CHECKS = r"""
             /^bvisor_bridge_unread_total[{]/ && $NF >= 12 { unread=1 }
             # Three of the five UDP writes exceed the filesystem worker limit.
             /^bvisor_bridge_scalar_reads_total[{]/ && $NF >= 16 { scalar_in=1 }
+            # Each caller exercises low and high recv aliases and waits
+            # for a UDP sender that exits immediately after transmission.
+            /^bvisor_bridge_tcp_recv_total[{]/ && $NF >= 16 { tcp_recv=1 }
+            /^bvisor_bridge_udp_recv_total[{]/ && $NF >= 16 { udp_recv=1 }
+            /^bvisor_bridge_recv_waits_total[{]/ && $NF >= 2 { recv_wait=1 }
+            # Each identity times out on two aliases of both transports.
+            /^bvisor_bridge_read_waits_total[{]/ && $NF >= 8 { byte_wait=1 }
+            /^bvisor_bridge_readv_waits_total[{]/ && $NF >= 8 { vector_wait=1 }
             /^bvisor_bridge_scalar_writes_total[{]/ && $NF >= 10 { scalar_out=1 }
-            END { exit !(adopted && queries && connected && reads && writes && tcp_writes && tcp_vectors && tcp_sendmsg && udp_sendmsg && udp_sendto && udp_recvfrom && tcp_recvmsg && udp_recvmsg && unread && outgoing && scalar_in && scalar_out) }
+            END { exit !(adopted && queries && connected && reads && writes && tcp_writes && tcp_vectors && tcp_sendmsg && udp_sendmsg && udp_sendto && udp_recvfrom && tcp_recvmsg && udp_recvmsg && unread && outgoing && scalar_in && scalar_out && tcp_recv && udp_recv && recv_wait && byte_wait && vector_wait) }
         ' /tmp/net-metrics || { cat /tmp/net-metrics; exit 1; }
         docker rm -f "$net_task"
         echo "Docker IP identity changes passed"

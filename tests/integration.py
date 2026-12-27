@@ -6976,7 +6976,7 @@ os.write(1, b'listeners restored\\n')
             nr = fields[0]
             if nr in numbers:
                 return
-            # Traced socket transfers can park at the listener marker.
+            # Traced socket and pipe reads can park at the listener marker.
             # An ordinary sendto is never evidence of a redirected wait.
             if redirected and nr == "44" and len(fields) == 9:
                 invalid = (1 << 64) - 1
@@ -9399,9 +9399,44 @@ for mode in ('direct', 'vector', 'worker'):
         self.assertTrue(select.select([proc.stdout], [], [], 4)[0])
         self.assertEqual(proc.stdout.readline(), "canceled\n")
 
+    def test_checkpoint_pipe_read(self):
+        for op in (0, 19):
+            with self.subTest(op=op):
+                (self.bundle / "config.json").unlink(missing_ok=True)
+                self.checkpoint_guest(rf"""
+import ctypes as c, errno
+lib = c.CDLL(None, use_errno=True)
+rd, wr = os.pipe()
+alias = os.dup(rd)
+buf = c.create_string_buffer(b'abcdefgh', 8)
+vec = (c.c_ulong * 4)(c.addressof(buf) + 5, 3, c.addressof(buf), 5)
+seen = []
+signal.signal(signal.SIGUSR1, lambda n, frame: seen.append(n))
+os.write(1, b'ready\n')
+args = (buf, 8) if {op} == 0 else (vec, 2)
+n = lib.syscall({op}, alias, *args)
+code = c.get_errno()
+assert (n, code, seen) == (-1, errno.EINTR, [signal.SIGUSR1]), (n, code, seen)
+assert buf.raw == b'abcdefgh'
+assert os.write(wr, b'payload') == 7
+os.close(wr)
+assert os.read(rd, 3) == b'pay' and os.read(alias, 4) == b'load'
+assert os.read(rd, 1) == b''
+""")
+                self.await_syscall("source", str(op), redirected=True)
+                image = self.dir / f"pipe-read-{op}"
+                self.call("checkpoint", "--leave-running", "--image-path", image, "source")
+                self.call("restore", "-d", "-b", self.bundle, "--image-path", image, "restored",
+                          background=True)
+                for name in ("source", "restored"):
+                    self.await_syscall(name, str(op), redirected=True)
+                    self.call("kill", name, "USR1")
+                    self.assertEqual(json.loads(self.call("wait", name))["exitStatus"], 0)
+                    self.call("delete", "-f", name)
+
     @unittest.skipUnless(TRACED, "listener exit required for an interrupted partial stream")
     def test_checkpoint_stream_wait(self):
-        for op, prefix in [(45, False), (47, False), (299, False), (47, True), (299, True)]:
+        for op, prefix in [(0, False), (19, False), (45, False), (47, False), (299, False), (47, True), (299, True)]:
             with self.subTest(op=op, prefix=prefix):
                 (self.bundle / "config.json").unlink(missing_ok=True)
                 self.checkpoint_guest(f"""
@@ -9413,8 +9448,8 @@ s.listen()
 a = socket.socket()
 a.connect(s.getsockname())
 b, _ = s.accept()
-reader = b.dup()
-assert reader.fileno() < 512
+reader = b if {op} <= 19 else b.dup()
+assert {op} <= 19 or reader.fileno() < 512
 buf = c.create_string_buffer(8)
 vec = (c.c_ulong * 2)(c.addressof(buf), 8)
 msg = (c.c_ulong * 8)(0, 0, c.addressof(vec), 1, 0, 0, 0, 987)
@@ -9431,7 +9466,8 @@ if {op} == 47:
 before = signal.pthread_sigmask(signal.SIG_BLOCK, set())
 if {prefix}:
     a.sendall(b'ab')
-args = {{45: (buf, 8, socket.MSG_WAITALL, name, c.byref(size)),
+args = {{0: (buf, 8), 19: (vec, 1),
+        45: (buf, 8, socket.MSG_WAITALL, name, c.byref(size)),
         47: (msg, socket.MSG_WAITALL),
         299: (msg, 1, socket.MSG_WAITALL, None)}}
 os.write(1, b'ready\\n')
@@ -22489,6 +22525,20 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
                         Path(__file__).with_name("signal_records.c")], check=True)
         self.call("run", "-b", self.bundle, "records")
 
+    def test_fork_signal_state(self):
+        program = Path(__file__).with_name("fork_signal_state.py").read_text()
+        counts = []
+        for repeats in (0, 32):
+            path = self.dir / f"fork-signals-{repeats}"
+            self.call("--final-metrics-log", path, "do", "python3", "-ISB", "-", str(repeats),
+                      stdin=program)
+            counts.append(next(int(row.split()[-1]) for row in path.read_text().splitlines()
+                               if row.startswith("bvisor_task_completions_total")))
+        if TRACED:
+            # Two queries in four loops, excluding a possible learning
+            # round and unrelated process lifetime accounting.
+            self.assertGreaterEqual(counts[1] - counts[0], 248, counts)
+
     def test_application_stack(self):
         calls = self.call("help", "syscalls")
         self.assertIn("15\trt_sigreturn\t" + ("ptrace" if TRACED else "Linux") + "\n", calls)
@@ -23540,6 +23590,16 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 # Four pipe decisions and five decisions per counter.
                 self.assertAlmostEqual(counts[1] - counts[0], 23 * 14, delta=4, msg=(flags, counts))
 
+    def test_file_notifications(self):
+        program = Path(__file__).with_name("file_notifications.py").read_text()
+        for i, flags in enumerate(([], ["--ignore-cgroups"], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"notifications{i}"
+                out = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "notification reads passed\n")
+                count = self.file_metrics(report)["inotify_reads_total"]
+                self.assertEqual(count, 16 if self.transfer_stops(flags) else 0)
+
     def test_file_increments(self):
         program = Path(__file__).with_name("file_increments.py").read_text()
         for i, flags in enumerate(([], ["--ignore-cgroups"], ["--fuse=false"], ["--fuse=compat"])):
@@ -23550,6 +23610,19 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 count = self.file_metrics(report)["counter_writes_total"]
                 if self.transfer_stops(flags):
                     self.assertGreaterEqual(count, 48)
+                else:
+                    self.assertEqual(count, 0)
+
+    def test_counter_waits(self):
+        program = Path(__file__).with_name("counter_waits.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"counter-waits{i}"
+                out = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "counter waits passed\n")
+                count = self.file_metrics(report)["counter_waits_total"]
+                if self.transfer_stops(flags):
+                    self.assertGreaterEqual(count, 12)
                 else:
                     self.assertEqual(count, 0)
 
@@ -24297,6 +24370,20 @@ with tempfile.TemporaryDirectory(dir="/tmp") as base:
                             self.assertGreaterEqual(totals[1][key] - totals[0][key], 2 * 6 * 2 * 6, (key, totals))
                     else:
                         self.assertEqual(totals[1][key], 0, totals)
+
+    def test_file_pipe_waits(self):
+        program = Path(__file__).with_name("file_pipe_waits.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"pipe-waits{i}"
+                result = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(result, "pipe waits passed\n")
+                waits = next(int(row.split()[-1]) for row in report.read_text().splitlines()
+                             if row.startswith("bvisor_vfs_pipe_waits_total{"))
+                if self.transfer_stops(flags):
+                    self.assertGreaterEqual(waits, 8)
+                else:
+                    self.assertEqual(waits, 0)
 
     def test_file_pipe_reads(self):
         program = Path(__file__).with_name("file_pipe_reads.py").read_text()
@@ -27250,10 +27337,11 @@ for version in (0x20071026, 0x20080522):
             path = self.dir / f"peer-{uid}"
             self.call("--netlink-route", "--final-metrics-log", path, "run", "-b", self.bundle, f"peer-{uid}")
             # Three aliases, eight sizes, two live processes and one
-            # connection with its verified translation after peer exit.
+            # previously queried connection after peer exit, then
+            # six first queries on aliases after the peer was reaped.
             count = next(int(row.split()[-1]) for row in path.read_text().splitlines()
                          if row.startswith("bvisor_peer_credential_queries_total"))
-            self.assertEqual(count, 14)
+            self.assertEqual(count, 20)
 
     def test_fixed_credential_outputs(self):
         program = Path(__file__).with_name("fixed_credentials.py").read_text()
@@ -27775,6 +27863,9 @@ print(os.getpid())
     def test_udp_relay(self):
         udp_relay.exercise(self)
 
+    def test_tcp_relay_aliases(self):
+        tcp_relay.low_reads(self, self.transfer_stops([]))
+
     def test_tcp_relay(self):
         tcp_relay.exercise(self)
 
@@ -27849,6 +27940,17 @@ print(os.getpid())
                 self.assertGreaterEqual(counts[stage][1], 16, counts)
 
     @unittest.skipUnless(TRACED, "requires a syscall exit stop for interrupted socket waits")
+    def test_stream_control_interrupt(self):
+        program = Path(__file__).with_name("stream_controls.py").read_text()
+        self.assertEqual(self.call("do", "python3", "-ISB", "-", "signals", stdin=program),
+                         "stream controls passed\n")
+
+    def test_stream_controls(self):
+        program = Path(__file__).with_name("stream_controls.py").read_text()
+        self.assertEqual(self.call("do", "python3", "-ISB", "-", stdin=program),
+                         "stream controls passed\n")
+
+    @unittest.skipUnless(TRACED, "requires a syscall exit stop for interrupted socket waits")
     def test_stream_child(self):
         program = Path(__file__).with_name("stream_child.py").read_text()
         self.assertEqual(self.call("do", "python3", "-ISB", "-", stdin=program),
@@ -27869,6 +27971,48 @@ print(os.getpid())
         program = Path(__file__).with_name("stream_interruption.py").read_text()
         self.assertEqual(self.call("do", "python3", "-ISB", "-", stdin=program),
                          "interrupted TCP prefixes passed\n")
+
+    def test_stream_receive(self):
+        source = Path(__file__).with_name("stream_receive.py").read_text()
+        final = self.dir / "stream-receive"
+        self.assertEqual(self.call("--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=source),
+                         "blocking TCP receives passed\n")
+        count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                     if row.startswith("bvisor_tcp_scalar_waits_total"))
+        if TRACED:
+            self.assertGreaterEqual(count, 8)  # Both directions, both descriptors and both thresholds.
+        else:
+            self.assertEqual(count, 0)
+
+    def test_stream_byte_waits(self):
+        source = Path(__file__).with_name("stream_receive.py").read_text()
+        for method in ("read", "readv"):
+            with self.subTest(method=method):
+                final = self.dir / f"stream-{method}"
+                self.assertEqual(self.call("--final-metrics-log", final, "do", "python3", "-ISB", "-", method,
+                                           stdin=source), "blocking TCP receives passed\n")
+                count = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                             if row.startswith(f"bvisor_tcp_{method}_waits_total"))
+                if TRACED and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
+                    # Three blocked calls each for the client, accepted
+                    # socket and both low-numbered aliases.
+                    self.assertGreaterEqual(count, 12)
+                else:
+                    self.assertEqual(count, 0)
+
+    def test_stream_scatter_exit(self):
+        source = Path(__file__).with_name("stream_scatter_exit.py").read_text()
+        final = self.dir / "scatter-exit"
+        self.assertEqual(self.call("--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=source),
+                         "TCP child scatter passed\n")
+        if TRACED and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
+            waits = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                         if row.startswith("bvisor_tcp_readv_waits_total"))
+            self.assertGreater(waits, 0)
+
+    def test_stream_scatter_wait(self):
+        source = Path(__file__).with_name("stream_scatter_wait.py").read_text()
+        self.assertEqual(self.call("do", "python3", "-ISB", "-", stdin=source), "TCP readv snapshot passed\n")
 
     def test_stream_batches(self):
         program = Path(__file__).with_name("stream_batches.py").read_text()
@@ -28358,7 +28502,10 @@ pause()
                     # stdout write and the blocking stdin read, even
                     # when worker writes use a separate charge domain.
                     barrier = 2 * int(TRACED)
-                    expected = before[0] + barrier + positional + 64 * (int(TRACED) + int(tracked))
+                    # A low recv() can alias a private TCP slot. Only
+                    # the isolated network checks this Unix receive.
+                    scalar = network == "none" and self.transfer_stops([])
+                    expected = before[0] + barrier + positional + 64 * (int(TRACED) + int(tracked) + int(scalar))
                     self.assertEqual(middle[:2], (expected, before[1]))
                     # With a separate memory controller Linux must charge
                     # pwrite to the caller. Reads always complete in Blood.
@@ -28473,6 +28620,32 @@ print(os.uname().nodename)
                       "registered", stdin=program)
             counts.append(self.file_metrics(path)["descriptors_total"])
         self.assertGreaterEqual(counts[1] - counts[0], 190, counts)
+
+    def test_posix_queue_observations(self):
+        source = Path(__file__).with_name("posix_observations.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"queue-observations-{i}"
+                self.assertEqual(self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-",
+                                           stdin=source), "queue attributes passed\n")
+                count = next(int(row.split()[-1]) for row in report.read_text().splitlines()
+                             if row.startswith("bvisor_mqueue_observed_attributes_total{"))
+                if self.transfer_stops(flags):
+                    self.assertGreaterEqual(count, 288)
+                else:
+                    self.assertEqual(count, 0)
+
+    def test_posix_queue_descriptors(self):
+        program = Path(__file__).with_name("posix_descriptors.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                path = self.dir / f"queue-descriptors-{i}"
+                self.call(*flags, "--final-metrics-log", path, "do", "python3", "-ISB", "-", stdin=program)
+                count = self.file_metrics(path)["queue_flags_total"]
+                if self.transfer_stops(flags):
+                    self.assertGreaterEqual(count, 180)
+                else:
+                    self.assertEqual(count, 0)
 
     def test_posix_queue_flags(self):
         program = Path(__file__).with_name("posix_flags.py").read_text()
@@ -28638,6 +28811,18 @@ os.write(1, b"alias waits passed\n")
                 self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
                 self.assertEqual(proc.stdout.readline(), "ready\n")
             self.await_syscall("source", call, child=True)
+            # At syscall entry the child may still be stopped before
+            # sampling O_NONBLOCK. Change the alias only after the
+            # pending operation has actually joined the wait queue.
+            end = time.monotonic() + 5
+            while True:
+                rows = self.call("export-metrics", "source").splitlines()
+                counts = [int(line.split()[-1]) for line in rows if line.startswith(
+                    ("bvisor_mqueue_private_waiters{", "bvisor_mqueue_native_waiters{"))]
+                if len(counts) == 2 and sum(counts) == 1:
+                    break
+                self.assertLess(time.monotonic(), end, (call, counts))
+                time.sleep(.005)
             proc.stdin.write("r")
             proc.stdin.flush()
         self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
@@ -34982,6 +35167,16 @@ else:
         self.call("--overlay=false", "--overlay2=root:memory", "version")
         self.call("--overlay=host", "version", code=1)
 
+    def test_peer_capabilities(self):
+        source = Path(__file__).with_name("peer_capabilities.py").read_text()
+        cfg = self.configure("python3", "-ISB", "-c", source)
+        self.assertEqual(self.call("run", "-b", self.bundle, "caps"), "peer capability queries passed\n")
+        if TRACED:
+            cap = ["CAP_SYS_ADMIN"]
+            cfg["process"]["capabilities"] = dict(effective=cap, permitted=cap, bounding=cap)
+            self.save(cfg)
+            self.assertEqual(self.call("run", "-b", self.bundle, "uts"), "peer capability queries passed\n")
+
     def test_virtual_uts(self):
         script = r"""
 import ctypes as c, errno, os, socket, sys, threading
@@ -35483,7 +35678,7 @@ import os, signal, threading, time
 def run(char):
     while True:
         os.write(1, char)
-        time.sleep(.002)
+        time.sleep(.0001)
 if not os.fork():
     run(b'f')
 threading.Thread(target=run, args=(b't',)).start()
@@ -35495,7 +35690,7 @@ run(b'p')
                 self.assertEqual(proc.wait(timeout=5), 0)
                 fd = proc.stdout.fileno()
                 try:
-                    for _ in range(5):
+                    for _ in range(10):
                         observed = set()
                         end = time.monotonic() + 2
                         while len(observed) < 3 and time.monotonic() < end:
@@ -35506,7 +35701,7 @@ run(b'p')
                         while select.select([fd], [], [], 0)[0]:
                             self.assertTrue(os.read(fd, 4096))
                             self.assertLess(time.monotonic(), end)
-                        self.assertFalse(select.select([fd], [], [], .04)[0])
+                        self.assertFalse(select.select([fd], [], [], .04)[0], flags)
                         self.call("resume", "pulse")
                 finally:
                     self.call("delete", "-f", "pulse")

@@ -15,11 +15,21 @@ def error(number, *args, code=errno.EFAULT):
     assert lib.syscall(number, *args) == -1 and c.get_errno() == code, (number, c.get_errno())
 
 
-low = int(time.time())
+# Linux time(2) samples ktime_get_real_seconds(). Around a second
+# boundary the high-resolution clock can have advanced one tick earlier.
+# https://github.com/torvalds/linux/blob/v6.12/kernel/time/time.c#L58
+def coarse_seconds():
+    return time.clock_gettime_ns(5) // 10**9  # CLOCK_REALTIME_COARSE
+
+
+start = coarse_seconds()
 seconds = c.c_long()
 assert lib.syscall(201, c.byref(seconds)) == seconds.value
-assert low <= seconds.value <= lib.syscall(201, None) <= int(time.time())
+again = lib.syscall(201, None)
+end = coarse_seconds()
+assert start <= seconds.value <= again <= end, (start, seconds.value, again, end)
 error(201, 1)
+low = int(time.time())
 assert lib.syscall(96, 0, 0) == 0
 tv = pair()
 tz = (c.c_int * 3)(-1, -1, -1)

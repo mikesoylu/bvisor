@@ -239,20 +239,26 @@ static void connected_scalar(int sender, int reader, int kind) {
     int old = fcntl(reader, F_GETFL);
     assert(old >= 0 && !(old & O_NONBLOCK));
     struct pollfd ready = {.fd=reader, .events=POLLIN};
-    for (int i = 0; i < 4; ++i) {
+    int high = fcntl(reader, F_DUPFD_CLOEXEC, 512);
+    assert(high >= 512 && high < 1024);
+    for (int i = 0; i < 8; ++i) {
+        int fd = i < 4 ? reader : high;
         int mode = (i & 1) ? MSG_DONTWAIT : 0;
+        if (i == 4) assert(!fcntl(high, F_SETFL, old));
         size_t size = i < 2 ? 73 : sizeof(payload);
-        if (i == 2) assert(!fcntl(reader, F_SETFL, old | O_NONBLOCK));
+        if (i % 4 == 2) assert(!fcntl(reader, F_SETFL, old | O_NONBLOCK));
         assert(recv(reader, data, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
         int flags = kind == SOCK_STREAM ? mode | MSG_NOSIGNAL : mode;
         assert(send(sender, payload, size, flags) == (ssize_t)size);
         assert(poll(&ready, 1, 2000) == 1 && ready.revents & POLLIN);
         size_t limit = size - (kind == SOCK_DGRAM && !i);
         memset(data, 0xfd, sizeof(data));
-        assert(recv(reader, data, limit, mode) == (ssize_t)limit);
+        assert(recv(fd, data, limit, mode) == (ssize_t)limit);
+        assert(!!(fcntl(reader, F_GETFL) & O_NONBLOCK) == (i % 4 >= 2));
         assert(!memcmp(data, payload, limit) && data[limit] == 0xfd);
         assert(recv(reader, data, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
     }
+    close(high);
     assert(!fcntl(reader, F_SETFL, old));
     struct timeval timeout = {.tv_usec=25000};
     assert(!setsockopt(reader, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
@@ -703,6 +709,57 @@ static void local_exchange(int family, int type) {
     close(srv);
 }
 
+/* Read into a low descriptor and an explicit high alias. An empty
+ * datagram is still a successful receive. Leave the gap between
+ * nonempty slices and both sentinel bytes untouched. */
+static ssize_t bridge_read_bytes(int fd, int vector, char *out) {
+    struct iovec v[] = {{out + 1, 2}, {NULL, 0}, {out + 4, 5}};
+    if (vector) return readv(fd, v, 3);
+    return read(fd, out + 1, 7);
+}
+
+static void blocking_bytes(int sender, int reader, int datagram) {
+    int low = dup(reader), high = fcntl(reader, F_DUPFD_CLOEXEC, 512);
+    assert(low >= 0 && low < 512 && high >= 512 && high < 1024);
+    int flags = fcntl(reader, F_GETFL);
+    assert(flags >= 0 && !(flags & O_NONBLOCK));
+    struct timeval limit = {.tv_usec = 20000};
+    assert(!setsockopt(reader, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)));
+    char out[11] = "----------";
+    for (int i = 0; i < 4; ++i) {
+        assert(bridge_read_bytes(i & 1 ? high : low, i & 2, out) == -1 && errno == EAGAIN);
+        assert(!memcmp(out, "----------", 10));
+    }
+    limit = (struct timeval){.tv_sec = 2};
+    assert(!setsockopt(reader, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)));
+    for (int i = 0; i < (datagram ? 8 : 4); ++i) {
+        int fd = i & 1 ? high : low, vector = i & 2;
+        size_t size = i >= 4 ? 0 : 7;
+        memset(out, '-', 10);
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child) {
+            usleep(25000);
+            _exit(send(sender, "abcdefg", size, MSG_NOSIGNAL) == (ssize_t)size ? 0 : 1);
+        }
+        ssize_t n = bridge_read_bytes(fd, vector, out);
+        if (n != (ssize_t)size)
+            fprintf(stderr, "bridge read round %d type %d fd %d returned %zd errno %d\\n",
+                    i, datagram, fd, n, errno);
+        assert(n == (ssize_t)size);
+        const char *expected = vector ? "-ab-cdefg-" : "-abcdefg--";
+        assert(!memcmp(out, size ? expected : "----------", 10));
+        int status;
+        assert(waitpid(child, &status, 0) == child && !status);
+        assert(recv(reader, out, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+        assert(fcntl(reader, F_GETFL) == flags);
+    }
+    limit = (struct timeval){0};
+    assert(!setsockopt(high, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)));
+    close(high);
+    close(low);
+}
+
 /* A connected datagram receive carries no peer pointer. Exercise both
  * immediate and blocked deliveries while another descriptor stays open. */
 static void bridge_datagrams(void) {
@@ -718,6 +775,7 @@ static void bridge_datagrams(void) {
     }
     assert(!connect(peer, (void *)&pair[0], sizeof(addr)));
     assert(!connect(reader, (void *)&pair[1], sizeof(addr)));
+    blocking_bytes(peer, reader, 1);
     int alias = dup(reader);
     assert(alias >= 0);
     char bytes[8192];
@@ -733,20 +791,31 @@ static void bridge_datagrams(void) {
     assert(recv(alias, bytes, sizeof(bytes), 0) == -1 && errno == EAGAIN);
     timeout = (struct timeval){.tv_sec = 2};
     assert(!setsockopt(reader, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
-    pid_t child = fork();
-    assert(child >= 0);
-    if (child == 0) {
-        close(reader);
-        close(alias);
-        usleep(25000);
-        memset(bytes, 0x4A, sizeof(bytes));
-        _exit(send(peer, bytes, sizeof(bytes), 0) == sizeof(bytes) ? 0 : 1);
+    /* A successful receive must survive the sender's SIGCHLD,
+     * including a consumed zero-length packet. Reuse both aliases. */
+    for (int i = 0; i < 8; ++i) {
+        size_t size = i % 3 == 2 ? 0 : sizeof(bytes);
+        memset(bytes, 0, sizeof(bytes));
+        pid_t child = fork();
+        assert(child >= 0);
+        if (child == 0) {
+            close(reader);
+            close(alias);
+            usleep(25000);
+            memset(bytes, 0x4A, sizeof(bytes));
+            _exit(send(peer, bytes, size, 0) == (ssize_t)size ? 0 : 1);
+        }
+        ssize_t n = recv(i % 2 ? reader : alias, bytes, sizeof(bytes), 0);
+        int error = errno;
+        if (n != (ssize_t)size)
+            fprintf(stderr, "UDP recv round %d returned %zd expected %zu errno %d\n", i, n, size, error);
+        assert(n == (ssize_t)size);
+        for (size_t j = 0; j < sizeof(bytes); ++j) assert(bytes[j] == (size ? 0x4A : 0));
+        int status = 1;
+        assert(waitpid(child, &status, 0) == child && !status);
+        assert(recv(reader, bytes, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
     }
     close(peer);
-    assert(recv(alias, bytes, sizeof(bytes), 0) == sizeof(bytes));
-    for (size_t i = 0; i < sizeof(bytes); ++i) assert(bytes[i] == 0x4A);
-    int status = 1;
-    assert(waitpid(child, &status, 0) == child && !status);
     assert(!shutdown(reader, SHUT_RD));
     assert(!recv(alias, bytes, sizeof(bytes), 0));
     close(alias);
@@ -945,6 +1014,7 @@ static void stream_messages(void) {
     int peer = accept(listener, NULL, NULL);
     assert(peer >= 0);
     close(listener);
+    blocking_bytes(client, peer, 0);
     stream_threshold(client, peer);
     interrupt_receive(client, peer);
     struct iovec pieces[2] = {{"he", 2}, {"llo", 3}};

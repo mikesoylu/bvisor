@@ -936,7 +936,35 @@ static void test_saved_ids(void) {
     CHECK(waitpid(child, &status, 0) == child && status == 0);
 }
 
+// A pidfd becomes readable at exit. The child still has a queryable
+// credential set until its real parent consumes the wait status.
+static void test_peer_caps(void) {
+    struct __user_cap_header_struct h = { .version = _LINUX_CAPABILITY_VERSION_3 };
+    struct __user_cap_data_struct before[2], after[2], empty[2] = {0};
+    CHECK(syscall(SYS_capget, &h, before) == 0);
+    CHECK(before[0].permitted != 0);
+    for (int drop = 0; drop < 2; ++drop) {
+        pid_t peer = fork();
+        CHECK(peer >= 0);
+        if (!peer) {
+            h.pid = 0;
+            if (drop) CHECK(syscall(SYS_capset, &h, empty) == 0);
+            _exit(0);
+        }
+        siginfo_t info = {0};
+        CHECK(waitid(P_PID, peer, &info, WEXITED | WNOWAIT) == 0);
+        CHECK(info.si_pid == peer && info.si_code == CLD_EXITED && !info.si_status);
+        h.pid = peer;
+        CHECK(syscall(SYS_capget, &h, after) == 0);
+        CHECK(!memcmp(after, drop ? empty : before, sizeof(after)));
+        int status;
+        CHECK(waitpid(peer, &status, 0) == peer && !status);
+        CHECK(syscall(SYS_capget, &h, after) == -1 && errno == ESRCH);
+    }
+}
+
 static void test_cap_transitions(void) {
+    test_peer_caps();
     pid_t child = fork();
     CHECK(child >= 0);
     if (!child) {

@@ -1,0 +1,49 @@
+namespace bvisor
+
+// inotify has a scalar read operation. Linux processes each readv
+// component separately and never splits one record across two buffers.
+// Only a single nonempty destination may be served in one operation.
+priv fn inotify_batch(t: AioTransfer, flags: i32) -> bool {
+    !t.write && t.current && t.buffers.len() == 1 && t.size > 0 && t.size <= AIO_TRANSFER &&
+        (flags & (O_PATH | 0x803)) == 0x800
+}
+
+// Requires a pinned anonymous inotify instance and a stopped, solitary
+// initial task which has never shared its files. Inotify descriptions
+// cannot enter on a donated stream or leave in a message grant. The
+// caller cannot clear O_NONBLOCK until we resume it. No retained pins.
+fn stopped_inotify_read(mut v: ApplicationVfs, tasks: Vec<Task>, r: Request, fd: i32,
+    request: FileOperation, mut window: InitMemory) -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    if !r.at_transfer_stop() || (r.nr != 0 && (r.nr != 19 || r.c != 1)) { return .None }
+    if r.nr == 0 && !file_output_range(request.address, request.count) { return .None }
+    let t = synchronous_transfer(r, request, false) ?? { return .None }
+    if !inotify_batch(t, Linux.fcntl(fd, 3, 0)?) || !v.file_actor(r)? { return .None }
+    let pins = SubmissionPins { access: output_access(tasks, r) }
+    defer release_pins(pins)
+    if !sequential_outputs(r, t, mut pins, mut window, tasks[0].notify == r.file_listener()) { return .None }
+    let batch = std.bytes.Bytes.zeroed(t.size)
+    if !r.valid() { fail std.os.Errno { code: 3 } }
+    // Preserve Linux record padding, short-buffer EINVAL and empty
+    // EAGAIN. Any read or copy failure is final once the queue is used.
+    let n = Linux.read(fd, mut batch.slice_mut(0, t.size))?.to_u64()
+    if n > t.size { fail std.os.Errno { code: 5 } }
+    if n > 0 && copy_read(mut pins, r, batch.view_range(0, n), t.buffers)? != n {
+        fail std.os.Errno { code: 14 }
+    }
+    v.descriptors = v.descriptors + 1
+    v.inotify_reads = v.inotify_reads + 1
+    .Some(n)
+}
+
+test "only nonblocking inotify reads into one bounded destination can consume events" {
+    let t = AioTransfer { offset: 0, write: false, current: true }
+    assert !inotify_batch(t, 0x800)
+    add_aio_slice(mut t, 10, 16)?
+    for extra in [0i32, CLOEXEC] { assert inotify_batch(t, extra | 0x800) }
+    for flags in [0i32, 0x801, 0x802, O_PATH | 0x800] { assert !inotify_batch(t, flags) }
+    t.size = AIO_TRANSFER + 1
+    assert !inotify_batch(t, 0x800)
+    t.size = 16
+    add_aio_slice(mut t, 26, 16)?
+    assert !inotify_batch(t, 0x800)
+}

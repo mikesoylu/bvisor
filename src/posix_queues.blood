@@ -60,9 +60,9 @@ priv fn mq_deadline(stamp: [u8]) -> u64 fails { std.os.Errno } {
 
 // Every open description has its own status flags. Only immutable
 // limits and occupancy are properties of the pinned queue generation.
-priv fn mq_description(mut s: QueueStore, device: u64, inode: u64, flags: i32) -> Option<[u64; 8]> {
+priv fn mq_description(mut s: QueueStore, device: u64, inode: u64, flags: i32, serial: u64) -> Option<[u64; 8]> {
     if (flags & O_PATH) != 0 { return .None }
-    let .Some(shape) = s.depth(device, inode) else { return .None }
+    let shape = s.depth(device, inode) ?? { s.observed_shape(device, inode, serial) ?? { return .None } }
     .Some([(flags & 2048).to_u64(), shape.maximum, shape.size, shape.current, 0, 0, 0, 0])
 }
 
@@ -73,7 +73,7 @@ priv fn queue_handle(r: Request, tasks: Vec<Task>) -> i32 needs { Linux } fails 
     if pin >= 0 { r.held_by(pin.to_i64())? } else { output_access(tasks, r).hold(r)? }
 }
 
-fn mq_attributes(mut q: PosixQueues, r: Request, tasks: Vec<Task>) needs { Linux } fails { std.os.Errno } {
+fn mq_attributes(mut q: PosixQueues, r: Request, tasks: Vec<Task>, tables: FileTables) needs { Linux } fails { std.os.Errno } {
     // Linux validates the requested flags before looking up the queue.
     let ptr = 0u64
     if r.b != 0 {
@@ -91,12 +91,20 @@ fn mq_attributes(mut q: PosixQueues, r: Request, tasks: Vec<Task>) needs { Linux
     let old: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
     if !r.valid() { fail std.os.Errno { code: 2 } }
     let pinned: Option<[u64; 8]> = .None
-    if ptr == 0 && !q.contents.pinned.is_empty() {
+    let serial = if q.contents.device != 0 { tables.queue_serial(r, fd) } else { 0u64 }
+    let device = 0u64
+    let inode = 0u64
+    if serial != 0 || (ptr == 0 && !q.contents.pinned.is_empty()) {
         let st = stat_words(fd)?
-        pinned = mq_description(mut q.contents, st[0], st[1], Linux.fcntl(fd, 3, 0)?)
+        device = st[0]
+        inode = st[1]
+        if ptr == 0 { pinned = mq_description(mut q.contents, device, inode, Linux.fcntl(fd, 3, 0)?, serial) }
     }
     if pinned is .Some(attr) { old = attr }
-    else { let _ = Linux.mq_info(245, fd.to_i64(), ptr.to_i64(), mut old)? }
+    else {
+        let _ = Linux.mq_info(245, fd.to_i64(), ptr.to_i64(), mut old)?
+        if serial != 0 { q.contents.remember_queue(device, inode, serial, old) }
+    }
     if r.c == 0 { return }
     let data = std.bytes.Bytes.zeroed(64)
     for i in 0..4 { data.put_u64_le(i * 8, old[i]) }
@@ -236,9 +244,9 @@ priv fn PosixQueues.reclaim(mut q: PosixQueues) needs { Linux } {
 // Only register stops return a result. A listener completes the call
 // itself or retains the request and its pin. A stopped task may defer
 // to that listener only before any message or handoff has committed.
-fn posix_queue_call(mut q: PosixQueues, r: Request, mut tracer: CloneTracer, fixed: Option<u32>, tasks: Vec<Task>)
-    -> Option<QueueReply> needs { Linux } fails { std.os.Errno } {
-    if r.nr == 245 { mq_attributes(mut q, r, tasks)?; r.respond(0, 0); return .None }
+fn posix_queue_call(mut q: PosixQueues, r: Request, mut tracer: CloneTracer, fixed: Option<u32>, tasks: Vec<Task>,
+    tables: FileTables) -> Option<QueueReply> needs { Linux } fails { std.os.Errno } {
+    if r.nr == 245 { mq_attributes(mut q, r, tasks, tables)?; r.respond(0, 0); return .None }
     let stopped = r.at_transfer_stop()
     if stopped && q.contents.device == 0 { return .None }
     let sending = r.nr == 242
@@ -266,8 +274,14 @@ fn posix_queue_call(mut q: PosixQueues, r: Request, mut tracer: CloneTracer, fix
         if (flags & 2048) == 0 && queue_ready(q.contents, op, false) == .Some(false) { return .None }
     }
     let attr: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
-    if mq_description(mut q.contents, op.device, op.inode, flags) is .Some(local) { attr = local }
-    else { let _ = Linux.mq_info(245, fd.to_i64(), 0, mut attr)? }
+    let serial = if q.contents.device != 0 && !q.contents.pinned.contains(op.inode) {
+        tables.queue_serial(r, fd)
+    } else { 0u64 }
+    if mq_description(mut q.contents, op.device, op.inode, flags, serial) is .Some(local) { attr = local }
+    else {
+        let _ = Linux.mq_info(245, fd.to_i64(), 0, mut attr)?
+        if serial != 0 { q.contents.remember_queue(op.device, op.inode, serial, attr) }
+    }
     let size = attr[2]
     if attr[1] == 0 || attr[3] > attr[1] || size == 0 || size > MQ_DATA_MAX { fail std.os.Errno { code: 5 } }
     if (sending && r.c > size) || (!sending && r.c < size) { fail std.os.Errno { code: 90 } }

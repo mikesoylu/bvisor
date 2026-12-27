@@ -1,0 +1,100 @@
+namespace bvisor
+
+@derive(Copy)
+enum ParkedFile { Pipe, Event, Timer }
+
+// Only a tracked file table with one owner may cross this stop. No
+// other task can replace its slot. Verify the pinned object again when
+// entering the listener. Timerfd exposes a clock, no unique object ID.
+priv fn waiting_file(fd: i32, kind: ParkedFile) -> u64 needs { Linux } {
+    if kind is .Pipe {
+        let id = anonymous_pipe_end(fd) ?? 0
+        return if (id & 1) == 0 { id } else { 0 }
+    }
+    let label = anonymous_label(fd) ?? { return 0 }
+    let field = if kind is .Event {
+        if label != "anon_inode:[eventfd]" { return 0 }
+        "eventfd-id:"
+    } else {
+        if label != "anon_inode:[timerfd]" { return 0 }
+        "clockid:"
+    }
+    let info = proc_numeric("/proc/self/fdinfo/$fd")
+    let value = descriptor_info(info, field) ?? { return 0 }
+    let id = number(value) ?? { return 0 }
+    if id <= 0xffffffff { id + 1 } else { 0 }
+}
+
+// An empty read has consumed nothing. The confined worker can retry
+// once on readiness without changing O_NONBLOCK on any alias.
+fn DeferredRead.file_read(mut plan: DeferredRead, k: Kernel, r: Request, fd: i32, t: AioTransfer, kind: ParkedFile)
+    needs { Linux } {
+    if k.docker || k.system_guest || k.vfs.worker < 0 || k.routes.waiting.len() >= 128 ||
+        !k.routes.udp.isolated() || (r.a & 0xffffffff) < 3 || r.file_listener() < 0 ||
+        !k.vfs.tables.sole_stopped_task(r.tid.to_i32()) || !r.at_transfer_stop() ||
+        !((r.nr == 0 && (k.traced_reads & 1) != 0) || (r.nr == 19 && (k.traced_reads & 4) != 0)) ||
+        !t.current || t.write || t.size == 0 || t.size > AIO_TRANSFER { return }
+    let id = waiting_file(fd, kind)
+    if id == 0 || (!(kind is .Pipe) && t.size < 8) { return }
+    plan.cookie = id
+    plan.file_kind = kind
+    plan.worker = k.vfs.worker
+    plan.listener = r.file_listener()
+    plan.size = if kind is .Pipe { t.size } else { 8 }
+    plan.buffers = t.buffers.clone()
+}
+
+fn queue_file_read(mut d: RouteDomain, r: Request, plan: DeferredRead, access: InlineAccess) needs { Linux } {
+    if r.fd != plan.listener || (r.nr != 0 && r.nr != 19) || d.waiting.len() >= 128 {
+        r.respond(0, 11)
+        return
+    }
+    let fd = access.hold(r) ?? { r.respond(0, 9); return }
+    if plan.cookie == 0 || waiting_file(fd, plan.file_kind) != plan.cookie || !r.valid() {
+        close(fd)
+        r.respond(0, 9)
+        return
+    }
+    d.waiting.push(RouteWait { request: r, io: RouteIO { flags: 0 }, batch: RouteBatch {},
+        reader: fd, cookie: plan.cookie, deadline: 0, file_read: true })
+    if plan.file_kind is .Pipe { d.pipe_waits = d.pipe_waits + 1 }
+    else { d.counter_waits = d.counter_waits + 1 }
+}
+
+// A signal can race the worker response even after a successful
+// readiness check. Keep the one result with its original trace stop
+// until syscall exit, before Linux can restart or build a signal frame.
+// An empty retry has consumed nothing and remains on the same description.
+fn wake_file_read(w: RouteWait, mut tracer: CloneTracer, available: bool) -> bool needs { Linux } {
+    let r = w.request
+    if !r.valid() { return true }
+    if !available { return false }
+    let tid = r.tid.to_i32()
+    let .Some(call) = tracer.calls.remove(tid) else { r.respond(0, 5); return true }
+    defer { tracer.calls.insert(tid, call) }
+    let size = call.plan.size
+    if !call.redirected || !w.file_read || call.plan.worker < 0 || call.plan.listener != r.fd ||
+        call.plan.cookie != w.cookie || !call.plan.reply.is_empty() || size == 0 || size > AIO_TRANSFER ||
+        (r.nr != 0 && r.nr != 19) || !r.valid() {
+        r.respond(0, 5)
+        return true
+    }
+    let packet = std.bytes.Bytes.with_capacity(16)
+    packet.push_u32_le(327)
+    packet.push_u32_le(size.to_u32())
+    packet.push_u64_le(0xffffffffffffffff)
+    let reply = try { file_reply(call.plan.worker, w.reader, packet, size + 1, false)? } catch {
+        std.os.Errno { code } => { r.respond(0, code.to_u32()); return true },
+    }
+    if reply.len() == 5 && reply.byte(4) == READ_EMPTY { return false }
+    if reply.len() == 5 && reply.byte(4) == READ_AGAIN { r.respond(0, 11); return true }
+    if reply.len() < 5 || reply.byte(4) != 0 { r.respond(0, 5); return true }
+    if !(call.plan.file_kind is .Pipe) && reply.len() != 13 && reply.len() != 5 {
+        r.respond(0, 5)
+        return true
+    }
+    call.plan.reply = reply
+    call.plan.consumed = true
+    r.respond(0, 0)
+    true
+}

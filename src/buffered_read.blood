@@ -1,0 +1,77 @@
+namespace bvisor
+
+// At exit this is still the same stopped thread. There is no second
+// lookup of the descriptor or the iovec. The copied prefix determines
+// the return value even when the notification itself was interrupted.
+priv fn deliver_buffered_read(mut tracer: CloneTracer, tasks: Vec<Task>, tid: i32, call: PendingTranslation, data: [u8])
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    let nr = std.bytes.load_u64_le(call.original, 120)
+    let offset = if call.plan.worker >= 0 {
+        // File worker replies carry a result word and one tag byte.
+        if (nr != 0 && nr != 19) || call.plan.protocol != 0 || data.len() < 5 ||
+            data[4] != 0 { fail std.os.Errno { code: 5 } }
+        5u64
+    } else {
+        if (nr != 0 && nr != 19 && nr != 45) || (call.plan.protocol != 6 && call.plan.protocol != 17 && !call.plan.local_bytes()) {
+            fail std.os.Errno { code: 5 }
+        }
+        0u64
+    }
+    if data.len() - offset > call.plan.size || !tracer.spaces.alone(tid) {
+        fail std.os.Errno { code: 5 }
+    }
+    if data.len() == offset { return 0 }
+    let pin = Linux.pidfd(434, tid.to_i64(), 128)?.to_i32()
+    defer close(pin)
+    let r = Request { fd: -3 - call.plan.listener, id: (tid.to_u64() << 32) | (pin.to_u64() + 1),
+        tid: tid.to_u32(), nr: nr.to_u32(), a: std.bytes.load_u64_le(call.original, 112),
+        b: std.bytes.load_u64_le(call.original, 104), c: std.bytes.load_u64_le(call.original, 96) }
+    let pins = SubmissionPins { access: output_access(tasks, r) }
+    defer release_pins(pins)
+    let t = AioTransfer { current: true, offset: 0, write: false, size: call.plan.size, buffers: call.plan.buffers.clone() }
+    if !sequential_outputs(r, t, mut pins, mut tracer.window, tasks[0].notify == r.file_listener()) {
+        fail std.os.Errno { code: 14 }
+    }
+    copy_read(mut pins, r, data[offset..data.len()], position_outputs(t.buffers))?
+}
+
+fn finish_buffered_read(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, tid: i32,
+    call: PendingTranslation, committed: Option<DatagramCommit>) needs { Linux } fails { Error, std.os.Errno } {
+    let regs = platform_regs(tid)?
+    ensure(redirect_marker(regs) && std.bytes.load_u64_le(regs, 128) == std.bytes.load_u64_le(call.original, 128),
+        "unexpected buffered read return site")?
+    if call.plan.local_bytes() {
+        let _ = reconcile_datagram(mut regs, committed)
+        if committed is .Some(p) && !p.payload.is_empty() {
+            ensure(p.prefix && p.accepted && p.value > 0 && p.value <= p.payload.len() &&
+                p.payload.len() == call.plan.size && p.listener == call.plan.listener,
+                "inconsistent private stream read")?
+            let delivered = try { deliver_buffered_read(mut tracer, tasks, tid, call, p.payload.view_range(0, p.value))? } catch {
+                std.os.Errno { code } => 0xffffffffffffffff - code.to_u64() + 1,
+            }
+            regs.put_u64_le(80, delivered)
+        }
+    } else if call.plan.consumed {
+        let result = try { deliver_buffered_read(mut tracer, tasks, tid, call, call.plan.reply)? } catch {
+            std.os.Errno { code } => 0xffffffffffffffff - code.to_u64() + 1,
+        }
+        regs.put_u64_le(80, result)
+        if result <= AIO_TRANSFER {
+            if call.plan.protocol != 0 {
+                let nr = std.bytes.load_u64_le(call.original, 120).to_u32()
+                k.routes.bridge.descriptions.read_complete(nr, call.plan.protocol)
+            } else {
+                if call.plan.file_kind is .Pipe { k.vfs.pipe_reads = k.vfs.pipe_reads + 1 }
+                else { k.vfs.counter_reads = k.vfs.counter_reads + 1 }
+                k.vfs.descriptors = k.vfs.descriptors + 1
+            }
+        }
+    } else if call.plan.protocol != 0 {
+        // Preserve SO_RCVTIMEO restart behavior when nothing was read.
+        let _ = reconcile_datagram(mut regs, committed)
+    }
+    for offset in [120u64, 112, 104, 96, 56, 72, 64] {
+        regs.put_u64_le(offset, std.bytes.load_u64_le(call.original, offset))
+    }
+    platform_set(tid, mut regs)?
+}

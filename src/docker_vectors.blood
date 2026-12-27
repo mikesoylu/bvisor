@@ -1,10 +1,11 @@
 namespace bvisor
 
-// Accept ordinary and vectored I/O only. A blocked transfer and
-// signal delivery on a broken stream belong to the issuing thread.
+// Accept ordinary and vectored I/O only. Signal delivery on a
+// broken stream belongs to the issuing thread.
 priv fn bridge_vector_kind(r: Request, protocol: u32, flags: i32) -> bool {
     if r.c == 0 || (flags & O_PATH) != 0 || (protocol != 6 && protocol != 17) { return false }
     if r.nr == 0 { return r.c <= AIO_TRANSFER }
+    if r.nr == 45 { return scalar_stream_receive(r) && (r.d & 256) == 0 }
     if r.nr == 1 { return r.c <= 65535 }
     if r.c > FILE_IOV_MAX { return false }
     r.nr == 19 || r.nr == 20
@@ -57,28 +58,39 @@ priv fn write_bridge_stream(mut d: RouteDomain, fd: i32, r: Request, t: AioTrans
     .Some(code)
 }
 
-// Called with a temporary file-table pin. The caller has checked that
-// a receiver is alone in its address space. Validate all destinations
-// before consuming bytes. Neither a pin nor a user pointer survives.
-fn bridge_vector(mut d: RouteDomain, fd: i32, protocol: u32, r: Request, request: FileOperation,
-    tasks: Vec<Task>, mut window: InitMemory) -> Option<u64> needs { Linux } fails { std.os.Errno } {
+fn BridgeDescriptions.read_complete(mut d: BridgeDescriptions, nr: u32, protocol: u32) {
+    if nr == 0 { d.scalar_reads = d.scalar_reads + 1 }
+    else if nr == 19 { d.vector_reads = d.vector_reads + 1 }
+    else if protocol == 6 { d.tcp_recv = d.tcp_recv + 1 }
+    else { d.udp_recv = d.udp_recv + 1 }
+}
+
+// The caller holds the file and checked the receiver is alone in its
+// address space. Use the same bounded snapshot for an immediate result
+// and a wait. Never read a guest iovec again after the readiness check.
+fn bridge_vector(mut k: Kernel, fd: i32, protocol: u32, r: Request, request: FileOperation,
+    tasks: Vec<Task>, mut window: InitMemory, mut plan: DeferredRead, cookie: u64 = 0)
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
     let flags = Linux.fcntl(fd, 3, 0)?
     if !r.at_transfer_stop() || !bridge_vector_kind(r, protocol, flags) { return .None }
-    // Keep the IP payload ceiling even for a full Linux iovec table.
     let t = synchronous_transfer(r, request, false) ?? { return .None }
     if t.size == 0 { return .None }
-    let blocking = (flags & 0x800) == 0
-    if blocking && !ip_vector_ready(fd, r.nr)? { return .None }
+    let blocking = (flags & 0x800) == 0 && (r.nr != 45 || (r.d & 64) == 0)
+    let ready = !blocking || ip_vector_ready(fd, r.nr)?
     if t.write {
-        if d.datagrams.factory < 0 || t.size > 65535 { return .None }
-        if protocol == 6 { return write_bridge_stream(mut d, fd, r, t, flags)? }
-        return write_bridge_vector(mut d, fd, r, t, flags)?
+        if !ready || k.routes.datagrams.factory < 0 || t.size > 65535 { return .None }
+        if protocol == 6 { return write_bridge_stream(mut k.routes, fd, r, t, flags)? }
+        return write_bridge_vector(mut k.routes, fd, r, t, flags)?
     }
-    let _ = d.bridge.descriptions.endpoint(fd, protocol, d.bridge.factory)?
-    let amount = read_ip_vector(fd, r, t, blocking, tasks, mut window)? ?? { return .None }
-    if r.nr == 0 { d.bridge.descriptions.scalar_reads = d.bridge.descriptions.scalar_reads + 1 }
-    else { d.bridge.descriptions.vector_reads = d.bridge.descriptions.vector_reads + 1 }
-    .Some(amount)
+    if ready {
+        let _ = k.routes.bridge.descriptions.endpoint(fd, protocol, k.routes.bridge.factory)?
+        if read_ip_vector(fd, r, t, blocking, tasks, mut window)? is .Some(amount) {
+            k.routes.bridge.descriptions.read_complete(r.nr, protocol)
+            return .Some(amount)
+        }
+    }
+    if blocking { plan.bridge(k, fd, cookie, protocol, r, t, tasks, mut window) }
+    .None
 }
 
 test "Docker bridge transfers admit bounded TCP and UDP byte operations only" {
@@ -97,6 +109,26 @@ test "Docker bridge transfers admit bounded TCP and UDP byte operations only" {
             assert !bridge_vector_kind(r, 0, 0x800)
             assert !bridge_vector_kind(r, 17, O_PATH | 0x800)
             assert !bridge_vector_kind(r, 6, O_PATH | 0x800)
+        }
+    }
+}
+
+test "bridge scalar reads admit only ordinary bounded unnamed receives" {
+    let r = Request { fd: -3, id: 1, tid: 1, nr: 45, a: 3, b: 0x4000, c: 1 }
+    for protocol in [6u32, 17] {
+        for flags in [0u64, 1, 2, 32, 64, 66, 256, 320, 0x2000, 0x4000, 0x4040, 0x100000040] {
+            r.d = flags
+            let plain = (flags & 0xffffbfbf) == 0
+            for size in [0u64, 1, 65536, 65537, 0x100000001] {
+                r.c = size
+                let allowed = plain && size != 0 && size <= AIO_TRANSFER
+                assert bridge_vector_kind(r, protocol, 0) == allowed
+                assert bridge_vector_kind(r, protocol, 0x800) == allowed
+                assert !bridge_vector_kind(r, protocol, O_PATH)
+                r.e = 0x100000000
+                assert !bridge_vector_kind(r, protocol, 0)
+                r.e = 0
+            }
         }
     }
 }

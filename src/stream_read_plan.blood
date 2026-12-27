@@ -1,0 +1,115 @@
+namespace bvisor
+
+// Keep the checked vector across the inert sendto redirect. A shared
+// iovec table may change at any point, including before the listener
+// sees the request. A completed worker or bridge read carries one bounded
+// result to the matching syscall exit. No open files live here.
+struct DeferredRead {
+    cookie: u64 = 0
+    defer_child: bool = false
+    worker: i32 = -1
+    file_kind: ParkedFile = .Pipe
+    protocol: u32 = 0
+    consumed: bool = false
+    listener: i32 = -1
+    size: u64 = 0
+    reply: std.bytes.Bytes = std.bytes.Bytes.new()
+    buffers: Vec<AioSlice> = []
+}
+
+fn DeferredRead.prepare(mut plan: DeferredRead, fd: i32, cookie: u64, r: Request, request: FileOperation,
+    tasks: Vec<Task>, mut window: InitMemory, tables: FileTables, mask: u8 = 0) -> bool
+    needs { Linux } fails { std.os.Errno } {
+    if cookie == 0 || !r.at_transfer_stop() || r.file_listener() < 0 ||
+        !tables.sole_stopped_task(r.tid.to_i32()) { return false }
+    if !r.high_transfer() && !stream_alias_allowed(mask, r) { return false }
+    if r.nr != 0 && r.nr != 19 && !scalar_stream_wait(r) { return false }
+    if !request.current || (request.op != 0 && request.op != 7) || (Linux.fcntl(fd, 3, 0)? & 0x800) != 0 {
+        return false
+    }
+    let t = synchronous_transfer(r, request, false) ?? { return false }
+    if t.size == 0 { return false }
+    let pins = SubmissionPins { access: output_access(tasks, r) }
+    defer release_pins(pins)
+    if !sequential_outputs(r, t, mut pins, mut window, tasks[0].notify == r.file_listener()) { return false }
+    plan.listener = r.file_listener()
+    plan.size = t.size
+    plan.buffers = t.buffers
+    plan.cookie = cookie
+    true
+}
+
+fn stream_alias_allowed(mask: u8, r: Request) -> bool {
+    if virtual_slot((r.a & 0xffffffff).to_u32()) { return false }
+    ((mask & 1) != 0 && r.nr == 0) || ((mask & 4) != 0 && r.nr == 19)
+}
+
+// Recheck the current description against the one identified in the
+// register stop. No numeric slot lookup is needed after the wait
+// begins. A failed match cannot turn into a native sendto or read.
+fn parked_read(mut d: RouteDomain, tracer: CloneTracer, r: Request, tasks: Vec<Task>)
+    -> bool needs { Linux, std.sys.Clock } {
+    let .Some(call) = tracer.calls.get_view(r.tid.to_i32()) else { return false }
+    let cookie = call.plan.cookie
+    if cookie == 0 { return false }
+    if !call.redirected || !d.udp.replies.tracked(r) { r.respond(0, 11); return true }
+    if call.plan.protocol != 0 {
+        try { queue_bridge_read(mut d, r, call.plan, output_access(tasks, r))? } catch {
+            std.os.Errno { code } => r.respond(0, code.to_u32()),
+        }
+        return true
+    }
+    if !d.udp.isolated() || call.plan.listener != r.fd { r.respond(0, 11); return true }
+    if call.plan.worker >= 0 {
+        queue_file_read(mut d, r, call.plan, output_access(tasks, r))
+        return true
+    }
+    let .Some(i) = d.udp.tcp.by_cookie.lookup(cookie) else { r.respond(0, 9); return true }
+    if i >= d.udp.tcp.sockets.len() || d.udp.tcp.sockets[i].ip.cookie != cookie ||
+        !d.udp.tcp.sockets[i].ip.connected { r.respond(0, 9); return true }
+    let access = output_access(tasks, r)
+    let fd = access.hold(r) ?? { r.respond(0, 9); return true }
+    let retained = false
+    defer { if !retained { close(fd) } }
+    if (route_cookie(fd) ?? 0) != cookie { r.respond(0, 9); return true }
+    let ep = d.udp.tcp.reader(i, fd)
+    try {
+        retained = queue_endpoint_read(mut d, ep, fd, r, 0, access, call.plan)?
+    } catch {
+        std.os.Errno { code } => r.respond(0, code.to_u32()),
+    }
+    if retained {
+        if r.nr == 19 { d.udp.tcp.readv_waits = d.udp.tcp.readv_waits + 1 }
+        else if r.nr == 0 { d.udp.tcp.read_waits = d.udp.tcp.read_waits + 1 }
+        else if (r.d & 256) != 0 { d.udp.tcp.waitall_waits = d.udp.tcp.waitall_waits + 1 }
+        else { d.udp.tcp.scalar_waits = d.udp.tcp.scalar_waits + 1 }
+    }
+    true
+}
+
+// read and readv have no message flags or address. Ignore all unused
+// registers and never interpret the iovec table as an msghdr.
+fn DeferredRead.input(plan: DeferredRead, r: Request) -> RouteIO fails { std.os.Errno } {
+    if plan.cookie == 0 { fail std.os.Errno { code: 5 } }
+    if r.nr == 0 && r.c > 0 && r.c <= AIO_TRANSFER { return RouteIO { flags: 0 } }
+    if r.nr == 19 && r.c <= FILE_IOV_MAX && !plan.buffers.is_empty() && plan.buffers.len() <= r.c {
+        return RouteIO { flags: 0, buffers: plan.buffers.clone() }
+    }
+    fail std.os.Errno { code: 5 }
+}
+
+test "parked byte reads ignore message registers and require a captured vector" {
+    let r = Request { fd: 4, id: 2, tid: 3, nr: 0, a: 512, b: 123, c: 2, d: 0xffff, e: 123, flags6: 5 }
+    let plan = DeferredRead {}
+    assert (try plan.input(r)).is_err()
+    plan.cookie = 7
+    let empty = plan.input(r)?
+    assert empty.name == 0 && empty.flags == 0 && empty.control_size == 0
+    r.nr = 19
+    assert (try plan.input(r)).is_err()
+    plan.buffers = [AioSlice { address: 55, size: 4 }, AioSlice { address: 23, size: 6 }]
+    let io = plan.input(r)?
+    assert io.name == 0 && io.flags == 0 && io.buffers.len() == 2 && io.buffers[1].address == 23
+    r.c = 1
+    assert (try plan.input(r)).is_err()
+}
