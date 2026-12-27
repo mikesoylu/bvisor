@@ -27553,6 +27553,20 @@ print(os.getpid())
             self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
                              "Unix vector checks passed\n")
 
+    def test_unix_datagram_waits(self):
+        script = Path(__file__).with_name("unix_datagram_wait.py").read_text()
+        cfg = self.configure("python3", "-ISB", "-c", script)
+        # Force the copied-message route even on a traced platform.
+        cfg["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=["sendto"], action="SCMP_ACT_ERRNO", errnoRet=13)])
+        self.save(cfg)
+        for flags in ([], ["--fuse=compat"]):
+            log = self.dir / f"pairs{len(flags)}.jsonl"
+            self.assertEqual(self.call("--panic-log", log, "--ref-leak-mode=log-traces", *flags,
+                                       "run", "-b", self.bundle, f"pairs{len(flags)}"), "Unix datagram waits passed\n")
+            report, = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual((report["event"], report["skipped"], report["suspected"]), ("ref-check", 0, 0))
+
     def test_unix_descriptor_waits(self):
         program = Path(__file__).with_name("unix_rights.py").read_text()
         for flags in ([], ["--fuse=compat"]):

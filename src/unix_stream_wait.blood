@@ -1,7 +1,5 @@
 namespace bvisor
 
-// Only connected stream and sequenced-packet writes can wait. A
-// datagram alias can reconnect while the first call is asleep.
 priv fn captured_unix(packet: [u8]) -> bool {
     if packet.len() < 5 || packet.len() > UNIX_SNAPSHOT + 5 { return false }
     if packet.len() <= MESSAGE_PAYLOAD + 5 { return packet[0] == 77 }
@@ -40,6 +38,16 @@ priv fn unix_write_room(d: RouteDomain, size: u64) -> bool {
     bytes <= STREAM_WRITERS * (MESSAGE_PAYLOAD + 5 - reserved)
 }
 
+// A pin holds the sender, not its datagram peer. Admit only unnamed
+// private pairs while all connect calls are still under our control.
+priv fn unnamed_datagram_pair(fd: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    if !private_socket_namespace(fd)? { return false }
+    let address = std.bytes.Bytes.zeroed(2)
+    let length: [u32; 1] = [2]
+    let _ = Linux.remote_addr(52, fd.to_i64(), mut address.slice_mut(0, 2), mut length)?
+    length[0] == 2 && std.bytes.load_u16_le(address, 0) == 1
+}
+
 fn park_unix_write(mut d: RouteDomain, r: Request, fd: i32, cookie: u64, move packet: std.bytes.Bytes,
     mut grants: Vec<i32>)
     needs { Linux, std.sys.Clock } fails { std.os.Errno } {
@@ -49,8 +57,11 @@ fn park_unix_write(mut d: RouteDomain, r: Request, fd: i32, cookie: u64, move pa
     let kind = socket_scalar(fd, 3)?
     if d.waiting.len() >= STREAM_WRITERS || !unix_write_room(d, packet.len()) ||
         (Linux.fcntl(fd, 3, 0)? & 0x800) != 0 ||
-        (kind != 1 && kind != 5) || (kind == 1 && packet.len() == 5) ||
+        (kind != 1 && kind != 2 && kind != 5) || (kind == 1 && packet.len() == 5) ||
         socket_scalar(fd, 39)? != 1 || socket_scalar(fd, 38)? != 0 {
+        fail std.os.Errno { code: 11 }
+    }
+    if kind == 2 && (!d.pair_waits || r.nr != 46 || !grants.is_empty() || !unnamed_datagram_pair(fd)?) {
         fail std.os.Errno { code: 11 }
     }
     if !grants.is_empty() {
@@ -90,7 +101,7 @@ priv fn retry_unix_write(mut actor: DockerAddresses, mut tracer: CloneTracer, ta
     // A transport failure may occur after the actor has sent the bytes.
     if n == 0xfffffff5 { return .None }
     if n >= 0xfffff001 { fail std.os.Errno { code: (0x100000000 - n).to_i32() } }
-    if n > packet.len() - 5 || (w.unix_kind == 5 && n != packet.len() - 5) { fail std.os.Errno { code: 5 } }
+    if n > packet.len() - 5 || (w.unix_kind != 1 && n != packet.len() - 5) { fail std.os.Errno { code: 5 } }
     if r.nr == 46 { return .Some(n) }
     // A batch that waited on its first entry reports that entry only.
     // No header is read again. Later entries remain untouched.
@@ -221,4 +232,21 @@ test "outstanding Unix transfers share one grant budget" {
     }
     let _ = d.waiting.pop()?
     assert grant_room(d, 1)
+}
+
+test "private datagram pair waits see every connect before continuation" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 42)
+    for backend in [TrapPlatform.Notify, .Ptrace, .Systrap, .SystrapSlow] {
+        for compat in [false, true] {
+            let filter = workload_filter(FilterConfig { backend, isolated: true, virtual_udp: true,
+                virtual_tcp: true, guest_fuse: true, udp_compat: compat, fuse_compat: compat,
+                file_worker: true, high_socket_mask: 255, native_sockets: true })
+            for fd in [0u32, 3, FUSE_FIRST, FUSE_END - 1, FUSE_END, 0xffffffff] {
+                data.put_u32_le(16, fd)
+                assert evaluate(filter, data)? == NOTIFY
+            }
+        }
+    }
 }

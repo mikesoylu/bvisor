@@ -25,6 +25,45 @@ def syscall(nr, *args, error=None):
     return result
 
 
+def owner_queries():
+    import mmap
+    import socket
+    from fcntl import F_DUPFD_CLOEXEC, fcntl
+
+    reader, writer = os.pipe()
+    memory = os.memfd_create("unset-owner")
+    path = os.open("/", os.O_PATH)
+    duplicate = fcntl(reader, F_DUPFD_CLOEXEC, 520 if resource.getrlimit(resource.RLIMIT_NOFILE)[0] > 520 else 32)
+    try:
+        for command in (9, 11, 16, 17, 1025):
+            for invalid in (path, -1):
+                syscall(72, invalid, command, 1, error=errno.EBADF)
+        with socket.socket() as tcp, socket.socket(socket.AF_UNIX) as local:
+            for fd in (reader, writer, duplicate, memory, tcp.fileno(), local.fileno()):
+                assert syscall(72, fd, 9, 1) == 0
+                assert syscall(72, fd, 11, 1) == 0
+                assert syscall(72, fd, 1025, 1) == 2
+                for command in (16, 17):
+                    owner = (c.c_int * 3)(-1, -1, 99)
+                    assert syscall(72, fd, c.c_ulong(2**32 | command), owner) == 0
+                    assert list(owner) == [0, 0, 99], (fd, command, list(owner))
+                    syscall(72, fd, command, 1, error=errno.EFAULT)
+        # Linux writes each UID even if the other field is inaccessible.
+        page = mmap.PAGESIZE
+        with mmap.mmap(-1, page * 2, flags=mmap.MAP_PRIVATE) as output:
+            base = c.addressof(c.c_char.from_buffer(output))
+            for denied in (0, page):
+                output[page-4:page+4] = b"x" * 8
+                addr = c.c_void_p(base + denied)
+                assert lib.mprotect(addr, page, mmap.PROT_READ) == 0
+                syscall(72, memory, 17, c.c_void_p(base + page - 4), error=errno.EFAULT)
+                assert lib.mprotect(addr, page, mmap.PROT_READ | mmap.PROT_WRITE) == 0
+                assert output[page-4:page+4] == (b"xxxx" + bytes(4) if denied == 0 else bytes(4) + b"xxxx")
+    finally:
+        for fd in (reader, writer, duplicate, memory, path):
+            os.close(fd)
+
+
 def nodes():
     with tempfile.TemporaryDirectory(dir="/tmp") as folder:
         d = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
@@ -338,6 +377,7 @@ sync_ranges()
 pipes()
 if guest or sys.argv[1:] == ["linux"]:
     description_queries()
+    owner_queries()
 if guest:
     import concurrent.futures
     mount_context_errors()

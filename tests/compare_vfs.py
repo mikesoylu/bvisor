@@ -40,6 +40,16 @@ def exercise():
     fd = os.open("first", os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o666, dir_fd=work)
     record("open mode", stat.S_IMODE, os.fstat(fd).st_mode)
     record("renamed directory anchor", lambda: os.stat("first", dir_fd=anchor).st_ino == os.fstat(fd).st_ino)
+    def owner_query(target, op):
+        if op in (16, 17):
+            return fcntl.fcntl(target, op, b"x" * 8).hex()
+        return fcntl.fcntl(target, op)
+
+    def owners(label, target):
+        for op in (9, 11, 16, 17, 1025):
+            record(f"{label} owner query {op}", owner_query, target, op)
+
+    owners("path", anchor)
     record("path-only seek", os.lseek, anchor, 0, os.SEEK_SET)
     record("path-only read", lambda: os.read(anchor, 1).hex())
     record("path-only flags", lambda: fcntl.fcntl(anchor, fcntl.F_GETFL) & (os.O_PATH | os.O_DIRECTORY))
@@ -55,6 +65,7 @@ def exercise():
     record("writev", os.writev, fd, [b"abcd", b"efgh"])
     alias = os.dup(fd)
     other = os.open("first", os.O_RDONLY)
+    owners("file alias", alias)
     record("dup cloexec", os.get_inheritable, alias)
     os.set_inheritable(alias, True)
     record("separate slot flags", lambda: [os.get_inheritable(x) for x in (fd, alias)])
@@ -135,6 +146,7 @@ def exercise():
 
     reader, writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
     clone = os.dup(reader)
+    owners("pipe", clone)
     record("pipe flags", lambda: [os.get_inheritable(reader), os.get_blocking(writer)])
     record("pipe empty", lambda: os.read(clone, 8).hex())
     record("pipe writev", os.writev, writer, [b"pipe", b"bytes"])
