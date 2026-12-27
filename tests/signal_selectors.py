@@ -47,10 +47,56 @@ fd = replace(-1, first, flags=both)
 alias = os.dup(fd)
 os.set_inheritable(alias, True)
 assert not os.get_inheritable(fd)
+stage = sys.argv[2] if len(sys.argv) > 2 else "single"
+if stage in ("live", "reaped"):
+    rd, wr = os.pipe()
+    child = os.fork()
+    if not child:
+        os.close(wr)
+        os._exit(0 if os.read(rd, 1) == b"!" else 1)
+    os.close(rd)
+
+    def finish():
+        os.write(wr, b"!")
+        os.close(wr)
+        assert os.waitpid(child, 0) == (child, 0)
+
+    if stage == "reaped":
+        finish()
+elif stage in ("joined", "watched"):
+    import threading
+    watch = select.epoll() if stage == "watched" else None
+
+    def worker():
+        if watch is not None:
+            watch.register(fd, select.EPOLLIN | select.EPOLLET)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    # A join can wake on clear_child_tid before the ptrace exit event.
+    # Observe actual task removal before measuring the solitary path.
+    import time
+    deadline = time.monotonic() + 2
+    while lib.syscall(200, thread.native_id, 0) == 0:
+        assert time.monotonic() < deadline
+        time.sleep(.001)
+    assert c.get_errno() == errno.ESRCH
+    if watch is not None:
+        os.kill(os.getpid(), two)
+        assert not watch.poll(0)
+        replace(alias, second)
+        assert watch.poll(0) == [(fd, select.EPOLLIN)]
+        receive(fd, two)
+        replace(fd, first)
+        watch.close()
+
 for _ in range(int(sys.argv[1])):
     replace(alias, second, flags=os.O_CLOEXEC)
     replace(fd, first, False, -1)
     replace(alias, extra, flags=both)
+if stage == "live":
+    finish()
 assert os.get_inheritable(alias) and not os.get_inheritable(fd)
 assert not os.get_blocking(alias) and not os.get_blocking(fd)
 other = os.eventfd(0)

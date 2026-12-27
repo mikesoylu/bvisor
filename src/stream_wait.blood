@@ -28,6 +28,11 @@ struct StreamWait {
     deferred: u64 = 0
     edge: i32 = -1
     check: u64 = 0
+    // One bit per private queue alias. Its registration proves
+    // description identity only. Blood drives readiness from depth.
+    private_queues: u64 = 0
+    readiness: u64 = 0
+    watch_edge: bool = false
 }
 
 priv fn stream_deadline(r: Request, now: u64) -> u64 needs { Linux } fails { std.os.Errno } {
@@ -237,7 +242,14 @@ priv fn StreamWait.arm(mut w: StreamWait, d: UdpDomain, files: SyncDomain, queue
         let fd = w.pin(item, task, d, files, queues, mut search)?.0
         pins.push(fd)
         let events = if (item.events & 0x104) != 0 { 0x2147u32 } else { 0x2043u32 }
-        record.put_u32_le(0, POLL_EDGE | events)
+        if (w.private_queues & (1u64 << i)) != 0 {
+            // Keep a weak identity for KCMP_EPOLL_TFD. Never request
+            // a read or write wakeup while the private depth is live.
+            record.put_u32_le(0, POLL_EDGE)
+        } else {
+            w.watch_edge = true
+            record.put_u32_le(0, POLL_EDGE | events)
+        }
         let _ = Linux.epoll_update(w.edge, 1, fd, record)?
         w.interests[i].registration = fd
     }
@@ -252,10 +264,40 @@ priv fn StreamWait.arm(mut w: StreamWait, d: UdpDomain, files: SyncDomain, queue
         let fd = w.pin(item, task, d, files, queues, mut search)?.0
         defer close(fd)
         let output = if item.wake != 0 { (item.wake & 1) != 0 } else { writable.contains(item.cookie) }
+        w.watch_edge = true
         let events = if output { 0x2147u32 } else { 0x2043u32 }
         record.put_u32_le(0, POLL_EDGE | events)
         let _ = Linux.epoll_update(w.edge, 1, fd, record)?
     }
+}
+
+// Tracking ended during this wait. The identity check in pin() has
+// just matched the old weak registration. Use a separate number above
+// every identity slot so a new edge cannot change which file KCMP
+// selects. All aliases can share the same bidirectional edge. The
+// second sample after registration closes the check-to-sleep race.
+priv fn StreamWait.watch_queue(mut w: StreamWait, fd: i32, index: u64)
+    needs { Linux } fails { std.os.Errno } {
+    let lowest = 3i32
+    for item in w.interests {
+        if item.registration >= lowest { lowest = item.registration + 1 }
+    }
+    let alias = Linux.fcntl(fd, 1030, lowest)?
+    defer close(alias)
+    let record = std.bytes.Bytes.zeroed(12)
+    record.put_u32_le(0, POLL_EDGE | 0x145)
+    try { let _ = Linux.epoll_update(w.edge, 1, alias, record)? } catch {
+        // A duplicate can reuse the fallback number. Make sure the
+        // existing registration covers both directions before sleep.
+        std.os.Errno { code: 17 } => { let _ = Linux.epoll_update(w.edge, 3, alias, record)? },
+        _ => ?,
+    }
+    w.watch_edge = true
+    w.private_queues = w.private_queues & ~(1u64 << index)
+}
+
+priv fn StreamWait.queue_changed(w: StreamWait, readiness: u64) -> bool {
+    w.private_queues != 0 && w.readiness != readiness
 }
 
 // Unix streams reflect a peer's read shutdown on the local writer.
@@ -317,7 +359,9 @@ priv fn constant_alias(r: Request, pin: i32, item: StreamInterest) -> bool needs
 priv fn StreamWait.sample(mut w: StreamWait, d: UdpDomain, files: SyncDomain, queues: PosixQueues, tables: FileTables, access: InlineAccess)
     -> (bool, u64) needs { Linux } fails { Error, std.os.Errno } {
     if w.edge >= 0 {
-        for _ in 0..w.interests.len() { if read_edge(w.edge)? == 0 { break } }
+        if w.watch_edge {
+            for _ in 0..w.interests.len() { if read_edge(w.edge)? == 0 { break } }
+        }
         if !w.registrations.is_empty() && w.registrations != w.epoll_info()? { fail std.os.Errno { code: 4 } }
     }
     let search = EpollSearch {}
@@ -355,9 +399,18 @@ priv fn StreamWait.sample(mut w: StreamWait, d: UdpDomain, files: SyncDomain, qu
         let (fd, cookie, wake, hint) = w.pin(item, task, d, files, queues, mut search)?
         if compare && wake == WAIT_STATIC { constant = fd }
         defer { if fd != constant { close(fd) } }
+        scan.private_queue = false
         let (mask, guarded) = if wake == 0 { ip_interest(d, cookie, fd, item.events, mut scan.live)? }
             else { (source_readiness(mut scan, w.request, fd, wake, item.events, queues)?, false) }
-        if guarded { active = true }
+        if guarded || scan.private_queue { active = true }
+        if wake == WAIT_QUEUE {
+            let bit = 1u64 << j
+            if w.edge < 0 && scan.private_queue { w.private_queues = w.private_queues | bit }
+            if w.edge >= 0 && (w.private_queues & bit) != 0 && !scan.private_queue {
+                w.watch_queue(fd, j)?
+                mask = source_readiness(mut scan, w.request, fd, wake, item.events, queues)?
+            }
+        }
         if mask != 0 { count = count + 1 }
         w.interests[j].hint = hint
         w.interests[j].cookie = cookie
@@ -365,7 +418,8 @@ priv fn StreamWait.sample(mut w: StreamWait, d: UdpDomain, files: SyncDomain, qu
         w.interests[j].mask = mask
     }
     if search.probes != 0 && w.registrations != w.epoll_info()? { fail std.os.Errno { code: 4 } }
-    (active || scan.private_queue, count)
+    w.readiness = queues.contents.readiness
+    (active, count)
 }
 
 fn StreamWait.remaining(w: StreamWait, now: u64, ptr: u64, mut pins: SubmissionPins) needs { Linux } {
@@ -611,12 +665,15 @@ fn stream_probe(mut d: UdpDomain, r: Request, closer: i32, solo: bool,
     if !(threshold_wait(mut d, r, closer, solo, files, queues, tables, access) ?? false) { r.direct() }
 }
 
-fn LoopStreams.watch_readers(t: LoopStreams, mut fds: Vec<u64>, timeout: i32) -> i32 needs { std.sys.Clock } {
+fn LoopStreams.watch_readers(t: LoopStreams, mut fds: Vec<u64>, timeout: i32, readiness: u64) -> i32 needs { std.sys.Clock } {
     if t.readers.is_empty() { return timeout }
     let limit = if t.resample { 0 } else { timeout }
     let now = std.sys.Clock.now()
     for w in t.readers {
-        fds.push(watch(w.edge))
+        // Preserve poll array indices while leaving a pure private
+        // queue wait off the kernel's active descriptor list.
+        fds.push(if w.watch_edge { watch(w.edge) } else { 0xffffffffu64 })
+        if w.queue_changed(readiness) { limit = 0 }
         limit = deadline_ms(std.num.min(w.deadline, w.check), now, limit)
     }
     limit
@@ -629,7 +686,8 @@ fn UdpDomain.service_readers(mut d: UdpDomain, fds: Vec<u64>, start: u64,
     let j = d.tcp.readers.len()
     while j > 0 {
         j = j - 1
-        if !d.tcp.resample && !ready(fds[start+j]) && now < d.tcp.readers[j].check && now < d.tcp.readers[j].deadline { continue }
+        if !d.tcp.resample && !ready(fds[start+j]) && now < d.tcp.readers[j].check &&
+            now < d.tcp.readers[j].deadline && !d.tcp.readers[j].queue_changed(queues.contents.readiness) { continue }
         let w = d.tcp.readers.swap_remove(j) ?? { continue }
         if w.request.valid() {
             // Resolve the leader again after a sleep. The queued

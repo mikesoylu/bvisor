@@ -36,7 +36,9 @@ for kind in (socket.SOCK_STREAM, socket.SOCK_SEQPACKET, socket.SOCK_DGRAM):
             rc = lib.syscall(55, alias.fileno(), 1, c.c_ulong(0x10000003b), data, c.byref(size))
             assert rc == -1 and c.get_errno() == errno.EACCES
 
-for family, kind in ((socket.AF_UNIX, socket.SOCK_STREAM), (socket.AF_INET, socket.SOCK_DGRAM),
+for family, kind in ((socket.AF_UNIX, socket.SOCK_STREAM), (socket.AF_UNIX, socket.SOCK_SEQPACKET),
+                     (socket.AF_UNIX, socket.SOCK_DGRAM), (socket.AF_INET, socket.SOCK_STREAM),
+                     (socket.AF_INET, socket.SOCK_DGRAM),
                      (socket.AF_NETLINK, socket.SOCK_RAW)):
     with socket.socket(family, kind) as endpoint:
         size = c.c_int(4)
@@ -44,6 +46,25 @@ for family, kind in ((socket.AF_UNIX, socket.SOCK_STREAM), (socket.AF_INET, sock
         rc = lib.getsockopt(endpoint.fileno(), 1, 59, c.byref(value), c.byref(size))
         assert rc == -1 and c.get_errno() == errno.ENODATA, (family, rc, c.get_errno())
         assert size.value == 4 and value.value == 1234
+        with endpoint.dup() as alias:
+            size.value = -1
+            assert lib.getsockopt(alias.fileno(), 1, 59, c.byref(value), c.byref(size)) == -1
+            assert c.get_errno() == errno.EINVAL and size.value == -1 and value.value == 1234
+            assert lib.getsockopt(alias.fileno(), 1, 59, c.byref(value), None) == -1
+            assert c.get_errno() == errno.EFAULT and value.value == 1234
+            size.value = 0
+            assert lib.getsockopt(alias.fileno(), 1, 59, None, c.byref(size)) == -1
+            assert c.get_errno() == errno.ENODATA and size.value == 0
+
+# A bad slot or non-socket fails before the length is read.
+r, w = os.pipe()
+try:
+    for fd, code in ((-1, errno.EBADF), (r, errno.ENOTSOCK)):
+        assert lib.getsockopt(fd, 1, 59, None, None) == -1
+        assert c.get_errno() == code, (fd, c.get_errno(), code)
+finally:
+    os.close(r)
+    os.close(w)
 
 # Both stream types keep their connection identity when the process
 # has been reaped. Query one option while live and the other afterwards.

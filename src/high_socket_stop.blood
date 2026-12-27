@@ -4,7 +4,7 @@ namespace bvisor
 // uses an inert descriptor and always needs a supervisor response.
 // Never hand a mutable sendmsg to the caller.
 @derive(Copy)
-enum HighTransfer { Complete(u64), Caller, Listener }
+enum HighTransfer { Complete(u64), Caller, Listener, Stream }
 
 priv fn high_bytes(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, r: Request, fd: i32,
     protocol: u32) -> HighTransfer needs { Linux } fails { std.os.Errno } {
@@ -27,7 +27,8 @@ priv fn high_bytes(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, r: 
 // Never close and reacquire the numeric slot after socket classification.
 priv fn high_file(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, r: Request, holder: FileBorrow)
     -> HighTransfer needs { Linux } fails { std.os.Errno } {
-    let n = private_transfer(mut k, r, tasks, tracer.spaces, mut tracer.window, .Some(holder))? ?? { return .Caller }
+    let sole = sole_counter_writer(tracer, k, tasks, r)
+    let n = private_transfer(mut k, r, tasks, tracer.spaces, mut tracer.window, .Some(holder), sole)? ?? { return .Caller }
     k.vfs.high_transfers = k.vfs.high_transfers + 1
     .Complete(n)
 }
@@ -95,6 +96,7 @@ priv fn high_transfer(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, 
                 if k.routes.udp.tcp.read_vector(fd, r, request, tasks, mut tracer.window, sole)? is .Some(n) {
                     return .Complete(n)
                 }
+                if park_stream_wait(fd, r, request, tasks, mut tracer.window)? { return .Stream }
             }
             return .Caller
         }
@@ -107,7 +109,7 @@ priv fn high_transfer(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, 
                 return .Complete(n)
             }
         }
-        return .Listener
+        return stream_listener(fd, r, k.routes.udp.tcp.thresholds)
     }
     if r.nr == 46 {
         if stopped_ip_message(mut k, r, fd, protocol)? is .Some(n) { return .Complete(n) }
@@ -140,6 +142,7 @@ priv fn high_transfer(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, 
                 else { k.routes.bridge.descriptions.udp_receives = k.routes.bridge.descriptions.udp_receives + 1 }
                 return .Complete(n)
             }
+            if tcp { return stream_listener(fd, r, true) }
         }
         return .Listener
     }
@@ -151,6 +154,9 @@ priv fn high_transfer(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, 
                 k.routes.bridge.descriptions.named_receives = k.routes.bridge.descriptions.named_receives + 1
                 return .Complete(n)
             }
+        }
+        if tcp && k.docker && k.routes.udp.external && k.routes.bridge.factory >= 0 {
+            return stream_listener(fd, r, true)
         }
         return .Listener
     }
@@ -164,7 +170,7 @@ priv fn high_transfer(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, 
 // This stop is consumed exactly once by completion or redirection.
 fn high_socket_stop(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, tid: i32, info: [u64])
     needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
-    ensure(tid > 0 && info.len() == 11 && stopped_socket_call(info[3], info[4], info[6], info[7], info[8], k.docker), "invalid high descriptor stop")?
+    ensure(tid > 0 && info.len() == 11 && stopped_socket_call(info[3], info[4], info[6], info[7], info[8]), "invalid high descriptor stop")?
     let pin = (Linux.pidfd(434, tid.to_i64(), 128) ?? -1).to_i32()
     defer { if pin >= 0 { close(pin) } }
     let frame = platform_regs(tid)?
@@ -186,10 +192,11 @@ fn high_socket_stop(mut tracer: CloneTracer, mut k: Kernel, tasks: Vec<Task>, ti
     let action = try { high_transfer(mut tracer, mut k, tasks, r, info[9])? } catch {
         std.os.Errno { code } => HighTransfer.Complete(0xffffffffffffffff - code.to_u64() + 1),
     }
-    if action is .Listener {
+    if action is .Listener || action is .Stream {
         let regs = frame.clone()
         redirect_to_listener(mut regs)
-        tracer.calls.insert(tid, PendingTranslation { original: frame, tid_output: 0, redirected: true })
+        let receive_mask = if action is .Stream { stream_child_mask(mut tracer, tid) } else { Option<u64>.None }
+        tracer.calls.insert(tid, PendingTranslation { original: frame, tid_output: 0, redirected: true, receive_mask })
         platform_set(tid, mut regs)?
         let _ = Linux.trace(101, 24, tid.to_i64(), 0, 0)?
         return

@@ -12,21 +12,21 @@ fn high_socket_call(nr: u64, slot: u64) -> bool {
     }
 }
 
-// Traced WAITALL and batch receives retain consumed prefixes in
-// every slot. Docker also traces named receives and single messages.
+// Traced message and named receives retain interrupted results in
+// every slot. An ordinary recv() needs this only with MSG_WAITALL.
 // A parked call must retain its original full-width arguments.
-fn stopped_socket_call(nr: u64, slot: u64, count: u64, flags: u64, name: u64, docker: bool) -> bool {
-    (docker && nr == 47) || (nr == 299 && (count & 0xffffffff) != 0) ||
-        (nr == 47 && (count & 256) != 0) || (nr == 45 && (name != 0 || (flags & 256) != 0)) || high_socket_call(nr, slot)
+fn stopped_socket_call(nr: u64, slot: u64, count: u64, flags: u64, name: u64) -> bool {
+    nr == 47 || (nr == 299 && (count & 0xffffffff) != 0) ||
+        (nr == 45 && (name != 0 || (flags & 256) != 0)) || high_socket_call(nr, slot)
 }
 
-fn redirected_socket_call(nr: u64, original: [u8], docker: bool) -> bool {
+fn redirected_socket_call(nr: u64, original: [u8]) -> bool {
     original.len() == REG_SIZE && stopped_socket_call(nr, std.bytes.load_u64_le(original, 112),
-        std.bytes.load_u64_le(original, 96), std.bytes.load_u64_le(original, 56), std.bytes.load_u64_le(original, 72), docker)
+        std.bytes.load_u64_le(original, 96), std.bytes.load_u64_le(original, 56), std.bytes.load_u64_le(original, 72))
 }
 
 fn Request.high_transfer(r: Request) -> bool {
-    r.at_transfer_stop() && (r.id & 0xffffffff) != 0 && stopped_socket_call(r.nr.to_u64(), r.a, r.c, r.d, r.e, true)
+    r.at_transfer_stop() && (r.id & 0xffffffff) != 0 && stopped_socket_call(r.nr.to_u64(), r.a, r.c, r.d, r.e)
 }
 
 fn high_socket_profile(profile: Option<Profile>) -> u8 {
@@ -50,18 +50,7 @@ fn FilterConfig.high_socket_slots(config: FilterConfig) -> bool {
 // before the ordinary file, queue, socket and FUSE rules run.
 fn high_socket_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
     if !config.high_socket_slots() { return }
-    // MSG_WAITALL is the fourth argument of recvfrom and the
-    // third of recvmsg. Keep ordinary recv() off the trace path.
-    for nr in [45u32, 47] {
-        if (config.high_socket_mask & (if nr == 45 { 16u8 } else { 64u8 })) == 0 || (nr == 47 && config.docker) { continue }
-        let wait = std.bytes.Bytes.new()
-        insn(mut wait, 0x20, 0, 0, if nr == 45 { 40 } else { 32 })
-        insn(mut wait, 0x45, 0, 1, 256)
-        ret(mut wait, TRACE_SCALAR | nr)
-        insn(mut wait, 0x20, 0, 0, 0)
-        guarded(mut b, nr, wait)
-    }
-    if config.docker && (config.high_socket_mask & 64) != 0 {
+    if (config.high_socket_mask & 64) != 0 {
         rule(mut b, 47, TRACE_SCALAR | 47)
     }
     if (config.high_socket_mask & 128) != 0 {
@@ -74,10 +63,13 @@ fn high_socket_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
         insn(mut batch, 0x20, 0, 0, 0)
         guarded(mut b, 299, batch)
     }
-    if config.docker && (config.high_socket_mask & 16) != 0 {
+    if (config.high_socket_mask & 16) != 0 {
         // Ordinary recv() keeps its fast path. Every non-null
         // address can be serviced while the task is still stopped.
         let name = std.bytes.Bytes.new()
+        insn(mut name, 0x20, 0, 0, 40)
+        insn(mut name, 0x45, 0, 1, 256)
+        ret(mut name, TRACE_SCALAR | 45)
         insn(mut name, 0x20, 0, 0, 52)
         insn(mut name, 0x15, 0, 2, 0)
         insn(mut name, 0x20, 0, 0, 48)
@@ -90,6 +82,7 @@ fn high_socket_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
     let ops = high_socket_calls()
     for i in 0..ops.len() {
         if (config.high_socket_mask & (1u8 << i.to_u8())) != 0 {
+            if ops[i] == 47 { continue }
             if ops[i] == 45 {
                 // A restored table can move the launch gate into this range.
                 // Before ptrace starts, observe_first_exec handles its exact
@@ -159,8 +152,8 @@ test "only enabled high socket operations trace before notification rules" {
             data.put_u64_le(16, 0x100000000 | fd.to_u64())
             for nr in [0u32, 1, 3, 17, 19, 20, 41, 44, 45, 46, 47, 299, 307] {
                 data.put_u32_le(0, nr)
-                let target = high_socket_call(nr.to_u64(), fd.to_u64()) && (mode == 0 ||
-                    (mode == 6 && nr != 0 && nr != 47))
+                let target = (mode == 0 && nr == 47) || (high_socket_call(nr.to_u64(), fd.to_u64()) &&
+                    (mode == 0 || (mode == 6 && nr != 0 && nr != 47)))
                 let unix = nr == 46 && !virtual_slot(fd) && config.caller_messages()
                 let expected = if target || unix { TRACE_SCALAR | nr } else { evaluate(original, data)? }
                 assert evaluate(policy, data)? == expected
@@ -169,7 +162,7 @@ test "only enabled high socket operations trace before notification rules" {
     }
 }
 
-test "low WAITALL stops require the right flag argument and both permitted interfaces" {
+test "low socket stops select every message but only WAITALL on an unnamed recv" {
     let data = std.bytes.Bytes.zeroed(64)
     data.put_u32_le(4, 0xc000003e)
     data.put_u64_le(16, 3)
@@ -184,20 +177,20 @@ test "low WAITALL stops require the right flag argument and both permitted inter
                 data.put_u64_le(32, if nr == 45 { 256 } else { flags })
                 data.put_u64_le(40, if nr == 45 { flags } else { 256 })
                 let enabled = mode == 0 || (mode == 4 && nr == 47) || (mode == 5 && nr == 45)
-                assert (evaluate(policy, data)? == (TRACE_SCALAR | nr)) == (enabled && (flags & 256) != 0)
+                assert (evaluate(policy, data)? == (TRACE_SCALAR | nr)) == (enabled && (nr == 47 || (flags & 256) != 0))
             }
         }
     }
 }
 
-test "Docker receive address stops require a name on ordinary slots" {
+test "receive address stops require a name on ordinary slots" {
     let data = std.bytes.Bytes.zeroed(64)
     data.put_u32_le(4, 0xc000003e)
     data.put_u32_le(0, 45)
     data.put_u64_le(32, 6)
     for mode in 0..7 {
         let config = FilterConfig { backend: if mode == 1 { .Notify } else { .Systrap },
-            docker: mode != 2, virtual_udp: true, udp_compat: mode == 3, landlock: mode == 4,
+            docker: mode != 2, file_worker: true, virtual_udp: true, udp_compat: mode == 3, landlock: mode == 4,
             high_socket_mask: if mode == 5 { 239 } else { 255 }, netlink_diag: mode == 6 }
         let program = workload_filter(config)
         for slot in [0u32, 3, 511, 512, 1023, 1024] {
@@ -205,7 +198,7 @@ test "Docker receive address stops require a name on ordinary slots" {
             for name in [0u64, 1, 0x100000000, 0x100000002] {
                 data.put_u64_le(48, name)
                 let action = evaluate(program, data)?
-                assert (action == (TRACE_SCALAR | 45)) == (mode == 0 && name != 0)
+                assert (action == (TRACE_SCALAR | 45)) == ((mode == 0 || mode == 2) && name != 0)
                 if mode == 0 && virtual_slot(slot) && name == 0 { assert action == NOTIFY }
             }
         }
@@ -227,7 +220,7 @@ test "message and batch stops check unrestricted interfaces and the low count wo
                 data.put_u64_le(32, entries)
                 for timeout in [0u64, 1, 0x100000000] {
                     data.put_u64_le(48, timeout)
-                    let stopped = if nr == 47 { mode == 0 || mode == 6 }
+                    let stopped = if nr == 47 { mode == 0 || mode == 2 || mode == 6 }
                         else { (mode == 0 || mode == 2 || mode == 5) && (entries & 0xffffffff) != 0 }
                     assert (evaluate(policy, data)? == (TRACE_SCALAR | nr)) == stopped
                 }

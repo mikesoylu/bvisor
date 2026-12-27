@@ -905,6 +905,20 @@ static void interrupt_receive(int writer, int reader) {
     assert(receive_signals == 1);
     assert(recv(reader, data, 8, MSG_DONTWAIT) < 0 && errno == EAGAIN);
     assert(!sigaction(SIGUSR1, &saved, NULL));
+
+    /* A timeout on this open description keeps SA_RESTART from
+     * extending an empty receive after delivery of a caught signal. */
+    struct timeval timeout = {.tv_sec = 2};
+    assert(!setsockopt(reader, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+    action.sa_handler = interrupt_message;
+    action.sa_flags = SA_RESTART;
+    assert(!sigaction(SIGALRM, &action, &saved));
+    ualarm(150000, 0);
+    assert(recvmsg(reader, &msg, MSG_WAITALL) == -1 && errno == EINTR);
+    assert(!sigaction(SIGALRM, &saved, NULL));
+    alarm(20);
+    timeout = (struct timeval){0};
+    assert(!setsockopt(reader, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
     assert(!munmap(data, 8));
 }
 

@@ -7091,11 +7091,11 @@ signal.signal(signal.SIGUSR1, lambda *_: client.sendall(b'cd'))
 os.write(1, b'ready\n')
 assert server.recvmsg(4)[0] == b'abcd'
 """)
-        self.await_syscall("source", "47")
+        self.await_syscall("source", "47", redirected=TRACED)
         image = self.dir / "threshold"
         self.call("checkpoint", "--leave-running", "--image-path", image, "source")
         self.call("restore", "-d", "-b", self.bundle, "--image-path", image, "restored", background=True)
-        self.await_syscall("restored", "47")
+        self.await_syscall("restored", "47", redirected=TRACED)
         for name in ("source", "restored"):
             self.call("kill", name, "USR1")
             self.assertEqual(json.loads(self.call("wait", name))["exitStatus"], 0)
@@ -9422,6 +9422,13 @@ name = c.create_string_buffer(128)
 size = c.c_uint(128)
 seen = []
 signal.signal(signal.SIGUSR1, lambda number, frame: seen.append(number))
+# An earlier child puts the stream wait on the traced child-exit path.
+if {op} == 47:
+    child = os.fork()
+    if not child:
+        os._exit(0)
+    assert os.waitpid(child, 0) == (child, 0)
+before = signal.pthread_sigmask(signal.SIG_BLOCK, set())
 if {prefix}:
     a.sendall(b'ab')
 args = {{45: (buf, 8, socket.MSG_WAITALL, name, c.byref(size)),
@@ -9430,6 +9437,7 @@ args = {{45: (buf, 8, socket.MSG_WAITALL, name, c.byref(size)),
 os.write(1, b'ready\\n')
 n = lib.syscall({op}, reader.fileno(), *args[{op}])
 code = c.get_errno()
+assert signal.pthread_sigmask(signal.SIG_BLOCK, set()) == before
 assert seen == [signal.SIGUSR1], (n, code, seen)
 if {prefix}:
     assert n == (1 if {op} == 299 else 2), (n, code)
@@ -22898,6 +22906,77 @@ assert lib.syscall(131, bad, None) == -1 and c.get_errno() == errno.EACCES
                 if mode in ("overflow", "waitid"):
                     self.assertEqual(receipts, 0)
 
+    def test_pause_waits(self):
+        program = """
+import ctypes as c, errno, signal
+lib = c.CDLL(None, use_errno=True)
+seen = []
+signal.signal(signal.SIGALRM, lambda number, frame: seen.append(number))
+for restart in (False, True):
+    signal.siginterrupt(signal.SIGALRM, not restart)
+    for sixth in (0, 0x1234567800000000, 0x52425053):
+        seen.clear()
+        signal.setitimer(signal.ITIMER_REAL, .035)
+        n = lib.syscall(34, 1, 2, 3, 4, 5, c.c_ulong(sixth))
+        assert n == -1 and c.get_errno() == errno.EINTR, (n, c.get_errno())
+        assert seen == [signal.SIGALRM], seen
+"""
+        report = self.dir / "pauses"
+        self.call("--final-metrics-log", report, "do", "python3", "-ISB", "-c", program)
+        count = next(int(line.split()[-1]) for line in report.read_text().splitlines()
+                     if line.startswith("bvisor_pause_waits_total"))
+        # Supplying the listener selector as an unused argument
+        # cannot manufacture a pending transfer or a counted pause.
+        self.assertEqual(count, 4 if TRACED else 0)
+
+    def test_suspend_waits(self):
+        program = Path(__file__).with_name("suspend_mask.py").read_text()
+        policy = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=["rt_sigsuspend"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                 args=[dict(index=5, op="SCMP_CMP_EQ", value=0x52425053)])])
+        for restricted in (False, True):
+            path = self.dir / f"suspends-{restricted}"
+            name = "restricted" if restricted else "ordinary"
+            (self.bundle / "config.json").unlink(missing_ok=True)
+            config = self.configure("python3", "-ISB", "-c", program, name)
+            if restricted:
+                config["linux"]["seccomp"] = policy
+            self.save(config)
+            self.call("--final-metrics-log", path, "run", "-b", self.bundle, name)
+            count = next(int(line.split()[-1]) for line in path.read_text().splitlines()
+                         if line.startswith("bvisor_pause_waits_total"))
+            self.assertEqual(count, 4 if TRACED and not restricted else 0)
+
+    def test_checkpoint_pause_wait(self):
+        self.check_signal_pause(34)
+
+    def test_checkpoint_suspend_wait(self):
+        self.check_signal_pause(130)
+
+    def check_signal_pause(self, number):
+        self.checkpoint_guest(r"""
+import ctypes as c, errno
+lib = c.CDLL(None, use_errno=True)
+seen = []
+signal.signal(signal.SIGUSR1, lambda n, f: seen.append(n))
+signal.siginterrupt(signal.SIGUSR1, False)
+signal.pthread_sigmask(signal.SIG_SETMASK, [signal.SIGUSR2])
+mask = c.c_ulong(1 << (signal.SIGUSR2 - 1))
+os.write(1, b'ready\n')
+n = lib.syscall(NUMBER, c.byref(mask), 8, 3, 4, 5, c.c_ulong(0x1020304050607080))
+assert n == -1 and c.get_errno() == errno.EINTR and seen == [signal.SIGUSR1]
+assert signal.pthread_sigmask(signal.SIG_BLOCK, []) == {signal.SIGUSR2}
+""".replace("NUMBER", str(number)))
+        self.await_syscall("source", str(number))
+        image = self.dir / "paused"
+        self.call("checkpoint", "--leave-running", "--image-path", image, "source")
+        self.call("restore", "-d", "-b", self.bundle, "--image-path", image, "restored",
+                  background=True)
+        for name in ("source", "restored"):
+            self.await_syscall(name, str(number))
+            self.call("kill", name, "USR1")
+            self.assertEqual(json.loads(self.call("wait", name))["exitStatus"], 0)
+
     def test_shell_wait_events(self):
         counts = []
         for repeats in (0, 12):
@@ -23323,6 +23402,20 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 if TRACED:
                     self.assertGreaterEqual(counts[1] - counts[0], 32 * 3, counts)
 
+    def test_selector_after_exit(self):
+        program = Path(__file__).with_name("signal_selectors.py").read_text()
+        for stage in ("live", "reaped", "joined", "watched"):
+            with self.subTest(stage=stage):
+                counts = []
+                for repeats in (0, 32):
+                    path = self.dir / f"selectors-{stage}-{repeats}"
+                    self.call("--final-metrics-log", path, "do", "python3", "-ISB", "-",
+                              str(repeats), stage, stdin=program)
+                    counts.append(next(int(row.split()[-1]) for row in path.read_text().splitlines()
+                                       if row.startswith("bvisor_signal_selectors_total")))
+                expected = 32 * 3 if TRACED and stage in ("reaped", "joined") else 0
+                self.assertEqual(counts[1] - counts[0], expected, (stage, counts))
+
     def test_empty_signal_reads(self):
         program = Path(__file__).with_name("application_signal_reads.py").read_text()
         for flags in ([], ["--fuse=false"], ["--fuse=compat"]):
@@ -23446,6 +23539,19 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
             if self.transfer_stops(flags):
                 # Four pipe decisions and five decisions per counter.
                 self.assertAlmostEqual(counts[1] - counts[0], 23 * 14, delta=4, msg=(flags, counts))
+
+    def test_file_increments(self):
+        program = Path(__file__).with_name("file_increments.py").read_text()
+        for i, flags in enumerate(([], ["--ignore-cgroups"], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"increments{i}"
+                out = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "counter writes passed\n")
+                count = self.file_metrics(report)["counter_writes_total"]
+                if self.transfer_stops(flags):
+                    self.assertGreaterEqual(count, 48)
+                else:
+                    self.assertEqual(count, 0)
 
     def test_file_counters(self):
         program = Path(__file__).with_name("file_counters.py").read_text()
@@ -23841,8 +23947,10 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 # The two writable opens, their replacements and the
                 # controls file qualify. The old read-only description
                 # and the bind must stay separate.
-                reads = 23 + 4 + (16 + 8 if self.transfer_stops(flags) else 0)
-                writes = 38 + 2 + 8 + 8 if self.transfer_stops(flags) else 0
+                reads = 23 + 4 + 2 * 3 + (16 + 8 if self.transfer_stops(flags) else 0)
+                # Each unlinked open has three more eligible writes,
+                # at 8193 bytes and the two forms of 65536 bytes.
+                writes = 38 + 2 + 8 + 8 + 2 * 3 if self.transfer_stops(flags) else 0
                 if i:
                     self.assertEqual(count, reads + writes)
                 else:
@@ -24181,12 +24289,12 @@ with tempfile.TemporaryDirectory(dir="/tmp") as base:
                     self.call(*flags, "--final-metrics-log", path, "do", "python3", "-ISB", "-",
                               str(repeats), stdin=program)
                     totals.append(self.file_metrics(path))
-                # Two anonymous pipe modes, three sizes, scalar and vector calls.
-                # The packet pipe can take two separate reads per write.
+                # Two anonymous pipe modes, six sizes, scalar and vector calls.
+                # The packet pipe can take up to sixteen reads per write.
                 for key in ("pipe_reads_total", "pipe_writes_total"):
                     if self.transfer_stops(flags):
                         if i or key == "pipe_reads_total":
-                            self.assertGreaterEqual(totals[1][key] - totals[0][key], 2 * 3 * 2 * 6, (key, totals))
+                            self.assertGreaterEqual(totals[1][key] - totals[0][key], 2 * 6 * 2 * 6, (key, totals))
                     else:
                         self.assertEqual(totals[1][key], 0, totals)
 
@@ -27740,6 +27848,22 @@ print(os.getpid())
                 self.assertGreaterEqual(counts[stage][0], 16, counts)
                 self.assertGreaterEqual(counts[stage][1], 16, counts)
 
+    @unittest.skipUnless(TRACED, "requires a syscall exit stop for interrupted socket waits")
+    def test_stream_child(self):
+        program = Path(__file__).with_name("stream_child.py").read_text()
+        self.assertEqual(self.call("do", "python3", "-ISB", "-", stdin=program),
+                         "stream child exits passed\n")
+
+    @unittest.skipUnless(TRACED, "requires a syscall exit stop for interrupted socket waits")
+    def test_socket_restart(self):
+        program = Path(__file__).with_name("socket_restart.py").read_text()
+        final = self.dir / "socket-restart"
+        self.assertEqual(self.call("--final-metrics-log", final, "do", "python3", "-ISB", "-", stdin=program),
+                         "socket interruption passed\n")
+        waits = next(int(row.split()[-1]) for row in final.read_text().splitlines()
+                     if row.startswith("bvisor_tcp_waitall_waits_total"))
+        self.assertEqual(waits, 4)  # Each direction, empty and below the threshold.
+
     @unittest.skipUnless(TRACED, "restoring a receive prefix requires a syscall exit stop")
     def test_stream_interruption(self):
         program = Path(__file__).with_name("stream_interruption.py").read_text()
@@ -28405,7 +28529,19 @@ print(os.uname().nodename)
     def test_posix_queue_readiness(self):
         program = Path(__file__).with_name("posix_readiness.py").read_text()
         proc = self.checkpoint_guest(program)
-        for step, expected in enumerate(((1, 0, 0), (1, 0, 7), (0, 1, 7))):
+        self.check_queue_watchers(proc, [(1, 0, 0, 0), (1, 0, 7, 7), (0, 1, 7, 0)],
+                                  "queue watchers passed")
+
+    @unittest.skipUnless(TRACED, "requires queue registration tracking")
+    def test_posix_queue_private_readiness(self):
+        program = Path(__file__).with_name("posix_ready_depth.py").read_text()
+        proc = self.checkpoint_guest(program)
+        direct = (0, 0, 3, 3)
+        self.check_queue_watchers(proc, [direct, direct, (0, 0, 3, 0), direct],
+                                  "queue depth wakeups passed")
+
+    def check_queue_watchers(self, proc, transitions, message):
+        for step, expected in enumerate(transitions):
             if step:
                 self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
                 self.assertEqual(proc.stdout.readline(), "ready\n")
@@ -28415,7 +28551,7 @@ print(os.uname().nodename)
                 waits = {line.partition("{")[0]: int(line.split()[-1]) for line in rows
                          if line.startswith("bvisor_mqueue_") and "_waiters{" in line}
                 counts = tuple(waits[f"bvisor_mqueue_{kind}_waiters"]
-                               for kind in ("private", "native", "readiness"))
+                               for kind in ("private", "native", "readiness", "direct"))
                 if counts == expected:
                     break
                 self.assertLess(time.monotonic(), end, (step, counts, expected))
@@ -28423,7 +28559,7 @@ print(os.uname().nodename)
             proc.stdin.write("r")
             proc.stdin.flush()
         self.assertTrue(select.select([proc.stdout], [], [], 6)[0])
-        self.assertEqual(proc.stdout.readline(), "queue watchers passed\n")
+        self.assertEqual(proc.stdout.readline(), message + "\n")
         self.assertEqual(json.loads(self.call("wait", "source"))["exitStatus"], 0)
 
     def test_posix_queue_mixed_waits(self):

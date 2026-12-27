@@ -9,7 +9,7 @@ import tempfile
 
 page = os.sysconf("SC_PAGE_SIZE")
 assert page == 4096
-payload = bytes(range(256)) * 32 + b"!"
+payload = bytes(range(256)) * 256 + b"!"
 repeats = int(sys.argv[1])
 
 
@@ -62,7 +62,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as directory:
         # Linux does not advertise FMODE_NOWAIT on named FIFOs. Run
         # them in both controls, independent of the worker counters.
         for _ in range(repeats if mode in ("plain", "packet") else 3):
-            for n in (4097, 8191, 8192):
+            for n in (4097, 8191, 8192, 8193, 65535, 65536):
                 for vector in (False, True):
                     sent = send(alias, n, vector)
                     assert sent == min(capacity, n), (mode, capacity, n, sent)
@@ -71,13 +71,13 @@ with tempfile.TemporaryDirectory(dir="/tmp") as directory:
         # the partial result or disturb the prefix already in the pipe.
         for _ in range(capacity // page - 1):
             assert os.write(alias, b"_" * page) == page
-        assert send(alias, 8192, True) == page
-        blocked(send, alias, 8192, False)
+        assert send(alias, 65536, True) == page
+        blocked(send, alias, 65536, False)
         assert drain(rd, capacity, mode == "packet") == b"_" * (capacity - page) + payload[:page]
         blocked(os.read, rd, 8192)
         # The first byte beyond the worker limit must still transfer.
-        sent = send(alias, 8193, True)
-        assert sent == min(capacity, 8193)
+        sent = send(alias, 65537, True)
+        assert sent == min(capacity, 65537)
         assert drain(rd, sent, mode == "packet") == payload[:sent]
         assert not os.get_blocking(alias)
         os.close(alias)

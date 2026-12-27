@@ -55,7 +55,9 @@ with socket.socket(socket.AF_UNIX) as listener:
         # A connection keeps its credentials after peer exit.
         assert peer(server) == (child, *ids)
 
-for family, kind in ((socket.AF_UNIX, socket.SOCK_STREAM), (socket.AF_INET, socket.SOCK_DGRAM),
+for family, kind in ((socket.AF_UNIX, socket.SOCK_STREAM), (socket.AF_UNIX, socket.SOCK_SEQPACKET),
+                     (socket.AF_UNIX, socket.SOCK_DGRAM), (socket.AF_INET, socket.SOCK_STREAM),
+                     (socket.AF_INET, socket.SOCK_DGRAM),
                      (socket.AF_NETLINK, socket.SOCK_RAW)):
     with socket.socket(family, kind) as endpoint:
         assert peer(endpoint) == (0, 0xffffffff, 0xffffffff)

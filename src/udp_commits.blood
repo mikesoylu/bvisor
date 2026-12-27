@@ -10,6 +10,7 @@ struct DatagramCommit {
     nr: u32
     slot: u64
     pc: u64
+    timed: bool = false
     prefix: bool = false
     accepted: bool = false
     value: u64 = 0
@@ -26,13 +27,35 @@ struct DatagramReplies {
 // Called only after verifying the inert sendto marker, original call,
 // instruction pointer and pending redirect for this TID. Each traced
 // thread can have at most one operation in this state.
-fn DatagramReplies.arm(mut d: DatagramReplies, r: Request, pc: u64, docker: bool = false) {
-    if r.fd < 0 || r.tid == 0 || !stopped_socket_call(r.nr.to_u64(), r.a, r.c, r.d, r.e, docker) { return }
+fn DatagramReplies.arm(mut d: DatagramReplies, r: Request, pc: u64) {
+    if r.fd < 0 || r.tid == 0 || !stopped_socket_call(r.nr.to_u64(), r.a, r.c, r.d, r.e) { return }
     match r.nr {
         0 | 19 | 45 | 46 | 47 | 299 => d.pending.insert(r.tid.to_i32(), DatagramCommit {
             listener: r.fd, id: r.id, nr: r.nr, slot: r.a, pc }),
         _ => {},
     }
+}
+
+// A stopped receive can report an interrupted prefix only when the
+// caller and the actual listener notification agree on this operation.
+fn DatagramReplies.tracked(d: DatagramReplies, r: Request) -> bool {
+    if d.pending.is_empty() { return false }
+    let .Some(p) = d.pending.get_view(r.tid.to_i32()) else { return false }
+    !p.accepted && p.listener == r.fd && p.id == r.id && p.nr == r.nr && p.slot == r.a
+}
+
+// A socket timeout disables SA_RESTART, even when a signal arrived
+// before the first byte. Record this only after the call really waits.
+// A recvmmsg time argument alone does not select this behavior. The
+// absolute deadline belongs to the pinned socket at the start of I/O.
+fn DatagramReplies.socket_wait(mut d: DatagramReplies, r: Request, deadline: u64) {
+    if deadline == 0 || d.pending.is_empty() { return }
+    let tid = r.tid.to_i32()
+    let p = d.pending.remove(tid) ?? { return }
+    if !p.accepted && p.listener == r.fd && p.id == r.id && p.nr == r.nr && p.slot == r.a {
+        p.timed = true
+    }
+    d.pending.insert(tid, p)
 }
 
 // A TCP wait can consume several prefixes before the interrupt.
@@ -92,7 +115,7 @@ fn DatagramReplies.accept(mut d: DatagramReplies, r: Request, value: u64, code: 
 fn DatagramReplies.finish(mut d: DatagramReplies, tid: i32, original: [u8]) -> Option<DatagramCommit> {
     if d.pending.is_empty() { return .None }
     let p = d.pending.remove(tid) ?? { return .None }
-    if !p.accepted || original.len() != REG_SIZE ||
+    if (!p.accepted && !p.timed) || original.len() != REG_SIZE ||
         std.bytes.load_u64_le(original, 120) != p.nr.to_u64() ||
         std.bytes.load_u64_le(original, 112) != p.slot ||
         std.bytes.load_u64_le(original, 128) != p.pc { return .None }
@@ -110,6 +133,13 @@ fn reconcile_datagram(mut regs: std.bytes.Bytes, committed: Option<DatagramCommi
         std.bytes.load_u64_le(regs, 64) != REDIRECT_INVALID { return false }
     let result = std.bytes.load_u64_le(regs, 80)
     if result != 0xfffffffffffffffc && result != 0xfffffffffffffe00 { return false }
+    if !p.accepted {
+        // The listener returns ERESTARTSYS even for a signal with no
+        // handler. ERESTARTNOHAND preserves that restart, but converts
+        // to EINTR on delivery to a handler, including SA_RESTART.
+        if p.timed && result == 0xfffffffffffffe00 { regs.put_u64_le(80, 0xfffffffffffffdfe) }
+        return false
+    }
     regs.put_u64_le(80, p.value)
     p.prefix && p.nr == 299
 }
@@ -130,6 +160,8 @@ test "datagram commit follows one marker, one notification and one stopped sysca
         if i == 3 { other.nr = 47 }
         if i == 4 { other.a = 513 }
         if i == 5 { original.put_u64_le(128, 4001) }
+        assert d.tracked(r)
+        assert d.tracked(other) == (i >= 5)
         if i != 6 { d.accept(other, 4, 0) }
         assert d.finish(40, original).is_none()
         original.put_u64_le(128, 4000)
@@ -255,5 +287,37 @@ test "a committed stream prefix survives one interruption on its own redirect" {
                 assert std.bytes.load_u64_le(regs, 80) == 7
             }
         }
+    }
+}
+
+test "only a matching timed wait suppresses restart and a transferred prefix wins" {
+    let d = DatagramReplies {}
+    let r = Request { fd: 32, id: 101, tid: 43, nr: 47, a: 522, b: 256, c: 256 }
+    let frame = std.bytes.Bytes.zeroed(REG_SIZE)
+    frame.put_u64_le(120, 47)
+    frame.put_u64_le(112, r.a)
+    frame.put_u64_le(128, 1200)
+    for step in 0..6 {
+        d.arm(r, 1200)
+        let other = r
+        if step == 0 { other.id = other.id + 1 }
+        if step == 1 { other.a = other.a + 1 }
+        d.socket_wait(other, if step == 2 { 0u64 } else { 900u64 })
+        if step == 4 { d.received(r, 7) }
+        let record = d.finish(43, frame)
+        assert record.is_some() == (step >= 3)
+        let regs = frame.clone()
+        redirect_to_listener(mut regs)
+        regs.put_u64_le(80, 0xfffffffffffffe00)
+        if step == 5 { regs.put_u64_le(112, 3) }
+        assert !reconcile_datagram(mut regs, record)
+        let expected = if step == 3 { 0xfffffffffffffdfe } else if step == 4 { 7u64 } else { 0xfffffffffffffe00 }
+        assert std.bytes.load_u64_le(regs, 80) == expected
+        if step == 3 {
+            regs.put_u64_le(80, 0xfffffffffffffffc)
+            assert !reconcile_datagram(mut regs, record) && std.bytes.load_u64_le(regs, 80) == 0xfffffffffffffffc
+        }
+        regs.put_u64_le(80, 2)
+        assert !reconcile_datagram(mut regs, record) && std.bytes.load_u64_le(regs, 80) == 2
     }
 }

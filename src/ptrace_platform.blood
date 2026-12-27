@@ -12,6 +12,9 @@ struct PendingTranslation {
     peer: PeerDelivery = PeerDelivery {}
     queue_closes: Vec<u64> = []
     before_pipe: Option<(u32, u32)> = .None
+    pause_fd: i32 = -1
+    pause_id: u64 = 0
+    receive_mask: Option<u64> = .None
     original: std.bytes.Bytes
     tid_output: u64
 }
@@ -266,6 +269,19 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
         info[9] = std.bytes.load_u64_le(regs, 64)
     }
     if kernel.vfs.tables.stdio.tid == tid { kernel.vfs.tables.verify_stdio(tid, .None) }
+    if !kernel.system_guest && pause_call(event[0]) {
+        if event[0] == 130 && !unchanged_suspend(tid, info[4], info[5]) {
+            let _ = Linux.trace(101, 7, pid, 0, 0)?
+            return
+        }
+        task_frame(tid, event[0], mut regs)?
+        let previous = regs.clone()
+        regs.put_u64_le(64, PAUSE_LISTENER.to_u64())
+        tracer.calls.insert(tid, PendingTranslation { original: previous, tid_output: 0, redirected: true })
+        platform_set(tid, mut regs)?
+        let _ = Linux.trace(101, 24, pid, 0, 0)?
+        return
+    }
     if !kernel.system_guest && event[0] == 15 {
         // No register translation or exit stop. Even a return from a
         // normal handler can change the stack without a setter.
@@ -284,7 +300,7 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
         descriptor_stop(mut tracer, mut kernel, tid, info, move regs)?
         return
     }
-    if !kernel.system_guest && stopped_socket_call(event[0], info[4], info[6], info[7], info[8], kernel.docker) {
+    if !kernel.system_guest && stopped_socket_call(event[0], info[4], info[6], info[7], info[8]) {
         high_socket_stop(mut tracer, mut kernel, tasks, tid, info)?
         return
     }
@@ -446,8 +462,13 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
         return
     }
     if task_call {
+        // After a worker or child exits, its signal wait cannot
+        // survive. A persistent epoll registration still can. Both
+        // the lifetime proof and the epoll history must agree.
+        let selector = (event[0] == 282 || event[0] == 289) && tracer.identities.selector_updates &&
+            tracer.sole_application(kernel, tasks, tid)
         application_task_stop(mut tracer.identities, tracer.spaces, tracer.credentials, tracer.calls, tracer.only_init,
-            tasks, mut kernel, tid, info, mut regs)?
+            selector, tasks, mut kernel, tid, info, mut regs)?
         if regs.is_empty() { kernel.task_fast_stops = kernel.task_fast_stops + 1 }
         if (event[0] == 13 || event[0] == 131) && tracer.identities.installing(tid) == event[0] &&
             tracer.sole_application(kernel, tasks, tid) {
@@ -964,6 +985,13 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Ta
         }
         let call = tracer.calls.remove(tid) ?? { fail Error { message: "unexpected syscall stop" } }
         let nr = std.bytes.load_u64_le(call.original, 120)
+        if !kernel.system_guest && call.redirected && pause_call(nr) {
+            let regs = platform_regs(tid)?
+            ensure(pause_result(mut regs, call.original), "unexpected pause return site")?
+            platform_set(tid, mut regs)?
+            let _ = Linux.trace(101, 7, pid, 0, 0)?
+            return
+        }
         if !kernel.system_guest && call.redirected && (nr == 3 || nr == 32 || nr == 33 || nr == 72 || nr == 292) {
             let regs = platform_regs(tid)?
             ensure(std.bytes.load_u64_le(regs, 128) == std.bytes.load_u64_le(call.original, 128),
@@ -990,7 +1018,8 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Ta
             return
         }
         if !kernel.system_guest && (nr == 46 || nr == 307 || (call.redirected &&
-            redirected_socket_call(nr, call.original, kernel.docker))) {
+            redirected_socket_call(nr, call.original))) {
+            restore_stream_mask(tid, call.receive_mask)?
             let committed = kernel.routes.udp.replies.finish(tid, call.original)
             let received = restore_redirect(tid, call.original, committed, nr == 307 && !call.redirected)?
             if received && committed is .Some(p) { kernel.routes.udp.tcp.interrupt_batch(p) }

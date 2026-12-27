@@ -3,7 +3,15 @@ namespace bvisor
 // A standalone private memory write can use the existing AIO
 // interface. A Docker write must fit the identity worker's request.
 // Both advance the shared description in one operation.
-const WORKER_WRITE: u64 = 8192
+const WORKER_WRITE: u64 = AIO_TRANSFER
+// Do not expand the ordinary write filter for callers whose memory
+// controller would charge the worker instead of the application.
+const WRITE_PROBE: u64 = 8192
+
+fn worker_write_limit(config: FilterConfig) -> u64 {
+    if !config.file_sends { return WRITE_PROBE }
+    if config.docker { WORKER_WRITE } else { FILE_TRANSFER_LIMIT }
+}
 const POSITION_APPEND: u32 = 16
 const POSITION_NOAPPEND: u32 = 32
 
@@ -43,8 +51,8 @@ priv fn scalar_io_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
     let pipe = config.file_tables() && !config.udp_compat
     for nr in [0u32, 1] {
         if (nr == 0 && !config.backend.traced()) || (nr == 1 && !config.file_sends && !ip_sender && !pipe) { continue }
-        let limit = if !config.docker && (nr == 0 || config.file_sends) { FILE_TRANSFER_LIMIT }
-            else if nr == 0 { AIO_TRANSFER } else if ip_sender { 65535u64 } else { WORKER_WRITE }
+        let limit = if nr == 0 { if config.docker { AIO_TRANSFER } else { FILE_TRANSFER_LIMIT } }
+            else if ip_sender { std.num.max(65535, worker_write_limit(config)) } else { worker_write_limit(config) }
         let span = std.bytes.Bytes.new()
         let action = transfer_action(mut b, config, nr)
         if action == NOTIFY {
@@ -69,8 +77,8 @@ fn position_filter(mut b: std.bytes.Bytes, config: FilterConfig, recheck: FileRe
         insn(mut span, 0x20, 0, 0, 36)
         insn(mut span, 0x15, 0, 3, 0)
         insn(mut span, 0x20, 0, 0, 32)
-        let limit = if !config.docker && (nr == 17 || config.file_sends) { FILE_TRANSFER_LIMIT }
-            else if nr == 17 { AIO_TRANSFER } else { WORKER_WRITE }
+        let limit = if nr == 17 { if config.docker { AIO_TRANSFER } else { FILE_TRANSFER_LIMIT } }
+            else { worker_write_limit(config) }
         insn(mut span, 0x25, 1, 0, limit.to_u32())
         let action = if nr == 18 { transfer_action(mut b, config, nr, recheck.offsets) } else { NOTIFY }
         ret(mut span, action)
@@ -336,6 +344,9 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
             return bridge_vector(mut k.routes, fd, protocol, r, request, tasks, mut window)?
         }
         let kind = st[3] & 0xf000
+        if kind == 0 && write && request.current && holder.temporary && sole {
+            return stopped_increment(mut k, r, fd, request)?
+        }
         if kind == 0 && !write && request.current && holder.temporary && r.at_transfer_stop() &&
             (r.nr == 0 || r.nr == 19) {
             return stopped_counter(mut k.vfs, tasks, r, fd, request, mut window)?
@@ -580,7 +591,7 @@ test "positioned I/O confines both the target slot and complete byte count" {
                 let valid = fd == 2 && size <= maximum
                 assert (evaluate(docker, data)? == ALLOW) == valid
                 assert (evaluate(fixed, data)? == ALLOW) == (valid && !read)
-                let bound = if nr == 17 { FILE_TRANSFER_LIMIT } else { WORKER_WRITE }
+                let bound = if nr == 17 { FILE_TRANSFER_LIMIT } else { WRITE_PROBE }
                 assert (evaluate(guest, data)? == NOTIFY) == (fd == FUSE_FIRST || (nr >= 17 && size <= bound))
             }
         }
@@ -589,7 +600,7 @@ test "positioned I/O confines both the target slot and complete byte count" {
     assert out.len() == 3 && out[0].size == 4 && out[1].size == 4096 && out[2].size == 1
 }
 
-test "larger pwrite requests require a standalone shared charging domain" {
+test "larger pwrite requests require shared accounting and respect the actor limit" {
     let data = std.bytes.Bytes.zeroed(64)
     data.put_u32_le(4, 0xc000003e)
     data.put_u32_le(0, 18)
@@ -597,9 +608,9 @@ test "larger pwrite requests require a standalone shared charging domain" {
     for docker in [false, true] {
         for shared in [false, true] {
             let policy = workload_filter(FilterConfig { file_worker: true, file_sends: shared, docker })
-            for size in [WORKER_WRITE, WORKER_WRITE + 1, AIO_TRANSFER, AIO_TRANSFER + 1, FILE_TRANSFER_LIMIT, FILE_TRANSFER_LIMIT + 1, 0x100000001] {
+            for size in [WRITE_PROBE, WRITE_PROBE + 1, WORKER_WRITE, WORKER_WRITE + 1, FILE_TRANSFER_LIMIT, FILE_TRANSFER_LIMIT + 1, 0x100000001] {
                 data.put_u64_le(32, size)
-                let trapped = size <= WORKER_WRITE || (!docker && shared && size <= FILE_TRANSFER_LIMIT)
+                let trapped = size <= WRITE_PROBE || (shared && size <= (if docker { WORKER_WRITE } else { FILE_TRANSFER_LIMIT }))
                 assert (evaluate(policy, data)? == NOTIFY) == trapped
             }
         }
@@ -615,7 +626,7 @@ test "ordinary scalar dispatch checks the full count, charging domain and stdio"
                 let policy = workload_filter(FilterConfig { backend, docker, file_worker: true, file_sends: shared, guest_fuse: true })
                 for nr in [0u32, 1] {
                     let limit = if !docker && (nr == 0 || shared) { FILE_TRANSFER_LIMIT }
-                        else if nr == 0 { AIO_TRANSFER } else { WORKER_WRITE }
+                        else if nr == 0 || shared { AIO_TRANSFER } else { WRITE_PROBE }
                     let enabled = backend.traced() || (nr == 1 && shared)
                     data.put_u32_le(0, nr)
                     for slot in [0u32, 1, 2, 3, FUSE_FIRST - 1, FUSE_FIRST, FUSE_END - 1, FUSE_END] {
@@ -644,10 +655,10 @@ test "the Docker IP sender intercepts scalar writes independently of file chargi
                     file_worker: true, file_sends: shared, guest_fuse: true })
                 for fd in [2u32, 3, FUSE_FIRST - 1, FUSE_FIRST, FUSE_END] {
                     data.put_u64_le(16, 0x100000000 | fd.to_u64())
-                    for count in [0u64, 1, WORKER_WRITE, WORKER_WRITE + 1, 65535, 65536, 0x100000001] {
+                    for count in [0u64, 1, WRITE_PROBE, WRITE_PROBE + 1, 65535, 65536, 65537, 0x100000001] {
                         data.put_u64_le(32, count)
                         let sender = !limited && count <= 65535
-                        let file = (shared || backend.traced()) && count <= WORKER_WRITE
+                        let file = (shared && count <= WORKER_WRITE) || (backend.traced() && count <= WRITE_PROBE)
                         let selected = (fd >= 3 || backend.traced()) && count != 0 && (sender || file)
                         let action = if virtual_slot(fd) { NOTIFY } else if !selected { ALLOW }
                             else if backend.traced() { TRACE_SCALAR | 1 } else { NOTIFY }

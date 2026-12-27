@@ -77,11 +77,21 @@ for path in ("/lower", "/created", *sys.argv[1:]):
         assert os.lseek(alias, 0, 1) == 8200
         assert not fcntl.fcntl(alias, fcntl.F_GETFL) & os.O_APPEND
         assert os.pread(alias, 16, 8191) == b"xyendEFGH"
+        # One worker request for each of the 64 KiB writes. A larger
+        # request still runs in the caller on the same open description.
+        chunk = bytes(range(256)) * 256
+        assert os.pwrite(alias, chunk + b"!", 0) == 65537
+        assert os.pwrite(alias, chunk[::-1], 0) == 65536
+        assert os.pread(alias, 65536, 0) == chunk[::-1]
+        assert os.pwritev(alias, [chunk[:5], b"", chunk[5:]], 0, os.RWF_APPEND) == 65536
+        assert os.pread(alias, 65536, 65537) == chunk
+        assert os.pread(alias, 1, 65536) == b"!"
+        assert os.lseek(alias, 0, 1) == 8200
     os.close(alias)
 # A read-only description can resolve the copied-up inode on a
 # subsequent read. Compare against its native current-offset view.
 prior = os.pread(image, 8, 0)
-assert prior in (b"original", b"xABxxxxx") and os.read(image, 8) == prior, prior
+assert prior in (b"original", chunk[-8:][::-1]) and os.read(image, 8) == prior, prior
 os.close(image)
 # Independent writable opens acquire independent lock identities even
 # after copy-up and unlink. A dup continues to identify the first open.

@@ -109,7 +109,7 @@ See the [security model](SECURITY.md) for the required host facilities, worker p
 
 | Reference declaration | Linux | Conditional | Supervisor | Ptrace | EPERM | ENOSYS | Unnamed here | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Full support | 7 | 71 | 78 | 68 | 4 | 0 | 0 | 228 |
+| Full support | 6 | 72 | 78 | 68 | 4 | 0 | 0 | 228 |
 | Partial support | 0 | 19 | 24 | 10 | 8 | 6 | 0 | 67 |
 | Unimplemented | 0 | 3 | 3 | 3 | 32 | 39 | 10 | 90 |
 
