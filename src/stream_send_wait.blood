@@ -8,6 +8,20 @@ fn scalar_send_wait(slot: u64, size: u64, flags: u64, address: u64) -> bool {
         (flags & 0xffffffff) == 0x4000 && address == 0
 }
 
+// The batch ABI moves flags to word four. The original header and
+// iovec pointers are never interpreted as a length or reread on resume.
+fn message_send_wait(r: Request, size: u64) -> bool {
+    if r.b == 0 || size == 0 || size > AIO_TRANSFER { return false }
+    if private_send_batch(r.nr.to_u64(), r.a, r.c) { return (r.d & 0xffffffff) == 0x4000 }
+    r.nr == 46 && high_socket_call(46, r.a) && (r.c & 0xffffffff) == 0x4000
+}
+
+fn planned_message(tracer: CloneTracer, r: Request) -> bool {
+    if r.nr != 46 && !private_send_batch(r.nr.to_u64(), r.a, r.c) { return false }
+    let .Some(call) = tracer.calls.get_view(r.tid.to_i32()) else { return false }
+    call.redirected && call.plan.cookie != 0
+}
+
 // Reuse the exact bytes offered to the socket at the register stop.
 // The request has made no progress if it needs the listener. A send
 // that accepts even one byte always completes at this first stop.
@@ -37,15 +51,17 @@ fn stopped_stream_send(mut plan: DeferredTransfer, fd: i32, r: Request, cookie: 
 // this handler. Move the payload once and retain the exit record.
 fn parked_send(mut d: RouteDomain, mut tracer: CloneTracer, r: Request, tasks: Vec<Task>)
     needs { Linux, std.sys.Clock } fails { std.os.Errno } {
-    if r.nr != 44 || !scalar_send_wait(r.a, r.c, r.d, r.e) ||
-        !d.udp.replies.tracked(r) || !r.valid() { fail std.os.Errno { code: 11 } }
+    if !d.udp.replies.tracked(r) || !r.valid() { fail std.os.Errno { code: 11 } }
     let tid = r.tid.to_i32()
     let call = tracer.calls.remove(tid) ?? { fail std.os.Errno { code: 11 } }
     let cookie = call.plan.cookie
     let bridge = call.plan.bridge_send
-    let size = if bridge { 5 + r.c } else { r.c }
-    let verified = call.redirected && call.plan.listener == r.fd && call.plan.size == r.c &&
-        cookie != 0 && call.plan.payload.len() == size && call.plan.buffers.is_empty()
+    let size = call.plan.size
+    let message = !bridge && message_send_wait(r, size)
+    let scalar = r.nr == 44 && size == r.c && scalar_send_wait(r.a, size, r.d, r.e)
+    let verified = (message || scalar) && call.redirected && call.plan.listener == r.fd &&
+        cookie != 0 && call.plan.buffers.is_empty() && call.plan.worker < 0 && call.plan.protocol == 0 &&
+        call.plan.payload.len() == (if bridge { size + 5 } else { size })
     let bytes = std.mem.replace(mut call.plan.payload, std.bytes.Bytes.new())
     tracer.calls.insert(tid, move call)
     if !verified { fail std.os.Errno { code: 11 } }
@@ -60,7 +76,9 @@ fn parked_send(mut d: RouteDomain, mut tracer: CloneTracer, r: Request, tasks: V
     defer { if !retained { close(fd) } }
     if (route_cookie(fd) ?? 0) != cookie { fail std.os.Errno { code: 9 } }
     retained = send_stream_payload(mut d, i, fd, r, 1, 0x4000, move bytes)?
-    if retained { d.udp.tcp.send_waits = d.udp.tcp.send_waits + 1 }
+    if retained && r.nr == 307 { d.udp.tcp.batch_send_waits = d.udp.tcp.batch_send_waits + 1 }
+    else if retained && message { d.udp.tcp.message_send_waits = d.udp.tcp.message_send_waits + 1 }
+    else if retained { d.udp.tcp.send_waits = d.udp.tcp.send_waits + 1 }
 }
 
 test "only bounded unaddressed private sends without SIGPIPE may wait" {
@@ -74,4 +92,24 @@ test "only bounded unaddressed private sends without SIGPIPE may wait" {
     assert !scalar_send_wait(slot, AIO_TRANSFER + 1, 0x4000, 0)
     assert !scalar_send_wait(slot, 64, 0x4000, 0x100000000)
     assert !scalar_send_wait(REDIRECT_INVALID, 1, 0x4000, 0)
+}
+
+test "private sendmsg plans use the gathered length and the original flags" {
+    let r = Request { fd: 3, id: 9, tid: 23, nr: 46, a: FUSE_FIRST.to_u64(), b: 0x10000, c: 0x4000 }
+    for size in [1u64, 32, AIO_TRANSFER] { assert message_send_wait(r, size) }
+    assert !message_send_wait(r, 0) && !message_send_wait(r, AIO_TRANSFER + 1)
+    for flags in [0u64, 64, 0x4040, 0x4001, 0x8000] {
+        r.c = flags
+        assert !message_send_wait(r, 32)
+    }
+    r.c = 0x100004000
+    assert message_send_wait(r, 32)
+    r.b = 0
+    assert !message_send_wait(r, 32)
+    r.b = 0x10000
+    r.a = FUSE_FIRST.to_u64() - 1
+    assert !message_send_wait(r, 32)
+    r.a = FUSE_FIRST.to_u64()
+    r.nr = 44
+    assert !message_send_wait(r, 32)
 }

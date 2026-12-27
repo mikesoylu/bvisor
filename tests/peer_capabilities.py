@@ -2,6 +2,7 @@
 import ctypes as c
 import errno
 import os
+import threading
 
 lib = c.CDLL(None, use_errno=True)
 Header = c.c_uint * 2
@@ -17,6 +18,22 @@ def caps(pid, missing=False):
     else:
         assert rc == 0, (rc, code, pid)
     return tuple(out)
+
+
+def thread_targets():
+    # A worker can drop a grant independently of its leader. Resolve
+    # the caller's explicit TID both before and after that transition.
+    tid = threading.get_native_id()
+    leader = os.getpid()
+    assert tid != leader
+    before = caps(0)
+    assert caps(tid) == caps(leader) == before
+    assert lib.capset(Header(0x20080522, leader), Data()) == -1 and c.get_errno() == errno.EPERM
+    assert lib.capset(Header(0x20080522, tid), Data()) == 0, c.get_errno()
+    for _ in range(8):
+        assert caps(tid) == caps(0) == tuple(Data())
+        assert caps(leader) == before
+    return True
 
 
 # Waiters may hold more zombies than fit in the status cache.
@@ -68,4 +85,10 @@ for mode in ('keep', 'permitted', 'drop'):
         os.close(wr)
         assert os.waitpid(child, 0) == (child, 0)
     caps(child, True)
+leader_caps = caps(0)
+checked = []
+worker = threading.Thread(target=lambda: checked.append(thread_targets()))
+worker.start()
+worker.join()
+assert checked == [True] and caps(0) == leader_caps
 print("peer capability queries passed")

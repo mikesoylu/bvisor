@@ -12,11 +12,17 @@ fn high_socket_call(nr: u64, slot: u64) -> bool {
     }
 }
 
+// A one-message batch has only one completion to publish. Keep the
+// upper count bits intact for policy and restore, like recvmmsg.
+fn private_send_batch(nr: u64, slot: u64, count: u64) -> bool {
+    nr == 307 && (count & 0xffffffff) == 1 && virtual_slot((slot & 0xffffffff).to_u32())
+}
+
 // Match the enabled receive forms, including low aliases of private
 // sockets. Keep the launcher's six-byte unaddressed read on its
 // original path. The saved registers retain every full-width argument.
 fn stopped_socket_call(nr: u64, slot: u64, count: u64, flags: u64, name: u64) -> bool {
-    nr == 47 || (nr == 299 && (count & 0xffffffff) != 0) ||
+    private_send_batch(nr, slot, count) || nr == 47 || (nr == 299 && (count & 0xffffffff) != 0) ||
         (nr == 45 && (name != 0 || (flags & 256) != 0 ||
             (count != 0 && count != 6 && count <= AIO_TRANSFER && (flags & 0xffffbfbf) == 0))) ||
         high_socket_call(nr, slot)
@@ -38,6 +44,10 @@ fn redirected_socket_call(nr: u64, original: [u8], stream: bool = false) -> bool
 // identify low aliases by that endpoint's cookie.
 priv fn FilterConfig.read_domain(config: FilterConfig) -> bool {
     config.isolated || (config.sandbox && config.socket_only && config.virtual_tcp)
+}
+
+fn FilterConfig.private_batches(config: FilterConfig) -> bool {
+    config.caller_batches() && config.high_socket_slots() && !config.docker && config.read_domain()
 }
 
 // A nonzero high socket mask requires an unrestricted sendto rule.
@@ -96,6 +106,22 @@ fn FilterConfig.high_socket_slots(config: FilterConfig) -> bool {
 // Load the descriptor once. Every miss restores the syscall number
 // before the ordinary file, queue, socket and FUSE rules run.
 fn high_socket_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
+    // Compatibility mode puts private IP sockets in ordinary slots.
+    // Use an exit stop to preserve a send accepted just as the listener
+    // is cancelled. The original header is still handled by Blood.
+    if config.udp_compat && config.backend.traced() && !config.system_guest && !config.docker &&
+        config.virtual_tcp && config.virtual_udp && config.read_domain() &&
+        (config.high_socket_mask & PROFILE_SENDMSG) != 0 && !config.landlock && !config.iouring &&
+        !config.netlink_route && !config.netlink_diag && !config.netlink_uevent {
+        rule(mut b, 46, TRACE_SCALAR | 46)
+        if config.batch_sender {
+            let batch = std.bytes.Bytes.new()
+            insn(mut batch, 0x20, 0, 0, 32)
+            rule(mut batch, 1, TRACE_SCALAR | 307)
+            ret(mut batch, NOTIFY)
+            guarded(mut b, 307, batch)
+        }
+    }
     if !config.high_socket_slots() { return }
     if (config.high_socket_mask & 64) != 0 {
         rule(mut b, 47, TRACE_SCALAR | 47)
@@ -313,5 +339,52 @@ test "message and batch stops check unrestricted interfaces and the low count wo
                 }
             }
         }
+    }
+}
+
+test "a private IP batch stop requires a single entry, a private network and unconditional policy" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(0, 307)
+    data.put_u32_le(4, 0xc000003e)
+    for mode in 0..9 {
+        let config = FilterConfig { backend: if mode == 1 { TrapPlatform.Notify } else { TrapPlatform.Systrap },
+            file_worker: true, virtual_udp: true, isolated: mode != 2, batch_sender: mode != 3,
+            high_socket_mask: if mode == 4 { 223 } else { 255 }, netlink_route: mode == 5,
+            guest_fuse: true, fuse_compat: mode == 6, docker: mode == 7, landlock: mode == 8 }
+        let policy = workload_filter(config)
+        for slot in [512u64, 1023, 0x100000200] {
+            data.put_u64_le(16, slot)
+            for n in [0u64, 1, 0x100000001, 2, 64] {
+                data.put_u64_le(32, n)
+                let hit = mode == 0 && (n & 0xffffffff) == 1
+                assert evaluate(policy, data)? == if hit { TRACE_SCALAR | 307 } else { NOTIFY }
+                assert private_send_batch(307, slot, n) == ((n & 0xffffffff) == 1)
+            }
+        }
+    }
+}
+
+test "unrestricted compatibility sends use a receipt on both low and high slots" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for mode in 0..6 {
+        let config = FilterConfig { backend: if mode == 1 { TrapPlatform.Notify } else { TrapPlatform.Ptrace },
+            virtual_tcp: true, virtual_udp: true, udp_compat: true, isolated: mode != 2,
+            high_socket_mask: if mode == 3 { 223 } else { 255 }, batch_sender: mode != 4, docker: mode == 5 }
+        let filter = workload_filter(config)
+        for fd in [3u32, 512, 1024] {
+            data.put_u32_le(16, fd)
+            for nr in [46u32, 307] {
+                data.put_u32_le(0, nr)
+                for n in [0u64, 1, 0x100000001, 2] {
+                    data.put_u64_le(32, n)
+                    let trapped = if nr == 46 { mode == 0 || mode == 4 } else { mode == 0 && (n & 0xffffffff) == 1 }
+                    assert evaluate(filter, data)? == (if trapped { TRACE_SCALAR | nr } else { NOTIFY })
+                }
+            }
+        }
+        data.put_u64_le(16, REDIRECT_INVALID)
+        data.put_u32_le(0, 44)
+        assert evaluate(filter, data)? == NOTIFY
     }
 }

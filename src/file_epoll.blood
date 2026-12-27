@@ -1,0 +1,127 @@
+namespace bvisor
+
+// In all-slot FUSE mode every close and replacement is already
+// observed. Queue lifetime tracking also installs the late close_range
+// filter. Outside this mode require a private, tracked file table.
+// The caller checks the unreaped leader and first-clone boundary.
+fn tracks_epoll_slot(k: Kernel, r: Request) -> bool {
+    if k.system_guest || k.docker || k.queues.shared { return false }
+    if k.vfs.tables.limit == 0 {
+        return k.fuse.enabled && k.fuse.compat && k.posix.tracks_notices
+    }
+    k.vfs.tables.sole_stopped_task(r.tid.to_i32())
+}
+
+// One epoll created by Blood and installed into a tracked table with
+// ADDFD_SEND. The returned slot is its original birth slot. We never
+// transfer ownership to an alias or learn it from a guest descriptor.
+// Any epoll_ctl dirties the registration list, including updates via
+// unknown aliases. Closing or replacing the birth slot ends ownership.
+// The only user is the solitary direct leader before its first clone.
+@derive(Copy)
+struct EpollOwner {
+    listener: i32 = -1
+    tid: u32 = 0
+    number: u32 = 0
+    unchanged: bool = false
+}
+
+fn EpollOwner.owns(o: EpollOwner, r: Request) -> bool {
+    o.listener >= 0 && o.listener == r.fd && o.tid == r.tid && o.number.to_u64() == (r.a & 0xffffffff)
+}
+
+fn EpollOwner.before(mut o: EpollOwner, nr: u32) {
+    if nr == 233 { o.unchanged = false }
+    // Retire even on a failed split or possible rights transfer.
+    // No exclusive claim can survive export to another file table.
+    if nr == 272 || nr == 436 || nr == 46 || nr == 307 { o.listener = -1 }
+}
+
+fn EpollOwner.remove(mut o: EpollOwner, tid: i32, first: u32, last: u32) {
+    if o.listener >= 0 && o.tid == tid.to_u32() && o.number >= first && o.number <= last {
+        o.listener = -1
+    }
+}
+
+test "only an unchanged epoll in its birth slot can reuse a level watch list" {
+    let r = Request { fd: 9, id: 0, tid: 11, nr: 232, a: 3, b: 0, c: 0 }
+    for nr in [233u32, 272, 436, 46, 307] {
+        let o = EpollOwner { listener: 9, tid: 11, number: 3, unchanged: true }
+        o.remove(12, 0, 4)
+        o.remove(11, 4, 8)
+        assert o.owns(r) && o.unchanged
+        o.before(nr)
+        assert !(o.owns(r) && o.unchanged)
+        assert o.owns(r) == (nr == 233)
+        o.remove(11, 3, 3)
+        assert !o.owns(r)
+    }
+}
+
+// A level-only epoll may repeat without any registration changes.
+// Keep one private, non-owning monitor for up to eight ordinary files.
+// A new call must prove the same live registrations by birth and
+// mutation history or a complete fdinfo match. Every target must
+// still match BOTH registration trees.
+// We never sample the caller's epoll or retain a guest description.
+struct LevelFiles {
+    snapshot: str = ""
+    watches: PollWatches = PollWatches {}
+    data: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+fn LevelFiles.retire(mut f: LevelFiles) needs { Linux } {
+    f.watches.retire()
+    f.snapshot = ""
+}
+
+fn level_monitor(w: StreamWait) -> PollWatches {
+    let r = w.request
+    let n = w.interests.len()
+    if n == 0 || n > REPEAT_POLL_LIMIT || w.registrations.len() > 2048 { return PollWatches {} }
+    let p = PollWatches { listener: r.fd, tid: r.tid, count: n }
+    for i in 0..n {
+        let item = w.interests[i]
+        // Only direct, unique target numbers have occurrence zero.
+        // Repeated numbers and stale aliases use the complete lookup.
+        if item.occurrence != 0 || item.events == 0 || (item.events & ~0x15du32) != 0 {
+            return PollWatches {}
+        }
+        p.keys[i] = item.number.to_u64() | (item.events.to_u64() << 32)
+    }
+    p
+}
+
+fn LevelFiles.bind(mut f: LevelFiles, w: StreamWait, move watches: PollWatches, mut owner: EpollOwner) needs { Linux } {
+    if watches.count == 0 || watches.armed != watches.count { watches.retire(); return }
+    for i in 0..watches.count {
+        let item = w.interests[i]
+        if item.hint != item.number { watches.retire(); return }
+        f.data[i] = item.data
+    }
+    f.retire()
+    f.snapshot = w.registrations.clone()
+    f.watches = move watches
+    owner.unchanged = owner.owns(w.request)
+}
+
+fn LevelFiles.sample(f: LevelFiles, mut w: StreamWait, owned: bool) -> Option<u64> needs { Linux } {
+    let r = w.request
+    if f.watches.edge < 0 || f.watches.listener != r.fd || f.watches.tid != r.tid ||
+        (!owned && f.snapshot != w.registrations) || !r.valid() { return .None }
+    let tid = r.tid.to_i64()
+    for i in 0..f.watches.count {
+        let target = (f.watches.keys[i] & 0xffffffff).to_u32()
+        let slot = [(r.a & 0xffffffff).to_u32(), target, 0u32]
+        if (Linux.compare_watch(312, tid, tid, 7, target.to_i64(), slot) ?? -1) != 0 { return .None }
+    }
+    let masks = f.watches.sample(r) ?? { return .None }
+    let count = 0u64
+    for i in 0..masks.len() {
+        let key = f.watches.keys[i]
+        if masks[i] != 0 { count = count + 1 }
+        w.interests.push(StreamInterest { number: (key & 0xffffffff).to_u32(), events: (key >> 32).to_u32(),
+            data: f.data[i], mask: masks[i] })
+    }
+    .Some(count)
+}

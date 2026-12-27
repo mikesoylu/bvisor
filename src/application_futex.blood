@@ -1,0 +1,170 @@
+namespace bvisor
+
+// The one-entry ABI returns index zero, exactly the return value of a
+// scalar wait. Only use that operation when both interfaces are allowed
+// in full. The seccomp recheck must never relax the OCI policy.
+fn word_wait_profile(profile: Option<Profile>) -> bool {
+    let .Some(p) = profile else { return true }
+    unfiltered_interface(p, "futex_waitv") && unfiltered_interface(p, "futex")
+}
+
+@derive(Copy)
+struct FutexWord {
+    address: u64
+    expected: u32
+    op: u32
+}
+
+// One amd64 futex_waitv entry. Preserve all 64 address bits. Use the
+// existing kernel path for a width or mode we do not understand.
+fn wait_word(data: [u8]) -> Option<FutexWord> fails { std.os.Errno } {
+    if data.len() != 24 { fail std.os.Errno { code: 14 } }
+    let flags = std.bytes.load_u32_le(data, 16)
+    if flags != 2 && flags != 130 { return .None }
+    if std.bytes.load_u32_le(data, 20) != 0 || std.bytes.load_u32_le(data, 4) != 0 {
+        fail std.os.Errno { code: 22 }
+    }
+    let address = std.bytes.load_u64_le(data, 8)
+    if (address & 3) != 0 { fail std.os.Errno { code: 22 } }
+    .Some(FutexWord { address, expected: std.bytes.load_u32_le(data, 0), op: flags & 128 })
+}
+
+fn one_untimed_wait(original: [u8]) -> bool {
+    original.len() == REG_SIZE && std.bytes.load_u64_le(original, 120) == 449 &&
+        std.bytes.load_u32_le(original, 104) == 1 && std.bytes.load_u32_le(original, 96) == 0 &&
+        std.bytes.load_u64_le(original, 56) == 0
+}
+
+priv fn FutexWord.translate(w: FutexWord, mut regs: std.bytes.Bytes) {
+    regs.put_u64_le(120, 202)
+    regs.put_u64_le(112, w.address)
+    regs.put_u64_le(104, w.op.to_u64())
+    regs.put_u64_le(96, w.expected.to_u64())
+    for offset in [56u64, 72, 64] { regs.put_u64_le(offset, 0) }
+}
+
+// A blocked call may finish, be interrupted, or be captured. In all
+// three cases restore the original wait vector before a handler or
+// restart can observe the thread. No guest memory is read on return.
+fn restore_word_wait(mut regs: std.bytes.Bytes, original: [u8], word: Option<FutexWord>) -> bool {
+    let .Some(w) = word else { return false }
+    if regs.len() != REG_SIZE || !one_untimed_wait(original) ||
+        std.bytes.load_u64_le(regs, 128) != std.bytes.load_u64_le(original, 128) ||
+        std.bytes.load_u64_le(regs, 120) != 202 || std.bytes.load_u64_le(regs, 112) != w.address ||
+        std.bytes.load_u64_le(regs, 104) != w.op.to_u64() ||
+        std.bytes.load_u64_le(regs, 96) != w.expected.to_u64() { return false }
+    for offset in [56u64, 72, 64] {
+        if std.bytes.load_u64_le(regs, offset) != 0 { return false }
+    }
+    for offset in [120u64, 112, 104, 96, 56, 72, 64] {
+        regs.put_u64_le(offset, std.bytes.load_u64_le(original, offset))
+    }
+    true
+}
+
+priv fn prepare_word_wait(tid: i32, address: u64) -> Option<FutexWord> needs { Linux } fails { std.os.Errno } {
+    if address == 0 { fail std.os.Errno { code: 22 } }
+    let data = stopped_bytes(tid, address, 24) ?? { return .None }
+    let w = wait_word(data)? ?? { return .None }
+    // A mismatch can decide a private wait without sleeping. Shared
+    // mappings require Linux's key lookup. A match always has to be
+    // rechecked atomically with the enqueue in the caller's address space.
+    if w.op == 128 && w.address > 0 && w.address <= 0x7fffffffffff - 3 {
+        if stopped_bytes(tid, w.address, 4) is .Some(current) && std.bytes.load_u32_le(current, 0) != w.expected {
+            fail std.os.Errno { code: 11 }
+        }
+    }
+    .Some(w)
+}
+
+fn stopped_word_wait(mut tracer: CloneTracer, mut k: Kernel, tid: i32, move original: std.bytes.Bytes)
+    needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    ensure(one_untimed_wait(original), "unexpected vector wait stop")?
+    let r = Request { fd: -1, id: 0, tid: tid.to_u32(), nr: 449, a: std.bytes.load_u64_le(original, 112),
+        b: std.bytes.load_u64_le(original, 104), c: std.bytes.load_u64_le(original, 96),
+        e: std.bytes.load_u64_le(original, 72), flags6: std.bytes.load_u32_le(original, 64) }
+    observe_call(mut k, r, false)
+    let regs = original.clone()
+    let word = try { prepare_word_wait(tid, r.a)? } catch {
+        std.os.Errno { code } => {
+            regs.put_u64_le(120, 0xffffffffffffffff)
+            regs.put_u64_le(80, 0xffffffffffffffff - code.to_u64() + 1)
+            platform_set(tid, mut regs)?
+            k.word_answers = k.word_answers + 1
+            let _ = Linux.trace(101, 7, tid.to_i64(), 0, 0)?
+            return
+        },
+    }
+    if word is .Some(w) {
+        w.translate(mut regs)
+        tracer.calls.insert(tid, PendingTranslation { original, tid_output: 0, redirected: true, word })
+        platform_set(tid, mut regs)?
+        k.word_waits = k.word_waits + 1
+        let _ = Linux.trace(101, 24, tid.to_i64(), 0, 0)?
+    } else {
+        let _ = Linux.trace(101, 7, tid.to_i64(), 0, 0)?
+    }
+}
+
+test "a vector wait restores all words only for the original scalar wait" {
+    let data = std.bytes.Bytes.zeroed(24)
+    data.put_u64_le(0, 0xffffffff)
+    data.put_u64_le(8, 0x123456780)
+    for flags in [2u32, 130] {
+        data.put_u32_le(16, flags)
+        let w = wait_word(data)? ?? { fail std.os.Errno { code: 22 } }
+        assert w.expected == 0xffffffff && w.address == 0x123456780 && w.op == (flags & 128)
+        let original = std.bytes.Bytes.zeroed(REG_SIZE)
+        original.put_u64_le(120, 449)
+        original.put_u64_le(112, 0x19000)
+        original.put_u64_le(104, 0x100000001)
+        original.put_u64_le(96, 0x100000000)
+        original.put_u64_le(72, 0xffffffff)
+        original.put_u64_le(64, 0xfedcba987)
+        original.put_u64_le(128, 0x400100)
+        let regs = original.clone()
+        w.translate(mut regs)
+        regs.put_u64_le(80, 0xfffffffffffffe00)
+        for offset in [120u64, 112, 104, 96, 56, 72, 64, 128] {
+            let wrong = regs.clone()
+            wrong.put_u64_le(offset, std.bytes.load_u64_le(regs, offset) + 1)
+            assert !restore_word_wait(mut wrong, original, .Some(w))
+        }
+        assert restore_word_wait(mut regs, original, .Some(w))
+        for offset in [120u64, 112, 104, 96, 56, 72, 64, 128] {
+            assert std.bytes.load_u64_le(regs, offset) == std.bytes.load_u64_le(original, offset)
+        }
+        assert std.bytes.load_u64_le(regs, 80) == 0xfffffffffffffe00
+    }
+    for offset in [4u64, 8, 20] {
+        let bad = data.clone()
+        bad.put_u32_le(offset, 1)
+        assert (try wait_word(bad)).is_err()
+    }
+    data.put_u32_le(16, 3)
+    assert wait_word(data)?.is_none()
+}
+
+test "only unrestricted traced one-word waits can change the atomic interface" {
+    for name in ["futex", "futex_waitv"] {
+        let profile = Profile { defaultAction: "SCMP_ACT_ALLOW", syscalls: [
+            Syscall { names: [name.clone()], action: "SCMP_ACT_ALLOW",
+                args: [Argument { index: 1, op: "SCMP_CMP_EQ", value: 1 }] }] }
+        assert !word_wait_profile(.Some(profile)) && word_wait_profile(.None)
+    }
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(0, 449)
+    data.put_u32_le(4, 0xc000003e)
+    for mode in 0..4 {
+        let policy = workload_filter(FilterConfig { word_wait: mode != 1, system_guest: mode == 2,
+            backend: if mode == 3 { TrapPlatform.Notify } else { TrapPlatform.Systrap } })
+        for n in [1u64, 0x100000001, 2, 128] {
+            data.put_u64_le(24, n)
+            for timeout in [0u64, 1, 0x100000000] {
+                data.put_u64_le(40, timeout)
+                let selected = mode == 0 && (n & 0xffffffff) == 1 && timeout == 0
+                assert evaluate(policy, data)? == if selected { TRACE_SCALAR | 449 } else { ALLOW }
+            }
+        }
+    }
+}

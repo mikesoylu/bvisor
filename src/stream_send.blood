@@ -39,8 +39,20 @@ priv fn stream_complete(mut d: UdpDomain, index: u64, fd: i32, r: Request, n: u6
         // This prefix is already visible to the peer. Even if a
         // signal cancels the listener before it can reply, the traced
         // caller must return the accepted prefix instead of retrying.
-        if n > 0 { d.replies.accept(r, n, 0) }
+        if n > 0 && d.replies.tracked(r) {
+            d.replies.accept(r, n, 0)
+            d.tcp.send_receipts = d.tcp.send_receipts + 1
+        }
         r.respond(n, 0)
+        return
+    }
+    if r.nr == 307 && (r.c & 0xffffffff) == 1 && d.replies.tracked(r) {
+        // The stopped thread publishes msg_len on its way out of the
+        // inert marker. Keep the byte count even when a signal cancels
+        // this notification after the stream accepted the data.
+        d.replies.accept(r, n, 0)
+        d.tcp.send_receipts = d.tcp.send_receipts + 1
+        r.respond(1, 0)
         return
     }
     {
@@ -56,13 +68,29 @@ priv fn stream_complete(mut d: UdpDomain, index: u64, fd: i32, r: Request, n: u6
 
 // POLLOUT can disappear at a quarter of a Unix stream's send buffer
 // while an immediate nonblocking write still fits. Commit any accepted
-// prefix here and enter the listener only on a real EAGAIN. Its normal
-// parser takes a fresh, fully checked snapshot before it can park.
-fn ready_stream_send(fd: i32, r: Request) -> Option<u64> needs { Linux } fails { std.os.Errno } {
-    if !r.high_transfer() || r.nr != 46 { return .None }
-    let blocking = (r.c & 64) == 0 && (Linux.fcntl(fd, 3, 0)? & 0x800) == 0
-    try { .Some(local_send(fd, r)?.0) } catch {
-        std.os.Errno { code: 11 } if blocking => .None,
+// prefix here and enter the listener only on a real EAGAIN. Keep the
+// checked bytes of a bounded private send across that transition.
+fn ready_stream_send(fd: i32, r: Request, cookie: u64, room: bool, mut plan: DeferredTransfer)
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    if !r.high_transfer() || (r.nr != 46 && r.nr != 307) { return .None }
+    let entry = if r.nr == 307 {
+        if mmsg_limit(r)? != 1 { return .None }
+        mmsg_entry(r, 0)?
+    } else { r }
+    let blocking = (entry.c & 64) == 0 && (Linux.fcntl(fd, 3, 0)? & 0x800) == 0
+    let io = udp_io(entry, entry.flags6.to_u64())?
+    let packet = local_stream_payload(entry, io)?
+    try { .Some(stream_write(fd, r, io.flags, packet)?) } catch {
+        std.os.Errno { code: 11 } if blocking => {
+            if room && io.name == 0 && io.control_size == 0 && r.file_listener() >= 0 &&
+                message_send_wait(r, packet.len()) {
+                plan.listener = r.file_listener()
+                plan.cookie = cookie
+                plan.size = packet.len()
+                plan.payload = move packet
+            }
+            .None
+        },
         _ => ?,
     }
 }

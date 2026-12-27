@@ -1,26 +1,24 @@
 namespace bvisor
 
-// poll and ppoll already reach the listener for bounded sets on
-// private networks. A zero timespec has no remaining-time copyout.
-// Mixed polls with an immediate result can finish here even with a
-// timeout. Never enqueue a wait or change the caller's signal mask.
-priv fn file_poll_deadline(r: Request, network: bool, queued: bool) -> Option<u64>
+// A zero timespec is input only. A positive ppoll also publishes
+// time left after a successful copyout. Snapshot both inputs before
+// sampling any description, including when the two ranges overlap.
+priv fn poll_input(r: Request) -> (std.bytes.Bytes, u64)
     needs { Linux, std.sys.Clock } fails { std.os.Errno } {
-    if r.b == 0 || r.b > UDP_POLL_FILES || (network && !queued && r.b == 1) { return .None }
-    // An ordinary poll has no timeout pointer. With a nonzero
-    // timeout, reply only for an immediately ready set. There is
-    // no remainder to publish for either poll or an untimed ppoll.
-    if r.nr == 7 {
-        return if (r.c & 0xffffffff) == 0 { .Some(0) } else { .Some(STREAM_UNTIMED) }
+    let bytes = r.b * 8
+    if r.nr == 7 || (r.nr == 271 && r.c == 0) {
+        let end = if r.nr == 7 && (r.c & 0xffffffff) == 0 { 0u64 } else { STREAM_UNTIMED }
+        return (r.input(r.a, bytes)?, end)
     }
-    if r.nr != 271 { return .None }
-    if r.c == 0 { return .Some(STREAM_UNTIMED) }
-    let timeout = r.input(r.c, 16)?
-    let sec = std.bytes.load_u64_le(timeout, 0)
-    let ns = std.bytes.load_u64_le(timeout, 8)
-    if sec == 0 && ns == 0 { return .Some(0) }
-    if sec > 9223372035 || ns >= 1000000000 { return .None }
-    .Some(std.sys.Clock.now() + sec * 1000000000 + ns)
+    if r.nr != 271 || r.c > 0x8000000000000000 - 16 || r.a == 0 || r.a > 0x8000000000000000 - bytes {
+        fail std.os.Errno { code: 14 }
+    }
+    let input = readiness_input(r, [r.a, bytes, r.c, 16], bytes + 16)?
+    let sec = std.bytes.load_u64_le(input, bytes)
+    let ns = std.bytes.load_u64_le(input, bytes + 8)
+    if sec > 9223372035 || ns >= 1000000000 { fail std.os.Errno { code: 22 } }
+    let end = if sec == 0 && ns == 0 { 0u64 } else { std.sys.Clock.now() + sec * 1000000000 + ns }
+    (move input, end)
 }
 
 // Poll each slot through one live pin. No borrowed description can
@@ -62,12 +60,11 @@ priv fn file_revents(k: Kernel, task: i64, r: Request, number: u32, events: u32,
     }
     let wake = auxiliary_source(fd, info, k.filesystems, k.posix)?
     watches.remember(fd, wake)
-    source_readiness(mut scan, r, fd, wake, events | 24, k.posix)?
+    source_readiness(mut scan, r, fd, wake, events | 24, k.posix, k.vfs.tables, number)?
 }
 
-priv fn sample_files(mut k: Kernel, r: Request, access: InlineAccess, repeat: bool)
+priv fn sample_files(mut k: Kernel, r: Request, access: InlineAccess, repeat: bool, entries: [u8])
     -> Vec<u32> needs { Linux } fails { std.os.Errno } {
-    let entries = r.input(r.a, r.b * 8)?
     let watches = PollWatches {}
     errdefer watches.retire()
     if repeat && r.b <= REPEAT_POLL_LIMIT {
@@ -91,6 +88,7 @@ priv fn sample_files(mut k: Kernel, r: Request, access: InlineAccess, repeat: bo
         let events = std.bytes.load_u16_le(entries, i * 8 + 4).to_u32()
         results.push(file_revents(k, task, r, number, events, mut scan, mut watches)?)
     }
+    k.vfs.queue_polls = k.vfs.queue_polls + scan.watched_queues
     if watches.count > 0 && watches.armed == watches.count { k.vfs.poll_watches = move watches }
     else { watches.retire() }
     results
@@ -98,19 +96,20 @@ priv fn sample_files(mut k: Kernel, r: Request, access: InlineAccess, repeat: bo
 
 // All rows must qualify before writing any output. A failure during
 // copyout is final, even if earlier entries have already been stored.
-priv fn poll_files(mut k: Kernel, tasks: Vec<Task>, r: Request, network: bool, solo: bool) -> bool
+fn poll_files(mut k: Kernel, tasks: Vec<Task>, r: Request, solo: bool) -> Option<(u64, u32)>
     needs { Linux, std.sys.Clock } {
-    if !k.private_tcp_options || k.system_guest || k.restricted.contains(r.fd) ||
-        !k.routes.udp.enabled || k.routes.udp.external { return false }
-    let limit = file_poll_deadline(r, network, !k.posix.contents.pinned.is_empty()) ?? { return false }
-    let end = limit ?? { return false }
-    if !network && k.posix.contents.pinned.is_empty() && r.b > (r.open_files_limit() ?? 0) { return false }
+    if !k.private_tcp_options || k.system_guest || k.restricted.contains(r.file_listener()) ||
+        !k.routes.udp.enabled || k.routes.udp.external { return .None }
+    let network = !k.routes.udp.endpoints.is_empty() || !k.routes.udp.tcp.sockets.is_empty()
+    if r.b == 0 || r.b > UDP_POLL_FILES || (network && k.posix.contents.pinned.is_empty() && r.b == 1) { return .None }
+    let (input, end) = poll_input(r) ?? { return .None }
+    if !network && k.posix.contents.pinned.is_empty() && r.b > (r.open_files_limit() ?? 0) { return .None }
     let access = output_access(tasks, r)
     let repeat = !network && solo && access.use_vm && !k.shared_vm && !k.queues.shared
-    let results = sample_files(mut k, r, access, repeat) ?? { return false }
+    let results = sample_files(mut k, r, access, repeat, input.view_range(0, r.b * 8)) ?? { return .None }
     let ready = 0u64
     for mask in results { if mask != 0 { ready = ready + 1 } }
-    if end != 0 && ready == 0 { return false }
+    if end != 0 && ready == 0 { return .None }
     let pins = SubmissionPins { access }
     defer release_pins(pins)
     if access.use_vm && results.len() > 1 && (r.a & 1) == 0 {
@@ -122,20 +121,19 @@ priv fn poll_files(mut k: Kernel, tasks: Vec<Task>, r: Request, network: bool, s
             masks.push_u16_le(results[i].to_u16())
             fields.push(AioSlice { address: r.a + i * 8 + 6, size: 2 })
         }
-        if (copy_read(mut pins, r, masks, fields) ?? 0) != masks.len() { r.respond(0, 14); return true }
+        if (copy_read(mut pins, r, masks, fields) ?? 0) != masks.len() { return .Some((0, 14)) }
     } else {
         for i in 0..results.len() {
             let mask = results[i]
             let code = pins.output(r, r.a + i * 8 + 6, [(mask & 255).to_u8(), (mask >> 8).to_u8()])
-            if code != 0 { r.respond(0, code); return true }
+            if code != 0 { return .Some((0, code)) }
         }
     }
     if end != 0 && end != STREAM_UNTIMED {
         let w = StreamWait { request: r, deadline: end, closer: k.completions }
         w.remaining(std.sys.Clock.now(), r.c, mut pins)
     }
-    r.respond(ready, 0)
-    true
+    .Some((ready, 0))
 }
 
 // All mediated poll paths share the same soft limit, even if the
@@ -153,6 +151,10 @@ fn application_poll(mut k: Kernel, tasks: Vec<Task>, request: Request, solo: boo
         k.vfs.file_polls = k.vfs.file_polls + 1
         return false
     }
-    if poll_files(mut k, tasks, r, network, solo) { k.vfs.file_polls = k.vfs.file_polls + 1; false }
+    if poll_files(mut k, tasks, r, solo) is .Some(result) {
+        k.vfs.file_polls = k.vfs.file_polls + 1
+        r.respond(result.0, result.1)
+        false
+    }
     else { udp_poll(mut k.routes.udp, r, k.completions, solo, k.filesystems, k.posix, k.vfs.tables, output_access(tasks, r)) }
 }

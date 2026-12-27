@@ -257,7 +257,126 @@ if "edges" in sys.argv:
     sys.exit(0)
 
 
+def repeated_files():
+    # Keep the numeric descriptor and data words constant while the
+    # underlying eventfd, registration or epoll instance changes.
+    old = os.eventfd(1, os.EFD_NONBLOCK)
+    target = os.dup(old)
+    empty = os.eventfd(0, os.EFD_NONBLOCK)
+    key = 0xffff0000aaaabbbb
+
+    def verify(ep, expected):
+        for nr in calls * 2:
+            assert sorted(wait(ep, 4, nr)) == sorted(expected), (nr, expected)
+
+    def changed_arguments(ep, ready):
+        # The watch list is constant. Each wait still has its own
+        # signed count and caller-supplied result range.
+        buf = (c.c_ubyte * record.size)()
+        good = c.addressof(buf)
+        for nr in calls:
+            timeout = (c.c_long * 2)() if nr == 441 else 0
+            for n, addr, code in [(0, good, errno.EINVAL), (-1, good, errno.EINVAL),
+                                  (178956971, good, errno.EINVAL), (1, -4, errno.EFAULT),
+                                  (1, 0, errno.EFAULT if ready else 0)]:
+                rc = libc.syscall(nr, ep, c.c_void_p(addr), n, timeout, None, c.c_size_t(8))
+                assert rc == (-1 if code else 0) and (not code or c.get_errno() == code), (
+                    nr, n, addr, code, rc, c.get_errno())
+
+    try:
+        with select.epoll() as a, select.epoll() as b:
+            ep = a.fileno()
+            watch(ep, target, key)
+            verify(ep, [(IN, key)])
+            changed_arguments(ep, True)
+            assert os.eventfd_read(old) == 1
+            verify(ep, [])
+            changed_arguments(ep, False)
+            os.eventfd_write(target, 1)
+            watch(ep, target, 77, 3)
+            verify(ep, [(IN, 77)])
+            # Change just the opaque data after warming the set.
+            watch(ep, target, key, 3)
+            verify(ep, [(IN, key)])
+            os.dup2(empty, target)
+            watch(b.fileno(), target, key)
+            verify(b.fileno(), [])
+            # A closed slot still has a live alias in the first set.
+            verify(ep, [(IN, key)])
+            watch(ep, target, key)
+            verify(ep, [(IN, key)])
+            os.eventfd_write(empty, 1)
+            verify(ep, [(IN, key), (IN, key)])
+            os.close(old)
+            old = -1
+            verify(ep, [(IN, key)])
+            event = record.pack(IN | select.EPOLLONESHOT, key)
+            assert libc.epoll_ctl(ep, 3, target, event) == 0
+            assert wait(ep, 1) == [(IN, key)]
+            verify(ep, [])
+            watch(ep, target, key, 3)
+            verify(ep, [(IN, key)])
+            # A level event can also complete a positive or unbounded wait.
+            buf = (c.c_ubyte * record.size)()
+            for nr in calls:
+                timeout = (c.c_long * 2)(1, 0)
+                duration = timeout if nr == 441 else 1000
+                assert libc.syscall(nr, ep, buf, 1, duration, None, 8) == 1
+                assert record.unpack(buf) == (IN, key)
+                assert list(timeout) == [1, 0]
+    finally:
+        if old >= 0:
+            os.close(old)
+        os.close(target)
+        os.close(empty)
+
+
+def owned_files():
+    # Both epolls watch the same live target. Only their user data
+    # distinguishes them. Replace the newest birth slot after warming
+    # the set, then do the same with an alias update and a range close.
+    target = os.eventfd(1, os.EFD_NONBLOCK)
+    try:
+        with select.epoll() as source:
+            other = source.fileno()
+            watch(other, target, 11)
+            for how in ("dup2", "dup3", "range", "close"):
+                with select.epoll() as owner:
+                    ep = owner.fileno()
+                    watch(ep, target, 22)
+                    for nr in calls * 2:
+                        assert wait(ep, 1, nr) == [(IN, 22)]
+                    alias = os.dup(ep)
+                    try:
+                        watch(alias, target, 33, 3)
+                        for nr in calls * 2:
+                            assert wait(ep, 1, nr) == [(IN, 33)]
+                        assert libc.epoll_ctl(alias, 2, target, None) == 0
+                        assert wait(ep, 1) == []
+                        watch(alias, target, 44)
+                        for nr in calls * 2:
+                            assert wait(ep, 1, nr) == [(IN, 44)]
+                    finally:
+                        os.close(alias)
+                    if how == "range":
+                        assert libc.syscall(436, ep, ep, 0) == 0, c.get_errno()
+                        assert os.dup(other) == ep
+                    elif how == "close":
+                        os.close(ep)
+                        assert os.dup(other) == ep
+                    elif how == "dup3":
+                        assert libc.dup3(other, ep, os.O_CLOEXEC) == ep
+                    else:
+                        os.dup2(other, ep)
+                    for nr in calls * 2:
+                        assert wait(ep, 1, nr) == [(IN, 11)]
+    finally:
+        os.close(target)
+
+
 def file_only():
+    owned_files()
+    repeated_files()
     # No Internet socket has been created. An idle pipe takes the
     # place of a below-threshold stream for the rotation checks.
     rd, wr = os.pipe()

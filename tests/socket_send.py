@@ -93,6 +93,37 @@ def batch(tx, rx):
     assert not select.select([rx], [], [], .02)[0]
 
 
+def vector_resume(tx, rx, batch=False, alarms=False):
+    # Keep the sender's table private. The peer makes room only
+    # after a blocking gather with leading and trailing empty iovecs.
+    sent = fill(tx)
+    pid = os.fork()
+    if not pid:
+        time.sleep(.008 if alarms else .08)
+        drain(rx, sent)
+        os._exit(0)
+    try:
+        if alarms:
+            signal.setitimer(signal.ITIMER_REAL, .005, .0008)
+        payload = [b"", b"stream", b"", b" bytes", b""]
+        if batch:
+            libc = c.CDLL(None, use_errno=True)
+            parts = [c.create_string_buffer(p) for p in payload]
+            vec = c.create_string_buffer(b"".join(struct.pack("=QQ", c.addressof(p), len(p.raw)-1)
+                                                 for p in parts))
+            header = (c.c_ulong * 8)(0, 0, c.addressof(vec), len(parts), 0, 0, 0, 0xfeed0000aaaaaaaa)
+            assert libc.sendmmsg(tx.fileno(), header, 1, FLAGS) == 1, c.get_errno()
+            assert header[7] == 0xfeed00000000000c, hex(header[7])
+        else:
+            assert tx.sendmsg(payload, [], FLAGS) == 12
+    finally:
+        if alarms:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        assert os.waitpid(pid, 0) == (pid, 0)
+    assert rx.recv(12, socket.MSG_WAITALL) == b"stream bytes"
+    assert not select.select([rx], [], [], .02)[0], rx.recv(128, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+
+
 def shutdown(tx, rx):
     sent = fill(tx)
     tx.setsockopt(1, socket.SO_SNDTIMEO, struct.pack('ll', 2, 0))
@@ -141,6 +172,22 @@ def exercise(tx, rx):
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
+    if not scalar and tx.family in (socket.AF_INET, socket.AF_INET6):
+        # The socket is still full. Neither an immediate EAGAIN nor an
+        # interrupted batch can publish a length or send anything later.
+        libc = c.CDLL(None, use_errno=True)
+        value = c.create_string_buffer(b"discard")
+        vec = (c.c_ulong * 2)(c.addressof(value), 7)
+        header = (c.c_ulong * 8)(0, 0, c.addressof(vec), 1, 0, 0, 0, 0xfeed0000aaaaaaaa)
+        assert libc.sendmmsg(tx.fileno(), header, 1, NOW) == -1 and c.get_errno() == errno.EAGAIN
+        previous = signal.signal(signal.SIGALRM, lambda *_: None)
+        signal.setitimer(signal.ITIMER_REAL, .05)
+        try:
+            assert libc.sendmmsg(tx.fileno(), header, 1, FLAGS) == -1 and c.get_errno() == errno.EINTR
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+        assert header[7] == 0xfeed0000aaaaaaaa
     drain(rx, sent)
     assert not select.select([rx], [], [], .03)[0]
 
@@ -243,6 +290,21 @@ if 'barrier' in globals():
             drain(server, sent)
             assert not select.select([server], [], [], .03)[0]
             os.write(1, b'canceled\n')
+elif 'receipt_rounds' in globals():
+    # Interrupt a full socket while its peer makes room. A restart
+    # before the first byte may retry. After that it must never replay.
+    signal.signal(signal.SIGALRM, lambda *_: None)
+    signal.siginterrupt(signal.SIGALRM, False)
+    with socket.socket() as listener, socket.socket() as client:
+        listener.setsockopt(1, socket.SO_RCVBUF, 4096)
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        client.connect(listener.getsockname())
+        with listener.accept()[0] as server:
+            for _ in range(receipt_rounds):
+                for batch_call in (False, True):
+                    vector_resume(client, server, batch=batch_call, alarms=True)
+    print("stream receipts passed")
 elif 'unix_stream' in globals():
     left, right = socket.socketpair()
     with left, right:
@@ -264,6 +326,8 @@ else:
                 exercise(client, server)
                 exercise(server, client)
                 if not scalar:
+                    vector_resume(client, server)
+                    vector_resume(client, server, batch=True)
                     batch(client, server)
                 shutdown(server, client)
     print('TCP send waits passed')

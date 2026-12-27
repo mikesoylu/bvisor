@@ -209,6 +209,27 @@ static void unchanged_credentials(uid_t user, gid_t group) {
     identity(user, user, group, group);
 }
 
+static void thread_limits(void) {
+    pid_t tid = (pid_t)syscall(SYS_gettid);
+    for (int id = 0; id < RLIM_NLIMITS; ++id) {
+        struct rlimit by_tid, by_zero, by_self;
+        CHECK(syscall(SYS_prlimit64, tid, id, NULL, &by_tid) == 0);
+        CHECK(syscall(SYS_prlimit64, 0, id, NULL, &by_zero) == 0);
+        CHECK(syscall(SYS_getrlimit, id, &by_self) == 0);
+        CHECK(by_zero.rlim_cur == by_tid.rlim_cur && by_self.rlim_cur == by_tid.rlim_cur);
+        CHECK(by_zero.rlim_max == by_tid.rlim_max && by_self.rlim_max == by_tid.rlim_max);
+    }
+    // The leader retains its original credentials until this worker
+    // execs. An explicit leader target uses the caller's permission check.
+    struct rlimit leader;
+    long rc = syscall(SYS_prlimit64, getpid(), RLIMIT_NOFILE, NULL, &leader);
+    if (getpid() == tid) {
+        CHECK(rc == 0);
+    } else {
+        CHECK(rc == -1 && errno == EPERM);
+    }
+}
+
 static void thread_ids(uid_t saved, gid_t saved_group) {
     uid_t r, e, s;
     gid_t gr, ge, gs, groups[3];
@@ -231,6 +252,14 @@ static void thread_ids(uid_t saved, gid_t saved_group) {
     struct __user_cap_data_struct caps[2];
     CHECK(syscall(SYS_capget, &header, caps) == 0);
     CHECK(!caps[0].effective && !caps[0].permitted);
+    header.pid = (int)syscall(SYS_gettid);
+    CHECK(syscall(SYS_capget, &header, caps) == 0);
+    CHECK(!caps[0].effective && !caps[0].permitted);
+    CHECK(syscall(SYS_capset, &header, caps) == 0);
+    if (header.pid != getpid()) {
+        header.pid = getpid();
+        CHECK(syscall(SYS_capset, &header, caps) == -1 && errno == EPERM);
+    }
     header.pid = getpid();
     CHECK(syscall(SYS_capget, &header, caps) == 0);
     CHECK(!!(caps[0].effective & (1u << CAP_SETUID)) == (saved == 124));
@@ -265,6 +294,7 @@ static void *credential_thread(void *unused) {
     CHECK(setfsuid(124) == 123 && setfsuid(-1) == 124);
     CHECK(setfsgid(457) == 456 && setfsgid(-1) == 457);
     thread_ids(124, 457);
+    thread_limits();
     pthread_barrier_wait(&changed);
     pthread_barrier_wait(&changed);
     // Non-leader exec replaces the leader's TID and resets the saved
@@ -1963,6 +1993,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && strcmp(argv[1], "after-thread-exec") == 0) {
         thread_ids(123, 456);
+        thread_limits();
         test_unix_caller(getpid());
         puts("Docker thread credentials passed");
         return 0;

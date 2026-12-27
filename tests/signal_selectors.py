@@ -63,6 +63,44 @@ if stage in ("live", "reaped"):
 
     if stage == "reaped":
         finish()
+elif stage in ("files", "delegated", "failed", "signal_then_file"):
+    watch = select.epoll()
+    counter = os.eventfd(1, os.EFD_NONBLOCK)
+    if stage == "delegated":
+        # Target zero is outside the worker's private slot range.
+        saved = os.dup(0)
+        try:
+            os.dup2(counter, 0)
+            watch.register(0, select.EPOLLIN)
+            assert watch.poll(0) == [(0, select.EPOLLIN)]
+            watch.unregister(0)
+        finally:
+            os.dup2(saved, 0)
+            os.close(saved)
+    if stage == "signal_then_file":
+        # An ordinary ADD must never undo a prior signal registration.
+        watch.register(fd, select.EPOLLIN | select.EPOLLET)
+    watch.register(counter, select.EPOLLIN)
+    assert watch.poll(0) == [(counter, select.EPOLLIN)]
+    watch.modify(counter, select.EPOLLIN | select.EPOLLET)
+    assert watch.poll(0) == [(counter, select.EPOLLIN)]
+    if stage == "failed":
+        try:
+            watch.register(counter, select.EPOLLIN)
+        except FileExistsError:
+            pass
+        else:
+            raise AssertionError("the second ADD must fail")
+    watch.unregister(counter)
+    os.close(counter)
+    if stage == "signal_then_file":
+        os.kill(os.getpid(), two)
+        assert not watch.poll(0)
+        replace(alias, second)
+        assert watch.poll(0) == [(fd, select.EPOLLIN)]
+        receive(fd, two)
+        replace(fd, first)
+    watch.close()
 elif stage in ("joined", "watched"):
     import threading
     watch = select.epoll() if stage == "watched" else None

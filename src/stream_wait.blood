@@ -89,7 +89,13 @@ priv fn select_input(r: Request, width: u64) -> std.bytes.Bytes needs { Linux } 
         remote.push(length)
         size = size + length
     }
-    if size == 0 || size > 400 || !r.valid() { fail std.os.Errno { code: 14 } }
+    readiness_input(r, remote, size)?
+}
+
+// Each select or ppoll snapshot uses one bounded scatter/gather
+// syscall. A partial read leaves both the guest and all caches alone.
+fn readiness_input(r: Request, remote: [u64], size: u64) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    if size == 0 || size > 16 + 8 * UDP_POLL_FILES || !r.valid() { fail std.os.Errno { code: 14 } }
     let ptr = checked_alloc(size)?
     defer Linux.free(ptr)
     let n = Linux.peek(r.tid.to_i32(), [ptr, size], 1, remote, remote.len()/2, 0)?
@@ -157,16 +163,21 @@ priv fn StreamWait.epoll_info(w: StreamWait) -> str needs { Linux } fails { Erro
     bounded_proc_lines("/proc/self/fdinfo/$ep", 8192)?
 }
 
+// The result array and signed maxevents are independent of the
+// registration list. A repeated call can change both freely.
+priv fn epoll_result_range(r: Request) -> bool {
+    let n = r.c & 0xffffffff
+    n > 0 && n <= 178956970 && r.b != 0 && r.b <= 0x7fffffffffff - n*12
+}
+
 // An immediate result can exclude an edge-triggered or one-shot
 // watch which is not ready. Only the calling thread can consume an
 // actual event from those watches.
 priv fn StreamWait.epoll_set(mut w: StreamWait, thresholds: bool) -> bool
     needs { Linux } fails { Error, std.os.Errno } {
-    let r = w.request
-    let n = r.c & 0xffffffff
-    if n == 0 || n > 178956970 || r.b == 0 || r.b > 0x7fffffffffff - n*12 { return false }
+    if !epoll_result_range(w.request) { return false }
     let offsets = Map.new<i32, u32>()
-    w.registrations = w.epoll_info()?
+    if w.registrations.is_empty() { w.registrations = w.epoll_info()? }
     for line in w.registrations.lines() {
         if !line.starts_with("tfd:") { continue }
         let item = parse_interest(line)?
@@ -358,6 +369,13 @@ priv fn constant_alias(r: Request, pin: i32, item: StreamInterest) -> bool needs
 
 priv fn StreamWait.sample(mut w: StreamWait, d: UdpDomain, files: SyncDomain, queues: PosixQueues, tables: FileTables, access: InlineAccess)
     -> (bool, u64) needs { Linux } fails { Error, std.os.Errno } {
+    let empty = PollWatches {}
+    w.scan(d, files, queues, tables, access, mut empty)?
+}
+
+priv fn StreamWait.scan(mut w: StreamWait, d: UdpDomain, files: SyncDomain, queues: PosixQueues, tables: FileTables,
+    access: InlineAccess, mut watches: PollWatches) -> (bool, u64)
+    needs { Linux } fails { Error, std.os.Errno } {
     if w.edge >= 0 {
         if w.watch_edge {
             for _ in 0..w.interests.len() { if read_edge(w.edge)? == 0 { break } }
@@ -399,16 +417,17 @@ priv fn StreamWait.sample(mut w: StreamWait, d: UdpDomain, files: SyncDomain, qu
         let (fd, cookie, wake, hint) = w.pin(item, task, d, files, queues, mut search)?
         if compare && wake == WAIT_STATIC { constant = fd }
         defer { if fd != constant { close(fd) } }
+        if watches.count != 0 && wake != 0 { watches.remember(fd, wake) }
         scan.private_queue = false
         let (mask, guarded) = if wake == 0 { ip_interest(d, cookie, fd, item.events, mut scan.live)? }
-            else { (source_readiness(mut scan, w.request, fd, wake, item.events, queues)?, false) }
+            else { (source_readiness(mut scan, w.request, fd, wake, item.events, queues, tables, hint)?, false) }
         if guarded || scan.private_queue { active = true }
         if wake == WAIT_QUEUE {
             let bit = 1u64 << j
             if w.edge < 0 && scan.private_queue { w.private_queues = w.private_queues | bit }
             if w.edge >= 0 && (w.private_queues & bit) != 0 && !scan.private_queue {
                 w.watch_queue(fd, j)?
-                mask = source_readiness(mut scan, w.request, fd, wake, item.events, queues)?
+                mask = source_readiness(mut scan, w.request, fd, wake, item.events, queues, tables, hint)?
             }
         }
         if mask != 0 { count = count + 1 }
@@ -431,6 +450,15 @@ fn StreamWait.remaining(w: StreamWait, now: u64, ptr: u64, mut pins: SubmissionP
 priv fn StreamWait.deliver(w: StreamWait, count: u64, now: u64, access: InlineAccess) needs { Linux } {
     let r = w.request
     if !r.valid() { return }
+    let result = w.copy_result(count, now, access)
+    r.respond(result.0, result.1)
+}
+
+// Reading a set never consumes an event. After the first output
+// attempt a partial copy is final on both paths.
+priv fn StreamWait.copy_result(w: StreamWait, count: u64, now: u64, access: InlineAccess)
+    -> (u64, u32) needs { Linux } {
+    let r = w.request
     let pins = SubmissionPins { access }
     defer release_pins(pins)
     if r.nr == 23 || r.nr == 270 {
@@ -456,18 +484,19 @@ priv fn StreamWait.deliver(w: StreamWait, count: u64, now: u64, access: InlineAc
         }
         // Preserve read, write, exception order for overlapping sets.
         // A fault after a successful prefix is final.
-        if (copy_read(mut pins, r, data, fields) ?? 0) != data.len() { r.respond(0, 14); return }
+        if (copy_read(mut pins, r, data, fields) ?? 0) != data.len() { return (0, 14) }
         w.remaining(now, r.e, mut pins)
-        r.respond(bits, 0)
+        return (bits, 0)
     } else if r.nr == 7 || r.nr == 271 {
         for i in 0..w.interests.len() {
             let mask = w.interests[i].mask
             let code = pins.output(r, r.a + i*8 + 6, [mask.to_u8(), (mask >> 8).to_u8()])
-            if code != 0 { r.respond(0, code); return }
+            if code != 0 { return (0, code) }
         }
         if r.nr == 271 { w.remaining(now, r.c, mut pins) }
-        r.respond(count, 0)
+        return (count, 0)
     }
+    (0, 22)
 }
 
 priv fn StreamWait.finish(w: StreamWait, count: u64, now: u64, access: InlineAccess, mut order: EpollOrder)
@@ -651,6 +680,52 @@ priv fn StreamWait.file_sources(w: StreamWait) -> bool {
     dynamic
 }
 
+// For a level-triggered set, inspecting a source consumes no event.
+// Use the same per-epoll rotation as virtual sockets, including when
+// a peer takes the next turn. Check the live registrations before
+// every sample. Leave edges, one-shot delivery and sleeping calls
+// to the issuing thread. A pending queue has its own wake protocol.
+fn file_epoll(mut k: Kernel, tasks: Vec<Task>, r: Request, solo: bool) -> bool
+    needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    if (r.nr != 232 && r.nr != 281 && r.nr != 441) || !epoll_result_range(r) ||
+        !k.private_tcp_options || k.system_guest ||
+        k.docker || !k.routes.udp.isolated() || k.restricted.contains(r.fd) || !k.posix.contents.pinned.is_empty() ||
+        !k.routes.udp.endpoints.is_empty() || !k.routes.udp.tcp.sockets.is_empty() { return false }
+    let now = std.sys.Clock.now()
+    let end = stream_deadline(r, now)?
+    let w = StreamWait { request: r, closer: k.completions, deadline: end }
+    let access = output_access(tasks, r)
+    let repeat = solo && access.use_vm && !k.shared_vm && !k.queues.shared && k.io_rings.is_empty() && k.aio.is_empty()
+    if repeat {
+        let owned = k.vfs.tables.epoll.unchanged && k.vfs.tables.epoll.owns(r) && tracks_epoll_slot(k, r)
+        if !owned {
+            // This PID belongs to our unreaped direct child. Read the live
+            // record without opening another description of the epoll.
+            if !r.valid() { return false }
+            let number = r.a & 0xffffffff
+            w.registrations = bounded_proc_lines("/proc/${r.tid}/fdinfo/$number", 8192)?
+            if !r.valid() { return false }
+        }
+        if k.vfs.level_files.sample(mut w, owned) is .Some(count) {
+            if count == 0 && now < end { return false }
+            w.deliver_epoll(count, mut k.routes.udp.tcp.order, access)
+            if owned { k.vfs.owned_epolls = k.vfs.owned_epolls + 1 }
+            k.vfs.level_hits = k.vfs.level_hits + 1
+            k.vfs.file_epolls = k.vfs.file_epolls + 1
+            return true
+        }
+    }
+    if !w.epoll_set(false)? { return false }
+    let watches = if repeat { level_monitor(w) } else { PollWatches {} }
+    errdefer watches.retire()
+    let (active, count) = w.scan(k.routes.udp, k.filesystems, k.posix, k.vfs.tables, access, mut watches)?
+    k.vfs.level_files.bind(w, move watches, mut k.vfs.tables.epoll)
+    if active || (count == 0 && now < end) { return false }
+    w.deliver_epoll(count, mut k.routes.udp.tcp.order, access)
+    k.vfs.file_epolls = k.vfs.file_epolls + 1
+    true
+}
+
 // No open description or task handle crosses the sleep. The live
 // listener ticket supplies a signal exit stop for a pure file wait.
 // Pinned private message queues also have their own readiness path.
@@ -763,4 +838,14 @@ test "a TCP threshold monitor cannot hold the last stream alias open" {
         assert Linux.poll(mut row, 1, 0)? == 1 && (row[0] >> 48) == 0x2010
         assert read_edge(edge)? == 0
     }
+}
+
+fn ready_select(k: Kernel, r: Request, access: InlineAccess)
+    -> Option<(u64, u32)> needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    let w = StreamWait { request: r, closer: k.completions, deadline: STREAM_UNTIMED }
+    if !w.select_set()? { return .None }
+    let (active, count) = w.sample(k.routes.udp, k.filesystems, k.posix, k.vfs.tables, access)?
+    let now = std.sys.Clock.now()
+    if active || (count == 0 && now < w.deadline) { return .None }
+    .Some(w.copy_result(count, now, access))
 }

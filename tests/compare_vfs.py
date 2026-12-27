@@ -598,6 +598,22 @@ def poll_cost():
         values.append((time.monotonic_ns() - start) / 384_000)
         assert rc == 1 and row.value >> 48 == select.POLLIN
     samples["eventfd ppoll"] = values[1:]
+    for name, descriptors, expected in (
+        ("Ready epoll", [counter], [(counter, select.EPOLLIN)]),
+        ("Idle pipe epoll", [reader, writer], []),
+        ("Mixed epoll", [counter, reader, writer], [(counter, select.EPOLLIN)]),
+    ):
+        with select.epoll() as group:
+            for descriptor in descriptors:
+                group.register(descriptor, select.EPOLLIN)
+            values = []
+            for _ in range(8):
+                start = time.monotonic_ns()
+                for _ in range(384):
+                    result = group.poll(0, len(descriptors))
+                values.append((time.monotonic_ns() - start) / 384_000)
+                assert result == expected
+            samples[name] = values[1:]
     for label, fds, ready in (("Ready file select", [file], [file]),
                               ("Idle pipe select", [reader, writer], [])):
         values = []
@@ -616,7 +632,7 @@ def poll_cost():
     print(json.dumps(samples))
 
 
-def collect(runtime=None, platform=None, probe=exercise):
+def collect(runtime=None, platform=None, probe=exercise, nofile=None):
     script = inspect.getsource(probe) + f"\n{probe.__name__}()\n"
     python = ["/usr/bin/python3", "-ISB", "-c", script]
     if not runtime:
@@ -626,6 +642,8 @@ def collect(runtime=None, platform=None, probe=exercise):
         base = Path(directory)
         bundle, config = fixture(base)
         config["process"].update(args=python, cwd="/tmp")
+        if nofile is not None:
+            config["process"]["rlimits"] = [dict(type="RLIMIT_NOFILE", soft=nofile, hard=1024)]
         (bundle / "config.json").write_text(json.dumps(config))
         state = base / "state"
         state.mkdir(mode=0o700)
@@ -643,14 +661,17 @@ def main():
     parser.add_argument("--platform", choices=["systrap", "ptrace", "notify"])
     parser.add_argument("--strict", action="store_true", help="fail on differences with the selected reference")
     parser.add_argument("--virtual", action="store_true", help="compare virtual filesystem IDs and page residency with runsc")
-    parser.add_argument("--poll-cost", action="store_true", help="time immediate poll, ppoll and select results inside each guest")
+    parser.add_argument("--poll-cost", action="store_true", help="time immediate poll, ppoll, epoll and select results inside each guest")
+    parser.add_argument("--nofile", type=int, choices=(128, 512, 1024), help="soft guest descriptor limit for --poll-cost")
     args = parser.parse_args()
+    if args.nofile is not None and not args.poll_cost:
+        parser.error("--nofile requires --poll-cost")
     if args.poll_cost:
         if args.virtual or args.strict:
             parser.error("--poll-cost measures time only and cannot be combined with --virtual or --strict")
         linux = collect(probe=poll_cost)
-        runb = collect(args.runtime, args.platform, poll_cost)
-        runsc = collect(args.runsc, probe=poll_cost)
+        runb = collect(args.runtime, args.platform, poll_cost, args.nofile)
+        runsc = collect(args.runsc, probe=poll_cost, nofile=args.nofile)
         assert linux.keys() == runb.keys() == runsc.keys()
         print("Median µs per immediate result across seven batches of 384 calls")
         print(f"{'Workload':18} {'Linux':>9} {'runb':>9} {'runsc':>9}")

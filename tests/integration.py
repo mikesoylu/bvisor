@@ -21803,6 +21803,10 @@ for name in ('conf/all/stable_secret', 'conf/default/stable_secret', 'conf/lo/st
             self.save(config)
             self.call("run", "-b", self.bundle, f"bad-{i}", code=1)
 
+    def test_application_limits(self):
+        source = Path(__file__).with_name("application_limits.py").read_text()
+        self.assertEqual(self.call("do", "python3", "-ISB", "-", stdin=source), "Task limits passed\n")
+
     def test_proc_limits(self):
         limits = ("kernel/overflowuid", "kernel/overflowgid", "kernel/pid_max", "fs/nr_open",
                   "fs/mount-max", "fs/pipe-max-size", "vm/max_map_count")
@@ -23524,6 +23528,88 @@ os.write(1, b'collected\\n')
         # polls, four stop peeks and eight job observations.
         self.assertGreaterEqual(counts[1] - counts[0], 48 * 32 - 4, counts)
 
+    def test_word_wait(self):
+        program = Path(__file__).with_name("word_wait.py").read_text()
+        report = self.dir / "vector-words"
+        self.assertEqual(self.call("--final-metrics-log", report, "do", "python3", "-ISB", "-",
+                                   stdin=program), "single-word waits passed\n")
+        totals = {line.partition("{")[0]: int(line.split()[-1]) for line in report.read_text().splitlines()
+                  if line.startswith("bvisor_futex_")}
+        if TRACED:
+            self.assertGreaterEqual(totals["bvisor_futex_vector_answers_total"], 16)
+            self.assertGreaterEqual(totals["bvisor_futex_word_waits_total"], 14)
+        else:
+            self.assertEqual(totals["bvisor_futex_vector_answers_total"], 0)
+            self.assertEqual(totals["bvisor_futex_word_waits_total"], 0)
+
+    def test_word_wait_policy(self):
+        program = r"""
+import ctypes as c, errno
+lib = c.CDLL(None, use_errno=True)
+word = c.c_uint(1)
+entry = (c.c_uint64 * 3)(0, c.addressof(word), 130)
+assert lib.syscall(449, entry, 1, 0, None, 1) == -1
+assert c.get_errno() == expected, c.get_errno()
+"""
+        spec = self.configure("python3", "-ISB", "-c", program)
+        for nr, expected in (("futex", 11), ("futex_waitv", 13)):
+            with self.subTest(name=nr):
+                spec["process"]["args"][-1] = f"expected={expected}\n" + program
+                spec["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+                    dict(names=[nr], action="SCMP_ACT_ERRNO", errnoRet=13,
+                         args=[dict(index=1, op="SCMP_CMP_EQ", value=1 if nr == "futex_waitv" else 0x7000)])])
+                self.save(spec)
+                report = self.dir / f"policy-{nr}"
+                self.call("--final-metrics-log", report, "run", "-b", self.bundle, nr)
+                counters = [int(row.split()[-1]) for row in report.read_text().splitlines()
+                            if row.startswith("bvisor_futex_")]
+                self.assertEqual(counters, [0, 0])
+
+    def test_checkpoint_word_wait(self):
+        proc = self.checkpoint_guest(r"""
+import ctypes as c, errno, threading
+lib = c.CDLL(None, use_errno=True)
+word = c.c_uint()
+entry = (c.c_ulong * 3)(0, c.addressof(word), 130)
+done = []
+def run():
+    result = lib.syscall(449, entry, c.c_ulong(0x100000001), 0, None, 99)
+    done.append(result if result >= 0 else -c.get_errno())
+thread = threading.Thread(target=run)
+thread.start()
+barrier()
+word.value = 1
+assert lib.syscall(202, c.byref(word), 129, 1, 0, 0, 0) in (0, 1)
+thread.join()
+assert done in ([0], [-errno.EAGAIN]), done
+os.write(1, b"word wait resumed\n")
+""")
+        pid = self.state("source")["pid"]
+        folder = self.dir / "word-wait"
+
+        def blocked():
+            end = time.monotonic() + 5
+            while True:
+                workers = [p for p in Path(f"/proc/{pid}/task").iterdir() if p.name != str(pid)]
+                calls = [(p / "syscall").read_text().split() for p in workers]
+                for fields in calls:
+                    if TRACED and fields[0] == "202" and int(fields[2], 0) == 128 and int(fields[3], 0) == 0:
+                        return
+                    if not TRACED and fields[0] == "449":
+                        return
+                self.assertLess(time.monotonic(), end, calls)
+                time.sleep(.005)
+
+        blocked()
+        self.call("checkpoint", "--image-path", folder, "--leave-running", "source")
+        blocked()
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", folder,
+                                   "replay", stdin="r"), "word wait resumed\n")
+        proc.stdin.write("r")
+        proc.stdin.flush()
+        self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+        self.assertEqual(proc.stdout.readline(), "word wait resumed\n")
+
     def test_thread_abi(self):
         program = Path(__file__).with_name("thread_abi.py").read_text()
         self.call("do", "python3", "-ISB", "-c", program, "traced" if TRACED else "notify")
@@ -23681,7 +23767,7 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
 
     def test_selector_after_exit(self):
         program = Path(__file__).with_name("signal_selectors.py").read_text()
-        for stage in ("live", "reaped", "joined", "watched"):
+        for stage in ("live", "reaped", "joined", "watched", "files", "failed", "delegated", "signal_then_file"):
             with self.subTest(stage=stage):
                 counts = []
                 for repeats in (0, 32):
@@ -23690,7 +23776,7 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                               str(repeats), stage, stdin=program)
                     counts.append(next(int(row.split()[-1]) for row in path.read_text().splitlines()
                                        if row.startswith("bvisor_signal_selectors_total")))
-                expected = 32 * 3 if TRACED and stage in ("reaped", "joined") else 0
+                expected = 32 * 3 if TRACED and stage in ("reaped", "joined", "files", "failed") else 0
                 self.assertEqual(counts[1] - counts[0], expected, (stage, counts))
 
     def test_empty_signal_reads(self):
@@ -23777,6 +23863,31 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 else:
                     self.assertEqual(count, 0)
 
+    def test_file_ready_stops(self):
+        program = Path(__file__).with_name("file_ready_stops.py").read_text()
+        for mode in ("ordinary", "low", "compat", "filtered", "audit"):
+            with self.subTest(mode=mode):
+                path = self.dir / f"ready-{mode}"
+                (self.bundle / "config.json").unlink(missing_ok=True)
+                spec = self.configure("python3", "-ISB", "-c", program)
+                if mode == "low":
+                    spec["process"]["rlimits"] = [dict(type="RLIMIT_NOFILE", soft=512, hard=1024)]
+                if mode == "filtered":
+                    spec["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+                        dict(names=["poll", "ppoll", "select"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                             args=[dict(index=5, op="SCMP_CMP_EQ", value=0x52425053)])])
+                self.save(spec)
+                flags = ["--fuse=compat"] if mode == "compat" else []
+                if mode == "audit":
+                    flags = ["--ref-leak-mode=log-traces", "--panic-log", self.dir / "ready-log"]
+                out = self.call("--final-metrics-log", path, *flags, "run", "-b", self.bundle, f"ready-{mode}")
+                self.assertEqual(out, "Ready file waits passed\n")
+                count = self.file_metrics(path)["ready_stops_total"]
+                if TRACED and mode in ("ordinary", "low", "compat"):
+                    self.assertGreaterEqual(count, 28)
+                else:
+                    self.assertEqual(count, 0)
+
     def test_file_deadlines(self):
         program = Path(__file__).with_name("file_deadlines.py").read_text()
         for filtered in (False, True):
@@ -23815,10 +23926,34 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
 
     def test_file_epoll(self):
         source = Path(__file__).with_name("epoll_rotation.py").read_text()
-        for flags in ([], ["--fuse=compat"]):
+        for index, flags in enumerate(([], ["--fuse=compat"])):
             with self.subTest(flags=flags):
-                self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", "files",
-                                           stdin=source), "file epoll passed\n")
+                report = self.dir / f"file-epoll-{index}"
+                out = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", "files",
+                                stdin=source)
+                self.assertEqual(out, "file epoll passed\n")
+                metrics = self.file_metrics(report)
+                self.assertGreaterEqual(metrics["file_epolls_total"], 72)
+                if TRACED:
+                    self.assertGreaterEqual(metrics["owned_epolls_total"], 48)
+                    self.assertGreaterEqual(metrics["level_hits_total"], metrics["owned_epolls_total"])
+                else:
+                    self.assertEqual(metrics["level_hits_total"], 0)
+                    self.assertEqual(metrics["owned_epolls_total"], 0)
+
+    def test_small_file_epoll(self):
+        program = Path(__file__).with_name("epoll_rotation.py").read_text()
+        cfg = self.configure("python3", "-ISB", "-c", program, "files")
+        cfg["process"]["rlimits"] = [dict(type="RLIMIT_NOFILE", soft=512, hard=1024)]
+        self.save(cfg)
+        path = self.dir / "epoll-low"
+        self.assertEqual(self.call("--final-metrics-log", path, "run", "-b", self.bundle, "epoll"),
+                         "file epoll passed\n")
+        hits = self.file_metrics(path)["owned_epolls_total"]
+        if TRACED:
+            self.assertGreaterEqual(hits, 48)
+        else:
+            self.assertEqual(hits, 0)
 
     def test_blocking_epoll_edges(self):
         source = Path(__file__).with_name("epoll_rotation.py").read_text()
@@ -28560,11 +28695,63 @@ assert libc.sendto(-1, None, 0, 0, None, 0) == -1 and c.get_errno() == errno.EAC
         self.assertEqual(next(int(line.split()[-1]) for line in report.read_text().splitlines()
                               if line.startswith("bvisor_tcp_send_waits_total")), 0)
 
+    def test_ip_single_batch(self):
+        source = Path(__file__).with_name("ip_single_batch.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=compat"], ["--network=sandbox"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"one-ip-{i}"
+                result = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=source)
+                self.assertEqual(result, "single IP batches passed\n")
+                count = next(int(row.split()[-1]) for row in report.read_text().splitlines()
+                             if row.startswith("bvisor_ip_single_sends_total"))
+                if self.transfer_stops(flags):
+                    self.assertGreaterEqual(count, 10)
+                else:
+                    self.assertEqual(count, 0)
+
+    @unittest.skipUnless(TRACED, "requires a syscall exit stop")
+    def test_tcp_compat_receipts(self):
+        program = Path(__file__).with_name("socket_send.py").read_text()
+        report = self.dir / "compat-receipts"
+        result = self.call("--fuse=compat", "--final-metrics-log", report,
+                           "do", "python3", "-ISB", "-", stdin="receipt_rounds = 6\n" + program)
+        self.assertEqual(result, "stream receipts passed\n")
+        count, = [int(line.split()[-1]) for line in report.read_text().splitlines()
+                  if line.startswith("bvisor_tcp_send_receipts_total")]
+        self.assertEqual(count, 12)
+
     def test_tcp_send_waits(self):
         program = Path(__file__).with_name("socket_send.py").read_text()
-        for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
-            self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
-                             "TCP send waits passed\n")
+        for i, flags in enumerate(([], ["--fuse=compat"], ["--network=sandbox"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"message-send-{i}"
+                self.assertEqual(self.call(*flags, "--final-metrics-log", report,
+                                           "do", "python3", "-ISB", "-", stdin=program), "TCP send waits passed\n")
+                count = next(int(line.split()[-1]) for line in report.read_text().splitlines()
+                             if line.startswith("bvisor_tcp_message_send_waits_total"))
+                batches = next(int(line.split()[-1]) for line in report.read_text().splitlines()
+                               if line.startswith("bvisor_tcp_batch_send_waits_total"))
+                if self.transfer_stops(flags):
+                    self.assertGreaterEqual(count, 4)
+                    self.assertGreaterEqual(batches, 4)
+                else:
+                    self.assertEqual((count, batches), (0, 0))
+
+    def test_message_send_policy(self):
+        # A conditional sendto rule prevents the listener redirect.
+        program = Path(__file__).with_name("socket_send.py").read_text()
+        spec = self.configure("python3", "-ISB", "-c", program)
+        spec["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=["sendto"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                 args=[dict(index=3, op="SCMP_CMP_EQ", value=0)])])
+        self.save(spec)
+        report = self.dir / "message-policy"
+        self.assertEqual(self.call("--final-metrics-log", report, "run", "-b", self.bundle, "send"),
+                         "TCP send waits passed\n")
+        self.assertEqual(next(int(line.split()[-1]) for line in report.read_text().splitlines()
+                              if line.startswith("bvisor_tcp_message_send_waits_total")), 0)
+        self.assertEqual(next(int(line.split()[-1]) for line in report.read_text().splitlines()
+                              if line.startswith("bvisor_tcp_batch_send_waits_total")), 0)
 
     def test_tcp_arrival(self):
         program = Path(__file__).with_name("tcp_arrival.py").read_text()
@@ -28968,10 +29155,12 @@ print(os.uname().nodename)
                                            stdin=source), "queue attributes passed\n")
                 count = next(int(row.split()[-1]) for row in report.read_text().splitlines()
                              if row.startswith("bvisor_mqueue_observed_attributes_total{"))
+                samples = self.file_metrics(report)["queue_polls_total"]
                 if self.transfer_stops(flags):
                     self.assertGreaterEqual(count, 288)
+                    self.assertGreaterEqual(samples, 72)
                 else:
-                    self.assertEqual(count, 0)
+                    self.assertEqual((count, samples), (0, 0))
 
     def test_posix_queue_descriptors(self):
         program = Path(__file__).with_name("posix_descriptors.py").read_text()
