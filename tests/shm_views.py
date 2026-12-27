@@ -34,6 +34,12 @@ def create():
     for explicit in (False, True):
         child = os.fork()
         if child == 0:
+            private = lib.shmget(0, 4096, 0o600)
+            assert private >= 0
+            try:
+                check(private, os.getpid(), 0, 0)
+            finally:
+                assert lib.shmctl(private, 0, None) == 0
             if explicit:
                 assert lib.shmdt(c.c_void_p(address)) == 0
             os._exit(0)

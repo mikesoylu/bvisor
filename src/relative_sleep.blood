@@ -1,0 +1,150 @@
+namespace bvisor
+
+// A relative CLOCK_REALTIME sleep runs against the monotonic clock.
+// Boottime includes suspend. Namespace offsets shift absolute times
+// only. No deadline or partial sleep crosses a thread boundary.
+priv fn relative_sleep_end(clock: u64, interval: u64) -> u64 needs { Linux } {
+    if !sleep_clock(clock) || interval == 0 || interval > RING_MAX_NS { return 0 }
+    let now = ring_clock_now(ring_clock(clock.to_u32(), false)) ?? { return 0 }
+    if now > RING_MAX_NS - interval { return 0 }
+    now + interval
+}
+
+// nanosleep uses the monotonic clock with the request and remainder
+// in the first two registers. clock_nanosleep uses the third and fourth.
+fn relative_frame(frame: [u8]) -> bool {
+    let nr = std.bytes.load_u64_le(frame, 120)
+    nr == 35 || (nr == 230 && std.bytes.load_u64_le(frame, 104) == 0 &&
+        sleep_clock(std.bytes.load_u64_le(frame, 112)))
+}
+
+fn sleep_output(frame: [u8]) -> u64 {
+    std.bytes.load_u64_le(frame, if std.bytes.load_u64_le(frame, 120) == 35 { 104 } else { 56 })
+}
+
+// A signal cancels a seccomp notification before the signal handler
+// is selected. ERESTARTNOHAND restarts only an uncaught interruption.
+// Observe the next entry once, so the time spent in a group stop counts
+// against the original deadline. A handler can itself call sleep.
+struct SleepRestart {
+    original: std.bytes.Bytes
+    deadline: u64
+    entered: bool = false
+}
+
+priv fn SleepRestart.matches(previous: SleepRestart, frame: [u8]) -> bool {
+    if frame.len() != REG_SIZE || previous.original.len() != REG_SIZE || previous.deadline == 0 ||
+        !relative_frame(frame) { return false }
+    for off in [120u64, 128, 152, 112, 104, 96, 56, 72, 64] {
+        if std.bytes.load_u64_le(previous.original, off) != std.bytes.load_u64_le(frame, off) { return false }
+    }
+    true
+}
+
+// A signal can cancel a notification before the listener dequeues
+// it. The reservation starts at the original stop and survives this
+// race. A natural expiry leaves the remainder buffer untouched.
+fn PendingTranslation.relative_sleep(call: PendingTranslation) -> bool {
+    call.deadline != 0 && call.redirected && call.original.len() == REG_SIZE &&
+        relative_frame(call.original)
+}
+
+fn sleep_remainder(tid: i32, frame: [u8], deadline: u64) needs { Linux } fails { std.os.Errno } {
+    let output = sleep_output(frame)
+    if output == 0 { return }
+    let clock = if std.bytes.load_u64_le(frame, 120) == 35 { 1u32 }
+        else { ring_clock(std.bytes.load_u32_le(frame, 112), false) }
+    let now = ring_clock_now(clock)?
+    stopped_output(tid, output, wait_time_left(230, deadline, now))?
+}
+
+fn ClockSleeps.sleep_result(mut pending: ClockSleeps, tid: i32, call: PendingTranslation,
+    mut regs: std.bytes.Bytes) -> bool needs { Linux } {
+    if !call.relative_sleep() || std.bytes.load_u64_le(regs, 80) != 0xfffffffffffffdfe { return false }
+    if (try sleep_remainder(tid, regs, call.deadline)).is_err() {
+        regs.put_u64_le(80, 0xfffffffffffffff2)
+        return false
+    }
+    pending.retry_relative(tid, call, regs)
+}
+
+fn ClockSleeps.release_mode(pending: ClockSleeps, tid: i32, mode: i64) -> i64 {
+    if mode == 7 && !pending.retries.is_empty() && pending.retries.contains(tid) { return 24 }
+    mode
+}
+
+fn ClockSleeps.retry_relative(mut pending: ClockSleeps, tid: i32, call: PendingTranslation, regs: [u8]) -> bool {
+    if !call.relative_sleep() || !relative_frame(regs) ||
+        std.bytes.load_u64_le(regs, 80) != 0xfffffffffffffdfe { return false }
+    pending.retries.insert(tid, SleepRestart { original: call.original.clone(), deadline: call.deadline })
+    true
+}
+
+fn ClockSleeps.watch_entry(mut pending: ClockSleeps, tid: i32, frame: [u8]) {
+    let previous = pending.retries.remove(tid) ?? { return }
+    if previous.entered || !previous.matches(frame) { pending.release_relative(tid); return }
+    previous.entered = true
+    pending.retries.insert(tid, move previous)
+}
+
+// Match the registers again at the ordinary policy stop. No saved
+// interval can authorize an operation or bypass an OCI decision.
+fn ClockSleeps.take_deadline(mut pending: ClockSleeps, tid: i32, frame: [u8]) -> u64 {
+    let previous = pending.retries.remove(tid) ?? { return 0 }
+    if previous.entered && previous.matches(frame) { return previous.deadline }
+    pending.release_relative(tid)
+    0
+}
+
+test "only the first matching sleep entry and policy stop inherit a deadline" {
+    let pending = ClockSleeps {}
+    let call = PendingTranslation { original: std.bytes.Bytes.zeroed(REG_SIZE), tid_output: 0,
+        wait_fd: 7, wait_id: 16, deadline: 91, redirected: true }
+    call.original.put_u64_le(120, 230)
+    call.original.put_u64_le(112, 1)
+    let frame = call.original.clone()
+    frame.put_u64_le(80, 0xfffffffffffffdfe)
+    for off in [120u64, 128, 152, 112, 104, 96, 56, 72, 64] {
+        assert pending.retry_relative(16, call, frame)
+        let other = frame.clone()
+        other.put_u64_le(off, 45)
+        pending.watch_entry(16, other)
+        assert pending.take_deadline(16, frame) == 0
+        assert pending.retry_relative(16, call, frame)
+        pending.watch_entry(16, frame)
+        assert pending.take_deadline(16, other) == 0
+    }
+    assert pending.retry_relative(16, call, frame)
+    assert pending.take_deadline(16, frame) == 0
+    assert pending.retry_relative(16, call, frame)
+    pending.watch_entry(16, frame)
+    assert pending.take_deadline(9, frame) == 0
+    assert pending.take_deadline(16, frame) == 91
+    assert pending.take_deadline(16, frame) == 0
+    frame.put_u64_le(80, 0)
+    assert !pending.retry_relative(16, call, frame)
+}
+
+test "nanosleep uses its own selector and remainder register" {
+    let profile = Profile { defaultAction: "SCMP_ACT_ALLOW", syscalls: [
+        Syscall { names: ["nanosleep"], action: "SCMP_ACT_ERRNO", args: [Argument { index: 5, op: "SCMP_CMP_EQ", value: 1 }] }] }
+    let recheck = file_recheck(.Some(profile))
+    assert !recheck.nanosleep && recheck.sleep
+    let frame = std.bytes.Bytes.zeroed(REG_SIZE)
+    frame.put_u64_le(120, 35)
+    frame.put_u64_le(112, 0x12340)
+    frame.put_u64_le(104, 0x1324)
+    frame.put_u64_le(56, 0x4567)
+    assert relative_frame(frame) && sleep_output(frame) == 0x1324
+    frame.put_u64_le(120, 230)
+    assert !relative_frame(frame) && sleep_output(frame) == 0x4567
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(0, 35)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(56, PAUSE_LISTENER)
+    for backend in [TrapPlatform.Systrap, .Ptrace, .Notify] {
+        let config = FilterConfig { backend }
+        assert evaluate(workload_filter(config), data)? == (if backend.traced() { NOTIFY } else { ALLOW })
+        assert evaluate(workload_filter(config, recheck), data)? == (if backend.traced() { TRACE_SCALAR | 35 } else { ALLOW })
+    }
+}

@@ -117,22 +117,40 @@ fn TaskCredentials.stopped_ipc_shift(d: TaskCredentials, owner: IpcScope, tid: i
     .Some(d.ipc_shift(key, owner, list.bytes)?)
 }
 
-fn IpcScope.shift(owner: IpcScope, caller: IpcScope, r: Request, mut d: TaskCredentials)
+// Live credentials are borrowed for a single dispatch, never by an
+// object or a sleeping waiter. The common fixed and traced cases have
+// no status buffer. Keep the larger snapshot out of the copied scope.
+struct IpcCaller {
+    scope: IpcScope
+    status: str = ""
+    filesystem_gid: u32 = 0xffffffff
+}
+
+priv fn live_ipc_caller(move status: str) -> IpcCaller fails { std.os.Errno } {
+    let uid = ipc_identity(status, "Uid:", 1)?
+    let gids = credential_ids(status, "Gid:")?
+    IpcCaller { scope: IpcScope { uid, gid: gids[1] }, filesystem_gid: gids[3], status }
+}
+
+fn IpcScope.shift(owner: IpcScope, actor: IpcCaller, r: Request, mut d: TaskCredentials)
     -> u32 needs { Linux } fails { std.os.Errno } {
+    let caller = actor.scope
     if owner.owns(caller.uid) { return 6 }
     if caller.fsgid != 0xffffffff {
         if owner.gid == caller.fsgid || owner.cgid == caller.fsgid { return 3 }
         return d.ipc_groups(owner, r)?
     }
-    let status = guest_credential_status(r.tid)
     if !r.valid() { fail std.os.Errno { code: 13 } }
-    ipc_group_shift(owner, status)?
+    ipc_group_class(owner, actor.filesystem_gid, actor.status)?
 }
 
 fn ipc_group_shift(owner: IpcScope, status: str) -> u32 fails { std.os.Errno } {
-    if !status.contains("\nNStgid:") { fail std.os.Errno { code: 13 } }
+    ipc_group_class(owner, ipc_identity(status, "Gid:", 3)?, status)?
+}
+
+priv fn ipc_group_class(owner: IpcScope, gid: u32, status: str) -> u32 fails { std.os.Errno } {
+    if gid >= DOCKER_ID_COUNT || !status.contains("\nNStgid:") { fail std.os.Errno { code: 13 } }
     // Linux in_group_p uses the filesystem GID plus supplementary groups.
-    let gid = ipc_identity(status, "Gid:", 3)?
     if owner.gid == gid || owner.cgid == gid { return 3 }
     let groups = descriptor_info(status, "Groups:") ?? { fail std.os.Errno { code: 13 } }
     let bytes = std.bytes.of_str(groups)
@@ -201,25 +219,26 @@ fn IpcScope.transfer(scope: IpcScope, data: [u8], uid: u32, gid: u32) -> IpcScop
 // The dispatcher borrows the membership pin. Only an object that
 // outlives this request takes an owned copy with retain().
 fn ipc_scope(k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapPlatform)
-    -> IpcScope needs { Linux } fails { std.os.Errno } {
-    if !k.system_guest && !k.docker { return IpcScope {} }
+    -> IpcCaller needs { Linux } fails { std.os.Errno } {
+    if !k.system_guest && !k.docker { return IpcCaller { scope: IpcScope {} } }
     if k.docker && !k.system_guest && platform.traced() {
         let ids = d.primary(r)?
         // Unlike a pure getuid reply, this can precede a mutation.
         if !r.valid() { fail std.os.Errno { code: 3 } }
-        return IpcScope { uid: ids.users[1], gid: ids.gids[1], fsgid: ids.gids[3] }
+        return IpcCaller { scope: IpcScope { uid: ids.users[1], gid: ids.gids[1], fsgid: ids.gids[3] } }
     }
     if !r.valid() { fail std.os.Errno { code: 3 } }
-    let status = guest_credential_status(r.tid)
-    let uid = ipc_identity(status, "Uid:", 1)?
-    let gid = ipc_identity(status, "Gid:", 1)?
+    let actor = live_ipc_caller(guest_credential_status(r.tid))?
     if !r.valid() { fail std.os.Errno { code: 3 } }
-    if !k.system_guest { return IpcScope { uid, gid } }
+    if !k.system_guest { return actor }
     let id = k.system_ipc.group(r.tid.to_i32())
-    let grant = request_rights(k, r)
-    if id == k.system_ipc.root { return IpcScope { id, uid, gid, grant } }
-    let fd = k.system_ipc.pins.lookup(id) ?? { fail std.os.Errno { code: 5 } }
-    IpcScope { id, pin: fd, uid, gid, grant, nested: k.shm.services.contains(id) }
+    actor.scope.id = id
+    actor.scope.grant = request_rights(k, r)
+    if id != k.system_ipc.root {
+        actor.scope.pin = k.system_ipc.pins.lookup(id) ?? { fail std.os.Errno { code: 5 } }
+        actor.scope.nested = k.shm.services.contains(id)
+    }
+    actor
 }
 
 fn IpcScope.retain(scope: IpcScope) -> IpcScope needs { Linux } fails { std.os.Errno } {
@@ -290,25 +309,26 @@ fn Request.ipc_output(r: Request, tasks: Vec<Task>, address: u64, data: [u8]) ->
 fn ipc_dispatch(mut k: Kernel, r: Request, mut tracer: CloneTracer, tasks: Vec<Task>)
     needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     if k.queues.shared { r.direct(); return }
-    let scope = ipc_scope(k, r, mut tracer.credentials, tracer.backend)?
-    scope.reader = k.queues.reader(.Some(r))
+    let actor = ipc_scope(k, r, mut tracer.credentials, tracer.backend)?
+    actor.scope.reader = k.queues.reader(.Some(r))
     if !k.system_guest && reports_ipc_process(r) {
-        if tracer.backend.traced() && trace_undo(k) { scope.process = tracer.identities.ipc_sender(r) }
-        if scope.reader != 0 {
-            if scope.process.is_none() {
+        if tracer.backend.traced() && trace_undo(k) { actor.scope.process = tracer.identities.ipc_sender(r) }
+        if actor.scope.reader != 0 {
+            if actor.scope.process.is_none() {
                 if !r.valid() { return }
-                scope.process = ipc_process_ids(guest_credential_status(r.tid))
+                actor.scope.process = if actor.status.is_empty() { ipc_process_ids(guest_credential_status(r.tid)) }
+                    else { ipc_process_ids(actor.status) }
                 if !r.valid() { return }
             }
-            if scope.pid_view().inner == 0 { fail std.os.Errno { code: 3 } }
+            if actor.scope.pid_view().inner == 0 { fail std.os.Errno { code: 3 } }
         }
     }
-    if r.nr >= 68 && r.nr <= 71 { queue_call(mut k.queues, scope, r, mut tracer.credentials, tasks) }
+    if r.nr >= 68 && r.nr <= 71 { queue_call(mut k.queues, actor, r, mut tracer.credentials, tasks) }
     else {
         let owner = if trace_undo(k) && (r.nr == 65 || r.nr == 220) {
             k.sems.owners.of_task(r.tid.to_i32())
         } else { 0u64 }
-        sem_call(mut k.sems, scope, r, k.queues.uid, k.queues.gid, owner, mut tracer.credentials, tasks)
+        sem_call(mut k.sems, actor, r, k.queues.uid, k.queues.gid, owner, mut tracer.credentials, tasks)
     }
 }
 
@@ -397,6 +417,22 @@ test "IPC status uses effective credentials and rejects missing or unmapped IDs"
     for malformed in ["", "Uid:\t0", "Uid:\t0\t65536\t0\t0", "WrongUid:\t0\t0\t0\t0"] {
         assert (try ipc_identity(malformed, "Uid:", 1)).is_err()
     }
+}
+
+test "live IPC ownership and group permissions use a single caller record" {
+    let status = "Uid:\t2\t3\t4\t5\nGid:\t6\t7\t8\t9\nGroups:\t10 11 12 \nNStgid:\t18\t2\n"
+    let actor = live_ipc_caller(status.clone())?
+    assert actor.scope.uid == 3 && actor.scope.gid == 7 && actor.filesystem_gid == 9
+    assert actor.scope.fsgid == 0xffffffff
+    for group in [6u32, 7, 8, 9, 10, 12, 13] {
+        let owner = IpcScope { uid: 2, gid: 42, cgid: group }
+        let shift = ipc_group_class(owner, actor.filesystem_gid, actor.status)?
+        assert shift == (if group >= 9 && group <= 12 { 3u32 } else { 0u32 })
+        assert shift == ipc_group_shift(owner, status)?
+    }
+    assert (try ipc_group_class(IpcScope {}, 9, "Groups:\t1 2 ")).is_err()
+    assert (try ipc_group_class(IpcScope {}, 0xffffffff, status)).is_err()
+    assert (try live_ipc_caller("Uid:\t1\t2\t3\t4\n")).is_err()
 }
 
 test "IPC proc files select one namespace and preserve object ownership" {

@@ -36,6 +36,23 @@ priv fn UdpEndpoint.replay_transport(mut ep: UdpEndpoint, net: SavedInet) {
     if t.reno { ep.options.insert((6u64 << 32) | 13, TCP_RENO.to_u32()) }
 }
 
+// A queued connection belongs to the listener at handshake time.
+// Replace both the virtual values and the controls that accept will
+// mirror onto the private byte queue.
+priv fn PendingStream.restore_window(mut p: PendingStream, receive: TcpReceive) {
+    p.receive = receive
+    p.options.insert((1u64 << 32) | 8, receive.capacity)
+    let _ = p.controls.remove(8)
+    if receive.locked {
+        let buffer = std.bytes.Bytes.new()
+        buffer.push_u32_le(receive.capacity / 2)
+        p.controls.insert(8, buffer)
+    }
+    let minimum = std.bytes.Bytes.new()
+    minimum.push_u32_le(receive.minimum)
+    p.controls.insert(18, minimum)
+}
+
 priv fn LoopStream.inherit_word(mut s: LoopStream, key: u32, value: u32) {
     if value == 0 { return }
     let data = std.bytes.Bytes.new()
@@ -46,15 +63,8 @@ priv fn LoopStream.inherit_word(mut s: LoopStream, key: u32, value: u32) {
 priv fn LoopStream.inherit_queue(mut s: LoopStream, net: SavedInet) {
     let t = net.tuning
     s.inherit_word(7, net.sndbuf / 2)
-    s.inherit_word(8, net.rcvbuf / 2)
+    if net.receive_locked { s.inherit_word(8, net.rcvbuf / 2) }
     s.inherit_word(18, t.receive_lowat)
-    if net.keepalive { s.inherit_word(9, 1) }
-    if t.has_linger() {
-        let data = std.bytes.Bytes.new()
-        data.push_u32_le(if t.linger { 1 } else { 0 })
-        data.push_u32_le(t.linger_seconds)
-        s.controls.insert(13, data)
-    }
     for (key, us) in [(20u32, t.receive_us), (21, t.send_us)] {
         if us == 0 { continue }
         let data = std.bytes.Bytes.new()
@@ -68,6 +78,7 @@ priv fn UdpDomain.replay_stream(d: UdpDomain, reader: i32, writer: i32, f: FileI
     -> LoopStream needs { Linux } fails { Error, std.os.Errno } {
     let ip = d.replay_ip(reader, writer, net)?
     ip.options = d.tcp.defaults.clone()
+    ip.lowat = receive_minimum(net.tuning.receive_lowat)
     ip.replay_transport(net)
     ip.replay_binding(net)
     let queue = ip_queue_tuning(net)
@@ -78,13 +89,13 @@ priv fn UdpDomain.replay_stream(d: UdpDomain, reader: i32, writer: i32, f: FileI
     ip.options.insert((1u64 << 32) | 7, ip.sndbuf)
     ip.options.insert((1u64 << 32) | 8, ip.rcvbuf)
     if ip.sndbuf != send { queue.sndbuf = ip.sndbuf }
-    if ip.rcvbuf != receive { queue.rcvbuf = ip.rcvbuf }
+    if net.receive_locked { queue.rcvbuf = ip.rcvbuf }
     restore_unix_tuning(reader, queue)?
     if net.tuning.oob_inline { let _ = Linux.set_sock_int(54, reader.to_i64(), 1, 10, [1], 4)? }
     if (net.fin & 4) != 0 { ip.closed = ip.closed | 1 }
     if (net.fin & 1) != 0 { ip.closed = ip.closed | 2 }
     if ip.closed != 0 { let _ = Linux.checked_shutdown(reader, ip.closed.to_i32() - 1)? }
-    let s = LoopStream { ip, arrival: net.tcp_arrival ?? TcpArrival {}, slot: f.fd.to_u32(), listening: !net.idle && net.peer_port == 0,
+    let s = LoopStream { ip, receive_locked: net.receive_locked, arrival: net.tcp_arrival ?? TcpArrival {}, slot: f.fd.to_u32(), listening: !net.idle && net.peer_port == 0,
         backlog: net.backlog.to_u64() }
     if !s.ip.connected { s.inherit_queue(net) }
     if s.listening { ensure(block_stream_writes(reader)? != 0, "cannot replay TCP listener readiness")? }
@@ -142,9 +153,8 @@ priv fn UdpDomain.replay_pair(mut d: UdpDomain, entries: Vec<FileImage>, data: [
     let listener = plan.listeners.lookup(link.listener)
     if link.waiting {
         let i = listener ?? { fail Error { message: "saved TCP accept queue has no listener" } }
-        if d.tcp.sockets[i].controls.contains(8) {
-            stream_window(pair[0], src.ip.sndbuf, d.tcp.sockets[i].ip.rcvbuf)?
-        }
+        let receive = server.pending_receive ?? d.tcp.sockets[i].receive_window()
+        if receive.locked || receive.minimum > 1 { stream_window(pair[0], src.ip.sndbuf, receive.capacity)? }
         // A pending client was already eligible for accept at capture.
         let segment = d.tcp.sockets[i].ip.options.lookup((6u64 << 32) | 2) ?? 0u32
         src.establish_segments(segment)
@@ -153,6 +163,11 @@ priv fn UdpDomain.replay_pair(mut d: UdpDomain, entries: Vec<FileImage>, data: [
         // Older images did not pass SO_TIMESTAMP to queued peers.
         let stamps = stream_stamps(server.pending_timestamp, server.pending_stamps)
         d.tcp.sockets[i].pending[0].stamps = stamps
+        if server.pending_policy is .Some(policy) { d.tcp.sockets[i].pending[0].policy = policy }
+        if server.pending_receive.is_some() {
+            d.tcp.sockets[i].pending[0].restore_window(receive)
+            if receive.minimum > 1 { d.tcp.thresholds = true }
+        }
         if stamps.capture() { src.stamp_listener = d.tcp.sockets[i].ip.cookie }
         if server.late_loopback { let _ = d.tcp.sockets[i].pending[0].options.remove((1u64 << 32) | 25) }
     } else {

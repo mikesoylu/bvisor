@@ -43,8 +43,13 @@ struct PipeIdentity { mount: u64, inode: u64, private_pair: bool = false }
 @derive(Copy)
 enum MemoryPin { Ready, Private }
 
+@derive(Copy)
+struct WatchedFile { number: i32, socket: bool = false }
+
 struct FileTables {
     epoll: EpollTables = EpollTables {}
+    initial: Map<u32, InstalledFlag> = Map.new<u32, InstalledFlag>()
+    initial_hits: u64 = 0
     pipe_marks: Map<i32, PipeIdentity> = Map.new<i32, PipeIdentity>()
     pipe_flags: u64 = 0
     pipe_pairs: u64 = 0
@@ -60,7 +65,8 @@ struct FileTables {
     // file or a source for installation. Its value names the original
     // watched slot in the supervisor, which may since have been reused.
     queue_watches: Map<i32, QueueWatch> = Map.new<i32, QueueWatch>()
-    anonymous_watches: Map<i32, i32> = Map.new<i32, i32>()
+    anonymous_watches: Map<i32, WatchedFile> = Map.new<i32, WatchedFile>()
+    socket_flags: u64 = 0
     anonymous_flags: u64 = 0
     next_queue: u64 = 1
     queue_flags: u64 = 0
@@ -119,6 +125,7 @@ priv fn FileTables.drop_pin(mut t: FileTables, pin: i32) needs { Linux } {
 
 fn FileTables.remove_slots(mut t: FileTables, tid: i32, first: u32, last: u32) needs { Linux } {
     t.epoll.remove(tid, first, last)
+    t.discard_initial(first, last)
     if first > last || t.used == 0 { return }
     let .Some(id) = t.owners.lookup(tid) else { return }
     let .Some(table) = t.tables.remove(id) else { return }
@@ -346,25 +353,51 @@ priv fn FileTables.importable_file(mut t: FileTables, r: Request, file: i32, st:
 // Use a separate O_PATH reference so neither the last reader nor
 // the last writer can be prolonged. No pipe slot is imported by a
 // data operation or promoted to an ordinary retained description.
-fn FileTables.remember_pipe(mut t: FileTables, r: Request, flags: u64) needs { Linux } {
+fn FileTables.remember_slot(mut t: FileTables, r: Request, flags: u64, tasks: Vec<Task>, closer: i32) needs { Linux } {
     let slot = (r.a & 0xffffffff).to_u32()
     let tid = r.tid.to_i32()
     if t.refs.len() >= t.limit || t.used >= FILE_SLOTS || slot > 0x7fffffff ||
         (flags & 0x200000) != 0 || !t.flag_reader(r) || !r.valid() { return }
-    let (fd, id) = pipe_reference(tid, slot) ?? { return }
-    if !r.valid() { close(fd); return }
-    t.pipe_marks.insert(fd, id)
-    t.record(tid, slot, fd, .Some(((flags >> 19) & 1).to_u32()))
+    let (fd, mark) = slot_reference(tid, slot) ?? { return }
+    let bit = ((flags >> 19) & 1).to_u32()
+    if mark is .Some(id) {
+        if !r.valid() { close(fd); return }
+        t.pipe_marks.insert(fd, id)
+        t.record(tid, slot, fd, .Some(bit))
+    } else {
+        close(fd)
+        t.remember_socket(r, tasks, slot, bit, closer)
+    }
 }
 
-priv fn pipe_reference(tid: i32, slot: u32) -> (i32, PipeIdentity)
+// Only a stopped F_GETFD can learn a socket flag. Drop the temporary
+// duplicate before the task resumes. A private epoll registration
+// cannot hold a peer open. Never borrow its fd for socket operations.
+priv fn FileTables.remember_socket(mut t: FileTables, r: Request, tasks: Vec<Task>,
+    slot: u32, bit: u32, closer: i32) needs { Linux } {
+    let tid = r.tid.to_i32()
+    if !r.at_transfer_stop() || closer < 0 || r.nr != 72 || (r.b & 0xffffffff) != 1 ||
+        t.anonymous_watches.len() >= 64 || !t.sole_stopped_task(tid) { return }
+    let fd = request_handle(r, tasks) ?? { return }
+    defer { if (socket_scalar(fd, 38) ?? 0) == 6 { release_tcp(closer, fd) } else { close(fd) } }
+    if !(pollable_socket(fd) ?? false) || !r.same_slot(fd, slot) { return }
+    let edge = identity_watch(fd) ?? { return }
+    if !watched_description(tid, slot, edge, fd) || !r.valid() { close(edge); return }
+    t.anonymous_watches.insert(edge, WatchedFile { number: fd, socket: true })
+    t.record(tid, slot, edge, .Some(bit))
+}
+
+// A socket path identifies only the type. The weak comparison above
+// must independently verify the actual open description and task.
+priv fn slot_reference(tid: i32, slot: u32) -> (i32, Option<PipeIdentity>)
     needs { Linux } fails { Error, std.os.Errno } {
     let fd = open("/proc/$tid/fd/$slot", O_PATH | CLOEXEC, 0)?
     errdefer close(fd)
     let st = stat_words(fd)?
+    if (st[3] & 0xf000) == 0xc000 && fs_type(fd)? == 0x534f434b { return (fd, .None) }
     ensure((st[3] & 0xf000) == 0x1000 && fs_type(fd)? == 0x50495045, "expected an anonymous pipe")?
     let mount = mount_key(fd)?
-    (fd, PipeIdentity { mount: mount.id, inode: st[1] })
+    (fd, .Some(PipeIdentity { mount: mount.id, inode: st[1] }))
 }
 
 // Called at the verified exit stop of a successful pipe or pipe2.
@@ -378,7 +411,8 @@ fn FileTables.created_pipe(mut t: FileTables, tid: i32, address: u64, options: u
     let read = std.bytes.load_u32_le(pair, 0)
     let write = std.bytes.load_u32_le(pair, 4)
     if read == write || read > 0x7fffffff || write > 0x7fffffff { return }
-    let (fd, id) = pipe_reference(tid, read) ?? { return }
+    let (fd, mark) = slot_reference(tid, read) ?? { return }
+    let id = mark ?? { close(fd); return }
     let kept = false
     defer { if !kept { close(fd) } }
     if !(same_pipe_slot(id, tid, write) ?? false) { return }
@@ -533,6 +567,7 @@ fn FileTables.set_flag(mut t: FileTables, tid: i32, slot: u32, bit: Option<u32>)
 }
 
 fn FileTables.invalidate_flags(mut t: FileTables, tid: i32, first: u32, last: u32) {
+    t.discard_initial(first, last)
     if first > last || t.used == 0 { return }
     let .Some(id) = t.owners.lookup(tid) else { return }
     let .Some(table) = t.tables.remove(id) else { return }
@@ -632,8 +667,8 @@ priv fn FileTables.same_description(t: FileTables, tid: i32, slot: u32, pin: i32
     if !t.queue_watches.is_empty() && t.queue_watches.lookup(pin) is .Some(watched) {
         return watched_description(tid, slot, pin, watched.watched)
     }
-    if !t.anonymous_watches.is_empty() && t.anonymous_watches.lookup(pin) is .Some(number) {
-        return watched_description(tid, slot, pin, number)
+    if !t.anonymous_watches.is_empty() && t.anonymous_watches.lookup(pin) is .Some(watch) {
+        return watched_description(tid, slot, pin, watch.number)
     }
     same_stopped_file(tid, slot, pin)
 }
@@ -649,8 +684,10 @@ fn FileTables.weak_slot(t: FileTables, tid: i32, slot: u32) -> bool {
 }
 
 priv fn FileTables.count_weak_flag(mut t: FileTables, pin: i32) {
-    if t.anonymous_watches.contains(pin) { t.anonymous_flags = t.anonymous_flags + 1 }
-    else { t.queue_flags = t.queue_flags + 1 }
+    if t.anonymous_watches.lookup(pin) is .Some(watch) {
+        if watch.socket { t.socket_flags = t.socket_flags + 1 }
+        else { t.anonymous_flags = t.anonymous_flags + 1 }
+    } else { t.queue_flags = t.queue_flags + 1 }
 }
 
 // Keep the object's lifetime entirely in the guest. Only eventfd,
@@ -666,7 +703,7 @@ fn FileTables.observe_anonymous(mut t: FileTables, r: Request, slot: u32, fd: i3
         _ => return,
     }
     let edge = identity_watch(fd) ?? { return }
-    t.anonymous_watches.insert(edge, fd)
+    t.anonymous_watches.insert(edge, WatchedFile { number: fd })
     t.record(tid, slot, edge, .Some((flags >> 19) & 1))
 }
 
@@ -805,6 +842,7 @@ fn FileTables.replaced(mut t: FileTables, tid: i32, source: u32, result: u64, cl
 // only descriptions verified at this stop. The original table can still
 // serve unrelated threads, even when the old leader's TID is reused.
 fn FileTables.detach(mut t: FileTables, old: i32, tid: i32, exec: bool) needs { Linux } {
+    t.discard_initial(0, 0xffffffff)
     t.epoll.release()
     if t.limit == 0 { return }
     if old != tid { t.leave(tid) }
@@ -854,6 +892,7 @@ fn FileTables.detach(mut t: FileTables, old: i32, tid: i32, exec: bool) needs { 
 }
 
 fn FileTables.leave(mut t: FileTables, tid: i32) needs { Linux } {
+    t.discard_initial(0, 0xffffffff)
     t.epoll.remove(tid, 0, 0xffffffff)
     let _ = t.exclusive.remove(tid)
     if tid == t.stdio.tid { t.stdio = StdioReplacement {} }
@@ -870,6 +909,7 @@ fn FileTables.leave(mut t: FileTables, tid: i32) needs { Linux } {
 }
 
 fn FileTables.release(mut t: FileTables) needs { Linux } {
+    t.discard_initial(0, 0xffffffff)
     t.epoll.release()
     for pin in t.refs.keys_view() { close(pin) }
     t = FileTables {}

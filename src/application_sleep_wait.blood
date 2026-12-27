@@ -2,14 +2,15 @@ namespace bvisor
 
 // The time namespace applies only to absolute monotonic and boottime
 // deadlines. Linux ignores the remainder pointer on an absolute wait.
-// A relative sleep still needs the caller's restart block and copy-out.
+// Copy a relative interval only at the original policy stop.
 fn sleep_clock(id: u64) -> bool { id == 0 || id == 1 || id == 7 }
 
 fn stopped_deadline(tid: i32, id: u64, flags: u64, address: u64, offsets: RingOffsets)
     -> u64 needs { Linux } {
-    if flags != 1 || !sleep_clock(id) { return 0 }
+    if !sleep_clock(id) || flags > 1 { return 0 }
     let bytes = stopped_bytes(tid, address, 16) ?? { return 0 }
     let nanos = timer_ns(std.bytes.load_u64_le(bytes, 0), std.bytes.load_u64_le(bytes, 8)) ?? { return 0 }
+    if flags == 0 { return relative_sleep_end(id, nanos) }
     let clock = id.to_u32()
     let until = offsets.host(clock, nanos)
     if until <= (ring_clock_now(clock) ?? RING_MAX_NS) { return 0 }
@@ -31,7 +32,10 @@ struct SleepClock {
 }
 
 struct ClockSleeps {
+    retries: Map<i32, SleepRestart> = Map.new<i32, SleepRestart>()
     clocks: Vec<SleepClock> = []
+    monotonic: Map<i32, bool> = Map.new<i32, bool>()
+    boottime: Map<i32, bool> = Map.new<i32, bool>()
 }
 
 priv fn SleepClock.arm(mut alarm: SleepClock, until: u64) needs { Linux } fails { std.os.Errno } {
@@ -41,7 +45,7 @@ priv fn SleepClock.arm(mut alarm: SleepClock, until: u64) needs { Linux } fails 
 
 priv fn SleepClock.enqueue(mut alarm: SleepClock, r: Request, until: u64)
     -> bool needs { Linux } fails { std.os.Errno } {
-    if alarm.waits.len() >= 128 { return false }
+    if alarm.waits.len() >= SLEEPS_PER_CLOCK { return false }
     if alarm.armed == 0 || until < alarm.armed { alarm.arm(until)? }
     alarm.waits.push(SleepRequest { request: r, until })
     true
@@ -49,12 +53,19 @@ priv fn SleepClock.enqueue(mut alarm: SleepClock, r: Request, until: u64)
 
 fn ClockSleeps.enqueue(mut pending: ClockSleeps, r: Request, until: u64)
     -> bool needs { Linux } fails { std.os.Errno } {
-    if r.nr != 230 || r.b != 1 || !sleep_clock(r.a) || until == 0 || until > RING_MAX_NS { return false }
+    if until == 0 || until > RING_MAX_NS { return false }
+    if r.nr == 35 { return pending.register_clock(r, until, 1)? }
+    if r.nr != 230 || !sleep_clock(r.a) { return false }
+    if r.b == 0 {
+        return pending.register_clock(r, until, ring_clock(r.a.to_u32(), false))?
+    }
+    if r.b != 1 { return false }
     pending.register_clock(r, until, r.a.to_u32())?
 }
 
 fn ClockSleeps.register_clock(mut pending: ClockSleeps, r: Request, until: u64, clock: u32)
     -> bool needs { Linux } fails { std.os.Errno } {
+    if !pending.admitted(r, clock) { return false }
     for alarm in mut pending.clocks {
         if alarm.clock == clock { return alarm.enqueue(r, until)? }
     }
@@ -120,7 +131,7 @@ fn ClockSleeps.service(mut pending: ClockSleeps, fds: Vec<u64>, start: u64)
     }
 }
 
-test "only absolute guest wall clock waits with an unrestricted marker use the listener" {
+test "guest wall clock waits use only an unrestricted marker on eligible sleeps" {
     let data = std.bytes.Bytes.zeroed(64)
     data.put_u32_le(0, 230)
     data.put_u32_le(4, 0xc000003e)
@@ -134,10 +145,14 @@ test "only absolute guest wall clock waits with an unrestricted marker use the l
             data.put_u32_le(24, flags)
             for marker in [0u32, PAUSE_LISTENER, 0xffffffff] {
                 data.put_u32_le(56, marker)
-                let wait = sleep_clock(clock.to_u64()) && flags == 1 && marker == PAUSE_LISTENER
-                assert evaluate(traced, data)? == (if wait { NOTIFY } else { TRACE_SCALAR | 230 })
-                assert evaluate(checked, data)? == (TRACE_SCALAR | 230)
-                assert evaluate(notify, data)? == ALLOW
+                for rem in [0u64, 1, 0x100000000] {
+                    data.put_u64_le(40, rem)
+                    let park = flags <= 1
+                    let wait = sleep_clock(clock.to_u64()) && park && marker == PAUSE_LISTENER
+                    assert evaluate(traced, data)? == (if wait { NOTIFY } else { TRACE_SCALAR | 230 })
+                    assert evaluate(checked, data)? == (TRACE_SCALAR | 230)
+                    assert evaluate(notify, data)? == ALLOW
+                }
             }
         }
     }

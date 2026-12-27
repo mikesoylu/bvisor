@@ -31,6 +31,7 @@ b = Stack(c.addressof(second), 0, len(second))
 disable, autodisarm = 2, 1 << 31
 onstack, siginfo = 0x08000000, 4
 seen = []
+active_updates = []
 
 
 def query():
@@ -42,6 +43,10 @@ def query():
 @c.CFUNCTYPE(None, c.c_int, c.c_void_p, c.POINTER(Context))
 def handler(number, info, context):
     seen.append(query())
+    if seen[-1][1][1] == 1:
+        old = Stack(123, 456, 789)
+        rc = lib.sigaltstack(c.byref(a), c.byref(old))
+        active_updates.append((rc, c.get_errno(), old.fields()))
     # Returning from a real handler may install a new stack, even with
     # no intervening sigaltstack syscall in the traced thread.
     context.contents.stack = b
@@ -56,8 +61,14 @@ def run(repeats):
     assert lib.sigaltstack(None, 1) == -1 and c.get_errno() == errno.EFAULT
     for _ in range(repeats + 1):
         assert query() == (0, a.fields())
+        alias = Stack(*a.fields())
+        assert lib.sigaltstack(c.byref(alias), c.byref(alias)) == 0
+        assert alias.fields() == a.fields()
+    assert lib.sigaltstack(c.byref(a), 1) == -1 and c.get_errno() == errno.EFAULT
+    assert query() == (0, a.fields())
     os.kill(os.getpid(), signal.SIGUSR1)
     assert seen == [(0, (a.base, 1, a.size))], seen
+    assert active_updates == [(-1, errno.EPERM, (123, 456, 789))], active_updates
     assert query() == (0, a.fields()), query()
     action.flags = siginfo
     assert lib.sigaction(signal.SIGUSR1, c.byref(action), None) == 0
@@ -65,6 +76,9 @@ def run(repeats):
     assert seen[-1] == (0, a.fields()), seen
     for _ in range(repeats + 1):
         assert query() == (0, b.fields()), query()
+        old = Stack()
+        assert lib.sigaltstack(c.byref(b), c.byref(old)) == 0
+        assert old.fields() == b.fields()
     action.flags |= onstack
     assert lib.sigaction(signal.SIGUSR1, c.byref(action), None) == 0
     both = Stack(*a.fields())
@@ -82,6 +96,9 @@ def run(repeats):
     assert lib.sigaltstack(c.byref(Stack(None, disable, 0)), None) == 0
     for _ in range(repeats + 1):
         assert query() == (0, (None, disable, 0))
+        alias = Stack(b.base, disable, 7)
+        assert lib.sigaltstack(c.byref(alias), c.byref(alias)) == 0
+        assert alias.fields() == (None, disable, 0)
     assert lib.sigaction(signal.SIGUSR1, c.byref(original), None) == 0
 
 

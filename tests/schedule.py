@@ -77,13 +77,31 @@ def explicit_thread():
     lib.pthread_self.restype = c.c_ulong
     priority = c.byref(c.c_int(0))
     leader = os.getpid()
+    io = lib.syscall(252, 1, 0)
     initial = (os.getpriority(os.PRIO_PROCESS, 0), os.sched_getscheduler(0))
 
     def denied(peer):
         assert peer != threading.get_native_id()
         call(141, os.PRIO_PROCESS, peer, 19, error=errno.EPERM)
+        call(251, 1, peer, 0x6000, error=errno.EPERM)
         call(142, peer, priority, error=errno.EPERM)
         call(144, peer, os.SCHED_BATCH, priority, error=errno.EPERM)
+
+    def repeat(tid):
+        for target in (tid, 0, c.c_ulong((1 << 32) | tid)):
+            call(144, target, os.SCHED_BATCH, None, error=errno.EINVAL)
+            call(144, target, os.SCHED_BATCH, 1, error=errno.EFAULT)
+            call(144, target, os.SCHED_BATCH, c.byref(c.c_int(1)), error=errno.EINVAL)
+            call(144, target, os.SCHED_BATCH, priority)
+            call(141, os.PRIO_PROCESS, target, os.getpriority(0, 0))
+            call(251, 1, target, 0x4007)
+            assert lib.syscall(252, 1, target) == 0x4007
+        call(251, 1, tid, 0x6000)
+        assert lib.syscall(252, 1, 0) == 0x6000
+        call(251, 1, tid, 0x4007)
+        for which, who, level in [(2, tid, 0), (1, -1, 0), (1, tid, 0x4003), (1, tid, 0x2000)]:
+            call(251, which, who, level, error=errno.EPERM)
+        assert lib.syscall(252, 1, 0) == 0x4007
 
     def own():
         tid = threading.get_native_id()
@@ -101,6 +119,7 @@ def explicit_thread():
         assert lib.pthread_setschedprio(me, 0) == 0
         os.sched_setparam(tid, os.sched_param(0))
         os.setpriority(os.PRIO_PROCESS, tid, 19)
+        repeat(tid)
         assert os.sched_getscheduler(tid) == os.SCHED_BATCH
         assert os.getpriority(os.PRIO_PROCESS, 0) == 19
         assert os.sched_getparam(tid).sched_priority == 0
@@ -115,6 +134,7 @@ def explicit_thread():
         check(0, 6, tid)
         os.sched_setscheduler(tid, os.SCHED_BATCH, os.sched_param(0))
         os.setpriority(os.PRIO_PROCESS, tid, 14)
+        repeat(tid)
         check(3, 14, 0)
         denied(leader)
         return tid
@@ -123,6 +143,7 @@ def explicit_thread():
         tid = pool.submit(worker).result()
         denied(tid)
         assert (os.getpriority(0, 0), os.sched_getscheduler(0)) == initial
+        assert lib.syscall(252, 1, 0) == io
         assert own() == leader
         assert pool.submit(threading.get_native_id).result() == tid
         pool.submit(check, 3, 14, tid).result()

@@ -4512,7 +4512,7 @@ os.write(1,b'options restored\n')
         target = self.dir / "socket-options"
         self.call("checkpoint", "--image-path", target, "source")
         path = target / "state.img"
-        image = self.legacy_udp_bindings(path, b"RB86")
+        image = self.legacy_udp_bindings(path, b"RB86", fixed_receive=True)
         self.assertEqual(self.call("statefile", "--get=tuned_sockets", path).strip(), "12")
         self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target, "opts", stdin="r"),
                          "options restored\n")
@@ -5059,7 +5059,7 @@ barrier()
         # sockets must stay unchanged even for an inherited description.
         self.cmd.append("--fuse=compat")
         self.checkpoint_guest(r"""
-import errno, select, socket
+import errno, select, socket, struct
 poll = select.epoll()
 sockets = []
 for family, address in ((2,"127.0.0.1"), (10,"::1")):
@@ -5069,6 +5069,9 @@ for family, address in ((2,"127.0.0.1"), (10,"::1")):
     sender.connect(receiver.getsockname())
     alias = receiver.dup()
     sender.send(b"")
+    alias.setsockopt(1, socket.SO_KEEPALIVE, 1)
+    receiver.setsockopt(1, socket.SO_LINGER, struct.pack("ii", 1, family))
+    alias.setsockopt(1, socket.SO_LINGER, bytes(8))
     sender.send(b"queued")
     poll.register(alias, select.EPOLLIN)
     sockets.append((receiver, alias, sender, receiver.getsockname(), sender.getsockname()))
@@ -5077,6 +5080,8 @@ for _ in range(2):
     assert sorted(poll.poll(0)) == sorted((alias.fileno(),select.EPOLLIN) for _,alias,*_ in sockets)
     for receiver,alias,sender,dest,source in sockets:
         assert receiver.getsockname() == alias.getsockname() == dest
+        assert receiver.getsockopt(1, socket.SO_KEEPALIVE) == 1
+        assert alias.getsockopt(1, socket.SO_LINGER, 8) == struct.pack("ii", 0, receiver.family)
         assert alias.recvfrom(10,socket.MSG_PEEK) == (b"",source)
         with socket.socket(receiver.family, 2) as new:
             try:
@@ -6093,6 +6098,133 @@ os.write(1,b"TCP ports restricted\n")
         self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target, "active", stdin="r"),
                          "TCP ports restricted\n")
 
+    def test_checkpoint_tcp_receive_window(self):
+        self.checkpoint_guest(r"""
+import select, socket as s
+def state(sock):
+    return (sock.getsockopt(1, s.SO_RCVBUF), sock.getsockopt(1, s.SO_RCVLOWAT))
+def configure(sock, capacity, threshold):
+    sock.setsockopt(1, s.SO_RCVBUF, capacity // 2)
+    sock.setsockopt(1, s.SO_RCVLOWAT, threshold)
+
+listener = s.socket()
+listener.bind(("127.0.0.1", 0))
+listener.listen()
+configure(listener, 8192, 7)
+sender = s.create_connection(listener.getsockname())
+alias = listener.dup()
+configure(alias, 16384, 1)
+idle = s.socket(s.AF_INET6)
+capacity = state(idle)[0]
+configure(idle, capacity, 0)
+for _ in range(2):
+    barrier()
+    assert state(listener) == state(alias) == (16384, 1)
+    assert state(idle) == (capacity, 1)
+idle.setsockopt(1, s.SO_RCVLOWAT, -1)
+assert state(idle) == (capacity, capacity // 2)
+with listener.accept()[0] as queued:
+    assert state(queued) == (8192, 7), state(queued)
+    sender.sendall(b"abcd")
+    assert not select.select([queued], [], [], 0)[0]
+    sender.sendall(b"efg")
+    assert select.select([queued], [], [], 2)[0]
+    assert queued.recv(8) == b"abcdefg"
+    queued.setsockopt(1, s.SO_RCVLOWAT, 9000)
+    assert state(queued) == (8192, 4096)
+    assert state(listener) == (16384, 1)
+os.write(1, b"TCP receive windows replayed\n")
+""")
+        first, second = self.dir / "first", self.dir / "second"
+        self.call("checkpoint", "--image-path", first, "source")
+        self.call("delete", "-f", "source")
+        self.checkpoint_again(first, second)
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second, "last", stdin="r"),
+                         "TCP receive windows replayed\n")
+        state = second / "state.img"
+        raw = state.read_bytes()
+        self.assertEqual(raw[:4], b"R191")
+        state.write_bytes(b"R190" + raw[4:])
+        self.call("statefile", state, code=1)
+        meta = self.checkpoint_core(raw)
+        rows = [entry["inet"] for entry in meta["task"]["entries"] if entry.get("inet")]
+        listener, = (net for net in rows if net.get("pending"))
+        idle, = (net for net in rows if net.get("idle"))
+        queued = listener["pending_receive"]
+        self.assertEqual(queued, {"capacity": 8192, "minimum": 7, "locked": True})
+        for invalid in (dict(queued, minimum=0), dict(queued, minimum=4097), dict(queued, capacity=4097),
+                        dict(queued, capacity=1 << 25), dict(queued, capacity=16384, minimum=1)):
+            listener["pending_receive"] = invalid
+            state.write_bytes(self.replace_checkpoint_core(raw, meta))
+            self.call("statefile", state, code=1)
+        listener["pending_receive"] = None
+        idle["pending_receive"] = queued
+        state.write_bytes(self.replace_checkpoint_core(raw, meta))
+        self.call("statefile", state, code=1)
+
+    def test_checkpoint_ip_socket_policy(self):
+        self.checkpoint_guest(r"""
+import socket as s, struct
+keep, linger, cred = s.SO_KEEPALIVE, s.SO_LINGER, s.SO_PASSCRED
+def state(sk):
+    return (sk.getsockopt(1, keep), struct.unpack('ii', sk.getsockopt(1, linger, 8)), sk.getsockopt(1, cred))
+listener = s.socket()
+listener.setsockopt(1, keep, 1)
+listener.setsockopt(1, linger, struct.pack('ii', 1, 7))
+listener.setsockopt(1, cred, 1)
+listener.bind(('127.0.0.1', 0))
+listener.listen()
+client = s.create_connection(listener.getsockname())
+client.setsockopt(1, cred, 1)
+alias = listener.dup()
+alias.setsockopt(1, keep, 0)
+alias.setsockopt(1, linger, bytes(8))
+udp = s.socket(s.AF_INET6, s.SOCK_DGRAM)
+udp.bind(('::1', 0))
+udp.setsockopt(1, cred, 1)
+for _ in range(2):
+    barrier()
+    assert state(alias) == state(listener) == (0, (0, 7), 1)
+    assert state(udp) == state(client) == (0, (0, 0), 1)
+with listener.accept()[0] as queued:
+    assert state(queued) == (1, (1, 7), 0), state(queued)
+    queued.sendall(b'a')
+    assert client.recvmsg(4, 128)[:2] == (b'a', [])
+with s.create_connection(alias.getsockname()) as second, alias.accept()[0] as fresh:
+    assert state(fresh) == (0, (0, 7), 0)
+    assert fresh.getpeername() == second.getsockname()
+with s.socket(s.AF_INET6, s.SOCK_DGRAM) as sender:
+    sender.sendto(b'b', udp.getsockname())
+    assert udp.recvmsg(4, 128)[:2] == (b'b', [])
+os.write(1,b'IP options replayed\n')
+""")
+        first, second = self.dir / "first", self.dir / "second"
+        self.call("checkpoint", "--image-path", first, "source")
+        self.call("delete", "-f", "source")
+        self.checkpoint_again(first, second)
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second, "last", stdin="r"),
+                         "IP options replayed\n")
+        state = second / "state.img"
+        raw = state.read_bytes()
+        self.assertEqual(raw[:4], b"R190")
+        state.write_bytes(b"R189" + raw[4:])
+        self.call("statefile", state, code=1)
+        meta = self.checkpoint_core(raw)
+        rows = [entry["inet"] for entry in meta["task"]["entries"] if entry.get("inet")]
+        listener, = (net for net in rows if net.get("pending"))
+        udp, = (net for net in rows if not net["tcp"])
+        queued = listener["pending_policy"]
+        self.assertEqual(queued["seconds"], 7)
+        for wrong in (dict(queued, seconds=0), dict(queued, seconds=1 << 31),
+                      dict(queued, keepalive=False, linger=False)):
+            listener["pending_policy"] = wrong
+            state.write_bytes(self.replace_checkpoint_core(raw, meta))
+            self.call("statefile", state, code=1)
+        listener["pending_policy"] = None
+        udp["pending_policy"] = queued
+        state.write_bytes(self.replace_checkpoint_core(raw, meta))
+        self.call("statefile", state, code=1)
+
     def test_checkpoint_virtual_tcp(self):
         self.checkpoint_guest(r"""
 import select, socket
@@ -6847,11 +6979,23 @@ os.write(1,b'large TCP restored\n')
             self.assertEqual(self.call("statefile", "--get=tcp_queue_bytes", path), "655362\n")
             self.assertEqual(self.call("statefile", "--get=tcp_largest_queue", path), "262144\n")
         raw = path.read_bytes()
-        self.assertEqual(raw[:4], b"R155")
-        path.write_bytes(b"R154" + raw[4:])
+        self.assertEqual(raw[:4], b"R191")
+        path.write_bytes(b"R155" + raw[4:])
         self.call("statefile", path, code=1)
         n = int.from_bytes(raw[8:16], "little")
         meta = json.loads(raw[16:16+n])
+        # Older queue records carry the effective size without a lock
+        # bit. They still require the large-queue version.
+        legacy = json.loads(raw[16:16+n])
+        for entry in legacy["task"]["entries"]:
+            if entry.get("inet"):
+                entry["inet"].pop("receive_locked", None)
+                entry["inet"].pop("pending_receive", None)
+        encoded = self.replace_checkpoint_core(raw, legacy)
+        path.write_bytes(b"R155" + encoded[4:])
+        self.assertEqual(self.call("statefile", "--get=tcp_largest_queue", path), "262144\n")
+        path.write_bytes(b"R154" + encoded[4:])
+        self.call("statefile", path, code=1)
         f = next(f for f in meta["task"]["entries"] if f.get("bytes")==262144)
         f["bytes"] += 1
         header = json.dumps(meta).encode()
@@ -12991,6 +13135,24 @@ os.write(1, b'original mapping intact\n')
                          if row.startswith("bvisor_shm_control_stops_total"))
             self.assertEqual(int(result), 123 if TRACED else 3)
             self.assertEqual(count, int(result) if TRACED else 0)
+
+    def test_shm_get(self):
+        code = Path(__file__).with_name("shm_get.py").read_text()
+        spec = self.configure("python3", "-ISB", "-c", code, "filtered")
+        spec["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=["shmget"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                 args=[dict(index=2, op="SCMP_CMP_EQ", value=0x100000100)])])
+        for uid, gid in ((0, 0), (123, 456)):
+            spec["process"]["user"] = {"uid": uid, "gid": gid}
+            self.save(spec)
+            report = self.dir / f"shmget-{uid}"
+            result = self.call("--final-metrics-log", report, "run", "-b", self.bundle, f"shmget-{uid}")
+            self.assertEqual(result, "shmget passed\n")
+            count = next(int(row.split()[-1]) for row in report.read_text().splitlines()
+                         if row.startswith("bvisor_shm_get_stops_total"))
+            # One keyed create, one existing key with IPC_CREAT and
+            # ten IPC_PRIVATE allocations. Pure lookups use the listener.
+            self.assertEqual(count, 12 if TRACED else 0)
 
     def test_shm_queries(self):
         program = Path(__file__).with_name("shm_queries.py").read_text()
@@ -19423,6 +19585,16 @@ print(len(files))
             self.assertEqual(n, 96)
         self.assertEqual(self.call("exec", "test", "sh", "-c", "echo recovered"), "recovered\n")
 
+    def test_exec_freeze(self):
+        self.configure("sleep", "60")
+        self.launch()
+        for code in range(8):
+            self.call("exec", "test", "sh", "-c", f"exit {code}", code=code)
+            self.call("pause", "test")
+            self.assertEqual(self.state("test")["status"], "paused")
+            self.call("resume", "test")
+        self.assertEqual(self.call("exec", "test", "sh", "-c", "echo alive"), "alive\n")
+
     def test_no_cgroup_pause_and_group_signal(self):
         c = self.configure("sleep", "30")
         self.cmd.append("--ignore-cgroups")
@@ -19650,6 +19822,73 @@ assert rest[:] == [-2, -3]
             self.await_syscall(name, "230")
             self.call("kill", name, "USR1")
             self.assertEqual(json.loads(self.call("wait", name))["exitStatus"], 0)
+
+    def test_relative_sleep_waits(self):
+        source = Path(__file__).with_name("relative_sleeps.py").read_text()
+        spec = self.configure("python3", "-ISB", "-c", source)
+        spec["linux"]["namespaces"].append({"type": "time"})
+        spec["linux"]["timeOffsets"] = {"monotonic": {"secs": -1, "nanosecs": 900000000},
+                                        "boottime": {"secs": 51, "nanosecs": 0}}
+        for name in ("relative", "filtered"):
+            if name == "filtered":
+                spec["process"]["args"].append("filtered")
+                spec["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+                    dict(names=["clock_nanosleep", "nanosleep"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                         args=[dict(index=5, op="SCMP_CMP_EQ", value=0x52425053)])])
+            self.save(spec)
+            report = self.dir / f"{name}-sleeps"
+            self.assertEqual(self.call("--final-metrics-log", report, "run", "-b", self.bundle, name),
+                             "relative sleeps passed\n")
+            count = next(int(row.split()[-1]) for row in report.read_text().splitlines()
+                         if row.startswith("bvisor_relative_clock_waits_total"))
+            if TRACED and name == "relative":
+                self.assertGreaterEqual(count, 57)
+            else:
+                self.assertEqual(count, 0)
+
+    def test_sleep_capacity(self):
+        source = Path(__file__).with_name("sleep_capacity.py").read_text()
+        self.configure("python3", "-ISB", "-c", source)
+        report = self.dir / "sleep-capacity"
+        self.assertEqual(self.call("--final-metrics-log", report, "run", "-b", self.bundle, "capacity"),
+                         "sleep capacity passed\n")
+        count = next(int(row.split()[-1]) for row in report.read_text().splitlines()
+                     if row.startswith("bvisor_relative_clock_waits_total"))
+        if TRACED:
+            self.assertGreaterEqual(count, 129)
+        else:
+            self.assertEqual(count, 0)
+
+    def test_checkpoint_relative_sleep(self):
+        for clock in (None, 0, 1, 7):
+            with self.subTest(clock=clock):
+                (self.bundle / "config.json").unlink(missing_ok=True)
+                number = "35" if clock is None else "230"
+                params = "35, request, rest, 17, 31" if clock is None else f"230, {clock}, 0, request, rest"
+                self.checkpoint_guest(f"""
+import ctypes as c, errno
+lib = c.CDLL(None, use_errno=True)
+called = []
+signal.signal(signal.SIGUSR1, lambda sig, frame: called.append(sig))
+signal.siginterrupt(signal.SIGUSR1, False)
+request = (c.c_long * 2)(90, 0)
+rest = (c.c_long * 2)(-1, -1)
+os.write(1, b'ready\\n')
+n = lib.syscall({params}, 11, c.c_ulong(0x111222333abdef55))
+assert n == -1 and c.get_errno() == errno.EINTR and called == [signal.SIGUSR1]
+assert request[:] == [90, 0] and 0 < rest[0] < 90 and 0 <= rest[1] < 10**9, (request[:], rest[:])
+""")
+                self.await_syscall("source", number)
+                for i in range(2):
+                    image = self.dir / f"relative-{clock}-{i}"
+                    self.call("checkpoint", "--leave-running", "--image-path", image, "source")
+                    self.await_syscall("source", number, "219")
+                self.call("restore", "-d", "-b", self.bundle, "--image-path", image, "restored", background=True)
+                for name in ("source", "restored"):
+                    self.await_syscall(name, number, "219")
+                    self.call("kill", name, "USR1")
+                    self.assertEqual(json.loads(self.call("wait", name))["exitStatus"], 0)
+                    self.call("delete", "-f", name)
 
     def test_application_sleeps(self):
         program = Path(__file__).with_name("application_sleeps.py").read_text()
@@ -22966,7 +23205,8 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
             counts.append(next(int(row.split()[-1]) for row in path.read_text().splitlines()
                                if row.startswith("bvisor_task_completions_total")))
         if TRACED:
-            self.assertGreaterEqual(counts[1] - counts[0], 106, counts)
+            # Three queries and three equivalent registrations per repeat.
+            self.assertGreaterEqual(counts[1] - counts[0], 214, counts)
 
     @unittest.skipUnless(TRACED, "requires signal return stops")
     def test_checkpoint_returned_stack(self):
@@ -24021,6 +24261,21 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 if self.transfer_stops(flags):
                     self.assertGreaterEqual(counts[1] - counts[0], 36 * 8 - 4, counts)
 
+    def test_repeated_select(self):
+        source = Path(__file__).with_name("repeated_select.py").read_text()
+        audit = ["--ref-leak-mode=log-traces", "--panic-log", self.dir / "select-audit-log"]
+        for mode, flags in (("plain", []), ("compat", ["--fuse=compat"]), ("audit", audit)):
+            with self.subTest(mode=mode):
+                path = self.dir / f"select-{mode}"
+                self.assertEqual(self.call(*flags, "--final-metrics-log", path, "do",
+                                           "python3", "-ISB", "-", stdin=source),
+                                 "repeated select passed\n")
+                totals = self.file_metrics(path)
+                if TRACED and mode != "audit":
+                    self.assertGreaterEqual(totals["select_hits_total"], 100)
+                else:
+                    self.assertEqual(totals["select_hits_total"], 0)
+
     def test_file_selects(self):
         program = Path(__file__).with_name("file_select.py").read_text()
         for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
@@ -24399,6 +24654,18 @@ with socket.socket() as listener, socket.socket() as client, select.epoll() as e
         self.save(config)
         self.call("run", "-b", self.bundle, "edge-policy")
 
+    @unittest.skipUnless(TRACED, "timed edge delivery needs the original return stop")
+    def test_mixed_epoll_edges(self):
+        source = Path(__file__).with_name("mixed_edges.py").read_text()
+        report = self.dir / "mixed-edges"
+        self.assertEqual(self.call("--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=source),
+                         "mixed TCP edges passed\n")
+        count = next(int(row.split()[-1]) for row in report.read_text().splitlines()
+                     if row.startswith("bvisor_tcp_timed_edges_total"))
+        # Each positive timeout with a suppressed edge stays in Blood.
+        # A delayed writer can beat a wait if the caller was descheduled.
+        self.assertGreaterEqual(count, 27)
+
     def test_blocking_epoll_edges(self):
         source = Path(__file__).with_name("epoll_rotation.py").read_text()
         self.assertEqual(self.call("do", "python3", "-ISB", "-", "blocking",
@@ -24449,10 +24716,11 @@ with socket.socket() as listener, socket.socket() as client, select.epoll() as e
                 path = self.dir / f"nowait-{i}-{repeats}"
                 self.call(*flags, "--final-metrics-log", path, "do", "python3", "-ISB", "-", str(repeats),
                           stdin=program)
-                counts.append(self.file_metrics(path)["descriptors_total"])
+                counts.append(self.file_metrics(path)["no_progress_total"])
             if self.transfer_stops(flags):
                 # Four pipe decisions and five decisions per counter.
-                self.assertAlmostEqual(counts[1] - counts[0], 23 * 14, delta=4, msg=(flags, counts))
+                # Exclude unrelated startup descriptor traffic.
+                self.assertEqual(counts[1] - counts[0], 23 * 14, (flags, counts))
 
     def test_file_notifications(self):
         program = Path(__file__).with_name("file_notifications.py").read_text()
@@ -25288,6 +25556,34 @@ with tempfile.TemporaryDirectory(dir="/tmp") as base:
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, "pipe sizes passed\n")
                 self.assertEqual(fcntl.fcntl(w, fcntl.F_GETPIPE_SZ), original)
+
+    def test_installed_flags(self):
+        program = Path(__file__).with_name("installed_flags.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"installed-flags{i}"
+                out = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "installed flags passed\n")
+                count = self.file_metrics(report)["installed_flags_total"]
+                if self.transfer_stops(flags):
+                    # Exclude the saturation case and allow callers
+                    # without a traced dup path to evict individual slots.
+                    self.assertGreaterEqual(count, 6 * 8 * 8 + 5 * 8)
+                else:
+                    self.assertEqual(count, 0)
+
+    def test_socket_flags(self):
+        program = Path(__file__).with_name("socket_flags.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"socket-flags{i}"
+                out = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "socket flags passed\n")
+                count = self.file_metrics(report)["socket_flags_total"]
+                if self.transfer_stops(flags):
+                    self.assertGreaterEqual(count, 3 * 7 * 10)
+                else:
+                    self.assertEqual(count, 0)
 
     def test_pidfd_flags(self):
         program = Path(__file__).with_name("pidfd_flags.py").read_text()
@@ -26533,12 +26829,27 @@ with concurrent.futures.ThreadPoolExecutor(1) as pool:
                     len(header).to_bytes(4, "little") + header + raw[32 + old:])
         return raw[:8] + len(header).to_bytes(8, "little") + header + raw[16 + length:]
 
-    def legacy_udp_bindings(self, path, version):
+    def legacy_udp_bindings(self, path, version, fixed_receive=False):
         # Private UDP now records which parts of the local address were
         # selected by bind. Exercise both generations of these fixtures.
         raw = path.read_bytes()
-        self.assertEqual(raw[:4], b"R180")
         meta = self.checkpoint_core(raw)
+        if fixed_receive:
+            self.assertEqual(raw[:4], b"R191")
+            sockets = [e["inet"] for e in meta["task"]["entries"] if e.get("inet")]
+            self.assertTrue(any(net.get("receive_locked") for net in sockets))
+            for net in sockets:
+                self.assertIsNone(net.pop("pending_receive", None))
+                net.pop("receive_locked", None)
+            try:
+                path.write_bytes(b"R180" + raw[4:])
+                self.call("statefile", path, code=1)
+                path.write_bytes(b"R180" + self.replace_checkpoint_core(raw, meta)[4:])
+                self.call("statefile", path)
+            finally:
+                path.write_bytes(raw)
+        else:
+            self.assertEqual(raw[:4], b"R180")
         removed = 0
         for entry in meta["task"]["entries"]:
             net = entry.get("inet")
@@ -29155,6 +29466,10 @@ print(os.getpid())
             self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
                              "IP queue lengths passed\n")
 
+    def test_endpoint_receive_minimum(self):
+        source = Path(__file__).with_name("receive_thresholds.py").read_text()
+        self.call("do", "python3", "-ISB", "-c", source)
+
     def test_tcp_read_threshold(self):
         program = Path(__file__).with_name("socket_lowat.py").read_text()
         for flags in ([], ["--fuse=compat"], ["--network=sandbox"], ["--ignore-cgroups", "--iouring"]):
@@ -29462,6 +29777,17 @@ receipt_rounds = 6
             with self.subTest(flags=flags):
                 self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
                                  "TCP timestamps passed\n")
+
+    def test_ip_socket_policy(self):
+        program = Path(__file__).with_name("ip_socket_policy.py").read_text()
+        for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
+                                 "IP socket policy passed\n")
+        config = self.configure("python3", "-ISB", "-")
+        config["process"]["rlimits"] = [{"type": "RLIMIT_NOFILE", "soft": 128, "hard": 128}]
+        self.save(config)
+        self.assertEqual(self.call("run", "-b", self.bundle, "low", stdin=program), "IP socket policy passed\n")
 
     def test_tcp_loopback(self):
         program = Path(__file__).with_name("tcp_loopback.py").read_text()

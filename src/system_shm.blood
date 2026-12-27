@@ -29,6 +29,7 @@ struct SystemMemory {
     queries: u64 = 0
     detach_matches: u64 = 0
     control_stops: u64 = 0
+    get_stops: u64 = 0
     guest_meter: bool = false
     readers: Map<i32, i32> = Map.new<i32, i32>()
     ceilings: Option<ShmLimits> = .None
@@ -249,8 +250,12 @@ fn segment_bytes(size: u64) -> u64 fails { std.os.Errno } {
     (size + 4095) & 0xfffffffffffff000
 }
 
-priv fn system_shm_get(mut d: SystemMemory, scope: IpcScope, r: Request, budget: u64, mut credentials: TaskCredentials)
-    needs { Linux } fails { std.os.Errno } {
+// A listener must accept its reply before publishing a new object.
+// At a register stop the issuing task cannot run until the tracer
+// commits the return value. A dead issuer releases all staged pins.
+priv fn system_shm_get(mut d: SystemMemory, actor: IpcCaller, r: Request, budget: u64, mut credentials: TaskCredentials)
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    let scope = actor.scope
     if (r.c & 0xffffe800) != 0 { fail std.os.Errno { code: 1 } }
     let key = (r.a & 0xffffffff).to_u32()
     let mode = (r.c & 511).to_u32()
@@ -260,9 +265,11 @@ priv fn system_shm_get(mut d: SystemMemory, scope: IpcScope, r: Request, budget:
             if (r.c & 1536) == 1536 { fail std.os.Errno { code: 17 } }
             if r.b > seg.bytes { fail std.os.Errno { code: 22 } }
             let want = (mode | (mode >> 3) | (mode >> 6)) & 7
-            if ((seg.mode >> seg.scope.shift(scope, r, mut credentials)?) & want) != want { fail std.os.Errno { code: 13 } }
-            r.respond(seg.id, 0)
-            return
+            if ((seg.mode >> seg.scope.shift(actor, r, mut credentials)?) & want) != want { fail std.os.Errno { code: 13 } }
+            if r.shm_control_stop() {
+                if !r.valid() { fail std.os.Errno { code: 3 } }
+            } else { r.respond(seg.id, 0) }
+            return seg.id
         }
         if (r.c & IPC_CREATE) == 0 { fail std.os.Errno { code: 2 } }
     }
@@ -296,7 +303,7 @@ priv fn system_shm_get(mut d: SystemMemory, scope: IpcScope, r: Request, budget:
     let creator_pid = 0u32
     let creator_view = IpcPidView {}
     if d.application {
-        if !r.valid() { return }
+        if !r.valid() { fail std.os.Errno { code: 3 } }
         let ids = ipc_process_ids(guest_credential_status(r.tid)) ?? { fail std.os.Errno { code: 3 } }
         creator = ids.host
         creator_pid = ids.guest
@@ -333,10 +340,13 @@ priv fn system_shm_get(mut d: SystemMemory, scope: IpcScope, r: Request, budget:
     // The guest cannot attach by inode alone, every attach still needs
     // a live entry in this table and the caller's current credentials.
     let id = if d.application { physical.to_u64() } else { slot + (scope.serial(mut d.generation, mut d.serials) << 15) }
-    if !r.complete(id, 0) { return }
+    if r.shm_control_stop() {
+        if !r.valid() { fail std.os.Errno { code: 3 } }
+    } else if !r.complete(id, 0) { return 0 }
     d.segments.push(SystemSegment { id, physical, key, mode, bytes: r.b, creator, creator_pin: pin,
         creator_pid, creator_view, mapped_creator: d.application && channel >= 0, scope: held })
     published = true
+    id
 }
 
 priv fn scoped_shm_stat(channel: i32, seg: SystemSegment, view: ShmViewer, known: Option<ShmUsage>)
@@ -443,11 +453,11 @@ priv fn system_shm_info(mut d: SystemMemory, space: u64, r: Request, budget: u64
 }
 
 priv fn shm_scope(k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapPlatform)
-    -> IpcScope needs { Linux } fails { std.os.Errno } {
-    let scope = ipc_scope(k, r, mut d, platform)?
-    scope.reader = k.queues.reader(.Some(r))
-    if scope.uid == 0xffffffff { scope.uid = k.queues.uid; scope.gid = k.queues.gid }
-    scope
+    -> IpcCaller needs { Linux } fails { std.os.Errno } {
+    let actor = ipc_scope(k, r, mut d, platform)?
+    actor.scope.reader = k.queues.reader(.Some(r))
+    if actor.scope.uid == 0xffffffff { actor.scope.uid = k.queues.uid; actor.scope.gid = k.queues.gid }
+    actor
 }
 
 // Use one set of ownership, transfer and backing checks regardless
@@ -490,30 +500,47 @@ priv fn change_segment(mut k: Kernel, r: Request, scope: IpcScope) needs { Linux
 // operation. Hold this thread at its original entry through commit
 // and put the return value in the same frame before signal delivery.
 fn Request.shm_control_stop(r: Request) -> bool {
-    r.fd == -2 && r.nr == 31 && (r.b & 0xffffffff) <= 1 && (r.id & 0xffffffff) != 0
+    r.fd == -2 && (r.nr == 29 || (r.nr == 31 && (r.b & 0xffffffff) <= 1)) && (r.id & 0xffffffff) != 0
 }
 
-fn stopped_shm_change(mut k: Kernel, mut d: TaskCredentials, platform: TrapPlatform, tid: i32, pin: i64, regs: [u8])
-    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+fn stopped_shm_change(mut k: Kernel, mut d: TaskCredentials, platform: TrapPlatform, tid: i32, pin: i64,
+    regs: [u8], reader: u32) -> u64 needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     if !platform.traced() || !k.shm.application || k.system_guest || k.queues.shared || k.shm.attach_notify {
         fail std.os.Errno { code: 1 }
     }
     let ticket = (tid.to_u64() << 32) | (pin + 1).to_u64()
-    let r = Request { fd: -2, id: ticket, tid: tid.to_u32(), nr: 31,
+    let r = Request { fd: -2, id: ticket, tid: tid.to_u32(), nr: std.bytes.load_u32_le(regs, 120),
         a: std.bytes.load_u64_le(regs, 112), b: std.bytes.load_u64_le(regs, 104),
         c: std.bytes.load_u64_le(regs, 96) }
     if !r.shm_control_stop() || !r.valid() { fail std.os.Errno { code: 3 } }
     observe_call(mut k, r, false)
+    if r.nr == 29 {
+        let id = commit_shm_get(mut k, r, mut d, platform, reader)?
+        k.shm.get_stops = k.shm.get_stops + 1
+        return id
+    }
     commit_shm_control(mut k, r, mut d, platform)?
     k.shm.control_stops = k.shm.control_stops + 1
+    0
+}
+
+fn commit_shm_get(mut k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapPlatform, reader: u32)
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    if r.nr != 29 || !r.shm_control_stop() || !r.valid() || !k.shm.application ||
+        k.shm.attach_notify || k.system_guest || k.queues.shared { fail std.os.Errno { code: 1 } }
+    if k.docker && k.shm.channel >= 0 { verify_docker_ipc(k, r)? }
+    let actor = shm_scope(k, r, mut d, platform)?
+    actor.scope.reader = reader
+    if k.shm.forced { collect_segments(mut k.shm, actor.scope)? }
+    system_shm_get(mut k.shm, actor, r, k.memory, mut d)?
 }
 
 fn commit_shm_control(mut k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapPlatform)
     needs { Linux } fails { std.os.Errno } {
     if k.docker && k.shm.channel >= 0 { verify_docker_ipc(k, r)? }
-    let scope = shm_scope(k, r, mut d, platform)?
-    if k.shm.forced { collect_segments(mut k.shm, scope)? }
-    change_segment(mut k, r, scope)?
+    let actor = shm_scope(k, r, mut d, platform)?
+    if k.shm.forced { collect_segments(mut k.shm, actor.scope)? }
+    change_segment(mut k, r, actor.scope)?
 }
 
 fn system_shm_call(mut k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapPlatform, tasks: Vec<Task>,
@@ -542,10 +569,17 @@ fn system_shm_call(mut k: Kernel, r: Request, mut d: TaskCredentials, platform: 
         return
     }
     if r.nr != 29 && r.nr != 31 { fail std.os.Errno { code: 1 } }
-    let scope = shm_scope(k, r, mut d, platform)?
+    let actor = shm_scope(k, r, mut d, platform)?
+    let scope = actor.scope
     let budget = if scope.nested { resource_view(k, r.tid.to_i32())?.memory } else { k.memory }
     if k.shm.forced { collect_segments(mut k.shm, scope)? }
-    if r.nr == 29 { system_shm_get(mut k.shm, scope, r, budget, mut d)?; return }
+    if r.nr == 29 {
+        if k.shm.application && platform.traced() && ((r.a & 0xffffffff) == 0 || (r.c & IPC_CREATE) != 0) {
+            fail std.os.Errno { code: 1 }
+        }
+        let _ = system_shm_get(mut k.shm, actor, r, budget, mut d)?
+        return
+    }
     let cmd = r.b & 0xffffffff
     if cmd != 0 && cmd != 1 && cmd != 2 && cmd != 3 && cmd != 13 && cmd != 14 && cmd != 15 {
         fail std.os.Errno { code: 1 }
@@ -567,7 +601,7 @@ fn system_shm_call(mut k: Kernel, r: Request, mut d: TaskCredentials, platform: 
     for i in 0..k.shm.segments.len() {
         let seg = k.shm.segments[i]
         if seg.scope.id != scope.id || (if indexed { seg.id & 32767 } else { seg.id }) != id { continue }
-        if cmd != 15 && ((seg.mode >> seg.scope.shift(scope, r, mut d)?) & 4) == 0 { fail std.os.Errno { code: 13 } }
+        if cmd != 15 && ((seg.mode >> seg.scope.shift(actor, r, mut d)?) & 4) == 0 { fail std.os.Errno { code: 13 } }
         let view = shm_viewer(k, .Some(r))?
         defer close(view.ns)
         let .Some(data) = scoped_shm_stat(channel, seg, view, .None)? else {
@@ -659,10 +693,19 @@ test "private applications mediate segment keys, controls and attachment" {
         for backend in [TrapPlatform.Ptrace, TrapPlatform.Systrap, TrapPlatform.SystrapSlow] {
             let policy = FilterConfig { docker, backend }
             let program = workload_filter(policy)
-            for nr in [29u32, 67] {
-                data.put_u32_le(0, nr)
-                assert evaluate(program, data)? == NOTIFY
+            data.put_u32_le(0, 29)
+            for key in [0u64, 1, 0xffffffff, 0x100000000, 0x100000001] {
+                data.put_u64_le(16, key)
+                for flags in [0u64, 256, IPC_CREATE, 1024, 1536, 4096, 0x100000200, 0x200000000] {
+                    data.put_u64_le(32, flags)
+                    let create = (key & 0xffffffff) == 0 || (flags & IPC_CREATE) != 0
+                    assert evaluate(program, data)? == (if create { TRACE_SCALAR | 29 } else { NOTIFY })
+                }
             }
+            data.put_u64_le(16, 0)
+            data.put_u64_le(32, 0)
+            data.put_u32_le(0, 67)
+            assert evaluate(program, data)? == NOTIFY
             data.put_u32_le(0, 31)
             for op in [0u64, 1, 0x100000001, 2, 3, 13, 14, 15] {
                 data.put_u64_le(24, op)

@@ -334,7 +334,7 @@ priv fn threshold_mask(t: LoopStreams, i: u64, fd: i32, interests: u32, mut live
         }
     }
     if t.thresholds && (interests & 65) != 0 && (mask & 0x203a) == 0 {
-        let threshold = socket_scalar(fd, 18)?
+        let threshold = t.sockets[i].ip.lowat
         if threshold > 1 && tcp_inq(fd)? < threshold.to_u64() {
             // Suppress just POLLIN and POLLRDNORM. The stream may
             // still have room in its send queue in the same sample.
@@ -371,13 +371,13 @@ priv fn constant_alias(r: Request, pin: i32, item: StreamInterest) -> bool needs
     r.same_slot(pin, item.number)
 }
 
-priv fn StreamWait.sample(mut w: StreamWait, d: UdpDomain, files: SyncDomain, queues: PosixQueues, tables: FileTables, access: InlineAccess)
+fn StreamWait.sample(mut w: StreamWait, d: UdpDomain, files: SyncDomain, queues: PosixQueues, tables: FileTables, access: InlineAccess)
     -> (bool, u64) needs { Linux } fails { Error, std.os.Errno } {
     let empty = PollWatches {}
     w.scan(d, files, queues, tables, access, mut empty)?
 }
 
-priv fn StreamWait.scan(mut w: StreamWait, d: UdpDomain, files: SyncDomain, queues: PosixQueues, tables: FileTables,
+fn StreamWait.scan(mut w: StreamWait, d: UdpDomain, files: SyncDomain, queues: PosixQueues, tables: FileTables,
     access: InlineAccess, mut watches: PollWatches) -> (bool, u64)
     needs { Linux } fails { Error, std.os.Errno } {
     if w.edge >= 0 {
@@ -609,24 +609,44 @@ fn threshold_wait(mut d: UdpDomain, r: Request, closer: i32, solo: bool,
     if w.deferred != 0 && w.ready_edge() { return false }
     let now = std.sys.Clock.now()
     if count != 0 || now >= end { w.finish(count, now, access, mut d.tcp.order); return true }
-    if w.deferred != 0 && (w.deadline != STREAM_UNTIMED || !w.single_edge(d)) { return false }
+    if w.deferred != 0 && (w.deadline != STREAM_UNTIMED || w.guarded_edge(d).is_none()) { return false }
     arm_reader(mut d, move w, files, queues, tables, access)?
 }
 
-// Handoff after a sleep can never restart a finite deadline or
-// reread a timeout pointer or replacement signal mask. One connected
-// TCP read watch cannot consume a different ready event in this set.
-priv fn StreamWait.single_edge(w: StreamWait, d: UdpDomain) -> bool {
-    if w.deferred != 1 || w.interests.len() != 1 { return false }
-    if w.request.nr != 232 && w.request.e != 0 { return false }
-    let item = w.interests[0]
-    if item.wake != 0 || item.cookie == 0 || (item.events & 65) == 0 || (item.events & 0xffffdfa6) != 0 { return false }
-    let i = d.tcp.by_cookie.lookup(item.cookie) ?? { return false }
-    d.tcp.sockets[i].ip.connected && d.tcp.sockets[i].peer_cookie != 0
+// A native probe may consume any ready edge. Permit exactly one.
+// Level-triggered auxiliary wakeups can be delivered separately
+// while that edge is below its TCP threshold. A second IP watch,
+// guest queue or task-local selector may itself need filtering.
+priv fn StreamWait.one_edge(w: StreamWait) -> bool {
+    let bits = w.deferred
+    bits != 0 && (bits & (bits - 1)) == 0 && (w.request.nr == 232 || w.request.e == 0)
 }
 
-// Only a single read edge on a connected, local TCP stream can use
-// this path. Any other registration retains the original timeout.
+priv fn StreamWait.edge_source(w: StreamWait) -> Option<StreamInterest> {
+    if !w.one_edge() { return .None }
+    let edge = Option<StreamInterest>.None
+    for j in 0..w.interests.len() {
+        let item = w.interests[j]
+        if (w.deferred & (1u64 << j)) != 0 {
+            if item.wake != 0 || item.cookie == 0 || (item.events & 65) == 0 ||
+                (item.events & 0xffffdfa6) != 0 { return .None }
+            edge = .Some(item)
+        } else if item.wake == 0 || item.wake == WAIT_STATIC || item.wake > WAIT_INOTIFY {
+            return .None
+        }
+    }
+    edge
+}
+
+priv fn StreamWait.guarded_edge(w: StreamWait, d: UdpDomain) -> Option<StreamInterest> {
+    let item = w.edge_source() ?? { return .None }
+    let i = d.tcp.by_cookie.lookup(item.cookie) ?? { return .None }
+    if !d.tcp.sockets[i].ip.connected || d.tcp.sockets[i].peer_cookie == 0 { return .None }
+    .Some(item)
+}
+
+// Resolve the single read edge at the original stop. A later handoff
+// cannot restart a finite deadline or reread a timeout pointer.
 fn timed_edge(k: Kernel, tid: i32, info: [u64]) -> Option<TimedEdge> needs { Linux, std.sys.Clock } {
     if !k.routes.udp.tcp.thresholds || k.docker || k.system_guest || !k.restricted.is_empty() ||
         !k.routes.udp.isolated() { return .None }
@@ -642,11 +662,11 @@ fn timed_edge(k: Kernel, tid: i32, info: [u64]) -> Option<TimedEdge> needs { Lin
     let end = stream_deadline(r, now) ?? { return .None }
     if end <= now { return .None }
     let w = StreamWait { request: r, closer: k.completions, deadline: end }
-    if !(w.epoll_set(true) ?? false) || w.interests.len() != 1 || w.deferred != 1 { return .None }
+    if !(w.epoll_set(true) ?? false) || !w.one_edge() { return .None }
     let access = InlineAccess { pidfd: pin.to_i32() }
     let (active, count) = w.sample(k.routes.udp, k.filesystems, k.posix, k.vfs.tables, access) ?? { return .None }
-    if !active || count != 0 || !w.single_edge(k.routes.udp) || !r.valid() { return .None }
-    let item = w.interests[0]
+    if !active || count != 0 || !r.valid() { return .None }
+    let item = w.guarded_edge(k.routes.udp) ?? { return .None }
     .Some(TimedEdge { deadline: end, cookie: item.cookie, target: item.number, data: item.data, events: item.events })
 }
 
@@ -656,12 +676,12 @@ fn timed_edge(k: Kernel, tid: i32, info: [u64]) -> Option<TimedEdge> needs { Lin
 fn TimedEdge.resume(edge: TimedEdge, mut k: Kernel, r: Request, tasks: Vec<Task>)
     needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
     let w = StreamWait { request: r, closer: k.completions, deadline: edge.deadline }
-    if r.d != 0 || !w.epoll_set(true)? || w.interests.len() != 1 || w.deferred != 1 {
+    if r.d != 0 || !w.epoll_set(true)? || !w.one_edge() {
         fail std.os.Errno { code: 4 }
     }
     let access = output_access(tasks, r)
     let (_, count) = w.sample(k.routes.udp, k.filesystems, k.posix, k.vfs.tables, access)?
-    let item = w.interests[0]
+    let item = w.edge_source() ?? { fail std.os.Errno { code: 4 } }
     if item.cookie != edge.cookie || item.number != edge.target || item.data != edge.data ||
         item.events != edge.events || item.wake != 0 { fail std.os.Errno { code: 4 } }
     k.routes.udp.tcp.timed_edges = k.routes.udp.tcp.timed_edges + 1
@@ -675,6 +695,34 @@ priv fn StreamWait.ready_edge(w: StreamWait) -> bool {
         if (w.deferred & (1u64 << i)) != 0 && w.interests[i].mask != 0 { return true }
     }
     false
+}
+
+test "one read edge admits independent level wakeups only" {
+    let r = Request { tid: 1, fd: 0, id: 1, nr: 281, a: 3, b: 4096, c: 1 }
+    let w = StreamWait { request: r, closer: -1, deadline: 0 }
+    for i in 0..64 {
+        w.interests.push(StreamInterest { number: i.to_u32(), wake: WAIT_TIMER, events: 1 })
+    }
+    w.deferred = 0x8000000000000000
+    w.interests[63].wake = 0
+    w.interests[63].cookie = 117
+    assert w.edge_source() is .Some(item) && item.number == 63
+    for wake in [1u64, WAIT_COUNTER, WAIT_TIMER, WAIT_LOCAL, WAIT_INOTIFY] {
+        w.interests[1].wake = wake
+        assert w.edge_source().is_some()
+    }
+    for wake in [0u64, WAIT_QUEUE, WAIT_STATIC, WAIT_SIGNAL, WAIT_RANDOM] {
+        w.interests[1].wake = wake
+        assert w.edge_source().is_none()
+    }
+    w.interests[1].wake = WAIT_TIMER
+    w.request.e = 1
+    assert w.edge_source().is_none()
+    w.request.e = 0
+    w.deferred = w.deferred | 1
+    assert w.edge_source().is_none()
+    w.deferred = 0
+    assert w.edge_source().is_none()
 }
 
 test "only ready edges need the caller's epoll instance" {
@@ -904,11 +952,11 @@ test "a TCP threshold monitor cannot hold the last stream alias open" {
     }
 }
 
-fn ready_select(k: Kernel, r: Request, access: InlineAccess)
+fn ready_select(mut k: Kernel, r: Request, access: InlineAccess)
     -> Option<(u64, u32)> needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
     let w = StreamWait { request: r, closer: k.completions, deadline: STREAM_UNTIMED }
     if !w.select_set()? { return .None }
-    let (active, count) = w.sample(k.routes.udp, k.filesystems, k.posix, k.vfs.tables, access)?
+    let (active, count) = w.select_sample(mut k, access)?
     let now = std.sys.Clock.now()
     if active || (count == 0 && now < w.deadline) { return .None }
     .Some(w.copy_result(count, now, access))

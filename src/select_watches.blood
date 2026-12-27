@@ -1,0 +1,69 @@
+namespace bvisor
+
+// A select read set includes POLLIN, POLLRDNORM, POLLHUP and
+// POLLERR. A write set includes POLLOUT, POLLWRNORM and POLLERR.
+// The monitor always returns errors and hangups. Discard unrequested
+// ones before deciding that an untimed select would make progress.
+priv fn StreamWait.select_keys(w: StreamWait) -> Option<std.bytes.Bytes> {
+    if w.interests.is_empty() || w.interests.len() > REPEAT_POLL_LIMIT { return .None }
+    let entries = std.bytes.Bytes.with_capacity(w.interests.len() * 8)
+    for item in w.interests {
+        // Exceptional descriptors require a live POLLPRI sample.
+        if (item.events & 2) != 0 { return .None }
+        entries.push_u32_le(item.number)
+        entries.push_u32_le(item.events & 0x145)
+    }
+    .Some(move entries)
+}
+
+priv fn StreamWait.select_masks(mut w: StreamWait, masks: Vec<u32>) -> u64 {
+    let count = 0u64
+    for i in 0..w.interests.len() {
+        let mask = masks[i] & w.interests[i].events
+        w.interests[i].mask = mask
+        if mask != 0 { count = count + 1 }
+    }
+    count
+}
+
+// Only a stopped sole leader with a private table reaches this
+// path. Reuse the one small poll monitor, including its descriptor
+// budget and open-description checks. Do not retain a second set.
+fn StreamWait.select_sample(mut w: StreamWait, mut k: Kernel, access: InlineAccess)
+    -> (bool, u64) needs { Linux } fails { Error, std.os.Errno } {
+    let entries = w.select_keys() ?? {
+        return w.sample(k.routes.udp, k.filesystems, k.posix, k.vfs.tables, access)?
+    }
+    let key = w.request
+    key.b = w.interests.len()
+    let watches = PollWatches {}
+    errdefer watches.retire()
+    if k.vfs.poll_watches.matches(key, entries) {
+        if k.vfs.poll_watches.sample(w.request) is .Some(masks) {
+            k.vfs.select_hits = k.vfs.select_hits + 1
+            return (false, w.select_masks(masks))
+        }
+        k.vfs.poll_watches.retire()
+        watches.observe(key, entries)
+    } else { k.vfs.poll_watches.observe(key, entries) }
+    let result = w.scan(k.routes.udp, k.filesystems, k.posix, k.vfs.tables, access, mut watches)?
+    if watches.count > 0 && watches.armed == watches.count { k.vfs.poll_watches = move watches }
+    else { watches.retire() }
+    result
+}
+
+test "select keys normalize poll interests without counting an unwanted hangup" {
+    let r = Request { nr: 23, fd: 3, id: 8, tid: 77, a: 2, b: 14, c: 15 }
+    let w = StreamWait { request: r, closer: -1, deadline: 0 }
+    w.interests.push(StreamInterest { number: 0, events: 0x59 })
+    w.interests.push(StreamInterest { number: 1, events: 0x10c })
+    let .Some(keys) = w.select_keys() else { assert false; return }
+    assert std.bytes.load_u64_le(keys, 0) == 0x4100000000
+    assert std.bytes.load_u64_le(keys, 8) == 0x10400000001
+    assert w.select_masks([16u32, 16]) == 1 && w.interests[1].mask == 0
+    assert w.select_masks([8u32, 8]) == 2
+    w.interests[0].events = 0x15d
+    assert w.select_masks([0x145u32, 0]) == 1 && w.interests[0].mask == 0x145
+    w.interests[0].events = 0x15f
+    assert w.select_keys().is_none()
+}

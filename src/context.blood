@@ -31,7 +31,11 @@ priv fn wait_stop(t: Task, interrupt_only: bool, waiting: u64, redirect: [u8],
             ensure(event == 0x85, "receive changed during checkpoint, retry")?
             let regs = platform_regs(t.pid)?
             ensure(checkpoint_marker(mut regs, redirect, native_wait, word), "receive completed during checkpoint, retry")?
-            if timeout != 0 {
+            if timeout != 0 && sleep_timer_call(std.bytes.load_u64_le(regs, 120)) {
+                ensure(relative_frame(regs) && sleep_output(regs) != 0,
+                    "sleep without a remainder buffer cannot be saved")?
+                sleep_remainder(t.pid, regs, timeout)?
+            } else if timeout != 0 {
                 // Blood parked this timed wait. Save its remaining
                 // duration before the image can restart the original
                 // call. Native waits already supplied their own copy.
@@ -81,7 +85,7 @@ priv fn capture_task_stop(t: Task, mut tracer: CloneTracer, options: u64, waitin
         let word = Option<FutexWord>.None
         let redirect = if tracer.calls.get_view(t.pid) is .Some(call) {
             ensure(call.redirected && call.original.len() == REG_SIZE, "pending translation during checkpoint")?
-            timeout = call.file_end
+            timeout = if call.relative_sleep() { call.deadline } else { call.file_end }
             native_wait = call.file_native
             word = call.word
             call.original.clone()
@@ -93,6 +97,12 @@ priv fn capture_task_stop(t: Task, mut tracer: CloneTracer, options: u64, waitin
         let _ = wait_stop(t, true, nr, redirect, timeout, native_wait, word)?
         if !redirect.is_empty() && tracer.calls.remove(t.pid) is .Some(call) {
             if call.deadline != 0 { tracer.sleepers.forget(t.pid, call) }
+            // The restored image uses rem as the next interval. The
+            // source resumes at the original pointer and deadline
+            // even if a later stage of checkpoint rejects the image.
+            if call.relative_sleep() {
+                tracer.sleepers.retries.insert(t.pid, SleepRestart { original: call.original.clone(), deadline: call.deadline })
+            }
             restore_stream_mask(t.pid, call.receive_mask)?
         }
         return
@@ -791,7 +801,7 @@ fn save_sparse(output: i32, data: [u8], zero: [u8], len: u64) needs { Linux } fa
 }
 
 priv fn capture_ready(s: Supervisor) -> bool needs { Linux } {
-    s.tracer.early.is_empty() && s.tracer.newborn.is_empty() &&
+    s.tracer.early.is_empty() && s.tracer.newborn.is_empty() && s.tracer.sleepers.retries.is_empty() &&
         checkpoint_receives(s.tracer, s.kernel.routes.waiting, s.kernel.posix.waiting)
 }
 
@@ -872,15 +882,16 @@ priv fn capture_attempt(mut s: Supervisor, output: i32, client: i32, r: Control)
     s.tracer.identities.cancel_wait(t.pid)
     s.tracer.identities.abandon_reap(t.pid)
     s.kernel.init_wait = 0
-    defer { let _ = Linux.trace(101, release, pid, 0, 0) ?? -1 }
+    let resume_mode = s.tracer.sleepers.release_mode(t.pid, release)
+    defer { let _ = Linux.trace(101, resume_mode, pid, 0, 0) ?? -1 }
     let workers = Vec.new<StoppedWorker>()
-    defer release_workers(workers, release)
+    defer release_workers(workers, release, s.tracer.sleepers)
     errdefer note_restart(mut s)
     stop_workers(t, mut s.tracer, mut workers)?
     let forks = Vec.new<StoppedWorker>()
     let pins = Vec.new<i32>()
     defer close_all(pins)
-    defer release_workers(forks, release)
+    defer release_workers(forks, release, s.tracer.sleepers)
     let leaders = proc_leaders(s.dir, FORK_LIMIT)?
     ensure(!leaders.is_empty() && leaders[0] == 1, "missing guest init")?
     if leaders.len() > 1 {

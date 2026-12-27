@@ -87,7 +87,9 @@ fn freeze(mut s: Supervisor) needs { Linux, std.sys.Clock, std.sys.Fs }
         }
     }
     for i in 0..200 {
-        if s.tracer.signals >= 0 && (s.tracer.more || readable(s.tracer.signals, 0)) {
+        // SIGCHLD can coalesce across tasks. Check the nonblocking wait
+        // queue as well until the tracer has accounted for every stop.
+        if tracing && (!requested || s.tracer.more || readable(s.tracer.signals, 0)) {
             service_tracer(mut s.tracer, mut s.kernel, s.tasks)?
         }
         if tracing {
@@ -445,6 +447,30 @@ fn dispatch(mut s: Supervisor, fd: i32) needs { Linux, std.sys.Clock, std.sys.Fs
     close(fd)
 }
 
+// A pidfd may wake poll before SIGCHLD or at the end of a full
+// trace batch. Only service_tracer may consume a traced exit. It
+// releases the task's kernel state before publishing the wait status.
+fn runner_done(mut tracer: CloneTracer, runner: i32, exited: bool) -> bool {
+    if tracer.reaped.contains(runner) { return true }
+    if !exited { return false }
+    if tracer.signals < 0 { return true }
+    tracer.more = true
+    false
+}
+
+test "a traced pidfd wake schedules reaping before task removal" {
+    let t = CloneTracer {}
+    assert runner_done(mut t, 8, true)
+    t.signals = 5
+    assert !runner_done(mut t, 8, false) && !t.more
+    assert !runner_done(mut t, 8, true) && t.more
+    t.more = false
+    t.reaped.insert(8, 0)
+    assert runner_done(mut t, 8, false)
+    assert runner_done(mut t, 8, true) && !t.more
+    assert !runner_done(mut t, 9, false)
+}
+
 fn finish_task(mut s: Supervisor, index: u64, code: u8, raw: i32) needs { Linux, std.sys.Clock } {
     let t = s.tasks.swap_remove(index) ?? { return }
     trace_exit(mut s.kernel.sessions, t.internal, code, raw, index != 0)
@@ -487,7 +513,7 @@ priv fn simple_wait(s: Supervisor, fds: Vec<u64>, routes: u64) -> bool {
         s.kernel.routes.bridge.pending.is_empty() && s.kernel.routes.sockets.is_empty() &&
         s.kernel.routes.waiting.is_empty() && s.kernel.routes.controls.is_empty() &&
         s.kernel.routes.udp.idle_markers(fds, routes) &&
-        s.tracer.sleepers.clocks.is_empty() && !s.tracer.more && s.tracer.reaped.is_empty()
+        s.tracer.sleepers.idle() && !s.tracer.more && s.tracer.reaped.is_empty()
 }
 
 // Reuse the descriptor list across consecutive notifications and
@@ -689,7 +715,7 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
         while i > 0 {
             i = i - 1
             let task = s.tasks[i]
-            if ready(fds[i + 1]) || s.tracer.reaped.contains(task.runner) {
+            if runner_done(mut s.tracer, task.runner, ready(fds[i + 1])) {
                 let status: Vec<i32> = [0]
                 if s.tracer.reaped.remove(task.runner) is .Some(raw) { status[0] = raw }
                 else { let _ = Linux.wait(task.runner, mut status, 0)? }
@@ -1160,8 +1186,9 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     }
     kernel.edge_timespec = edge_probe_profile(c.linux.seccomp)
     kernel.edge_timeouts = argument_unused(c.linux.seccomp, ["epoll_wait", "epoll_pwait"], 3)
-    kernel.clock_markers = sixth_unused(c.linux.seccomp, ["clock_nanosleep"])
-    let recheck = file_recheck(c.linux.seccomp, kernel.clock_markers)
+    let recheck = file_recheck(c.linux.seccomp)
+    kernel.clock_markers = recheck.sleep
+    kernel.nano_markers = recheck.nanosleep
     filter.base = workload_filter(policy, recheck)
     // Docker assigns interfaces during the prestart hook, after
     // both the loader and exec launcher have inherited the filters.

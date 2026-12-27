@@ -46,8 +46,38 @@ priv fn application_poll_file(mut v: ApplicationVfs, docker: bool, r: Request, t
     defer close(fd)
     let number = r.place_file(fd, flags)?
     if tracked && (r.nr == 213 || r.nr == 291) && !docker && number < FUSE_FIRST {
+        v.tables.installed_flag(r, number, flags)
         v.tables.epoll.install(EpollOwner { listener: r.fd, tid: r.tid, number, unchanged: true })
     } else { v.tables.observe_anonymous(r, number, fd, flags) }
+}
+
+// A private eventfd is readable exactly when its counter is nonzero.
+// An empty nonblocking read needs no worker request or consumption.
+// Any uncertainty, including error readiness, keeps the original
+// nonblocking worker path. Do not apply this test to timerfd.
+priv fn empty_event_read(fd: i32) -> bool needs { Linux } {
+    let row = [fd.to_u64() | (1u64 << 32)]
+    if (Linux.poll(mut row, 1, 0) ?? -1) != 0 { return false }
+    let flags = Linux.fcntl(fd, 3, 0) ?? { return false }
+    (flags & (O_PATH | 0x800 | 1)) == 0x800
+}
+
+test "an empty nonblocking eventfd can be observed without consuming a counter" {
+    provide { Linux } {
+        for initial in [0u32, 1] {
+            for mode in [0i32, 0x800, 0x801] {
+                let fd = Linux.event(initial, mode | CLOEXEC)?
+                defer close(fd)
+                assert empty_event_read(fd) == (initial == 0 && mode != 0)
+                if initial != 0 && mode != 0 {
+                    let out = std.bytes.Bytes.zeroed(8)
+                    assert Linux.read(fd, mut out.slice_mut(0, 8))? == 8
+                    assert std.bytes.load_u64_le(out, 0) == 1
+                    assert empty_event_read(fd)
+                }
+            }
+        }
+    }
 }
 
 // The caller has already checked exclusive address space ownership
@@ -73,13 +103,17 @@ priv fn stopped_counter(mut k: Kernel, tasks: Vec<Task>, r: Request, fd: i32,
     if !k.vfs.file_actor(r)? { return .None }
     if t.size < 8 {
         if (Linux.fcntl(fd, 3, 0)? & (O_PATH | 1)) != 0 || !r.valid() { return .None }
-        k.vfs.descriptors = k.vfs.descriptors + 1
+        k.vfs.no_transfer()
         if r.nr == 19 && t.size == 0 { return .Some(0) }
         fail std.os.Errno { code: 22 }
     }
     let pins = SubmissionPins { access: output_access(tasks, r) }
     defer release_pins(pins)
     if !sequential_outputs(r, t, mut pins, mut window, tasks[0].notify == r.file_listener()) { return .None }
+    if exclusive && label == "anon_inode:[eventfd]" && empty_event_read(fd) && r.valid() {
+        k.vfs.no_transfer()
+        fail std.os.Errno { code: 11 }
+    }
     let packet = std.bytes.Bytes.with_capacity(16)
     packet.push_u32_le(327)
     packet.push_u32_le(8)
@@ -95,7 +129,7 @@ priv fn stopped_counter(mut k: Kernel, tasks: Vec<Task>, r: Request, fd: i32,
         return .None
     }
     if reply.len() == 5 && reply.byte(4) == READ_AGAIN {
-        k.vfs.descriptors = k.vfs.descriptors + 1
+        k.vfs.no_transfer()
         fail std.os.Errno { code: 11 }
     }
     if (reply.len() != 13 && reply.len() != 5) || reply.byte(4) != 0 {
