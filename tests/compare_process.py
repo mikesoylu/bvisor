@@ -241,6 +241,54 @@ def observe_guest():
     print(json.dumps(seen, sort_keys=True))
 
 
+def signal_cost():
+    """Measure live stack queries, signal delivery and recovery after a handler."""
+    import ctypes as c
+    import json
+    import os
+    import signal
+    import statistics
+    import time
+
+    seen = 0
+
+    def count(signo, frame):
+        nonlocal seen
+        seen += 1
+
+    signal.signal(signal.SIGUSR1, count)
+    pid = os.getpid()
+    lib = c.CDLL(None, use_errno=True)
+    buf = c.create_string_buffer(65536)
+    alt = (c.c_ulong * 3)(c.addressof(buf), 0, len(buf))
+    out = (c.c_ulong * 3)()
+    assert lib.sigaltstack(c.byref(alt), None) == 0
+
+    def query():
+        assert lib.sigaltstack(None, c.byref(out)) == 0
+
+    def send():
+        os.kill(pid, signal.SIGUSR1)
+
+    def measure(fn):
+        periods = []
+        for _ in range(13):
+            start = time.monotonic_ns()
+            for _ in range(128):
+                fn()
+            periods.append((time.monotonic_ns() - start) / (1000 * 128))
+        return round(statistics.median(periods), 2)
+
+    before = measure(query)
+    assert out[:] == alt[:]
+    delivery = measure(send)
+    assert seen == 13 * 128
+    out[0] = 0
+    after = measure(query)
+    assert out[:] == alt[:]
+    print(json.dumps({"stack query": before, "self SIGUSR1": delivery, "query after return": after}))
+
+
 def probe(runtime=None, platform=None, *, program_fn=observe_guest):
     program = inspect.getsource(program_fn) + f"\n{program_fn.__name__}()\n"
     command = ["/usr/bin/python3", "-ISB", "-c", program]
@@ -268,6 +316,7 @@ def main():
     parser.add_argument("--platform", choices=["systrap", "ptrace", "notify"])
     suite = parser.add_mutually_exclusive_group()
     suite.add_argument("--children", action="store_true", help="exercise child status, job control and resource accounting")
+    suite.add_argument("--signal-cost", action="store_true", help="measure in-guest signal and stack latency")
     suite.add_argument("--delivery", action="store_true", help="exercise POSIX timer delivery and concurrent readers")
     parser.add_argument("--strict", action="store_true", help="fail on runb differences from Linux")
     args = parser.parse_args()
@@ -278,9 +327,16 @@ def main():
         fn = observe_children
     elif args.delivery:
         fn = observe_delivery
+    elif args.signal_cost:
+        fn = signal_cost
     linux = probe(program_fn=fn)
     runb = probe(args.runtime, args.platform, program_fn=fn)
     runsc = probe(args.runsc, program_fn=fn)
+    if args.signal_cost:
+        print(f"{'median us/op':<22} {'Linux':>8} {'runb':>8} {'runsc':>8}")
+        for name in linux:
+            print(f"{name:<22} {linux[name]:8.2f} {runb[name]:8.2f} {runsc[name]:8.2f}")
+        return
     names = sorted(linux.keys() | runb.keys() | runsc.keys())
     matched = [0, 0, 0]
     for name in names:

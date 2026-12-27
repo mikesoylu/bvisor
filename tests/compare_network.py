@@ -14,6 +14,7 @@ from compare import fixture
 def observe_guest(samples, include_differences=False):
     import ctypes
     import errno
+    import fcntl
     import json
     import os
     import select
@@ -33,6 +34,30 @@ def observe_guest(samples, include_differences=False):
     def options(s):
         return [s.getsockopt(socket.SOL_SOCKET, key)
                 for key in (socket.SO_DOMAIN, socket.SO_TYPE, socket.SO_PROTOCOL)]
+
+    def socket_status(name, sock):
+        fd = sock.fileno()
+        alias = os.dup(fd)
+        mask = os.O_APPEND | os.O_NONBLOCK
+        try:
+            def flags():
+                return fcntl.fcntl(fd, fcntl.F_GETFL) & mask
+
+            def change():
+                fcntl.fcntl(alias, fcntl.F_SETFL, mask)
+                return flags()
+
+            def clear():
+                fcntl.ioctl(alias, 0x5421, struct.pack("i", 0))
+                return flags()
+
+            observe(name + " status alias", change)
+            observe(name + " status clear", clear)
+            observe(name + " status fault", lambda: fcntl.ioctl(alias, 0x5421, 1))
+            observe(name + " status retained", flags)
+        finally:
+            os.close(alias)
+            fcntl.fcntl(fd, fcntl.F_SETFL, 0)
 
     def unread(sock):
         size = ctypes.c_int()
@@ -230,6 +255,8 @@ def observe_guest(samples, include_differences=False):
         with socket.socket(family, socket.SOCK_DGRAM) as reader, \
                 socket.socket(family, socket.SOCK_DGRAM) as writer:
             reader.bind((ip, 0))
+            if include_differences:
+                socket_status(name, reader)
             observe(name + " socket", lambda: options(reader))
             observe(name + " unconnected", reader.getpeername)
             writer.connect(reader.getsockname())
@@ -528,6 +555,8 @@ def observe_guest(samples, include_differences=False):
                 seen[name + " accept epoll"] = [mask for _, mask in events.poll(1)]
             peer, addr = listener.accept()
             with peer:
+                if include_differences:
+                    socket_status(name, peer)
                 # Both runtimes expose the standard TCP_INFO prefix.
                 # Compare invariants instead of choosing a fixed path MSS.
                 rows = [s.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 88) for s in (client, peer)]

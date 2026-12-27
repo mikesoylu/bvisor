@@ -43,10 +43,12 @@ def interrupted(writer, reader):
         if time.monotonic() - begin > 3:
             raise TimeoutError("interrupted stream failed to make progress")
 
-    previous = signal.signal(signal.SIGALRM, tick)
-    signal.setitimer(signal.ITIMER_REAL, .003, .003)
-    try:
-        with writer.dup() as left, reader.dup() as right:
+    # Interrupt the transfers, not setup or destruction of the two
+    # aliases. A close interrupted by SIGALRM cannot safely be retried.
+    with writer.dup() as left, reader.dup() as right:
+        previous = signal.signal(signal.SIGALRM, tick)
+        signal.setitimer(signal.ITIMER_REAL, .003, .003)
+        try:
             for index in range(64):
                 payload = bytes([index]) * 1024
                 source = left if index & 1 else writer
@@ -57,17 +59,17 @@ def interrupted(writer, reader):
                 assert a + b == payload
                 assert os.write(sink.fileno(), payload) == len(payload)
                 assert os.read(source.fileno(), len(payload)) == payload
-    finally:
-        # A tick can interrupt setitimer itself. Retry only teardown,
-        # never a completed socket operation.
-        while True:
-            try:
-                signal.setitimer(signal.ITIMER_REAL, 0)
-                break
-            except OSError as exc:
-                if exc.errno != errno.EINTR:
-                    raise
-        signal.signal(signal.SIGALRM, previous)
+        finally:
+            # A tick can interrupt setitimer itself. Retry only teardown,
+            # never a completed socket operation.
+            while True:
+                try:
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.EINTR:
+                        raise
+            signal.signal(signal.SIGALRM, previous)
 
 
 def shut(writer):

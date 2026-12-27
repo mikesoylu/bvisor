@@ -93,11 +93,13 @@ static void test_shm_pids(void) {
 
 // A connected socket preserves its original peer's supplementary
 // groups across changes to the peer's identity and process exit.
-static void test_reaped_peer(void) {
+enum first_peer_query { LIVE_CREDENTIALS, LIVE_NAME, WAITABLE_GROUPS };
+
+static void test_reaped_peer(enum first_peer_query first) {
     int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     CHECK(listener >= 0);
     struct sockaddr_un address = { .sun_family = AF_UNIX };
-    snprintf(address.sun_path + 1, sizeof(address.sun_path) - 1, "group-peer-%d", (int)getpid());
+    snprintf(address.sun_path + 1, sizeof(address.sun_path) - 1, "group-peer-%d-%d", (int)getpid(), first);
     CHECK(bind(listener, (struct sockaddr *)&address, sizeof(address)) == 0);
     CHECK(listen(listener, 1) == 0);
     pid_t child = fork();
@@ -116,14 +118,31 @@ static void test_reaped_peer(void) {
     int server = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
     CHECK(server >= 0 && close(listener) == 0);
     struct ucred peer;
-    socklen_t size = sizeof(peer);
-    CHECK(getsockopt(server, SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0);
-    CHECK(size == sizeof(peer) && peer.pid == child && peer.uid == 123 && peer.gid == 456);
+    socklen_t size;
+    if (first == LIVE_CREDENTIALS) {
+        size = sizeof(peer);
+        CHECK(getsockopt(server, SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0);
+        CHECK(size == sizeof(peer) && peer.pid == child && peer.uid == 123 && peer.gid == 456);
+    } else if (first == LIVE_NAME) {
+        size = sizeof(address);
+        CHECK(getpeername(server, (struct sockaddr *)&address, &size) == 0);
+        CHECK(size == sizeof(sa_family_t) && address.sun_family == AF_UNIX);
+    }
     int alias = dup(server);
     CHECK(alias >= 0 && write(server, "x", 1) == 1 && close(server) == 0);
+    gid_t groups[4] = {0, 0, 0, 222};
+    if (first == WAITABLE_GROUPS) {
+        siginfo_t info = {0};
+        CHECK(waitid(P_PID, child, &info, WEXITED | WNOWAIT) == 0 && info.si_pid == child);
+        size = sizeof(gid_t);
+        CHECK(getsockopt(alias, SOL_SOCKET, SO_PEERGROUPS, groups, &size) == -1 && errno == ERANGE);
+        CHECK(size == 3 * sizeof(gid_t) && groups[0] == 0);
+    }
     int status;
     CHECK(waitpid(child, &status, 0) == child && status == 0);
-    gid_t groups[4] = {0, 0, 0, 222};
+    size = sizeof(peer);
+    CHECK(getsockopt(alias, SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0);
+    CHECK(size == sizeof(peer) && peer.pid == child && peer.uid == 123 && peer.gid == 456);
     size = sizeof(groups);
     CHECK(getsockopt(alias, SOL_SOCKET, SO_PEERGROUPS, groups, &size) == 0);
     CHECK(size == 3 * sizeof(gid_t) && groups[0] == 451 && groups[1] == 451 &&
@@ -1949,7 +1968,9 @@ int main(int argc, char **argv) {
     test_signal_job();
     test_wait_uid();
     test_peer_credentials();
-    test_reaped_peer();
+    test_reaped_peer(LIVE_CREDENTIALS);
+    test_reaped_peer(LIVE_NAME);
+    test_reaped_peer(WAITABLE_GROUPS);
     test_shm_pids();
     test_thread_credentials();
     test_queue_transfer(1);

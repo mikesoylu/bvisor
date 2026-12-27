@@ -193,3 +193,75 @@ test "fork signal setup replaces inherited dispositions and disables the alterna
     let replaced = fork_signal_ops(task, child)
     assert replaced.len() == 1 && replaced[0].call == 13 && replaced[0].last == action.mask
 }
+
+// At an amd64 rt_sigreturn stop RSP points into the signal frame at
+// ucontext.uc_flags. Only compare uc_stack, 16 bytes into ucontext.
+// A match never supplies a live answer. Linux still owns restoration.
+priv fn stack_in_frame(tid: i32, sp: u64) -> SignalSample needs { Linux } {
+    if sp == 0 || sp > 0x8000000000000000 - 40 { return .Fault }
+    let data = stopped_bytes(tid, sp + 16, 24) ?? { return .Fault }
+    // A thread that has never configured a stack has an all-zero
+    // uc_stack. Explicitly disabling it instead sets SS_DISABLE.
+    if std.bytes.load_u64_le(data, 0) == 0 && std.bytes.load_u32_le(data, 8) == 0 &&
+        std.bytes.load_u64_le(data, 16) == 0 { return .Stack(.None) }
+    let stack = parse_signal_stack(data) ?? { return .Fault }
+    .Stack(stack)
+}
+
+priv fn frame_matches(sample: SignalSample, previous: Option<SignalStack>) -> bool {
+    let .Stack(value) = sample else { return false }
+    same_stack(value, previous)
+}
+
+priv fn check_worker_frame(mut log: ThreadLog, tid: i32, sample: SignalSample) needs { Linux } {
+    if log.changed { return }
+    let old = worker_stack(log, tid) ?? { log.changed = true; return }
+    if !frame_matches(sample, old) { log.changed = true }
+}
+
+fn ForkLog.check_return(mut family: ForkLog, table: TaskIdentities, r: Request, sp: u64) needs { Linux } {
+    if family.init == 0 { return }
+    let tid = r.tid.to_i32()
+    if tid == family.init {
+        if !family.leader.unknown_stack && !frame_matches(stack_in_frame(tid, sp), family.leader.stack) {
+            family.leader.unknown_stack = true
+        }
+        return
+    }
+    let birth = table.births.lookup(tid) ?? {
+        family.leader.changed = true
+        family.leader.child_changed = true
+        return
+    }
+    if birth.separate_launch { return }
+    if table.births.lookup(family.init) is .Some(leader) && leader.group == birth.group {
+        check_worker_frame(mut family.leader, tid, stack_in_frame(tid, sp))
+        return
+    }
+    if family.children.get_view(tid) is .Some(child) {
+        if !child.invalid && !frame_matches(stack_in_frame(tid, sp), child.stack) {
+            let _ = family.children.remove(tid)
+        }
+        return
+    }
+    // Fork leaders without an observed table already fail capture.
+    if birth.group == birth.serial { return }
+    let group = request_group(r)
+    if group <= 0 { family.leader.child_changed = true; return }
+    if family.threads.remove(group) is .Some(log) {
+        check_worker_frame(mut log, tid, stack_in_frame(tid, sp))
+        family.threads.insert(group, log)
+    } else { family.leader.child_changed = true }
+}
+
+test "signal return compares observations without installing a guest frame" {
+    let s = SignalStack { base: 0x40000, size: 16384 }
+    assert frame_matches(.Stack(.None), .None)
+    assert frame_matches(.Stack(.Some(s)), .Some(s))
+    assert !frame_matches(.Fault, .None) && !frame_matches(.Fault, .Some(s))
+    assert !frame_matches(.Stack(.None), .Some(s))
+    assert !frame_matches(.Stack(.Some(s)), .None)
+    let next = s
+    next.size = next.size + 1
+    assert !frame_matches(.Stack(.Some(next)), .Some(s))
+}

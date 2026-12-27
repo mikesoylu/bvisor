@@ -22427,7 +22427,23 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
             counts.append(next(int(row.split()[-1]) for row in path.read_text().splitlines()
                                if row.startswith("bvisor_task_completions_total")))
         if TRACED:
-            self.assertGreaterEqual(counts[1] - counts[0], 34, counts)
+            self.assertGreaterEqual(counts[1] - counts[0], 106, counts)
+
+    @unittest.skipUnless(TRACED, "requires signal return stops")
+    def test_checkpoint_returned_stack(self):
+        program = Path(__file__).with_name("application_stack.py").read_text()
+        proc = self.checkpoint_guest(program + "\ncheckpoint_change(barrier)\n")
+        target = self.dir / "returned-stack"
+        self.call("checkpoint", "--image-path", target, "source", code=1)
+        self.assertFalse((target / "state.img").exists())
+        proc.stdin.write("r")
+        proc.stdin.flush()
+        self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+        self.assertEqual(proc.stdout.readline(), "ready\n")
+        self.call("checkpoint", "--image-path", target, "source")
+        self.call("delete", "-f", "source")
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target,
+                                   "restored", stdin="r"), "returned stack restored\n")
 
     def test_signal_records(self):
         self.call("do", "python3", "-ISB", "-c", application_delivery.SIGNAL_RECORDS, "family")
@@ -27542,6 +27558,20 @@ print(os.getpid())
             flags = ["--pause-external-networking"] if mode == "paused" else []
             self.assertEqual(self.call("--network=sandbox", *flags, "do", "python3", "-ISB", "-", mode, stdin=program),
                              "ICMP echo passed\n")
+
+    def test_socket_status(self):
+        source = Path(__file__).with_name("socket_status.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=compat"], ["--network=sandbox"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"socket-flags{i}"
+                self.assertEqual(self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-",
+                                           stdin=source), "socket flags passed\n")
+                count = self.file_metrics(report)["status_changes_total"]
+                if TRACED:
+                    # Four changes on each of twelve open descriptions.
+                    self.assertGreaterEqual(count, 48)
+                else:
+                    self.assertEqual(count, 0)
 
     def test_stream_after_fork(self):
         source = Path(__file__).with_name("stream_after_fork.py").read_text()

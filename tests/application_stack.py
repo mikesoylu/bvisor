@@ -63,7 +63,8 @@ def run(repeats):
     assert lib.sigaction(signal.SIGUSR1, c.byref(action), None) == 0
     os.kill(os.getpid(), signal.SIGUSR1)
     assert seen[-1] == (0, a.fields()), seen
-    assert query() == (0, b.fields()), query()
+    for _ in range(repeats + 1):
+        assert query() == (0, b.fields()), query()
     action.flags |= onstack
     assert lib.sigaction(signal.SIGUSR1, c.byref(action), None) == 0
     both = Stack(*a.fields())
@@ -79,8 +80,25 @@ def run(repeats):
     assert seen[-1] == (0, (None, disable, 0)), seen
     assert query() == (0, b.fields())
     assert lib.sigaltstack(c.byref(Stack(None, disable, 0)), None) == 0
-    assert query() == (0, (None, disable, 0))
+    for _ in range(repeats + 1):
+        assert query() == (0, (None, disable, 0))
     assert lib.sigaction(signal.SIGUSR1, c.byref(original), None) == 0
 
 
-run(int(sys.argv[1]))
+def checkpoint_change(barrier):
+    action = Action(c.cast(handler, c.c_void_p), flags=siginfo)
+    original = Action()
+    assert lib.sigaction(signal.SIGUSR1, c.byref(action), c.byref(original)) == 0
+    assert lib.sigaltstack(c.byref(a), None) == 0
+    os.kill(os.getpid(), signal.SIGUSR1)
+    assert seen == [(0, a.fields())]
+    assert lib.sigaction(signal.SIGUSR1, c.byref(original), None) == 0
+    barrier()
+    assert query() == (0, b.fields())
+    barrier()
+    assert query() == (0, b.fields())
+    os.write(1, b"returned stack restored\n")
+
+
+if len(sys.argv) > 1:
+    run(int(sys.argv[1]))

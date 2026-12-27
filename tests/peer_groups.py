@@ -77,3 +77,33 @@ for kind in (socket.SOCK_STREAM, socket.SOCK_SEQPACKET):
                 os.dup2(replacement.fileno(), alias.fileno())
                 assert struct.unpack("=iII", alias.getsockopt(1, 17, 12))[0] == os.getpid()
                 assert server.getsockopt(1, 17, 12) == identity
+
+# No credentials are queried before the peer exits. A successful
+# getpeername can establish the mapping while it is still connected.
+# The other path first asks while the peer is waitable, then reaps it.
+for kind in (socket.SOCK_STREAM, socket.SOCK_SEQPACKET):
+    for stage in ("waitable", "name"):
+        with socket.socket(socket.AF_UNIX, kind) as listener:
+            address = b"\0peer-identity-" + os.urandom(12)
+            listener.bind(address)
+            listener.listen()
+            child = os.fork()
+            if child == 0:
+                with socket.socket(socket.AF_UNIX, kind) as client:
+                    client.connect(address)
+                    assert client.recv(1) == b"x"
+                os._exit(0)
+            source, _ = listener.accept()
+            with source, source.dup() as alias:
+                if stage == "name":
+                    assert source.getpeername() == ""
+                source.sendall(b"x")
+                event = os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)
+                assert event.si_pid == child and event.si_status == 0
+                if stage == "waitable":
+                    assert source.getsockopt(1, 59, length + 4) == expected
+                source.close()
+                assert os.waitpid(child, 0) == (child, 0)
+                assert alias.getsockopt(1, 59, length + 4) == expected, (kind, stage)
+                assert struct.unpack("=iII", alias.getsockopt(1, 17, 12)) == (
+                    child, os.geteuid(), os.getegid())
