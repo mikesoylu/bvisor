@@ -1,0 +1,96 @@
+"""Signal selector replacement, slot flags and wait queue wakeups."""
+
+import ctypes as c
+import errno
+import fcntl
+import os
+import select
+import signal
+import struct
+import sys
+
+
+lib = c.CDLL(None, use_errno=True)
+one, two = signal.SIGUSR1, signal.SIGUSR2
+signal.pthread_sigmask(signal.SIG_BLOCK, {one, two})
+first = c.c_ulong(1 << (one - 1))
+second = c.c_ulong(1 << (two - 1))
+extra = c.c_ulong(first.value | (1 << (signal.SIGKILL - 1)) | (1 << (signal.SIGSTOP - 1)))
+both = os.O_NONBLOCK | os.O_CLOEXEC
+
+
+def replace(fd, mask, modern=True, flags=0):
+    result = lib.syscall(289 if modern else 282, fd, c.byref(mask), 8, flags)
+    assert result >= 0 and (fd == -1 or result == fd), (fd, result, c.get_errno())
+    return result
+
+
+def error(code, nr, fd, mask, length=8, flags=0):
+    assert lib.syscall(nr, fd, mask, length, flags) == -1
+    assert c.get_errno() == code, (nr, fd, length, flags, code, c.get_errno())
+
+
+def receive(fd, sig):
+    data = os.read(fd, 128)
+    assert len(data) == 128 and struct.unpack_from("I", data)[0] == sig
+
+
+def empty(fd):
+    try:
+        os.read(fd, 128)
+    except BlockingIOError:
+        return
+    raise AssertionError("unexpected signal")
+
+
+fd = replace(-1, first, flags=both)
+alias = os.dup(fd)
+os.set_inheritable(alias, True)
+assert not os.get_inheritable(fd)
+for _ in range(int(sys.argv[1])):
+    replace(alias, second, flags=os.O_CLOEXEC)
+    replace(fd, first, False, -1)
+    replace(alias, extra, flags=both)
+assert os.get_inheritable(alias) and not os.get_inheritable(fd)
+assert not os.get_blocking(alias) and not os.get_blocking(fd)
+other = os.eventfd(0)
+for slot in (-1, alias, other, -2):
+    error(errno.EINVAL, 289, slot, None, 4, 1)
+    error(errno.EFAULT, 289, slot, None, 8, 1)
+    error(errno.EINVAL, 289, slot, c.byref(first), 8, 1)
+    error(errno.EFAULT, 282, slot, None)
+error(errno.EINVAL, 282, other, c.byref(first))
+error(errno.EBADF, 289, -2, c.byref(first))
+os.close(other)
+error(errno.EBADF, 289, other, c.byref(first))
+os.kill(os.getpid(), two)
+empty(alias)
+replace(alias, second)
+receive(fd, two)
+replace(fd, first, False)
+os.close(alias)
+alias = fcntl.fcntl(fd, fcntl.F_DUPFD, 64)
+assert os.get_inheritable(alias)
+replace(alias, first, flags=both)
+assert os.get_inheritable(alias)
+os.kill(os.getpid(), one)
+receive(alias, one)
+
+# A pending signal outside the selector becomes visible on an update.
+# Reinstalling the same selector also wakes an edge-triggered watcher
+# after the first readiness edge, before the signal has been consumed.
+with select.epoll() as poller:
+    poller.register(fd, select.EPOLLIN | select.EPOLLET)
+    for _ in range(4):
+        os.kill(os.getpid(), two)
+        assert poller.poll(0) == []
+        replace(alias, second)
+        assert poller.poll(0) == [(fd, select.EPOLLIN)]
+        assert poller.poll(0) == []
+        replace(fd, second, False)
+        assert poller.poll(0) == [(fd, select.EPOLLIN)]
+        receive(alias, two)
+        replace(alias, first)
+        assert poller.poll(0) == []
+os.close(alias)
+os.close(fd)

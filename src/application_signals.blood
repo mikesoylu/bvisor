@@ -184,16 +184,58 @@ priv fn signalfd_flags(r: Request) -> u32 fails { std.os.Errno } {
     flags
 }
 
-// A signalfd stores a selector. Its read and poll methods consult the
-// calling thread's queues. Only create the open description here,
-// never read or poll a guest signalfd in the supervisor.
+// A signalfd stores a selector on the open description. Its read and
+// poll methods consult the calling thread's signal queues. Never read
+// or poll a guest signalfd in the supervisor.
 priv fn application_signalfd(r: Request) needs { Linux } fails { std.os.Errno } {
     if (r.a & 0xffffffff) != 0xffffffff { fail std.os.Errno { code: 9 } }
-    let flags = signalfd_flags(r)?
+    if r.c != 8 { fail std.os.Errno { code: 22 } }
     let mask = std.bytes.load_u64_le(r.input(r.b, 8)?, 0) & MASKABLE_SIGNALS
+    let flags = signalfd_flags(r)?
     let fd = Linux.signalfd(-1, [mask, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], flags.to_i32() | CLOEXEC)?
     defer close(fd)
     r.install_file(fd, flags)?
+}
+
+// Linux also wakes current->sighand->signalfd_wqh on an update. The
+// caller must rule out other waiters and epoll registrations first.
+// Change the pinned description, never the flags on it or its aliases.
+// Let Linux decide errors if the stopped caller cannot be sampled.
+priv fn replace_signal_selector(r: Request, pin: i32) -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    if r.c != 8 { fail std.os.Errno { code: 22 } }
+    let slot = r.a & 0xffffffff
+    if pin < 0 || slot > 0x7fffffff { return .None }
+    let buf = stopped_bytes(r.tid.to_i32(), r.b, 8) ?? { return .None }
+    let _ = signalfd_flags(r)?
+    let mask = std.bytes.load_u64_le(buf, 0) & MASKABLE_SIGNALS
+    let fd = (Linux.get_task_fd(438, pin.to_i64(), slot.to_i64(), 0) ?? { return .None }).to_i32()
+    defer close(fd)
+    let info = mount_info(fd) ?? { return .None }
+    if (pinned_label(fd, info[0]) ?? "") != "anon_inode:[signalfd]" { return .None }
+    let old = signal_selector(fd) ?? { return .None }
+    if old != mask {
+        let _ = Linux.signalfd(fd, [mask, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0) ?? { return .None }
+    }
+    .Some(slot)
+}
+
+test "a signalfd update cannot skip an epoll watch on a traced file worker" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 233)
+    for backend in [TrapPlatform.Systrap, TrapPlatform.Ptrace, TrapPlatform.SystrapSlow] {
+        for docker in [false, true] {
+            for compat in [false, true] {
+                let policy = workload_filter(FilterConfig { backend, docker, guest_fuse: true, file_worker: true, fuse_compat: compat })
+                for slot in [0u32, 3, 257, 4096, 0x7fffffff] {
+                    data.put_u32_le(16, slot)
+                    data.put_u32_le(24, 1)
+                    data.put_u32_le(32, slot + 1)
+                    assert evaluate(policy, data)? == (TRACE_SCALAR | 233)
+                }
+            }
+        }
+    }
 }
 
 test "signal mask operations keep SIGSTOP and SIGKILL deliverable" {

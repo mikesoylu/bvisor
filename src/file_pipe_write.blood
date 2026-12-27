@@ -5,12 +5,21 @@ namespace bvisor
 // Never change O_NONBLOCK on a file shared with the application.
 const PIPE_ATOMIC: u64 = 4096
 
+// Larger writes may stop after the first packet or a partial merge.
+// Only an already nonblocking writer can accept that result without
+// waiting for a reader. Never split a write into multiple operations.
+priv fn pipe_write_size(size: u64, flags: i32) -> bool {
+    size > 0 && size <= WORKER_WRITE && (size <= PIPE_ATOMIC || (flags & 0x800) != 0)
+}
+
 fn pipe_write(mut k: Kernel, r: Request, fd: i32, op: FileOperation)
     -> Option<u64> needs { Linux } fails { std.os.Errno } {
     if !op.current || (r.nr == 328 && r.flags6 != 0) || (fs_type(fd) ?? 0) != 0x50495045 ||
         !shared_charge_domain(k.group) { return .None }
     let t = synchronous_transfer(r, op, false) ?? { return .None }
-    if !t.write || t.size == 0 || t.size > PIPE_ATOMIC || !k.vfs.file_actor(r)? { return .None }
+    if !t.write || t.size == 0 || t.size > WORKER_WRITE { return .None }
+    let flags = if t.size > PIPE_ATOMIC { Linux.fcntl(fd, 3, 0)? } else { 0i32 }
+    if !pipe_write_size(t.size, flags) || !k.vfs.file_actor(r)? { return .None }
     let payload = file_write_snapshot(r, t) ?? { return .None }
     defer Linux.free(payload)
     let packet = std.bytes.Bytes.zeroed(4 + t.size)
@@ -30,14 +39,18 @@ fn pipe_write(mut k: Kernel, r: Request, fd: i32, op: FileOperation)
 // keeps blocking, interruptions and SIGPIPE delivery in that thread.
 // A short result or a lost worker reply must never repeat the write.
 fn worker_pipe_write(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
-    if data.len() <= 4 || data.len() > 4 + PIPE_ATOMIC || pins.len() != 1 || pins[0] != 2 ||
+    if data.len() <= 4 || data.len() > 4 + WORKER_WRITE || pins.len() != 1 || pins[0] != 2 ||
         std.bytes.load_u32_le(data, 0) != 328 { fail std.os.Errno { code: 22 } }
     if (stat_words(2)?[3] & 0xf000) != 0x1000 || fs_type(2)? != 0x50495045 {
         fail std.os.Errno { code: 13 }
     }
+    let reply = std.bytes.Bytes.zeroed(8)
+    if data.len() > 4 + PIPE_ATOMIC && !pipe_write_size(data.len() - 4, Linux.fcntl(2, 3, 0)?) {
+        reply.put_u32_le(4, PIPE_RETRY)
+        return reply
+    }
     let payload = copy_in(data[4..data.len()])?
     defer Linux.free(payload)
-    let reply = std.bytes.Bytes.zeroed(8)
     let n = try {
         Linux.write_vector(328, 2, [payload, data.len() - 4], 1, -1, 0, FILE_NOWAIT.to_i64())?.to_u32()
     } catch {
@@ -58,7 +71,7 @@ fn worker_vector_filter(mut b: std.bytes.Bytes) {
     require_scalar(mut block, 52, 0)
     require_scalar(mut block, 60, 0)
     insn(mut block, 0x20, 0, 0, 56)
-    // Only the atomic pipe operation uses NOWAIT, always at -1.
+    // Only the single pipe operation uses NOWAIT, always at -1.
     insn(mut block, 0x15, 0, 7, FILE_NOWAIT)
     require_scalar(mut block, 40, 0xffffffff)
     require_scalar(mut block, 44, 0xffffffff)
@@ -70,6 +83,18 @@ fn worker_vector_filter(mut b: std.bytes.Bytes) {
     rule(mut block, POSITION_NOAPPEND, ALLOW)
     ret(mut block, EPERM)
     guarded(mut b, 328, block)
+}
+
+test "only a nonblocking pipe can report a short worker write above PIPE_BUF" {
+    assert WORKER_WRITE + 4 <= CHANGE_PACKET
+    for flags in [1i32, 0x801, 0x4001, 0x4801, 2, 0x802] {
+        assert !pipe_write_size(0, flags)
+        assert pipe_write_size(1, flags) && pipe_write_size(PIPE_ATOMIC, flags)
+        for size in [PIPE_ATOMIC + 1, WORKER_WRITE] {
+            assert pipe_write_size(size, flags) == ((flags & 0x800) != 0)
+        }
+        assert !pipe_write_size(WORKER_WRITE + 1, flags)
+    }
 }
 
 test "the NOWAIT worker vector requires a single local buffer at the current offset" {

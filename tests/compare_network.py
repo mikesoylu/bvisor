@@ -59,6 +59,20 @@ def observe_guest(samples, include_differences=False):
             os.close(alias)
             fcntl.fcntl(fd, fcntl.F_SETFL, 0)
 
+    def queued(sock, op):
+        return struct.unpack("=i", fcntl.ioctl(sock, op, bytes(4)))[0]
+
+    def output_counts(name, sock):
+        observe(name + " output queue", lambda: queued(sock, 0x5411))
+        observe(name + " unsent queue", lambda: queued(sock, 0x894B))
+
+    def pending_packet(family, ip):
+        with socket.socket(family, 2) as source, socket.socket(family, 2) as sink:
+            sink.bind((ip, 0))
+            source.sendto(b"first", socket.MSG_MORE, sink.getsockname())
+            with source.dup() as alias:
+                return queued(alias, 0x5411) >= 5
+
     def unread(sock):
         size = ctypes.c_int()
         lib = ctypes.CDLL(None, use_errno=True)
@@ -257,6 +271,8 @@ def observe_guest(samples, include_differences=False):
             reader.bind((ip, 0))
             if include_differences:
                 socket_status(name, reader)
+                output_counts(name + " idle", reader)
+                observe(name + " pending output queue", lambda: pending_packet(family, ip))
             observe(name + " socket", lambda: options(reader))
             observe(name + " unconnected", reader.getpeername)
             writer.connect(reader.getsockname())
@@ -490,6 +506,7 @@ def observe_guest(samples, include_differences=False):
             seen[name + " idle readable"] = read == [idle]
             if include_differences:
                 file_poll(name + " idle", idle)
+                output_counts(name + " idle", idle)
                 seen[name + " idle writable"] = write == [idle]
         with socket.socket(family) as server, socket.socket(family) as client:
             server.bind((ip, 0))
@@ -534,6 +551,8 @@ def observe_guest(samples, include_differences=False):
             listener.setsockopt(socket.SOL_SOCKET, 29, 1)
             seen[name + " timestamp option"] = listener.getsockopt(socket.SOL_SOCKET, 29)
             listener.listen(2)
+            if include_differences:
+                output_counts(name + " listener", listener)
             seen[name + " unread before connect"] = unread(client)
             seen[name + " unread listener"] = unread(listener)
             observe(name + " socket", lambda: options(listener))
@@ -557,6 +576,7 @@ def observe_guest(samples, include_differences=False):
             with peer:
                 if include_differences:
                     socket_status(name, peer)
+                    output_counts(name + " accepted", peer)
                 # Both runtimes expose the standard TCP_INFO prefix.
                 # Compare invariants instead of choosing a fixed path MSS.
                 rows = [s.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 88) for s in (client, peer)]

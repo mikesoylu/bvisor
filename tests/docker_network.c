@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/sockios.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -400,6 +401,13 @@ static void wide_vectors(int sender, int receiver, int type) {
     assert(!munmap(page, 4096));
 }
 
+static int outgoing_bytes(int fd, unsigned long command) {
+    int pair[2] = {-1, 1234};
+    assert(!ioctl(fd, command, pair));
+    assert(pair[0] >= 0 && pair[1] == 1234);
+    return pair[0];
+}
+
 static int queued_bytes(int fd) {
     int n = -1;
     assert(!ioctl(fd, FIONREAD, &n));
@@ -503,6 +511,16 @@ static void socket_vectors(int sender, int receiver, int type) {
     struct iovec in[] = {{data + 1, 3}, {NULL, 0}, {data + 4, 3}};
     struct iovec out[] = {{"ab", 2}, {"cde", 3}, {"f", 1}};
     assert(queued_bytes(receiver) == 0);
+    assert(outgoing_bytes(reader, TIOCOUTQ) == 0);
+    assert(outgoing_bytes(receiver, TIOCOUTQ) == 0);
+    assert(ioctl(reader, TIOCOUTQ, NULL) == -1 && errno == EFAULT);
+    if (type == SOCK_STREAM) {
+        assert(outgoing_bytes(reader, SIOCOUTQNSD) == 0);
+        assert(ioctl(receiver, SIOCOUTQNSD, NULL) == -1 && errno == EFAULT);
+    } else {
+        int n = -1;
+        assert(ioctl(receiver, SIOCOUTQNSD, &n) == -1 && errno == ENOTTY && n == -1);
+    }
     assert(readv(reader, in, 3) == -1 && errno == EAGAIN);
     assert(writev(writer, out, 3) == 6);
     struct pollfd wait = {.fd=reader, .events=POLLIN};
@@ -603,7 +621,12 @@ static void local_exchange(int family, int type) {
     assert(duplicate >= 0);
     assert(bind(duplicate, (struct sockaddr *)&target, size) == -1 && errno == EADDRINUSE);
     close(duplicate);
-    if (type == SOCK_STREAM) assert(listen(srv, 2) == 0);
+    if (type == SOCK_STREAM) {
+        assert(listen(srv, 2) == 0);
+        int n = -1;
+        assert(ioctl(srv, TIOCOUTQ, &n) == -1 && errno == EINVAL && n == -1);
+        assert(ioctl(srv, SIOCOUTQNSD, &n) == -1 && errno == EINVAL && n == -1);
+    }
     int alias = dup(client);
     assert(alias >= 0 && connect(alias, (struct sockaddr *)&target, size) == 0);
     close(alias);
@@ -893,6 +916,9 @@ static void stream_messages(void) {
         }
     }
     assert(partial && blocked && sent > 0);
+    int pending = outgoing_bytes(client, TIOCOUTQ);
+    int unsent = outgoing_bytes(client, SIOCOUTQNSD);
+    assert(pending > 0 && pending >= unsent && (size_t)pending <= sent);
     blocked_messages(client, peer, payload, sent);
     assert(!shutdown(client, SHUT_WR));
     assert(!recv(peer, data, sizeof(data), 0));

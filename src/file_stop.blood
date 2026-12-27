@@ -46,7 +46,7 @@ fn transfer_call(nr: u32, argument: u64) -> bool {
     if description_control(nr, argument) || open_call(nr) { return true }
     if change_call(nr) || offset_call(nr) { return true }
     match nr {
-        0 | 1 | 19 | 20 | 40 | 44 | 73 | 233 | 254 | 255 | 275 | 276 | 286 | 326 => true,
+        0 | 1 | 19 | 20 | 40 | 44 | 73 | 233 | 245 | 254 | 255 | 275 | 276 | 286 | 326 => true,
         _ => false,
     }
 }
@@ -65,6 +65,15 @@ priv fn stopped_transfer(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
     -> Option<u64> needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     if r.nr == 72 && (r.b & 0xffffffff) == 1 { return slot_flag(mut kernel.vfs, tasks, r)? }
     if r.nr == 44 { return stopped_socket_send(mut kernel, r, tasks, mut tracer.window)? }
+    if r.nr == 245 {
+        // A restarted flag exchange would return the new flags in
+        // the caller's old-value buffer. Keep the task stopped from
+        // the first copy through the final result, including EFAULT.
+        mq_attributes(mut kernel.posix, r, tasks)?
+        if r.b != 0 { kernel.vfs.status_changes = kernel.vfs.status_changes + 1 }
+        kernel.vfs.descriptors = kernel.vfs.descriptors + 1
+        return .Some(0)
+    }
     if r.nr == 286 {
         let error = application_timer(kernel.offsets, r, tasks, mut tracer.window)?
         if error != 0 { fail std.os.Errno { code: error.to_i32() } }
@@ -180,6 +189,9 @@ fn transfer_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Task>, 
     info: [u64], move frame: std.bytes.Bytes) needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
     ensure(tid > 0 && info.len() == 11 && info[3] <= 452 && transfer_call(info[3].to_u32(), info[5]) &&
         transfer_slot(info[3].to_u32(), info[4]), "unexpected file transfer stop")?
+    // Even an unhandled ADD can register a signalfd on this thread's
+    // signal wait queue. Never infer that the last watch has gone away.
+    if info[3] == 233 { tracer.identities.selector_updates = false }
     let listener = -1i32
     let direct = false
     for task in tasks {
@@ -191,7 +203,11 @@ fn transfer_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Task>, 
     }
     // A concurrent exec can retire a nonleader. Pin that exact thread
     // before any lookup and recheck the stop after obtaining the pin.
-    let pin = if direct { -1i32 } else { (Linux.pidfd(434, tid.to_i64(), 128) ?? -1).to_i32() }
+    let pin = if direct { -1i32 } else {
+        try { Linux.pidfd(434, tid.to_i64(), 128)?.to_i32() } catch {
+            std.os.Errno { code } => 0i32 - code,
+        }
+    }
     defer { if pin >= 0 { close(pin) } }
     let regs = frame
     if !direct {
@@ -201,14 +217,15 @@ fn transfer_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Task>, 
                 redirect_open(mut tracer, tid, move regs, FileDelivery {})?
                 return
             }
-            // Never treat an unresolved virtual socket as an ordinary
-            // byte queue. Recheck this stop and return EAGAIN without
-            // touching a guest address or descriptor.
-            if info[3] == 44 {
+            // Never resume a queue exchange or an unresolved virtual
+            // socket operation as a native call. Propagate the pin
+            // error for queues and retain EAGAIN for socket sends.
+            if info[3] == 44 || info[3] == 245 {
                 let current = platform_regs(tid)?
-                ensure(std.bytes.load_u64_le(current, 120) == 44, "unexpected socket send stop")?
+                ensure(std.bytes.load_u64_le(current, 120) == info[3], "unexpected transfer stop")?
                 current.put_u64_le(120, 0xffffffffffffffff)
-                current.put_u64_le(80, 0xfffffffffffffff5)
+                let err = if info[3] == 44 { 11u64 } else { (0i32 - pin).to_u64() }
+                current.put_u64_le(80, 0xffffffffffffffff - err + 1)
                 platform_set(tid, mut current)?
             }
             let _ = Linux.trace(101, 7, tid.to_i64(), 0, 0)?
@@ -257,7 +274,7 @@ test "the synchronous transfer lifetime is specific to a call and stopped thread
         r.a = FUSE_FIRST.to_u64()
         assert !r.valid()
         r.a = 3
-        for nr in [8u32, 18, 19, 20, 296, 327, 328] {
+        for nr in [8u32, 18, 19, 20, 245, 296, 327, 328] {
             r.nr = nr
             assert r.valid()
             r.a = FUSE_FIRST.to_u64()

@@ -462,7 +462,15 @@ static void test_queues(int mixed) {
     int alias = dup(extra);
     CHECK(alias >= 0 && fcntl(alias, F_GETFD) == 0);
     CHECK(fcntl(extra, F_SETFD, 0) == 0 && fcntl(extra, F_GETFD) == 0);
+    CHECK(fcntl(alias, F_GETFL) == status);
+    struct mq_attr change_flags = {0}, old_flags;
+    CHECK(mq_setattr(alias, &change_flags, &old_flags) == 0);
+    CHECK(old_flags.mq_flags == O_NONBLOCK && old_flags.mq_curmsgs == 1);
+    CHECK(fcntl(extra, F_GETFL) == (status & ~O_NONBLOCK));
+    change_flags.mq_flags = O_NONBLOCK;
+    CHECK(syscall(SYS_mq_getsetattr, extra, &change_flags, (void *)1) == -1 && errno == EFAULT);
     CHECK(fcntl(alias, F_GETFL) == status && close(alias) == 0);
+    CHECK(mq_getattr(q, &old_flags) == 0 && old_flags.mq_flags == 0);
     CHECK(mq_close(extra) == 0);
     mqd_t reader = q;
     if (mixed) {
@@ -1769,6 +1777,10 @@ static void test_ipc_output(void) {
     CHECK(posix >= 0 && mq_unlink(name) == 0);
     struct mq_attr *state = (struct mq_attr *)(pages + 4096 - 16);
     CHECK(mq_getattr(posix, state) == 0 && state->mq_msgsize == 16);
+    state->mq_flags = O_NONBLOCK;
+    CHECK(syscall(SYS_mq_getsetattr, posix, state, state) == 0);
+    CHECK(state->mq_flags == 0 && state->mq_maxmsg == 2 && state->mq_msgsize == 16);
+    CHECK(mq_setattr(posix, &attr, state) == 0 && state->mq_flags == O_NONBLOCK);
     struct record { long type; char bytes[8]; };
     struct record payload = {7, "data"};
     struct record *record = (struct record *)(pages + 4096 - 8);

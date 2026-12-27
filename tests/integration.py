@@ -4958,8 +4958,12 @@ os.write(1, b"UDP arrivals restored\n")
 
     def test_checkpoint_udp_cork(self):
         self.checkpoint_guest(r"""
-import errno, select, socket
+import errno, fcntl, select, socket, struct
+def outgoing(sock):
+    return struct.unpack("=i", fcntl.ioctl(sock, 0x5411, bytes(4)))[0]
+
 pairs = []
+pending = {}
 for family, host in ((2, "127.0.0.1"), (10, "::1")):
     for mode in ("cork", "more", "empty", "idle"):
         s, r = socket.socket(family, 2), socket.socket(family, 2)
@@ -4978,10 +4982,13 @@ for family, host in ((2, "127.0.0.1"), (10, "::1")):
             assert alias.send(b"x" * 60000, socket.MSG_MORE) == 60000
         if mode == "empty":
             assert alias.send(b"", socket.MSG_MORE) == 0
+        pending[s.fileno()] = outgoing(alias)
+        assert (pending[s.fileno()] > 0) == (mode != "idle")
         pairs.append((mode, s, alias, r))
 for _ in range(2):
     barrier()
     for mode, s, alias, r in pairs:
+        assert outgoing(s) == outgoing(alias) == pending[s.fileno()]
         assert not select.select([r], [], [], 0)[0]
         assert s.getsockopt(17, 1) == int(mode in ("cork", "idle"))
         assert s.getsockopt(17, 103) == 0
@@ -5007,6 +5014,7 @@ for mode, s, alias, r in pairs:
     else:
         s.setsockopt(17, 1, 0)
         expected = [b""] if mode == "empty" else []
+    assert outgoing(s) == outgoing(alias) == 0
     for payload in expected:
         assert r.recvfrom(65535, socket.MSG_DONTWAIT) == (payload, alias.getsockname())
     assert not select.select([r], [], [], 0)[0]
@@ -23235,6 +23243,20 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 else:
                     self.assertEqual(count, 0)
 
+    def test_signal_selectors(self):
+        program = Path(__file__).with_name("signal_selectors.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                counts = []
+                for repeats in (0, 32):
+                    path = self.dir / f"signal-selectors-{i}-{repeats}"
+                    self.call(*flags, "--final-metrics-log", path, "do", "python3", "-ISB", "-",
+                              str(repeats), stdin=program)
+                    counts.append(next(int(row.split()[-1]) for row in path.read_text().splitlines()
+                                       if row.startswith("bvisor_task_completions_total")))
+                if TRACED:
+                    self.assertGreaterEqual(counts[1] - counts[0], 32 * 3, counts)
+
     def test_empty_signal_reads(self):
         program = Path(__file__).with_name("application_signal_reads.py").read_text()
         for flags in ([], ["--fuse=false"], ["--fuse=compat"]):
@@ -24062,6 +24084,26 @@ with tempfile.TemporaryDirectory(dir="/tmp") as base:
                     # Two modes, five sizes, eight writes per size and
                     # one pwritev2 at the shared stream position.
                     self.check_pipe_transfers(totals, flags, writes=81)
+
+    def test_file_pipe_bulk(self):
+        program = Path(__file__).with_name("file_pipe_bulk.py").read_text()
+        for i, flags in enumerate(([], ["--ignore-cgroups"], ["--ignore-cgroups", "--fuse=false"],
+                                   ["--ignore-cgroups", "--fuse=compat"])):
+            with self.subTest(flags=flags):
+                totals = []
+                for repeats in (0, 6):
+                    path = self.dir / f"bulk-pipes-{i}-{repeats}"
+                    self.call(*flags, "--final-metrics-log", path, "do", "python3", "-ISB", "-",
+                              str(repeats), stdin=program)
+                    totals.append(self.file_metrics(path))
+                # Two anonymous pipe modes, three sizes, scalar and vector calls.
+                # The packet pipe can take two separate reads per write.
+                for key in ("pipe_reads_total", "pipe_writes_total"):
+                    if self.transfer_stops(flags):
+                        if i or key == "pipe_reads_total":
+                            self.assertGreaterEqual(totals[1][key] - totals[0][key], 2 * 3 * 2 * 6, (key, totals))
+                    else:
+                        self.assertEqual(totals[1][key], 0, totals)
 
     def test_file_pipe_reads(self):
         program = Path(__file__).with_name("file_pipe_reads.py").read_text()
@@ -27559,6 +27601,29 @@ print(os.getpid())
             self.assertEqual(self.call("--network=sandbox", *flags, "do", "python3", "-ISB", "-", mode, stdin=program),
                              "ICMP echo passed\n")
 
+    def test_exec_socket_queue_counts(self):
+        program = Path(__file__).with_name("socket_queues.py").read_text()
+        self.configure("sleep", "30")
+        self.launch()
+        for opts in ([], ["--new-pidns"]):
+            with self.subTest(opts=opts):
+                self.assertEqual(self.call("exec", *opts, "test", "python3", "-ISB", "-c", program),
+                                 "IP queue queries passed\n")
+
+    def test_socket_queue_counts(self):
+        program = Path(__file__).with_name("socket_queues.py").read_text()
+        for flags in ([], ["--fuse=false"], ["--fuse=compat"], ["--network=sandbox"]):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=program),
+                                 "IP queue queries passed\n")
+        config = self.configure("python3", "-ISB", "-c", program, "filtered")
+        config["process"]["rlimits"] = [{"type": "RLIMIT_NOFILE", "soft": 128, "hard": 128}]
+        config["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=["ioctl"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                 args=[dict(index=1, op="SCMP_CMP_EQ", value=0x100005411)])])
+        self.save(config)
+        self.assertEqual(self.call("run", "-b", self.bundle, "counts"), "IP queue queries passed\n")
+
     def test_socket_status(self):
         source = Path(__file__).with_name("socket_status.py").read_text()
         for i, flags in enumerate(([], ["--fuse=compat"], ["--network=sandbox"])):
@@ -28153,6 +28218,21 @@ print(os.uname().nodename)
         count = next(int(line.split()[-1]) for line in path.read_text().splitlines()
                      if line.startswith("bvisor_mqueue_wait_decisions_total"))
         self.assertEqual(count, 49)
+
+    def test_posix_queue_flags(self):
+        program = Path(__file__).with_name("posix_flags.py").read_text()
+        calls = self.call("help", "syscalls")
+        self.assertIn("245\tmq_getsetattr\t" + ("ptrace" if TRACED else "supervisor") + "\n", calls)
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                path = self.dir / f"queue-flags-{i}"
+                self.call(*flags, "--final-metrics-log", path, "do", "python3", "-ISB", "-", "96",
+                          str(int(TRACED)), stdin=program)
+                count = self.file_metrics(path)["status_changes_total"]
+                if TRACED:
+                    self.assertGreaterEqual(count, 96 * 2 + 6)
+                else:
+                    self.assertEqual(count, 0)
 
     def test_posix_queue_status(self):
         program = Path(__file__).with_name("posix_status.py").read_text()

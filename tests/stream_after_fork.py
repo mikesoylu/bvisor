@@ -8,8 +8,6 @@ import time
 
 
 def receive(client, peer):
-    # A join can complete just before the supervisor consumes the
-    # last thread-exit event. Exercise both the transition and steady state.
     for _ in range(24):
         client.sendall(b"data")
         assert os.read(peer.fileno(), 8) == b"data"
@@ -55,6 +53,19 @@ with socket.socket() as listener, socket.socket() as client:
             thread = threading.Thread(target=lambda: None)
             thread.start()
             thread.join()
+            # Python can release join() before the thread leaves Linux's
+            # task list. Check the transition immediately, but count the
+            # steady-state reads only once there is a single task.
+            client.sendall(b"join")
+            assert os.read(peer.fileno(), 4) == b"join"
+            deadline = time.monotonic() + 2
+            while True:
+                try:
+                    os.stat(f"/proc/self/task/{thread.native_id}")
+                except FileNotFoundError:
+                    break
+                assert time.monotonic() < deadline, "joined reader still present"
+                time.sleep(0.001)
             receive(client, peer)
             short_read(client, peer)
 print("TCP reads after fork passed")
