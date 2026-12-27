@@ -7,6 +7,7 @@ import sys
 
 def restrict():
     number, field, op = {
+        "compare-files": (312, 32, 0),  # kcmp(KCMP_FILE)
         "tun": (16, 24, 0x400454CA),  # ioctl(TUNSETIFF)
         "signal-mask": (101, 16, 0x420A),  # ptrace(PTRACE_GETSIGMASK)
         "signal-change": (101, 16, 0x420B),  # ptrace(PTRACE_SETSIGMASK)

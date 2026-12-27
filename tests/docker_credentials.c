@@ -27,6 +27,7 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
@@ -88,6 +89,46 @@ static void test_shm_pids(void) {
     CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 1);
     CHECK(ds.shm_cpid == getpid() && ds.shm_lpid == child);
     CHECK(shmdt(addr) == 0 && shmctl(id, IPC_RMID, NULL) == 0);
+}
+
+// A connected socket preserves its original peer's supplementary
+// groups across changes to the peer's identity and process exit.
+static void test_reaped_peer(void) {
+    int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(listener >= 0);
+    struct sockaddr_un address = { .sun_family = AF_UNIX };
+    snprintf(address.sun_path + 1, sizeof(address.sun_path) - 1, "group-peer-%d", (int)getpid());
+    CHECK(bind(listener, (struct sockaddr *)&address, sizeof(address)) == 0);
+    CHECK(listen(listener, 1) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        gid_t ids[] = {901, 451, 451};
+        CHECK(setgroups(3, ids) == 0);
+        change(123, 456, 1);
+        int client = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        CHECK(client >= 0 && connect(client, (struct sockaddr *)&address, sizeof(address)) == 0);
+        change(124, 457, 0);
+        char byte;
+        CHECK(read(client, &byte, 1) == 1 && byte == 'x');
+        _exit(0);
+    }
+    int server = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+    CHECK(server >= 0 && close(listener) == 0);
+    struct ucred peer;
+    socklen_t size = sizeof(peer);
+    CHECK(getsockopt(server, SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0);
+    CHECK(size == sizeof(peer) && peer.pid == child && peer.uid == 123 && peer.gid == 456);
+    int alias = dup(server);
+    CHECK(alias >= 0 && write(server, "x", 1) == 1 && close(server) == 0);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    gid_t groups[4] = {0, 0, 0, 222};
+    size = sizeof(groups);
+    CHECK(getsockopt(alias, SOL_SOCKET, SO_PEERGROUPS, groups, &size) == 0);
+    CHECK(size == 3 * sizeof(gid_t) && groups[0] == 451 && groups[1] == 451 &&
+          groups[2] == 901 && groups[3] == 222);
+    CHECK(close(alias) == 0);
 }
 
 static void test_peer_credentials(void) {
@@ -1908,6 +1949,7 @@ int main(int argc, char **argv) {
     test_signal_job();
     test_wait_uid();
     test_peer_credentials();
+    test_reaped_peer();
     test_shm_pids();
     test_thread_credentials();
     test_queue_transfer(1);

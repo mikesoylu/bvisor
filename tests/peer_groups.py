@@ -44,3 +44,36 @@ for family, kind in ((socket.AF_UNIX, socket.SOCK_STREAM), (socket.AF_INET, sock
         rc = lib.getsockopt(endpoint.fileno(), 1, 59, c.byref(value), c.byref(size))
         assert rc == -1 and c.get_errno() == errno.ENODATA, (family, rc, c.get_errno())
         assert size.value == 4 and value.value == 1234
+
+# Both stream types keep their connection identity when the process
+# has been reaped. Query one option while live and the other afterwards.
+for kind in (socket.SOCK_STREAM, socket.SOCK_SEQPACKET):
+    with socket.socket(socket.AF_UNIX, kind) as listener:
+        listener.bind(b"\0peer-group-" + os.urandom(12))
+        listener.listen()
+        child = os.fork()
+        if child == 0:
+            with socket.socket(socket.AF_UNIX, kind) as client:
+                client.connect(listener.getsockname())
+                assert client.recv(1) == b"x"
+            os._exit(0)
+        server, _ = listener.accept()
+        with server, server.dup() as alias:
+            identity = struct.pack("=iII", child, os.geteuid(), os.getegid())
+            if kind == socket.SOCK_STREAM:
+                assert server.getsockopt(1, 17, 12) == identity
+            else:
+                assert server.getsockopt(1, 59, length + 4) == expected
+            server.sendall(b"x")
+            assert os.waitpid(child, 0) == (child, 0)
+            assert alias.getsockopt(1, 59, length + 4) == expected
+            assert alias.getsockopt(1, 17, 12) == identity
+            if length:
+                size = c.c_int(length - 1)
+                data = c.create_string_buffer(b"!" * length, length)
+                assert lib.getsockopt(alias.fileno(), 1, 59, data, c.byref(size)) == -1
+                assert c.get_errno() == errno.ERANGE and size.value == length and data.raw == b"!" * length
+            with socket.socketpair()[0] as replacement:
+                os.dup2(replacement.fileno(), alias.fileno())
+                assert struct.unpack("=iII", alias.getsockopt(1, 17, 12))[0] == os.getpid()
+                assert server.getsockopt(1, 17, 12) == identity

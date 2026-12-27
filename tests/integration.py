@@ -22414,6 +22414,21 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
                         Path(__file__).with_name("signal_records.c")], check=True)
         self.call("run", "-b", self.bundle, "records")
 
+    def test_application_stack(self):
+        calls = self.call("help", "syscalls")
+        self.assertIn("15\trt_sigreturn\t" + ("ptrace" if TRACED else "Linux") + "\n", calls)
+        self.assertIn("131\tsigaltstack\t" + ("ptrace" if TRACED else "conditional") + "\n", calls)
+        program = Path(__file__).with_name("application_stack.py").read_text()
+        counts = []
+        for repeats in (0, 36):
+            path = self.dir / f"alternate-stack-{repeats}"
+            self.call("--final-metrics-log", path, "do", "python3", "-ISB", "-", str(repeats),
+                      stdin=program)
+            counts.append(next(int(row.split()[-1]) for row in path.read_text().splitlines()
+                               if row.startswith("bvisor_task_completions_total")))
+        if TRACED:
+            self.assertGreaterEqual(counts[1] - counts[0], 34, counts)
+
     def test_signal_records(self):
         self.call("do", "python3", "-ISB", "-c", application_delivery.SIGNAL_RECORDS, "family")
         for mode in ("private", "shared", "fault", "copy"):
@@ -23360,6 +23375,26 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 else:
                     self.assertGreaterEqual(fast, 8)
 
+    def test_file_description_queries(self):
+        helper = Path(__file__).with_name("outer_policy.py")
+        source = helper.with_name("file_descriptions.py").read_text()
+        base = self.cmd
+        for policy in ("default", "compare-files"):
+            with self.subTest(policy=policy):
+                report = self.dir / policy
+                if policy != "default":
+                    self.cmd = ["python3", "-ISB", str(helper), policy, *base]
+                try:
+                    output = self.call("--final-metrics-log", report, "do", "python3", "-ISB", "-",
+                                       stdin=source)
+                finally:
+                    self.cmd = base
+                self.assertEqual(output, "file description queries passed\n")
+                totals = self.file_metrics(report)
+                self.assertGreaterEqual(totals["descriptors_total"], 88)
+                if TRACED and policy == "default":
+                    self.assertEqual(totals["path_imports_total"], 0)
+
     def test_file_slot_flags(self):
         script = Path(__file__).with_name("file_flags.py").read_text()
         for n, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
@@ -23778,6 +23813,8 @@ with tempfile.TemporaryDirectory(dir="/tmp") as base:
     os.mkdir(folder)
     independent = os.open(base + "/moved", os.O_DIRECTORY | os.O_PATH)
     assert fcntl.fcntl(a, 1027, independent) == 0
+    # Import the independent open too, even with a direct comparison.
+    assert os.fstat(independent).st_ino == os.fstat(a).st_ino
     assert os.fstat(b).st_ino != os.stat(folder).st_ino
     os.close(a)
     assert stat.S_ISDIR(os.fstat(b).st_mode)
@@ -26942,11 +26979,11 @@ for version in (0x20071026, 0x20080522):
             self.save(config)
             path = self.dir / f"peer-{uid}"
             self.call("--netlink-route", "--final-metrics-log", path, "run", "-b", self.bundle, f"peer-{uid}")
-            # Three aliases, eight different sizes, and two live processes.
-            # Failed copies, non-Unix sockets and dead peers do not count.
+            # Three aliases, eight sizes, two live processes and one
+            # connection with its verified translation after peer exit.
             count = next(int(row.split()[-1]) for row in path.read_text().splitlines()
                          if row.startswith("bvisor_peer_credential_queries_total"))
-            self.assertEqual(count, 13)
+            self.assertEqual(count, 14)
 
     def test_fixed_credential_outputs(self):
         program = Path(__file__).with_name("fixed_credentials.py").read_text()
@@ -27486,6 +27523,23 @@ print(os.getpid())
             flags = ["--pause-external-networking"] if mode == "paused" else []
             self.assertEqual(self.call("--network=sandbox", *flags, "do", "python3", "-ISB", "-", mode, stdin=program),
                              "ICMP echo passed\n")
+
+    def test_stream_after_fork(self):
+        source = Path(__file__).with_name("stream_after_fork.py").read_text()
+        counts = {}
+        for stage in ("live", "reaped", "joined"):
+            report = self.dir / stage
+            self.assertEqual(self.call("--final-metrics-log", report, "do", "python3", "-ISB", "-", stage,
+                                       stdin=source), "TCP reads after fork passed\n")
+            counts[stage] = [next(int(row.split()[-1]) for row in report.read_text().splitlines()
+                                  if row.startswith(f"bvisor_tcp_{mode}_reads_total"))
+                             for mode in ("scalar", "vector")]
+        if TRACED and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
+            # No direct queue consumption while another process can read.
+            self.assertEqual(counts["live"], [0, 0], counts)
+            for stage in ("reaped", "joined"):
+                self.assertGreaterEqual(counts[stage][0], 16, counts)
+                self.assertGreaterEqual(counts[stage][1], 16, counts)
 
     def test_stream_vectors(self):
         program = Path(__file__).with_name("stream_vectors.py").read_text()

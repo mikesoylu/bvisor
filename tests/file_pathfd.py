@@ -45,6 +45,8 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
     assert fcntl.fcntl(path, QUERY, path) == 1
     assert fcntl.fcntl(path, QUERY, alias) == 1
     assert fcntl.fcntl(path, QUERY, other) == 0
+    # Comparing slots need not import the other open description.
+    assert os.fstat(other).st_ino == os.fstat(path).st_ino
     assert fcntl.fcntl(path, QUERY, regular) == 0
     os.close(other)
     denied(fcntl.fcntl, path, QUERY, other)
