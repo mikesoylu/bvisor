@@ -8,6 +8,16 @@ const MQ_WAITERS: u64 = 1024
 const MQ_FOREVER: u64 = 0xffffffffffffffff
 const MQ_REAP_NS: u64 = 250000000
 
+// An explicit marker from guest code requests the same checked
+// listener as a redirected wait. It never grants a native syscall.
+const MQ_LISTENER: u32 = 0x52424d51
+
+fn queue_data_call(nr: u32) -> bool { nr == 242 || nr == 243 }
+
+fn queue_recheck(profile: Option<Profile>) -> bool {
+    sixth_unused(profile, ["mq_timedsend", "mq_timedreceive"])
+}
+
 struct PosixQueueOp {
     request: Request
     fd: i32
@@ -56,6 +66,13 @@ priv fn mq_description(mut s: QueueStore, device: u64, inode: u64, flags: i32) -
     .Some([(flags & 2048).to_u64(), shape.maximum, shape.size, shape.current, 0, 0, 0, 0])
 }
 
+// Use the exact stopped thread's pin, or a verified direct
+// leader on its own listener. Never infer the caller from a TGID.
+priv fn queue_handle(r: Request, tasks: Vec<Task>) -> i32 needs { Linux } fails { std.os.Errno } {
+    let pin = r.transfer_pin()
+    if pin >= 0 { r.held_by(pin.to_i64())? } else { output_access(tasks, r).hold(r)? }
+}
+
 fn mq_attributes(mut q: PosixQueues, r: Request, tasks: Vec<Task>) needs { Linux } fails { std.os.Errno } {
     // Linux validates the requested flags before looking up the queue.
     let ptr = 0u64
@@ -68,10 +85,7 @@ fn mq_attributes(mut q: PosixQueues, r: Request, tasks: Vec<Task>) needs { Linux
         ptr = copy_in(settings)?
     }
     defer { if ptr != 0 { Linux.free(ptr) } }
-    // Use the exact stopped thread's pin, or a verified direct
-    // leader on its own listener. Never infer the caller from a TGID.
-    let pin = r.transfer_pin()
-    let fd = if pin >= 0 { r.held_by(pin.to_i64())? } else { output_access(tasks, r).hold(r)? }
+    let fd = queue_handle(r, tasks)?
     defer close(fd)
     if fs_type(fd)? != MQUEUE_FS { fail std.os.Errno { code: 9 } }
     let old: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
@@ -175,7 +189,9 @@ priv fn mq_handoff(mut q: PosixQueues, op: PosixQueueOp, tasks: Vec<Task>) -> bo
             let committed = r.complete(reply.value, reply.error)
             mq_forget(mut q, i)
             if !committed { continue }
-            op.request.respond(0, 0)
+            // A stopped sender gets its result in the register frame.
+            // Only a listener has a notification to acknowledge.
+            if !op.request.at_transfer_stop() { op.request.respond(0, 0) }
             return true
         }
         let .Some(reply) = mq_complete(mut q.contents, other, tasks) else { return false }
@@ -217,13 +233,18 @@ priv fn PosixQueues.reclaim(mut q: PosixQueues) needs { Linux } {
     }
 }
 
+// Only register stops return a result. A listener completes the call
+// itself or retains the request and its pin. A stopped task may defer
+// to that listener only before any message or handoff has committed.
 fn posix_queue_call(mut q: PosixQueues, r: Request, mut tracer: CloneTracer, fixed: Option<u32>, tasks: Vec<Task>)
-    needs { Linux } fails { std.os.Errno } {
-    if r.nr == 245 { mq_attributes(mut q, r, tasks)?; r.respond(0, 0); return }
+    -> Option<QueueReply> needs { Linux } fails { std.os.Errno } {
+    if r.nr == 245 { mq_attributes(mut q, r, tasks)?; r.respond(0, 0); return .None }
+    let stopped = r.at_transfer_stop()
+    if stopped && q.contents.device == 0 { return .None }
     let sending = r.nr == 242
     if sending && (r.d & 0xffffffff) >= 32768 { fail std.os.Errno { code: 22 } }
     let deadline = if r.e != 0 { mq_deadline(r.input(r.e, 16)?)? } else { MQ_FOREVER }
-    let fd = r.held_file()?
+    let fd = queue_handle(r, tasks)?
     let parked = false
     defer { if !parked { close(fd) } }
     // For a tracked queue one fstat identifies both the private
@@ -238,12 +259,21 @@ fn posix_queue_call(mut q: PosixQueues, r: Request, mut tracer: CloneTracer, fix
     // Linux can create a queue with access mode 3. It has metadata
     // rights only, so neither a direct handoff nor a wait is possible.
     if access == 3 || (sending && access == 0) || (!sending && access == 1) { fail std.os.Errno { code: 9 } }
+    if stopped {
+        if !q.contents.eligible(op.device, op.inode) { return .None }
+        // The listener owns all wait pins and counts the occupancy
+        // decision there. Do not record a second query at entry.
+        if (flags & 2048) == 0 && queue_ready(q.contents, op, false) == .Some(false) { return .None }
+    }
     let attr: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
     if mq_description(mut q.contents, op.device, op.inode, flags) is .Some(local) { attr = local }
     else { let _ = Linux.mq_info(245, fd.to_i64(), 0, mut attr)? }
     let size = attr[2]
     if attr[1] == 0 || attr[3] > attr[1] || size == 0 || size > MQ_DATA_MAX { fail std.os.Errno { code: 5 } }
     if (sending && r.c > size) || (!sending && r.c < size) { fail std.os.Errno { code: 90 } }
+    // The event loop serializes private operations. Delegate actual
+    // waits before copying a potentially large send buffer.
+    if stopped && mq_blocked(attr, r.nr) && (attr[0] & 2048) == 0 { return .None }
     op.size = size
     op.prior = attr[3]
     q.contents.observe(op.device, op.inode, attr[3])
@@ -258,7 +288,9 @@ fn posix_queue_call(mut q: PosixQueues, r: Request, mut tracer: CloneTracer, fix
             op.payload.push_bytes(r.input(r.b + at, std.num.min(65536, r.c - at))?)
         }
     }
-    if sending && attr[3] == 0 && !q.waiting.is_empty() && mq_handoff(mut q, op, tasks) { return }
+    if sending && attr[3] == 0 && !q.waiting.is_empty() && mq_handoff(mut q, op, tasks) {
+        return if stopped { .Some(QueueReply { changed: true }) } else { .None }
+    }
     if !mq_park(mut q, mut op, attr)? {
         // All producers and consumers of a registered private queue run
         // through this event loop. Only a fresh post to an empty queue
@@ -269,13 +301,16 @@ fn posix_queue_call(mut q: PosixQueues, r: Request, mut tracer: CloneTracer, fix
         if mq_complete(mut q.contents, op, tasks) is .Some(reply) {
             if sending && reply.changed { q.contents.post(mut op, reply.prior) }
             if !sending && reply.changed && !q.waiting.is_empty() { let _ = mq_handoff(mut q, op, tasks) }
-            r.respond(reply.value, reply.error)
+            if !stopped { r.respond(reply.value, reply.error) }
+            // A signal may target this very sender. At a register
+            // stop it cannot run until after the post has committed.
             if reply.changed { q.deliver(delivery) }
-            return
+            return if stopped { .Some(reply) } else { .None }
         }
     }
+    if stopped { return .None }
     if op.device == 0 { op.identify()? }
-    if !r.valid() { return }
+    if !r.valid() { return .None }
     if q.waiting.len() >= MQ_WAITERS { q.reclaim() }
     if q.waiting.len() >= MQ_WAITERS { fail std.os.Errno { code: 11 } }
     q.bytes = q.bytes + op.payload.len()
@@ -283,17 +318,22 @@ fn posix_queue_call(mut q: PosixQueues, r: Request, mut tracer: CloneTracer, fix
     q.contents.retain_depth(op.device, op.inode, QueueDepth { maximum: attr[1], size, current: attr[3] })
     q.waiting.push(op)
     parked = true
+    .None
 }
 
 // A parked operation owns a separate pin. While all sends and receives
 // run through this event loop, the next change has to wake the listener
 // first. A handoff can satisfy the peer directly. Otherwise a ready count
 // forces the next pass to service the queue without sleeping.
-priv fn queue_wake(store: QueueStore, op: PosixQueueOp) -> Option<bool> {
+priv fn queue_ready(store: QueueStore, op: PosixQueueOp, pending: bool) -> Option<bool> {
     if !store.eligible(op.device, op.inode) { return .None }
     let .Some(shape) = store.pinned.lookup(op.inode) else { return .None }
-    if op.size != shape.size { return .None }
+    if pending && op.size != shape.size { return .None }
     .Some(if op.request.nr == 242 { shape.current < shape.maximum } else { shape.current != 0 })
+}
+
+priv fn queue_wake(store: QueueStore, op: PosixQueueOp) -> Option<bool> {
+    queue_ready(store, op, true)
 }
 
 // Compute gauges only at scrape time. The same readiness check decides
@@ -391,6 +431,32 @@ fn forget_posix_queues(mut q: PosixQueues, fd: i32) needs { Linux } {
     while i > 0 {
         i = i - 1
         if fd < 0 || q.waiting[i].request.fd == fd { mq_forget(mut q, i) }
+    }
+}
+
+test "queue waits recheck only the unused sixth word without an OCI predicate" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    let names = syscall_table()
+    let config = FilterConfig { backend: .Ptrace, guest_fuse: true }
+    let normal = workload_filter(config)
+    let opaque = workload_filter(config, FileRecheck { queues: false })
+    let shared = workload_filter(FilterConfig { backend: .Systrap, shared_ipc: true })
+    for nr in [242u32, 243] {
+        data.put_u32_le(0, nr)
+        for argument in [0u64, 4, 5] {
+            let profile = Profile { defaultAction: "SCMP_ACT_ALLOW", syscalls: [
+                Syscall { names: [names[nr.to_u64()].clone()], action: "SCMP_ACT_ERRNO",
+                    args: [Argument { index: argument, op: "SCMP_CMP_EQ", value: 1 }] }] }
+            assert queue_recheck(.Some(profile)) == (argument != 5)
+        }
+        for last in [0u64, MQ_LISTENER.to_u64(), MQ_LISTENER.to_u64() | 0x800000000, 0xffffffffffffffff] {
+            data.put_u64_le(56, last)
+            let wait = (last & 0xffffffff) == MQ_LISTENER.to_u64()
+            assert evaluate(normal, data)? == (if wait { NOTIFY } else { TRACE_SCALAR | nr })
+            assert evaluate(opaque, data)? == NOTIFY
+            assert evaluate(shared, data)? == NOTIFY
+        }
     }
 }
 

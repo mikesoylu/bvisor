@@ -461,6 +461,8 @@ static void stopped_messages(int writer, int reader) {
     assert(high >= 512 && high < 1024);
     int flags = fcntl(writer, F_GETFL);
     assert(flags >= 0);
+    int other = fcntl(reader, F_DUPFD_CLOEXEC, 512);
+    assert(other >= 512 && other < 1024);
     unsigned char tx[97], rx[128];
     struct iovec parts[] = {{tx, 1}, {tx + 1, 31}, {tx + 32, sizeof(tx) - 32}};
     struct msghdr msg = {.msg_iov = parts, .msg_iovlen = 3};
@@ -472,7 +474,26 @@ static void stopped_messages(int writer, int reader) {
         assert(sendmsg(i % 2 ? high : writer, &msg, mode) == sizeof(tx));
         assert(recv(reader, rx, sizeof(tx), MSG_WAITALL) == sizeof(tx));
         assert(!memcmp(tx, rx, sizeof(tx)));
+
+        /* Check both low and high slots against the very same packet.
+         * A single-entry receive must update msg_len only on success. */
+        assert(sendmsg(i % 2 ? writer : high, &msg, mode) == sizeof(tx));
+        struct pollfd p = {.fd = reader, .events = POLLIN};
+        assert(poll(&p, 1, 2000) == 1 && p.revents & POLLIN);
+        struct iovec pieces[] = {{rx + 1, 19}, {NULL, 0}, {rx + 20, sizeof(tx) - 19}};
+        struct mmsghdr got = {.msg_hdr = {.msg_iov = pieces, .msg_iovlen = 3}, .msg_len = 0xfeed};
+        memset(rx, 0xdb, sizeof(rx));
+        assert(recvmsg(i % 2 ? reader : other, &got.msg_hdr, MSG_PEEK | MSG_DONTWAIT) == sizeof(tx));
+        assert(!memcmp(tx, rx + 1, sizeof(tx)) && rx[0] == 0xdb && rx[98] == 0xdb);
+        memset(rx, 0xfa, sizeof(rx));
+        assert(recvmmsg(i % 2 ? other : reader, &got, 1, inherited ? MSG_DONTWAIT : 0, NULL) == 1);
+        assert(got.msg_len == sizeof(tx) && !memcmp(tx, rx + 1, sizeof(tx)));
+        assert(rx[0] == 0xfa && rx[98] == 0xfa);
+        got.msg_len = 0xfeed;
+        assert(recvmmsg(reader, &got, 1, MSG_DONTWAIT, NULL) == -1 && errno == EAGAIN);
+        assert(got.msg_len == 0xfeed);
     }
+    close(other);
     msg.msg_iovlen = 1025;
     assert(sendmsg(high, &msg, MSG_DONTWAIT) == -1 && errno == EMSGSIZE);
     assert(recv(reader, rx, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);

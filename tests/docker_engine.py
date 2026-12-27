@@ -374,12 +374,16 @@ CHECKS = r"""
             /^bvisor_bridge_udp_sendmsg_total[{]/ && $NF >= 16 { udp_sendmsg=1 }
             /^bvisor_bridge_udp_sendto_total[{]/ && $NF >= 16 { udp_sendto=1 }
             /^bvisor_bridge_udp_recvfrom_total[{]/ && $NF >= 32 { udp_recvfrom=1 }
+            # Both identities peek eight messages and consume each one
+            # through a single-entry batch for each IPv4 socket type.
+            /^bvisor_bridge_tcp_recvmsg_total[{]/ && $NF >= 32 { tcp_recvmsg=1 }
+            /^bvisor_bridge_udp_recvmsg_total[{]/ && $NF >= 32 { udp_recvmsg=1 }
             /^bvisor_bridge_outgoing_total[{]/ && $NF >= 14 { outgoing=1 }
             /^bvisor_bridge_unread_total[{]/ && $NF >= 12 { unread=1 }
             # Three of the five UDP writes exceed the filesystem worker limit.
             /^bvisor_bridge_scalar_reads_total[{]/ && $NF >= 16 { scalar_in=1 }
             /^bvisor_bridge_scalar_writes_total[{]/ && $NF >= 10 { scalar_out=1 }
-            END { exit !(adopted && queries && connected && reads && writes && tcp_writes && tcp_vectors && tcp_sendmsg && udp_sendmsg && udp_sendto && udp_recvfrom && unread && outgoing && scalar_in && scalar_out) }
+            END { exit !(adopted && queries && connected && reads && writes && tcp_writes && tcp_vectors && tcp_sendmsg && udp_sendmsg && udp_sendto && udp_recvfrom && tcp_recvmsg && udp_recvmsg && unread && outgoing && scalar_in && scalar_out) }
         ' /tmp/net-metrics || { cat /tmp/net-metrics; exit 1; }
         docker rm -f "$net_task"
         echo "Docker IP identity changes passed"

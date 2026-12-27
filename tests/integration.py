@@ -28219,6 +28219,37 @@ print(os.uname().nodename)
                      if line.startswith("bvisor_mqueue_wait_decisions_total"))
         self.assertEqual(count, 49)
 
+    def test_posix_queue_exchange(self):
+        program = Path(__file__).with_name("posix_exchange.py").read_text()
+        mode = "traced" if TRACED else "notify"
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                counts = []
+                for repeats in (0, 96):
+                    path = self.dir / f"queue-exchange-{i}-{repeats}"
+                    self.call(*flags, "--final-metrics-log", path, "do", "python3", "-ISB", "-",
+                              str(repeats), mode, stdin=program)
+                    counts.append(self.file_metrics(path)["descriptors_total"])
+                if TRACED:
+                    self.assertGreaterEqual(counts[1] - counts[0], 190, counts)
+        config = self.configure("python3", "-ISB", "-c", program, "32", mode, "policy")
+        config["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=["mq_timedsend", "mq_timedreceive"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                 args=[dict(index=5, op="SCMP_CMP_EQ", value=0x52424D51)])])
+        self.save(config)
+        self.call("run", "-b", self.bundle, "policy")
+
+    @unittest.skipUnless(TRACED, "requires queue registration tracking")
+    def test_posix_queue_signalled_exchange(self):
+        program = Path(__file__).with_name("posix_exchange.py").read_text()
+        counts = []
+        for repeats in (0, 96):
+            path = self.dir / f"signalled-queue-{repeats}"
+            self.call("--final-metrics-log", path, "do", "python3", "-ISB", "-", str(repeats), "traced",
+                      "registered", stdin=program)
+            counts.append(self.file_metrics(path)["descriptors_total"])
+        self.assertGreaterEqual(counts[1] - counts[0], 190, counts)
+
     def test_posix_queue_flags(self):
         program = Path(__file__).with_name("posix_flags.py").read_text()
         calls = self.call("help", "syscalls")
