@@ -28,6 +28,7 @@ struct SystemMemory {
     attach_notify: bool = false
     queries: u64 = 0
     detach_matches: u64 = 0
+    control_stops: u64 = 0
     guest_meter: bool = false
     readers: Map<i32, i32> = Map.new<i32, i32>()
     ceilings: Option<ShmLimits> = .None
@@ -449,6 +450,72 @@ priv fn shm_scope(k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapP
     scope
 }
 
+// Use one set of ownership, transfer and backing checks regardless
+// of whether this request arrived on a listener or at a register stop.
+priv fn change_segment(mut k: Kernel, r: Request, scope: IpcScope) needs { Linux } fails { std.os.Errno } {
+    let id = r.a & 0xffffffff
+    let cmd = r.b & 0xffffffff
+    if id > 0x7fffffff || cmd > 1 { fail std.os.Errno { code: 22 } }
+    let channel = k.shm.backend(scope.id).channel
+    for i in 0..k.shm.segments.len() {
+        let seg = k.shm.segments[i]
+        if seg.scope.id != scope.id || seg.id != id { continue }
+        if !seg.scope.controls(scope, r) { fail std.os.Errno { code: 1 } }
+        if cmd == 0 {
+            if !r.valid() { fail std.os.Errno { code: 3 } }
+            let _ = shm_exchange(channel, 0, seg.physical, 0, 0, 0, 0)?
+            k.shm.segments[i].removed = true
+            // Hide the key immediately. Retain it only for the
+            // checkpoint image of mappings that still exist.
+        } else {
+            let stat = r.input(r.c, 112)?
+            let next = seg.scope
+            if k.system_guest || k.docker {
+                next = seg.scope.transfer(stat, seg.scope.uid, seg.scope.gid)?
+            } else if std.bytes.load_u32_le(stat, 4) != seg.scope.uid || std.bytes.load_u32_le(stat, 8) != seg.scope.gid {
+                fail std.os.Errno { code: 22 }
+            }
+            let mode = std.bytes.load_u32_le(stat, 20) & 511
+            if !r.valid() { fail std.os.Errno { code: 3 } }
+            set_backing(channel, seg.physical, next, mode)?
+            k.shm.segments[i].scope = next
+            k.shm.segments[i].mode = mode
+        }
+        return
+    }
+    fail std.os.Errno { code: 22 }
+}
+
+// IPC_SET and IPC_RMID cannot be rolled back after the backing
+// operation. Hold this thread at its original entry through commit
+// and put the return value in the same frame before signal delivery.
+fn Request.shm_control_stop(r: Request) -> bool {
+    r.fd == -2 && r.nr == 31 && (r.b & 0xffffffff) <= 1 && (r.id & 0xffffffff) != 0
+}
+
+fn stopped_shm_change(mut k: Kernel, mut d: TaskCredentials, platform: TrapPlatform, tid: i32, pin: i64, regs: [u8])
+    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if !platform.traced() || !k.shm.application || k.system_guest || k.queues.shared || k.shm.attach_notify {
+        fail std.os.Errno { code: 1 }
+    }
+    let ticket = (tid.to_u64() << 32) | (pin + 1).to_u64()
+    let r = Request { fd: -2, id: ticket, tid: tid.to_u32(), nr: 31,
+        a: std.bytes.load_u64_le(regs, 112), b: std.bytes.load_u64_le(regs, 104),
+        c: std.bytes.load_u64_le(regs, 96) }
+    if !r.shm_control_stop() || !r.valid() { fail std.os.Errno { code: 3 } }
+    observe_call(mut k, r, false)
+    commit_shm_control(mut k, r, mut d, platform)?
+    k.shm.control_stops = k.shm.control_stops + 1
+}
+
+fn commit_shm_control(mut k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapPlatform)
+    needs { Linux } fails { std.os.Errno } {
+    if k.docker && k.shm.channel >= 0 { verify_docker_ipc(k, r)? }
+    let scope = shm_scope(k, r, mut d, platform)?
+    if k.shm.forced { collect_segments(mut k.shm, scope)? }
+    change_segment(mut k, r, scope)?
+}
+
 fn system_shm_call(mut k: Kernel, r: Request, mut d: TaskCredentials, platform: TrapPlatform, tasks: Vec<Task>,
     mut window: InitMemory)
     needs { Linux } fails { std.os.Errno } {
@@ -489,37 +556,17 @@ fn system_shm_call(mut k: Kernel, r: Request, mut d: TaskCredentials, platform: 
         system_shm_info(mut k.shm, scope.id, r, budget, cmd == 14, tasks, mut window)?
         return
     }
+    if cmd == 0 || cmd == 1 {
+        change_segment(mut k, r, scope)?
+        r.respond(0, 0)
+        return
+    }
     let indexed = cmd == 13 || cmd == 15
     let id = if indexed { r.a & 32767 } else { r.a & 0xffffffff }
     let channel = k.shm.backend(scope.id).channel
     for i in 0..k.shm.segments.len() {
         let seg = k.shm.segments[i]
         if seg.scope.id != scope.id || (if indexed { seg.id & 32767 } else { seg.id }) != id { continue }
-        if cmd == 0 || cmd == 1 {
-            if !seg.scope.controls(scope, r) { fail std.os.Errno { code: 1 } }
-            if cmd == 0 {
-                if !r.valid() { return }
-                let _ = shm_exchange(channel, 0, seg.physical, 0, 0, 0, 0)?
-                k.shm.segments[i].removed = true
-                // Hide the key immediately. Retain it only for the
-                // checkpoint image of mappings that still exist.
-            } else {
-                let stat = r.input(r.c, 112)?
-                let next = seg.scope
-                if k.system_guest || k.docker {
-                    next = seg.scope.transfer(stat, seg.scope.uid, seg.scope.gid)?
-                } else if std.bytes.load_u32_le(stat, 4) != seg.scope.uid || std.bytes.load_u32_le(stat, 8) != seg.scope.gid {
-                    fail std.os.Errno { code: 22 }
-                }
-                let mode = std.bytes.load_u32_le(stat, 20) & 511
-                if !r.valid() { return }
-                set_backing(channel, seg.physical, next, mode)?
-                k.shm.segments[i].scope = next
-                k.shm.segments[i].mode = mode
-            }
-            r.respond(0, 0)
-            return
-        }
         if cmd != 15 && ((seg.mode >> seg.scope.shift(scope, r, mut d)?) & 4) == 0 { fail std.os.Errno { code: 13 } }
         let view = shm_viewer(k, .Some(r))?
         defer close(view.ns)
@@ -612,9 +659,14 @@ test "private applications mediate segment keys, controls and attachment" {
         for backend in [TrapPlatform.Ptrace, TrapPlatform.Systrap, TrapPlatform.SystrapSlow] {
             let policy = FilterConfig { docker, backend }
             let program = workload_filter(policy)
-            for nr in [29u32, 31, 67] {
+            for nr in [29u32, 67] {
                 data.put_u32_le(0, nr)
                 assert evaluate(program, data)? == NOTIFY
+            }
+            data.put_u32_le(0, 31)
+            for op in [0u64, 1, 0x100000001, 2, 3, 13, 14, 15] {
+                data.put_u64_le(24, op)
+                assert evaluate(program, data)? == (if (op & 0xffffffff) < 2 { TRACE_SCALAR | 31 } else { NOTIFY })
             }
             data.put_u32_le(0, 30)
             assert evaluate(program, data)? == (TRACE_SCALAR | 30)
@@ -657,7 +709,8 @@ test "amd64 rejects legacy shared memory commands without allowing locks" {
         let filter = workload_filter(config)
         for cmd in [0u32, 1, 2, 3, 13, 14, 15] {
             data.put_u32_le(24, cmd)
-            assert evaluate(filter, data)? == (if config.application_shm() || cmd >= 2 { NOTIFY } else { ALLOW })
+            let traced = config.application_shm() && backend.traced() && cmd < 2
+            assert evaluate(filter, data)? == (if traced { TRACE_SCALAR | 31 } else { NOTIFY })
             data.put_u32_le(24, cmd | 256)
             assert evaluate(filter, data)? == 0x50016
         }

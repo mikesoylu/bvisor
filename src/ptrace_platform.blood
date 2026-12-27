@@ -17,6 +17,7 @@ struct PendingTranslation {
     wait_id: u64 = 0
     file_end: u64 = 0
     file_native: bool = false
+    timed_edge: Option<TimedEdge> = .None
     word: Option<FutexWord> = .None
     deadline: u64 = 0
     receive_mask: Option<u64> = .None
@@ -244,6 +245,31 @@ priv fn task_frame(tid: i32, nr: u64, mut regs: std.bytes.Bytes) needs { Linux }
     ensure(std.bytes.load_u64_le(regs, 120) == nr, "unexpected ptrace filter stop")?
 }
 
+// Pin the original thread before reading the frame. The legacy
+// syscall-info path can already have read a frame before this pin.
+priv fn answer_shm_control(mut tracer: CloneTracer, mut k: Kernel, tid: i32, info: [u64])
+    needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    let pin = -1i64
+    let failure = 0u64
+    try { pin = Linux.pidfd(434, tid.to_i64(), 128)? } catch {
+        std.os.Errno { code } => { failure = 0xffffffffffffffff - code.to_u64() + 1 },
+    }
+    defer { if pin >= 0 { close(pin.to_i32()) } }
+    let regs = platform_regs(tid)?
+    ensure(std.bytes.load_u64_le(regs, 120) == 31 && std.bytes.load_u64_le(regs, 112) == info[4] &&
+        std.bytes.load_u64_le(regs, 104) == info[5] && std.bytes.load_u64_le(regs, 96) == info[6],
+        "unexpected shared memory control stop")?
+    if pin >= 0 {
+        try { stopped_shm_change(mut k, mut tracer.credentials, tracer.backend, tid, pin, regs)? } catch {
+            std.os.Errno { code } => { failure = 0xffffffffffffffff - code.to_u64() + 1 },
+        }
+    }
+    regs.put_u64_le(120, 0xffffffffffffffff)
+    regs.put_u64_le(80, failure)
+    platform_set(tid, mut regs)?
+    let _ = Linux.trace(101, 7, tid.to_i64(), 0, 0)?
+}
+
 // Check a filtered call before deciding whether it may resume, needs
 // translation or must be skipped. The stop must match both the filter's
 // event data and the syscall number in the saved register set.
@@ -276,6 +302,10 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
         info[9] = std.bytes.load_u64_le(regs, 64)
     }
     if kernel.vfs.tables.stdio.tid == tid { kernel.vfs.tables.verify_stdio(tid, .None) }
+    if !kernel.system_guest && event[0] == 31 {
+        answer_shm_control(mut tracer, mut kernel, tid, info)?
+        return
+    }
     if !kernel.system_guest && event[0] == 449 {
         task_frame(tid, 449, mut regs)?
         stopped_word_wait(mut tracer, mut kernel, tid, move regs)?
@@ -295,8 +325,15 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
             return
         }
         let previous = regs.clone()
-        regs.put_u64_le(64, PAUSE_LISTENER.to_u64())
-        tracer.calls.insert(tid, PendingTranslation { original: previous, tid_output: 0, redirected: true, deadline })
+        let edge = if epoll_wait_call(event[0]) { timed_edge(kernel, tid, info) }
+            else { Option<TimedEdge>.None }
+        if edge.is_some() {
+            if event[0] == 441 { regs.put_u64_le(120, 281) }
+            regs.put_u64_le(56, 0)
+        }
+        set_wait_marker(mut regs, event[0], info[4])
+        tracer.calls.insert(tid, PendingTranslation { original: previous, tid_output: 0,
+            redirected: true, deadline, timed_edge: edge })
         platform_set(tid, mut regs)?
         let _ = Linux.trace(101, 24, pid, 0, 0)?
         return
@@ -1034,9 +1071,19 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Ta
             if call.deadline != 0 { tracer.sleepers.forget(tid, call) }
             let regs = platform_regs(tid)?
             let cancelled = file_wait_call(nr) && std.bytes.load_u64_le(regs, 80) == 0xfffffffffffffe00
+            if call.timed_edge.is_some() {
+                ensure(call.wait_number() == std.bytes.load_u64_le(regs, 120) &&
+                    call.wait_delay(std.bytes.load_u64_le(regs, 56)), "unexpected epoll probe return")?
+                regs.put_u64_le(120, nr)
+                regs.put_u64_le(56, std.bytes.load_u64_le(call.original, 56))
+            }
             ensure(listener_wait_result(mut regs, call.original), "unexpected wait return site")?
             if cancelled {
                 if (nr == 7 || nr == 271) && !interrupted_poll(tid, call.original) { regs.put_u64_le(80, 0xfffffffffffffff2) }
+                interrupted_timeout(tid, call.file_end, mut regs)
+            } else if call.deadline != 0 && call.file_end != 0 && std.bytes.load_u64_le(regs, 80) == 0 {
+                // A successful empty wait owns no guest pointers in
+                // the timer queue. Publish its timeout only at exit.
                 interrupted_timeout(tid, call.file_end, mut regs)
             }
             platform_set(tid, mut regs)?
@@ -1312,11 +1359,15 @@ fn service_tracer(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Task>)
     tracer.more = false
     let status = [0i32]
     for _ in 0..128 {
-        let tid = try { Linux.wait(-1, mut status, 0x40000001)? } catch {
-            std.os.Errno { code: 10 } => return,
+        let turn = tracer.identities.wait_turn
+        tracer.identities.wait_turn = 0
+        let target = if turn > 0 { turn } else { -1i32 }
+        let tid = try { Linux.wait(target, mut status, 0x40000001)? } catch {
+            std.os.Errno { code: 10 } => { if turn > 0 { continue }; return },
             std.os.Errno { code: 4 } => continue,
             _ => ?,
         }
+        if tid == 0 && turn > 0 { continue }
         if tid == 0 { return }
         if (status[0] & 255) != 127 {
             if tid == kernel.init_pid { kernel.init_wait = 0 }

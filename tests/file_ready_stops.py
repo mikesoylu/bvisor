@@ -39,14 +39,17 @@ def check_time(limit, duration, scale):
 
 for _ in range(4):
     for duration in (0, 3, None):
-        timeout = None if duration is None else (c.c_long * 2)(duration, 0)
-        read = bits(ready, alias, idle)
-        write = bits(idle)
-        exc = bits(ready, idle)
-        rc = lib.syscall(23, top + 1, read, write, exc, timeout, guard)
-        assert rc == 3 and list(read) == list(bits(ready, alias)), (rc, list(read))
-        assert list(write) == list(bits(idle)) and list(exc) == list(bits())
-        check_time(timeout, duration, 1_000_000)
+        pair = (c.c_ulong * 2)(0, 8)
+        for nr, last in ((23, guard), (270, None), (270, pair)):
+            timeout = None if duration is None else (c.c_long * 2)(duration, 0)
+            read = bits(ready, alias, idle)
+            write = bits(idle)
+            exc = bits(ready, idle)
+            count = c.c_ulong((0x12345678 << 32) | (top + 1))
+            rc = lib.syscall(nr, count, read, write, exc, timeout, last)
+            assert rc == 3 and list(read) == list(bits(ready, alias)), (nr, rc, list(read))
+            assert list(write) == list(bits(idle)) and list(exc) == list(bits())
+            check_time(timeout, duration, 1_000_000 if nr == 23 else 1_000_000_000)
         for nr in ((7, 271) if duration is None else (271,)):
             rows = (c.c_ulong * 3)(row(ready), row(alias), row(idle))
             timeout = None if duration is None else (c.c_long * 2)(duration, 0)
@@ -60,6 +63,18 @@ zero = (c.c_long * 2)()
 assert lib.syscall(23, top + 1, read, None, None, zero, guard) == 0 and list(read) == list(bits())
 rows = (c.c_ulong * 1)(row(idle))
 assert lib.syscall(271, rows, 1, zero, None, 8, guard) == 0 and rows[0] == row(idle, 0)
+
+# Exercise libc's wrapper with an absent signal mask as well.
+ready_set = bits(ready)
+assert lib.pselect(top + 1, ready_set, None, None, zero, None) == 1
+assert list(ready_set) == list(bits(ready))
+
+# A direct call with the reserved upper word is an ordinary query.
+# A non-null sixth argument must still be imported at full width.
+marked = c.c_ulong((0x52425053 << 32) | (top + 1))
+assert lib.syscall(270, marked, bits(ready), None, None, zero, None) == 1
+assert lib.syscall(270, top + 1, bits(ready), None, None, zero, c.c_void_p(1 << 56)) == -1
+assert c.get_errno() == errno.EFAULT
 
 # The first revents is stored before the second write faults.
 pages = mmap.mmap(-1, 8192, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)

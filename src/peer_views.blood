@@ -13,23 +13,33 @@ struct PeerView {
     guest: SocketCredentials
 }
 
-// Supplementary groups come from the connection's immutable
-// credential snapshot. A short list lives no longer than the verified
-// PID view. The guest cannot control the size of this table.
-@derive(Copy)
-struct PeerGroups {
-    count: u32
-    ids: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
-}
+// At most two maximum-size Linux group lists worth of validated
+// output per sandbox. Smaller lists share this same budget. Never
+// cache a prefix or charge bytes from an untrusted optlen.
+const PEER_GROUP_BYTES: u64 = 524288
 
 struct PeerViews {
-    groups: Map<u64, PeerGroups> = Map.new<u64, PeerGroups>()
+    groups: Map<u64, std.bytes.Bytes> = Map.new<u64, std.bytes.Bytes>()
+    group_bytes: u64 = 0
     hits: u64 = 0
     stops: u64 = 0
     credential_stops: u64 = 0
     by_cookie: Map<u64, PeerView> = Map.new<u64, PeerView>()
     order: Vec<u64> = []
     next: u64 = 0
+}
+
+priv fn PeerViews.drop_groups(mut views: PeerViews, cookie: u64) {
+    let old = views.groups.remove(cookie) ?? { return }
+    views.group_bytes = views.group_bytes - old.len()
+}
+
+fn PeerViews.remember_groups(mut views: PeerViews, cookie: u64, move data: std.bytes.Bytes) {
+    let size = data.len()
+    if cookie == 0 || !views.by_cookie.contains(cookie) || views.groups.contains(cookie) ||
+        size > 65536 * 4 || size % 4 != 0 || size > PEER_GROUP_BYTES - views.group_bytes { return }
+    views.groups.insert(cookie, move data)
+    views.group_bytes = views.group_bytes + size
 }
 
 // An accepted stream or seqpacket socket has one peer for its
@@ -51,13 +61,13 @@ fn PeerViews.remember(mut views: PeerViews, cookie: u64, view: PeerView) {
     if !views.by_cookie.contains(cookie) {
         if views.order.len() < PEER_VIEW_LIMIT { views.order.push(cookie) }
         else {
-            let _ = views.groups.remove(views.order[views.next])
+            views.drop_groups(views.order[views.next])
             let _ = views.by_cookie.remove(views.order[views.next])
             views.order[views.next] = cookie
             views.next = (views.next + 1) % PEER_VIEW_LIMIT
         }
     }
-    let _ = views.groups.remove(cookie)
+    views.drop_groups(cookie)
     views.by_cookie.insert(cookie, view)
 }
 
@@ -83,16 +93,34 @@ test "Unix peer translations require the same socket, reader and connection cred
     assert views.resolve(1, 5, [94, 12, 42]).is_none()
     assert views.resolve(1, 5, [94, 11, 44]).is_none()
     assert views.resolve(2, 5, ids).is_none()
-    views.groups.insert(1, PeerGroups { count: 0 })
+    views.remember_groups(1, std.bytes.Bytes.new())
     for cookie in 1..(PEER_VIEW_LIMIT + 3) { views.remember(cookie, view) }
     assert views.order.len() == PEER_VIEW_LIMIT && views.groups.is_empty() && views.by_cookie.len() == PEER_VIEW_LIMIT
     assert views.resolve(1, 5, ids).is_none() && views.resolve(2, 5, ids).is_none()
     assert views.resolve(3, 5, ids).is_some()
     view.reader = 8
     view.guest.pid = 1
-    views.groups.insert(3, PeerGroups { count: 2 })
+    views.remember_groups(3, std.bytes.Bytes.zeroed(8))
+    assert views.group_bytes == 8
     views.remember(3, view)
-    assert views.groups.is_empty()
+    assert views.groups.is_empty() && views.group_bytes == 0
     assert views.resolve(3, 5, ids).is_none()
     assert views.resolve(3, 8, ids) is .Some(next) && next.pid == 1
+}
+
+test "complete connection group lists share one bounded allocation budget" {
+    let views = PeerViews {}
+    let peer = PeerView { reader: 2, host: 19, guest: SocketCredentials { pid: 3, uid: 0, gid: 7 } }
+    for key in [1u64, 2, 3] { views.remember(key, peer) }
+    for n in [1u64, 33, 262148] { views.remember_groups(1, std.bytes.Bytes.zeroed(n)) }
+    views.remember_groups(4, std.bytes.Bytes.zeroed(100))
+    assert views.groups.is_empty() && views.group_bytes == 0
+    for key in [1u64, 2, 3] { views.remember_groups(key, std.bytes.Bytes.zeroed(262144)) }
+    assert views.group_bytes == PEER_GROUP_BYTES && views.groups.len() == 2 && !views.groups.contains(3)
+    views.remember(1, peer)
+    views.remember_groups(3, std.bytes.Bytes.zeroed(4096))
+    views.remember_groups(3, std.bytes.Bytes.zeroed(8192))
+    assert views.group_bytes == 262144 + 4096 && views.groups.len() == 2
+    for key in 4..(PEER_VIEW_LIMIT + 4) { views.remember(key, peer) }
+    assert views.group_bytes == 0 && views.groups.is_empty()
 }

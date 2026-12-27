@@ -40,7 +40,10 @@ struct Kernel {
     stack_queries: u64 = 0
     pause_waits: u64 = 0
     clock_waits: u64 = 0
+    empty_waits: u64 = 0
     clock_markers: bool = false
+    edge_timeouts: bool = false
+    edge_timespec: bool = false
     child_wait_receipts: u64 = 0
     task_fast_stops: u64 = 0
     credential_queries: u64 = 0
@@ -453,15 +456,18 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         }
         return
     }
-    if !stream_alias { observe_call(mut k, r, !tasks.is_empty() && fd != tasks[0].notify) }
+    if !stream_alias {
+        let seen = if r.nr == 281 && k.edge_timespec { observed_edge(tracer, r, buf[3]) } else { r }
+        observe_call(mut k, seen, !tasks.is_empty() && fd != tasks[0].notify)
+    }
     if !k.system_guest && sleep_marker_call(r.nr.to_u64()) {
-        if buf[9] == PAUSE_LISTENER.to_u64() && record_listener_wait(mut tracer, r, buf[3]) {
+        if buf[9] == PAUSE_LISTENER.to_u64() && record_listener_wait(mut tracer, r, buf[3], buf[9]) {
             if r.nr == 230 { k.clock_waits = k.clock_waits + 1 }
             else { k.pause_waits = k.pause_waits + 1 }
         } else { r.direct() }
         return
     }
-    if !k.system_guest && application_task_request(mut tracer.identities, mut k.task_completions, r) { return }
+    if !k.system_guest && application_task_request(mut tracer.identities, mut k.task_completions, mut k.vfs.tables, r) { return }
     if r.nr == 3 {
         // A close in the FUSE dispatch range arrives as a notification
         // even for ordinary files. Drop any pin before resuming close.
@@ -838,21 +844,41 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
         },
         43 | 50 | 288 => r.direct(),
         7 | 23 | 232 | 270 | 271 | 281 | 441 => {
-            if !unchanged_wait_mask(k.routes.udp, r, buf[9], k.posix) { r.direct(); return }
             let solo = tracer.only_init && tasks.len() == 1 && tasks[0].pid == r.tid.to_i32() &&
                 k.routes.waiting.is_empty()
-            let marked = !k.system_guest && file_wait_call(r.nr.to_u64()) && buf[9] == PAUSE_LISTENER.to_u64() &&
-                record_listener_wait(mut tracer, r, buf[3])
+            let marked = !k.system_guest && file_wait_selector(r, buf[9]) &&
+                record_listener_wait(mut tracer, r, buf[3], buf[9])
             let native = false
             defer { if marked { tracer.file_timeout(k.routes.udp, r, native) } }
+            if empty_file_set(r) {
+                if marked && tracer.park_empty(r, buf[9]) { k.empty_waits = k.empty_waits + 1 }
+                else { native = r.continued() }
+                return
+            }
+            // A temporary mask needs the calling thread. Keep the
+            // verified ticket until its return stop so checkpoint
+            // can recover the original nfds and saved signal mask.
+            if !unchanged_wait_mask(k.routes.udp, r, buf[9], k.posix) {
+                native = r.continued()
+                return
+            }
             let poll = r.nr == 7 || r.nr == 271
             let epoll = epoll_wait_call(r.nr.to_u64())
-            // Keep the original sigsetsize in the queued request. A
-            // checkpoint compares all six arguments after undoing the
-            // listener selector, even when the mask pointer was null.
-            if marked && epoll {
+            // A checkpoint compares all six original arguments, even
+            // the upper bits of nfds and the size of an absent mask.
+            if marked && (epoll || r.nr == 270) {
                 let .Some(call) = tracer.calls.get_view(r.tid.to_i32()) else { r.respond(0, 4); return }
-                r.flags6 = std.bytes.load_u32_le(call.original, 64)
+                if r.nr == 270 { r.a = std.bytes.load_u64_le(call.original, 112) }
+                else {
+                    r.flags6 = std.bytes.load_u32_le(call.original, 64)
+                    if call.timed_edge is .Some(edge) {
+                        try { edge.resume(mut k, r, tasks)? } catch {
+                            std.os.Errno { code } => r.respond(0, code.to_u32()),
+                            Error { .. } => r.respond(0, 4),
+                        }
+                        return
+                    }
+                }
             }
             if ((marked && !epoll) || r.nr == 23 || r.nr == 270) && k.routes.udp.tcp.sockets.is_empty() && k.routes.udp.endpoints.is_empty() {
                 let private = marked && (solo || k.vfs.tables.sole_stopped_task(r.tid.to_i32()))
@@ -1033,7 +1059,7 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
             }
         },
         438 => {
-            try { pidfd_duplicate(k.fuse, k.routes.udp, r)? } catch {
+            try { pidfd_duplicate(k.fuse, k.routes.udp, mut k.vfs.tables, r)? } catch {
                 std.os.Errno { code } => r.respond(0, code.to_u32()),
             }
         },

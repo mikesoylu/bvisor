@@ -174,15 +174,19 @@ static void test_peer_credentials(void) {
     socklen_t size = sizeof(peer);
     CHECK(getsockopt(alias, SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0);
     CHECK(size == sizeof(peer) && peer.pid == getpid() && peer.uid == 123 && peer.gid == 456);
-    if (n > 0) {
-        size = n * sizeof(gid_t) - 1;
-        groups[0] = 777;
-        CHECK(getsockopt(alias, SOL_SOCKET, SO_PEERGROUPS, groups, &size) == -1 && errno == ERANGE);
-        CHECK(size == n * sizeof(gid_t) && groups[0] == 777);
+    for (int round = 0; round < 3; round++) {
+        if (n > 0) {
+            size = n * sizeof(gid_t) - 1;
+            groups[0] = 777;
+            CHECK(getsockopt(alias, SOL_SOCKET, SO_PEERGROUPS, groups, &size) == -1 && errno == ERANGE);
+            CHECK(size == n * sizeof(gid_t) && groups[0] == 777);
+        }
+        memset(groups, 0xff, sizeof(groups));
+        size = sizeof(groups);
+        CHECK(getsockopt(alias, SOL_SOCKET, SO_PEERGROUPS, groups, &size) == 0);
+        CHECK(size == n * sizeof(gid_t) && memcmp(groups, expected, size) == 0);
+        CHECK(n == 65536 || groups[n] == (gid_t)-1);
     }
-    size = sizeof(groups);
-    CHECK(getsockopt(alias, SOL_SOCKET, SO_PEERGROUPS, groups, &size) == 0);
-    CHECK(size == n * sizeof(gid_t) && memcmp(groups, expected, size) == 0);
     CHECK(close(alias) == 0 && close(fds[1]) == 0);
     if (root) change(0, 0, 0);
 }

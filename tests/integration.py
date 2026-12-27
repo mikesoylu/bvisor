@@ -7164,7 +7164,7 @@ with socket.socket(type=socket.SOCK_DGRAM) as s:
         waits = {
             7: "p, 1, -1",
             23: "fd+1, ct.byref(bits), None, None, timeout",
-            270: "fd+1, ct.byref(bits), None, None, timeout, arg",
+            270: "ct.c_ulong(0xe123456700000000 | (fd+1)), ct.byref(bits), None, None, timeout, arg",
             271: "p, 1, timeout, ct.byref(mask), 8",
             232: "ep.fileno(), out, 1, -1",
             281: "ep.fileno(), out, 1, -1, ct.byref(mask), ct.c_long(8)",
@@ -9315,8 +9315,37 @@ leader()
                 finally:
                     self.call("delete", "-f", "source")
 
+    def test_checkpoint_empty_waits(self):
+        for nr in (23, 270, 271):
+            with self.subTest(nr=nr):
+                (self.bundle / "config.json").unlink(missing_ok=True)
+                self.checkpoint_guest(f"""
+import ctypes as c, errno
+lib = c.CDLL(None, use_errno=True)
+seen = []
+signal.signal(signal.SIGUSR1, lambda sig, frame: seen.append(sig))
+signal.siginterrupt(signal.SIGUSR1, False)
+timeout = (c.c_long * 2)(60, 0)
+os.write(1, b'ready\\n')
+if {nr} == 271:
+    rc = lib.syscall(271, None, 0, timeout, None, 8, 0)
+else:
+    rc = lib.syscall({nr}, 0, None, None, None, timeout, None)
+assert rc == -1 and c.get_errno() == errno.EINTR and seen == [signal.SIGUSR1]
+assert 0 < timeout[0] < 60 and 0 <= timeout[1] < (10**6 if {nr} == 23 else 10**9)
+""")
+                self.await_syscall("source", str(nr))
+                image = self.dir / f"empty-{nr}"
+                self.call("checkpoint", "--leave-running", "--image-path", image, "source")
+                self.call("restore", "-d", "-b", self.bundle, "--image-path", image, "restored", background=True)
+                for name in ("source", "restored"):
+                    self.await_syscall(name, str(nr))
+                    self.call("kill", name, "USR1")
+                    self.assertEqual(json.loads(self.call("wait", name))["exitStatus"], 0)
+                    self.call("delete", "-f", name)
+
     def test_checkpoint_file_deadlines(self):
-        for nr in (23, 271):
+        for nr in (23, 270, 271):
             with self.subTest(nr=nr):
                 (self.bundle / "config.json").unlink(missing_ok=True)
                 self.checkpoint_guest(f"""
@@ -9332,13 +9361,14 @@ row = c.c_ulong(fd | 1 << 32 | 0xaaaa << 48)
 limit = (c.c_long * 2)(60, 0)
 guard = c.c_ulong(0x1234000011112222)
 os.write(1, b'ready\\n')
-if {nr} == 23:
-    n = lib.syscall(23, fd + 1, c.byref(bits), None, None, limit, guard)
+if {nr} in (23, 270):
+    count = c.c_ulong((0x12345678 << 32) | (fd + 1))
+    n = lib.syscall({nr}, count, c.byref(bits), None, None, limit, guard if {nr} == 23 else None)
 else:
     n = lib.syscall(271, c.byref(row), 1, limit, None, 8, guard)
 assert n == -1 and c.get_errno() == errno.EINTR and seen == [signal.SIGUSR1]
 assert 0 < limit[0] < 60 and 0 <= limit[1] < (10**6 if {nr} == 23 else 10**9)
-if {nr} == 23: assert bits.value == 1 << fd
+if {nr} in (23, 270): assert bits.value == 1 << fd
 else: assert row.value == fd | 1 << 32
 """)
                 for index in range(2):
@@ -12943,6 +12973,24 @@ os.write(1, b'original mapping intact\n')
             matches = next(int(row.split()[-1]) for row in path.read_text().splitlines()
                            if row.startswith("bvisor_shm_detach_matches_total"))
             self.assertEqual(matches, 3)
+
+    def test_shm_changes(self):
+        program = Path(__file__).with_name("shm_changes.py").read_text()
+        args = ["filtered"] + (["signals"] if TRACED else [])
+        config = self.configure("python3", "-ISB", "-c", program, *args)
+        config["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=["shmctl"], action="SCMP_ACT_ERRNO", errnoRet=16,
+                 args=[dict(index=1, op="SCMP_CMP_EQ", value=0x100000000 | op)])
+            for op in (0, 1)])
+        for uid, gid in ((0, 0), (123, 456)):
+            config["process"]["user"] = {"uid": uid, "gid": gid}
+            self.save(config)
+            path = self.dir / f"control-{uid}"
+            result = self.call("--final-metrics-log", path, "run", "-b", self.bundle, f"control-{uid}")
+            count = next(int(row.split()[-1]) for row in path.read_text().splitlines()
+                         if row.startswith("bvisor_shm_control_stops_total"))
+            self.assertEqual(int(result), 123 if TRACED else 3)
+            self.assertEqual(count, int(result) if TRACED else 0)
 
     def test_shm_queries(self):
         program = Path(__file__).with_name("shm_queries.py").read_text()
@@ -24056,7 +24104,9 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 if mode == "filtered":
                     spec["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
                         dict(names=["poll", "ppoll", "select"], action="SCMP_ACT_ERRNO", errnoRet=13,
-                             args=[dict(index=5, op="SCMP_CMP_EQ", value=0x52425053)])])
+                             args=[dict(index=5, op="SCMP_CMP_EQ", value=0x52425053)]),
+                        dict(names=["pselect6"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                             args=[dict(index=0, op="SCMP_CMP_EQ", value=0)])])
                 self.save(spec)
                 flags = ["--fuse=compat"] if mode == "compat" else []
                 if mode == "audit":
@@ -24065,9 +24115,29 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 self.assertEqual(out, "Ready file waits passed\n")
                 count = self.file_metrics(path)["ready_stops_total"]
                 if TRACED and mode in ("ordinary", "low", "compat"):
-                    self.assertGreaterEqual(count, 28 + 24)
+                    self.assertGreaterEqual(count, 28 + 24 + 24)
                 else:
                     self.assertEqual(count, 0)
+
+    def test_empty_waits(self):
+        script = Path(__file__).with_name("empty_waits.py").read_text()
+        for filtered in (False, True):
+            with self.subTest(filtered=filtered):
+                path = self.dir / f"empty-waits-{filtered}"
+                (self.bundle / "config.json").unlink(missing_ok=True)
+                config = self.configure("python3", "-ISB", "-c", script)
+                if filtered:
+                    config["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+                        dict(names=["ppoll", "select"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                             args=[dict(index=5, op="SCMP_CMP_EQ", value=0x52425053)]),
+                        dict(names=["pselect6"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                             args=[dict(index=0, op="SCMP_CMP_EQ", value=0)])])
+                    self.save(config)
+                output = self.call("--final-metrics-log", path, "run", "-b", self.bundle, f"empty-{filtered}")
+                self.assertEqual(output, "empty waits passed\n")
+                count = next(int(row.split()[-1]) for row in path.read_text().splitlines()
+                             if row.startswith("bvisor_empty_waits_total"))
+                self.assertEqual(count, 28 if TRACED and not filtered else 0)
 
     def test_file_deadlines(self):
         program = Path(__file__).with_name("file_deadlines.py").read_text()
@@ -24079,13 +24149,15 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 if filtered:
                     spec["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
                         dict(names=["ppoll", "select"], action="SCMP_ACT_ERRNO", errnoRet=13,
-                             args=[dict(index=5, op="SCMP_CMP_EQ", value=0x52425053)])])
+                             args=[dict(index=5, op="SCMP_CMP_EQ", value=0x52425053)]),
+                        dict(names=["pselect6"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                             args=[dict(index=0, op="SCMP_CMP_EQ", value=0)])])
                 self.save(spec)
                 out = self.call("--final-metrics-log", path, "run", "-b", self.bundle, f"timed-{filtered}")
                 self.assertEqual(out, "Timed file waits passed\n")
                 count = self.file_metrics(path)["file_waits_total"]
                 if TRACED and not filtered:
-                    self.assertGreaterEqual(count, 12)
+                    self.assertGreaterEqual(count, 22)
                 else:
                     self.assertEqual(count, 0)
 
@@ -24104,6 +24176,21 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                         self.assertGreaterEqual(count, 8 + 3 * 11)
                     else:
                         self.assertGreaterEqual(count, 22)
+
+    def test_epoll_controls(self):
+        source = Path(__file__).with_name("epoll_controls.py").read_text()
+        for name, flags in (("ordinary", []), ("compat", ["--fuse=compat"])):
+            with self.subTest(mode=name):
+                path = self.dir / f"controls-{name}"
+                result = self.call(*flags, "--final-metrics-log", path, "do", "python3", "-ISB", "-", stdin=source)
+                self.assertEqual(result, "epoll controls passed\n")
+                stats = self.file_metrics(path)
+                if TRACED:
+                    self.assertGreaterEqual(stats["watch_updates_total"], 60)
+                    self.assertGreaterEqual(stats["owned_epolls_total"], 36)
+                    self.assertGreaterEqual(stats["ready_stops_total"], 24)
+                else:
+                    self.assertEqual(stats["watch_updates_total"], 0)
 
     def test_epoll_tables(self):
         source = Path(__file__).with_name("epoll_tables.py").read_text()
@@ -24267,6 +24354,50 @@ os.write(1, b"resumed " + os.read(0, 1) + b"\\n")
             self.assertGreaterEqual(hits, 48)
         else:
             self.assertEqual(hits, 0)
+
+    @unittest.skipUnless(TRACED, "timed edge delivery needs the original return stop")
+    def test_timed_epoll_edges(self):
+        source = Path(__file__).with_name("timed_edges.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                path = self.dir / f"timed-edges-{i}"
+                self.assertEqual(self.call(*flags, "--final-metrics-log", path,
+                                           "do", "python3", "-ISB", "-", stdin=source),
+                                 "timed edges passed\n")
+                count = next(int(row.split()[-1]) for row in path.read_text().splitlines()
+                             if row.startswith("bvisor_tcp_timed_edges_total"))
+                self.assertGreaterEqual(count, 36)
+
+    def test_timed_edge_policy(self):
+        config = self.configure("python3", "-ISB", "-c", """
+import ctypes as c, errno, select, socket
+lib = c.CDLL(None, use_errno=True)
+with socket.socket() as listener, socket.socket() as client, select.epoll() as ep:
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    client.connect(listener.getsockname())
+    with listener.accept()[0] as peer:
+        peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVLOWAT, 4)
+        ep.register(peer, select.EPOLLIN | select.EPOLLONESHOT)
+        output = (c.c_ubyte * 12)()
+        for nr in (232, 281):
+            assert lib.syscall(nr, ep.fileno(), output, 1, 0, None, 8) == -1
+            assert c.get_errno() == errno.EACCES
+            assert lib.syscall(nr, ep.fileno(), output, 1, 10, None, 8) == 0
+        # An OCI rule on the probe prevents translating epoll_pwait2.
+        duration = (c.c_long * 2)(0, 1000000)
+        assert lib.syscall(441, ep.fileno(), output, 1, duration, None, 8) == 0
+        assert lib.syscall(441, ep.fileno(), output, 1, c.c_void_p(1), None, 8) == -1
+        assert c.get_errno() == errno.EFAULT
+        duration[1] = 1000000000
+        assert lib.syscall(441, ep.fileno(), output, 1, duration, None, 8) == -1
+        assert c.get_errno() == errno.EINVAL
+""")
+        config["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=["epoll_wait", "epoll_pwait"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                 args=[dict(index=3, op="SCMP_CMP_EQ", value=0)])])
+        self.save(config)
+        self.call("run", "-b", self.bundle, "edge-policy")
 
     def test_blocking_epoll_edges(self):
         source = Path(__file__).with_name("epoll_rotation.py").read_text()
@@ -25157,6 +25288,20 @@ with tempfile.TemporaryDirectory(dir="/tmp") as base:
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, "pipe sizes passed\n")
                 self.assertEqual(fcntl.fcntl(w, fcntl.F_GETPIPE_SZ), original)
+
+    def test_pidfd_flags(self):
+        program = Path(__file__).with_name("pidfd_flags.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"pidfd-flags{i}"
+                out = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "pidfd flags passed\n")
+                totals = self.file_metrics(report)
+                if self.transfer_stops(flags):
+                    self.assertGreaterEqual(totals["anonymous_flags_total"], 15 * 16)
+                    self.assertGreaterEqual(totals["retained_total"], 3)
+                else:
+                    self.assertEqual(totals["anonymous_flags_total"], 0)
 
     def test_anonymous_flags(self):
         program = Path(__file__).with_name("anonymous_flags.py").read_text()
@@ -28230,7 +28375,7 @@ for version in (0x20071026, 0x20080522):
                 self.assertEqual(totals["bvisor_peer_group_stops_total"], 12 if TRACED else 0)
                 # Only streams and sequenced packets are fixed. One
                 # size probe per fixed socket also hits when nonempty.
-                hits = 2 * (3 + int(count != 0)) if count <= 8 else 0
+                hits = 2 * (3 + int(count != 0))
                 self.assertEqual(totals["bvisor_peer_group_hits_total"], hits)
 
     def test_peer_groups(self):

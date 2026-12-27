@@ -1,4 +1,4 @@
-"""Linux select and ppoll expose the time left even when a handler interrupts them."""
+"""Linux select, pselect6 and ppoll expose the time left even when a handler interrupts them."""
 import ctypes as c
 import errno
 import mmap
@@ -17,7 +17,7 @@ limit = (c.c_long * 2).from_buffer(storage)
 address = c.c_void_p(c.addressof(limit))
 
 
-def wait(nr, action, readonly=False):
+def wait(nr, action, readonly=False, pair=None):
     scale = 1_000_000 if nr == 23 else 1_000_000_000
     initial = scale // 25 if action == "expire" else 2 * scale
     limit[:] = divmod(initial, scale)
@@ -33,8 +33,9 @@ def wait(nr, action, readonly=False):
     before = time.monotonic_ns()
     if interrupted:
         signal.setitimer(signal.ITIMER_REAL, .055)
-    if nr == 23:
-        rc = lib.syscall(23, max(timer, idle) + 1, c.byref(selected), None, None, address, guard)
+    if nr in (23, 270):
+        count = c.c_ulong((0xabcdef01 << 32) | (max(timer, idle) + 1))
+        rc = lib.syscall(nr, count, c.byref(selected), None, None, address, guard if nr == 23 else pair)
     else:
         rc = lib.syscall(271, rows, 2, address, None, 8, guard)
     error = c.get_errno()
@@ -44,7 +45,7 @@ def wait(nr, action, readonly=False):
     assert seen == ([signal.SIGALRM] if interrupted else [])
     if interrupted:
         assert error == errno.EINTR, error
-    if nr == 23:
+    if nr in (23, 270):
         assert selected.value == (mask if interrupted else int(ready) << timer), selected
     else:
         assert list(rows) == [timer | 1 << 32 | int(ready) << 48, idle | 1 << 32], list(rows)
@@ -61,7 +62,15 @@ def wait(nr, action, readonly=False):
         assert int.from_bytes(os.read(timer, 8), "little") == 1
 
 
-for nr in (23, 271):
+empty = (c.c_ulong * 2)(0, 8)
+for restart in (True, False):
+    signal.siginterrupt(signal.SIGALRM, not restart)
+    wait(270, "interrupt", pair=empty)
+wait(270, "expire", pair=empty)
+wait(270, "ready", pair=empty)
+assert list(empty) == [0, 8]
+
+for nr in (23, 270, 271):
     for restart in (True, False):
         signal.siginterrupt(signal.SIGALRM, not restart)
         wait(nr, "interrupt")

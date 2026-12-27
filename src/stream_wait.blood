@@ -508,7 +508,8 @@ priv fn StreamWait.finish(w: StreamWait, count: u64, now: u64, access: InlineAcc
     if w.registrations.is_empty() { w.deliver(count, now, access) }
     else if w.deferred != 0 && w.ready_edge() {
         // Always consume an edge in the original epoll instance, in
-        // the guest thread. No finite timeout can reach this handoff.
+        // the guest thread. The native wait is either untimed or a
+        // checked zero-time probe for a deadline owned by Blood.
         w.request.direct()
     } else { w.deliver_epoll(count, mut order, access) }
 }
@@ -608,20 +609,65 @@ fn threshold_wait(mut d: UdpDomain, r: Request, closer: i32, solo: bool,
     if w.deferred != 0 && w.ready_edge() { return false }
     let now = std.sys.Clock.now()
     if count != 0 || now >= end { w.finish(count, now, access, mut d.tcp.order); return true }
-    if w.deferred != 0 && !w.can_defer_edge(d) { return false }
+    if w.deferred != 0 && (w.deadline != STREAM_UNTIMED || !w.single_edge(d)) { return false }
     arm_reader(mut d, move w, files, queues, tables, access)?
 }
 
 // Handoff after a sleep can never restart a finite deadline or
 // reread a timeout pointer or replacement signal mask. One connected
 // TCP read watch cannot consume a different ready event in this set.
-priv fn StreamWait.can_defer_edge(w: StreamWait, d: UdpDomain) -> bool {
-    if w.deadline != STREAM_UNTIMED || w.deferred != 1 || w.interests.len() != 1 { return false }
+priv fn StreamWait.single_edge(w: StreamWait, d: UdpDomain) -> bool {
+    if w.deferred != 1 || w.interests.len() != 1 { return false }
     if w.request.nr != 232 && w.request.e != 0 { return false }
     let item = w.interests[0]
     if item.wake != 0 || item.cookie == 0 || (item.events & 65) == 0 || (item.events & 0xffffdfa6) != 0 { return false }
     let i = d.tcp.by_cookie.lookup(item.cookie) ?? { return false }
     d.tcp.sockets[i].ip.connected && d.tcp.sockets[i].peer_cookie != 0
+}
+
+// Only a single read edge on a connected, local TCP stream can use
+// this path. Any other registration retains the original timeout.
+fn timed_edge(k: Kernel, tid: i32, info: [u64]) -> Option<TimedEdge> needs { Linux, std.sys.Clock } {
+    if !k.routes.udp.tcp.thresholds || k.docker || k.system_guest || !k.restricted.is_empty() ||
+        !k.routes.udp.isolated() { return .None }
+    if info[3] == 441 {
+        if !k.edge_timespec || info[7] == 0 || info[8] != 0 { return .None }
+    } else if !k.edge_timeouts || !finite_edge_call(info[3], info[7], info[8]) { return .None }
+    let pin = Linux.pidfd(434, tid.to_i64(), 128) ?? { return .None }
+    defer close(pin.to_i32())
+    let token = (tid.to_u64() << 32) | (pin + 1).to_u64()
+    let r = Request { fd: -2, id: token, tid: tid.to_u32(), nr: info[3].to_u32(), a: info[4], b: info[5],
+        c: info[6], d: info[7], e: info[8], flags6: (info[9] & 0xffffffff).to_u32() }
+    let now = std.sys.Clock.now()
+    let end = stream_deadline(r, now) ?? { return .None }
+    if end <= now { return .None }
+    let w = StreamWait { request: r, closer: k.completions, deadline: end }
+    if !(w.epoll_set(true) ?? false) || w.interests.len() != 1 || w.deferred != 1 { return .None }
+    let access = InlineAccess { pidfd: pin.to_i32() }
+    let (active, count) = w.sample(k.routes.udp, k.filesystems, k.posix, k.vfs.tables, access) ?? { return .None }
+    if !active || count != 0 || !w.single_edge(k.routes.udp) || !r.valid() { return .None }
+    let item = w.interests[0]
+    .Some(TimedEdge { deadline: end, cookie: item.cookie, target: item.number, data: item.data, events: item.events })
+}
+
+// The notification belongs to the zero-time probe, so a transfer to
+// Linux can consume or disarm a ready edge but cannot start a new
+// timeout. Verify the same interest and the same transport cookie.
+fn TimedEdge.resume(edge: TimedEdge, mut k: Kernel, r: Request, tasks: Vec<Task>)
+    needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    let w = StreamWait { request: r, closer: k.completions, deadline: edge.deadline }
+    if r.d != 0 || !w.epoll_set(true)? || w.interests.len() != 1 || w.deferred != 1 {
+        fail std.os.Errno { code: 4 }
+    }
+    let access = output_access(tasks, r)
+    let (_, count) = w.sample(k.routes.udp, k.filesystems, k.posix, k.vfs.tables, access)?
+    let item = w.interests[0]
+    if item.cookie != edge.cookie || item.number != edge.target || item.data != edge.data ||
+        item.events != edge.events || item.wake != 0 { fail std.os.Errno { code: 4 } }
+    k.routes.udp.tcp.timed_edges = k.routes.udp.tcp.timed_edges + 1
+    let now = std.sys.Clock.now()
+    if count != 0 || now >= edge.deadline { w.finish(count, now, access, mut k.routes.udp.tcp.order); return }
+    let _ = arm_reader(mut k.routes.udp, move w, k.filesystems, k.posix, k.vfs.tables, access)?
 }
 
 priv fn StreamWait.ready_edge(w: StreamWait) -> bool {
