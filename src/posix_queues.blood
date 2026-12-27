@@ -1,7 +1,7 @@
 namespace bvisor
 
-// The namespace supplies the queue object and readiness. Blood owns
-// the syscall arguments, descriptor reference, payload, wait and copyout.
+// The namespace supplies the queue object. Blood owns private wait
+// readiness, syscall arguments, descriptor references and copyout.
 // A guest address is never passed to the backing queue operation.
 const MQ_DATA_MAX: u64 = 16777216
 const MQ_WAITERS: u64 = 1024
@@ -284,14 +284,41 @@ fn posix_queue_call(mut q: PosixQueues, r: Request, mut tracer: CloneTracer, fix
     parked = true
 }
 
+// A parked operation owns a separate pin. While all sends and receives
+// run through this event loop, the next change has to wake the listener
+// first. A handoff can satisfy the peer directly. Otherwise a ready count
+// forces the next pass to service the queue without sleeping.
+priv fn queue_wake(store: QueueStore, op: PosixQueueOp) -> Option<bool> {
+    if !store.eligible(op.device, op.inode) { return .None }
+    let .Some(shape) = store.pinned.lookup(op.inode) else { return .None }
+    if op.size != shape.size { return .None }
+    .Some(if op.request.nr == 242 { shape.current < shape.maximum } else { shape.current != 0 })
+}
+
+// Compute gauges only at scrape time. The same readiness check decides
+// which pending operations enter the supervisor's poll set.
+fn PosixQueues.native_waiters(q: PosixQueues) -> u64 {
+    let count = 0u64
+    for op in q.waiting {
+        if queue_wake(q.contents, op).is_none() { count = count + 1 }
+    }
+    count
+}
+
 fn watch_posix_queues(q: PosixQueues, mut fds: Vec<u64>, timeout: i32) -> i32 needs { Linux } {
     if q.waiting.is_empty() { return timeout }
     let deadline = MQ_FOREVER
+    let immediate = false
     for op in q.waiting {
-        let events = if op.request.nr == 242 { 4u64 } else { 1u64 }
-        fds.push(op.fd.to_u64() | (events << 32))
+        if queue_wake(q.contents, op) is .Some(wake) {
+            if wake { immediate = true }
+        } else {
+            let events = if op.request.nr == 242 { 4u64 } else { 1u64 }
+            fds.push(op.fd.to_u64() | (events << 32))
+        }
         deadline = std.num.min(deadline, op.deadline)
     }
+    if immediate { return 0 }
     // Reap interrupted requests even if the object never becomes ready.
     let limit = if timeout < 0 { 250i32 } else { std.num.min(250, timeout) }
     if deadline == MQ_FOREVER { return limit }
@@ -310,7 +337,17 @@ priv fn mq_finish(mut q: PosixQueues, i: u64, reply: QueueReply) needs { Linux }
     close(op.fd)
 }
 
-fn service_posix_queues(mut q: PosixQueues, fds: Vec<u64>, base: u64, tasks: Vec<Task>) needs { Linux, std.sys.Clock } {
+// The compact poll slice contains only native waits in queue order.
+// Each pin has a unique supervisor fd and stays open through this pass.
+// Never consume a neighbor's result if a trace event invalidated the
+// local depth. The next pass will include the newly exposed queue.
+priv fn queue_poll_event(fds: Vec<u64>, slot: u64, end: u64, fd: i32) -> Option<bool> {
+    if slot >= end || (fds[slot] & 0xffffffff) != fd.to_u64() { return .None }
+    .Some(ready(fds[slot]))
+}
+
+fn service_posix_queues(mut q: PosixQueues, fds: Vec<u64>, base: u64, end: u64, tasks: Vec<Task>)
+    needs { Linux, std.sys.Clock } {
     if q.waiting.is_empty() { return }
     let tick = std.sys.Clock.now()
     let sweep = tick == 0 || tick >= q.next_reap
@@ -320,8 +357,9 @@ fn service_posix_queues(mut q: PosixQueues, fds: Vec<u64>, base: u64, tasks: Vec
     let now = 0u64
     while i < q.waiting.len() {
         let op = q.waiting[i]
-        let wake = ready(fds[slot])
-        slot = slot + 1
+        let native = queue_poll_event(fds, slot, end, op.fd)
+        if native.is_some() { slot = slot + 1 }
+        let wake = if native is .Some(event) { event } else { queue_wake(q.contents, op) ?? false }
         if !wake && sweep && op.request.ipc_interrupted() { mq_forget(mut q, i); continue }
         if op.deadline != MQ_FOREVER && now == 0 { now = ring_clock_now(0) ?? MQ_FOREVER }
         if wake {
@@ -330,6 +368,9 @@ fn service_posix_queues(mut q: PosixQueues, fds: Vec<u64>, base: u64, tasks: Vec
                 mq_finish(mut q, i, reply)
                 continue
             }
+            // If the backing operation still blocks, discard any stale
+            // local count before rearming. Never spin on a disagreement.
+            if native.is_none() { q.contents.expose(op.inode) }
         } else if op.deadline != MQ_FOREVER && op.deadline <= now {
             op.request.respond(0, 110)
             mq_forget(mut q, i)
@@ -349,6 +390,46 @@ fn forget_posix_queues(mut q: PosixQueues, fd: i32) needs { Linux } {
     while i > 0 {
         i = i - 1
         if fd < 0 || q.waiting[i].request.fd == fd { mq_forget(mut q, i) }
+    }
+}
+
+test "private waits stay off the poll list across refills and exports rejoin in order" {
+    provide { Linux } {
+        let q = PosixQueues { contents: QueueStore { device: 11 } }
+        for i in 1..5 {
+            let sending = i % 2 == 0
+            let nr = if sending { 242u32 } else { 243u32 }
+            let r = Request { id: i, fd: 3, tid: 1, nr, a: 7, b: 0, c: 128 }
+            let op = PosixQueueOp { request: r, fd: i.to_i32() + 10, device: 11, inode: i,
+                deadline: MQ_FOREVER, size: 128, queued: true }
+            q.contents.retain_depth(11, i, QueueDepth { maximum: 1, size: 128, current: 1 - i % 2 })
+            q.waiting.push(op)
+        }
+        let fds = Vec.new<u64>()
+        assert watch_posix_queues(q, mut fds, 99) == 99 && fds.is_empty()
+        assert q.native_waiters() == 0
+        q.contents.posted(1, 0)
+        q.contents.consumed(2)
+        assert watch_posix_queues(q, mut fds, 99) == 0 && fds.is_empty()
+        assert queue_wake(q.contents, q.waiting[0]) == .Some(true)
+        assert queue_wake(q.contents, q.waiting[1]) == .Some(true)
+        q.contents.consumed(1)
+        q.contents.posted(2, 0)
+        q.contents.expose(2)
+        q.contents.expose(3)
+        fds.push(15)
+        assert watch_posix_queues(q, mut fds, -1) == 250 && fds.len() == 3
+        assert q.native_waiters() == 2
+        assert fds[1] == (12 | (4u64 << 32)) && fds[2] == (13 | (1u64 << 32))
+        fds[2] = fds[2] | (1u64 << 48)
+        fds.push(14 | (1u64 << 48))
+        q.contents.expose(1)
+        assert queue_poll_event(fds, 1, 3, 11).is_none()
+        assert queue_poll_event(fds, 1, 3, 12) == .Some(false)
+        assert queue_poll_event(fds, 2, 3, 13) == .Some(true)
+        assert queue_poll_event(fds, 3, 3, 14).is_none()
+        q.contents.release_depth(11, 4)
+        assert queue_wake(q.contents, q.waiting[3]).is_none()
     }
 }
 

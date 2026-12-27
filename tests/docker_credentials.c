@@ -19,6 +19,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/sem.h>
+#include <sys/select.h>
 #include <sys/shm.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
@@ -477,6 +478,23 @@ static void test_watch_instances(void) {
     CHECK(setfsuid(0) == 123);
 }
 
+static void queue_ready(mqd_t queue, int readable, int writable) {
+    CHECK(queue >= 0 && queue < FD_SETSIZE);
+    for (int mode = 0; mode < 2; ++mode) {
+        struct timespec ts = {0};
+        struct timeval tv = {0};
+        fd_set rd, wr;
+        FD_ZERO(&rd);
+        FD_ZERO(&wr);
+        FD_SET(queue, &rd);
+        FD_SET(queue, &wr);
+        int count = mode ? pselect(queue + 1, &rd, &wr, NULL, &ts, NULL)
+                         : select(queue + 1, &rd, &wr, NULL, &tv);
+        CHECK(count == readable + writable);
+        CHECK(!!FD_ISSET(queue, &rd) == readable && !!FD_ISSET(queue, &wr) == writable);
+    }
+}
+
 static void test_queue_metadata(void) {
     const char *name = "/credential-status";
     const char *path = "/dev/mqueue/credential-status";
@@ -514,16 +532,19 @@ static void test_queue_metadata(void) {
     change(123, 456, 0);
     struct mq_attr state;
     CHECK(mq_getattr(queue, &state) == 0 && state.mq_curmsgs == 2);
+    queue_ready(queue, 1, 0);
     CHECK(state.mq_msgsize == 16 && state.mq_maxmsg == 2 && state.mq_flags == 0);
     expected[6] = '9';
     CHECK(pread(fd, buf, sizeof(buf), 0) == n && !memcmp(buf, expected, (size_t)n));
     unsigned rank = 0;
     CHECK(mq_receive(queue, buf, 16, &rank) == 6 && rank == 8 && !memcmp(buf, "urgent", 6));
     CHECK(mq_getattr(queue, &state) == 0 && state.mq_curmsgs == 1);
+    queue_ready(queue, 1, 1);
     expected[6] = '3';
     CHECK(pread(fd, buf, sizeof(buf), 0) == n && !memcmp(buf, expected, (size_t)n));
     CHECK(mq_receive(queue, buf, 16, &rank) == 3 && rank == 1 && !memcmp(buf, "old", 3));
     CHECK(mq_getattr(queue, &state) == 0 && state.mq_curmsgs == 0);
+    queue_ready(queue, 0, 1);
     CHECK(close(fd) == 0 && mq_close(queue) == 0);
     mode_t previous = umask(0027);
     queue_mode(0640);
@@ -1826,14 +1847,23 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 2048; ++i) groups[i] = 65535 - i;
         CHECK(setgroups(2048, groups) == 0);
         change(124, 457, 1);
+        struct mq_attr shape = { .mq_maxmsg = 1, .mq_msgsize = 16 };
+        mqd_t actor = mq_open("/actor-wait", O_CREAT | O_EXCL | O_RDWR, 0600, &shape);
+        CHECK(actor >= 0 && mq_unlink("/actor-wait") == 0);
         int fd = open("/tmp/actor-groups", O_CREAT | O_EXCL | O_RDWR, 0600);
         CHECK(fd >= 0);
         for (int i = 0; i < 3; ++i) {
             int repeated = open("/tmp/actor-groups", O_RDWR);
             CHECK(repeated >= 0 && close(repeated) == 0);
         }
-        // Keep this exact identity active for the VM's worker check.
-        sleep(60);
+        // Keep this identity active and an unlinked private receive
+        // pending while Docker exec checks an independent queue.
+        char msg[16];
+        struct timespec until;
+        CHECK(clock_gettime(CLOCK_REALTIME, &until) == 0);
+        until.tv_sec += 60;
+        CHECK(mq_timedreceive(actor, msg, sizeof(msg), NULL, &until) == -1 && errno == ETIMEDOUT);
+        CHECK(mq_close(actor) == 0);
         return 0;
     }
     if (argc == 2) {

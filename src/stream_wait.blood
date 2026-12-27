@@ -26,8 +26,8 @@ struct StreamWait {
 }
 
 priv fn stream_deadline(r: Request) -> u64 needs { Linux, std.sys.Clock } fails { std.os.Errno } {
-    if (r.nr == 271 && r.c == 0) ||
-        ((r.nr == 23 || r.nr == 270) && r.e == 0) || (r.nr == 441 && r.d == 0) {
+    // select collects its timeout together with its fd sets.
+    if r.nr == 23 || r.nr == 270 || (r.nr == 271 && r.c == 0) || (r.nr == 441 && r.d == 0) {
         return STREAM_UNTIMED
     }
     let now = std.sys.Clock.now()
@@ -36,30 +36,88 @@ priv fn stream_deadline(r: Request) -> u64 needs { Linux, std.sys.Clock } fails 
         if (ms & 0x80000000) != 0 { return STREAM_UNTIMED }
         return now + (ms & 0xffffffff)*1000000
     }
-    let ptr = if r.nr == 271 { r.c } else if r.nr == 441 { r.d } else { r.e }
+    let ptr = if r.nr == 271 { r.c } else { r.d }
     if ptr == 0 { return 0 }
-    let timeout = r.input(ptr, 16)?
+    duration_deadline(now, r.input(ptr, 16)?, 1)?
+}
+
+priv fn duration_deadline(now: u64, timeout: [u8], unit: u64) -> u64 fails { std.os.Errno } {
     let sec = std.bytes.load_u64_le(timeout, 0)
     let frac = std.bytes.load_u64_le(timeout, 8)
-    let unit = if r.nr == 23 { 1000u64 } else { 1u64 }
     if sec > 0x7fffffffffffffff || frac >= 1000000000/unit { fail std.os.Errno { code: 22 } }
     now + std.num.min(sec, 9223372035)*1000000000 + frac*unit
 }
 
-priv fn StreamWait.select_set(mut w: StreamWait) -> bool needs { Linux } fails { std.os.Errno } {
+// Linux takes one snapshot of the allocated descriptor table before
+// touching any fd_set. Its size can exceed RLIMIT_NOFILE after a limit
+// reduction and can be smaller than the supplied nfds. Save the clamped
+// count for copyout too, including when a wait sleeps through growth.
+priv fn select_count(n: u64, status: str) -> u64 {
+    if n <= 64 { return n }
+    let field = descriptor_info(status, "FDSize:") ?? { return 0 }
+    let size = number(field) ?? { return 0 }
+    if size < 64 || size % 64 != 0 { return 0 }
+    std.num.min(n, size)
+}
+
+test "select uses allocated slots for input and output" {
+    assert select_count(64, "") == 64
+    assert select_count(65, "") == 0
+    assert select_count(1024, "FDSize:\t64\n") == 64
+    assert select_count(520, "FDSize:\t1024\n") == 520
+    assert select_count(1024, "FDSize:\t65\n") == 0
+}
+
+// Up to three fd_sets and one timeval or timespec fit in 400 bytes.
+// Reject a partial gather before consulting a single result bit.
+priv fn select_input(r: Request, width: u64) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    let remote = Vec.with_capacity<u64>(8)
+    let size = 0u64
+    for (ptr, length) in [(r.b, width), (r.c, width), (r.d, width), (r.e, 16)] {
+        if ptr == 0 { continue }
+        if ptr > 0x8000000000000000 - length { fail std.os.Errno { code: 14 } }
+        remote.push(ptr)
+        remote.push(length)
+        size = size + length
+    }
+    if size == 0 || size > 400 || !r.valid() { fail std.os.Errno { code: 14 } }
+    let ptr = checked_alloc(size)?
+    defer Linux.free(ptr)
+    let n = Linux.peek(r.tid.to_i32(), [ptr, size], 1, remote, remote.len()/2, 0)?
+    if n != size.to_i64() || !r.valid() { fail std.os.Errno { code: 14 } }
+    let data = std.bytes.Bytes.zeroed(size)
+    let _ = Linux.get(mut data.slice_mut(0, size), ptr, size)
+    data
+}
+
+priv fn StreamWait.select_set(mut w: StreamWait) -> bool needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     let r = w.request
+    let now = std.sys.Clock.now()
     let n = r.a & 0xffffffff
     if n == 0 || n > 1024 || (r.b == 0 && r.c == 0 && r.d == 0) { return false }
+    if n > 64 {
+        if !r.valid() { return false }
+        n = select_count(n, proc_numeric("/proc/${r.tid}/status"))
+        if n == 0 || !r.valid() { return false }
+        w.request.a = n
+    }
     let width = ((n + 63) / 64) * 8
-    let read = if r.b == 0 { std.bytes.Bytes.new() } else { r.input(r.b, width)? }
-    let write = if r.c == 0 { std.bytes.Bytes.new() } else { r.input(r.c, width)? }
-    let exceptional = if r.d == 0 { std.bytes.Bytes.new() } else { r.input(r.d, width)? }
+    let input = select_input(r, width)?
+    let write = if r.b == 0 { 0u64 } else { width }
+    let exceptional = if r.c == 0 { write } else { write + width }
+    if r.e != 0 {
+        let offset = input.len() - 16
+        let unit = if r.nr == 23 { 1000u64 } else { 1u64 }
+        w.deadline = duration_deadline(now, input.view_range(offset, input.len()), unit)?
+        // A zero timeout is an input only, even if it aliases a set.
+        if w.deadline == now { w.request.e = 0 }
+    }
     for i in 0..n {
         let bit = 1u8 << (i%8).to_u8()
         let events = 0u32
-        if r.b != 0 && (read.byte(i/8) & bit) != 0 { events = 0x59 }
-        if r.c != 0 && (write.byte(i/8) & bit) != 0 { events = events | 0x10c }
-        if r.d != 0 && (exceptional.byte(i/8) & bit) != 0 { events = events | 2 }
+        if r.b != 0 && (input.byte(i/8) & bit) != 0 { events = 0x59 }
+        if r.c != 0 && (input.byte(write + i/8) & bit) != 0 { events = events | 0x10c }
+        if r.d != 0 && (input.byte(exceptional + i/8) & bit) != 0 { events = events | 2 }
         if events == 0 { continue }
         if w.interests.len() >= UDP_POLL_FILES { return false }
         w.interests.push(StreamInterest { number: i.to_u32(), events })
@@ -309,19 +367,25 @@ priv fn StreamWait.deliver(w: StreamWait, count: u64, now: u64, access: InlineAc
         // descriptor ready to both read and write. POLLERR belongs
         // to both sets, but only if the caller requested each one.
         let bits = 0u64
+        let width = (((r.a & 0xffffffff)+63)/64)*8
+        let fields = Vec.with_capacity<AioSlice>(3)
+        let data = std.bytes.Bytes.with_capacity(width * 3)
         for (ptr, flag, events) in [(r.b, 1u32, 0x59u32), (r.c, 4, 0x10c), (r.d, 2, 2)] {
             if ptr == 0 { continue }
-            let data = std.bytes.Bytes.zeroed((((r.a & 0xffffffff)+63)/64)*8)
+            let start = data.len()
+            fields.push(AioSlice { address: ptr, size: width })
+            data.resize(start + width, 0)
             for item in w.interests {
                 if (item.events & flag) == 0 || (item.mask & events) == 0 { continue }
-                let offset = item.number.to_u64()/8
+                let offset = start + item.number.to_u64()/8
                 let bit = data.byte(offset) | (1u8 << (item.number%8).to_u8())
                 data.set(offset, bit)
                 bits = bits + 1
             }
-            let code = pins.output(r, ptr, data)
-            if code != 0 { r.respond(0, code); return }
         }
+        // Preserve read, write, exception order for overlapping sets.
+        // A fault after a successful prefix is final.
+        if (copy_read(mut pins, r, data, fields) ?? 0) != data.len() { r.respond(0, 14); return }
         w.remaining(now, r.e, mut pins)
         r.respond(bits, 0)
     } else if r.nr == 7 || r.nr == 271 {
@@ -426,6 +490,7 @@ fn threshold_wait(mut d: UdpDomain, r: Request, closer: i32, solo: bool,
         _ => false,
     }
     if !supported { return false }
+    end = w.deadline
     let (active, count) = w.sample(d, files, queues, access)?
     if !active { return false }
     let now = std.sys.Clock.now()
@@ -442,6 +507,23 @@ fn threshold_wait(mut d: UdpDomain, r: Request, closer: i32, solo: bool,
     if ready != 0 || after >= end { close(edge); w.deliver(ready, after, access); return true }
     w.check = after + w.interval()
     d.tcp.readers.push(move w)
+    true
+}
+
+// With no IP endpoints the private file table can complete immediate
+// select calls on its own. Transfer no pins or task handles to a wait.
+// Linux still installs changed masks and sleeps when no file is ready.
+fn file_select(k: Kernel, tasks: Vec<Task>, r: Request) -> bool needs { Linux, std.sys.Clock }
+    fails { Error, std.os.Errno } {
+    if !k.private_tcp_options || k.system_guest || k.restricted.contains(r.fd) ||
+        !k.routes.udp.enabled || k.routes.udp.external { return false }
+    let w = StreamWait { request: r, closer: k.completions, deadline: STREAM_UNTIMED }
+    if !w.select_set()? { return false }
+    let access = output_access(tasks, r)
+    let (_, count) = w.sample(k.routes.udp, k.filesystems, k.posix, access)?
+    let now = std.sys.Clock.now()
+    if count == 0 && now < w.deadline { return false }
+    w.deliver(count, now, access)
     true
 }
 

@@ -23193,6 +23193,17 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 if self.transfer_stops(flags):
                     self.assertGreaterEqual(counts[1] - counts[0], 36 * 2 - 4, counts)
 
+    def test_file_selects(self):
+        program = Path(__file__).with_name("file_select.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            for nr in (23, 270):
+                with self.subTest(flags=flags, syscall=nr):
+                    report = self.dir / f"selects{i}-{nr}"
+                    out = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", str(nr),
+                                    stdin=program)
+                    self.assertEqual(out, "file selects passed\n")
+                    self.assertGreaterEqual(self.file_metrics(report)["file_selects_total"], 17)
+
     def test_file_polls(self):
         program = Path(__file__).with_name("file_poll.py").read_text()
         for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
@@ -28007,6 +28018,38 @@ print(os.uname().nodename)
         # Twelve lookups before the one-shot registration fires, one
         # before export, and ten on each queue under payload pressure.
         self.assertEqual(pinned, 43 if TRACED else 0)
+
+    def test_posix_queue_mixed_waits(self):
+        program = Path(__file__).with_name("posix_mixed.py").read_text()
+        proc = self.checkpoint_guest(program)
+        pid = self.state("source")["pid"]
+        children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+        self.assertEqual(len(children), 6)
+        end = time.monotonic() + 5
+        for step in range(2):
+            if step:
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                self.assertEqual(proc.stdout.readline(), "ready\n")
+            # Ensure all six waits span the export. Successful sends
+            # and receives before the child blocks exercise another path.
+            while True:
+                calls = [Path(f"/proc/{p}/syscall").read_text().split()[0] for p in children]
+                if calls.count("242") == calls.count("243") == 3:
+                    rows = self.call("export-metrics", "source").splitlines()
+                    waits = {line.partition("{")[0]: int(line.split()[-1]) for line in rows
+                             if line.startswith("bvisor_mqueue_") and "_waiters{" in line}
+                    private = waits["bvisor_mqueue_private_waiters"]
+                    native = waits["bvisor_mqueue_native_waiters"]
+                    if private + native == 6:
+                        self.assertEqual(private, 5 - step if TRACED else 0)
+                        break
+                self.assertLess(time.monotonic(), end, calls)
+                time.sleep(.005)
+            proc.stdin.write("r")
+            proc.stdin.flush()
+        self.assertTrue(select.select([proc.stdout], [], [], 6)[0])
+        self.assertEqual(proc.stdout.readline(), "mixed queue waits passed\n")
+        self.assertEqual(json.loads(self.call("wait", "source"))["exitStatus"], 0)
 
     def test_posix_queue_wait_alias(self):
         proc = self.checkpoint_guest(r"""

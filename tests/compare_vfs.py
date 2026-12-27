@@ -336,14 +336,37 @@ def exercise():
         for nr in (7, 271):
             record(f"poll {nr} {label}", readiness, nr, *items)
 
+    def sets(nr, *slots):
+        # Return the count and each of the three result bits in slot
+        # order, independently of the descriptor numbers in this guest.
+        n = max(slots) + 1
+        fields = [(c.c_ulong * ((n + 63) // 64))() for _ in range(3)]
+        for field in fields:
+            for fd in slots:
+                field[fd // 64] |= 1 << (fd % 64)
+        zero = (c.c_long * 2)()
+        pair = (c.c_ulong * 2)(0, 8)
+        rc = libc.syscall(nr, n, *fields, zero, pair)
+        if rc < 0:
+            raise OSError(c.get_errno(), "select")
+        return [rc, [[(field[fd // 64] >> (fd % 64)) & 1 for fd in slots] for field in fields]]
+
+    def select_snapshot(label, *slots):
+        for nr in (23, 270):
+            record(f"select {nr} {label}", sets, nr, *slots)
+
+    select_snapshot("memory", duplicate)
     snapshot("memory", (duplicate, 0xffff), (duplicate, 0), (duplicate, 1))
     os.close(duplicate)
     snapshot("missing", (-1, 0xffff), (duplicate, 0))
+    select_snapshot("missing", duplicate)
     rd, wr = os.pipe()
     snapshot("empty pipe", (rd, 1), (wr, 4))
+    select_snapshot("empty pipe", rd, wr)
     os.write(wr, b"x")
     os.close(wr)
     snapshot("hangup", (rd, 1), (rd, 0))
+    select_snapshot("hangup", rd)
     os.close(rd)
 
     # The slot number must not change the semantics of a file, pipe or
@@ -552,6 +575,16 @@ def poll_cost():
         values.append((time.monotonic_ns() - start) / 384_000)
         assert rc == 1 and row.value >> 48 == select.POLLIN
     samples["eventfd ppoll"] = values[1:]
+    for label, fds, ready in (("Ready file select", [file], [file]),
+                              ("Idle pipe select", [reader, writer], [])):
+        values = []
+        for _ in range(8):
+            start = time.monotonic_ns()
+            for _ in range(384):
+                result = select.select(fds, [], [], 0)
+            values.append((time.monotonic_ns() - start) / 384_000)
+            assert result == (ready, [], [])
+        samples[label] = values[1:]
     with socket.socket(type=socket.SOCK_DGRAM) as a, socket.socket(type=socket.SOCK_DGRAM) as b:
         measure("Idle UDP pair", [a, b], [])
         measure("UDP and file", [a, file], [file])
@@ -587,7 +620,7 @@ def main():
     parser.add_argument("--platform", choices=["systrap", "ptrace", "notify"])
     parser.add_argument("--strict", action="store_true", help="fail on differences with the selected reference")
     parser.add_argument("--virtual", action="store_true", help="compare virtual filesystem IDs and page residency with runsc")
-    parser.add_argument("--poll-cost", action="store_true", help="time repeated zero-timeout polls inside each guest")
+    parser.add_argument("--poll-cost", action="store_true", help="time zero-timeout poll, ppoll and select inside each guest")
     args = parser.parse_args()
     if args.poll_cost:
         if args.virtual or args.strict:

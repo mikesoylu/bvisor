@@ -313,7 +313,9 @@ CHECKS = r"""
          /^bvisor_vfs_masks_total[{]/ && $NF >= 2 { reused=1 }
          /^bvisor_vfs_actor_credentials_total[{]/ && $NF >= 2 { checked=1 }
          /^bvisor_vfs_actor_inotify_total[{]/ && $NF == 4 { watched=1 }
-         END { exit !(seen && reused && checked && watched) }' /tmp/queue-metrics || { cat /tmp/queue-metrics; exit 1; }
+         /^bvisor_mqueue_private_waiters[{]/ && $NF == 1 { pending=1 }
+         /^bvisor_mqueue_native_waiters[{]/ && $NF == 0 { local_only=1 }
+         END { exit !(seen && reused && checked && watched && pending && local_only) }' /tmp/queue-metrics || { cat /tmp/queue-metrics; exit 1; }
     docker rm -f "$actor"
     # First taskset runs in a child targeting the shell. The second
     # replaces that same shell, so its explicit PID now selects itself.

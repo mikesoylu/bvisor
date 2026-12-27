@@ -40,7 +40,7 @@ def check(name, count, reference, actual, runsc=None, *, virtual=False):
 
 def workload_checks(runtime, runsc, platform):
     print(f"\n{platform:30} {'target':8} {'runb':>9} {'runsc':>9}", flush=True)
-    failures = check("Files and descriptors", 237, vfs.collect(), vfs.collect(runtime, platform), vfs.collect(runsc))
+    failures = check("Files and descriptors", 245, vfs.collect(), vfs.collect(runtime, platform), vfs.collect(runsc))
     failures += check("Virtual filesystem", 11, vfs.collect(runsc, probe=vfs.virtual_view),
                       vfs.collect(runtime, platform, vfs.virtual_view), virtual=True)
     failures += check("Private TCP and UDP", 214, network.linux_probe(),
