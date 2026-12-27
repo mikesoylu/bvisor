@@ -10,9 +10,11 @@ priv fn task_clock_filter(mut b: std.bytes.Bytes, nr: u32) {
     // process scheduler clock with PID zero. Linux alone can read
     // another thread's exact current CPU consumption in that thread.
     if nr == 230 {
-        rule(mut block, 2, TRACE_SCALAR | nr)
+        // Alarm clock availability and wake permissions belong to the caller.
+        rule(mut block, 8, ALLOW)
+        rule(mut block, 9, ALLOW)
         insn(mut block, 0x45, 1, 0, 0x80000000)
-        ret(mut block, ALLOW)
+        ret(mut block, TRACE_SCALAR | nr)
     } else {
         if nr == 228 { rule(mut block, 3, ALLOW) }
         insn(mut block, 0x45, 1, 0, 0x80000000)
@@ -28,12 +30,43 @@ priv fn task_clock_filter(mut b: std.bytes.Bytes, nr: u32) {
 // Linux reads the timespec before validating a dynamic CPU target.
 // A malformed clock with an inaccessible request therefore returns
 // EFAULT. No continued sleep relies on the contents staying unchanged.
-priv fn zero_cpu_sleep(r: Request) -> bool needs { Linux } fails { std.os.Errno } {
-    let spec = stopped_bytes(r.tid.to_i32(), r.c, 16) ?? { fail std.os.Errno { code: 14 } }
+priv fn sleep_interval(r: Request) -> [u64; 2] needs { Linux } fails { std.os.Errno } {
+    let address = if r.nr == 35 { r.a } else { r.c }
+    let spec = stopped_bytes(r.tid.to_i32(), address, 16) ?? { fail std.os.Errno { code: 14 } }
     let sec = std.bytes.load_u64_le(spec, 0)
     let ns = std.bytes.load_u64_le(spec, 8)
     if sec > RING_MAX_NS || ns >= 1000000000 { fail std.os.Errno { code: 22 } }
-    sec == 0 && ns == 0
+    [sec, ns]
+}
+
+// Ordinary relative waits need no clock read. Absolute deadlines
+// use the same namespace offsets as clock_gettime. A negative guest
+// time precedes every valid deadline, including absolute zero.
+priv fn sleep_due(interval: [u64; 2], now: [u64; 2]) -> bool {
+    now[0] <= RING_MAX_NS && (interval[0] < now[0] || (interval[0] == now[0] && interval[1] <= now[1]))
+}
+
+// A future wait must stay in the original thread for interruption,
+// restart and remaining time. Linux rechecks the caller's timespec.
+priv fn application_sleep(r: Request, clock: u32, offsets: RingOffsets) -> bool needs { Linux } fails { std.os.Errno } {
+    if clock != 0 && clock != 1 && clock != 7 && clock != 11 {
+        if clock >= 3 && clock <= 6 { fail std.os.Errno { code: 95 } }
+        fail std.os.Errno { code: 22 }
+    }
+    let interval = sleep_interval(r)?
+    if r.nr == 35 || (r.b & 1) == 0 { return interval[0] == 0 && interval[1] == 0 }
+    let now: [u64; 2] = [0, 0]
+    let _ = Linux.realtime(228, clock.to_i64(), mut now)?
+    shift_clock(clock, offsets, mut now)
+    sleep_due(interval, now)
+}
+
+test "sleep deadlines compare the full normalized guest time without overflowing" {
+    assert !sleep_due([0, 0], [0xffffffffffffffff, 999999999])
+    assert sleep_due([10, 123], [10, 123])
+    assert !sleep_due([10, 124], [10, 123])
+    assert sleep_due([9, 999999999], [10, 0])
+    assert !sleep_due([RING_MAX_NS, 999999999], [10, 0])
 }
 
 // Process clocks name group leaders. Only clock_gettime also accepts
@@ -43,7 +76,11 @@ priv fn zero_cpu_sleep(r: Request) -> bool needs { Linux } fails { std.os.Errno 
 // read or sleep under the caller's credentials.
 priv fn task_clock(table: TaskIdentities, r: Request) -> bool needs { Linux } fails { std.os.Errno } {
     let sleeping = r.nr == 230
-    let zero = sleeping && zero_cpu_sleep(r)?
+    let zero = false
+    if sleeping {
+        let interval = sleep_interval(r)?
+        zero = interval[0] == 0 && interval[1] == 0
+    }
     let id = (r.a & 0xffffffff).to_u32()
     let raw = if id == 2 { 0xfffffffau32 } else if id == 3 && r.nr == 229 { 0xfffffffeu32 } else { id }
     if (raw & 0x80000000) == 0 || (raw & 3) == 3 { fail std.os.Errno { code: 22 } }
@@ -89,9 +126,9 @@ test "fixed wall clocks and dynamic CPU clocks retain distinct routes" {
     let policy = workload_filter(FilterConfig { backend: .Systrap })
     for nr in [228u32, 229, 230] {
         data.put_u32_le(0, nr)
-        for clock in [0u32, 1, 2, 3, 6, 7, 11, 0x7fffffff, 0xfffffffb, 0xfffffaf3] {
+        for clock in [0u32, 1, 2, 3, 6, 7, 8, 9, 11, 0x7fffffff, 0xfffffffb, 0xfffffaf3] {
             data.put_u32_le(16, clock)
-            let traced = clock == 2 || (nr != 230 && clock < 0x80000000 && (clock != 3 || nr == 229))
+            let traced = clock < 0x80000000 && (if nr == 230 { clock != 8 && clock != 9 } else { clock != 3 || nr == 229 })
             assert evaluate(policy, data)? == if traced { TRACE_SCALAR | nr } else { ALLOW }
         }
         for kind in 0..8 {

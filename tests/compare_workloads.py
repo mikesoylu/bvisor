@@ -45,7 +45,7 @@ def workload_checks(runtime, runsc, platform):
                       vfs.collect(runtime, platform, vfs.virtual_view), virtual=True)
     failures += check("Private TCP and UDP", 172, network.linux_probe(),
                       network.probe(runtime, platform, 0, 1024, True)[0], network.probe(runsc, None, 0, 1024, True)[0])
-    for name, count, fn in (("Processes", 92, processes.observe_guest),
+    for name, count, fn in (("Processes", 113, processes.observe_guest),
                             ("Signal delivery", 36, processes.observe_delivery),
                             ("Child status", 40, processes.observe_children)):
         failures += check(name, count, processes.probe(program_fn=fn),

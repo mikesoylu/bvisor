@@ -19210,6 +19210,39 @@ else:
         self.save(config)
         self.assertEqual(self.call("run", "-b", self.bundle, "filtered"), "filtered\n")
 
+    def test_application_sleeps(self):
+        program = Path(__file__).with_name("application_sleeps.py").read_text()
+        spec = self.configure("python3", "-ISB", "-c", program)
+        spec["linux"]["namespaces"].append({"type": "time"})
+        for shift in (-3, 11):
+            spec["linux"]["timeOffsets"] = {"monotonic": {"secs": shift, "nanosecs": 900000000},
+                                             "boottime": {"secs": -shift, "nanosecs": 200000000}}
+            self.save(spec)
+            self.assertEqual(self.call("run", "-b", self.bundle, f"sleep-{shift+3}"), "sleeps passed\n")
+        spec["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=["clock_nanosleep", "nanosleep"], action="SCMP_ACT_ERRNO", errnoRet=13)])
+        spec["process"]["args"].append("filtered")
+        self.save(spec)
+        self.call("run", "-b", self.bundle, "denied")
+
+    @unittest.skipUnless(TRACED, "requires traced sleep calls")
+    def test_sleep_completions(self):
+        counts = []
+        for repeats in (0, 80):
+            path = self.dir / f"sleep-{repeats}"
+            self.call("--final-metrics-log", path, "do", "python3", "-ISB", "-c", '''
+import ctypes as c, sys
+lib = c.CDLL(None)
+zero = (c.c_long * 2)()
+for _ in range(int(sys.argv[1])):
+    assert lib.syscall(35, zero, 0) == 0
+    assert lib.syscall(230, 1, 1, zero, 0) == 0
+    assert lib.syscall(230, 7, 0, zero, 0) == 0
+''', str(repeats))
+            counts.append(next(int(row.split()[-1]) for row in path.read_text().splitlines()
+                               if row.startswith("bvisor_task_completions_total")))
+        self.assertGreaterEqual(counts[1] - counts[0], 235, counts)
+
     def test_application_clocks(self):
         import errno
         program = Path(__file__).with_name("application_clocks.py").read_text()
@@ -32027,7 +32060,7 @@ os.write(1, b"marker\n")
 
     def test_filtered_strace(self):
         self.configure("sleep", "30")
-        self.call("--strace", "--strace-syscalls=nanosleep", "run", "-b", self.bundle, "invalid", code=1)
+        self.call("--strace", "--strace-syscalls=sched_yield", "run", "-b", self.bundle, "invalid", code=1)
         log = self.dir / "calls"
         with log.open("w") as out:
             subprocess.run(self.cmd + ["--strace", "--strace-syscalls=socket", "run", "-d",

@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/fsuid.h>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/msg.h>
 #include <sys/prctl.h>
@@ -442,6 +443,38 @@ static void *queue_mask_writer(void *unused) {
     (void)unused;
     CHECK(umask(0077) == 0027);
     return NULL;
+}
+
+static void test_watch_instances(void) {
+    CHECK(inotify_init1(IN_NONBLOCK | 1) == -1 && errno == EINVAL);
+    for (int i = 0; i < 2; i++) {
+        change(123 + i, 456 + i, 0);
+        int legacy = inotify_init();
+        CHECK(legacy >= 0 && fcntl(legacy, F_GETFD) == 0);
+        CHECK(!(fcntl(legacy, F_GETFL) & O_NONBLOCK));
+        CHECK(close(legacy) == 0);
+        int fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+        CHECK(fd >= 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC);
+        CHECK(fcntl(fd, F_GETFL) & O_NONBLOCK);
+        int other = dup(fd);
+        CHECK(other >= 0 && close(fd) == 0);
+        struct inotify_event event;
+        CHECK(read(other, &event, sizeof(event)) == -1 && errno == EAGAIN);
+        int wd = inotify_add_watch(other, "/tmp", IN_OPEN | IN_ONLYDIR);
+        CHECK(wd >= 0);
+        int dir = open("/tmp", O_DIRECTORY | O_RDONLY);
+        CHECK(dir >= 0 && close(dir) == 0);
+        CHECK(read(other, &event, sizeof(event)) == sizeof(event));
+        CHECK(event.wd == wd && event.mask == (IN_OPEN | IN_ISDIR));
+        CHECK(inotify_rm_watch(other, wd) == 0);
+        CHECK(close(other) == 0);
+    }
+    // An FS identity change must not transfer an instance charge.
+    change(0, 0, 0);
+    CHECK(setfsuid(123) == 0 && setfsuid(-1) == 123);
+    int fd = inotify_init1(IN_CLOEXEC);
+    CHECK(fd >= 0 && close(fd) == 0);
+    CHECK(setfsuid(0) == 123);
 }
 
 static void test_queue_metadata(void) {
@@ -1778,6 +1811,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "metadata") == 0) {
+        test_watch_instances();
         test_queue_metadata();
         puts("Docker queue metadata passed");
         return 0;

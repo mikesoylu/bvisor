@@ -190,6 +190,19 @@ def observe_guest():
             seen[name + " read"] = call(228, clock, stamp)
             seen[name + " resolution"] = call(229, clock, stamp)
             seen[name + " sleep"] = call(230, clock, 0, (c.c_long * 2)(), 0)
+    # Compare the syscall ABI without relying on scheduler precision.
+    pair = c.c_long * 2
+    seen["nanosleep empty"] = call(35, pair(), 1)
+    seen["nanosleep fault"] = call(35, 1, 0)
+    for label, sec, ns in (("seconds", -1, 0), ("fraction", 0, 10**9)):
+        seen["nanosleep invalid " + label] = call(35, pair(sec, ns), 0)
+        seen["clock sleep invalid " + label] = call(230, 1, 1, pair(sec, ns), 0)
+    for value in (0, 1, 7, 11):
+        seen[f"clock {value} sleep empty"] = call(230, value, 0, pair(), 1)
+        seen[f"clock {value} sleep expired"] = call(230, value, 1, pair(0, 1), 1)
+    for value in (1, 3, 4, 5, 6, 10, 100):
+        seen[f"clock {value} sleep bad address"] = call(230, value, 0, 1, 0)
+
     # Isolate raw heap changes from the interpreter's allocator. The
     # child never shrinks below its original program break.
     def heap():
