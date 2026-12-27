@@ -317,6 +317,35 @@ def observe_guest(samples, include_differences=False):
                 rc = lib.syscall(nr, group.fileno(), event, 1, timeout if nr == 441 else 0, sigset, ctypes.c_size_t(8))
                 seen[f"{name} mask epoll {nr}"] = [rc, event[0]]
 
+    def epoll_rotation(name, peer):
+        # A short TCP prefix must stay hidden even if more counters are
+        # ready than fit in the caller's result array. Compare complete
+        # rotations without assuming any initial registration order.
+        targets = [os.eventfd(1) for _ in range(4)]
+        try:
+            with select.epoll() as watches:
+                slot = os.dup(peer.fileno())
+                watches.register(slot, select.EPOLLIN)
+                os.close(slot)
+                seen[name + " closed epoll target"] = not watches.poll(0)
+                os.dup2(targets[0], slot)
+                try:
+                    seen[name + " reused epoll target"] = not watches.poll(0)
+                    watches.register(slot, select.EPOLLIN)
+                    seen[name + " repeated epoll target"] = watches.poll(0) == [(slot, select.EPOLLIN)]
+                finally:
+                    os.close(slot)
+            with select.epoll() as group:
+                for target in [peer, *targets]:
+                    group.register(target, select.EPOLLIN)
+                expected = sorted((fd, select.EPOLLIN) for fd in targets)
+                for size in (1, 2):
+                    batch = [row for _ in range(4 // size) for row in group.poll(0, size)]
+                    seen[f"{name} epoll rotation {size}"] = sorted(batch) == expected
+        finally:
+            for target in targets:
+                os.close(target)
+
     def mixed_sources(name, peer):
         # Keep the short TCP prefix queued for each timeout and wake.
         # The Linux reference has a private IPC namespace as well.
@@ -376,6 +405,7 @@ def observe_guest(samples, include_differences=False):
                         ep.register(target, select.EPOLLIN)
                     file_poll(name + " lowat", peer)
                     mixed_sources(name, peer)
+                    epoll_rotation(name, peer)
                     mask_waits(name, peer)
                     seen[name + " lowat poll"] = not poll.poll(0)
                     seen[name + " lowat epoll"] = not ep.poll(0)

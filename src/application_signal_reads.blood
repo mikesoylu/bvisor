@@ -1,51 +1,83 @@
 namespace bvisor
 
-// A signalfd consumes records from the reading task, even if another
-// process created the descriptor. The supervisor never polls or reads
-// the duplicate. Empty *queues* establish EAGAIN independently of the
-// mask, which another owner of this description can change remotely.
-// Keep any nonempty queue in the issuing task for Linux arbitration.
+// Only decide requests that cannot remove a record. A signalfd reads
+// the issuing task's queues, and a different owner can change its mask.
+// Never read or poll a supervisor duplicate to inspect pending signals.
 priv fn signal_range(address: u64, size: u64) -> bool {
-    size >= 128 && size <= FILE_TRANSFER_LIMIT && address < 0x800000000000 && size <= 0x800000000000 - address
+    size <= FILE_TRANSFER_LIMIT && address < 0x800000000000 && size <= 0x800000000000 - address
 }
 
-priv fn signal_vectors(vectors: [u8]) -> bool {
-    if vectors.is_empty() || (vectors.len() & 15) != 0 || vectors.len() > FILE_IOV_MAX * 16 { return false }
+// The signal record may span vectors. Linux imports the whole array
+// first, including zero-length ranges and entries after the first 128
+// bytes. An uncertain range needs the original caller's error ordering.
+priv fn signal_capacity(vectors: [u8]) -> Option<u64> {
+    if vectors.is_empty() || (vectors.len() & 15) != 0 || vectors.len() > FILE_IOV_MAX * 16 { return .None }
+    let total = 0u64
     for i in 0..(vectors.len() / 16) {
-        if !signal_range(std.bytes.load_u64_le(vectors, i * 16), std.bytes.load_u64_le(vectors, i * 16 + 8)) {
-            return false
-        }
+        let address = std.bytes.load_u64_le(vectors, i * 16)
+        let size = std.bytes.load_u64_le(vectors, i * 16 + 8)
+        if size > FILE_TRANSFER_LIMIT - total || !signal_range(address, size) { return .None }
+        total = total + size
     }
-    true
+    .Some(total)
 }
 
-fn empty_signal_read(r: Request, fd: i32, request: FileOperation) -> bool needs { Linux } {
-    if !r.at_transfer_stop() || (r.nr != 0 && r.nr != 19) { return false }
-    let flags = Linux.fcntl(fd, 3, 0) ?? { return false }
-    if (flags & (O_PATH | 0x801)) != 0x800 { return false }
+// Linux can expose a signalfd as O_RDWR. Only write-only, reserved
+// access mode 3 and O_PATH handles lack an ordinary read side.
+priv fn readable_signal_handle(flags: i32) -> bool {
+    (flags & (O_PATH | 1)) == 0
+}
+
+test "signalfd reads accept both readable access modes" {
+    for extra in [0i32, 0x800, CLOEXEC, CLOEXEC | 0x800] {
+        assert readable_signal_handle(extra)
+        assert readable_signal_handle(extra | 2)
+        assert !readable_signal_handle(extra | 1)
+        assert !readable_signal_handle(extra | 3)
+        assert !readable_signal_handle(extra | O_PATH)
+    }
+}
+
+// A zero-byte vector read ends before signalfd dispatch. A nonempty
+// short read fails before the kernel checks for a pending signal.
+fn signal_read_decision(r: Request, fd: i32, request: FileOperation) -> Option<u32> needs { Linux } {
+    if !r.at_transfer_stop() || (r.nr != 0 && r.nr != 19) { return .None }
+    let flags = Linux.fcntl(fd, 3, 0) ?? { return .None }
+    if !readable_signal_handle(flags) { return .None }
+    let size = request.count
     if r.nr == 0 {
-        if !signal_range(request.address, request.count) { return false }
+        if !signal_range(request.address, size) { return .None }
     } else {
-        // Check every range, including zero-length iovecs. An invalid
-        // base can take precedence even if the vector adds no bytes.
-        if request.count == 0 || request.count > FILE_IOV_MAX { return false }
-        let data = r.input(request.address, request.count * 16) ?? { return false }
-        if !signal_vectors(data) { return false }
+        if size == 0 || size > FILE_IOV_MAX { return .None }
+        let data = r.input(request.address, size * 16) ?? { return .None }
+        size = signal_capacity(data) ?? { return .None }
     }
-    no_queued_signals(r.tid) && r.valid()
+    if size < 128 {
+        if !r.valid() { return .None }
+        return if r.nr == 19 && size == 0 { .Some(0) } else { .Some(22) }
+    }
+    if (flags & 0x800) == 0 || !no_queued_signals(r.tid) || !r.valid() { return .None }
+    .Some(11)
 }
 
-test "empty signalfd reads exclude short, skipped and invalid destination ranges" {
+test "signalfd capacity includes fragments and validates trailing empty ranges" {
     assert signal_range(0x4000, 128)
     assert !signal_range(0x7fffffffffc0, 128)
-    assert !signal_range(0x4000, 127)
-    let v = std.bytes.Bytes.zeroed(32)
+    let v = std.bytes.Bytes.zeroed(48)
+    assert signal_capacity(v) == .Some(0)
     v.put_u64_le(0, 0x4000)
-    v.put_u64_le(8, 128)
+    v.put_u64_le(8, 97)
     v.put_u64_le(16, 0x6000)
-    assert !signal_vectors(v)
-    v.put_u64_le(24, 256)
-    assert signal_vectors(v)
-    v.put_u64_le(16, 0xffffffffffffffff)
-    assert !signal_vectors(v)
+    v.put_u64_le(24, 30)
+    assert signal_capacity(v) == .Some(127)
+    v.put_u64_le(24, 31)
+    assert signal_capacity(v) == .Some(128)
+    v.put_u64_le(32, 0xffffffffffffffff)
+    assert signal_capacity(v).is_none()
+    v.put_u64_le(32, 0x8000)
+    v.put_u64_le(40, FILE_TRANSFER_LIMIT - 127)
+    assert signal_capacity(v).is_none()
+    v.put_u64_le(40, 0xffffffffffffffff)
+    assert signal_capacity(v).is_none()
+    assert signal_capacity(v.view_range(0, 47)).is_none()
 }

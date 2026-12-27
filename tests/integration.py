@@ -23215,7 +23215,7 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                               str(repeats), stdin=program)
                     counts.append(self.file_metrics(path)["descriptors_total"])
                 if self.transfer_stops(flags):
-                    self.assertGreaterEqual(counts[1] - counts[0], 36 * 2 - 4, counts)
+                    self.assertGreaterEqual(counts[1] - counts[0], 36 * 5 - 4, counts)
 
     def test_file_selects(self):
         program = Path(__file__).with_name("file_select.py").read_text()
@@ -23249,6 +23249,29 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
             with self.subTest(flags=flags):
                 out = self.call(*flags, "do", "python3", "-ISB", "-", stdin=program)
                 self.assertEqual(out, "socket wait masks passed\n")
+
+    def test_file_timed_poll(self):
+        program = Path(__file__).with_name("file_timed_poll.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            for mode in ("--files", "--udp"):
+                with self.subTest(flags=flags, mode=mode):
+                    report = self.dir / f"timed-poll-{i}-{mode}"
+                    out = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", mode,
+                                    stdin=program)
+                    self.assertEqual(out, "timed file polls passed\n")
+                    count = self.file_metrics(report)["file_polls_total"]
+                    if mode == "--files":
+                        # Only the six immediate Unix ppolls need this scan.
+                        self.assertEqual(count, 6)
+                    else:
+                        self.assertGreaterEqual(count, 22)
+
+    def test_epoll_rotation(self):
+        program = Path(__file__).with_name("epoll_rotation.py").read_text()
+        for flags in ([], ["--fuse=false"], ["--fuse=compat"]):
+            with self.subTest(flags=flags):
+                out = self.call(*flags, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "epoll rotation passed\n")
 
     def test_mixed_socket_waits(self):
         program = Path(__file__).with_name("socket_file_wait.py").read_text()
@@ -28066,6 +28089,12 @@ print(os.uname().nodename)
                     native = waits["bvisor_mqueue_native_waiters"]
                     if private + native == 6:
                         self.assertEqual(private, 5 - step)
+                        polls = next(int(row.split()[-1]) for row in rows
+                                     if row.startswith("bvisor_vfs_file_polls_total{"))
+                        if step == 0:
+                            before = polls
+                        else:
+                            self.assertEqual(polls - before, 8)
                         break
                 self.assertLess(time.monotonic(), end, calls)
                 time.sleep(.005)

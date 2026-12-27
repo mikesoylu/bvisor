@@ -3,6 +3,7 @@ import ctypes as c
 import errno
 import os
 import signal
+import select
 import socket
 import time
 
@@ -63,8 +64,28 @@ for i, fd in enumerate(queues):
         os._exit(0)
     pids.append(pid)
 
+
+def readiness():
+    # Include the exported queue in the same array. Its current Linux
+    # depth and the private waiters' occupancy must agree on the masks.
+    for nr in (7, 271):
+        for timed in (True, False):
+            bits = select.POLLIN | select.POLLOUT
+            rows = (c.c_ulong * 6)(*[fd | bits << 32 for fd in queues])
+            duration = stamp(4, 0)
+            timeout = 4000 if timed else -1
+            if nr == 271:
+                timeout = duration if timed else None
+            assert lib.syscall(nr, rows, len(rows), timeout, c.c_void_p(), c.c_size_t(8)) == 6
+            assert [v >> 48 for v in rows] == [select.POLLOUT, select.POLLIN] * 3
+            if nr == 271 and timed:
+                assert 0 < duration[0] * 10**9 + duration[1] < 4 * 10**9
+
+
 barrier()
+readiness()
 received = export(queues[4])
+readiness()
 barrier()
 os.kill(pids[2], signal.SIGUSR1)
 assert os.waitpid(pids[2], 0) == (pids[2], 0)

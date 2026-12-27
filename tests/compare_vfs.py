@@ -540,19 +540,19 @@ def poll_cost():
 
     samples = {}
 
-    def measure(name, slots, readable):
+    def measure(name, slots, readable, timeout=0):
         watch = select.poll()
         for fd in slots:
             watch.register(fd, select.POLLIN)
         expected = [(fd, select.POLLIN) for fd in readable]
-        assert watch.poll(0) == expected
+        assert watch.poll(timeout) == expected
         values = []
         for _ in range(8):
             start = time.monotonic_ns()
             for _ in range(384):
-                watch.poll(0)
+                watch.poll(timeout)
             values.append((time.monotonic_ns() - start) / 384_000)
-        assert watch.poll(0) == expected
+        assert watch.poll(timeout) == expected
         samples[name] = values[1:]
 
     file = os.memfd_create("ready")
@@ -561,6 +561,13 @@ def poll_cost():
     measure("Ready file", [file], [file])
     measure("Ready eventfd", [counter], [counter])
     measure("Idle pipe", [reader, writer], [])
+    measure("Timed file", [file], [file], 1500)
+    measure("Timed eventfd", [counter], [counter], 1500)
+    tx, rx = socket.socketpair()
+    with tx, rx:
+        tx.sendall(b"x")
+        measure("Timed Unix pair", [rx.fileno(), reader], [rx.fileno()], 1500)
+        assert rx.recv(1) == b"x"
     # Use the raw ABI for ppoll so the array, timeout and null signal
     # mask are identical for every sample.
     libc = c.CDLL(None)
@@ -620,7 +627,7 @@ def main():
     parser.add_argument("--platform", choices=["systrap", "ptrace", "notify"])
     parser.add_argument("--strict", action="store_true", help="fail on differences with the selected reference")
     parser.add_argument("--virtual", action="store_true", help="compare virtual filesystem IDs and page residency with runsc")
-    parser.add_argument("--poll-cost", action="store_true", help="time zero-timeout poll, ppoll and select inside each guest")
+    parser.add_argument("--poll-cost", action="store_true", help="time immediate poll, ppoll and select results inside each guest")
     args = parser.parse_args()
     if args.poll_cost:
         if args.virtual or args.strict:
@@ -629,7 +636,7 @@ def main():
         runb = collect(args.runtime, args.platform, poll_cost)
         runsc = collect(args.runsc, probe=poll_cost)
         assert linux.keys() == runb.keys() == runsc.keys()
-        print("Median µs per zero-timeout call across seven batches of 384 calls")
+        print("Median µs per immediate result across seven batches of 384 calls")
         print(f"{'Workload':18} {'Linux':>9} {'runb':>9} {'runsc':>9}")
         for name in linux:
             values = (statistics.median(view[name]) for view in (linux, runb, runsc))

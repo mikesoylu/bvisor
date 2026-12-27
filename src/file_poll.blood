@@ -4,22 +4,24 @@ namespace bvisor
 // private networks. A zero timespec has no remaining-time copyout.
 // Mixed polls with an immediate result can finish here even with a
 // timeout. Never enqueue a wait or change the caller's signal mask.
-priv fn file_poll_deadline(r: Request, network: bool) -> Option<u64>
+priv fn file_poll_deadline(r: Request, network: bool, queued: bool) -> Option<u64>
     needs { Linux, std.sys.Clock } fails { std.os.Errno } {
-    if r.b == 0 || r.b > UDP_POLL_FILES || (network && r.b == 1) { return .None }
+    if r.b == 0 || r.b > UDP_POLL_FILES || (network && !queued && r.b == 1) { return .None }
+    // A private queue pin or virtual IP endpoint can supply readiness
+    // in Blood. Otherwise avoid a second descriptor scan for timed
+    // waits and leave ordinary poll loops in their original thread.
+    let tracked = network || queued
     if r.nr == 7 {
-        // Without virtual IP state, ordinary poll needs no translation.
-        // Keep the existing one-notification path for tight file loops.
-        if !network { return .None }
+        if !tracked { return .None }
         return if (r.c & 0xffffffff) == 0 { .Some(0) } else { .Some(STREAM_UNTIMED) }
     }
     if r.nr != 271 { return .None }
-    if r.c == 0 { return if network { .Some(STREAM_UNTIMED) } else { .None } }
+    if r.c == 0 { return if tracked { .Some(STREAM_UNTIMED) } else { .None } }
     let timeout = r.input(r.c, 16)?
     let sec = std.bytes.load_u64_le(timeout, 0)
     let ns = std.bytes.load_u64_le(timeout, 8)
     if sec == 0 && ns == 0 { return .Some(0) }
-    if !network || sec > 9223372035 || ns >= 1000000000 { return .None }
+    if !tracked || sec > 9223372035 || ns >= 1000000000 { return .None }
     .Some(std.sys.Clock.now() + sec * 1000000000 + ns)
 }
 
@@ -52,7 +54,12 @@ priv fn file_revents(k: Kernel, task: i64, r: Request, number: u32, events: u32,
             socket = false // A verified marker never needs the native TCP closer.
             return ip_interest(k.routes.udp, cookie, fd, events | 24, mut scan.live)?.0
         }
-        fail std.os.Errno { code: 95 }
+        // The socket cookie check must precede the family check.
+        // A virtual IP endpoint can use an AF_UNIX wakeup marker.
+        // Never read a payload, peer credentials or queued rights.
+        if !local_wakeup(fd)? { fail std.os.Errno { code: 95 } }
+        socket = false
+        return auxiliary_readiness(fd, events | 24)?
     }
     let wake = auxiliary_source(fd, info, k.filesystems, k.posix)?
     source_readiness(mut scan, r, fd, wake, events | 24, k.posix)?
@@ -79,7 +86,7 @@ priv fn poll_files(k: Kernel, tasks: Vec<Task>, r: Request, network: bool) -> bo
     needs { Linux, std.sys.Clock } {
     if !k.private_tcp_options || k.system_guest || k.restricted.contains(r.fd) ||
         !k.routes.udp.enabled || k.routes.udp.external { return false }
-    let limit = file_poll_deadline(r, network) ?? { return false }
+    let limit = file_poll_deadline(r, network, !k.posix.contents.pinned.is_empty()) ?? { return false }
     let end = limit ?? { return false }
     if !network && r.b > (r.open_files_limit() ?? 0) { return false }
     let access = output_access(tasks, r)

@@ -1,0 +1,133 @@
+namespace bvisor
+
+// A short epoll result should not starve later level-triggered watches.
+// This is an ordering hint only. Never retain an epoll file, event data
+// or readiness between calls. Even reuse of every number below can only
+// change the first position visited in a fresh, checked interest set.
+@derive(Copy)
+struct EpollTurn {
+    listener: i32
+    group: i32
+    slot: u32
+    after: u64 = 0
+}
+
+struct EpollOrder {
+    recent: Vec<EpollTurn> = []
+}
+
+fn EpollOrder.forget(mut order: EpollOrder, listener: i32) {
+    let i = order.recent.len()
+    while i != 0 {
+        i = i - 1
+        if order.recent[i].listener == listener { let _ = order.recent.remove(i) ?? { return } }
+    }
+}
+
+priv fn EpollOrder.remember(mut order: EpollOrder, index: u64, turn: EpollTurn) {
+    if index < order.recent.len() { let _ = order.recent.remove(index) ?? { return } }
+    else if order.recent.len() >= UDP_POLL_FILES { let _ = order.recent.remove(0) ?? { return } }
+    order.recent.push(turn)
+}
+
+// On a different slot, compare two numbers in the current caller's
+// file table only. Shared event data or identical lists of registrations
+// do not imply that two epoll instances are the same.
+priv fn EpollOrder.find(order: EpollOrder, r: Request, turn: EpollTurn) -> u64 needs { Linux } {
+    let n = order.recent.len()
+    for i in 0..n {
+        let prev = order.recent[i]
+        if prev.listener == turn.listener && prev.group == turn.group && prev.slot == turn.slot { return i }
+    }
+    let tid = r.tid.to_i64()
+    let i = n
+    while i > 0 {
+        i = i - 1
+        let prev = order.recent[i]
+        if prev.listener != turn.listener || prev.group != turn.group { continue }
+        if !r.valid() { break }
+        if (Linux.compare_files(312, tid, tid, 0, turn.slot.to_i64(), prev.slot.to_i64()) ?? -1) == 0 { return i }
+    }
+    n
+}
+
+priv fn StreamWait.start_after(w: StreamWait, key: u64) -> u64 {
+    for i in 0..w.interests.len() {
+        if w.interests[i].watch_key() == key { return (i + 1) % w.interests.len() }
+    }
+    0
+}
+
+// Finish an event at a time on a page boundary. Linux returns the
+// number of complete records before a fault, or EFAULT for the first.
+priv fn epoll_copy(mut pins: SubmissionPins, r: Request, events: [u8]) -> u64 needs { Linux } {
+    if events.len() <= 4096 - (r.b & 4095) {
+        return if pins.output(r, r.b, events) == 0 { events.len()/12 } else { 0 }
+    }
+    let fields = Vec.with_capacity<AioSlice>(events.len()/6)
+    for i in 0..(events.len()/12) {
+        fields.push(AioSlice { address: r.b + i*12, size: 4 })
+        fields.push(AioSlice { address: r.b + i*12 + 4, size: 8 })
+    }
+    (copy_read(mut pins, r, events, fields) ?? 0)/12
+}
+
+fn StreamWait.deliver_epoll(w: StreamWait, count: u64, mut order: EpollOrder, access: InlineAccess) needs { Linux } {
+    let r = w.request
+    if count == 0 { r.respond(0, 0); return }
+    if !r.valid() { return }
+    let limit = std.num.min(count, r.c & 0xffffffff)
+    let turn = EpollTurn { listener: r.fd, group: r.tid.to_i32(), slot: r.a.to_u32() }
+    let index = order.recent.len()
+    let start = 0u64
+    if count > 1 && (limit < count || !order.recent.is_empty() || limit*12 > 4096 - (r.b & 4095)) {
+        if access.pidfd < 0 {
+            let group = request_group(r)
+            if group > 0 { turn.group = group }
+        }
+        index = order.find(r, turn)
+        if index < order.recent.len() { start = w.start_after(order.recent[index].after) }
+    }
+    let out = std.bytes.Bytes.with_capacity(limit*12)
+    for i in 0..w.interests.len() {
+        let item = w.interests[(i + start) % w.interests.len()]
+        if item.mask == 0 { continue }
+        turn.after = item.watch_key()
+        out.push_u32_le(item.mask)
+        out.push_u64_le(item.data)
+        if out.len() == limit*12 { break }
+    }
+    let pins = SubmissionPins { access }
+    defer release_pins(pins)
+    let delivered = epoll_copy(mut pins, r, out)
+    if delivered == 0 { r.respond(0, 14); return }
+    if r.complete(delivered, 0) && delivered < count {
+        if delivered < limit {
+            let left = delivered
+            for i in 0..w.interests.len() {
+                let item = w.interests[(i + start) % w.interests.len()]
+                if item.mask == 0 { continue }
+                left = left - 1
+                if left == 0 { turn.after = item.watch_key(); break }
+            }
+        }
+        order.remember(index, turn)
+    }
+}
+
+test "short epoll results rotate without retaining a file or previous result" {
+    let order = EpollOrder {}
+    for i in 0..(UDP_POLL_FILES + 3) {
+        order.remember(order.recent.len(), EpollTurn { listener: 1, group: 2, slot: i.to_u32() })
+    }
+    assert order.recent.len() == UDP_POLL_FILES && order.recent[0].slot == 3
+    order.remember(0, EpollTurn { listener: 4, group: 2, slot: 11, after: 25 })
+    order.forget(1)
+    assert order.recent.len() == 1 && order.recent[0].after == 25
+    let req = Request { tid: 2, fd: 4, id: 1, nr: 232, a: 11, b: 1, c: 1 }
+    let w = StreamWait { request: req, closer: -1, deadline: 0, interests: [
+        StreamInterest { number: 25, events: 1 }, StreamInterest { number: 9, events: 1 }] }
+    assert w.start_after(25) == 1 && w.start_after(9) == 0 && w.start_after(8) == 0
+    order.forget(4)
+    assert order.recent.is_empty()
+}
