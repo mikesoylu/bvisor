@@ -23186,6 +23186,30 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 if self.transfer_stops(flags):
                     self.assertGreaterEqual(counts[1] - counts[0], 36 * 2 - 4, counts)
 
+    def test_file_polls(self):
+        program = Path(__file__).with_name("file_poll.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            for nr in (7, 271):
+                with self.subTest(flags=flags, syscall=nr):
+                    report = self.dir / f"polls{i}-{nr}"
+                    out = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", str(nr),
+                                    stdin=program)
+                    self.assertEqual(out, "file polls passed\n")
+                    count = self.file_metrics(report)["file_polls_total"]
+                    if nr == 7:
+                        self.assertEqual(count, 0)
+                    else:
+                        self.assertGreaterEqual(count, 10)
+
+    def test_mixed_file_polls(self):
+        program = Path(__file__).with_name("mixed_file_poll.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"mixed{i}"
+                out = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "mixed file polls passed\n")
+                self.assertGreaterEqual(self.file_metrics(report)["file_polls_total"], 56)
+
     def test_file_counters(self):
         program = Path(__file__).with_name("file_counters.py").read_text()
         for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):

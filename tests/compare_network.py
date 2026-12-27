@@ -247,8 +247,23 @@ def observe_guest(samples, include_differences=False):
                 events.register(sender, select.EPOLLIN)
                 sender.send(b"closed")
                 seen[name + " refusal events"] = [m for _, m in events.poll(1)]
+                if include_differences:
+                    file_poll(name + " refusal", sender)
                 seen[name + " refusal error"] = sender.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
                 seen[name + " consumed"] = [m for _, m in events.poll(0)]
+
+    def file_poll(label, sock):
+        # An always-readable file wakes the call. Socket readiness
+        # still depends on the IP state, even with a positive timeout.
+        fd = os.memfd_create("ready")
+        try:
+            for nr in (7, 271):
+                rows = (ctypes.c_uint64 * 2)(fd | (1 << 32), sock.fileno() | (1 << 32))
+                timeout = (ctypes.c_long * 2)(0, 500_000_000)
+                rc = ctypes.CDLL(None).syscall(nr, rows, 2, timeout if nr == 271 else 0, 0, 8)
+                seen[f"{label} file poll {nr}"] = [rc, rows[0] >> 48, rows[1] >> 48]
+        finally:
+            os.close(fd)
 
     def mixed_wait(name, family, ip):
         # Native Linux keeps the short prefix out of the readable set
@@ -269,6 +284,7 @@ def observe_guest(samples, include_differences=False):
                     for target in (reader, peer):
                         poll.register(target, select.POLLIN)
                         ep.register(target, select.EPOLLIN)
+                    file_poll(name + " lowat", peer)
                     seen[name + " lowat poll"] = not poll.poll(0)
                     seen[name + " lowat epoll"] = not ep.poll(0)
                     os.write(writer, b"w")
@@ -277,6 +293,9 @@ def observe_guest(samples, include_differences=False):
                     seen[name + " pipe wake select"] = select.select([reader, peer], [], [], .1)[0] == [reader]
                     os.read(reader, 1)
                     client.sendall(b"cd")
+                    if peer.recvmsg(4, 0, socket.MSG_WAITALL | socket.MSG_PEEK)[0] != b"abcd":
+                        raise ValueError("missing complete record")
+                    file_poll(name + " complete", peer)
                     if peer.recvmsg(4, 0, socket.MSG_WAITALL)[0] != b"abcd":
                         raise ValueError("short prefix changed")
                 finally:
@@ -293,6 +312,7 @@ def observe_guest(samples, include_differences=False):
             read, write, _ = select.select([idle, udp], [idle], [], 0)
             seen[name + " idle readable"] = read == [idle]
             if include_differences:
+                file_poll(name + " idle", idle)
                 seen[name + " idle writable"] = write == [idle]
         with socket.socket(family) as server, socket.socket(family) as client:
             server.bind((ip, 0))

@@ -3,6 +3,7 @@ import argparse
 import inspect
 import json
 from pathlib import Path
+import statistics
 import subprocess
 import tempfile
 
@@ -321,7 +322,29 @@ def exercise():
     record("memory file readback", lambda: os.pread(duplicate, 7, 0).hex())
     record("memory file final seal", fcntl.fcntl, duplicate, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SEAL)
     record("memory file repeated seal", fcntl.fcntl, duplicate, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SEAL)
+
+    def readiness(nr, *items):
+        rows = (c.c_uint64 * len(items))(*((fd & 0xffffffff) | (mask << 32) | (42 << 48)
+                                            for fd, mask in items))
+        timeout = (c.c_long * 2)()
+        rc = libc.syscall(nr, rows, len(rows), timeout if nr == 271 else 0, 0, 8)
+        if rc < 0:
+            raise OSError(c.get_errno(), "poll")
+        return [rc, [row >> 48 for row in rows]]
+
+    def snapshot(label, *items):
+        for nr in (7, 271):
+            record(f"poll {nr} {label}", readiness, nr, *items)
+
+    snapshot("memory", (duplicate, 0xffff), (duplicate, 0), (duplicate, 1))
     os.close(duplicate)
+    snapshot("missing", (-1, 0xffff), (duplicate, 0))
+    rd, wr = os.pipe()
+    snapshot("empty pipe", (rd, 1), (wr, 4))
+    os.write(wr, b"x")
+    os.close(wr)
+    snapshot("hangup", (rd, 1), (rd, 0))
+    os.close(rd)
 
     # The slot number must not change the semantics of a file, pipe or
     # counter. Restore the original streams even when an operation fails.
@@ -353,6 +376,7 @@ def exercise():
     for name, flags in (("sum", 0), ("semaphore", os.EFD_SEMAPHORE)):
         event = os.eventfd(2, os.EFD_NONBLOCK | flags)
         twin = fcntl.fcntl(event, fcntl.F_DUPFD_CLOEXEC, 70)
+        snapshot(name, (event, 1), (twin, 5), (twin, 0))
         record(name + " short read", lambda: os.read(event, 4).hex())
         record(name + " scatter", counter_value, twin)
         record(name + " remaining", os.eventfd_read, event)
@@ -367,6 +391,7 @@ def exercise():
     poller = select.poll()
     poller.register(timer, select.POLLIN)
     record("timer ready", lambda: bool(poller.poll(2000)))
+    snapshot("expired timer", (timer, 1), (twin, 4))
     record("timer short read", lambda: os.read(twin, 7).hex())
     record("timer scatter", counter_value, timer)
     record("timer drained", counter_value, twin)
@@ -481,6 +506,60 @@ def virtual_view():
     print(json.dumps(results, sort_keys=True))
 
 
+def poll_cost():
+    """Measure ready and idle polls inside one running workload."""
+    import ctypes as c
+    import json
+    import os
+    import select
+    import socket
+    import time
+
+    samples = {}
+
+    def measure(name, slots, readable):
+        watch = select.poll()
+        for fd in slots:
+            watch.register(fd, select.POLLIN)
+        expected = [(fd, select.POLLIN) for fd in readable]
+        assert watch.poll(0) == expected
+        values = []
+        for _ in range(8):
+            start = time.monotonic_ns()
+            for _ in range(384):
+                watch.poll(0)
+            values.append((time.monotonic_ns() - start) / 384_000)
+        assert watch.poll(0) == expected
+        samples[name] = values[1:]
+
+    file = os.memfd_create("ready")
+    counter = os.eventfd(1)
+    reader, writer = os.pipe()
+    measure("Ready file", [file], [file])
+    measure("Ready eventfd", [counter], [counter])
+    measure("Idle pipe", [reader, writer], [])
+    # Use the raw ABI for ppoll so the array, timeout and null signal
+    # mask are identical for every sample.
+    libc = c.CDLL(None)
+    row = c.c_uint64(counter | (select.POLLIN << 32))
+    zero = (c.c_long * 2)()
+    args = (271, c.byref(row), 1, zero, 0, 8)
+    values = []
+    for _ in range(8):
+        start = time.monotonic_ns()
+        for _ in range(384):
+            rc = libc.syscall(*args)
+        values.append((time.monotonic_ns() - start) / 384_000)
+        assert rc == 1 and row.value >> 48 == select.POLLIN
+    samples["eventfd ppoll"] = values[1:]
+    with socket.socket(type=socket.SOCK_DGRAM) as a, socket.socket(type=socket.SOCK_DGRAM) as b:
+        measure("Idle UDP pair", [a, b], [])
+        measure("UDP and file", [a, file], [file])
+    for fd in (reader, writer, counter, file):
+        os.close(fd)
+    print(json.dumps(samples))
+
+
 def collect(runtime=None, platform=None, probe=exercise):
     script = inspect.getsource(probe) + f"\n{probe.__name__}()\n"
     python = ["/usr/bin/python3", "-ISB", "-c", script]
@@ -508,7 +587,21 @@ def main():
     parser.add_argument("--platform", choices=["systrap", "ptrace", "notify"])
     parser.add_argument("--strict", action="store_true", help="fail on differences with the selected reference")
     parser.add_argument("--virtual", action="store_true", help="compare virtual filesystem IDs and page residency with runsc")
+    parser.add_argument("--poll-cost", action="store_true", help="time repeated zero-timeout polls inside each guest")
     args = parser.parse_args()
+    if args.poll_cost:
+        if args.virtual or args.strict:
+            parser.error("--poll-cost measures time only and cannot be combined with --virtual or --strict")
+        linux = collect(probe=poll_cost)
+        runb = collect(args.runtime, args.platform, poll_cost)
+        runsc = collect(args.runsc, probe=poll_cost)
+        assert linux.keys() == runb.keys() == runsc.keys()
+        print("Median µs per zero-timeout call across seven batches of 384 calls")
+        print(f"{'Workload':18} {'Linux':>9} {'runb':>9} {'runsc':>9}")
+        for name in linux:
+            values = (statistics.median(view[name]) for view in (linux, runb, runsc))
+            print(f"{name:18} " + " ".join(f"{value:9.2f}" for value in values))
+        return
     if args.virtual:
         runb = collect(args.runtime, args.platform, virtual_view)
         runsc = collect(args.runsc, probe=virtual_view)
