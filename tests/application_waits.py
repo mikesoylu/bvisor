@@ -1311,8 +1311,14 @@ def launch(group):
     if not pid:
         if group:
             os.setpgid(0, 0)
-        signal.signal(signal.SIGCONT, lambda *_: os.write(ack, b"c"))
+        # A Python handler can be deferred between the interpreter's
+        # last signal check and a blocking read. Block before publishing
+        # readiness so even an immediate continuation is acknowledged.
+        mask = {signal.SIGCONT}
+        signal.pthread_sigmask(signal.SIG_BLOCK, mask)
         os.write(ack, b"r")
+        assert signal.sigwait(mask) == signal.SIGCONT
+        os.write(ack, b"c")
         os.read(read, 1)
         os._exit(31)
     assert os.read(ready, 1) == b"r"

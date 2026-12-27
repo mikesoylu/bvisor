@@ -242,7 +242,8 @@ def observe_guest():
 
 
 def signal_cost():
-    """Measure live stack queries, signal delivery and recovery after a handler."""
+    """Measure stack and action queries, signal delivery and handler return."""
+    import mmap
     import ctypes as c
     import json
     import os
@@ -286,7 +287,22 @@ def signal_cost():
     out[0] = 0
     after = measure(query)
     assert out[:] == alt[:]
-    print(json.dumps({"stack query": before, "self SIGUSR1": delivery, "query after return": after}))
+    # A shared setter cannot by itself establish the record. Time
+    # repeated private queries after the first successful copyout.
+    action = c.c_ulong * 4
+    shared = mmap.mmap(-1, mmap.PAGESIZE, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+    record = action.from_buffer(shared)
+    record[0] = signal.SIG_IGN
+    assert lib.syscall(13, signal.SIGUSR2, record, None, 8) == 0
+    current = action()
+
+    def disposition():
+        assert lib.syscall(13, signal.SIGUSR2, None, current, 8) == 0
+
+    disposition()
+    assert current[0] == signal.SIG_IGN
+    print(json.dumps({"stack query": before, "self SIGUSR1": delivery, "query after return": after,
+                      "action query": measure(disposition)}))
 
 
 def probe(runtime=None, platform=None, *, program_fn=observe_guest):

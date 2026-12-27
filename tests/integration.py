@@ -9399,6 +9399,65 @@ for mode in ('direct', 'vector', 'worker'):
         self.assertTrue(select.select([proc.stdout], [], [], 4)[0])
         self.assertEqual(proc.stdout.readline(), "canceled\n")
 
+    @unittest.skipUnless(TRACED, "listener exit required for an interrupted partial stream")
+    def test_checkpoint_stream_wait(self):
+        for op, prefix in [(45, False), (47, False), (299, False), (47, True), (299, True)]:
+            with self.subTest(op=op, prefix=prefix):
+                (self.bundle / "config.json").unlink(missing_ok=True)
+                self.checkpoint_guest(f"""
+import ctypes as c, errno, socket
+lib = c.CDLL(None, use_errno=True)
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen()
+a = socket.socket()
+a.connect(s.getsockname())
+b, _ = s.accept()
+reader = b.dup()
+assert reader.fileno() < 512
+buf = c.create_string_buffer(8)
+vec = (c.c_ulong * 2)(c.addressof(buf), 8)
+msg = (c.c_ulong * 8)(0, 0, c.addressof(vec), 1, 0, 0, 0, 987)
+name = c.create_string_buffer(128)
+size = c.c_uint(128)
+seen = []
+signal.signal(signal.SIGUSR1, lambda number, frame: seen.append(number))
+if {prefix}:
+    a.sendall(b'ab')
+args = {{45: (buf, 8, socket.MSG_WAITALL, name, c.byref(size)),
+        47: (msg, socket.MSG_WAITALL),
+        299: (msg, 1, socket.MSG_WAITALL, None)}}
+os.write(1, b'ready\\n')
+n = lib.syscall({op}, reader.fileno(), *args[{op}])
+code = c.get_errno()
+assert seen == [signal.SIGUSR1], (n, code, seen)
+if {prefix}:
+    assert n == (1 if {op} == 299 else 2), (n, code)
+    assert {op} != 299 or msg[7] == 2
+    assert buf.raw[:2] == b'ab'
+else:
+    assert n == -1 and code == errno.EINTR, (n, code)
+    assert msg[7] == 987 and buf.raw == bytes(8)
+a.sendall(b'z')
+assert b.recv(8) == b'z'
+""")
+                self.await_syscall("source", str(op), redirected=True)
+                image = self.dir / f"stream-{op}-{prefix}"
+                if prefix:
+                    self.call("checkpoint", "--image-path", image, "source", code=1)
+                    self.assertFalse((image / "state.img").exists())
+                    names = ("source",)
+                else:
+                    self.call("checkpoint", "--leave-running", "--image-path", image, "source")
+                    self.call("restore", "-d", "-b", self.bundle, "--image-path", image, "restored",
+                              background=True)
+                    names = ("source", "restored")
+                for name in names:
+                    self.await_syscall(name, str(op), redirected=True)
+                    self.call("kill", name, "USR1")
+                    self.assertEqual(json.loads(self.call("wait", name))["exitStatus"], 0)
+                    self.call("delete", "-f", name)
+
     def test_checkpoint_blocked_socket(self):
         for i, op in enumerate(("accept", "recvfrom", "recvmsg")):
             with self.subTest(op=op):
@@ -22455,7 +22514,7 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
 
     def test_signal_records(self):
         self.call("do", "python3", "-ISB", "-c", application_delivery.SIGNAL_RECORDS, "family")
-        for mode in ("private", "shared", "fault", "copy"):
+        for mode in ("private", "shared", "fault", "copy", "shared-output", "failed-output", "oneshot"):
             values = []
             for repeats in (0, 48):
                 path = self.dir / f"actions-{mode}-{repeats}"
@@ -22463,7 +22522,14 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
                           application_delivery.SIGNAL_RECORDS, mode, str(repeats))
                 values.append(next(int(row.split()[-1]) for row in path.read_text().splitlines()
                                    if row.startswith("bvisor_task_completions_total")))
-            expected = 48 if TRACED and mode == "private" else 0
+            # The first private query after an uncertain setter runs in
+            # Linux. Later calls can use the exact record returned there.
+            expected = 0
+            if TRACED:
+                if mode == "private":
+                    expected = 48
+                elif mode in ("shared", "fault", "copy"):
+                    expected = 47
             self.assertEqual(values[1] - values[0], expected, (mode, values))
 
     def test_signal_changes(self):
@@ -23361,6 +23427,25 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 out = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=program)
                 self.assertEqual(out, "mixed file polls passed\n")
                 self.assertGreaterEqual(self.file_metrics(report)["file_polls_total"], 56)
+
+    def test_vector_import(self):
+        program = Path(__file__).with_name("vector_import.py").read_text()
+        for flags in ([], ["--fuse=compat"]):
+            with self.subTest(flags=flags):
+                self.call(*flags, "do", "python3", "-ISB", "-", stdin=program)
+
+    def test_file_nowait(self):
+        program = Path(__file__).with_name("file_nowait.py").read_text()
+        for i, flags in enumerate(([], ["--ignore-cgroups"])):
+            counts = []
+            for repeats in (0, 23):
+                path = self.dir / f"nowait-{i}-{repeats}"
+                self.call(*flags, "--final-metrics-log", path, "do", "python3", "-ISB", "-", str(repeats),
+                          stdin=program)
+                counts.append(self.file_metrics(path)["descriptors_total"])
+            if self.transfer_stops(flags):
+                # Four pipe decisions and five decisions per counter.
+                self.assertAlmostEqual(counts[1] - counts[0], 23 * 14, delta=4, msg=(flags, counts))
 
     def test_file_counters(self):
         program = Path(__file__).with_name("file_counters.py").read_text()
@@ -27655,6 +27740,18 @@ print(os.getpid())
                 self.assertGreaterEqual(counts[stage][0], 16, counts)
                 self.assertGreaterEqual(counts[stage][1], 16, counts)
 
+    @unittest.skipUnless(TRACED, "restoring a receive prefix requires a syscall exit stop")
+    def test_stream_interruption(self):
+        program = Path(__file__).with_name("stream_interruption.py").read_text()
+        self.assertEqual(self.call("do", "python3", "-ISB", "-", stdin=program),
+                         "interrupted TCP prefixes passed\n")
+
+    def test_stream_batches(self):
+        program = Path(__file__).with_name("stream_batches.py").read_text()
+        mode = "signal" if TRACED else "timeout"
+        self.assertEqual(self.call("do", "python3", "-ISB", "-", mode, stdin=program),
+                         "short TCP batches passed\n")
+
     def test_stream_vectors(self):
         program = Path(__file__).with_name("stream_vectors.py").read_text()
         for n, flags in enumerate(([], ["--fuse=compat"], ["--network=sandbox"])):
@@ -28133,7 +28230,10 @@ pause()
                     tracked = TRACED
                     positional = 128
                     middle = counters()
-                    barrier = int(TRACED)
+                    # The traced barrier now includes both the short
+                    # stdout write and the blocking stdin read, even
+                    # when worker writes use a separate charge domain.
+                    barrier = 2 * int(TRACED)
                     expected = before[0] + barrier + positional + 64 * (int(TRACED) + int(tracked))
                     self.assertEqual(middle[:2], (expected, before[1]))
                     # With a separate memory controller Linux must charge

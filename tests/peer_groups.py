@@ -80,9 +80,10 @@ for kind in (socket.SOCK_STREAM, socket.SOCK_SEQPACKET):
 
 # No credentials are queried before the peer exits. A successful
 # getpeername can establish the mapping while it is still connected.
-# The other path first asks while the peer is waitable, then reaps it.
+# Also try the first group query while waitable or only after reaping.
+# A late query must use the socket's identities without a saved PID.
 for kind in (socket.SOCK_STREAM, socket.SOCK_SEQPACKET):
-    for stage in ("waitable", "name"):
+    for stage in ("waitable", "name", "reaped"):
         with socket.socket(socket.AF_UNIX, kind) as listener:
             address = b"\0peer-identity-" + os.urandom(12)
             listener.bind(address)
@@ -104,6 +105,12 @@ for kind in (socket.SOCK_STREAM, socket.SOCK_SEQPACKET):
                     assert source.getsockopt(1, 59, length + 4) == expected
                 source.close()
                 assert os.waitpid(child, 0) == (child, 0)
+                if stage == "reaped" and length:
+                    size = c.c_int(length - 1)
+                    data = c.create_string_buffer(b"!" * length, length)
+                    assert lib.getsockopt(alias.fileno(), 1, 59, data, c.byref(size)) == -1
+                    assert c.get_errno() == errno.ERANGE and size.value == length
+                    assert data.raw == b"!" * length
                 assert alias.getsockopt(1, 59, length + 4) == expected, (kind, stage)
                 assert struct.unpack("=iII", alias.getsockopt(1, 17, 12)) == (
                     child, os.geteuid(), os.getegid())

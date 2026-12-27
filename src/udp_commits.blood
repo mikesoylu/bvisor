@@ -1,18 +1,22 @@
 namespace bvisor
 
-// Redirected UDP reads and blocked TCP sends pass through the listener.
+// Redirected UDP reads and blocking TCP transfers use the listener.
 // Linux can accept the reply while the task is leaving its interruptible
-// wait. Keep only the scalar result until that same syscall's exit stop.
-// The original arguments already belong to PendingTranslation.
-@derive(Copy)
+// wait. Retain counts and timeout state until the same syscall exits.
+// Only PendingTranslation holds the original syscall arguments.
 struct DatagramCommit {
     listener: i32
     id: u64
     nr: u32
     slot: u64
     pc: u64
+    prefix: bool = false
     accepted: bool = false
     value: u64 = 0
+    batch: RouteBatch = RouteBatch {}
+    partial: u64 = 0
+    stream: u64 = 0
+    interrupted: u32 = 0
 }
 
 struct DatagramReplies {
@@ -22,13 +26,56 @@ struct DatagramReplies {
 // Called only after verifying the inert sendto marker, original call,
 // instruction pointer and pending redirect for this TID. Each traced
 // thread can have at most one operation in this state.
-fn DatagramReplies.arm(mut d: DatagramReplies, r: Request, pc: u64) {
-    if r.fd < 0 || r.tid == 0 || !high_socket_call(r.nr.to_u64(), r.a) { return }
+fn DatagramReplies.arm(mut d: DatagramReplies, r: Request, pc: u64, docker: bool = false) {
+    if r.fd < 0 || r.tid == 0 || !stopped_socket_call(r.nr.to_u64(), r.a, r.c, r.d, r.e, docker) { return }
     match r.nr {
         0 | 19 | 45 | 46 | 47 | 299 => d.pending.insert(r.tid.to_i32(), DatagramCommit {
             listener: r.fd, id: r.id, nr: r.nr, slot: r.a, pc }),
         _ => {},
     }
+}
+
+// A TCP wait can consume several prefixes before the interrupt.
+// Advance the cumulative count only after successful copyout. A
+// datagram or send still has exactly one immutable result.
+fn DatagramReplies.received(mut d: DatagramReplies, r: Request, count: u64) {
+    if d.pending.is_empty() || (r.nr != 45 && r.nr != 47) || count == 0 { return }
+    let t = r.tid.to_i32()
+    let p = d.pending.remove(t) ?? { return }
+    if (!p.accepted || p.prefix) && count > p.value && p.listener == r.fd && p.id == r.id &&
+        p.nr == r.nr && p.slot == r.a {
+        p.accepted = true
+        p.prefix = true
+        p.value = count
+    }
+    d.pending.insert(t, p)
+}
+
+// A batch can have both full entries and one partially consumed
+// stream read. No guest address or packet data is retained here.
+fn DatagramReplies.batch_progress(mut d: DatagramReplies, r: Request, batch: RouteBatch, partial: u64,
+    stream: u64, deadline: u64, waiting: bool) {
+    if d.pending.is_empty() || r.nr != 299 || (r.d & 2) != 0 || (batch.done == 0 && partial == 0) ||
+        batch.limit == 0 || batch.limit > ROUTE_MESSAGES || batch.limit > (r.c & 0xffffffff) ||
+        batch.done > batch.limit || (partial > 0 && batch.done == batch.limit) || partial > 0xffffffff { return }
+    let t = r.tid.to_i32()
+    let p = d.pending.remove(t) ?? { return }
+    if (!p.accepted || p.prefix) && p.listener == r.fd && p.id == r.id && p.nr == r.nr && p.slot == r.a &&
+        (batch.done > p.batch.done || (batch.done == p.batch.done && partial > p.partial)) {
+        p.accepted = true
+        p.prefix = true
+        p.value = batch.done
+        p.batch = batch
+        p.partial = partial
+        p.stream = stream
+        p.interrupted = 0
+        if waiting && stream != 0 && partial == 0 && batch.done > 0 && batch.done < batch.limit {
+            // The pending socket error reflects the interrupted
+            // receive timeout, independent of the batch deadline.
+            p.interrupted = if deadline == 0 { 512 } else { 4 }
+        }
+    }
+    d.pending.insert(t, p)
 }
 
 fn DatagramReplies.accept(mut d: DatagramReplies, r: Request, value: u64, code: u32) {
@@ -42,27 +89,29 @@ fn DatagramReplies.accept(mut d: DatagramReplies, r: Request, value: u64, code: 
     d.pending.insert(t, p)
 }
 
-fn DatagramReplies.finish(mut d: DatagramReplies, tid: i32, original: [u8]) -> Option<u64> {
+fn DatagramReplies.finish(mut d: DatagramReplies, tid: i32, original: [u8]) -> Option<DatagramCommit> {
     if d.pending.is_empty() { return .None }
     let p = d.pending.remove(tid) ?? { return .None }
     if !p.accepted || original.len() != REG_SIZE ||
         std.bytes.load_u64_le(original, 120) != p.nr.to_u64() ||
         std.bytes.load_u64_le(original, 112) != p.slot ||
         std.bytes.load_u64_le(original, 128) != p.pc { return .None }
-    .Some(p.value)
+    .Some(move p)
 }
 
 // An ordinary return, including a native partial success, is final.
 // Only an interrupted inert marker may have lost an accepted result.
-fn reconcile_datagram(mut regs: std.bytes.Bytes, committed: Option<u64>) {
-    let .Some(value) = committed else { return }
+fn reconcile_datagram(mut regs: std.bytes.Bytes, committed: Option<DatagramCommit>) -> bool {
+    let .Some(p) = committed else { return false }
     if regs.len() != REG_SIZE || std.bytes.load_u64_le(regs, 120) != 44 ||
         std.bytes.load_u64_le(regs, 112) != REDIRECT_INVALID ||
         std.bytes.load_u64_le(regs, 104) != 0 || std.bytes.load_u64_le(regs, 96) != 0 ||
         std.bytes.load_u64_le(regs, 56) != 0 || std.bytes.load_u64_le(regs, 72) != REDIRECT_INVALID ||
-        std.bytes.load_u64_le(regs, 64) != REDIRECT_INVALID { return }
+        std.bytes.load_u64_le(regs, 64) != REDIRECT_INVALID { return false }
     let result = std.bytes.load_u64_le(regs, 80)
-    if result == 0xfffffffffffffffc || result == 0xfffffffffffffe00 { regs.put_u64_le(80, value) }
+    if result != 0xfffffffffffffffc && result != 0xfffffffffffffe00 { return false }
+    regs.put_u64_le(80, p.value)
+    p.prefix && p.nr == 299
 }
 
 test "datagram commit follows one marker, one notification and one stopped syscall" {
@@ -90,21 +139,90 @@ test "datagram commit follows one marker, one notification and one stopped sysca
         d.accept(r, value, 0)
         d.accept(r, value + 1, 0)
         let committed = d.finish(40, original)
-        assert (committed ?? 17) == value && d.finish(40, original).is_none()
+        assert committed is .Some(p) && p.value == value && d.finish(40, original).is_none()
         let regs = original.clone()
         redirect_to_listener(mut regs)
         for code in [0xfffffffffffffffcu64, 0xfffffffffffffe00] {
             regs.put_u64_le(80, code)
-            reconcile_datagram(mut regs, committed)
+            let _ = reconcile_datagram(mut regs, committed)
             assert std.bytes.load_u64_le(regs, 80) == value
         }
         regs.put_u64_le(80, 2)
-        reconcile_datagram(mut regs, committed)
+        let _ = reconcile_datagram(mut regs, committed)
         assert std.bytes.load_u64_le(regs, 80) == 2
         regs.put_u64_le(80, 0xfffffffffffffe00)
         regs.put_u64_le(112, 512)
-        reconcile_datagram(mut regs, committed)
+        let _ = reconcile_datagram(mut regs, committed)
         assert std.bytes.load_u64_le(regs, 80) == 0xfffffffffffffe00
+    }
+}
+
+test "a batch receipt advances by whole entries and then by the partial length" {
+    let d = DatagramReplies {}
+    let r = Request { fd: 12, id: 8, tid: 9, nr: 299, a: 3, b: 0x4000, c: 2 }
+    let original = std.bytes.Bytes.zeroed(REG_SIZE)
+    original.put_u64_le(120, r.nr.to_u64())
+    original.put_u64_le(112, r.a)
+    original.put_u64_le(128, 9000)
+    for mode in 0..5 {
+        let b = RouteBatch { limit: 2, done: 1 }
+        let deadline = if mode == 0 { 0u64 } else { 50u64 }
+        d.arm(r, 9000)
+        let other = r
+        other.id = 9
+        d.batch_progress(other, b, 8, 405, deadline, true)
+        d.batch_progress(r, b, 0, 404, deadline, mode != 4)
+        if mode == 2 || mode == 3 {
+            d.batch_progress(r, b, 5, 404, deadline, true)
+            d.batch_progress(r, b, 3, 404, deadline, true)
+        }
+        if mode == 3 {
+            b.done = 2
+            d.batch_progress(r, b, 0, 404, deadline, false)
+            d.batch_progress(r, b, 2, 404, deadline, false)
+        }
+        let reply = d.finish(9, original)
+        let .Some(p) = reply else { fail Error { message: "missing batch result" } }
+        assert p.stream == 404 && p.value == b.done
+        assert p.interrupted == (if mode == 0 { 512u32 } else if mode == 1 { 4u32 } else { 0u32 })
+        assert p.partial == (if mode == 2 { 5u64 } else { 0u64 })
+        let frame = original.clone()
+        redirect_to_listener(mut frame)
+        frame.put_u64_le(80, 1)
+        assert !reconcile_datagram(mut frame, reply)
+        frame.put_u64_le(80, 0xfffffffffffffffc)
+        assert reconcile_datagram(mut frame, reply)
+        assert std.bytes.load_u64_le(frame, 80) == b.done && d.finish(9, original).is_none()
+    }
+}
+
+test "only a matching stream receive can advance its committed prefix" {
+    for nr in [45u32, 47] {
+        for slot in [3u64, 512] {
+            let d = DatagramReplies {}
+            let r = Request { fd: 5, id: 8, tid: 9, nr, a: slot, b: 0x1000,
+                c: if nr == 47 { 256 } else { 8 }, d: if nr == 45 { 256 } else { 0 } }
+            let frame = std.bytes.Bytes.zeroed(REG_SIZE)
+            frame.put_u64_le(120, nr.to_u64())
+            frame.put_u64_le(112, slot)
+            frame.put_u64_le(128, 9000)
+            d.arm(r, 9000)
+            d.received(r, 0)
+            assert d.finish(9, frame).is_none()
+            d.arm(r, 9000)
+            d.received(r, 2)
+            d.received(r, 5)
+            d.received(r, 3)
+            let other = r
+            other.id = 10
+            d.received(other, 7)
+            d.accept(r, 8, 0)
+            assert d.finish(9, frame) is .Some(p) && p.value == 5 && d.finish(9, frame).is_none()
+            d.arm(r, 9000)
+            d.accept(r, 3, 0)
+            d.received(r, 8)
+            assert d.finish(9, frame) is .Some(p) && p.value == 3
+        }
     }
 }
 
@@ -130,10 +248,10 @@ test "a committed stream prefix survives one interruption on its own redirect" {
                 let regs = original.clone()
                 redirect_to_listener(mut regs)
                 regs.put_u64_le(80, 0xfffffffffffffe00)
-                reconcile_datagram(mut regs, committed)
+                let _ = reconcile_datagram(mut regs, committed)
                 assert std.bytes.load_u64_le(regs, 80) == 93
                 regs.put_u64_le(80, 7)
-                reconcile_datagram(mut regs, committed)
+                let _ = reconcile_datagram(mut regs, committed)
                 assert std.bytes.load_u64_le(regs, 80) == 7
             }
         }

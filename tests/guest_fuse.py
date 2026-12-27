@@ -129,6 +129,16 @@ with concurrent.futures.ThreadPoolExecutor(18) as pool:
     assert first.result(2) == b"abc" and second.result(2) == b"de"
     contents = bytes(range(256)) * 512
     buffers = [bytearray(50000), bytearray(81072)]
+    # Even when the first entry fills the entire request, the last
+    # address must be checked before the daemon sees a file operation.
+    page = ctypes.create_string_buffer(len(contents))
+    vec = (ctypes.c_ulong * 4)(ctypes.addressof(page), len(contents), -1, 0)
+    for nr in (19, 20, 295, 296):
+        def invalid_vector():
+            rc = libc.syscall(nr, alias, vec, 2, 0, 0)
+            return rc, ctypes.get_errno()
+        assert pool.submit(invalid_vector).result(2) == (-1, errno.EFAULT)
+    assert os.lseek(fd, 0, os.SEEK_CUR) == 5
     work = pool.submit(os.preadv, fd, buffers, 1024)
     unique, offset, size = read_request()
     assert (offset, size) == (1024, len(contents))

@@ -4,6 +4,7 @@ namespace bvisor
 // preserves atomicity between writers, including packet-mode pipes.
 // Never change O_NONBLOCK on a file shared with the application.
 const PIPE_ATOMIC: u64 = 4096
+const PIPE_AGAIN: u32 = 0xfffffffe
 
 // Larger writes may stop after the first packet or a partial merge.
 // Only an already nonblocking writer can accept that result without
@@ -12,10 +13,38 @@ priv fn pipe_write_size(size: u64, flags: i32) -> bool {
     size > 0 && size <= WORKER_WRITE && (size <= PIPE_ATOMIC || (flags & 0x800) != 0)
 }
 
+// If worker writes would charge a different cgroup, never submit a
+// payload. A full private pipe can still answer EAGAIN. POLLOUT alone
+// misses writes that fit in the last page, and an absent reader must
+// still cause SIGPIPE in the caller.
+priv fn full_pipe(k: Kernel, r: Request, fd: i32, op: FileOperation) -> bool needs { Linux } {
+    if !k.aio.is_empty() || !k.io_rings.is_empty() || k.vfs.tables.owners.len() != 1 ||
+        !r.at_transfer_stop() || (r.nr != 1 && r.nr != 20) { return false }
+    let flags = Linux.fcntl(fd, 3, 0) ?? { return false }
+    if (flags & (O_PATH | 0x803)) != 0x801 { return false }
+    let capacity = Linux.fcntl(fd, 1032, 0) ?? { return false }
+    if capacity <= 0 { return false }
+    let size = std.bytes.Bytes.zeroed(4)
+    let _ = Linux.ioctl(fd, 0x541b, mut size.slice_mut(0, 4)) ?? { return false }
+    if std.bytes.load_u32_le(size, 0) != capacity.to_u32() ||
+        !k.vfs.tables.private_pipe(r.tid.to_i32(), op.target) { return false }
+    let t = synchronous_transfer(r, op, false) ?? { return false }
+    if !t.write || t.size == 0 || t.size > WORKER_WRITE { return false }
+    for part in t.buffers {
+        if !file_output_range(part.address, part.size) { return false }
+    }
+    let fds = [fd.to_u64() | (4u64 << 32)]
+    (Linux.poll(mut fds, 1, 0) ?? -1) == 0 && r.valid()
+}
+
 fn pipe_write(mut k: Kernel, r: Request, fd: i32, op: FileOperation)
     -> Option<u64> needs { Linux } fails { std.os.Errno } {
-    if !op.current || (r.nr == 328 && r.flags6 != 0) || (fs_type(fd) ?? 0) != 0x50495045 ||
-        !shared_charge_domain(k.group) { return .None }
+    if !op.current || (r.nr == 328 && r.flags6 != 0) || (fs_type(fd) ?? 0) != 0x50495045 { return .None }
+    if !shared_charge_domain(k.group) {
+        if !full_pipe(k, r, fd, op) { return .None }
+        k.vfs.descriptors = k.vfs.descriptors + 1
+        fail std.os.Errno { code: 11 }
+    }
     let t = synchronous_transfer(r, op, false) ?? { return .None }
     if !t.write || t.size == 0 || t.size > WORKER_WRITE { return .None }
     let flags = if t.size > PIPE_ATOMIC { Linux.fcntl(fd, 3, 0)? } else { 0i32 }
@@ -29,6 +58,10 @@ fn pipe_write(mut k: Kernel, r: Request, fd: i32, op: FileOperation)
     let reply = file_reply(k.vfs.worker, fd, packet, 4, true)?
     let size = std.bytes.load_u32_le(reply, 4)
     if size == PIPE_RETRY { return .None }
+    if size == PIPE_AGAIN {
+        k.vfs.descriptors = k.vfs.descriptors + 1
+        fail std.os.Errno { code: 11 }
+    }
     if size.to_u64() > t.size { fail std.os.Errno { code: 5 } }
     k.vfs.pipe_writes = k.vfs.pipe_writes + 1
     k.vfs.descriptors = k.vfs.descriptors + 1
@@ -54,7 +87,10 @@ fn worker_pipe_write(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Linu
     let n = try {
         Linux.write_vector(328, 2, [payload, data.len() - 4], 1, -1, 0, FILE_NOWAIT.to_i64())?.to_u32()
     } catch {
-        std.os.Errno { code: 11 } | std.os.Errno { code: 32 } | std.os.Errno { code: 95 } => PIPE_RETRY,
+        std.os.Errno { code: 11 } => {
+            if (Linux.fcntl(2, 3, 0)? & 0x800) != 0 { PIPE_AGAIN } else { PIPE_RETRY }
+        },
+        std.os.Errno { code: 32 } | std.os.Errno { code: 95 } => PIPE_RETRY,
         _ => ?,
     }
     reply.put_u32_le(4, n)

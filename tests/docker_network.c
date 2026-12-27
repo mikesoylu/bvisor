@@ -875,6 +875,39 @@ static void stream_threshold(int sender, int reader) {
     close(alias);
 }
 
+static volatile sig_atomic_t receive_signals;
+
+static void record_receive(int sig) {
+    if (sig == SIGUSR1) receive_signals++;
+}
+
+/* Signal only after the last byte is visible in the second vector.
+ * The task cannot retry an already consumed prefix after the signal. */
+static void interrupt_receive(int writer, int reader) {
+    char *data = mmap(NULL, 8, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    assert(data != MAP_FAILED);
+    struct sigaction saved, action = {.sa_handler = record_receive};
+    sigemptyset(&action.sa_mask);
+    assert(!sigaction(SIGUSR1, &action, &saved));
+    struct iovec items[] = {{data, 2}, {data + 2, 6}};
+    struct msghdr msg = {.msg_iov=items, .msg_iovlen=2};
+    assert(send(writer, "abc", 3, MSG_NOSIGNAL) == 3);
+    pid_t parent = getpid(), child = fork();
+    assert(child >= 0);
+    if (!child) {
+        for (int i = 0; i < 2000 && ((volatile char *)data)[2] != 'c'; i++) usleep(1000);
+        assert(data[2] == 'c' && !kill(parent, SIGUSR1));
+        _exit(0);
+    }
+    assert(recvmsg(reader, &msg, MSG_WAITALL) == 3 && !memcmp(data, "abc", 3));
+    int status;
+    assert(waitpid(child, &status, 0) == child && !status);
+    assert(receive_signals == 1);
+    assert(recv(reader, data, 8, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+    assert(!sigaction(SIGUSR1, &saved, NULL));
+    assert(!munmap(data, 8));
+}
+
 static volatile sig_atomic_t pipe_signals;
 
 static void record_pipe(int sig) {
@@ -899,6 +932,7 @@ static void stream_messages(void) {
     assert(peer >= 0);
     close(listener);
     stream_threshold(client, peer);
+    interrupt_receive(client, peer);
     struct iovec pieces[2] = {{"he", 2}, {"llo", 3}};
     struct msghdr message = {.msg_iov=pieces, .msg_iovlen=2};
     assert(sendmsg(client, &message, MSG_NOSIGNAL) == 5);

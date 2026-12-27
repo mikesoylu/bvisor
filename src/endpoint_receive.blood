@@ -85,10 +85,30 @@ priv fn endpoint_attempt(mut w: RouteWait, ep: EndpointRead, mut pins: Submissio
     true
 }
 
-fn endpoint_error(w: RouteWait, code: u32) needs { Linux } {
-    if w.batch.done != 0 { w.batch.finish(w.request) }
-    else if w.progress == 0 { w.request.respond(0, code) }
-    else { w.request.respond(w.progress, 0) }
+// A timeout after a partial WAITALL completes a short message.
+// recvmmsg always returns the number of published lengths. Never
+// interpret bytes of the last entry as a count of messages.
+fn endpoint_error(w: RouteWait, code: u32) needs { Linux, std.sys.Clock } {
+    if w.request.nr != 299 {
+        if w.progress == 0 { w.request.respond(0, code) }
+        else { w.request.respond(w.progress, 0) }
+        return
+    }
+    let batch = w.batch
+    if w.progress > 0 {
+        let pins = SubmissionPins {}
+        defer release_pins(pins)
+        try {
+            route_length(mut pins, endpoint_entry(w)?, w.progress)?
+            let _ = batch.advance()
+        } catch {
+            std.os.Errno { code: fault } => {
+                if batch.done == 0 { w.request.respond(0, fault.to_u32()); return }
+            },
+        }
+    }
+    if batch.done != 0 { batch.finish(w.request) }
+    else { w.request.respond(0, code) }
 }
 
 // Complete a batch up to the first blocked entry, without keeping any
@@ -102,19 +122,30 @@ priv fn drain_endpoint(mut w: RouteWait, ep: EndpointRead, access: InlineAccess)
     while true {
         if !endpoint_attempt(mut w, ep, mut pins)? { return false }
         if w.request.nr != 299 { w.request.respond(w.progress, 0); return true }
-        route_length(mut pins, endpoint_entry(w)?, w.progress)?
+        // A failed length copy must not be attempted again by
+        // endpoint_error. Only a successful copy commits an entry.
+        let length = w.progress
+        w.progress = 0
+        route_length(mut pins, endpoint_entry(w)?, length)?
         if !w.batch.advance() { w.batch.finish(w.request); return true }
         w.deadline = 0
-        w.progress = 0
         w.io = snapshot_vectors(endpoint_entry(w)?, 0, ip_iov_limit(ep.family))?
     }
     false
 }
 
-fn endpoint_read(mut w: RouteWait, ep: EndpointRead, access: InlineAccess) -> bool needs { Linux, std.sys.Clock } {
-    try { drain_endpoint(mut w, ep, access)? } catch {
+fn endpoint_read(mut w: RouteWait, ep: EndpointRead, access: InlineAccess, mut replies: DatagramReplies)
+    -> bool needs { Linux, std.sys.Clock } {
+    let before = w.progress
+    let done = try { drain_endpoint(mut w, ep, access)? } catch {
         std.os.Errno { code } => { endpoint_error(w, code.to_u32()); true },
     }
+    if w.request.nr == 299 && (w.request.d & 2) == 0 && (ep.protocol == 6 || ep.protocol == 17) {
+        replies.batch_progress(w.request, w.batch, w.progress, w.cookie, w.deadline, !done)
+    } else if ep.protocol == 6 && (w.io.flags & 2) == 0 && w.progress > before {
+        replies.received(w.request, w.progress)
+    }
+    done
 }
 
 priv fn start_endpoint_read(mut d: RouteDomain, channel: i32, r: Request, sixth: u64, access: InlineAccess)
@@ -217,7 +248,19 @@ fn queue_endpoint_read(mut d: RouteDomain, ep: EndpointRead, fd: i32, r: Request
         if batch.limit == 0 { r.respond(0, 0); return false }
     }
     let w = endpoint_wait(ep, fd, r, sixth, batch, d.udp.tcp.thresholds)?
-    if endpoint_read(mut w, ep, access) {
+    if ep.local_stream && r.nr == 299 {
+        // Use the already held description. A concurrent reuse of
+        // the guest descriptor must not move a pending error.
+        w.cookie = route_cookie(fd)?
+        if (r.d & 0x2000) == 0 && d.udp.tcp.by_cookie.lookup(w.cookie) is .Some(i) {
+            let code = d.udp.tcp.sockets[i].ip.error
+            if code == 4 || code == 512 {
+                d.udp.tcp.sockets[i].ip.error = 0
+                fail std.os.Errno { code: code.to_i32() }
+            }
+        }
+    }
+    if endpoint_read(mut w, ep, access, mut d.udp.replies) {
         if ep.stamp_cookie != 0 { d.udp.tcp.after_read(ep, fd) }
         close(w.read_watch)
         return false

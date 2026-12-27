@@ -93,7 +93,7 @@ static void test_shm_pids(void) {
 
 // A connected socket preserves its original peer's supplementary
 // groups across changes to the peer's identity and process exit.
-enum first_peer_query { LIVE_CREDENTIALS, LIVE_NAME, WAITABLE_GROUPS };
+enum first_peer_query { LIVE_CREDENTIALS, LIVE_NAME, WAITABLE_GROUPS, REAPED_GROUPS };
 
 static void test_reaped_peer(enum first_peer_query first) {
     int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -140,6 +140,11 @@ static void test_reaped_peer(enum first_peer_query first) {
     }
     int status;
     CHECK(waitpid(child, &status, 0) == child && status == 0);
+    if (first == REAPED_GROUPS) {
+        size = sizeof(gid_t);
+        CHECK(getsockopt(alias, SOL_SOCKET, SO_PEERGROUPS, groups, &size) == -1 && errno == ERANGE);
+        CHECK(size == 3 * sizeof(gid_t) && groups[0] == 0 && groups[3] == 222);
+    }
     size = sizeof(peer);
     CHECK(getsockopt(alias, SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0);
     CHECK(size == sizeof(peer) && peer.pid == child && peer.uid == 123 && peer.gid == 456);
@@ -1983,6 +1988,7 @@ int main(int argc, char **argv) {
     test_reaped_peer(LIVE_CREDENTIALS);
     test_reaped_peer(LIVE_NAME);
     test_reaped_peer(WAITABLE_GROUPS);
+    test_reaped_peer(REAPED_GROUPS);
     test_shm_pids();
     test_thread_credentials();
     test_queue_transfer(1);

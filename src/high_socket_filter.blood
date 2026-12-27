@@ -12,21 +12,21 @@ fn high_socket_call(nr: u64, slot: u64) -> bool {
     }
 }
 
-// The Docker bridge can trace named receives and message reads
-// in every slot. The filter checks the profile and batch shape.
+// Traced WAITALL and batch receives retain consumed prefixes in
+// every slot. Docker also traces named receives and single messages.
 // A parked call must retain its original full-width arguments.
-fn stopped_socket_call(nr: u64, slot: u64, count: u64, name: u64, docker: bool) -> bool {
-    (docker && (nr == 47 || (nr == 299 && (count & 0xffffffff) == 1 && name == 0))) ||
-        (nr == 45 && name != 0) || high_socket_call(nr, slot)
+fn stopped_socket_call(nr: u64, slot: u64, count: u64, flags: u64, name: u64, docker: bool) -> bool {
+    (docker && nr == 47) || (nr == 299 && (count & 0xffffffff) != 0) ||
+        (nr == 47 && (count & 256) != 0) || (nr == 45 && (name != 0 || (flags & 256) != 0)) || high_socket_call(nr, slot)
 }
 
 fn redirected_socket_call(nr: u64, original: [u8], docker: bool) -> bool {
     original.len() == REG_SIZE && stopped_socket_call(nr, std.bytes.load_u64_le(original, 112),
-        std.bytes.load_u64_le(original, 96), std.bytes.load_u64_le(original, 72), docker)
+        std.bytes.load_u64_le(original, 96), std.bytes.load_u64_le(original, 56), std.bytes.load_u64_le(original, 72), docker)
 }
 
 fn Request.high_transfer(r: Request) -> bool {
-    r.at_transfer_stop() && (r.id & 0xffffffff) != 0 && stopped_socket_call(r.nr.to_u64(), r.a, r.c, r.e, true)
+    r.at_transfer_stop() && (r.id & 0xffffffff) != 0 && stopped_socket_call(r.nr.to_u64(), r.a, r.c, r.d, r.e, true)
 }
 
 fn high_socket_profile(profile: Option<Profile>) -> u8 {
@@ -50,21 +50,29 @@ fn FilterConfig.high_socket_slots(config: FilterConfig) -> bool {
 // before the ordinary file, queue, socket and FUSE rules run.
 fn high_socket_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
     if !config.high_socket_slots() { return }
+    // MSG_WAITALL is the fourth argument of recvfrom and the
+    // third of recvmsg. Keep ordinary recv() off the trace path.
+    for nr in [45u32, 47] {
+        if (config.high_socket_mask & (if nr == 45 { 16u8 } else { 64u8 })) == 0 || (nr == 47 && config.docker) { continue }
+        let wait = std.bytes.Bytes.new()
+        insn(mut wait, 0x20, 0, 0, if nr == 45 { 40 } else { 32 })
+        insn(mut wait, 0x45, 0, 1, 256)
+        ret(mut wait, TRACE_SCALAR | nr)
+        insn(mut wait, 0x20, 0, 0, 0)
+        guarded(mut b, nr, wait)
+    }
     if config.docker && (config.high_socket_mask & 64) != 0 {
         rule(mut b, 47, TRACE_SCALAR | 47)
     }
-    if config.docker && (config.high_socket_mask & 128) != 0 {
-        // A single entry without a timeout has no partial batch
-        // to retain. Larger batches keep the ordinary listener.
-        let one = std.bytes.Bytes.new()
-        let offsets = [32u32, 48, 52]
-        for word in 0..3 {
-            insn(mut one, 0x20, 0, 0, offsets[word])
-            insn(mut one, 0x15, 0, (5 - 2 * word).to_u8(), if word == 0 { 1 } else { 0 })
-        }
-        ret(mut one, TRACE_SCALAR | 299)
-        insn(mut one, 0x20, 0, 0, 0)
-        guarded(mut b, 299, one)
+    if (config.high_socket_mask & 128) != 0 {
+        // A batch can wait after consuming one or more entries.
+        // Only the low word of vlen participates in the Linux ABI.
+        let batch = std.bytes.Bytes.new()
+        insn(mut batch, 0x20, 0, 0, 32)
+        insn(mut batch, 0x15, 1, 0, 0)
+        ret(mut batch, TRACE_SCALAR | 299)
+        insn(mut batch, 0x20, 0, 0, 0)
+        guarded(mut b, 299, batch)
     }
     if config.docker && (config.high_socket_mask & 16) != 0 {
         // Ordinary recv() keeps its fast path. Every non-null
@@ -161,6 +169,27 @@ test "only enabled high socket operations trace before notification rules" {
     }
 }
 
+test "low WAITALL stops require the right flag argument and both permitted interfaces" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u64_le(16, 3)
+    for mode in 0..7 {
+        let config = FilterConfig { backend: if mode == 1 { .Notify } else { .Systrap },
+            file_worker: true, virtual_udp: true, udp_compat: mode == 2, landlock: mode == 3,
+            high_socket_mask: if mode == 4 { 239 } else if mode == 5 { 191 } else if mode == 6 { 0 } else { 255 } }
+        let policy = workload_filter(config)
+        for nr in [45u32, 47] {
+            data.put_u32_le(0, nr)
+            for flags in [0u64, 1, 256, 0x100000102, 0x10000000000] {
+                data.put_u64_le(32, if nr == 45 { 256 } else { flags })
+                data.put_u64_le(40, if nr == 45 { flags } else { 256 })
+                let enabled = mode == 0 || (mode == 4 && nr == 47) || (mode == 5 && nr == 45)
+                assert (evaluate(policy, data)? == (TRACE_SCALAR | nr)) == (enabled && (flags & 256) != 0)
+            }
+        }
+    }
+}
+
 test "Docker receive address stops require a name on ordinary slots" {
     let data = std.bytes.Bytes.zeroed(64)
     data.put_u32_le(4, 0xc000003e)
@@ -183,23 +212,23 @@ test "Docker receive address stops require a name on ordinary slots" {
     }
 }
 
-test "Docker message reads require both profile bits and one untimed batch entry" {
+test "message and batch stops check unrestricted interfaces and the low count word" {
     let data = std.bytes.Bytes.zeroed(64)
     data.put_u32_le(4, 0xc000003e)
     data.put_u64_le(16, 3)
     for mode in 0..7 {
         let c = FilterConfig { backend: if mode == 1 { .Notify } else { .Systrap },
-            docker: mode != 2, virtual_udp: true, udp_compat: mode == 3, landlock: mode == 4,
+            docker: mode != 2, file_worker: true, virtual_udp: true, udp_compat: mode == 3, landlock: mode == 4,
             high_socket_mask: if mode == 5 { 191 } else if mode == 6 { 127 } else { 255 } }
         let policy = workload_filter(c)
         for nr in [47u32, 299] {
             data.put_u32_le(0, nr)
-            for entries in [0u64, 1, 0x100000001, 2] {
+            for entries in [0u64, 1, 0x100000000, 0x100000001, 2] {
                 data.put_u64_le(32, entries)
                 for timeout in [0u64, 1, 0x100000000] {
                     data.put_u64_le(48, timeout)
                     let stopped = if nr == 47 { mode == 0 || mode == 6 }
-                        else { (mode == 0 || mode == 5) && timeout == 0 && (entries & 0xffffffff) == 1 }
+                        else { (mode == 0 || mode == 2 || mode == 5) && (entries & 0xffffffff) != 0 }
                     assert (evaluate(policy, data)? == (TRACE_SCALAR | nr)) == stopped
                 }
             }

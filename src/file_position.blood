@@ -34,14 +34,16 @@ priv fn transfer_action(mut b: std.bytes.Bytes, config: FilterConfig, nr: u32, o
 // the result can be committed at the original register stop. Leave
 // zero and oversized operations to the later dispatch rules.
 // Current-position reads need a traced address space. File writes
-// need a shared charge domain. The Docker IP sender can independently
-// handle UDP payloads. It rechecks the endpoint and sender on each call.
+// need a shared charge domain. A traced call can still decide that
+// a private nonblocking pipe is full, without submitting a payload.
+// The Docker sender checks the endpoint and sender independently.
 priv fn scalar_io_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
     if config.system_guest { return }
     let ip_sender = config.docker && config.virtual_udp && !config.landlock
+    let pipe = config.file_tables() && !config.udp_compat
     for nr in [0u32, 1] {
-        if (nr == 0 && !config.backend.traced()) || (nr == 1 && !config.file_sends && !ip_sender) { continue }
-        let limit = if !config.docker { FILE_TRANSFER_LIMIT }
+        if (nr == 0 && !config.backend.traced()) || (nr == 1 && !config.file_sends && !ip_sender && !pipe) { continue }
+        let limit = if !config.docker && (nr == 0 || config.file_sends) { FILE_TRANSFER_LIMIT }
             else if nr == 0 { AIO_TRANSFER } else if ip_sender { 65535u64 } else { WORKER_WRITE }
         let span = std.bytes.Bytes.new()
         let action = transfer_action(mut b, config, nr)
@@ -436,7 +438,12 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
         if t.size > AIO_TRANSFER && (!pins.access.use_vm || parts.len() > FILE_IOV_MAX) { return .None }
         if nowait {
             let reply = file_reply(k.vfs.worker, fd, packet, t.size + 1, false)?
-            if reply.len() == 5 && reply.byte(4) == 1 { return .None }
+            if reply.len() == 5 && reply.byte(4) == READ_RETRY { return .None }
+            if pipe && reply.len() == 5 && reply.byte(4) == READ_AGAIN {
+                if (flags & 0x800) == 0 { return .None }
+                k.vfs.descriptors = k.vfs.descriptors + 1
+                fail std.os.Errno { code: 11 }
+            }
             if reply.len() < 5 || reply.byte(4) != 0 { fail std.os.Errno { code: 5 } }
             copy_read(mut pins, r, reply.view_range(5, reply.len()), parts)?
         } else if k.docker {
@@ -607,8 +614,9 @@ test "ordinary scalar dispatch checks the full count, charging domain and stdio"
             for shared in [false, true] {
                 let policy = workload_filter(FilterConfig { backend, docker, file_worker: true, file_sends: shared, guest_fuse: true })
                 for nr in [0u32, 1] {
-                    let limit = if !docker { FILE_TRANSFER_LIMIT } else if nr == 0 { AIO_TRANSFER } else { WORKER_WRITE }
-                    let enabled = if nr == 0 { backend.traced() } else { shared }
+                    let limit = if !docker && (nr == 0 || shared) { FILE_TRANSFER_LIMIT }
+                        else if nr == 0 { AIO_TRANSFER } else { WORKER_WRITE }
+                    let enabled = backend.traced() || (nr == 1 && shared)
                     data.put_u32_le(0, nr)
                     for slot in [0u32, 1, 2, 3, FUSE_FIRST - 1, FUSE_FIRST, FUSE_END - 1, FUSE_END] {
                         data.put_u64_le(16, 0x100000000 | slot.to_u64())
@@ -639,7 +647,7 @@ test "the Docker IP sender intercepts scalar writes independently of file chargi
                     for count in [0u64, 1, WORKER_WRITE, WORKER_WRITE + 1, 65535, 65536, 0x100000001] {
                         data.put_u64_le(32, count)
                         let sender = !limited && count <= 65535
-                        let file = shared && count <= WORKER_WRITE
+                        let file = (shared || backend.traced()) && count <= WORKER_WRITE
                         let selected = (fd >= 3 || backend.traced()) && count != 0 && (sender || file)
                         let action = if virtual_slot(fd) { NOTIFY } else if !selected { ALLOW }
                             else if backend.traced() { TRACE_SCALAR | 1 } else { NOTIFY }

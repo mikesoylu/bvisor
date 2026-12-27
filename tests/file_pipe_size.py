@@ -3,6 +3,7 @@ import ctypes
 import errno
 import fcntl
 import os
+import resource
 import sys
 import threading
 import time
@@ -33,6 +34,39 @@ for target in [1, *map(int, sys.argv[2:])]:
     with os.fdopen(os.dup(target), "rb" if target == 31 else "wb", buffering=0) as alias:
         resize(alias.fileno(), 4096, errno.EPERM)
 
+def virtual_range(r, w):
+    # No virtual device is involved. Both the source and destination
+    # can independently be in the range used by FUSE and UDP.
+    if resource.getrlimit(resource.RLIMIT_NOFILE)[0] < 640:
+        return
+    high = fcntl.fcntl(w, fcntl.F_DUPFD_CLOEXEC, 520)
+    for source in (w, high):
+        assert resize(source, 4096) == 4096
+        aliases = [
+            (lib.syscall(32, source), True),
+            (fcntl.fcntl(source, fcntl.F_DUPFD, 0), True),
+            (fcntl.fcntl(source, fcntl.F_DUPFD_CLOEXEC, 0), False),
+            (fcntl.fcntl(source, fcntl.F_DUPFD, 90), True),
+            (fcntl.fcntl(source, fcntl.F_DUPFD_CLOEXEC, 530), False),
+            (os.dup2(source, 71), True),
+            (os.dup2(source, 72, inheritable=False), False),
+            (os.dup2(source, 610), True),
+            (os.dup2(source, 611, inheritable=False), False),
+        ]
+        for fd, inherit in aliases:
+            assert fd >= 0 and os.get_inheritable(fd) == inherit, (source, fd)
+            assert resize(fd, 8192) == 8192 and capacity(r) == 8192, (source, fd)
+            assert resize(r, 4096) == 4096
+            assert os.write(fd, b"ok") == 2 and os.read(r, 2) == b"ok"
+            os.dup2(1, fd)
+            resize(fd, 4096, errno.EPERM)
+            os.close(fd)
+    assert lib.syscall(33, high, high) == high and not os.get_inheritable(high)
+    assert lib.syscall(292, w, high, 1) == -1 and ctypes.get_errno() == errno.EINVAL
+    assert not os.get_inheritable(high)
+    os.close(high)
+
+
 for flags in (0, os.O_CLOEXEC | os.O_NONBLOCK):
     r, w = os.pipe2(flags)
     if not tracked:
@@ -49,6 +83,7 @@ for flags in (0, os.O_CLOEXEC | os.O_NONBLOCK):
     resize(w, 1048577, errno.EPERM)
     assert lib.syscall(72, w, 1031, ctypes.c_uint64((1 << 32) + 4096)) == -1
     assert ctypes.get_errno() == errno.EPERM
+    virtual_range(r, w)
     copy = os.dup(w)
     other = os.dup2(r, 47, inheritable=False)
     os.close(w)

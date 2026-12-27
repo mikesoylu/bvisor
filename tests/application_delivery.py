@@ -1124,8 +1124,14 @@ private[:] = [0, 0, 0, 0]
 assert current()[:] == expected
 
 if sys.argv[1] != "family":
-    if sys.argv[1] == "shared":
+    if sys.argv[1] in ("shared", "shared-output", "failed-output"):
         candidate = record(mmap.MAP_SHARED)
+        change(candidate)
+        candidate[:] = [0, 0, 0, 0]
+    if sys.argv[1] == "oneshot":
+        candidate = record(mmap.MAP_PRIVATE)
+        candidate[1] |= 0x80000000
+        expected[1] |= 0x80000000
         change(candidate)
     if sys.argv[1] == "fault":
         assert lib.syscall(13, target, c.c_void_p(1), None, 8) == -1 and c.get_errno() == errno.EFAULT
@@ -1133,7 +1139,14 @@ if sys.argv[1] != "family":
         assert lib.syscall(13, target, private, c.c_void_p(1), 8) == -1 and c.get_errno() == errno.EFAULT
         expected = [0, 0, 0, 0]
     for _ in range(int(sys.argv[2])):
-        assert current()[:] == expected
+        if sys.argv[1] == "shared-output":
+            change(None, candidate)
+            assert candidate[:] == expected
+            candidate[:] = [0, 0, 0, 0]
+        elif sys.argv[1] == "failed-output":
+            assert lib.syscall(13, target, None, c.c_void_p(1), 8) == -1 and c.get_errno() == errno.EFAULT
+        else:
+            assert current()[:] == expected
     sys.exit(0)
 
 # An interrupted signal-handler frame may update an action itself.
