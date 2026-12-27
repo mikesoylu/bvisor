@@ -77,15 +77,78 @@ priv fn prepare_word_wait(tid: i32, address: u64) -> Option<FutexWord> needs { L
     .Some(w)
 }
 
+// Linux checks the absolute deadline before importing any entries.
+// Keep a real timed or multiple-word wait in the caller. In particular,
+// a timed scalar futex uses a different signal restart mechanism.
+priv fn vector_deadline(data: [u8]) fails { std.os.Errno } {
+    if data.len() != 16 || std.bytes.load_u64_le(data, 0) > 0x7fffffffffffffff ||
+        std.bytes.load_u64_le(data, 8) >= 1000000000 { fail std.os.Errno { code: 22 } }
+}
+
+// Validate the entire vector before looking at a word. A shared futex
+// requires a mapping lookup. A later mismatch can race a wake of an
+// earlier word, so only the first comparison can decide a vector here.
+priv fn private_vector(data: [u8]) -> Option<FutexWord> fails { std.os.Errno } {
+    if data.is_empty() || data.len() % 24 != 0 || data.len() > 128 * 24 { return .None }
+    let first: Option<FutexWord> = .None
+    for i in 0..(data.len() / 24) {
+        let w = wait_word(data[i*24..i*24+24])? ?? { return .None }
+        if w.op != 128 || w.address == 0 || w.address > 0x7fffffffffff - 3 { return .None }
+        if i == 0 { first = .Some(w) }
+    }
+    first
+}
+
+priv fn check_vector(tid: i32, r: Request) needs { Linux } fails { std.os.Errno } {
+    let count = r.b & 0xffffffff
+    if r.a == 0 || count == 0 || count > 128 || (r.c & 0xffffffff) != 0 { fail std.os.Errno { code: 22 } }
+    if r.d != 0 {
+        if (r.e & 0xffffffff) > 1 { fail std.os.Errno { code: 22 } }
+        let limit = stopped_bytes(tid, r.d, 16) ?? { return }
+        vector_deadline(limit)?
+    }
+    let data = stopped_bytes(tid, r.a, count * 24) ?? { return }
+    let first = private_vector(data)? ?? { return }
+    if stopped_bytes(tid, first.address, 4) is .Some(word) && std.bytes.load_u32_le(word, 0) != first.expected {
+        fail std.os.Errno { code: 11 }
+    }
+}
+
+test "a vector mismatch depends on the last entry and the full deadline" {
+    let limit = std.bytes.Bytes.zeroed(16)
+    limit.put_u64_le(8, 999999999)
+    vector_deadline(limit)?
+    limit.put_u64_le(8, 1000000000)
+    assert (try vector_deadline(limit)).is_err()
+    limit.put_u64_le(8, 0)
+    limit.put_u64_le(0, 0x8000000000000000)
+    assert (try vector_deadline(limit)).is_err()
+    let data = std.bytes.Bytes.zeroed(48)
+    for i in [0u64, 24] {
+        data.put_u64_le(i, 37 + i)
+        data.put_u64_le(i + 8, 0x2000 + i)
+        data.put_u32_le(i + 16, 130)
+    }
+    assert private_vector(data)? is .Some(first) && first.address == 0x2000 && first.expected == 37
+    data.put_u32_le(40, 2)
+    assert private_vector(data)?.is_none()
+    data.put_u32_le(40, 130)
+    data.put_u32_le(44, 1)
+    assert (try private_vector(data)).is_err()
+}
+
 fn stopped_word_wait(mut tracer: CloneTracer, mut k: Kernel, tid: i32, move original: std.bytes.Bytes)
     needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
-    ensure(one_untimed_wait(original), "unexpected vector wait stop")?
+    ensure(original.len() == REG_SIZE && std.bytes.load_u64_le(original, 120) == 449, "unexpected vector wait stop")?
     let r = Request { fd: -1, id: 0, tid: tid.to_u32(), nr: 449, a: std.bytes.load_u64_le(original, 112),
-        b: std.bytes.load_u64_le(original, 104), c: std.bytes.load_u64_le(original, 96),
+        b: std.bytes.load_u64_le(original, 104), c: std.bytes.load_u64_le(original, 96), d: std.bytes.load_u64_le(original, 56),
         e: std.bytes.load_u64_le(original, 72), flags6: std.bytes.load_u32_le(original, 64) }
     observe_call(mut k, r, false)
     let regs = original.clone()
-    let word = try { prepare_word_wait(tid, r.a)? } catch {
+    let word: Option<FutexWord> = try {
+        if one_untimed_wait(original) { prepare_word_wait(tid, r.a)? }
+        else { check_vector(tid, r)?; .None }
+    } catch {
         std.os.Errno { code } => {
             regs.put_u64_le(120, 0xffffffffffffffff)
             regs.put_u64_le(80, 0xffffffffffffffff - code.to_u64() + 1)
@@ -162,7 +225,7 @@ test "only unrestricted traced one-word waits can change the atomic interface" {
             data.put_u64_le(24, n)
             for timeout in [0u64, 1, 0x100000000] {
                 data.put_u64_le(40, timeout)
-                let selected = mode == 0 && (n & 0xffffffff) == 1 && timeout == 0
+                let selected = mode == 0
                 assert evaluate(policy, data)? == if selected { TRACE_SCALAR | 449 } else { ALLOW }
             }
         }

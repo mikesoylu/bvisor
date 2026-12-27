@@ -1,0 +1,90 @@
+namespace bvisor
+
+// SO_PEEK_OFF counts payload bytes across packets. Empty messages
+// need a separate mark because receiving one advances by zero bytes.
+// The 264 KiB receive budget charges at least 768 bytes per record.
+@derive(Copy)
+struct UdpCursor {
+    moved: u64 = 0
+    empty: [u64; 6] = [0, 0, 0, 0, 0, 0]
+    marked: bool = false
+}
+
+priv fn UdpCursor.selected(c: UdpCursor, packet: UdpPacket, index: u64) -> bool {
+    packet.peeked || (c.empty[index / 64] & (1u64 << (index % 64))) != 0
+}
+
+fn UdpEndpoint.peek_position(ep: UdpEndpoint, c: UdpCursor) -> Option<(u64, u64)> {
+    if ep.peek_offset < 0 { return if ep.queue.is_empty() { .None } else { .Some((0, 0)) } }
+    let position = ep.peek_offset.to_u64() + c.moved
+    let split = ep.queue.ready.len()
+    for i in 0..ep.queue.len() {
+        if i >= 384 { return .None }
+        let n = if i < split { ep.queue.ready[split - 1 - i].payload.len() }
+            else { ep.queue.backlog[i - split].payload.len() }
+        if position < n { return .Some((i, position)) }
+        if n == 0 && position == 0 {
+            let seen = if i < split { c.selected(ep.queue.ready[split - 1 - i], i) }
+                else { c.selected(ep.queue.backlog[i - split], i) }
+            if !seen { return .Some((i, 0)) }
+        }
+        position = position - n
+    }
+    .None
+}
+
+fn UdpCursor.mark(mut c: UdpCursor, index: u64) {
+    if index >= 384 { return }
+    c.empty[index / 64] = c.empty[index / 64] | (1u64 << (index % 64))
+    c.marked = true
+}
+
+// The caller holds the event loop throughout a receipt. Do not change
+// a shared cursor or an empty record before the result is accepted.
+fn UdpCursor.apply(c: UdpCursor, mut ep: UdpEndpoint, consume: bool) {
+    if ep.peek_offset >= 0 && c.moved != 0 {
+        let pos = ep.peek_offset.to_u64()
+        if consume { ep.peek_offset = (pos - std.num.min(pos, c.moved)).to_i32() }
+        else { ep.peek_offset = (pos + c.moved).to_i32() }
+    }
+    if !c.marked { return }
+    let split = ep.queue.ready.len()
+    for i in 0..std.num.min(384u64, ep.queue.len()) {
+        if (c.empty[i / 64] & (1u64 << (i % 64))) == 0 { continue }
+        if i < split { ep.queue.ready[split - 1 - i].peeked = true }
+        else { ep.queue.backlog[i - split].peeked = true }
+    }
+}
+
+// A socket remains readable to ordinary readers when a peek reaches
+// the end. Do not block the supervisor on an already-readable marker.
+// Recheck the live queue before sleeping, including newly arrived data,
+// changes via an alias and shutdown. No packet pointer survives a wait.
+fn UdpDomain.peek_waiting(d: UdpDomain, w: RouteWait) -> bool {
+    if !w.udp || (w.io.flags & 0x2002) != 2 { return false }
+    let index = d.index(w.cookie) ?? { return false }
+    d.endpoints[index].peek_offset >= 0 && !d.endpoints[index].queue.is_empty() &&
+        d.endpoints[index].error == 0 && (d.endpoints[index].closed & 1) == 0 &&
+        d.endpoints[index].peek_position(UdpCursor {}).is_none()
+}
+
+test "queue accounting bounds empty datagram marks on both halves of the FIFO" {
+    assert UDP_QUEUE_LIMIT / UDP_OVERHEAD <= 384
+    let ep = UdpEndpoint { cookie: 2, family: 2, uid: 1, inode: 1, writer: -1, local: udp_any(2), peek_offset: 0 }
+    for i in 0..352 {
+        let packet = UdpPacket { src: udp_any(2), dst: udp_any(2), class: 0, hops: 0, payload: std.bytes.Bytes.new() }
+        if i < 131 { ep.queue.ready.push(move packet) } else { ep.queue.backlog.push(move packet) }
+    }
+    let c = UdpCursor {}
+    for i in 0..352 {
+        if i == 0 || i == 63 || i == 64 || i == 130 || i == 131 || i == 351 {
+            assert ep.peek_position(c) == .Some((i, 0))
+        }
+        c.mark(i)
+    }
+    assert ep.peek_position(c).is_none() && ep.peek_position(UdpCursor {}) == .Some((0, 0))
+    c.apply(mut ep, false)
+    assert ep.peek_position(UdpCursor {}).is_none()
+    ep.peek_offset = -1
+    assert ep.peek_position(UdpCursor {}) == .Some((0, 0))
+}

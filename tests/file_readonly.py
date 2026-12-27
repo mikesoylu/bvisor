@@ -16,11 +16,13 @@ for name in ("/usr/bin/python3", "/input/data"):
         if st[0] == 0x01021994:
             local += 1
         elif st[0] in (0xef53, 0x58465342):
-            # Kernels and filesystems can decline NOWAIT. This guest
-            # probe requests the flag explicitly and stays native.
+            # Kernels and filesystems can decline NOWAIT. The worker
+            # must honor the explicit flag and preserve the shared offset.
             try:
-                got = os.preadv(fd, [bytearray(8)], 0, os.RWF_NOWAIT)
-                assert got == 8
+                prefix, suffix = bytearray(3), bytearray(5)
+                got = os.preadv(fd, [prefix, suffix], 0, os.RWF_NOWAIT)
+                assert got == 8 and prefix + suffix == data[:8]
+                assert os.lseek(alias, 0, os.SEEK_CUR) == len(data)
                 disk += 1
                 local += 1
             except OSError as ex:

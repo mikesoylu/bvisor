@@ -12,7 +12,26 @@ struct QueueWatch {
 @derive(Copy)
 struct ObservedQueue {
     serial: u64
+    matches: u64 = 1
     shape: QueueDepth
+}
+
+// A reader and writer may have opened the same queue independently.
+// Bit zero is the newest verified watch. Keep at most 64 consecutive
+// serials. A gap never proves a match and a miss takes a fresh sample.
+priv fn ObservedQueue.includes(q: ObservedQueue, watch: u64) -> bool {
+    watch != 0 && watch <= q.serial && q.serial - watch < 64 &&
+        (q.matches & (1u64 << (q.serial - watch))) != 0
+}
+
+priv fn ObservedQueue.merge(mut q: ObservedQueue, prior: ObservedQueue) {
+    if q.serial > prior.serial {
+        let distance = q.serial - prior.serial
+        if distance < 64 { q.matches = 1 | (prior.matches << distance) }
+    } else if prior.serial - q.serial < 64 {
+        q.matches = prior.matches | (1u64 << (prior.serial - q.serial))
+        q.serial = prior.serial
+    }
 }
 
 // No open reference belongs to this table. A stored observation can
@@ -22,21 +41,24 @@ fn QueueStore.remember_queue(mut s: QueueStore, device: u64, inode: u64, serial:
     if serial == 0 || !s.eligible(device, inode) || attr.len() < 4 || attr[1] == 0 ||
         attr[2] == 0 || attr[2] > MQ_DATA_MAX || attr[3] > attr[1] { return }
     let shape = QueueDepth { maximum: attr[1], size: attr[2], current: attr[3] }
-    if s.observed.lookup(inode) is .Some(old) && old.serial == serial &&
-        (old.shape.maximum != shape.maximum || old.shape.size != shape.size || old.shape.current != shape.current) {
-        s.expose(inode)
-        return
-    }
-    if s.observed.len() >= QUEUE_WATCH_LIMIT && !s.observed.contains(inode) {
+    let item = ObservedQueue { serial, shape }
+    if s.observed.lookup(inode) is .Some(old) {
+        if old.shape.maximum == shape.maximum && old.shape.size == shape.size && old.shape.current == shape.current {
+            item.merge(old)
+        } else if old.includes(serial) {
+            s.expose(inode)
+            return
+        }
+    } else if s.observed.len() >= QUEUE_WATCH_LIMIT {
         s.observed = Map.new<u64, ObservedQueue>()
     }
-    s.observed.insert(inode, ObservedQueue { serial, shape })
+    s.observed.insert(inode, item)
 }
 
 fn QueueStore.watched_shape(s: QueueStore, device: u64, inode: u64, serial: u64) -> Option<QueueDepth> {
     if serial == 0 || s.observed.is_empty() || !s.eligible(device, inode) { return .None }
     let .Some(item) = s.observed.lookup(inode) else { return .None }
-    if item.serial != serial { return .None }
+    if !item.includes(serial) { return .None }
     .Some(item.shape)
 }
 
@@ -76,4 +98,31 @@ test "unowned queue depth needs the same live watch and does not authorize readi
     assert store.observed_shape(7, 19, 6) is .Some(c) && c.size == 55
     store.remember_queue(7, 19, 6, [0u64, 3, 55, 2])
     assert store.observed_shape(7, 19, 6).is_none() && !store.eligible(7, 19)
+}
+
+test "independent queue watches share depth only after matching observations" {
+    let store = QueueStore { device: 7 }
+    let attr = [0u64, 2, 18, 0]
+    for serial in [4u64, 67, 21, 67] { store.remember_queue(7, 19, serial, attr) }
+    store.adjust_observation(19, true, 0)
+    for serial in [4u64, 67, 21] { assert store.watched_shape(7, 19, serial) is .Some(a) && a.current == 1 }
+    for serial in [0u64, 3, 5, 66, 68] { assert store.watched_shape(7, 19, serial).is_none() }
+    store.remember_queue(7, 19, 68, [2048u64, 2, 18, 1])
+    assert store.watched_shape(7, 19, 4).is_none()
+    assert store.watched_shape(7, 19, 21).is_some()
+    store.remember_queue(7, 19, 21, attr)
+    assert !store.eligible(7, 19) && store.watched_shape(7, 19, 68).is_none()
+}
+
+test "distant queue watches and changed inodes cannot wrap a watch bit" {
+    let store = QueueStore { device: 7 }
+    let last = 0xfffffffffffffffeu64
+    let attr = [0u64, 2, 18, 0]
+    for serial in [1u64, last, last - 64] { store.remember_queue(7, 19, serial, attr) }
+    assert store.watched_shape(7, 19, 1).is_none()
+    assert store.watched_shape(7, 19, last).is_none()
+    assert store.watched_shape(7, 19, last - 64).is_some()
+    store.remember_queue(7, 19, last - 63, [0u64, 4, 28, 0])
+    assert store.watched_shape(7, 19, last - 64).is_none()
+    assert store.watched_shape(7, 19, last - 63) is .Some(a) && a.size == 28
 }

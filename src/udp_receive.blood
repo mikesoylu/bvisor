@@ -98,6 +98,9 @@ fn UdpEndpoint.direct_read(mut ep: UdpEndpoint, mut replies: DatagramReplies, r:
     if r.nr != 0 && !(r.nr == 45 && r.e == 0) { return .None }
     let flags = if r.nr == 0 { 0u32 } else { (r.d & 0xffffffff).to_u32() }
     if (flags & 0x2001) != 0 || ep.error != 0 || !ep.queue.prepare() { return .None }
+    if ep.peek_offset >= 0 || ((flags & 2) != 0 && ep.queue.ready[ep.queue.ready.len() - 1].payload.is_empty()) {
+        return .None
+    }
     if r.nr == 0 && r.c == 0 {
         if !r.at_transfer_stop() { r.respond(0, 0) }
         return .Some(0)
@@ -112,18 +115,21 @@ fn UdpEndpoint.direct_read(mut ep: UdpEndpoint, mut replies: DatagramReplies, r:
 }
 
 priv fn udp_copy_packet(mut pins: SubmissionPins, ep: UdpEndpoint, io: RouteIO, r: Request,
-    capacity: u64, packet: UdpPacket) -> u64 needs { Linux } fails { std.os.Errno } {
+    capacity: u64, packet: UdpPacket, start: u64) -> u64 needs { Linux } fails { std.os.Errno } {
     let full = packet.payload.len()
-    let count = std.num.min(capacity, full)
-    udp_reply(mut pins, r, io, ep, packet, count)?
+    if start > full { fail std.os.Errno { code: 5 } }
+    let count = std.num.min(capacity, full - start)
+    // Linux 6.12 compares the requested length to the remaining
+    // datagram first, then to the original message for MSG_TRUNC.
+    udp_reply(mut pins, r, io, ep, packet, count, start, capacity <= full - start && capacity < full)?
     if (io.flags & 0x2020) == 32 { full } else { count }
 }
 
 priv fn udp_copy_queue(mut pins: SubmissionPins, ep: UdpEndpoint, io: RouteIO, r: Request,
-    capacity: u64, q: PendingQueue<UdpPacket>, index: u64) -> u64 needs { Linux } fails { std.os.Errno } {
+    capacity: u64, q: PendingQueue<UdpPacket>, index: u64, start: u64 = 0) -> u64 needs { Linux } fails { std.os.Errno } {
     let split = q.ready.len()
-    if index < split { udp_copy_packet(mut pins, ep, io, r, capacity, q.ready[split - 1 - index])? }
-    else { udp_copy_packet(mut pins, ep, io, r, capacity, q.backlog[index - split])? }
+    if index < split { udp_copy_packet(mut pins, ep, io, r, capacity, q.ready[split - 1 - index], start)? }
+    else { udp_copy_packet(mut pins, ep, io, r, capacity, q.backlog[index - split], start)? }
 }
 
 fn udp_take(mut pins: SubmissionPins, ep: UdpEndpoint, io: RouteIO, r: Request, mut receipt: UdpReceipt)
@@ -135,8 +141,20 @@ fn udp_take(mut pins: SubmissionPins, ep: UdpEndpoint, io: RouteIO, r: Request, 
     if capacity == 0 && (r.nr == 0 || r.nr == 19) { return 0 }
     if !r.valid() { fail std.os.Errno { code: 2 } }
     let index = receipt.reserve(ep, io.flags)?
-    if receipt.errors { udp_copy_queue(mut pins, ep, io, r, capacity, ep.errors, index)? }
-    else { udp_copy_queue(mut pins, ep, io, r, capacity, ep.queue, index)? }
+    if receipt.errors { return udp_copy_queue(mut pins, ep, io, r, capacity, ep.errors, index)? }
+    let start = 0u64
+    if (io.flags & 2) != 0 {
+        let pos = ep.peek_position(receipt.cursor) ?? { fail std.os.Errno { code: 11 } }
+        index = pos.0
+        start = pos.1
+        let split = ep.queue.ready.len()
+        let empty = if index < split { ep.queue.ready[split - 1 - index].payload.is_empty() }
+            else { ep.queue.backlog[index - split].payload.is_empty() }
+        if empty { receipt.cursor.mark(index) }
+    }
+    let n = udp_copy_queue(mut pins, ep, io, r, capacity, ep.queue, index, start)?
+    if ep.peek_offset >= 0 { receipt.cursor.moved = receipt.cursor.moved + n }
+    n
 }
 
 priv fn udp_drain(mut w: RouteWait, mut ep: UdpEndpoint, mut replies: DatagramReplies, access: InlineAccess, mut receipt: UdpReceipt)

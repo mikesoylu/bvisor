@@ -7,6 +7,7 @@ const INTERRUPT: i64 = 0x4207
 const DETACH: i64 = 17
 const EXITKILL: u64 = 0x100000
 const CAPTURE_FILE_EVENT: str = "seccomp event during checkpoint, retry"
+const CAPTURE_TRANSITION: str = "task or syscall transition during checkpoint, retry"
 
 fn stop_status(t: Task) -> i32 needs { Linux } fails { Error, std.os.Errno } {
     wait_stop(t, false, 0, [])?
@@ -785,11 +786,38 @@ fn save_sparse(output: i32, data: [u8], zero: [u8], len: u64) needs { Linux } fa
     if start < len { write_all(output, data[start..len])? }
 }
 
+priv fn capture_ready(s: Supervisor) -> bool needs { Linux } {
+    s.tracer.early.is_empty() && s.tracer.newborn.is_empty() &&
+        checkpoint_receives(s.tracer, s.kernel.routes.waiting, s.kernel.posix.waiting)
+}
+
+// A child can announce readiness just before a sibling reaches its
+// listener. Advance only normal tracer events and the init listener.
+// This runs before any stop, image write or ownership transfer. Never
+// discard a pending translation to make it eligible for capture.
+priv fn settle_capture(mut s: Supervisor) needs { Linux, std.sys.Fs, std.sys.Clock } fails { std.os.Errno } {
+    if s.tasks.len() != 1 || s.tracer.signals < 0 || s.tracer.pausing { return }
+    let listener = s.tasks[0].notify
+    if listener < 0 || !s.listeners.contains(listener) { return }
+    for _ in 0..8 {
+        service_tracer(mut s.tracer, mut s.kernel, s.tasks)?
+        if capture_ready(s) { return }
+        let fds = [watch(listener), watch(s.tracer.signals)]
+        let timeout = if s.tracer.more { 0i32 } else { 1i32 }
+        if Linux.poll(mut fds, 2, timeout)? == 0 && !s.tracer.more { return }
+        if ((fds[0] >> 48) & 1) != 0 {
+            s.kernel.tasks = s.tasks.len()
+            service_call(mut s.kernel, listener, s.tasks, mut s.tracer)
+            if capture_ready(s) { return }
+        }
+    }
+}
+
 fn checkpoint_process(mut s: Supervisor, output: i32, client: i32, r: Control) needs { Linux, std.sys.Fs, std.sys.Clock }
     fails { std.os.Errno, std.sys.IoError, Error, std.Malformed } {
     // A guest can report readiness and enter a traced syscall while
-    // we process the control message. Only retry a competing seccomp
-    // entry before capture starts writing. Each failed attempt unwinds
+    // we process the control message. Retry a transition at preflight
+    // or a competing seccomp entry before any writes. An attempt unwinds
     // all task stops and temporary pins before normal dispatch resumes.
     for attempt in 0..3 {
         if attempt != 0 && s.tracer.signals >= 0 && !s.tracer.pausing {
@@ -799,6 +827,10 @@ fn checkpoint_process(mut s: Supervisor, output: i32, client: i32, r: Control) n
             capture_attempt(mut s, output, client, r)?
             return
         } catch {
+            Error { message } if message == CAPTURE_TRANSITION && attempt < 2 && !s.tracer.pausing => {
+                settle_capture(mut s)?
+                continue
+            },
             Error { message } if message == CAPTURE_FILE_EVENT && attempt < 2 => continue,
             _ => ?,
         }
@@ -827,8 +859,7 @@ priv fn capture_attempt(mut s: Supervisor, output: i32, client: i32, r: Control)
     let release = if s.tracer.signals >= 0 { 7i64 } else { DETACH }
     if s.tracer.signals >= 0 {
         s.tracer.more = true
-        ensure(checkpoint_receives(s.tracer, s.kernel.routes.waiting, s.kernel.posix.waiting) && s.tracer.early.is_empty() && s.tracer.newborn.is_empty(),
-            "process creation during checkpoint, retry")?
+        ensure(capture_ready(s), CAPTURE_TRANSITION)?
     }
     let waiting = s.kernel.init_wait != 0 || s.tracer.identities.at_wait(t.pid)
     capture_task_stop(t, mut s.tracer, EXITKILL, waiting)?

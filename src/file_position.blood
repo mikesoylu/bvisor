@@ -135,7 +135,7 @@ fn positioned_request(r: Request) -> Option<FileOperation> {
     // append override needs one write on the original description.
     if offset > 0x7fffffffffffffff || r.c == 0 ||
         (op > 1 && (r.c > FILE_IOV_MAX || (!regular && r.e != 0))) ||
-        (r.nr >= 327 && !vector_hints(r.nr == 328, r.flags6)) ||
+        (r.nr >= 327 && !(r.nr == 327 && r.flags6 == FILE_NOWAIT) && !vector_hints(r.nr == 328, r.flags6)) ||
         (op <= 1 && r.c > FILE_TRANSFER_LIMIT) { return .None }
     .Some(FileOperation { target: (r.a & 0xffffffff).to_u32(), op, address: r.b, count: r.c, offset, current })
 }
@@ -312,6 +312,7 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
     let write = request.op == 1 || request.op == 8
     let local_write = write && !k.docker
     let append = r.nr == 328 && (r.flags6 & (POSITION_APPEND | POSITION_NOAPPEND)) != 0
+    let immediate = r.nr == 327 && r.flags6 == FILE_NOWAIT
     if request.current && !write && !spaces.alone(r.tid.to_i32()) { return .None }
     // A high-slot caller has already classified this exact description.
     // It owns the pin through the whole transfer, including early returns.
@@ -382,9 +383,9 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
         let info = mount_info(fd)?
         readonly = !pipe && !write && local_read_mount(info)
         if pipe {
-            // Only a stream read, with no guest-supplied I/O hints. Named
-            // FIFOs and positioned operations keep their caller semantics.
-            if info[0] != 0x50495045 || (r.nr == 327 && r.flags6 != 0) { return .None }
+            // Only stream reads with no hints or exactly RWF_NOWAIT.
+            // Named FIFOs and positioned operations keep their semantics.
+            if info[0] != 0x50495045 || (r.nr == 327 && r.flags6 != 0 && !immediate) { return .None }
         } else if info[0] == MQUEUE_FS {
             // A live notification takes the projection path before this
             // lookup. Never substitute a different generation on retry.
@@ -410,7 +411,10 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
         k.vfs.position_caller = k.vfs.position_caller + 1
         return .None
     }
+    // Never drop an explicit NOWAIT flag on a private memory file
+    // or an overlay. The worker already uses it for these two sources.
     let nowait = cached || pipe
+    if immediate && !nowait { return .None }
     if write && !shared_charge_domain(k.group) { return .None }
     let flags = Linux.fcntl(fd, 3, 0)?
     let image = upper && image_read(k.vfs.memory_image, flags, write)
@@ -465,6 +469,14 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
         if nowait {
             let reply = file_reply(k.vfs.worker, fd, packet, t.size + 1, false)?
             if reply.len() == 5 && reply.byte(4) == READ_RETRY { return .None }
+            if reply.len() == 5 && (reply.byte(4) == READ_EMPTY || reply.byte(4) == READ_AGAIN) {
+                if immediate {
+                    k.vfs.nowait_reads = k.vfs.nowait_reads + 1
+                    k.vfs.descriptors = k.vfs.descriptors + 1
+                    fail std.os.Errno { code: 11 }
+                }
+                if !pipe { return .None }
+            }
             if pipe && reply.len() == 5 && reply.byte(4) == READ_EMPTY {
                 if (flags & 0x800) == 0 { plan.file_read(k, r, fd, t, .Pipe) }
                 return .None
@@ -485,6 +497,7 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
         }
     }
     k.vfs.descriptors = k.vfs.descriptors + 1
+    if immediate { k.vfs.nowait_reads = k.vfs.nowait_reads + 1 }
     if image { k.vfs.image_reads = k.vfs.image_reads + 1 }
     else if upper { k.vfs.upper_transfers = k.vfs.upper_transfers + 1 }
     if readonly { k.vfs.readonly_reads = k.vfs.readonly_reads + 1 }
@@ -585,7 +598,7 @@ test "private vector I/O accepts one append override only on a write" {
     for nr in [327u32, 328] {
         for bits in 0..128 {
             let r = Request { fd: -1, id: 0, tid: 0, nr, a: 7, b: 1024, c: 2, d: 8, flags6: bits.to_u32() }
-            let valid = bits < 8 || (nr == 328 && ((bits >= 16 && bits < 24) || (bits >= 32 && bits < 40)))
+            let valid = bits < 8 || (nr == 327 && bits == 8) || (nr == 328 && ((bits >= 16 && bits < 24) || (bits >= 32 && bits < 40)))
             assert positioned_request(r).is_some() == valid
             r.d = 0xffffffffffffffff
             assert positioned_request(r).is_some() == valid

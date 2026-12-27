@@ -4940,8 +4940,8 @@ os.write(1, b"UDP arrivals restored\n")
                   "--image-path", first, "native", stdin="r", code=1)
         path = first / "state.img"
         raw = path.read_bytes()
-        self.assertEqual(raw[:4], b"R180")
-        path.write_bytes(b"R179" + raw[4:])
+        self.assertEqual(raw[:4], b"R188")
+        path.write_bytes(b"R180" + raw[4:])
         self.call("statefile", path, code=1)
         for field, value in (("nanos", 1000000000), ("segment", 1), ("losses", 25),
                              ("udp_charge", 1), ("udp_state", None), ("mode", 29)):
@@ -23587,6 +23587,19 @@ os.write(1, b'collected\\n')
             self.assertEqual(totals["bvisor_futex_vector_answers_total"], 0)
             self.assertEqual(totals["bvisor_futex_word_waits_total"], 0)
 
+    def test_vector_checks(self):
+        program = Path(__file__).with_name("vector_checks.py").read_text()
+        report = self.dir / "vector-checks"
+        self.assertEqual(self.call("--final-metrics-log", report, "do", "python3", "-ISB", "-",
+                                   stdin=program), "vector checks passed\n")
+        totals = {row.partition("{")[0]: int(row.split()[-1]) for row in report.read_text().splitlines()
+                  if row.startswith("bvisor_futex_")}
+        if TRACED:
+            self.assertGreaterEqual(totals["bvisor_futex_vector_answers_total"], 40)
+        else:
+            self.assertEqual(totals["bvisor_futex_vector_answers_total"], 0)
+        self.assertEqual(totals["bvisor_futex_word_waits_total"], 0)
+
     def test_word_wait_policy(self):
         program = r"""
 import ctypes as c, errno
@@ -23595,6 +23608,12 @@ word = c.c_uint(1)
 entry = (c.c_uint64 * 3)(0, c.addressof(word), 130)
 assert lib.syscall(449, entry, 1, 0, None, 1) == -1
 assert c.get_errno() == expected, c.get_errno()
+expired = (c.c_long * 2)(0, 1)
+assert lib.syscall(449, entry, 1, 0, expired, 1) == -1
+assert c.get_errno() == expected, c.get_errno()
+entries = (c.c_uint64 * 6)(*entry, *entry)
+assert lib.syscall(449, entries, 2, 0, expired, 1) == -1
+assert c.get_errno() == errno.EAGAIN, c.get_errno()
 """
         spec = self.configure("python3", "-ISB", "-c", program)
         for nr, expected in (("futex", 11), ("futex_waitv", 13)):
@@ -24912,6 +24931,16 @@ with tempfile.TemporaryDirectory(dir="/tmp") as base:
                 else:
                     self.assertEqual(waits, 0)
 
+    def test_file_nowait_reads(self):
+        source = Path(__file__).with_name("file_nowait_reads.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"nowait-{i}"
+                out = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=source)
+                self.assertEqual(out, "nonblocking pipe reads passed\n")
+                count = self.file_metrics(report)["nowait_reads_total"]
+                self.assertEqual(count, 13 if self.transfer_stops(flags) else 0)
+
     def test_file_pipe_reads(self):
         program = Path(__file__).with_name("file_pipe_reads.py").read_text()
         for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
@@ -24943,6 +24972,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as base:
                 n = 12 + (6 if self.transfer_stops(flags) else 0)
                 self.assertGreaterEqual(counts["bvisor_vfs_readonly_reads_total"], n * int(files))
                 self.assertGreaterEqual(counts["bvisor_vfs_cached_reads_total"], n * int(disk))
+                self.assertGreaterEqual(counts["bvisor_vfs_nowait_reads_total"], int(disk))
                 self.assertEqual((source / "data").read_bytes(), data)
 
     def test_file_spaces(self):
@@ -28912,6 +28942,66 @@ assert libc.sendto(-1, None, 0, 0, None, 0) == -1 and c.get_errno() == errno.EAC
                     parked = self.call(*flags, "do", "python3", "-ISB", "-", "--parked", stdin=source)
                     self.assertEqual(parked, "Interrupted blocking receives passed\n")
 
+    def test_udp_cursor(self):
+        script = Path(__file__).with_name("udp_cursor.py").read_text()
+        for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
+            with self.subTest(flags=flags):
+                args = ["--sandbox"] if "--network=sandbox" in flags else []
+                self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", *args, stdin=script),
+                                 "UDP cursors passed\n")
+
+    def test_checkpoint_udp_cursor(self):
+        self.cmd.append("--fuse=compat")
+        self.checkpoint_guest(r"""
+import socket as s
+pairs = []
+for af, host in ((2, "127.0.0.1"), (10, "::1")):
+    tx, rx = s.socket(af, 2), s.socket(af, 2)
+    rx.bind((host, 0))
+    tx.connect(rx.getsockname())
+    alias = rx.dup()
+    rx.setblocking(False)
+    alias.setsockopt(1, 42, 0)
+    for data in (b"ab", b"", b"", b"cdef"):
+        assert tx.send(data) == len(data)
+    assert rx.recv(2, s.MSG_PEEK) == b"ab"
+    assert alias.recv(2, s.MSG_PEEK) == b""
+    pairs.append((rx, alias, tx))
+for _ in range(2):
+    barrier()
+    for rx, alias, tx in pairs:
+        assert rx.getsockopt(1, 42) == alias.getsockopt(1, 42) == 2
+for rx, alias, tx in pairs:
+    assert rx.recv(8, s.MSG_PEEK) == b""
+    assert alias.recv(2, s.MSG_PEEK) == b"cd"
+    assert rx.getsockopt(1, 42) == 4
+    assert rx.recv(4) == b"ab"
+    assert alias.getsockopt(1, 42) == 2
+    assert alias.recv(8, s.MSG_PEEK) == b"ef"
+    assert [rx.recv(8) for _ in range(3)] == [b"", b"", b"cdef"]
+    assert rx.getsockopt(1, 42) == 0
+os.write(1, b"UDP cursors restored\n")
+""")
+        self.cmd.pop()
+        first, second = self.dir / "first", self.dir / "second"
+        self.call("checkpoint", "--image-path", first, "source")
+        self.call("delete", "-f", "source")
+        self.checkpoint_again(first, second)
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second, "final", stdin="r"),
+                         "UDP cursors restored\n")
+        path = first / "state.img"
+        raw = path.read_bytes()
+        self.assertEqual(raw[:4], b"R188")
+        path.write_bytes(b"R187" + raw[4:])
+        self.call("statefile", path, code=1)
+        meta = self.checkpoint_core(raw)
+        packets = next(f["datagrams"] for f in meta["task"]["entries"] if f.get("datagrams"))
+        self.assertEqual(packets[0]["size"], 2)
+        self.assertTrue(packets[1]["arrival"]["peeked"])
+        packets[0]["arrival"] = dict(packets[1]["arrival"])
+        path.write_bytes(self.replace_checkpoint_core(raw, meta))
+        self.call("statefile", path, code=1)
+
     def test_udp_batches(self):
         program = Path(__file__).with_name("udp_batch.py").read_text()
         for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
@@ -29255,6 +29345,20 @@ print(os.uname().nodename)
                       "registered", stdin=program)
             counts.append(self.file_metrics(path)["descriptors_total"])
         self.assertGreaterEqual(counts[1] - counts[0], 190, counts)
+
+    def test_posix_queue_open_pairs(self):
+        program = Path(__file__).with_name("posix_open_pairs.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"queue-opens-{i}"
+                self.assertEqual(self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-",
+                                           stdin=program), "independent opens passed\n")
+                count = next(int(row.split()[-1]) for row in report.read_text().splitlines()
+                             if row.startswith("bvisor_mqueue_observed_attributes_total{"))
+                if self.transfer_stops(flags):
+                    self.assertGreaterEqual(count, 32 * 5)
+                else:
+                    self.assertEqual(count, 0)
 
     def test_posix_queue_observations(self):
         source = Path(__file__).with_name("posix_observations.py").read_text()
