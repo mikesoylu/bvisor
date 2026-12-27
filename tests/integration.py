@@ -23148,6 +23148,18 @@ assert lib.syscall(131, bad, None) == -1 and c.get_errno() == errno.EACCES
         receipts = next(int(row.split()[-1]) for row in entries if row.startswith("bvisor_signal_wait_receipts_total"))
         self.assertEqual(receipts, 2)
 
+    def test_timer_cancellation(self):
+        source = Path(__file__).with_name("timer_cancellation.py").read_text()
+        counts = []
+        for n in (0, 48):
+            path = self.dir / f"cancel-{n}"
+            result = self.call("--final-metrics-log", path, "do", "python3", "-ISB", "-", str(n), stdin=source)
+            self.assertEqual(result, "interval cancellation passed\n")
+            counts.append(next(int(row.split()[-1]) for row in path.read_text().splitlines()
+                               if row.startswith("bvisor_task_completions_total")))
+        if TRACED:
+            self.assertGreaterEqual(counts[1] - counts[0], 48 * 10)
+
     def test_interval_changes(self):
         self.call("do", "python3", "-ISB", "-c", application_timers.INTERVALS,
                   "256" if TRACED else "0")
@@ -25145,6 +25157,21 @@ with tempfile.TemporaryDirectory(dir="/tmp") as base:
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, "pipe sizes passed\n")
                 self.assertEqual(fcntl.fcntl(w, fcntl.F_GETPIPE_SZ), original)
+
+    def test_anonymous_flags(self):
+        program = Path(__file__).with_name("anonymous_flags.py").read_text()
+        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"anonymous-flags{i}"
+                out = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "anonymous flags passed\n")
+                count = self.file_metrics(report)["anonymous_flags_total"]
+                if self.transfer_stops(flags):
+                    # Three types, two creation flags, three aliases,
+                    # including live checks in separate file tables.
+                    self.assertGreaterEqual(count, 3 * 2 * 3 * 12)
+                else:
+                    self.assertEqual(count, 0)
 
     def test_file_pipe_flags(self):
         program = Path(__file__).with_name("file_pipe_flags.py").read_text()
@@ -28231,9 +28258,10 @@ for version in (0x20071026, 0x20080522):
             # Three aliases, eight sizes, two live processes and one
             # previously queried connection after peer exit, then
             # six first queries on aliases after the peer was reaped.
-            count = next(int(row.split()[-1]) for row in path.read_text().splitlines()
-                         if row.startswith("bvisor_peer_credential_queries_total"))
-            self.assertEqual(count, 20)
+            totals = {row.partition("{")[0]: int(row.split()[-1]) for row in path.read_text().splitlines()
+                      if row.startswith("bvisor_peer_credential_")}
+            self.assertEqual(totals["bvisor_peer_credential_queries_total"], 20)
+            self.assertEqual(totals["bvisor_peer_credential_stops_total"], 20 if TRACED else 0)
 
     def test_fixed_credential_outputs(self):
         program = Path(__file__).with_name("fixed_credentials.py").read_text()
@@ -29162,6 +29190,41 @@ assert libc.sendto(-1, None, 0, 0, None, 0) == -1 and c.get_errno() == errno.EAC
                 count, = [int(line.split()[-1]) for line in report.read_text().splitlines()
                           if line.startswith("bvisor_ip_batch_sends_total")]
                 self.assertEqual(count, 16 if self.transfer_stops(flags) else 0)
+
+    @unittest.skipUnless(TRACED, "requires a syscall exit stop")
+    def test_ip_batch_interrupts(self):
+        source = Path(__file__).with_name("ip_batch_interrupts.py").read_text()
+        # Denying the usual sendto marker must preserve successful
+        # sendmmsg results without granting sendto or translating flags.
+        spec = self.configure("python3", "-ISB", "-c", source)
+        spec["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=["sendto"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                 args=[dict(index=3, op="SCMP_CMP_EQ", value=0)])])
+        self.save(spec)
+        for i, flags in enumerate(([], ["--fuse=compat"], ["--network=sandbox"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"batch-interrupt-{i}"
+                if i == 2:
+                    result = self.call(*flags, "--final-metrics-log", report, "run",
+                                       "-b", self.bundle, "messages")
+                else:
+                    result = self.call(*flags, "--final-metrics-log", report, "do",
+                                       "python3", "-ISB", "-", stdin=source)
+                self.assertEqual(result, "batch delivery passed\n")
+                total, = [int(row.split()[-1]) for row in report.read_text().splitlines()
+                          if row.startswith("bvisor_ip_batch_receipts_total")]
+                self.assertEqual(total, 10)
+
+    def test_ip_batch_outputs(self):
+        program = "blocking = True\n" + Path(__file__).with_name("ip_send_sequences.py").read_text()
+        for i, flags in enumerate(([], ["--network=sandbox"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"batch-lengths-{i}"
+                result = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(result, "blocking IP batches passed\n")
+                total, = [int(row.split()[-1]) for row in report.read_text().splitlines()
+                          if row.startswith("bvisor_ip_batch_receipts_total")]
+                self.assertEqual(total, 20 if TRACED else 0)
 
     def test_ip_single_batch(self):
         source = Path(__file__).with_name("ip_single_batch.py").read_text()

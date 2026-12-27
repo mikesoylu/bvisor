@@ -95,26 +95,56 @@ fn Request.high_transfer(r: Request) -> bool {
     r.at_transfer_stop() && (r.id & 0xffffffff) != 0 && stopped_socket_call(r.nr.to_u64(), r.a, r.c, r.d, r.e)
 }
 
-// When an OCI rule restricts sendto, it cannot serve as the inert
-// marker for a blocked message. Keep the original message number and
-// use an invalid descriptor under its own unconditional policy.
+// Keep the original syscall number for message receipts when sendto
+// is conditional. Multi-message waits always use this form. The
+// existing high-slot nonblocking path can still finish at entry.
+const MARK_SENDMSG: u8 = 1
+const MARK_SINGLE: u8 = 2
+const MARK_BATCH: u8 = 4
+const FAST_BATCH: u8 = 8
+
 fn FilterConfig.message_marker_mask(config: FilterConfig, profile: Option<Profile>) -> u8 {
-    let .Some(p) = profile else { return 0 }
     if !config.backend.traced() || config.system_guest || config.docker || config.landlock ||
         config.iouring || !config.virtual_tcp || !config.virtual_udp || !config.read_domain() ||
-        config.netlink_route || config.netlink_diag || config.netlink_uevent ||
-        unfiltered_interface(p, "sendto") { return 0 }
+        config.netlink_route || config.netlink_diag || config.netlink_uevent { return 0 }
     let mask = 0u8
-    if unfiltered_interface(p, "sendmsg") { mask = mask | 1 }
-    if unfiltered_interface(p, "sendmmsg") { mask = mask | 2 }
+    if batch_sender_profile(profile) {
+        mask = MARK_BATCH
+        if config.private_batches() { mask = mask | FAST_BATCH }
+    }
+    if profile is .Some(p) && !unfiltered_interface(p, "sendto") {
+        if unfiltered_interface(p, "sendmsg") { mask = mask | MARK_SENDMSG }
+        if (mask & MARK_BATCH) != 0 { mask = mask | MARK_SINGLE }
+    }
     mask
 }
 
 fn message_marker(mask: u8, nr: u64) -> bool {
-    (nr == 46 && (mask & 1) != 0) || (nr == 307 && (mask & 2) != 0)
+    (nr == 46 && (mask & MARK_SENDMSG) != 0) || (nr == 307 && (mask & MARK_SINGLE) != 0)
+}
+
+fn bounded_messages(count: u64) -> bool {
+    let n = count & 0xffffffff
+    n >= 2 && n <= ROUTE_MESSAGES
+}
+
+fn batch_marker(mask: u8, nr: u64, slot: u64, count: u64, flags: u64) -> bool {
+    nr == 307 && (mask & MARK_BATCH) != 0 && bounded_messages(count) &&
+        ((mask & FAST_BATCH) == 0 || !private_send_sequence(nr, slot, count, flags))
 }
 
 priv fn message_marker_filter(mut b: std.bytes.Bytes, mask: u8) {
+    // The invalid-descriptor recheck uses a zero count. Reload the
+    // number on both misses before processing the single-message ABI.
+    if (mask & MARK_BATCH) != 0 {
+        let entries = std.bytes.Bytes.new()
+        insn(mut entries, 0x20, 0, 0, 32)
+        insn(mut entries, 0x25, 0, 2, 1)
+        insn(mut entries, 0x25, 1, 0, ROUTE_MESSAGES.to_u32())
+        ret(mut entries, TRACE_SCALAR | 307)
+        insn(mut entries, 0x20, 0, 0, 0)
+        guarded(mut b, 307, entries)
+    }
     for nr in [46u32, 307] {
         if !message_marker(mask, nr.to_u64()) { continue }
         let entry = std.bytes.Bytes.new()
@@ -134,8 +164,8 @@ test "restricted sendto leaves only unconditional message interfaces eligible fo
     let p = Profile { defaultAction: "SCMP_ACT_ALLOW", syscalls: [
         Syscall { names: ["sendto"], action: "SCMP_ACT_ERRNO",
             args: [Argument { index: 3, op: "SCMP_CMP_EQ", value: 0 }] }] }
-    assert config.message_marker_mask(.None) == 0
-    assert config.message_marker_mask(.Some(p.clone())) == 3
+    assert config.message_marker_mask(.None) == MARK_BATCH
+    assert config.message_marker_mask(.Some(p.clone())) == (MARK_BATCH | MARK_SINGLE | MARK_SENDMSG)
     let input = std.bytes.Bytes.zeroed(64)
     input.put_u32_le(4, 0xc000003e)
     for mask in [1u8, 2, 3] {
@@ -155,9 +185,34 @@ test "restricted sendto leaves only unconditional message interfaces eligible fo
         }
     }
     p.syscalls[0].names.push("sendmsg")
-    assert config.message_marker_mask(.Some(p.clone())) == 2
+    assert config.message_marker_mask(.Some(p.clone())) == (MARK_BATCH | MARK_SINGLE)
     p.syscalls[0].names.push("sendmmsg")
     assert config.message_marker_mask(.Some(p)) == 0
+}
+
+test "sendmmsg receipts keep the nonblocking high path and the inert recheck separate" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    data.put_u32_le(0, 307)
+    for compat in [false, true] {
+        let config = FilterConfig { backend: .Systrap, isolated: true, file_worker: true, virtual_udp: true,
+            virtual_tcp: true, high_socket_mask: 255, batch_sender: true, udp_compat: compat }
+        config.message_markers = config.message_marker_mask(.None)
+        let program = workload_filter(config)
+        for fd in [3u64, 512, 1023, 1024, REDIRECT_INVALID] {
+            data.put_u64_le(16, fd)
+            for count in [0u64, 2, 0x100000002, 64, 65] {
+                data.put_u64_le(32, count)
+                for flags in [0u64, 64, 0x4000] {
+                    data.put_u64_le(40, flags)
+                    let action = evaluate(program, data)?
+                    assert action == (if bounded_messages(count) { TRACE_SCALAR | 307 } else { NOTIFY })
+                    let ready = !compat && private_send_sequence(307, fd, count, flags)
+                    assert batch_marker(config.message_markers, 307, fd, count, flags) == (bounded_messages(count) && !ready)
+                }
+            }
+        }
+    }
 }
 
 fn high_socket_profile(profile: Option<Profile>) -> u8 {

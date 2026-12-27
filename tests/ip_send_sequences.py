@@ -1,5 +1,6 @@
 """Nonblocking private IP batches publish only complete message lengths."""
 import ctypes as c
+import errno
 import mmap
 import select
 import socket
@@ -7,21 +8,23 @@ import struct
 
 lib = c.CDLL(None, use_errno=True)
 sentinel = 0x12345678ABCDEF01
-flags = socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL
+flags = socket.MSG_NOSIGNAL | (0 if globals().get("blocking", False) else socket.MSG_DONTWAIT)
 
 
-def sequence(tx, rx, count, fault=False, bad=False):
+def sequence(tx, rx, count, fault=False, bad=False, first=False):
     parts = [c.create_string_buffer(bytes([i + 1]) * (2 + i)) for i in range(count)]
     vectors = (c.c_ulong * (count * 2))()
     page = mmap.PAGESIZE
     with mmap.mmap(-1, page * 2, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as raw:
-        # The second length can fault after the first has been returned.
+        # The faulting entry has already reached the receiver. A
+        # failure on entry zero returns EFAULT with no length stored.
         base = c.addressof(c.c_char.from_buffer(raw))
-        head = base + page - 64
+        origin = page if first else page - 64
+        head = base + origin
         for i, part in enumerate(parts):
             vectors[2 * i] = c.addressof(part) if i != 1 or not bad else 0
             vectors[2 * i + 1] = len(part) - 1
-            struct.pack_into("=8Q", raw, page - 64 + 64 * i, 0, 0, c.addressof(vectors) + i * 16,
+            struct.pack_into("=8Q", raw, origin + 64 * i, 0, 0, c.addressof(vectors) + i * 16,
                              1, 0, 0, 0, sentinel)
         if fault:
             assert lib.mprotect(c.c_void_p(base + page), page, mmap.PROT_READ) == 0
@@ -31,9 +34,13 @@ def sequence(tx, rx, count, fault=False, bad=False):
         finally:
             if fault:
                 assert lib.mprotect(c.c_void_p(base + page), page, mmap.PROT_READ | mmap.PROT_WRITE) == 0
-        assert n == (1 if fault or bad else count), (tx.type, n, err)
+        if first:
+            assert (n, err) == (-1, errno.EFAULT), (tx.type, n, err)
+            n = 0
+        else:
+            assert n == (1 if fault or bad else count), (tx.type, n, err)
         for i, part in enumerate(parts):
-            entry, = struct.unpack_from("=Q", raw, page - 8 + 64 * i)
+            entry, = struct.unpack_from("=Q", raw, origin + 56 + 64 * i)
             wanted = ((sentinel & ~0xffffffff) | (len(part) - 1)) if i < n else sentinel
             assert entry == wanted, (tx.type, i, hex(entry), hex(wanted))
         for part in parts[:n + int(fault)]:
@@ -48,6 +55,8 @@ def cases(tx, rx):
     sequence(tx, rx, 64)
     sequence(tx, rx, 3, fault=True)
     sequence(tx, rx, 3, bad=True)
+    if globals().get("blocking", False):
+        sequence(tx, rx, 3, fault=True, first=True)
 
 
 for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
@@ -61,4 +70,4 @@ for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
         tx.connect(listener.getsockname())
         with listener.accept()[0] as rx:
             cases(tx, rx)
-print("nonblocking IP batches passed")
+print("blocking IP batches passed" if globals().get("blocking", False) else "nonblocking IP batches passed")

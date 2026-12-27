@@ -1,0 +1,89 @@
+namespace bvisor
+
+// Keep only a published prefix and at most one outstanding length.
+// Bytes and message headers never outlive the synchronous send. An
+// accepted zero-byte datagram still needs its own four-byte result.
+@derive(Copy)
+struct SentBatch {
+    done: u64 = 0
+    pending: Option<u64> = .None
+}
+
+fn SentBatch.publish(mut progress: SentBatch, mut pins: SubmissionPins, entry: Request, n: u64)
+    needs { Linux } fails { std.os.Errno } {
+    progress.pending = .Some(n)
+    route_length(mut pins, entry, n)?
+    progress.pending = .None
+    progress.done = progress.done + 1
+}
+
+// Run before responding to the listener. A fault on a live request
+// leaves just the published prefix, or EFAULT if this was entry zero.
+// If a signal invalidated the notification, its exit stop can finish
+// the outstanding store using only the original thread and registers.
+fn UdpDomain.remember_batch(mut d: UdpDomain, r: Request, progress: SentBatch) needs { Linux } {
+    if !bounded_messages(r.c) || r.nr != 307 || r.at_transfer_stop() ||
+        (progress.done == 0 && progress.pending.is_none()) || !d.replies.tracked(r) { return }
+    let limit = r.c & 0xffffffff
+    let tid = r.tid.to_i32()
+    let p = d.replies.pending.remove(tid) ?? { return }
+    if progress.done <= limit && (progress.pending.is_none() || progress.done < limit) {
+        p.accepted = true
+        p.batch = RouteBatch { done: progress.done, limit }
+        p.value = if progress.done != 0 { progress.done } else { 0xfffffffffffffff2 }
+        if progress.pending is .Some(n) && !r.valid() {
+            p.prefix = true
+            p.partial = n
+        }
+        d.batch_receipts = d.batch_receipts + 1
+    }
+    d.replies.pending.insert(tid, p)
+}
+
+fn finish_sent_batch(tid: i32, original: [u8], p: DatagramCommit, mut regs: std.bytes.Bytes)
+    needs { Linux } fails { Error } {
+    let done = p.batch.done
+    let limit = std.bytes.load_u32_le(original, 96).to_u64()
+    ensure(redirect_marker(regs, 307) && std.bytes.load_u64_le(original, 120) == 307 &&
+        bounded_messages(limit) && p.batch.limit == limit && done <= limit &&
+        (!p.prefix || (done < limit && p.partial <= 0xffffffff)), "invalid sendmmsg prefix")?
+    if !p.prefix { return }
+    let offset = done * 64 + 56
+    let head = std.bytes.load_u64_le(original, 104)
+    let length = std.bytes.Bytes.new()
+    length.push_u32_le(p.partial.to_u32())
+    if head > 0 && head <= 0x8000000000000000 - offset - 4 &&
+        (try stopped_output(tid, head + offset, length)).is_ok() {
+        regs.put_u64_le(80, done + 1)
+    } else { regs.put_u64_le(80, p.value) }
+}
+
+test "sendmmsg keeps a published prefix and a pending zero-byte packet separately" {
+    provide { Linux } {
+        let d = UdpDomain {}
+        let r = Request { fd: 9999, id: 91, tid: 7, nr: 307, a: 514, b: 0x1000, c: 0x100000003 }
+        let original = std.bytes.Bytes.zeroed(REG_SIZE)
+        original.put_u64_le(128, 4000)
+        original.put_u64_le(112, r.a)
+        original.put_u64_le(120, 307)
+        original.put_u64_le(96, r.c)
+        for i in 0..3 {
+            d.replies.arm(r, 4000, .Batch)
+            let other = r
+            other.id = 90
+            d.remember_batch(other, SentBatch { done: i, pending: .Some(11) })
+            assert d.replies.tracked(r)
+            d.remember_batch(r, SentBatch { done: i, pending: .Some(0) })
+            d.remember_batch(r, SentBatch { done: 3 })
+            let result = d.replies.finish(7, original)
+            assert result is .Some(p) && p.prefix && p.accepted && p.batch.done == i && p.partial == 0
+            let frame = original.clone()
+            redirect_to_listener(mut frame, true)
+            frame.put_u64_le(80, 0xfffffffffffffe00)
+            assert !reconcile_datagram(mut frame, result)
+            assert std.bytes.load_u64_le(frame, 80) == (if i == 0 { 0xfffffffffffffff2 } else { i })
+            assert d.replies.finish(7, original).is_none()
+        }
+        assert d.batch_receipts == 3
+    }
+}

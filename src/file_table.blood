@@ -60,6 +60,8 @@ struct FileTables {
     // file or a source for installation. Its value names the original
     // watched slot in the supervisor, which may since have been reused.
     queue_watches: Map<i32, QueueWatch> = Map.new<i32, QueueWatch>()
+    anonymous_watches: Map<i32, i32> = Map.new<i32, i32>()
+    anonymous_flags: u64 = 0
     next_queue: u64 = 1
     queue_flags: u64 = 0
     recovered_flags: u64 = 0
@@ -110,6 +112,7 @@ priv fn FileTables.drop_pin(mut t: FileTables, pin: i32) needs { Linux } {
         let _ = t.shmem.remove(pin)
         let _ = t.pipe_marks.remove(pin)
         if !t.queue_watches.is_empty() { let _ = t.queue_watches.remove(pin) }
+        if !t.anonymous_watches.is_empty() { let _ = t.anonymous_watches.remove(pin) }
         close(pin)
     } else { t.refs.insert(pin, n - 1) }
 }
@@ -174,7 +177,7 @@ priv fn FileTables.entry(t: FileTables, tid: i32, slot: u32) -> Option<FileSlot>
 priv fn FileTables.pin(t: FileTables, tid: i32, slot: u32) -> i32 {
     let .Some(entry) = t.entry(tid, slot) else { return -1 }
     if !t.pipe_marks.is_empty() && t.pipe_marks.contains(entry.pin) { return -1 }
-    if !t.queue_watches.is_empty() && t.queue_watches.contains(entry.pin) { return -1 }
+    if t.weak_pin(entry.pin) { return -1 }
     entry.pin
 }
 
@@ -492,9 +495,9 @@ fn FileTables.cached_flag(mut t: FileTables, r: Request) -> Option<u32> needs { 
     if t.pipe_marks.lookup(item.pin) is .Some(id) {
         if !t.live_pipe_mark(r, id)? { return .None }
         t.pipe_flags = t.pipe_flags + 1
-    } else if t.queue_watches.contains(item.pin) {
+    } else if t.weak_pin(item.pin) {
         if !r.valid() || !t.same_description(tid, slot, item.pin) || !r.valid() { return .None }
-        t.queue_flags = t.queue_flags + 1
+        t.count_weak_flag(item.pin)
     } else if t.verified_slot(r)? < 0 { return .None }
     t.flag_hits = t.flag_hits + 1
     if !t.exclusive.contains(tid) { t.recovered_flags = t.recovered_flags + 1 }
@@ -509,9 +512,9 @@ fn FileTables.same_flag(mut t: FileTables, tid: i32, slot: u32, bit: u32, ioctl:
         // requested bit would stay the same. Keep that check in Linux.
         if ioctl || !(same_pipe_slot(id, tid, slot) ?? false) { return false }
         t.pipe_flags = t.pipe_flags + 1
-    } else if t.queue_watches.contains(item.pin) {
+    } else if t.weak_pin(item.pin) {
         if ioctl || !t.same_description(tid, slot, item.pin) { return false }
-        t.queue_flags = t.queue_flags + 1
+        t.count_weak_flag(item.pin)
     } else if !same_stopped_file(tid, slot, item.pin) { return false }
     // O_PATH supports F_SETFD, but even a redundant FIOCLEX or
     // FIONCLEX must still reach the caller's EBADF path.
@@ -622,14 +625,61 @@ priv fn same_stopped_file(tid: i32, slot: u32, pin: i32) -> bool needs { Linux }
     (Linux.compare_files(312, Linux.pid().to_i64(), tid.to_i64(), 0, pin.to_i64(), slot.to_i64()) ?? -1) == 0
 }
 
-// The watch is weak. Closing the last queue descriptor removes its
+// The watch is weak. Closing the last alias removes its
 // registration even if this table entry survived an unobserved close.
 // A matching inode or the old fd number alone can never confirm it.
 priv fn FileTables.same_description(t: FileTables, tid: i32, slot: u32, pin: i32) -> bool needs { Linux } {
     if !t.queue_watches.is_empty() && t.queue_watches.lookup(pin) is .Some(watched) {
         return watched_description(tid, slot, pin, watched.watched)
     }
+    if !t.anonymous_watches.is_empty() && t.anonymous_watches.lookup(pin) is .Some(number) {
+        return watched_description(tid, slot, pin, number)
+    }
     same_stopped_file(tid, slot, pin)
+}
+
+priv fn FileTables.weak_pin(t: FileTables, pin: i32) -> bool {
+    (!t.queue_watches.is_empty() && t.queue_watches.contains(pin)) ||
+        (!t.anonymous_watches.is_empty() && t.anonymous_watches.contains(pin))
+}
+
+fn FileTables.weak_slot(t: FileTables, tid: i32, slot: u32) -> bool {
+    let item = t.entry(tid, slot) ?? { return false }
+    t.weak_pin(item.pin)
+}
+
+priv fn FileTables.count_weak_flag(mut t: FileTables, pin: i32) {
+    if t.anonymous_watches.contains(pin) { t.anonymous_flags = t.anonymous_flags + 1 }
+    else { t.queue_flags = t.queue_flags + 1 }
+}
+
+// Keep the object's lifetime entirely in the guest. Only eventfd,
+// timerfd and inotify descriptions created by the supervisor qualify.
+// Another thread could already be replacing the new slot. Start only
+// with a solitary table and compare the live slot on every use.
+fn FileTables.observe_anonymous(mut t: FileTables, r: Request, slot: u32, fd: i32, flags: u32) needs { Linux } {
+    let tid = r.tid.to_i32()
+    if t.refs.len() >= t.limit || t.used >= FILE_SLOTS || t.anonymous_watches.len() >= 64 ||
+        !t.sole_stopped_task(tid) { return }
+    match r.nr {
+        253 | 283 | 284 | 290 | 294 => {},
+        _ => return,
+    }
+    let edge = identity_watch(fd) ?? { return }
+    t.anonymous_watches.insert(edge, fd)
+    t.record(tid, slot, edge, .Some((flags >> 19) & 1))
+}
+
+// A CLONE_FILES peer may have changed the close-on-exec bit. Only
+// accept a fresh flag from the stopped surviving task after a new
+// description comparison. This never restores a queue observation.
+fn FileTables.refresh_anonymous(mut t: FileTables, r: Request, slot: u32, bit: u32) -> bool needs { Linux } {
+    let tid = r.tid.to_i32()
+    if t.anonymous_watches.is_empty() || !r.at_transfer_stop() || !t.sole_stopped_task(tid) { return false }
+    let item = t.entry(tid, slot) ?? { return false }
+    if !t.anonymous_watches.contains(item.pin) || !t.same_description(tid, slot, item.pin) || !r.valid() { return false }
+    t.set_flag(tid, slot, .Some(bit))
+    true
 }
 
 // The open description can obscure a cleared close-on-exec flag in
@@ -663,7 +713,7 @@ fn FileTables.queue_slot(t: FileTables, tid: i32, slot: u32) -> bool {
 fn FileTables.observe_queue(mut t: FileTables, tid: i32, slot: u32, fd: i32, bit: u32 = 1) needs { Linux } {
     if t.queue_watches.len() >= QUEUE_WATCH_LIMIT || t.refs.len() >= t.limit || t.used >= FILE_SLOTS { return }
     if t.next_queue == 0xffffffffffffffff { return }
-    let edge = queue_watch(fd) ?? { return }
+    let edge = identity_watch(fd) ?? { return }
     t.queue_watches.insert(edge, QueueWatch { watched: fd, serial: t.next_queue })
     t.next_queue = t.next_queue + 1
     t.record(tid, slot, edge, .Some(bit))
@@ -923,6 +973,31 @@ test "anonymous pipe records require both directions and the actual descriptor b
         assert !pipe_pair_flags(first ^ 0x80000, second, flags)
         assert !pipe_pair_flags(first, second ^ 0x80000, flags)
         assert !pipe_pair_flags(first, second, flags | 0x80)
+    }
+}
+
+test "anonymous witnesses can prove flags but never supply data or queue state" {
+    provide { Linux } {
+        let t = FileTables { limit: 1 }
+        defer t.release()
+        let fd = Linux.event(0, CLOEXEC)?
+        defer close(fd)
+        let tid = Linux.pid()
+        let r = Request { fd: 5, id: 0, tid: tid.to_u32(), nr: 290, a: 0, b: 0, c: 0 }
+        let number = fd.to_u32()
+        t.observe_anonymous(r, number, fd, 0x80000)
+        assert t.anonymous_watches.is_empty()
+        let _ = t.exclusive.insert(tid)
+        t.observe_anonymous(r, number, fd, 0x80000)
+        assert t.weak_slot(tid, number) && t.tracked_flag(tid, number)
+        assert !t.queue_slot(tid, number) && t.saved_queue_slot(tid, number).is_none()
+        assert !t.tracked(tid, number) && t.pin(tid, number) < 0
+        t.born(tid, tid + 1, .CopySlots)
+        assert t.used == 2 && t.refs.len() == 1
+        t.remove_slots(tid, number, number)
+        assert t.anonymous_watches.len() == 1
+        t.leave(tid + 1)
+        assert t.anonymous_watches.is_empty() && t.refs.is_empty() && t.used == 0
     }
 }
 
