@@ -1592,6 +1592,26 @@ static void test_unix_caller(pid_t expected) {
     }
 }
 
+// The joining thread still shares the table. Only sends whose scalar
+// form is unconditional can run in the sender with this table.
+static void *shared_unix_sender(void *argument) {
+    pid_t direct = *(pid_t *)argument;
+    int pair[2], on = 1;
+    CHECK(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair) == 0);
+    CHECK(setsockopt(pair[1], SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) == 0);
+    struct iovec part = { .iov_base = "theirs", .iov_len = 6 };
+    struct msghdr msg = { .msg_iov = &part, .msg_iovlen = 1 };
+    int modes[] = { MSG_NOSIGNAL, MSG_NOSIGNAL | MSG_DONTWAIT, MSG_DONTWAIT };
+    for (size_t i = 0; i < sizeof(modes) / sizeof(*modes); ++i) {
+        CHECK(sendmsg(pair[0], &msg, modes[i]) == 6);
+        check_unix_sender(pair[1], (modes[i] & MSG_NOSIGNAL) ? 0 : direct);
+        CHECK(send(pair[0], "theirs", 6, modes[i]) == 6);
+        check_unix_sender(pair[1], getpid());
+    }
+    CHECK(close(pair[0]) == 0 && close(pair[1]) == 0);
+    return NULL;
+}
+
 static void test_completion_sender(void) {
     int pair[2], on = 1;
     CHECK(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair) == 0);
@@ -1886,6 +1906,9 @@ int main(int argc, char **argv) {
         pid_t sender = !strcmp(argv[1], "unix-credentials") ? getpid() : 0;
         test_unix_caller(sender);
         test_unix_payload(sender);
+        pthread_t peer;
+        CHECK(pthread_create(&peer, NULL, shared_unix_sender, &sender) == 0);
+        CHECK(pthread_join(peer, NULL) == 0);
         puts("Docker mapped Unix sender checks passed");
         return 0;
     }

@@ -829,7 +829,7 @@ static void interrupt_message(int sig) {
 /* Fill the receive window completely, including delayed ACKs, then
  * verify timeout, interruption, alias flags and a successful retry.
  * The peer sends as another caller while the first request sleeps. */
-static void blocked_messages(int client, int peer, const char *payload, size_t sent) {
+static void blocked_messages(int client, int peer, const char *payload, size_t sent, int scalar) {
     struct iovec piece = {(void *)payload, 5};
     struct msghdr msg = {.msg_iov=&piece, .msg_iovlen=1};
     int full = 0;
@@ -845,27 +845,32 @@ static void blocked_messages(int client, int peer, const char *payload, size_t s
         sent += n;
     }
     assert(full);
-    int alias = dup(client);
+    int alias = scalar ? fcntl(client, F_DUPFD_CLOEXEC, 512) : dup(client);
     int flags = fcntl(client, F_GETFL);
     assert(alias >= 0 && flags >= 0);
+    if (scalar) assert(alias >= 512 && alias < 1024);
     assert(!fcntl(alias, F_SETFL, flags | O_NONBLOCK));
-    assert(sendmsg(client, &msg, MSG_NOSIGNAL) == -1 && errno == EAGAIN);
+    if (scalar) assert(send(client, payload, 5, MSG_NOSIGNAL) == -1 && errno == EAGAIN);
+    else assert(sendmsg(client, &msg, MSG_NOSIGNAL) == -1 && errno == EAGAIN);
     assert(!fcntl(alias, F_SETFL, flags));
     struct timeval timeout = {.tv_usec = 80000};
     assert(!setsockopt(alias, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)));
     struct timespec begin, end;
     assert(!clock_gettime(CLOCK_MONOTONIC, &begin));
-    assert(sendmsg(client, &msg, MSG_NOSIGNAL) == -1 && errno == EAGAIN);
+    if (scalar) assert(send(alias, payload, 5, MSG_NOSIGNAL) == -1 && errno == EAGAIN);
+    else assert(sendmsg(client, &msg, MSG_NOSIGNAL) == -1 && errno == EAGAIN);
     assert(!clock_gettime(CLOCK_MONOTONIC, &end));
     assert((end.tv_sec - begin.tv_sec)*1000000000L + end.tv_nsec - begin.tv_nsec >= 40000000L);
     timeout = (struct timeval){.tv_sec = 4};
     assert(!setsockopt(alias, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)));
 
     struct sigaction action = {.sa_handler=interrupt_message}, old;
+    if (scalar) action.sa_flags = SA_RESTART;
     sigemptyset(&action.sa_mask);
     assert(!sigaction(SIGALRM, &action, &old));
     ualarm(100000, 0);
-    assert(sendmsg(client, &msg, MSG_NOSIGNAL) == -1 && errno == EINTR);
+    if (scalar) assert(send(client, payload, 5, MSG_NOSIGNAL) == -1 && errno == EINTR);
+    else assert(sendmsg(client, &msg, MSG_NOSIGNAL) == -1 && errno == EINTR);
     assert(!sigaction(SIGALRM, &old, NULL));
     alarm(20);
 
@@ -889,7 +894,8 @@ static void blocked_messages(int client, int peer, const char *payload, size_t s
     }
     piece.iov_base = "final";
     struct mmsghdr batch = {.msg_hdr=msg, .msg_len=0xfeed};
-    assert(sendmmsg(alias, &batch, 1, MSG_NOSIGNAL) == 1 && batch.msg_len == 5);
+    if (scalar) assert(send(alias, "final", 5, MSG_NOSIGNAL) == 5);
+    else assert(sendmmsg(alias, &batch, 1, MSG_NOSIGNAL) == 1 && batch.msg_len == 5);
     close(alias);
     char marker[5];
     assert(recv(client, marker, sizeof(marker), MSG_WAITALL) == 5 && !memcmp(marker, "ppppp", 5));
@@ -1058,7 +1064,10 @@ static void stream_messages(void) {
     int pending = outgoing_bytes(client, TIOCOUTQ);
     int unsent = outgoing_bytes(client, SIOCOUTQNSD);
     assert(pending > 0 && pending >= unsent && (size_t)pending <= sent);
-    blocked_messages(client, peer, payload, sent);
+    blocked_messages(client, peer, payload, sent, 0);
+    /* Fill the connection again for scalar send on a high alias.
+     * The peer drains the old bytes after changing credentials. */
+    blocked_messages(client, peer, payload, 0, 1);
     assert(!shutdown(client, SHUT_WR));
     assert(!recv(peer, data, sizeof(data), 0));
     struct sigaction action = {.sa_handler=record_pipe}, old;

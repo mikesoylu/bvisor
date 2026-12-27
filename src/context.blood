@@ -12,7 +12,8 @@ fn stop_status(t: Task) -> i32 needs { Linux } fails { Error, std.os.Errno } {
     wait_stop(t, false, 0, [])?
 }
 
-priv fn wait_stop(t: Task, interrupt_only: bool, waiting: u64, redirect: [u8]) -> i32 needs { Linux } fails { Error, std.os.Errno } {
+priv fn wait_stop(t: Task, interrupt_only: bool, waiting: u64, redirect: [u8],
+    timeout: u64 = 0, native_wait: bool = false) -> i32 needs { Linux } fails { Error, std.os.Errno } {
     // Leave an unexpected exit waitable for the normal pidfd event loop.
     let info = std.bytes.Bytes.zeroed(128)
     let _ = Linux.wait_info(247, 1, t.pid.to_i64(), mut info.slice_mut(0, 128), 0x1000006, 0)?
@@ -27,7 +28,18 @@ priv fn wait_stop(t: Task, interrupt_only: bool, waiting: u64, redirect: [u8]) -
         if !redirect.is_empty() {
             ensure(event == 0x85, "receive changed during checkpoint, retry")?
             let regs = platform_regs(t.pid)?
-            ensure(checkpoint_marker(mut regs, redirect), "receive completed during checkpoint, retry")?
+            ensure(checkpoint_marker(mut regs, redirect, native_wait), "receive completed during checkpoint, retry")?
+            if timeout != 0 {
+                // Blood parked this timed wait. Save its remaining
+                // duration before the image can restart the original
+                // call. Native waits already supplied their own copy.
+                let nr = std.bytes.load_u32_le(regs, 120)
+                ensure((nr == 23 || nr == 271) && !native_wait, "invalid readiness timeout")?
+                let address = std.bytes.load_u64_le(regs, if nr == 23 { 72u64 } else { 96u64 })
+                let left = wait_time_left(nr, timeout, ring_clock_now(1)?)
+                stopped_output(t.pid, address, left)?
+                regs.put_u64_le(80, 0xfffffffffffffdfe)
+            }
             platform_set(t.pid, mut regs)?
         } else if waiting != 0 && event == 0x85 {
             // A completed dequeue racing capture belongs to the
@@ -62,16 +74,21 @@ priv fn capture_task_stop(t: Task, mut tracer: CloneTracer, options: u64, waitin
     needs { Linux } fails { Error, std.os.Errno } {
     let pid = t.pid.to_i64()
     if tracer.signals >= 0 {
+        let timeout = 0u64
+        let native_wait = false
         let redirect = if tracer.calls.get_view(t.pid) is .Some(call) {
             ensure(call.redirected && call.original.len() == REG_SIZE, "pending translation during checkpoint")?
+            timeout = call.file_end
+            native_wait = call.file_native
             call.original.clone()
         } else { std.bytes.Bytes.new() }
         ensure(tracer.active.contains(t.pid) && !tracer.identities.listening.contains(t.pid),
             "task is not ready for checkpoint, retry")?
         let _ = Linux.trace(101, INTERRUPT, pid, 0, 0)?
         let nr = if waiting { 128u64 } else { tracer.identities.reaping(t.pid) }
-        let _ = wait_stop(t, true, nr, redirect)?
+        let _ = wait_stop(t, true, nr, redirect, timeout, native_wait)?
         if !redirect.is_empty() && tracer.calls.remove(t.pid) is .Some(call) {
+            if call.deadline != 0 { tracer.sleepers.forget(t.pid, call) }
             restore_stream_mask(t.pid, call.receive_mask)?
         }
         return
@@ -174,7 +191,7 @@ fn check_stopped(s: Supervisor, t: Task, request: Control, memory: i32, text: st
         policy.disconnect && !policy.strict }
     let owners = capture_files(mut task, s.kernel.io_rings, s.kernel.routes, t, root, prefix,
         s.kernel.proxied, layers, forks, s.kernel.devpts, s.kernel.offsets, s.kernel.proc_tree, s.kernel.queue_root,
-        s.kernel.posix.contents, s.kernel.notices, mut detached, mut buffers)?
+        s.kernel.posix.contents, s.kernel.vfs.tables, s.kernel.notices, mut detached, mut buffers)?
     if pending_accepts(task)? > 0 {
         ensure(s.tracer.only_init && s.tracer.signals >= 0 && forks.is_empty(),
             "pending Unix connections require --platform=ptrace and no other tasks since launch")?
@@ -934,6 +951,7 @@ fn resume_task(mut t: Task, mut image: Resume, mut kernel: Kernel, mut tracer: C
         resume_io_rings(mut kernel, task.rings, t)?
         resume_ring_indices(mut tracer.indices, mut kernel.io_rings, t, task, children)?
         restore_queue_payloads(mut kernel, task, t, children)?
+        restore_queue_slots(mut kernel.vfs, task, t, children, tracer.signals >= 0 && !kernel.system_guest)?
         if image.kernel is .Some(saved) {
             resume_family_policies(mut kernel, task, saved, t.pid, children)?
             let tracked = trace_undo(kernel)

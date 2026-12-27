@@ -424,10 +424,7 @@ priv fn StreamWait.sample(mut w: StreamWait, d: UdpDomain, files: SyncDomain, qu
 
 fn StreamWait.remaining(w: StreamWait, now: u64, ptr: u64, mut pins: SubmissionPins) needs { Linux } {
     if ptr == 0 { return }
-    let ns = w.deadline - std.num.min(w.deadline, now)
-    let data = std.bytes.Bytes.new()
-    data.push_u64_le(ns/1000000000)
-    data.push_u64_le((ns%1000000000)/(if w.request.nr == 23 { 1000u64 } else { 1u64 }))
+    let data = wait_time_left(w.request.nr, w.deadline, now)
     let _ = pins.output(w.request, ptr, data)
 }
 
@@ -640,29 +637,55 @@ priv fn arm_reader(mut d: UdpDomain, move w: StreamWait, files: SyncDomain, queu
     true
 }
 
-// With no IP endpoints the private file table can complete immediate
-// selects and wait for pinned queues. Transfer no pins or task handles
-// to a wait. Linux still installs changed masks and handles other sleeps.
-fn file_select(mut k: Kernel, tasks: Vec<Task>, r: Request) -> bool needs { Linux, std.sys.Clock }
-    fails { Error, std.os.Errno } {
+// A traced, private table cannot replace any slot while blocked.
+// Park only when a live source can signal our edge monitor. Leave
+// thread-local signalfd waits to Linux instead of periodic scans.
+priv fn StreamWait.file_sources(w: StreamWait) -> bool {
+    if w.deadline != STREAM_UNTIMED && w.request.nr != 23 && w.request.nr != 271 { return false }
+    let dynamic = false
+    for item in w.interests {
+        if item.events == 0 { continue }
+        if item.wake == 0 || item.wake == WAIT_SIGNAL { return false }
+        if watch_source(item.wake) { dynamic = true }
+    }
+    dynamic
+}
+
+// No open description or task handle crosses the sleep. The live
+// listener ticket supplies a signal exit stop for a pure file wait.
+// Pinned private message queues also have their own readiness path.
+fn file_readiness(mut k: Kernel, tasks: Vec<Task>, r: Request, private: bool) -> bool
+    needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
     if !k.private_tcp_options || k.system_guest || k.restricted.contains(r.fd) ||
         !k.routes.udp.enabled || k.routes.udp.external { return false }
     let w = StreamWait { request: r, closer: k.completions, deadline: STREAM_UNTIMED }
-    if !w.select_set()? { return false }
+    if r.nr == 7 || r.nr == 271 {
+        if !private || r.b > UDP_POLL_FILES || r.b > r.open_files_limit()? { return false }
+        if r.nr == 271 && r.c != 0 {
+            let now = std.sys.Clock.now()
+            w.deadline = stream_deadline(r, now)?
+            if w.deadline == now { return false }
+        }
+        if !w.poll_set()? { return false }
+    } else if !w.select_set()? { return false }
     let access = output_access(tasks, r)
     let (active, count) = w.sample(k.routes.udp, k.filesystems, k.posix, k.vfs.tables, access)?
     let now = std.sys.Clock.now()
     if count == 0 && now < w.deadline {
-        if !active { return false }
-        return arm_reader(mut k.routes.udp, move w, k.filesystems, k.posix, k.vfs.tables, access)?
+        if !active && (!private || !w.file_sources()) { return false }
+        let before = k.routes.udp.tcp.readers.len()
+        let handled = arm_reader(mut k.routes.udp, move w, k.filesystems, k.posix, k.vfs.tables, access)?
+        if private && k.routes.udp.tcp.readers.len() > before { k.vfs.file_waits = k.vfs.file_waits + 1 }
+        return handled
     }
     w.deliver(count, now, access)
     true
 }
 
 fn stream_probe(mut d: UdpDomain, r: Request, closer: i32, solo: bool,
-    files: SyncDomain, queues: PosixQueues, tables: FileTables, access: InlineAccess) needs { Linux, std.sys.Clock } {
-    if !(threshold_wait(mut d, r, closer, solo, files, queues, tables, access) ?? false) { r.direct() }
+    files: SyncDomain, queues: PosixQueues, tables: FileTables, access: InlineAccess) -> bool needs { Linux, std.sys.Clock } {
+    if threshold_wait(mut d, r, closer, solo, files, queues, tables, access) ?? false { return false }
+    r.continued()
 }
 
 fn LoopStreams.watch_readers(t: LoopStreams, mut fds: Vec<u64>, timeout: i32, readiness: u64) -> i32 needs { std.sys.Clock } {

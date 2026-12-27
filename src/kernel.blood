@@ -33,7 +33,10 @@ struct Kernel {
     task_completions: u64 = 0
     signal_wait_receipts: u64 = 0
     signal_selectors: u64 = 0
+    stack_queries: u64 = 0
     pause_waits: u64 = 0
+    clock_waits: u64 = 0
+    clock_markers: bool = false
     child_wait_receipts: u64 = 0
     task_fast_stops: u64 = 0
     credential_queries: u64 = 0
@@ -76,6 +79,7 @@ struct Kernel {
     private_tcp_options: bool = false
     caller_vectors: bool = false
     traced_reads: u8 = 0
+    traced_sends: bool = false
     attrs: GuestAttrs = GuestAttrs {}
     filesystems: SyncDomain = SyncDomain {}
     network: i32 = -1
@@ -404,7 +408,9 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
     // recover_redirect accepted a low byte operation only with a
     // saved stream plan. Its original file stop already counted it.
     let stream_alias = marker && (r.nr == 0 || r.nr == 19) && !virtual_slot((r.a & 0xffffffff).to_u32())
-    if marker && r.nr != 44 { k.routes.udp.replies.arm(r, buf[3], stream_alias) }
+    // Only a recovered register image can replace the invalid slot.
+    let stream_send = marker && r.nr == 44 && r.a != REDIRECT_INVALID
+    if marker && (r.nr != 44 || stream_send) { k.routes.udp.replies.arm(r, buf[3], stream_alias || stream_send) }
     if r.flags6 == OPEN_LISTENER && open_call(r.nr) && deliver_open(mut tracer, mut k.vfs, r, buf[3]) { return }
     if k.fuse.factory >= 0 {
         k.devices.select(mut k.fuse, k.pids.nested.group(r.tid.to_i32()))
@@ -429,10 +435,17 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
             k.audit = check_references(k, tracer, r.nr, before)
         }
     }
+    if stream_send {
+        try { parked_send(mut k.routes, mut tracer, r, tasks)? } catch {
+            std.os.Errno { code } => r.respond(0, code.to_u32()),
+        }
+        return
+    }
     if !stream_alias { observe_call(mut k, r, !tasks.is_empty() && fd != tasks[0].notify) }
-    if !k.system_guest && pause_call(r.nr.to_u64()) {
-        if buf[9] == PAUSE_LISTENER.to_u64() && park_pause(mut tracer, r, buf[3]) {
-            k.pause_waits = k.pause_waits + 1
+    if !k.system_guest && sleep_marker_call(r.nr.to_u64()) {
+        if buf[9] == PAUSE_LISTENER.to_u64() && record_listener_wait(mut tracer, r, buf[3]) {
+            if r.nr == 230 { k.clock_waits = k.clock_waits + 1 }
+            else { k.pause_waits = k.pause_waits + 1 }
         } else { r.direct() }
         return
     }
@@ -808,11 +821,22 @@ fn service_call(mut k: Kernel, fd: i32, tasks: Vec<Task>, mut tracer: CloneTrace
             if !unchanged_wait_mask(k.routes.udp, r, buf[9], k.posix) { r.direct(); return }
             let solo = tracer.only_init && tasks.len() == 1 && tasks[0].pid == r.tid.to_i32() &&
                 k.routes.waiting.is_empty()
-            if r.nr == 7 || r.nr == 271 { application_poll(mut k, tasks, r, solo) }
-            else if (r.nr == 23 || r.nr == 270) && k.routes.udp.tcp.sockets.is_empty() && k.routes.udp.endpoints.is_empty() {
-                if file_select(mut k, tasks, r) ?? false { k.vfs.file_selects = k.vfs.file_selects + 1 }
-                else { r.direct() }
-            } else { stream_probe(mut k.routes.udp, r, k.completions, solo, k.filesystems, k.posix, k.vfs.tables, output_access(tasks, r)) }
+            let marked = !k.system_guest && file_wait_call(r.nr.to_u64()) && buf[9] == PAUSE_LISTENER.to_u64() &&
+                record_listener_wait(mut tracer, r, buf[3])
+            let native = false
+            defer { if marked { tracer.file_timeout(k.routes.udp, r, native) } }
+            let poll = r.nr == 7 || r.nr == 271
+            if (marked || r.nr == 23 || r.nr == 270) && k.routes.udp.tcp.sockets.is_empty() && k.routes.udp.endpoints.is_empty() {
+                let private = marked && (solo || k.vfs.tables.sole_stopped_task(r.tid.to_i32()))
+                if (!poll || private) && (file_readiness(mut k, tasks, r, private) ?? false) {
+                    if poll { k.vfs.file_polls = k.vfs.file_polls + 1 }
+                    else { k.vfs.file_selects = k.vfs.file_selects + 1 }
+                    return
+                }
+                if !poll { native = r.continued(); return }
+            }
+            native = if poll { application_poll(mut k, tasks, r, solo) }
+            else { stream_probe(mut k.routes.udp, r, k.completions, solo, k.filesystems, k.posix, k.vfs.tables, output_access(tasks, r)) }
         },
         42 | 49 => route_call(mut k.routes, r, buf[9], 0),
         46 | 307 => send_guest_message(mut k, tasks, r, mut tracer),

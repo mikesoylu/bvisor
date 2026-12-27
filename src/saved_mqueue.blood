@@ -17,6 +17,78 @@ struct QueueIndex {
     ids: Map<u64, u64> = Map.new<u64, u64>()
 }
 
+// Only the image uses this bit. The Linux flag word is 32 bits. Keep
+// SAVED_CLOEXEC for the slot, as for every other descriptor type.
+const MQ_EXPLICIT: u64 = 0x100000000
+
+fn explicit_queue_slots(task: TaskImage) -> bool {
+    for f in task.entries {
+        if f.kind == "mqueue" && (f.flags & MQ_EXPLICIT) != 0 { return true }
+    }
+    false
+}
+
+priv fn saved_queue_status(flags: u64) -> u64 {
+    (flags & MQ_STATUS_FLAGS) | (if (flags & MQ_EXPLICIT) != 0 { SAVED_CLOEXEC } else { 0u64 })
+}
+
+// A matching queue status bit makes raw fdinfo identical across a
+// family even if some processes cleared the descriptor flag. Include
+// the explicit marker when comparing inherited slots. A missing proof
+// in one process cannot compare equal to an authenticated slot.
+fn FileTables.family_flags(t: FileTables, owner: Task, fd: i32, raw: u64)
+    -> u64 needs { Linux } fails { Error, std.os.Errno } {
+    if fd < 3 || (raw & SAVED_CLOEXEC) == 0 || !t.queue_slot(owner.pid, fd.to_u32()) { return raw }
+    let slot = t.saved_queue_slot(owner.pid, fd.to_u32()) ?? { return raw }
+    let pin = Linux.get_task_fd(438, owner.pidfd.to_i64(), fd.to_i64(), 0)?.to_i32()
+    defer close(pin)
+    let status = Linux.fcntl(pin, 3, 0)?.to_u64()
+    if (status & SAVED_CLOEXEC) == 0 { return raw }
+    ensure(raw == status, "inconsistent inherited POSIX queue flags")?
+    (status & MQ_STATUS_FLAGS) | MQ_EXPLICIT | slot
+}
+
+// Rebuild only after the loader installed the image's descriptor flags.
+// All threads remain stopped. A restore without tracking must still
+// leave every ambiguous F_GETFD to the caller.
+fn restore_queue_slots(mut v: ApplicationVfs, task: TaskImage, init: Task, children: Vec<i32>, tracked: bool)
+    needs { Linux } fails { Error, std.os.Errno } {
+    if !explicit_queue_slots(task) { return }
+    v.queue_cloexec = true
+    if !tracked || v.tables.limit == 0 || !task.workers.is_empty() { return }
+    ensure(children.len() == task.forks.len(), "missing restored POSIX queue owners")?
+    let watches = Map.new<i32, i32>()
+    let changes = Set.new<u64>()
+    for op in task.cloexec_changes { let _ = changes.insert(fork_key(op.tid, op.fd)) }
+    for i in 0..(children.len() + 1) {
+        let pid = if i == 0 { init.pid } else { children[i - 1] }
+        let local = if i == 0 { 1i32 } else { task.forks[i - 1].process.tid }
+        let holder = if i == 0 { init.pidfd } else { Linux.pidfd(434, pid.to_i64(), 0)?.to_i32() }
+        defer { if i != 0 { close(holder) } }
+        for f in task.entries {
+            if f.kind != "mqueue" || (f.flags & MQ_EXPLICIT) == 0 || !holds_description(task, local, f.fd) { continue }
+            let slot = original_number(task.replacements, f.fd)
+            let fd = Linux.get_task_fd(438, holder.to_i64(), slot.to_i64(), 0)?.to_i32()
+            defer close(fd)
+            ensure(Linux.fcntl(fd, 3, 0)?.to_u64() == saved_queue_status(f.flags),
+                "unexpected restored POSIX queue status")?
+            let inherit = (f.flags & SAVED_CLOEXEC) == 0
+            let bit = if inherit != changes.contains(fork_key(local, f.fd)) { 0u32 } else { 1u32 }
+            let source = if f.alias >= 0 { f.alias } else { f.fd }
+            v.tables.restored_queue(pid, slot.to_u32(), fd, bit, source, mut watches)
+        }
+    }
+}
+
+test "saved queue status and slot inheritance are independent" {
+    for flags in [0u64, 2, 0x800, 0x803] {
+        for slot in [0u64, SAVED_CLOEXEC] {
+            assert saved_queue_status(flags | slot) == flags
+            assert saved_queue_status(flags | slot | MQ_EXPLICIT) == (flags | SAVED_CLOEXEC)
+        }
+    }
+}
+
 priv fn queue_name(name: str) -> bool {
     !name.is_empty() && name.len() <= 255 && name != "." && name != ".." &&
         !name.contains("/") && !has_nul(name)
@@ -30,7 +102,7 @@ fn validate_mqueue_file(f: FileImage) fails { Error } {
     ensure(f.device == 0 && f.inode > 0 && f.inode <= IMAGE_FILES && f.size == 0 && f.offset <= 0x7fffffffffffffff &&
         f.seconds == 0 && f.nanos == 0 && f.mode == 0 && f.counter == 0 && f.capacity == 0 &&
         !f.semaphore && f.bytes == 0 && f.backing.is_none() &&
-        (f.flags & (SAVED_CLOEXEC | MQ_STATUS_FLAGS)) == f.flags, "invalid POSIX queue descriptor")?
+        (f.flags & (SAVED_CLOEXEC | MQ_EXPLICIT | MQ_STATUS_FLAGS)) == f.flags, "invalid POSIX queue descriptor")?
 }
 
 fn validate_mqueues(task: TaskImage) fails { Error } {
@@ -112,7 +184,7 @@ fn capture_mqueues(root: i32, mut queues: Vec<QueueImage>, contents: QueueStore)
 }
 
 fn capture_mqueue_file(mut f: FileImage, mut queues: Vec<QueueImage>, mut index: QueueIndex, owner: Task,
-    st: [u64], slot: i32, contents: QueueStore)
+    st: [u64], slot: i32, contents: QueueStore, tables: FileTables)
     needs { Linux } fails { Error, std.os.Errno } {
     // A fork union can reassign an image number. Inspect the original
     // slot, before remapping, and never infer a per-slot CLOEXEC bit
@@ -121,7 +193,14 @@ fn capture_mqueue_file(mut f: FileImage, mut queues: Vec<QueueImage>, mut index:
     defer close(fd)
     let actual = stat_words(fd)?
     ensure(actual[0] == st[0] && actual[1] == st[1], "POSIX queue changed during checkpoint")?
-    ensure((Linux.fcntl(fd, 3, 0)? & 0x80000) == 0, "ambiguous POSIX queue close-on-exec flags")?
+    let status = Linux.fcntl(fd, 3, 0)?.to_u64()
+    if (status & SAVED_CLOEXEC) != 0 {
+        ensure(f.flags == status, "ambiguous POSIX queue close-on-exec flags")?
+        let bit = tables.saved_queue_slot(owner.pid, slot.to_u32()) ?? {
+            fail Error { message: "unverified POSIX queue close-on-exec flag" }
+        }
+        f.flags = (status & MQ_STATUS_FLAGS) | MQ_EXPLICIT | bit
+    }
     if !index.ids.contains(st[1]) {
         let suffix = " (deleted)"
         ensure(st[2] == 0 && f.path.starts_with("/") && f.path.ends_with(suffix) &&
@@ -167,7 +246,7 @@ fn restore_mqueues(task: TaskImage) needs { Linux } fails { Error, std.os.Errno 
                 let flags = 0x8c2u64
                 for f in task.entries {
                     if f.kind == "mqueue" && f.inode == i + 1 && (f.flags & 3) == 3 && f.alias < 0 {
-                        flags = (f.flags & MQ_STATUS_FLAGS) | 0xc0
+                        flags = saved_queue_status(f.flags) | 0xc0
                         break
                     }
                 }
@@ -188,9 +267,13 @@ fn restore_mqueues(task: TaskImage) needs { Linux } fails { Error, std.os.Errno 
                 for f in task.entries {
                     if f.kind != "mqueue" || f.inode != i + 1 || f.alias >= 0 { continue }
                     let fd = if (f.flags & 3) == 3 { pin } else {
-                        Linux.mq_open(240, name, (f.flags & MQ_STATUS_FLAGS).to_i64(), 0, attr)?.to_i32()
+                        Linux.mq_open(240, name, saved_queue_status(f.flags).to_i64(), 0, attr)?.to_i32()
                     }
                     defer { if fd != pin && fd != f.fd { close(fd) } }
+                    if (f.flags & MQ_EXPLICIT) != 0 {
+                        ensure(Linux.fcntl(fd, 3, 0)?.to_u64() == saved_queue_status(f.flags),
+                            "unsupported POSIX queue status")?
+                    }
                     if f.offset > 0 { let _ = Linux.seek(fd, f.offset.to_i64(), 0)? }
                     install_descriptor(fd, f.fd)?
                 }

@@ -1,0 +1,77 @@
+namespace bvisor
+
+// A private send without a destination needs no address parsing. Keep
+// SIGPIPE-capable requests in the caller if the first attempt fails.
+// MSG_DONTWAIT and O_NONBLOCK cannot start a wait.
+fn scalar_send_wait(slot: u64, size: u64, flags: u64, address: u64) -> bool {
+    (slot & 0xffffffff) != 0xffffffff && size > 0 && size <= AIO_TRANSFER &&
+        (flags & 0xffffffff) == 0x4000 && address == 0
+}
+
+// Reuse the exact bytes offered to the socket at the register stop.
+// The request has made no progress if it needs the listener. A send
+// that accepts even one byte always completes at this first stop.
+fn stopped_stream_send(mut plan: DeferredTransfer, fd: i32, r: Request, cookie: u64, enabled: bool)
+    -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    let io = udp_io(r, r.flags6.to_u64())?
+    let bytes = local_stream_payload(r, io)?
+    let sent = try { stream_write(fd, r, io.flags, bytes)? } catch {
+        std.os.Errno { code: 11 } if r.e == 0 => {
+            if !enabled || !scalar_send_wait(r.a, r.c, r.d, r.e) || r.file_listener() < 0 ||
+                bytes.len() != r.c { return .None }
+            if (Linux.fcntl(fd, 3, 0)? & 0x800) != 0 { fail std.os.Errno { code: 11 } }
+            plan.cookie = cookie
+            plan.listener = r.file_listener()
+            plan.size = r.c
+            plan.payload = move bytes
+            return .None
+        },
+        std.os.Errno { code: 32 } if r.e == 0 && (r.d & 0x4000) == 0 => return .None,
+        _ => ?,
+    }
+    .Some(sent)
+}
+
+// recover_redirect has already matched the inert marker, caller and
+// original register image. An ordinary sendto(-1, ...) cannot reach
+// this handler. Move the payload once and retain the exit record.
+fn parked_send(mut d: RouteDomain, mut tracer: CloneTracer, r: Request, tasks: Vec<Task>)
+    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if r.nr != 44 || !scalar_send_wait(r.a, r.c, r.d, r.e) ||
+        !d.udp.replies.tracked(r) || !r.valid() { fail std.os.Errno { code: 11 } }
+    let tid = r.tid.to_i32()
+    let call = tracer.calls.remove(tid) ?? { fail std.os.Errno { code: 11 } }
+    let cookie = call.plan.cookie
+    let bridge = call.plan.bridge_send
+    let size = if bridge { 5 + r.c } else { r.c }
+    let verified = call.redirected && call.plan.listener == r.fd && call.plan.size == r.c &&
+        cookie != 0 && call.plan.payload.len() == size && call.plan.buffers.is_empty()
+    let bytes = std.mem.replace(mut call.plan.payload, std.bytes.Bytes.new())
+    tracer.calls.insert(tid, move call)
+    if !verified { fail std.os.Errno { code: 11 } }
+    if bridge { return parked_bridge_send(mut d, r, cookie, bytes, output_access(tasks, r))? }
+    if !d.udp.isolated() { fail std.os.Errno { code: 11 } }
+    let i = d.udp.tcp.by_cookie.lookup(cookie) ?? { fail std.os.Errno { code: 9 } }
+    if i >= d.udp.tcp.sockets.len() || d.udp.tcp.sockets[i].ip.cookie != cookie ||
+        !d.udp.tcp.sockets[i].ip.connected { fail std.os.Errno { code: 9 } }
+    let access = output_access(tasks, r)
+    let fd = access.hold(r)?
+    let retained = false
+    defer { if !retained { close(fd) } }
+    if (route_cookie(fd) ?? 0) != cookie { fail std.os.Errno { code: 9 } }
+    retained = send_stream_payload(mut d, i, fd, r, 1, 0x4000, move bytes)?
+    if retained { d.udp.tcp.send_waits = d.udp.tcp.send_waits + 1 }
+}
+
+test "only bounded unaddressed private sends without SIGPIPE may wait" {
+    let slot = FUSE_FIRST.to_u64()
+    for flags in [0u64, 64, 0x4000, 0x4040, 0x100004000, 0x8000] {
+        assert scalar_send_wait(slot, 1, flags, 0) == ((flags & 0xffffffff) == 0x4000)
+    }
+    assert scalar_send_wait(slot, AIO_TRANSFER, 0x4000, 0)
+    assert scalar_send_wait(1, 1, 0x4000, 0) && scalar_send_wait(1024, 1, 0x4000, 0)
+    assert !scalar_send_wait(slot, 0, 0x4000, 0)
+    assert !scalar_send_wait(slot, AIO_TRANSFER + 1, 0x4000, 0)
+    assert !scalar_send_wait(slot, 64, 0x4000, 0x100000000)
+    assert !scalar_send_wait(REDIRECT_INVALID, 1, 0x4000, 0)
+}

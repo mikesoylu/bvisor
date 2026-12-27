@@ -12,10 +12,13 @@ struct PendingTranslation {
     peer: PeerDelivery = PeerDelivery {}
     queue_closes: Vec<u64> = []
     before_pipe: Option<(u32, u32)> = .None
-    pause_fd: i32 = -1
-    pause_id: u64 = 0
+    wait_fd: i32 = -1
+    wait_id: u64 = 0
+    file_end: u64 = 0
+    file_native: bool = false
+    deadline: u64 = 0
     receive_mask: Option<u64> = .None
-    plan: DeferredRead = DeferredRead {}
+    plan: DeferredTransfer = DeferredTransfer {}
     original: std.bytes.Bytes
     tid_output: u64
 }
@@ -29,6 +32,7 @@ struct CloneTracer {
     legacy_entry: bool = false
     indices: RingIndex = RingIndex {}
     siglog: ForkLog = ForkLog {}
+    sleepers: ClockSleeps = ClockSleeps {}
     window: InitMemory = InitMemory {}
     grants: UtsGrants = UtsGrants {}
     more: bool = false
@@ -270,7 +274,10 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
         info[9] = std.bytes.load_u64_le(regs, 64)
     }
     if kernel.vfs.tables.stdio.tid == tid { kernel.vfs.tables.verify_stdio(tid, .None) }
-    if !kernel.system_guest && pause_call(event[0]) {
+    let deadline = if !kernel.system_guest && kernel.clock_markers && event[0] == 230 {
+        stopped_deadline(tid, info[4], info[5], info[6], kernel.offsets)
+    } else { 0u64 }
+    if !kernel.system_guest && (pause_call(event[0]) || file_wait_call(event[0]) || deadline != 0) {
         if event[0] == 130 && !unchanged_suspend(tid, info[4], info[5]) {
             let _ = Linux.trace(101, 7, pid, 0, 0)?
             return
@@ -278,7 +285,7 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
         task_frame(tid, event[0], mut regs)?
         let previous = regs.clone()
         regs.put_u64_le(64, PAUSE_LISTENER.to_u64())
-        tracer.calls.insert(tid, PendingTranslation { original: previous, tid_output: 0, redirected: true })
+        tracer.calls.insert(tid, PendingTranslation { original: previous, tid_output: 0, redirected: true, deadline })
         platform_set(tid, mut regs)?
         let _ = Linux.trace(101, 24, pid, 0, 0)?
         return
@@ -769,6 +776,7 @@ priv fn traced_child(mut tracer: CloneTracer, mut kernel: Kernel, parent: i32, f
         tracer.spaces.born(parent, pid, std.bytes.load_u64_le(regs, 120), std.bytes.load_u32_le(regs, 112))
         tracer.identities.release_job_poll()
         tracer.identities.born(parent, pid, child_wait_class(regs))
+        tracer.identities.born_stack(parent, pid, std.bytes.load_u64_le(regs, 120), std.bytes.load_u32_le(regs, 112))
         if first { tracer.identities.family_birth(parent, pid, true) }
         if kernel.docker || !tracer.credentials.versions.is_empty() { tracer.credentials.born(parent, pid) }
         let same_actions = std.bytes.load_u64_le(regs, 120) == 56 && (std.bytes.load_u32_le(regs, 112) & 0x800) != 0
@@ -824,6 +832,7 @@ priv fn traced_child(mut tracer: CloneTracer, mut kernel: Kernel, parent: i32, f
 priv fn trace_forget(mut tracer: CloneTracer, mut replies: DatagramReplies, tid: i32) needs { Linux } {
     tracer.identities.forget_child_poll(tid)
     if tracer.calls.remove(tid) is .Some(call) {
+        if call.deadline != 0 { tracer.sleepers.forget(tid, call) }
         if call.original.len() >= 128 && std.bytes.load_u64_le(call.original, 120) == 12 {
             tracer.spaces.end_break(tid, 0)
         }
@@ -986,9 +995,16 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Ta
         }
         let call = tracer.calls.remove(tid) ?? { fail Error { message: "unexpected syscall stop" } }
         let nr = std.bytes.load_u64_le(call.original, 120)
-        if !kernel.system_guest && call.redirected && pause_call(nr) {
+        if !kernel.system_guest && call.redirected && wait_marker_call(nr) {
+            if file_wait_call(nr) { kernel.routes.udp.forget_file_wait(tid, call) }
+            if call.deadline != 0 { tracer.sleepers.forget(tid, call) }
             let regs = platform_regs(tid)?
-            ensure(pause_result(mut regs, call.original), "unexpected pause return site")?
+            let cancelled = file_wait_call(nr) && std.bytes.load_u64_le(regs, 80) == 0xfffffffffffffe00
+            ensure(listener_wait_result(mut regs, call.original), "unexpected wait return site")?
+            if cancelled {
+                if (nr == 7 || nr == 271) && !interrupted_poll(tid, call.original) { regs.put_u64_le(80, 0xfffffffffffffff2) }
+                interrupted_timeout(tid, call.file_end, mut regs)
+            }
             platform_set(tid, mut regs)?
             let _ = Linux.trace(101, 7, pid, 0, 0)?
             return

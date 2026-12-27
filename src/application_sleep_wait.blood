@@ -1,0 +1,140 @@
+namespace bvisor
+
+// The time namespace applies only to absolute monotonic and boottime
+// deadlines. Linux ignores the remainder pointer on an absolute wait.
+// A relative sleep still needs the caller's restart block and copy-out.
+fn sleep_clock(id: u64) -> bool { id == 0 || id == 1 || id == 7 }
+
+fn stopped_deadline(tid: i32, id: u64, flags: u64, address: u64, offsets: RingOffsets)
+    -> u64 needs { Linux } {
+    if flags != 1 || !sleep_clock(id) { return 0 }
+    let bytes = stopped_bytes(tid, address, 16) ?? { return 0 }
+    let nanos = timer_ns(std.bytes.load_u64_le(bytes, 0), std.bytes.load_u64_le(bytes, 8)) ?? { return 0 }
+    let clock = id.to_u32()
+    let until = offsets.host(clock, nanos)
+    if until <= (ring_clock_now(clock) ?? RING_MAX_NS) { return 0 }
+    until
+}
+
+struct SleepRequest {
+    request: Request
+    until: u64
+}
+
+// Keep at most one private timer per active clock. The alarm contains
+// only the earliest deadline. It cannot deliver a signal to a guest.
+struct SleepClock {
+    clock: u32
+    timer: i32
+    armed: u64 = 0
+    waits: Vec<SleepRequest> = []
+}
+
+struct ClockSleeps {
+    clocks: Vec<SleepClock> = []
+}
+
+priv fn SleepClock.arm(mut alarm: SleepClock, until: u64) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.timer_set(alarm.timer, 1, [0, 0, until / 1000000000, until % 1000000000], 0)?
+    alarm.armed = until
+}
+
+priv fn SleepClock.enqueue(mut alarm: SleepClock, r: Request, until: u64)
+    -> bool needs { Linux } fails { std.os.Errno } {
+    if alarm.waits.len() >= 128 { return false }
+    if alarm.armed == 0 || until < alarm.armed { alarm.arm(until)? }
+    alarm.waits.push(SleepRequest { request: r, until })
+    true
+}
+
+fn ClockSleeps.enqueue(mut pending: ClockSleeps, r: Request, until: u64)
+    -> bool needs { Linux } fails { std.os.Errno } {
+    if r.nr != 230 || r.b != 1 || !sleep_clock(r.a) || until == 0 || until > RING_MAX_NS { return false }
+    let clock = r.a.to_u32()
+    for alarm in mut pending.clocks {
+        if alarm.clock == clock { return alarm.enqueue(r, until)? }
+    }
+    let alarm = SleepClock { clock, timer: Linux.timer_new(clock.to_i32(), CLOEXEC | 0x800)? }
+    errdefer close(alarm.timer)
+    let _ = alarm.enqueue(r, until)?
+    pending.clocks.push(move alarm)
+    true
+}
+
+fn ClockSleeps.release(pending: ClockSleeps) needs { Linux } {
+    for alarm in pending.clocks { close(alarm.timer) }
+}
+
+priv fn ClockSleeps.retire(mut pending: ClockSleeps, index: u64) needs { Linux } {
+    if pending.clocks[index].waits.is_empty() {
+        let alarm = pending.clocks.swap_remove(index) ?? { return }
+        close(alarm.timer)
+    }
+}
+
+// An interrupted earliest wait can leave an early alarm. The wake
+// always samples the clock before completing any other thread.
+fn ClockSleeps.forget(mut pending: ClockSleeps, tid: i32, call: PendingTranslation) needs { Linux } {
+    if call.deadline == 0 || call.wait_fd < 0 { return }
+    for i in 0..pending.clocks.len() {
+        for j in 0..pending.clocks[i].waits.len() {
+            let r = pending.clocks[i].waits[j].request
+            if r.tid.to_i32() == tid && r.fd == call.wait_fd && r.id == call.wait_id {
+                let _ = pending.clocks[i].waits.swap_remove(j) ?? { return }
+                pending.retire(i)
+                return
+            }
+        }
+    }
+}
+
+priv fn SleepClock.wake(mut alarm: SleepClock) needs { Linux } fails { std.os.Errno } {
+    let now = ring_clock_now(alarm.clock)?
+    let first = RING_MAX_NS
+    let i = alarm.waits.len()
+    while i > 0 {
+        i = i - 1
+        let until = alarm.waits[i].until
+        if until > now { first = std.num.min(first, until); continue }
+        let due = alarm.waits.swap_remove(i) ?? { continue }
+        // The reply itself checks the listener and notification ID.
+        // A cancellation wins if the original wait is no longer live.
+        due.request.respond(0, 0)
+    }
+    // Replacing the alarm also clears the previous expiration count.
+    if !alarm.waits.is_empty() { alarm.arm(first)? }
+}
+
+fn ClockSleeps.service(mut pending: ClockSleeps, fds: Vec<u64>, start: u64)
+    needs { Linux } fails { std.os.Errno } {
+    let i = pending.clocks.len()
+    while i > 0 {
+        i = i - 1
+        if !ready(fds[start + i]) { continue }
+        pending.clocks[i].wake()?
+        pending.retire(i)
+    }
+}
+
+test "only absolute guest wall clock waits with an unrestricted marker use the listener" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(0, 230)
+    data.put_u32_le(4, 0xc000003e)
+    let config = FilterConfig { backend: .Systrap }
+    let traced = workload_filter(config)
+    let checked = workload_filter(config, FileRecheck { sleep: false })
+    let notify = workload_filter(FilterConfig { backend: .Notify })
+    for clock in [0u32, 1, 2, 7, 11, 0xfffffffa] {
+        data.put_u32_le(16, clock)
+        for flags in [0u32, 1, 2, 3] {
+            data.put_u32_le(24, flags)
+            for marker in [0u32, PAUSE_LISTENER, 0xffffffff] {
+                data.put_u32_le(56, marker)
+                let wait = sleep_clock(clock.to_u64()) && flags == 1 && marker == PAUSE_LISTENER
+                assert evaluate(traced, data)? == (if wait { NOTIFY } else { TRACE_SCALAR | 230 })
+                assert evaluate(checked, data)? == (TRACE_SCALAR | 230)
+                assert evaluate(notify, data)? == ALLOW
+            }
+        }
+    }
+}

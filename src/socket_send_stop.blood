@@ -1,6 +1,6 @@
 namespace bvisor
 
-// Stop private scalar sends and Docker sends with a destination.
+// Stop private scalar sends, Docker named sends and explicit no-signal sends.
 // A named send keeps its address parser. Optional netlink sockets,
 // system mode and guest Landlock keep their original paths.
 fn socket_send_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
@@ -12,17 +12,33 @@ fn socket_send_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
         // The invalid descriptor used by caller-message reentry
         // must always reach its separate notification handler.
         insn(mut span, 0x15, 1, 0, 0xffffffff)
-    } else if config.docker && config.high_socket_slots() {
+    } else if config.traced_sends() && !config.docker {
+        // All virtual slots still stop. A low or high alias needs
+        // MSG_NOSIGNAL alone and both halves of a null destination.
+        // The invalid reentry slot must keep selecting the listener.
+        insn(mut span, 0x15, 9, 0, 0xffffffff)
+        insn(mut span, 0x35, 0, 1, FUSE_FIRST)
+        insn(mut span, 0x35, 0, 6, FUSE_END)
+        insn(mut span, 0x20, 0, 0, 40)
+        insn(mut span, 0x15, 0, 5, 0x4000)
+        insn(mut span, 0x20, 0, 0, 52)
+        insn(mut span, 0x15, 0, 3, 0)
+        insn(mut span, 0x20, 0, 0, 48)
+        insn(mut span, 0x15, 0, 1, 0)
+    } else if config.traced_sends() {
         // Keep the invalid re-entry descriptor on the listener. The
         // virtual range always stops. Check all 64 address bits before
         // selecting any additional slot, including a stdio alias.
-        insn(mut span, 0x15, 7, 0, 0xffffffff)
+        insn(mut span, 0x15, 10, 0, 0xffffffff)
         insn(mut span, 0x35, 0, 1, FUSE_FIRST)
-        insn(mut span, 0x35, 0, 4, FUSE_END)
+        insn(mut span, 0x35, 0, 7, FUSE_END)
         insn(mut span, 0x20, 0, 0, 52)
-        insn(mut span, 0x15, 0, 2, 0)
+        insn(mut span, 0x15, 0, 5, 0)
         insn(mut span, 0x20, 0, 0, 48)
-        insn(mut span, 0x15, 1, 0, 0)
+        insn(mut span, 0x15, 0, 3, 0)
+        insn(mut span, 0x20, 0, 0, 40)
+        insn(mut span, 0x15, 1, 0, 0x4000)
+        insn(mut span, 0x15, 0, 1, 0x4040)
     } else {
         insn(mut span, 0x35, 0, 2, FUSE_FIRST)
         insn(mut span, 0x35, 1, 0, FUSE_END)
@@ -48,16 +64,23 @@ priv fn stopped_destination(mut k: Kernel, r: Request, fd: i32, cookie: u64, pro
     .Some(n)
 }
 
+fn scalar_send_alias(docker: bool, flags: u64) -> bool {
+    let value = flags & 0xffffffff
+    value == 0x4000 || (docker && value == 0x4040)
+}
+
 // Unlike mutable message headers, the scalar sendto argument list is
 // held in the caller's registers. Always identify the open description
-// with a live task pin. There is no notification to cancel or retry.
-fn stopped_socket_send(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitMemory)
+// with a live task pin. A full TCP queue can defer a no-signal send.
+fn stopped_socket_send(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: InitMemory,
+    mut plan: DeferredTransfer, room: bool)
     -> Option<u64> needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     if !r.at_transfer_stop() || r.nr != 44 || k.system_guest ||
         !k.routes.udp.enabled || !k.routes.sockets.is_empty() || !r.valid() {
         fail std.os.Errno { code: 1 }
     }
-    if !k.routes.udp.compat && !virtual_slot((r.a & 0xffffffff).to_u32()) && !(k.docker && r.e != 0) {
+    let alias = k.traced_sends && scalar_send_alias(k.docker, r.d) && r.e == 0 && (r.a & 0xffffffff) != 0xffffffff
+    if !k.routes.udp.compat && !alias && !virtual_slot((r.a & 0xffffffff).to_u32()) && !(k.docker && r.e != 0) {
         fail std.os.Errno { code: 1 }
     }
     let access = output_access(tasks, r)
@@ -90,6 +113,10 @@ fn stopped_socket_send(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: 
         let protocol = socket_scalar(fd, 38)?
         tcp = protocol == 6
         if r.e != 0 { return stopped_destination(mut k, r, fd, cookie, protocol)? }
+        if tcp && k.docker && alias {
+            let private = room && k.vfs.tables.sole_stopped_task(r.tid.to_i32())
+            return stopped_bridge_send(mut k.routes, fd, r, cookie, private, mut plan)?
+        }
         return .None
     }
     if index >= k.routes.udp.tcp.sockets.len() || k.routes.udp.tcp.sockets[index].ip.cookie != cookie {
@@ -100,12 +127,8 @@ fn stopped_socket_send(mut k: Kernel, r: Request, tasks: Vec<Task>, mut window: 
         fail std.os.Errno { code: 32 }
     }
     if r.e == 0 && r.c > AIO_TRANSFER { return .None }
-    let n = try { local_send(fd, r)?.0 } catch {
-        // No prefix was committed. Preserve blocking, timeout and
-        // synchronous SIGPIPE delivery in the original calling thread.
-        std.os.Errno { code: 11 } | std.os.Errno { code: 32 } if r.e == 0 => return .None,
-        _ => ?,
-    }
+    let enabled = room && k.routes.udp.isolated() && k.routes.waiting.len() < STREAM_WRITERS
+    let n = stopped_stream_send(mut plan, fd, r, cookie, enabled)? ?? { return .None }
     k.routes.udp.stream_sent(index, n)
     .Some(n)
 }
@@ -143,16 +166,17 @@ test "unresolved virtual sends do not fall back to an unverified marker" {
         let request = Request { fd: -3, id: 3u64 << 32, tid: 3, nr: 44,
             a: FUSE_FIRST.to_u64(), b: 0, c: 0 }
         let window = InitMemory {}
-        let missing = try { stopped_socket_send(mut k, request, [], mut window)?; false } catch {
+        let plan = DeferredTransfer {}
+        let missing = try { stopped_socket_send(mut k, request, [], mut window, mut plan, true)?; false } catch {
             std.os.Errno { code: 11 } => true,
             _ => ?,
         }
         assert missing
         request.e = 0x100000000
-        assert (try stopped_socket_send(mut k, request, [], mut window)).is_err()
+        assert (try stopped_socket_send(mut k, request, [], mut window, mut plan, true)).is_err()
         request.e = 0
         request.id = 0
-        assert (try stopped_socket_send(mut k, request, [], mut window)).is_err()
+        assert (try stopped_socket_send(mut k, request, [], mut window, mut plan, true)).is_err()
     }
 }
 
@@ -169,10 +193,37 @@ test "Docker named sends stop on either address half and preserve redirected mar
             for address in [0u64, 1, 0x100000000, REDIRECT_INVALID] {
                 data.put_u64_le(48, address)
                 let old = virtual_slot(slot) && mode < 3
-                let covered = mode == 0 && slot != 0xffffffff && address != 0
-                let action = evaluate(program, data)?
-                assert (action == (TRACE_SCALAR | 44)) == (old || covered)
-                if slot == 0xffffffff && address != 0 { assert action == NOTIFY }
+                for flags in [0u64, 64, 0x4000, 0x4040, 0x4001, 0x100004000] {
+                    data.put_u64_le(40, flags)
+                    let covered = mode == 0 && slot != 0xffffffff && (address != 0 || (flags & 0xffffffbf) == 0x4000)
+                    let action = evaluate(program, data)?
+                    assert (action == (TRACE_SCALAR | 44)) == (old || covered)
+                    if slot == 0xffffffff && address != 0 { assert action == NOTIFY }
+                }
+            }
+        }
+    }
+}
+
+test "unaddressed scalar send aliases require an unrestricted private TCP policy" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(0, 44)
+    data.put_u32_le(4, 0xc000003e)
+    for mode in 0..5 {
+        let config = FilterConfig { backend: .Systrap, virtual_udp: true, virtual_tcp: mode != 2,
+            file_worker: true, high_socket_mask: if mode == 1 { 0 } else { 255 },
+            isolated: mode < 3, sandbox: mode >= 3, socket_only: mode == 4 }
+        let program = workload_filter(config)
+        assert config.traced_sends() == (mode == 0 || mode == 4)
+        for slot in [0u32, 1, 3, 511, 512, 1023, 1024, 0xffffffff] {
+            data.put_u64_le(16, slot.to_u64())
+            for flags in [0u64, 0x4000, 0x4040, 0x100004000] {
+                data.put_u64_le(40, flags)
+                for name in [0u64, 1, 0x100000000, REDIRECT_INVALID] {
+                    data.put_u64_le(48, name)
+                    let alias = config.traced_sends() && slot != 0xffffffff && name == 0 && (flags & 0xffffffff) == 0x4000
+                    assert (evaluate(program, data)? == (TRACE_SCALAR | 44)) == (virtual_slot(slot) || alias)
+                }
             }
         }
     }

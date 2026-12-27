@@ -1,11 +1,10 @@
 namespace bvisor
 
 const EVENT_INCREMENT: u8 = 69
+const EVENT_LIMIT: u64 = 0xfffffffffffffffe
 
-// A writev to an eventfd operates on individual entries. Never join
-// vectors or assume the first eight bytes of a longer request suffice.
 fn sole_counter_writer(tracer: CloneTracer, k: Kernel, tasks: Vec<Task>, r: Request) -> bool {
-    ((r.nr == 1 && r.c == 8) || (r.nr == 20 && r.c == 1)) && r.at_transfer_stop() &&
+    ((r.nr == 1 && r.c == 8) || (r.nr == 20 && r.c > 0 && r.c <= FILE_IOV_MAX)) && r.at_transfer_stop() &&
         !k.system_guest && !k.docker && !k.queues.shared && k.completions >= 0 &&
         tracer.sole_application(k, tasks, r.tid.to_i32())
 }
@@ -17,32 +16,76 @@ priv fn increment_ready(value: u64, events: u64) -> bool {
     (events & 4) != 0 && (value < 2 || (events & 1) == 0)
 }
 
+// Only a blocking batch needs proof that all its writes fit. A
+// nonblocking batch can return a prefix on saturation or an invalid
+// value. Never use this sum as the increment sent to the kernel.
+priv fn increment_sum(bytes: [u8]) -> Option<u64> {
+    let total = 0u64
+    for i in 0..(bytes.len() / 8) {
+        let value = std.bytes.load_u64_le(bytes, i * 8)
+        if value > EVENT_LIMIT - total { return .None }
+        total = total + value
+    }
+    .Some(total)
+}
+
 fn stopped_increment(mut k: Kernel, r: Request, fd: i32, op: FileOperation)
     -> Option<u64> needs { Linux } fails { std.os.Errno } {
     if !event_counter(fd)? { return .None }
     let flags = Linux.fcntl(fd, 3, 0)?
     if (flags & (O_PATH | 3)) != 2 { return .None }
     let t = synchronous_transfer(r, op, false) ?? { return .None }
-    if !t.write || t.size != 8 || t.buffers.len() != 1 { return .None }
-    let bytes = r.input(t.buffers[0].address, 8) ?? { return .None }
-    let value = std.bytes.load_u64_le(bytes, 0)
-    if value == 0xffffffffffffffff { fail std.os.Errno { code: 22 } }
+    // Importers omit empty components. Leave any such vector, short
+    // record or incomplete memory snapshot untouched for the caller.
+    let count = if r.nr == 20 { r.c } else { 1u64 }
+    if !t.write || t.buffers.len() != count || count == 0 || t.size != count * 8 { return .None }
+    for part in t.buffers { if part.size != 8 { return .None } }
+    let bytes = ip_payload(r, t.buffers, t.size, false) ?? { return .None }
+    if std.bytes.load_u64_le(bytes, 0) > EVENT_LIMIT { fail std.os.Errno { code: 22 } }
     if (flags & 0x800) == 0 {
+        let total = increment_sum(bytes) ?? { return .None }
         let events = [fd.to_u64() | (5u64 << 32)]
-        if Linux.poll(mut events, 1, 0)? != 1 || !increment_ready(value, events[0] >> 48) { return .None }
+        if Linux.poll(mut events, 1, 0)? != 1 || !increment_ready(total, events[0] >> 48) { return .None }
     }
-    let packet = std.bytes.Bytes.with_capacity(9)
+    let packet = std.bytes.Bytes.with_capacity(t.size + 1)
     packet.push_byte(EVENT_INCREMENT)
-    packet.push_u64_le(value)
+    packet.push_bytes(bytes)
     if !r.valid() { fail std.os.Errno { code: 2 } }
     // Only the private completion worker can touch the counter. After
     // submission an error is final, even if the acknowledgement is lost.
     let code = exchange_message(k.completions, packet, [fd])?
-    if code > 4095 { fail std.os.Errno { code: 5 } }
-    if code != 0 { fail std.os.Errno { code: code.to_i32() } }
+    if code >= 0xfffff001 { fail std.os.Errno { code: (0x100000000 - code.to_u64()).to_i32() } }
+    let n = code.to_u64()
+    if n == 0 || n > t.size || n % 8 != 0 { fail std.os.Errno { code: 5 } }
     k.vfs.counter_writes = k.vfs.counter_writes + 1
     k.vfs.descriptors = k.vfs.descriptors + 1
-    .Some(8)
+    .Some(n)
+}
+
+// Execute the records in order in the unprivileged worker. Once
+// any write succeeds the result is its successful prefix in bytes.
+fn apply_increments(body: [u8]) -> u32 needs { Linux } {
+    let n = 0u64
+    while n < body.len() {
+        let written = try { Linux.write(1, body[n..(n + 8)])? } catch {
+            std.os.Errno { code } => return if n > 0 { n.to_u32() } else { (0x100000000 - code.to_u64()).to_u32() },
+        }
+        if written != 8 { return if n > 0 { n.to_u32() } else { 0xfffffffbu32 } }
+        n = n + 8
+    }
+    n.to_u32()
+}
+
+test "eventfd space calculation cannot wrap or combine invalid values" {
+    let data = std.bytes.Bytes.new()
+    data.push_u64_le(EVENT_LIMIT - 5)
+    data.push_u64_le(5)
+    data.push_u64_le(0)
+    assert increment_sum(data) == .Some(EVENT_LIMIT)
+    data.push_u64_le(2)
+    assert increment_sum(data) is .None
+    data.put_u64_le(0, 0xffffffffffffffff)
+    assert increment_sum(data) is .None
 }
 
 test "a blocking counter needs a full increment of space" {

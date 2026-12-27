@@ -8,11 +8,13 @@ fn park_bridge_write(mut d: RouteDomain, r: Request, fd: i32, channel: i32, pack
     if channel < 0 || d.waiting.len() >= STREAM_WRITERS || (Linux.fcntl(fd, 3, 0)? & 0x800) != 0 {
         fail std.os.Errno { code: 11 }
     }
-    if (r.nr != 46 && r.nr != 307) || packet.len() <= 5 || packet.len() > 65540 ||
+    let scalar = bridge_scalar_send(r) && (r.d & 64) == 0 && r.c + 5 == packet.len() && d.udp.replies.tracked(r)
+    if (!scalar && r.nr != 46 && r.nr != 307) || packet.len() <= 5 || packet.len() > 65540 ||
         packet.byte(0) != BRIDGE_STREAM || std.bytes.load_u32_le(packet, 1) != 0 {
         fail std.os.Errno { code: 22 }
     }
     let deadline = socket_deadline(fd, 21)?
+    if scalar { d.udp.replies.socket_wait(r, deadline) }
     d.waiting.push(RouteWait { request: r, batch: RouteBatch {}, reader: fd, deadline, io: RouteIO { flags: 0 },
         cookie: 0, sending: .Some(packet.clone()), send_closer: channel })
 }
@@ -28,7 +30,8 @@ priv fn retry_bridge_write(mut actor: DockerAddresses, mut table: BridgeDescript
     if !r.valid() { fail std.os.Errno { code: 2 } }
     let n = writer.exchange(packet, [w.reader])?.to_u64()
     if n >= 0xfffff001 { fail std.os.Errno { code: (0x100000000 - n).to_i32() } }
-    if r.nr == 46 { return n }
+    if packet.len() < 5 || n > packet.len() - 5 { fail std.os.Errno { code: 5 } }
+    if r.nr == 44 || r.nr == 46 { return n }
     // A batch waiting on the first entry returns that one entry.
     // The caller can resume at the next, untouched header.
     let pins = SubmissionPins {}
@@ -37,12 +40,71 @@ priv fn retry_bridge_write(mut actor: DockerAddresses, mut table: BridgeDescript
     1
 }
 
-fn finish_bridge_write(mut actor: DockerAddresses, mut table: BridgeDescriptions, w: RouteWait,
+fn finish_bridge_write(mut actor: DockerAddresses, mut table: BridgeDescriptions, mut replies: DatagramReplies, w: RouteWait,
     packet: std.bytes.Bytes, now: u64) -> bool needs { Linux } {
     let n = try { retry_bridge_write(mut actor, mut table, w, packet)? } catch {
         std.os.Errno { code: 11 } if w.deadline == 0 || now < w.deadline => return false,
         std.os.Errno { code } => { w.request.respond(0, code.to_u32()); return true },
     }
+    if w.request.nr == 44 {
+        if n > 0 { replies.accept(w.request, n, 0) }
+        table.tcp_sends = table.tcp_sends + 1
+    }
     w.request.respond(n, 0)
     true
+}
+
+// Only a scalar send that explicitly suppresses SIGPIPE can use this
+// actor. The worker uses MSG_DONTWAIT and never changes O_NONBLOCK.
+// A blocking attempt with no progress may defer its exact packet.
+fn bridge_scalar_send(r: Request) -> bool {
+    r.nr == 44 && r.e == 0 && r.c > 0 && r.c <= 65535 &&
+        (r.a & 0xffffffff) != 0xffffffff && (r.d & 0xffffffbf) == 0x4000
+}
+
+fn stopped_bridge_send(mut d: RouteDomain, fd: i32, r: Request, cookie: u64, room: bool,
+    mut plan: DeferredTransfer) -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    if !d.udp.external || d.bridge.factory < 0 || d.datagrams.factory < 0 || cookie == 0 ||
+        !r.at_transfer_stop() || !bridge_scalar_send(r) { return .None }
+    let actor = d.datagrams.try_ip_writer(r, fd, 6, mut d.bridge.descriptions)? ?? { return .None }
+    let flags = Linux.fcntl(fd, 3, 0)?
+    let bytes = r.input(r.b, r.c) ?? { return .None }
+    let packet = std.bytes.Bytes.with_capacity(5 + r.c)
+    packet.push_byte(BRIDGE_STREAM)
+    packet.push_u32_le(0)
+    packet.push_bytes(bytes)
+    let writer = MessageWriter { completion: -1, stream: actor.0, family: actor.1 }
+    defer { if writer.failed { d.datagrams.reset() } }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    let code = writer.exchange(packet, [fd])?.to_u64()
+    if code == 0xfffffff5 && (flags & 0x800) == 0 && (r.d & 64) == 0 {
+        if !room || d.waiting.len() >= STREAM_WRITERS || r.file_listener() < 0 ||
+            d.bridge.completions < 0 { return .None }
+        plan.cookie = cookie
+        plan.bridge_send = true
+        plan.listener = r.file_listener()
+        plan.size = r.c
+        plan.payload = move packet
+        return .None
+    }
+    if code >= 0xfffff001 { fail std.os.Errno { code: (0x100000000 - code).to_i32() } }
+    if code > r.c { fail std.os.Errno { code: 5 } }
+    d.bridge.descriptions.tcp_sends = d.bridge.descriptions.tcp_sends + 1
+    .Some(code)
+}
+
+// The credential-bound worker saw a full queue. Pin the original
+// socket by cookie, then recheck the namespace and actor on retry.
+fn parked_bridge_send(mut d: RouteDomain, r: Request, cookie: u64, packet: std.bytes.Bytes, access: InlineAccess)
+    needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let closer = d.bridge.completions
+    if !d.udp.external || d.bridge.factory < 0 || d.datagrams.factory < 0 || closer < 0 ||
+        !bridge_scalar_send(r) || (r.d & 64) != 0 || packet.len() != 5 + r.c { fail std.os.Errno { code: 11 } }
+    let fd = access.hold(r)?
+    errdefer release_tcp(closer, fd)
+    if cookie == 0 || (route_cookie(fd) ?? 0) != cookie { fail std.os.Errno { code: 9 } }
+    let _ = d.bridge.descriptions.endpoint(fd, 6, d.bridge.factory)?
+    if !r.valid() { fail std.os.Errno { code: 2 } }
+    park_bridge_write(mut d, r, fd, closer, packet)?
+    d.bridge.descriptions.tcp_send_waits = d.bridge.descriptions.tcp_send_waits + 1
 }

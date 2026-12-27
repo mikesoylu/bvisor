@@ -1,6 +1,8 @@
-"""Blocking sendmsg, cancellation and snapshot lifetime on private streams."""
+"""Blocking sends, cancellation and snapshot lifetime on private streams."""
 import ctypes as c
 import errno
+import fcntl
+import sys
 import os
 import select
 import signal
@@ -11,6 +13,11 @@ import time
 
 FLAGS = socket.MSG_NOSIGNAL
 NOW = FLAGS | socket.MSG_DONTWAIT
+scalar = 'scalar' in sys.argv or globals().get('scalar_send', False)
+
+
+def send(tx, data, flags):
+    return tx.send(data, flags) if scalar else tx.sendmsg([data], [], flags)
 
 
 def fill(tx):
@@ -35,7 +42,10 @@ def drain(rx, sent):
 
 def blocked(tx, flags):
     try:
-        tx.sendmsg([b'never', b' sent'], [], flags)
+        if scalar:
+            tx.send(b'never sent', flags)
+        else:
+            tx.sendmsg([b'never', b' sent'], [], flags)
     except BlockingIOError as error:
         assert error.errno == errno.EAGAIN
     else:
@@ -95,7 +105,7 @@ def shutdown(tx, rx):
     thread.start()
     start = time.monotonic()
     try:
-        tx.sendmsg([b'not sent'], [], FLAGS)
+        send(tx, b'not sent', FLAGS)
         raise AssertionError('sendmsg after shutdown succeeded')
     except BrokenPipeError:
         assert .04 <= time.monotonic() - start < 1.5
@@ -123,7 +133,7 @@ def exercise(tx, rx):
     previous = signal.signal(signal.SIGALRM, interrupt)
     signal.setitimer(signal.ITIMER_REAL, .05)
     try:
-        tx.sendmsg([b'canceled'], [], FLAGS)
+        send(tx, b'canceled', FLAGS)
     except InterruptedError:
         pass
     else:
@@ -135,15 +145,18 @@ def exercise(tx, rx):
     assert not select.select([rx], [], [], .03)[0]
 
     sent = fill(tx)
-    alias = os.open('/dev/null', os.O_RDWR)
-    os.dup2(tx.fileno(), alias)
+    if scalar and tx.family == socket.AF_INET:
+        alias = fcntl.fcntl(tx, fcntl.F_DUPFD_CLOEXEC, 520)
+    else:
+        alias = os.open('/dev/null', os.O_RDWR)
+        os.dup2(tx.fileno(), alias)
     data = bytearray(b'original')
     completed = []
 
     def release():
         time.sleep(.08)
         # The issued request must still target the original stream.
-        if os.uname().release.endswith('-bvisor'):
+        if 'snapshot' in sys.argv or (not scalar and os.uname().release.endswith('-bvisor')):
             data[:] = b'replaced'
         other = os.open('/dev/null', os.O_RDWR)
         os.dup2(other, alias)
@@ -155,11 +168,15 @@ def exercise(tx, rx):
         thread = threading.Thread(target=release)
         thread.start()
         try:
-            assert shared.sendmsg([data, b' bytes'], [], FLAGS) == 14
+            if scalar:
+                assert shared.send(data, FLAGS) == len(data)
+            else:
+                assert shared.sendmsg([data, b' bytes'], [], FLAGS) == 14
         finally:
             thread.join()
         assert completed and os.write(alias, b'later') == 5
-    assert rx.recv(14, socket.MSG_WAITALL) == b'original bytes'
+    wanted = b'original' if scalar else b'original bytes'
+    assert rx.recv(len(wanted), socket.MSG_WAITALL) == wanted
     assert not select.select([rx], [], [], .02)[0]
 
 
@@ -170,7 +187,7 @@ def sequenced():
         left.setsockopt(1, socket.SO_SNDBUF, 4096)
         right.setsockopt(1, socket.SO_PASSCRED, 1)
         left.setsockopt(1, socket.SO_SNDTIMEO, struct.pack('ll', 2, 0))
-        for payload in (b'', b'message'):
+        for payload, flags in ((b'', FLAGS), (b'message', FLAGS), (b'', 0), (b'message', 0)):
             filler = b'f' * 1024
             for count in range(64):
                 try:
@@ -190,12 +207,15 @@ def sequenced():
             thread = threading.Thread(target=release)
             thread.start()
             try:
-                assert left.sendmsg([payload], [], FLAGS) == len(payload)
+                assert left.sendmsg([payload], [], flags) == len(payload)
             finally:
                 thread.join()
-            data, info, flags, _ = right.recvmsg(64, socket.CMSG_SPACE(12), socket.MSG_DONTWAIT)
-            assert data == payload and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
-            expected = os.getpid() if globals().get('original_sender', True) else 0
+            data, info, output_flags, _ = right.recvmsg(64, socket.CMSG_SPACE(12), socket.MSG_DONTWAIT)
+            assert data == payload and not output_flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+            # The draining thread holds the table during sendmsg. A
+            # second stop would be needed for MSG_NOSIGNAL alone.
+            copied = flags == FLAGS and os.uname().release.endswith('-bvisor')
+            expected = os.getpid() if globals().get('original_sender', True) and not copied else 0
             cred = struct.pack('iII', expected, os.getuid(), os.getgid())
             assert info == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, cred)], info
             assert not select.select([right], [], [], .02)[0]
@@ -215,7 +235,7 @@ if 'barrier' in globals():
             signal.signal(signal.SIGUSR1, interrupt)
             os.write(1, b'ready\n')
             try:
-                client.sendmsg([b'pending'], [], FLAGS)
+                send(client, b'pending', FLAGS)
             except InterruptedError:
                 pass
             else:
@@ -243,6 +263,7 @@ else:
             with listener.accept()[0] as server:
                 exercise(client, server)
                 exercise(server, client)
-                batch(client, server)
+                if not scalar:
+                    batch(client, server)
                 shutdown(server, client)
     print('TCP send waits passed')

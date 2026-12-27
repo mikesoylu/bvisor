@@ -1,0 +1,150 @@
+namespace bvisor
+
+// poll with a finite duration needs Linux's restart block. select
+// and mask-free ppoll instead expose their remaining duration in user
+// memory on interruption. pselect6 uses the sixth word for its mask.
+fn file_wait_call(nr: u64) -> bool { nr == 7 || nr == 23 || nr == 271 }
+
+fn file_wait_actions(mut block: std.bytes.Bytes, nr: u32, eligible: bool) {
+    if !eligible || !file_wait_call(nr.to_u64()) { ret(mut block, NOTIFY); return }
+    if nr == 7 {
+        insn(mut block, 0x20, 0, 0, 32)
+        insn(mut block, 0x45, 1, 0, 0x80000000)
+        ret(mut block, NOTIFY)
+    } else if nr == 271 {
+        for offset in [40u32, 44] {
+            insn(mut block, 0x20, 0, 0, offset)
+            insn(mut block, 0x15, 1, 0, 0)
+            ret(mut block, NOTIFY)
+        }
+    }
+    pause_actions(mut block, nr)
+}
+
+// do_sys_poll copies each revents field, including the zero masks on
+// interruption. Leave all fd numbers and interest words untouched.
+// The notification is gone, so use the stopped thread's permissions.
+fn interrupted_poll(tid: i32, original: [u8]) -> bool needs { Linux } {
+    let count = std.bytes.load_u64_le(original, 104) & 0xffffffff
+    let base = std.bytes.load_u64_le(original, 112)
+    if count == 0 || count > UDP_POLL_FILES || base == 0 || base > 0x8000000000000000 - count * 8 { return false }
+    let fields = Vec.with_capacity<u64>(count * 2)
+    for i in 0..count {
+        fields.push(base + i * 8 + 6)
+        fields.push(2)
+    }
+    let zeroes = copy_in(std.bytes.Bytes.zeroed(count * 2)) ?? { return false }
+    defer Linux.free(zeroes)
+    (Linux.write_init(tid, [zeroes, count * 2], 1, fields, count, 0) ?? -1) == (count * 2).to_i64()
+}
+
+// Record the deadline only after this exact notification joins a
+// wait queue. A cancellation can remove the reader before the exit
+// stop. Never import the timeout again or touch a native wait's result.
+fn CloneTracer.file_timeout(mut t: CloneTracer, d: UdpDomain, r: Request, native: bool) {
+    if !((r.nr == 23 && r.e != 0) || (r.nr == 271 && r.c != 0)) { return }
+    let deadline = 0u64
+    if !d.tcp.readers.is_empty() {
+        let i = d.tcp.readers.len() - 1
+        let registered = d.tcp.readers[i].request
+        if r.fd == registered.fd && r.id == registered.id && r.tid == registered.tid {
+            deadline = d.tcp.readers[i].deadline
+        }
+    }
+    if deadline == 0 && !d.polls.is_empty() {
+        let i = d.polls.len() - 1
+        let registered = d.polls[i].request
+        if r.fd == registered.fd && r.id == registered.id && r.tid == registered.tid {
+            deadline = d.polls[i].deadline
+        }
+    }
+    if !native && (deadline == 0 || deadline == STREAM_UNTIMED) { return }
+    let tid = r.tid.to_i32()
+    let call = t.calls.remove(tid) ?? { return }
+    if call.redirected && call.wait_fd == r.fd && call.wait_id == r.id {
+        if native { call.file_native = true } else { call.file_end = deadline }
+    }
+    t.calls.insert(tid, move call)
+}
+
+fn wait_time_left(nr: u32, deadline: u64, now: u64) -> std.bytes.Bytes {
+    let ns = deadline - std.num.min(deadline, now)
+    let data = std.bytes.Bytes.with_capacity(16)
+    data.push_u64_le(ns / 1000000000)
+    data.push_u64_le((ns % 1000000000) / (if nr == 23 { 1000u64 } else { 1u64 }))
+    data
+}
+
+// The stopped task owns the original timeout address. A failed
+// timeout copy prevents an automatic restart, but never replaces an
+// error from the descriptor array with a timeout copy fault.
+fn interrupted_timeout(tid: i32, deadline: u64, mut regs: std.bytes.Bytes) needs { Linux, std.sys.Clock } {
+    if deadline == 0 || deadline == STREAM_UNTIMED { return }
+    let nr = std.bytes.load_u32_le(regs, 120)
+    if nr != 23 && nr != 271 { return }
+    let address = std.bytes.load_u64_le(regs, if nr == 23 { 72u64 } else { 96u64 })
+    let data = wait_time_left(nr, deadline, std.sys.Clock.now())
+    if (try stopped_output(tid, address, data)).is_err() && std.bytes.load_u64_le(regs, 80) == 0xfffffffffffffdfe {
+        regs.put_u64_le(80, 0xfffffffffffffffc)
+    }
+}
+
+test "file wait timeout copy clamps expired deadlines and truncates select fractions" {
+    for nr in [23u32, 271] {
+        let raw = wait_time_left(nr, 2500000042, 10)
+        assert std.bytes.load_u64_le(raw, 0) == 2
+        assert std.bytes.load_u64_le(raw, 8) == if nr == 23 { 500000u64 } else { 500000032u64 }
+        let done = wait_time_left(nr, 129, 130)
+        assert std.bytes.load_u64_le(done, 0) == 0 && std.bytes.load_u64_le(done, 8) == 0
+    }
+}
+
+// A signal can invalidate a request long before the next readiness
+// edge. Retire only this exact registration at its syscall exit.
+fn UdpDomain.forget_file_wait(mut d: UdpDomain, tid: i32, call: PendingTranslation) needs { Linux } {
+    if call.wait_fd < 0 { return }
+    for i in 0..d.tcp.readers.len() {
+        let r = d.tcp.readers[i].request
+        if r.fd == call.wait_fd && r.id == call.wait_id && r.tid.to_i32() == tid {
+            let w = d.tcp.readers.swap_remove(i) ?? { return }
+            close(w.edge)
+            return
+        }
+    }
+    for i in 0..d.polls.len() {
+        let r = d.polls[i].request
+        if r.fd == call.wait_fd && r.id == call.wait_id && r.tid.to_i32() == tid {
+            let _ = d.polls.swap_remove(i) ?? { return }
+            return
+        }
+    }
+}
+
+test "file waits require a spare sixth word, no temporary mask and no poll restart block" {
+    for backend in [TrapPlatform.Systrap, .Ptrace, .Notify] {
+        let config = FilterConfig { backend, isolated: true, virtual_tcp: true, virtual_udp: true }
+        let filter = workload_filter(config)
+        let original = workload_filter(config, FileRecheck { file_wait: false })
+        for nr in [7u32, 23, 271] {
+            let data = std.bytes.Bytes.zeroed(64)
+            data.put_u32_le(4, 0xc000003e)
+            data.put_u32_le(0, nr)
+            let slot = if nr == 23 { 16u64 } else { 24u64 }
+            data.put_u32_le(slot, 1)
+            let word = if nr == 23 { 48u64 } else { 32u64 }
+            for value in [0u64, 1, 0x80000000, 0xffffffff, 0x100000000] {
+                data.put_u64_le(word, value)
+                for mask in [0u64, 1, 0x100000000] {
+                    data.put_u64_le(40, mask)
+                    let eligible = if nr == 7 { (value & 0x80000000) != 0 } else { nr == 23 || mask == 0 }
+                    for last in [0u32, PAUSE_LISTENER, 0xffffffff] {
+                        data.put_u32_le(56, last)
+                        let trace = eligible && backend.traced() && last != PAUSE_LISTENER
+                        assert evaluate(filter, data)? == (if trace { TRACE_SCALAR | nr } else { NOTIFY })
+                        assert evaluate(original, data)? == NOTIFY
+                    }
+                }
+            }
+        }
+    }
+}

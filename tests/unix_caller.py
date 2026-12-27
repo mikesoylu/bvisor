@@ -34,7 +34,14 @@ def identities(want_direct, shared=False):
             rx.setsockopt(level, socket.SO_PASSCRED, 1)
             for flags in (0, nosig, socket.MSG_DONTWAIT, now):
                 assert tx.sendmsg([b"one"], [], flags) == 3
-                check(rx, b"one", os.getpid() if want_direct else 0)
+                # Standalone MSG_NOSIGNAL alone also selects the private
+                # TCP stop. A sibling could replace this slot. Require
+                # the copied sender and check its credentials exactly.
+                copied = sandbox and shared and flags == nosig
+                check(rx, b"one", os.getpid() if want_direct and not copied else 0)
+                if shared:
+                    assert tx.send(b"raw", flags) == 3
+                    check(rx, b"raw", os.getpid())
             body = memoryview(b"joined")
             assert tx.sendmsg([b"", body[:2], b"", body[2:]], [], now) == 6
             check(rx, b"joined", os.getpid() if want_direct else 0)
@@ -238,7 +245,8 @@ else:
             interrupted(True, True, fragmented=True)
         if sandbox:
             # A table shared only within this process can still send
-            # plain bytes in the caller. Controls require a sole user.
+            # unconditionally allowed scalars in the caller. Controls
+            # and flags that would require another stop use the worker.
             gate = threading.Event()
             thread = threading.Thread(target=gate.wait)
             thread.start()

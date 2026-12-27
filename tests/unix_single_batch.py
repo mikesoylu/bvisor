@@ -41,7 +41,8 @@ def exercise(shared=False):
                     assert header[7] == unchanged and not select.select([rx], [], [], 0)[0]
                     continue
                 assert n == 1 and header[7] == 0xAAAABBBB00000005, (n, c.get_errno(), hex(header[7]))
-                check(rx, os.getpid() if mode == "direct" else 0)
+                copied = shared and flags == socket.MSG_NOSIGNAL and os.uname().release.endswith("-bvisor")
+                check(rx, os.getpid() if mode == "direct" and not copied else 0)
             if mode != "direct":
                 continue
             # A noncontiguous private iovec may be submitted by the

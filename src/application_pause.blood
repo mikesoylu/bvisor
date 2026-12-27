@@ -1,7 +1,7 @@
 namespace bvisor
 
-// Neither pause nor rt_sigsuspend uses the sixth argument. It is
-// still part of the saved user frame and an OCI rule may inspect it.
+// These waits ignore the sixth argument. It is still part of the saved
+// user frame and an OCI rule may inspect it.
 const PAUSE_LISTENER: u32 = 0x52425053
 
 fn pause_filter(mut b: std.bytes.Bytes) {
@@ -18,6 +18,10 @@ fn pause_actions(mut block: std.bytes.Bytes, nr: u32) {
 
 fn pause_call(nr: u64) -> bool { nr == 34 || nr == 130 }
 
+fn sleep_marker_call(nr: u64) -> bool { pause_call(nr) || nr == 230 }
+
+fn wait_marker_call(nr: u64) -> bool { sleep_marker_call(nr) || file_wait_call(nr) }
+
 // An unchanged mask needs no installation or restoration. Snapshot the
 // same eight bytes Linux would import, ignoring the unmaskable bits.
 // A different or inaccessible set stays with the original thread.
@@ -29,29 +33,38 @@ fn unchanged_suspend(tid: i32, address: u64, size: u64) -> bool needs { Linux } 
 }
 
 // The outstanding notification itself is the interruptible wait.
-// No extra fd, polling loop or signal consumer is needed. Keep a
-// ticket on the original translation only while that task is paused.
-fn park_pause(mut tracer: CloneTracer, r: Request, pc: u64) -> bool needs { Linux } {
-    if !pause_call(r.nr.to_u64()) || r.flags6 != PAUSE_LISTENER || r.fd < 0 || r.tid == 0 { return false }
+// Retain a ticket on the original translation. Only a verified
+// absolute sleep can arm a timer. Other pauses need no descriptor.
+fn record_listener_wait(mut tracer: CloneTracer, r: Request, pc: u64) -> bool needs { Linux } {
+    if !wait_marker_call(r.nr.to_u64()) || r.flags6 != PAUSE_LISTENER || r.fd < 0 || r.tid == 0 { return false }
     let tid = r.tid.to_i32()
     let call = tracer.calls.remove(tid) ?? { return false }
-    let valid = call.redirected && call.original.len() == REG_SIZE && call.pause_fd < 0 &&
+    let valid = call.redirected && call.original.len() == REG_SIZE && call.wait_fd < 0 &&
         std.bytes.load_u64_le(call.original, 120) == r.nr.to_u64() && std.bytes.load_u64_le(call.original, 128) == pc &&
         std.bytes.load_u64_le(call.original, 112) == r.a && std.bytes.load_u64_le(call.original, 104) == r.b &&
         std.bytes.load_u64_le(call.original, 96) == r.c && std.bytes.load_u64_le(call.original, 56) == r.d &&
         std.bytes.load_u64_le(call.original, 72) == r.e && r.valid()
+    if valid && r.nr == 230 {
+        valid = tracer.sleepers.enqueue(r, call.deadline) ?? false
+    }
     if valid {
-        call.pause_fd = r.fd
-        call.pause_id = r.id
+        call.wait_fd = r.fd
+        call.wait_id = r.id
     }
     tracer.calls.insert(tid, move call)
     valid
 }
 
-fn live_pause(tid: i32, call: PendingTranslation) -> bool needs { Linux } {
-    if tid <= 0 || call.pause_fd < 0 || !call.redirected || call.original.len() != REG_SIZE ||
-        !pause_call(std.bytes.load_u64_le(call.original, 120)) { return false }
-    let r = Request { fd: call.pause_fd, id: call.pause_id, tid: tid.to_u32(),
+fn live_listener_wait(tid: i32, call: PendingTranslation) -> bool needs { Linux } {
+    if tid <= 0 || call.wait_fd < 0 || !call.redirected || call.original.len() != REG_SIZE ||
+        !wait_marker_call(std.bytes.load_u64_le(call.original, 120)) { return false }
+    // A successful continuation consumes the notification. Only the
+    // precise native return stop can then prove the timeout was saved.
+    if call.file_native {
+        let nr = std.bytes.load_u64_le(call.original, 120)
+        return call.file_end == 0 && (nr == 23 || nr == 271)
+    }
+    let r = Request { fd: call.wait_fd, id: call.wait_id, tid: tid.to_u32(),
         nr: std.bytes.load_u32_le(call.original, 120), a: 0, b: 0, c: 0 }
     r.valid()
 }
@@ -59,13 +72,16 @@ fn live_pause(tid: i32, call: PendingTranslation) -> bool needs { Linux } {
 // Linux restarts a cancelled notification with ERESTARTSYS. A pause
 // must instead return EINTR to every caught signal, even SA_RESTART.
 // Use ERESTARTNOHAND so ignored signals and job stops resume the wait.
-fn pause_result(mut regs: std.bytes.Bytes, original: [u8]) -> bool {
+fn listener_wait_result(mut regs: std.bytes.Bytes, original: [u8], capture: bool = false) -> bool {
     if regs.len() != REG_SIZE || original.len() != REG_SIZE ||
-        !pause_call(std.bytes.load_u64_le(original, 120)) || std.bytes.load_u64_le(regs, 64) != PAUSE_LISTENER.to_u64() { return false }
+        !wait_marker_call(std.bytes.load_u64_le(original, 120)) || std.bytes.load_u64_le(regs, 64) != PAUSE_LISTENER.to_u64() { return false }
     for offset in [120u64, 128, 112, 104, 96, 56, 72] {
         if std.bytes.load_u64_le(regs, offset) != std.bytes.load_u64_le(original, offset) { return false }
     }
     regs.put_u64_le(64, std.bytes.load_u64_le(original, 64))
+    // Capture checks a poll against the saved set of live requests.
+    // Keep ERESTARTSYS there so queued_ip_poll can validate the wait.
+    if capture && file_wait_call(std.bytes.load_u64_le(original, 120)) { return true }
     if std.bytes.load_u64_le(regs, 80) == 0xfffffffffffffe00 { regs.put_u64_le(80, 0xfffffffffffffdfe) }
     true
 }
@@ -81,11 +97,11 @@ test "a pause waiting on the listener restarts only without a caught signal" {
     for offset in [120u64, 128, 112, 104, 96, 56, 72, 64] {
         let bad = frame.clone()
         bad.put_u64_le(offset, std.bytes.load_u64_le(bad, offset) ^ 1)
-        assert !pause_result(mut bad, original)
+        assert !listener_wait_result(mut bad, original)
     }
     let fault = frame.clone()
     fault.put_u64_le(80, 0xfffffffffffffffc)
-    assert pause_result(mut fault, original)
+    assert listener_wait_result(mut fault, original)
     assert std.bytes.load_u64_le(fault, 80) == 0xfffffffffffffffc
     assert checkpoint_marker(mut frame, original)
     assert std.bytes.load_u64_le(frame, 80) == 0xfffffffffffffdfe

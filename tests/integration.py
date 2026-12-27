@@ -9315,6 +9315,43 @@ leader()
                 finally:
                     self.call("delete", "-f", "source")
 
+    def test_checkpoint_file_deadlines(self):
+        for nr in (23, 271):
+            with self.subTest(nr=nr):
+                (self.bundle / "config.json").unlink(missing_ok=True)
+                self.checkpoint_guest(f"""
+import ctypes as c, errno
+lib = c.CDLL(None, use_errno=True)
+seen = []
+signal.signal(signal.SIGUSR1, lambda sig, frame: seen.append(sig))
+signal.siginterrupt(signal.SIGUSR1, False)
+fd = os.eventfd(0)
+assert fd < 64
+bits = c.c_ulong(1 << fd)
+row = c.c_ulong(fd | 1 << 32 | 0xaaaa << 48)
+limit = (c.c_long * 2)(60, 0)
+guard = c.c_ulong(0x1234000011112222)
+os.write(1, b'ready\\n')
+if {nr} == 23:
+    n = lib.syscall(23, fd + 1, c.byref(bits), None, None, limit, guard)
+else:
+    n = lib.syscall(271, c.byref(row), 1, limit, None, 8, guard)
+assert n == -1 and c.get_errno() == errno.EINTR and seen == [signal.SIGUSR1]
+assert 0 < limit[0] < 60 and 0 <= limit[1] < (10**6 if {nr} == 23 else 10**9)
+if {nr} == 23: assert bits.value == 1 << fd
+else: assert row.value == fd | 1 << 32
+""")
+                for index in range(2):
+                    self.await_syscall("source", str(nr))
+                    image = self.dir / f"deadline-{nr}-{index}"
+                    self.call("checkpoint", "--leave-running", "--image-path", image, "source")
+                self.call("restore", "-d", "-b", self.bundle, "--image-path", image, "restored", background=True)
+                for name in ("source", "restored"):
+                    self.await_syscall(name, str(nr))
+                    self.call("kill", name, "USR1")
+                    self.assertEqual(json.loads(self.call("wait", name))["exitStatus"], 0)
+                    self.call("delete", "-f", name)
+
     def test_checkpoint_finite_poll_refused(self):
         proc = self.checkpoint_guest("""
 import select
@@ -9389,9 +9426,18 @@ for mode in ('direct', 'vector', 'worker'):
             self.assertEqual(proc.stdout.readline(), "canceled\n")
 
     def test_checkpoint_pending_tcp_send(self):
+        self.pending_tcp_send(False)
+
+    def test_checkpoint_scalar_send(self):
+        self.pending_tcp_send(True)
+
+    def pending_tcp_send(self, scalar):
         program = Path(__file__).with_name("socket_send.py").read_text()
-        proc = self.checkpoint_guest(program)
-        self.await_syscall("source", "46", redirected=TRACED)
+        proc = self.checkpoint_guest(f"scalar_send = {scalar}\n" + program)
+        if scalar and TRACED and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
+            self.await_syscall("source", redirected=True)
+        else:
+            self.await_syscall("source", "44" if scalar else "46", redirected=TRACED)
         image = self.dir / "pending"
         self.call("checkpoint", "--image-path", image, "source", code=1)
         self.assertFalse((image / "state.img").exists())
@@ -12162,31 +12208,146 @@ os.write(1, b'queue modes restored\n')
         self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second,
                                    "back", stdin="r"), "queue modes restored\n")
 
-    def test_checkpoint_explicit_queue_cloexec(self):
-        # If F_GETFL itself contributes O_CLOEXEC, fdinfo alone cannot
-        # tell whether this particular slot is inheritable.
-        proc = self.checkpoint_guest(r"""
+    @unittest.skipUnless(TRACED, "requires verified queue descriptor tables")
+    def test_checkpoint_fork_queue_cloexec(self):
+        self.checkpoint_guest(r"""
 import ctypes as c, fcntl
 lib = c.CDLL(None)
-name = b'/explicit-cloexec'
-flags = os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NONBLOCK
-fd = lib.mq_open(name, flags, 0o600, (c.c_long*8)(0, 1, 16))
-assert fd >= 0 and lib.mq_unlink(name) == 0
-assert fcntl.fcntl(fd, fcntl.F_GETFD) == 1
-assert fcntl.fcntl(fd, fcntl.F_GETFL) == os.O_CLOEXEC | os.O_NONBLOCK
-assert fcntl.fcntl(fd, fcntl.F_SETFD, 0) == 0
-assert fcntl.fcntl(fd, fcntl.F_GETFD) == 0
+def queue(name):
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK
+    fd = lib.mq_open(name, flags, 0o600, (c.c_long*8)(0, 2, 16))
+    assert fd >= 0 and lib.mq_unlink(name) == 0
+    return fd
+def check(slot, bit):
+    assert fcntl.fcntl(slot, fcntl.F_GETFD) == bit, (slot, bit)
+    assert fcntl.fcntl(slot, fcntl.F_GETFL) == os.O_CLOEXEC | os.O_NONBLOCK | os.O_RDWR
+
+shared = queue(b'/shared-flags')
+alias = fcntl.fcntl(shared, fcntl.F_DUPFD, 16)
+ready, go = os.eventfd(0), os.eventfd(0)
+slot = os.eventfd(19)
+child = os.fork()
+if not child:
+    os.close(slot)
+    own = queue(b'/child-flags')
+    assert own == slot
+    for turn in range(2):
+        for target, bit in ((shared, turn), (alias, 1 - turn), (own, turn)):
+            assert fcntl.fcntl(target, fcntl.F_SETFD, bit) == 0
+        assert lib.mq_send(own, b'child', 5, 3) == 0
+        os.eventfd_write(ready, 1)
+        assert os.eventfd_read(go) == 1
+        check(shared, turn)
+        check(alias, 1 - turn)
+        check(own, turn)
+        buf = c.create_string_buffer(16)
+        assert lib.mq_receive(own, buf, 16, None) == 5 and buf.value == b'child'
+        assert lib.mq_receive(alias, buf, 16, None) == 6 and buf.value == b'parent'
+    os._exit(17)
+for turn in range(2):
+    assert os.eventfd_read(ready) == 1
+    assert fcntl.fcntl(shared, fcntl.F_SETFD, 1 - turn) == 0
+    assert fcntl.fcntl(alias, fcntl.F_SETFD, turn) == 0
+    assert lib.mq_send(shared, b'parent', 6, 2) == 0
+    barrier()
+    check(shared, 1 - turn)
+    check(alias, turn)
+    os.eventfd_write(go, 1)
+assert os.waitpid(child, 0) == (child, 17 << 8)
+assert os.eventfd_read(slot) == 19
+os.write(1, b'forked queue flags preserved\n')
+""")
+        first, second = self.dir / "first", self.dir / "second"
+        self.call("checkpoint", "--image-path", first, "source")
+        self.call("delete", "-f", "source")
+        self.checkpoint_again(first, second)
+        self.assertEqual(self.call("statefile", "--get=posix_messages", second / "state.img"), "2\n")
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second,
+                                   "back", stdin="r"), "forked queue flags preserved\n")
+
+    def test_checkpoint_unknown_queue_flag(self):
+        # SCM_RIGHTS installs a new slot. A retained watch on the
+        # original description alone cannot establish its inheritance.
+        proc = self.checkpoint_guest(r"""
+import ctypes as c, fcntl, socket
+lib = c.CDLL(None)
+fd = lib.mq_open(b'/unknown-flag', os.O_CREAT | os.O_CLOEXEC | os.O_NONBLOCK, 0o600, None)
+assert fd >= 0 and lib.mq_unlink(b'/unknown-flag') == 0
+a, b = socket.socketpair()
+with a, b:
+    assert socket.send_fds(a, [b'x'], [fd]) == 1
+    data, rights, _, _ = socket.recv_fds(b, 1, 1)
+    assert data == b'x' and len(rights) == 1
+alias, = rights
+os.close(fd)
 barrier()
-assert fcntl.fcntl(fd, fcntl.F_GETFD) == 0
+assert fcntl.fcntl(alias, fcntl.F_GETFD) == 0
+assert fcntl.fcntl(alias, fcntl.F_GETFL) == os.O_CLOEXEC | os.O_NONBLOCK
 os.write(1, b'unchanged\n')
 """)
-        path = self.dir / "ambiguous"
-        self.call("checkpoint", "--image-path", path, "source", code=1)
-        self.assertFalse((path / "state.img").exists())
+        image = self.dir / "unknown"
+        attempt = subprocess.run([*self.cmd, "checkpoint", "--image-path", image, "source"],
+                                 capture_output=True, timeout=10, text=True)
+        self.assertEqual(attempt.returncode, 1, attempt)
+        self.assertIn("unverified POSIX queue close-on-exec flag", attempt.stderr)
+        self.assertFalse((image / "state.img").exists())
         proc.stdin.write("r")
         proc.stdin.flush()
         self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
         self.assertEqual(proc.stdout.readline(), "unchanged\n")
+
+    def test_checkpoint_explicit_queue_cloexec(self):
+        # F_GETFL contains O_CLOEXEC for this open description. Its
+        # aliases can still disagree on FD_CLOEXEC, including after a
+        # restore, another flag change and a second checkpoint.
+        proc = self.checkpoint_guest(r"""
+import ctypes as c, fcntl
+lib = c.CDLL(None)
+name = b'/explicit-cloexec'
+flags = os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NONBLOCK | os.O_RDWR
+fd = lib.mq_open(name, flags, 0o600, (c.c_long*8)(0, 1, 16))
+assert fd >= 0 and lib.mq_unlink(name) == 0
+assert fcntl.fcntl(fd, fcntl.F_GETFD) == 1
+assert fcntl.fcntl(fd, fcntl.F_SETFD, 0) == 0
+a = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 17)
+b = fcntl.fcntl(a, fcntl.F_DUPFD, 19)
+def check(bits):
+    for slot, bit in zip((fd, a, b), bits):
+        assert fcntl.fcntl(slot, fcntl.F_GETFL) == os.O_CLOEXEC | os.O_NONBLOCK | os.O_RDWR
+        assert fcntl.fcntl(slot, fcntl.F_GETFD) == bit, (slot, bit)
+check([0, 1, 0])
+barrier()
+check([0, 1, 0])
+assert fcntl.fcntl(fd, fcntl.F_SETFD, 1) == 0
+assert fcntl.fcntl(a, fcntl.F_SETFD, 0) == 0
+check([1, 0, 0])
+barrier()
+check([1, 0, 0])
+assert lib.mq_send(a,b"present",7,2) == 0
+buf = c.create_string_buffer(16)
+assert lib.mq_receive(b,buf,len(buf),None) == 7 and buf.value == b"present"
+os.write(1, b'queue flags preserved\n')
+""")
+        first, second = self.dir / "first", self.dir / "second"
+        if not TRACED:
+            self.call("checkpoint", "--image-path", first, "source", code=1)
+            self.assertFalse((first / "state.img").exists())
+            proc.stdin.write("rr")
+            proc.stdin.flush()
+            self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+            self.assertEqual(proc.stdout.readline(), "ready\n")
+            self.assertEqual(proc.stdout.readline(), "queue flags preserved\n")
+            return
+        self.call("checkpoint", "--image-path", first, "source")
+        self.call("delete", "-f", "source")
+        self.checkpoint_again(first, second)
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second,
+                                   "back", stdin="r"), "queue flags preserved\n")
+        path = second / "state.img"
+        raw = path.read_bytes()
+        self.assertEqual(raw[:4], b"R187")
+        path.write_bytes(b"R186" + raw[4:])
+        self.call("statefile", path, code=1)
 
     @unittest.skipUnless(TRACED, "requires tracked queue registrations")
     def test_checkpoint_pending_mqueue(self):
@@ -19345,6 +19506,60 @@ else:
         self.save(config)
         self.assertEqual(self.call("run", "-b", self.bundle, "filtered"), "filtered\n")
 
+    def test_absolute_sleep_waits(self):
+        program = Path(__file__).with_name("absolute_sleeps.py").read_text()
+        policy = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=["clock_nanosleep"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                 args=[dict(index=5, op="SCMP_CMP_EQ", value=0x52425053)])])
+        for mode in ("ordinary", "filtered"):
+            path = self.dir / f"clock-waits-{mode}"
+            (self.bundle / "config.json").unlink(missing_ok=True)
+            spec = self.configure("python3", "-ISB", "-c", program, mode)
+            spec["linux"]["namespaces"].append({"type": "time"})
+            spec["linux"]["timeOffsets"] = {"monotonic": {"secs": -2, "nanosecs": 900000000},
+                                            "boottime": {"secs": 301, "nanosecs": 500000000}}
+            if mode == "filtered":
+                spec["linux"]["seccomp"] = policy
+            self.save(spec)
+            log = self.dir / f"clock-audit-{mode}"
+            self.assertEqual(self.call("--final-metrics-log", path, "--panic-log", log,
+                                       "--ref-leak-mode=log-traces", "run", "-b", self.bundle, mode),
+                             "absolute clock waits passed\n")
+            reports = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual(len(reports), 1, reports)
+            self.assertEqual((reports[0]["event"], reports[0]["skipped"], reports[0]["suspected"]),
+                             ("ref-check", 0, 0))
+            count = next(int(line.split()[-1]) for line in path.read_text().splitlines()
+                         if line.startswith("bvisor_clock_waits_total"))
+            if TRACED and mode == "ordinary":
+                self.assertGreaterEqual(count, 15)
+            else:
+                self.assertEqual(count, 0)
+
+    def test_checkpoint_absolute_sleep(self):
+        self.checkpoint_guest(r"""
+import ctypes as c, errno, time
+lib = c.CDLL(None, use_errno=True)
+seen = []
+signal.signal(signal.SIGUSR1, lambda sig, frame: seen.append(sig))
+signal.siginterrupt(signal.SIGUSR1, False)
+stamp = (c.c_long * 2)(*divmod(time.monotonic_ns() + 90_000_000_000, 10**9))
+rest = (c.c_long * 2)(-2, -3)
+os.write(1, b'ready\n')
+n = lib.syscall(230, 1, 1, stamp, rest, 7, c.c_ulong(0x0123456789abcdef))
+assert n == -1 and c.get_errno() == errno.EINTR and seen == [signal.SIGUSR1]
+assert rest[:] == [-2, -3]
+""")
+        self.await_syscall("source", "230")
+        image = self.dir / "absolute"
+        self.call("checkpoint", "--leave-running", "--image-path", image, "source")
+        self.call("restore", "-d", "-b", self.bundle, "--image-path", image, "restored",
+                  background=True)
+        for name in ("source", "restored"):
+            self.await_syscall(name, "230")
+            self.call("kill", name, "USR1")
+            self.assertEqual(json.loads(self.call("wait", name))["exitStatus"], 0)
+
     def test_application_sleeps(self):
         program = Path(__file__).with_name("application_sleeps.py").read_text()
         spec = self.configure("python3", "-ISB", "-c", program)
@@ -22539,6 +22754,18 @@ with concurrent.futures.ThreadPoolExecutor(8) as executor:
             # round and unrelated process lifetime accounting.
             self.assertGreaterEqual(counts[1] - counts[0], 248, counts)
 
+    def test_stack_inheritance(self):
+        path = self.dir / "inherited-stacks"
+        program = Path(__file__).with_name("stack_inheritance.py").read_text()
+        self.call("--final-metrics-log", path, "do", "python3", "-ISB", "-", stdin=program)
+        count = next(int(row.split()[-1]) for row in path.read_text().splitlines()
+                     if row.startswith("bvisor_signal_stack_queries_total"))
+        if TRACED:
+            # New thread, parent while shared, first fork queries and final parent reads.
+            self.assertGreaterEqual(count, 32 + 16 + 8 + 2)
+        else:
+            self.assertEqual(count, 0)
+
     def test_application_stack(self):
         calls = self.call("help", "syscalls")
         self.assertIn("15\trt_sigreturn\t" + ("ptrace" if TRACED else "Linux") + "\n", calls)
@@ -23500,10 +23727,7 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                                     stdin=program)
                     self.assertEqual(out, "file polls passed\n")
                     count = self.file_metrics(report)["file_polls_total"]
-                    if nr == 7:
-                        self.assertEqual(count, 0)
-                    else:
-                        self.assertGreaterEqual(count, 10)
+                    self.assertGreaterEqual(count, 10)
 
     def test_socket_wait_masks(self):
         program = Path(__file__).with_name("socket_wait_masks.py").read_text()
@@ -23511,6 +23735,67 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
             with self.subTest(flags=flags):
                 out = self.call(*flags, "do", "python3", "-ISB", "-", stdin=program)
                 self.assertEqual(out, "socket wait masks passed\n")
+
+    def test_poll_descriptions(self):
+        program = Path(__file__).with_name("poll_descriptions.py").read_text()
+        report = self.dir / "poll-descriptions"
+        log = self.dir / "poll-refs"
+        self.call("--final-metrics-log", report, "--panic-log", log, "--ref-leak-mode=log-traces",
+                  "do", "python3", "-ISB", "-", stdin=program)
+        reports = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(len(reports), 1, reports)
+        self.assertEqual((reports[0]["event"], reports[0]["skipped"], reports[0]["suspected"]),
+                         ("ref-check", 0, 0))
+        hits = self.file_metrics(report)["poll_hits_total"]
+        if TRACED:
+            self.assertGreaterEqual(hits, 18)
+        else:
+            self.assertEqual(hits, 0)
+
+    def test_file_readiness_waits(self):
+        program = Path(__file__).with_name("file_readiness_waits.py").read_text()
+        for mode in ("ordinary", "filtered"):
+            with self.subTest(mode=mode):
+                path = self.dir / f"file-waits-{mode}"
+                log = self.dir / f"wait-refs-{mode}"
+                (self.bundle / "config.json").unlink(missing_ok=True)
+                spec = self.configure("python3", "-ISB", "-c", program)
+                if mode == "filtered":
+                    spec["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+                        dict(names=["poll", "ppoll", "select"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                             args=[dict(index=5, op="SCMP_CMP_EQ", value=0x52425053)])])
+                self.save(spec)
+                self.call("--final-metrics-log", path, "--panic-log", log, "--ref-leak-mode=log-traces",
+                          "run", "-b", self.bundle, mode)
+                reports = [json.loads(line) for line in log.read_text().splitlines()]
+                self.assertEqual(len(reports), 1, reports)
+                self.assertEqual((reports[0]["event"], reports[0]["skipped"], reports[0]["suspected"]),
+                                 ("ref-check", 0, 0))
+                count = self.file_metrics(path)["file_waits_total"]
+                if TRACED and mode == "ordinary":
+                    self.assertGreaterEqual(count, 12)
+                else:
+                    self.assertEqual(count, 0)
+
+    def test_file_deadlines(self):
+        program = Path(__file__).with_name("file_deadlines.py").read_text()
+        for filtered in (False, True):
+            with self.subTest(filtered=filtered):
+                path = self.dir / f"deadlines-{filtered}"
+                (self.bundle / "config.json").unlink(missing_ok=True)
+                spec = self.configure("python3", "-ISB", "-c", program)
+                if filtered:
+                    spec["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+                        dict(names=["ppoll", "select"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                             args=[dict(index=5, op="SCMP_CMP_EQ", value=0x52425053)])])
+                self.save(spec)
+                out = self.call("--final-metrics-log", path, "run", "-b", self.bundle, f"timed-{filtered}")
+                self.assertEqual(out, "Timed file waits passed\n")
+                count = self.file_metrics(path)["file_waits_total"]
+                if TRACED and not filtered:
+                    self.assertGreaterEqual(count, 12)
+                else:
+                    self.assertEqual(count, 0)
 
     def test_file_timed_poll(self):
         program = Path(__file__).with_name("file_timed_poll.py").read_text()
@@ -23523,8 +23808,8 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                     self.assertEqual(out, "timed file polls passed\n")
                     count = self.file_metrics(report)["file_polls_total"]
                     if mode == "--files":
-                        # Only the six immediate Unix ppolls need this scan.
-                        self.assertEqual(count, 6)
+                        # Eight file polls and eleven per Unix socket kind.
+                        self.assertGreaterEqual(count, 8 + 3 * 11)
                     else:
                         self.assertGreaterEqual(count, 22)
 
@@ -23598,7 +23883,13 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 out = self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB", "-", stdin=program)
                 self.assertEqual(out, "notification reads passed\n")
                 count = self.file_metrics(report)["inotify_reads_total"]
-                self.assertEqual(count, 16 if self.transfer_stops(flags) else 0)
+                if self.transfer_stops(flags):
+                    # 16 initial events, four vectors and two short tails,
+                    # plus the first read after the child exited. The last
+                    # two depend on when the tracer observes thread exit.
+                    self.assertIn(count, (23, 24, 25))
+                else:
+                    self.assertEqual(count, 0)
 
     def test_file_increments(self):
         program = Path(__file__).with_name("file_increments.py").read_text()
@@ -23609,7 +23900,9 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                 self.assertEqual(out, "counter writes passed\n")
                 count = self.file_metrics(report)["counter_writes_total"]
                 if self.transfer_stops(flags):
-                    self.assertGreaterEqual(count, 48)
+                    # Both blocking and nonblocking vector batches, including
+                    # high aliases, must complete at the synchronous stop.
+                    self.assertGreaterEqual(count, 70)
                 else:
                     self.assertEqual(count, 0)
 
@@ -26999,19 +27292,26 @@ barrier()
         status = Path(f"/proc/{guest}/status").read_text().splitlines()
         parent = int(next(line.split()[1] for line in status if line.startswith("PPid:")))
         fds = Path(f"/proc/{parent}/fd")
-        before = fds.stat().st_size
+        def blocked_count():
+            # Both ready bytes may arrive before the supervisor has
+            # released its temporary stdio pin. A read entry stop also
+            # shows syscall zero. Wait for the guest to sleep on stdin
+            # before taking either count, independent of its value.
+            deadline = time.monotonic() + 3
+            while True:
+                fields = Path(f"/proc/{guest}/syscall").read_text().split()
+                if fields[:2] == ["0", "0x0"] and "State:\tS " in Path(f"/proc/{guest}/status").read_text():
+                    return fds.stat().st_size
+                self.assertLess(time.monotonic(), deadline, fields)
+                time.sleep(.001)
+
+        before = blocked_count()
         self.assertGreater(before, 0)
         proc.stdin.write("r")
         proc.stdin.flush()
         self.assertTrue(select.select([proc.stdout], [], [], 10)[0])
         self.assertEqual(proc.stdout.readline(), "ready\n")
-        # The ready byte can wake us before the supervisor releases
-        # its transient stdio pin. Require that the count returns to
-        # the original value while the guest remains at this barrier.
-        deadline = time.monotonic() + 0.25
-        while fds.stat().st_size != before and time.monotonic() < deadline:
-            time.sleep(0.001)
-        self.assertEqual(fds.stat().st_size, before)
+        self.assertEqual(blocked_count(), before)
         proc.stdin.write("r")
         proc.stdin.flush()
         self.assertEqual(json.loads(self.call("wait", "source"))["exitStatus"], 0)
@@ -28213,7 +28513,9 @@ print(os.getpid())
             log = self.dir / ("rights" + str(len(flags)) + ".jsonl")
             self.assertEqual(self.call("--panic-log", log, "--ref-leak-mode=log-traces", *flags, "do",
                                        "python3", "-ISB", "-", stdin=program), "Unix descriptor waits passed\n")
-            report, = [json.loads(line) for line in log.read_text().splitlines()]
+            reports = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual(len(reports), 1, reports)
+            report = reports[0]
             self.assertEqual((report["event"], report["skipped"], report["suspected"]), ("ref-check", 0, 0))
 
     def test_unix_send_waits(self):
@@ -28221,6 +28523,42 @@ print(os.getpid())
         for flags in ([], ["--fuse=compat"], ["--network=sandbox"]):
             opts = f"unix_stream = True\noriginal_sender = {self.transfer_stops(flags)}\n"
             self.assertEqual(self.call(*flags, "do", "python3", "-ISB", "-", stdin=opts + program), "Unix send waits passed\n")
+
+    def test_tcp_scalar_sends(self):
+        program = Path(__file__).with_name("socket_send.py").read_text()
+        for i, flags in enumerate(([], ["--network=sandbox"], ["--fuse=compat"])):
+            with self.subTest(flags=flags):
+                report = self.dir / f"scalar-send-{i}"
+                tracked = self.transfer_stops(flags)
+                mode = "snapshot" if tracked else "ordinary"
+                self.assertEqual(self.call(*flags, "--final-metrics-log", report, "do", "python3", "-ISB",
+                                           "-", "scalar", mode, stdin=program), "TCP send waits passed\n")
+                count = next(int(line.split()[-1]) for line in report.read_text().splitlines()
+                             if line.startswith("bvisor_tcp_send_waits_total"))
+                if tracked:
+                    self.assertGreaterEqual(count, 4)
+                else:
+                    self.assertEqual(count, 0)
+
+    def test_scalar_send_policy(self):
+        # The original sends explicitly request MSG_NOSIGNAL. The
+        # internal listener call would need a forbidden zero flag word.
+        # A conditional allow must keep this syscall in the caller.
+        program = """
+import ctypes as c, errno
+libc = c.CDLL(None, use_errno=True)
+assert libc.sendto(-1, None, 0, 0, None, 0) == -1 and c.get_errno() == errno.EACCES
+""" + Path(__file__).with_name("socket_send.py").read_text()
+        spec = self.configure("python3", "-ISB", "-c", program, "scalar")
+        spec["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=["sendto"], action="SCMP_ACT_ERRNO", errnoRet=13,
+                 args=[dict(index=3, op="SCMP_CMP_EQ", value=0)])])
+        self.save(spec)
+        report = self.dir / "scalar-policy"
+        self.assertEqual(self.call("--final-metrics-log", report, "run", "-b", self.bundle, "send"),
+                         "TCP send waits passed\n")
+        self.assertEqual(next(int(line.split()[-1]) for line in report.read_text().splitlines()
+                              if line.startswith("bvisor_tcp_send_waits_total")), 0)
 
     def test_tcp_send_waits(self):
         program = Path(__file__).with_name("socket_send.py").read_text()

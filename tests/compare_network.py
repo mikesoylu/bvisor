@@ -481,8 +481,15 @@ def observe_guest(samples, include_differences=False):
                     seen[name + " pipe wake select"] = select.select([reader, peer], [], [], .1)[0] == [reader]
                     os.read(reader, 1)
                     client.sendall(b"cd")
-                    if peer.recvmsg(4, 0, socket.MSG_WAITALL | socket.MSG_PEEK)[0] != b"abcd":
-                        raise ValueError("missing complete record")
+                    # A send can return before the peer receives the
+                    # suffix. Wait for the full queue without consuming
+                    # any readiness edge or the bytes under test.
+                    deadline = time.monotonic() + 1
+                    while unread(peer) != 4 and time.monotonic() < deadline:
+                        time.sleep(.001)
+                    data = peer.recvmsg(4, 0, socket.MSG_WAITALL | socket.MSG_PEEK)[0]
+                    if data != b"abcd":
+                        raise ValueError(f"missing complete record: {data!r}")
                     for label, events in edges.items():
                         seen[f"{name} {label} ready"] = events.poll(0) == [(peer.fileno(), select.EPOLLIN)]
                         seen[f"{name} {label} consumed"] = not events.poll(0)

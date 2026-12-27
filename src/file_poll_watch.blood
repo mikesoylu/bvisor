@@ -1,0 +1,98 @@
+namespace bvisor
+
+// One small repeat set per supervisor. Register only private, pollable
+// descriptions. A closed slot can leave a matching number behind, so
+// verify every open description through the private epoll table before
+// reading any readiness. Never cache an event, pidfd or guest file pin.
+const REPEAT_POLL_LIMIT: u64 = 8
+
+struct PollWatches {
+    listener: i32 = -1
+    tid: u32 = 0
+    count: u64 = 0
+    edge: i32 = -1
+    armed: u64 = 0
+    keys: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    slots: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+fn PollWatches.retire(mut w: PollWatches) needs { Linux } {
+    if w.edge >= 0 { close(w.edge); w.edge = -1 }
+    w.count = 0
+    w.armed = 0
+    w.listener = -1
+    w.tid = 0
+}
+
+priv fn poll_key(data: [u8], i: u64) -> u64 {
+    std.bytes.load_u64_le(data, i * 8) & 0xffffffffffff
+}
+
+fn PollWatches.matches(w: PollWatches, r: Request, data: [u8]) -> bool {
+    if r.fd != w.listener || r.tid != w.tid || r.b != w.count || w.count == 0 ||
+        w.count > REPEAT_POLL_LIMIT || data.len() != w.count * 8 { return false }
+    for i in 0..w.count {
+        if poll_key(data, i) != w.keys[i] { return false }
+    }
+    true
+}
+
+fn PollWatches.observe(mut w: PollWatches, r: Request, data: [u8]) needs { Linux } {
+    w.retire()
+    if r.b == 0 || r.b > REPEAT_POLL_LIMIT || data.len() != r.b * 8 { return }
+    for i in 0..r.b {
+        let key = poll_key(data, i)
+        if (key & 0x80000000) != 0 || ((key >> 32) & 0xfeba) != 0 { return }
+        w.keys[i] = key
+    }
+    w.listener = r.fd
+    w.tid = r.tid
+    w.count = r.b
+}
+
+// All temporary pins are released before the next slot. Reusing the
+// supervisor fd number would make the KCMP occurrence ambiguous. Use
+// a new number for each registration, including duplicate poll rows.
+fn PollWatches.remember(mut w: PollWatches, fd: i32, wake: u64) needs { Linux } {
+    if w.count == 0 { return }
+    try { w.watch(fd, wake)? } catch {
+        std.os.Errno { .. } => w.retire(),
+    }
+}
+
+priv fn PollWatches.watch(mut w: PollWatches, fd: i32, wake: u64) needs { Linux } fails { std.os.Errno } {
+    if w.count == 0 || w.armed >= w.count { return }
+    if wake >= WAIT_COUNTER && wake != WAIT_COUNTER && wake != WAIT_TIMER && wake != WAIT_LOCAL &&
+        wake != WAIT_INOTIFY { return }
+    if w.edge < 0 { w.edge = Linux.epoll_new(CLOEXEC)? }
+    let floor = if w.armed == 0 { 0i32 } else { w.slots[w.armed-1] + 1 }
+    let slot = if fd >= floor { fd } else { Linux.fcntl(fd, 1030, floor)? }
+    defer { if slot != fd { close(slot) } }
+    let record = std.bytes.Bytes.zeroed(12)
+    record.put_u32_le(0, (w.keys[w.armed] >> 32).to_u32() | 24)
+    record.put_u64_le(4, w.armed)
+    let _ = Linux.epoll_update(w.edge, 1, slot, record)?
+    w.slots[w.armed] = slot
+    w.armed = w.armed + 1
+}
+
+// This level-triggered set is independent of every guest epoll. A
+// failed comparison or missing registration always needs a fresh scan.
+fn PollWatches.sample(w: PollWatches, r: Request) -> Option<Vec<u32>> needs { Linux } {
+    if w.edge < 0 || w.armed == 0 || w.armed != w.count || !r.valid() { return .None }
+    for i in 0..w.count {
+        let number = (w.keys[i] & 0x7fffffff).to_u32()
+        if !watched_description(r.tid.to_i32(), number, w.edge, w.slots[i]) { return .None }
+    }
+    let bytes = std.bytes.Bytes.zeroed(w.count * 12)
+    let n = Linux.epoll_sample(232, w.edge.to_i64(), mut bytes.slice_mut(0, bytes.len()), w.count.to_i64(), 0) ?? { return .None }
+    if n < 0 || n.to_u64() > w.count || !r.valid() { return .None }
+    let masks = Vec.with_capacity<u32>(w.count)
+    for _ in 0..w.count { masks.push(0) }
+    for i in 0..n.to_u64() {
+        let index = std.bytes.load_u64_le(bytes, i*12 + 4)
+        if index >= w.count || masks[index] != 0 { return .None }
+        masks[index] = std.bytes.load_u32_le(bytes, i*12) & ((w.keys[index] >> 32).to_u32() | 24)
+    }
+    .Some(move masks)
+}

@@ -6,6 +6,7 @@ import os
 import select
 import struct
 import tempfile
+import threading
 
 
 def rejected(code, operation, *args):
@@ -58,10 +59,29 @@ with tempfile.TemporaryDirectory() as root:
         rejected(errno.EAGAIN, os.readv, y, [bytearray(65536)])
         os.rmdir(root + "/" + dest)
 
+    # The first iovec must fit an entire record. If a later one is
+    # short, return only the records already consumed. A short read into
+    # the first buffer leaves the rest of the vector untouched.
+    for i, sizes in enumerate(((32, 32), (32, 16), (48, 32), (32, 32, 32))):
+        names = [f"entry{i}{suffix}" for suffix in ("a", "b")]
+        for name in names:
+            os.mkdir(root + "/" + name)
+        buffers = [bytearray(b"!" * n) for n in sizes]
+        n = os.readv(alias if i % 2 else fd, buffers)
+        wanted = 64 if i in (0, 3) else 32
+        assert n == wanted, (sizes, n)
+        raw = b"".join(buffers)
+        assert raw[n:] == b"!" * (len(raw) - n)
+        assert record(raw[:32])[3] == names[0].encode()
+        second = raw[32:64] if n == 64 else os.read(fd, 32)
+        assert record(second)[3] == names[1].encode()
+        assert not poller.poll(0)
+
     # Never join separate iovecs to fit a record. A toggled, blocking
     # description and one shared with a child stay with the application.
     os.mkdir(root + "/one")
     rejected(errno.EINVAL, os.readv, fd, [bytearray(16), bytearray(16)])
+    rejected(errno.EINVAL, os.readv, alias, [bytearray(), bytearray(32)])
     os.set_blocking(alias, True)
     assert record(os.read(fd, 4096))[3] == b"one"
     os.set_blocking(fd, False)
@@ -72,6 +92,17 @@ with tempfile.TemporaryDirectory() as root:
         os._exit(0)
     assert os.waitpid(child, 0) == (child, 0)
     rejected(errno.EAGAIN, os.read, fd, 4096)
+    os.mkdir(root + "/three")
+    assert record(os.read(fd, 4096))[3] == b"three"
+
+    # A worker may use the alias while it is live. The original task
+    # can re-establish exclusive ownership after it has exited.
+    worker = threading.Thread(target=os.mkdir, args=(root + "/four",))
+    worker.start()
+    worker.join()
+    first = bytearray(32)
+    assert os.readv(alias, [first, bytearray(32)]) == 32
+    assert record(first)[3] == b"four"
     assert lib.inotify_rm_watch(alias, wd) == 0
     assert record(os.read(fd, 4096)) == (wd, 0x8000, 0, b"", b"")
     os.close(alias)

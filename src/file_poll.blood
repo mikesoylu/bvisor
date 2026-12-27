@@ -7,21 +7,19 @@ namespace bvisor
 priv fn file_poll_deadline(r: Request, network: bool, queued: bool) -> Option<u64>
     needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     if r.b == 0 || r.b > UDP_POLL_FILES || (network && !queued && r.b == 1) { return .None }
-    // A private queue pin or virtual IP endpoint can supply readiness
-    // in Blood. Otherwise avoid a second descriptor scan for timed
-    // waits and leave ordinary poll loops in their original thread.
-    let tracked = network || queued
+    // An ordinary poll has no timeout pointer. With a nonzero
+    // timeout, reply only for an immediately ready set. There is
+    // no remainder to publish for either poll or an untimed ppoll.
     if r.nr == 7 {
-        if !tracked { return .None }
         return if (r.c & 0xffffffff) == 0 { .Some(0) } else { .Some(STREAM_UNTIMED) }
     }
     if r.nr != 271 { return .None }
-    if r.c == 0 { return if tracked { .Some(STREAM_UNTIMED) } else { .None } }
+    if r.c == 0 { return .Some(STREAM_UNTIMED) }
     let timeout = r.input(r.c, 16)?
     let sec = std.bytes.load_u64_le(timeout, 0)
     let ns = std.bytes.load_u64_le(timeout, 8)
     if sec == 0 && ns == 0 { return .Some(0) }
-    if !tracked || sec > 9223372035 || ns >= 1000000000 { return .None }
+    if sec > 9223372035 || ns >= 1000000000 { return .None }
     .Some(std.sys.Clock.now() + sec * 1000000000 + ns)
 }
 
@@ -29,7 +27,7 @@ priv fn file_poll_deadline(r: Request, network: bool, queued: bool) -> Option<u6
 // extend the life of a pipe end through copyout or the next sample.
 // As in Linux, a disabled entry is distinct from a missing descriptor.
 priv fn file_revents(k: Kernel, task: i64, r: Request, number: u32, events: u32,
-    mut scan: ReadinessScan)
+    mut scan: ReadinessScan, mut watches: PollWatches)
     -> u32 needs { Linux } fails { std.os.Errno } {
     if number > 0x7fffffff { return 0 }
     if k.vfs.tables.ready_memory(r, number) { return events & 0x145 }
@@ -59,15 +57,31 @@ priv fn file_revents(k: Kernel, task: i64, r: Request, number: u32, events: u32,
         // Never read a payload, peer credentials or queued rights.
         if !local_wakeup(fd)? { fail std.os.Errno { code: 95 } }
         socket = false
+        watches.remember(fd, WAIT_LOCAL)
         return auxiliary_readiness(fd, events | 24)?
     }
     let wake = auxiliary_source(fd, info, k.filesystems, k.posix)?
+    watches.remember(fd, wake)
     source_readiness(mut scan, r, fd, wake, events | 24, k.posix)?
 }
 
-priv fn sample_files(k: Kernel, r: Request, access: InlineAccess)
+priv fn sample_files(mut k: Kernel, r: Request, access: InlineAccess, repeat: bool)
     -> Vec<u32> needs { Linux } fails { std.os.Errno } {
     let entries = r.input(r.a, r.b * 8)?
+    let watches = PollWatches {}
+    errdefer watches.retire()
+    if repeat && r.b <= REPEAT_POLL_LIMIT {
+        if k.vfs.poll_watches.matches(r, entries) {
+            if k.vfs.poll_watches.sample(r) is .Some(results) {
+                k.vfs.poll_hits = k.vfs.poll_hits + 1
+                return results
+            }
+            // Bind only the second occurrence. A changed description
+            // or registration is discarded before any new comparison.
+            k.vfs.poll_watches.retire()
+            watches.observe(r, entries)
+        } else { k.vfs.poll_watches.observe(r, entries) }
+    }
     let task = if access.pidfd >= 0 { access.pidfd.to_i64() } else { Linux.pidfd(434, r.tid.to_i64(), 128)? }
     defer { if access.pidfd < 0 { close(task.to_i32()) } }
     let scan = ReadinessScan {}
@@ -75,14 +89,16 @@ priv fn sample_files(k: Kernel, r: Request, access: InlineAccess)
     for i in 0..r.b {
         let number = std.bytes.load_u32_le(entries, i * 8)
         let events = std.bytes.load_u16_le(entries, i * 8 + 4).to_u32()
-        results.push(file_revents(k, task, r, number, events, mut scan)?)
+        results.push(file_revents(k, task, r, number, events, mut scan, mut watches)?)
     }
+    if watches.count > 0 && watches.armed == watches.count { k.vfs.poll_watches = move watches }
+    else { watches.retire() }
     results
 }
 
 // All rows must qualify before writing any output. A failure during
 // copyout is final, even if earlier entries have already been stored.
-priv fn poll_files(k: Kernel, tasks: Vec<Task>, r: Request, network: bool) -> bool
+priv fn poll_files(mut k: Kernel, tasks: Vec<Task>, r: Request, network: bool, solo: bool) -> bool
     needs { Linux, std.sys.Clock } {
     if !k.private_tcp_options || k.system_guest || k.restricted.contains(r.fd) ||
         !k.routes.udp.enabled || k.routes.udp.external { return false }
@@ -90,7 +106,8 @@ priv fn poll_files(k: Kernel, tasks: Vec<Task>, r: Request, network: bool) -> bo
     let end = limit ?? { return false }
     if !network && k.posix.contents.pinned.is_empty() && r.b > (r.open_files_limit() ?? 0) { return false }
     let access = output_access(tasks, r)
-    let results = sample_files(k, r, access) ?? { return false }
+    let repeat = !network && solo && access.use_vm && !k.shared_vm && !k.queues.shared
+    let results = sample_files(mut k, r, access, repeat) ?? { return false }
     let ready = 0u64
     for mask in results { if mask != 0 { ready = ready + 1 } }
     if end != 0 && ready == 0 { return false }
@@ -124,18 +141,18 @@ priv fn poll_files(k: Kernel, tasks: Vec<Task>, r: Request, network: bool) -> bo
 // All mediated poll paths share the same soft limit, even if the
 // first sampling strategy declines the request. Linux checks ppoll's
 // timespec before nfds, so keep native error ordering on rejection.
-fn application_poll(mut k: Kernel, tasks: Vec<Task>, request: Request, solo: bool) needs { Linux, std.sys.Clock } {
+fn application_poll(mut k: Kernel, tasks: Vec<Task>, request: Request, solo: bool) -> bool needs { Linux, std.sys.Clock } {
     let r = request
     r.b = r.b & 0xffffffff
     let network = !k.routes.udp.endpoints.is_empty() || !k.routes.udp.tcp.sockets.is_empty()
     let queues = queue_wait_scan(k.routes.udp, k.posix)
-    if (network || queues) && r.b > (r.open_files_limit() ?? 0) { r.direct(); return }
+    if (network || queues) && r.b > (r.open_files_limit() ?? 0) { return r.continued() }
     if queues && !k.restricted.contains(r.fd) && k.private_tcp_options && !k.system_guest &&
         (threshold_wait(mut k.routes.udp, r, k.completions, solo, k.filesystems, k.posix, k.vfs.tables,
             output_access(tasks, r)) ?? false) {
         k.vfs.file_polls = k.vfs.file_polls + 1
-        return
+        return false
     }
-    if poll_files(k, tasks, r, network) { k.vfs.file_polls = k.vfs.file_polls + 1 }
+    if poll_files(mut k, tasks, r, network, solo) { k.vfs.file_polls = k.vfs.file_polls + 1; false }
     else { udp_poll(mut k.routes.udp, r, k.completions, solo, k.filesystems, k.posix, k.vfs.tables, output_access(tasks, r)) }
 }

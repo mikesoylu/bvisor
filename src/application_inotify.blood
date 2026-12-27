@@ -2,21 +2,56 @@ namespace bvisor
 
 // inotify has a scalar read operation. Linux processes each readv
 // component separately and never splits one record across two buffers.
-// Only a single nonempty destination may be served in one operation.
+// The ordinary vector importer drops empty components. Keep those
+// calls on their original path because a leading empty slice can fail.
 priv fn inotify_batch(t: AioTransfer, flags: i32) -> bool {
-    !t.write && t.current && t.buffers.len() == 1 && t.size > 0 && t.size <= AIO_TRANSFER &&
+    !t.write && t.current && !t.buffers.is_empty() && t.buffers.len() <= FILE_IOV_MAX &&
+        t.size > 0 && t.size <= AIO_TRANSFER &&
         (flags & (O_PATH | 0x803)) == 0x800
 }
 
+// The launch shortcut remains valid before the first fork. After
+// that, check the live task, address space and descriptor table again.
+// Only workloads with a watch need any extra work on a read.
+fn solitary_watch_reader(tracer: CloneTracer, k: Kernel, tasks: Vec<Task>, r: Request) -> bool {
+    if tracer.only_init { return true }
+    if (k.vfs.watches == 0 && k.vfs.watch_caller == 0) || (r.nr != 0 && r.nr != 19) ||
+        k.docker || k.system_guest || k.queues.shared || k.shared_vm { return false }
+    let tid = r.tid.to_i32()
+    tracer.sole_application(k, tasks, tid) && k.vfs.tables.sole_stopped_task(tid)
+}
+
+// A full slice can be followed by another read. A short slice or a
+// later error ends the batch. Never split a record or retry bytes that
+// the kernel already removed, even after a failed copy to the guest.
+priv fn inotify_records(fd: i32, t: AioTransfer, mut batch: std.bytes.Bytes)
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    let pos = 0u64
+    for part in t.buffers {
+        if part.size == 0 || part.size > batch.len() - pos { fail std.os.Errno { code: 5 } }
+        let n = try { Linux.read(fd, mut batch.slice_mut(pos, pos + part.size))?.to_u64() } catch {
+            std.os.Errno { code } => {
+                if pos == 0 { fail std.os.Errno { code } }
+                return pos
+            },
+        }
+        if n > part.size { fail std.os.Errno { code: 5 } }
+        pos = pos + n
+        if n < part.size { break }
+    }
+    pos
+}
+
 // Requires a pinned anonymous inotify instance and a stopped, solitary
-// initial task which has never shared its files. Inotify descriptions
+// initial task. Inotify descriptions
 // cannot enter on a donated stream or leave in a message grant. The
 // caller cannot clear O_NONBLOCK until we resume it. No retained pins.
 fn stopped_inotify_read(mut v: ApplicationVfs, tasks: Vec<Task>, r: Request, fd: i32,
     request: FileOperation, mut window: InitMemory) -> Option<u64> needs { Linux } fails { std.os.Errno } {
-    if !r.at_transfer_stop() || (r.nr != 0 && (r.nr != 19 || r.c != 1)) { return .None }
+    if !r.at_transfer_stop() || (r.nr != 0 && (r.nr != 19 || r.c == 0 || r.c > FILE_IOV_MAX)) { return .None }
     if r.nr == 0 && !file_output_range(request.address, request.count) { return .None }
     let t = synchronous_transfer(r, request, false) ?? { return .None }
+    if r.nr == 19 && t.buffers.len() != r.c { return .None }
     if !inotify_batch(t, Linux.fcntl(fd, 3, 0)?) || !v.file_actor(r)? { return .None }
     let pins = SubmissionPins { access: output_access(tasks, r) }
     defer release_pins(pins)
@@ -25,8 +60,7 @@ fn stopped_inotify_read(mut v: ApplicationVfs, tasks: Vec<Task>, r: Request, fd:
     if !r.valid() { fail std.os.Errno { code: 3 } }
     // Preserve Linux record padding, short-buffer EINVAL and empty
     // EAGAIN. Any read or copy failure is final once the queue is used.
-    let n = Linux.read(fd, mut batch.slice_mut(0, t.size))?.to_u64()
-    if n > t.size { fail std.os.Errno { code: 5 } }
+    let n = inotify_records(fd, t, mut batch)?
     if n > 0 && copy_read(mut pins, r, batch.view_range(0, n), t.buffers)? != n {
         fail std.os.Errno { code: 14 }
     }
@@ -35,7 +69,7 @@ fn stopped_inotify_read(mut v: ApplicationVfs, tasks: Vec<Task>, r: Request, fd:
     .Some(n)
 }
 
-test "only nonblocking inotify reads into one bounded destination can consume events" {
+test "nonblocking inotify batches require bounded nonempty destinations" {
     let t = AioTransfer { offset: 0, write: false, current: true }
     assert !inotify_batch(t, 0x800)
     add_aio_slice(mut t, 10, 16)?
@@ -45,5 +79,7 @@ test "only nonblocking inotify reads into one bounded destination can consume ev
     assert !inotify_batch(t, 0x800)
     t.size = 16
     add_aio_slice(mut t, 26, 16)?
+    assert inotify_batch(t, 0x800)
+    t.write = true
     assert !inotify_batch(t, 0x800)
 }

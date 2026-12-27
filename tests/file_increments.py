@@ -1,4 +1,4 @@
-"""One application counter write, one atomic increment."""
+"""Counter writes preserve record order, short results and aliases."""
 import ctypes
 import errno
 import fcntl
@@ -36,6 +36,25 @@ for flags in (0, os.EFD_NONBLOCK):
     # The kernel handles the individual records in order. Never coalesce.
     assert os.writev(alias, [word(3), word(4)]) == 16
     assert os.eventfd_read(fd) == 7
+    # Distinct records must remain distinct, even when the total would
+    # overflow. Only the completed prefix counts and wakes readers.
+    for count in (2, 3, 4, 8, 16, 64, 255, 1024):
+        parts = [word(n % 3) for n in range(count)]
+        assert os.writev(fd if count % 2 else alias, parts) == count * 8
+        assert os.eventfd_read(alias) == sum(n % 3 for n in range(count))
+    assert os.writev(alias, [word(maximum - 3), word(3)]) == 16
+    assert os.eventfd_read(fd) == maximum
+    assert os.writev(fd, [word(9), word(maximum + 1), word(7)]) == 8
+    assert os.eventfd_read(alias) == 9
+    fails(errno.EINVAL, os.writev, alias, [word(maximum + 1), word(1)])
+    assert os.writev(alias, [word(4), b"x", word(5)]) == 8
+    assert os.eventfd_read(fd) == 4
+    if flags:
+        assert os.writev(fd, [word(maximum - 1), word(0), word(3), word(1)]) == 16
+        assert os.eventfd_read(alias) == maximum - 1
+        assert os.writev(alias, [word(maximum), word(2)]) == 8
+        fails(errno.EAGAIN, os.writev, fd, [word(2), word(0)])
+        assert os.eventfd_read(fd) == maximum
     fails(errno.EINVAL, os.write, fd, word(maximum + 1))
     fails(errno.EINVAL, os.write, alias, b"short")
     lib = ctypes.CDLL(None, use_errno=True)
@@ -52,7 +71,7 @@ for flags in (0, os.EFD_NONBLOCK):
     os.close(fd)
 
 fd = os.eventfd(0, os.EFD_SEMAPHORE | os.EFD_NONBLOCK)
-assert os.write(fd, word(3)) == 8
+assert os.writev(fd, [word(1), word(2)]) == 16
 assert [os.eventfd_read(fd) for _ in range(3)] == [1, 1, 1]
 fails(errno.EAGAIN, os.eventfd_read, fd)
 os.close(fd)

@@ -243,7 +243,7 @@ fn handle(mut s: Supervisor, fd: i32, r: Control, fds: Vec<i32>) -> bool
             let private_view = files.new_pidns && !s.config.system_guest && !s.kernel.queues.shared
             let table = if private_view { receive_shm_view(t.gate)? } else { -1 }
             errdefer close(table)
-            ready_task(mut t, s.config, files)?
+            ready_task(mut t, s.config, files, mut s.kernel)?
             start_task(mut t, s.kernel.launch)?
             s.tracer.grants.start(t.pid, p)
             if s.config.system_guest { set_rights(mut s.kernel, t.pid, SYSTEM_ADMIN) }
@@ -487,7 +487,7 @@ priv fn simple_wait(s: Supervisor, fds: Vec<u64>, routes: u64) -> bool {
         s.kernel.routes.bridge.pending.is_empty() && s.kernel.routes.sockets.is_empty() &&
         s.kernel.routes.waiting.is_empty() && s.kernel.routes.controls.is_empty() &&
         s.kernel.routes.udp.idle_markers(fds, routes) &&
-        !s.tracer.more && s.tracer.reaped.is_empty()
+        s.tracer.sleepers.clocks.is_empty() && !s.tracer.more && s.tracer.reaped.is_empty()
 }
 
 // Reuse the descriptor list across consecutive notifications and
@@ -516,6 +516,7 @@ priv fn poll_supervisor(mut s: Supervisor, mut fds: Vec<u64>, base: u64, tracing
 
 fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
     fails { std.os.Errno, std.sys.IoError } {
+    defer { s.tracer.sleepers.release() }
     defer { s.tracer.window.invalidate() }
     defer { s.tracer.identities.release_child_poll() }
     defer { s.kernel.notify_parent.release() }
@@ -580,6 +581,8 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
         }
         let event_base = fds.len()
         observe_fds(s.events, mut fds)
+        let alarms = fds.len()
+        for clock in s.tracer.sleepers.clocks { fds.push(watch(clock.timer)) }
         let sem_base = fds.len()
         if !s.kernel.peer_waiting.is_empty() { service_peer_waits(mut s.kernel, s.tasks[0]) }
         if !s.kernel.pids.writers.is_empty() { s.kernel.pids.flush(-1) }
@@ -618,6 +621,9 @@ fn supervise(mut s: Supervisor) -> u8 needs { Linux, std.sys.Fs, std.sys.Clock }
             std.os.Errno { code: 4 } => continue,
             _ => ?,
         }
+        // A trace event may retire or replace a timer. Consume this
+        // poll's indices before processing any new register stops.
+        if alarms != sem_base { s.tracer.sleepers.service(fds, alarms)? }
         if watchdog != exporting && ready(fds[watchdog]) && !answer_watchdog(s.watchdog) {
             let _ = Linux.signal_fd(424, s.tasks[0].pidfd.to_i64(), 9, 0, 0) ?? -1
             s.watchdog = -1
@@ -1134,6 +1140,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     policy.file_sends = policy.file_worker && shared_charge_domain(group)
     policy.high_socket_mask = high_socket_profile(c.linux.seccomp)
     kernel.traced_reads = policy.traced_reads()
+    kernel.traced_sends = policy.traced_sends()
     policy.batch_sender = batch_sender_profile(c.linux.seccomp)
     kernel.caller_vectors = policy.caller_vectors(c.linux.seccomp)
     policy.combined_undo = combined_undo_profile(c.linux.seccomp)
@@ -1148,12 +1155,22 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
         filter.closing = table_range_policy(filter.install_flags.is_some())
         policy.install_flags = .Some(filter.install_flags ?? 0)
     }
-    filter.base = workload_filter(policy, FileRecheck {
+    kernel.clock_markers = sixth_unused(c.linux.seccomp, ["clock_nanosleep"])
+    let recheck = FileRecheck {
         names: name_recheck(c.linux.seccomp), opens: open_recheck(c.linux.seccomp),
         queues: queue_recheck(c.linux.seccomp),
+        file_wait: sixth_unused(c.linux.seccomp, ["poll", "select", "ppoll"]),
         offsets: offset_recheck(c.linux.seccomp), lifetime: lifetime_recheck(c.linux.seccomp),
         replacement: sixth_unused(c.linux.seccomp, ["dup2", "dup3"]), pause: sixth_unused(c.linux.seccomp, ["pause"]),
-        suspend: sixth_unused(c.linux.seccomp, ["rt_sigsuspend"]) })
+        suspend: sixth_unused(c.linux.seccomp, ["rt_sigsuspend"]), sleep: kernel.clock_markers }
+    filter.base = workload_filter(policy, recheck)
+    // Docker assigns interfaces during the prestart hook, after
+    // both the loader and exec launcher have inherited the filters.
+    if o.shim_docker && kernel.traced_sends {
+        policy.docker_loopback = true
+        filter.loopback = workload_filter(policy, recheck)
+        policy.docker_loopback = false
+    }
     ready_fuse_decoder(decoder)?
     let reader = start_system_helper(o.system_guest, .NetworkView)?
     defer stop_broker(reader)
@@ -1303,7 +1320,7 @@ fn run_supervisor(dir: str, id: str, o: Options, c: Config, limits: Limits, list
     }
     if files.docker && c.process.terminal { provision_console(root, kernel.devpts, task, files, c.process.consoleSize)? }
     init_memory_view(mut kernel.shm, filter, task.gate)?
-    ready_task(mut task, c, files)?
+    ready_task(mut task, c, files, mut kernel)?
     kernel.vfs.tables.setup_mounts(kernel.filesystems)
     // The engine has finished configuring the bridge and resolver.
     // The loader is gated and we still own the private network namespace.

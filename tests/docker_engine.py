@@ -371,6 +371,9 @@ CHECKS = r"""
             /^bvisor_bridge_tcp_writes_total[{]/ && $NF >= 8 { tcp_writes=1 }
             /^bvisor_bridge_tcp_vectors_total[{]/ && $NF >= 6 { tcp_vectors=1 }
             /^bvisor_bridge_tcp_sendmsg_total[{]/ && $NF >= 16 { tcp_sendmsg=1 }
+            /^bvisor_bridge_tcp_sends_total[{]/ && $NF >= 16 { tcp_send=1 }
+            # A timeout, an interrupted send and a successful retry for each identity.
+            /^bvisor_bridge_tcp_send_waits_total[{]/ && $NF >= 6 { send_wait=1 }
             /^bvisor_bridge_udp_sendmsg_total[{]/ && $NF >= 16 { udp_sendmsg=1 }
             /^bvisor_bridge_udp_sendto_total[{]/ && $NF >= 16 { udp_sendto=1 }
             /^bvisor_bridge_udp_recvfrom_total[{]/ && $NF >= 32 { udp_recvfrom=1 }
@@ -391,7 +394,7 @@ CHECKS = r"""
             /^bvisor_bridge_read_waits_total[{]/ && $NF >= 8 { byte_wait=1 }
             /^bvisor_bridge_readv_waits_total[{]/ && $NF >= 8 { vector_wait=1 }
             /^bvisor_bridge_scalar_writes_total[{]/ && $NF >= 10 { scalar_out=1 }
-            END { exit !(adopted && queries && connected && reads && writes && tcp_writes && tcp_vectors && tcp_sendmsg && udp_sendmsg && udp_sendto && udp_recvfrom && tcp_recvmsg && udp_recvmsg && unread && outgoing && scalar_in && scalar_out && tcp_recv && udp_recv && recv_wait && byte_wait && vector_wait) }
+            END { exit !(adopted && queries && connected && reads && writes && tcp_writes && tcp_vectors && tcp_sendmsg && tcp_send && send_wait && udp_sendmsg && udp_sendto && udp_recvfrom && tcp_recvmsg && udp_recvmsg && unread && outgoing && scalar_in && scalar_out && tcp_recv && udp_recv && recv_wait && byte_wait && vector_wait) }
         ' /tmp/net-metrics || { cat /tmp/net-metrics; exit 1; }
         docker rm -f "$net_task"
         echo "Docker IP identity changes passed"
