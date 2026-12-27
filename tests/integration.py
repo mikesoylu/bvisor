@@ -22651,8 +22651,9 @@ assert open("/proc/modules").read() == ""
 
     def test_proc_thread_statistics(self):
         self.call("--ignore-cgroups", "do", "python3", "-ISB", "-c", r"""
-import ctypes, mmap, os, struct, threading, time
+import ctypes, mmap, os, struct, sys, threading, time
 lib = ctypes.CDLL(None)
+traced = int(sys.argv[1])
 def fields(path):
     with open(path, "rb") as f:
         return {k.rstrip(b":"): v for k, *v in map(bytes.split, f) if v}
@@ -22660,7 +22661,7 @@ def sample():
     result = fields("/proc/stat")
     assert result[b"intr"] == [b"0"] * 257
     assert result[b"softirq"] == [b"0"] * 11
-    assert result[b"processes"] == [b"0"]
+    assert result[b"processes"] == [str(traced).encode()], result[b"processes"]
     assert int(result[b"btime"][0]) > 0
     assert int(result[b"procs_running"][0]) <= 2
     assert int(result[b"procs_blocked"][0]) <= 2
@@ -22701,7 +22702,53 @@ finally:
     lib.prctl(15, b"python3", 0, 0, 0)
     event.set()
     worker.join()
+# One thread, then a failed clone (CLONE_SIGHAND without CLONE_VM).
+sample()
+assert lib.syscall(56, 0x800 | 17, 0, 0, 0, 0) == -1
+sample()
+""", str(int(TRACED)))
+
+    def test_checkpoint_task_births(self):
+        self.checkpoint_guest("traced = %d\n" % TRACED + r"""
+def births():
+    with open("/proc/stat") as f:
+        return next(int(s.split()[1]) for s in f if s.startswith("processes "))
+def child_exit(with_exec):
+    child = os.fork()
+    if child == 0:
+        if with_exec:
+            os.execl("/bin/true", "true")
+        os._exit(0)
+    assert os.waitpid(child, 0) == (child, 0)
+assert births() == 0
+# Only traced platforms can retire an exec child's private registrations.
+child_exit(traced)
+assert births() == traced
+gate = os.eventfd(0)
+ready = os.eventfd(0)
+pid = os.fork()
+if not pid:
+    assert births() == 2 * traced
+    os.eventfd_write(ready, 1)
+    assert os.eventfd_read(gate) == 1
+    assert births() == 2 * traced
+    os._exit(0)
+assert os.eventfd_read(ready) == 1
+assert births() == 2 * traced
+barrier()
+assert births() == 2 * traced
+os.eventfd_write(gate, 1)
+assert os.waitpid(pid, 0) == (pid, 0)
+assert births() == 2 * traced
+child_exit(True)
+assert births() == 3 * traced
+os.write(1, b"births\n")
 """)
+        image = self.dir / "births"
+        self.call("checkpoint", "--image-path", image, "source")
+        self.call("delete", "-f", "source")
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", image,
+                                   "back", stdin="r"), "births\n")
 
     def test_proc_views_and_cpu(self):
         self.configure("sleep", "30")
@@ -24241,6 +24288,123 @@ os.write(1, b"resumed " + os.read(0, 1) + b"\\n")
                     self.assertEqual(fast, 0)
                 else:
                     self.assertGreaterEqual(fast, 8)
+
+    def test_file_hints(self):
+        source = Path(__file__).with_name("file_hints.py").read_text()
+        log = self.dir / "audit"
+        result = self.call("--panic-log", log, "--ref-leak-mode=log-traces",
+                           "do", "python3", "-ISB", "-", stdin=source)
+        self.assertEqual(result, "write hints passed\n")
+        report = json.loads(log.read_text())
+        self.assertEqual((report["skipped"], report["suspected"]), (0, 0))
+
+    def test_checkpoint_file_hints(self):
+        import fcntl
+        import struct
+        path = self.dir / "input"
+        path.write_bytes(b"original")
+        with path.open("rb") as guest_file:
+            fcntl.fcntl(guest_file, 1036, struct.pack("Q", 5))
+            proc = self.checkpoint_guest(r"""
+import fcntl, struct
+with open("/input", "rb") as f:
+    assert fcntl.fcntl(f, 1035, bytes(8)) == bytes(8)
+    fcntl.fcntl(f, 1036, struct.pack("Q", 3))
+barrier()
+with open("/input", "rb") as f, open("/input", "rb") as alias:
+    assert fcntl.fcntl(f, 1035, bytes(8)) == struct.pack("Q", 3)
+    barrier()
+    assert fcntl.fcntl(alias, 1035, bytes(8)) == struct.pack("Q", 3)
+    fcntl.fcntl(alias, 1036, bytes(8))
+    assert fcntl.fcntl(f, 1035, bytes(8)) == bytes(8)
+os.write(1, b"cleared\n")
+""", mounts=[dict(type="bind", source=str(path), destination="/input", options=["ro"])])
+            self.assertEqual(fcntl.fcntl(guest_file, 1035, bytes(8)), struct.pack("Q", 5))
+            result = subprocess.run(self.cmd + ["checkpoint", "--image-path", self.dir / "busy", "source"],
+                                    text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("write hint needs an open checkpoint descriptor", result.stderr)
+            proc.stdin.write("r")
+            proc.stdin.flush()
+            self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+            self.assertEqual(proc.stdout.readline(), "ready\n")
+            image = self.dir / "saved"
+            self.call("checkpoint", "--image-path", image, "source")
+            self.call("delete", "-f", "source")
+            self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", image,
+                                       "back", stdin="r"), "cleared\n")
+            self.assertEqual(fcntl.fcntl(guest_file, 1035, bytes(8)), struct.pack("Q", 5))
+            state = image / "state.img"
+            raw = state.read_bytes()
+            self.assertEqual(raw[:4], b"R189")
+            state.write_bytes(b"R188" + raw[4:])
+            self.call("statefile", state, code=1)
+            meta = self.checkpoint_core(raw)
+            hint, = meta["task"]["write_hints"]
+            self.assertEqual(hint["lifetime"], 3)
+            for invalid in ([hint, hint], [dict(hint, fd=1)], [dict(hint, lifetime=0)], [dict(hint, lifetime=6)]):
+                meta["task"]["write_hints"] = invalid
+                state.write_bytes(self.replace_checkpoint_core(raw, meta))
+                self.call("statefile", state, code=1)
+
+    def test_file_hint_limit(self):
+        self.call("do", "python3", "-ISB", "-c", r"""
+import errno, fcntl, os, struct
+one = struct.pack("Q", 1)
+files = [os.memfd_create("same-name") for _ in range(129)]
+for f in files[:-1]:
+    fcntl.fcntl(f, 1036, one)
+last = files[-1]
+try:
+    fcntl.fcntl(last, 1036, one)
+except OSError as error:
+    assert error.errno == errno.ENOSPC
+else:
+    raise AssertionError("write hint limit")
+assert fcntl.fcntl(last, 1035, bytes(8)) == bytes(8)
+fcntl.fcntl(files[0], 1036, struct.pack("Q", 5))
+fcntl.fcntl(files[1], 1036, bytes(8))
+fcntl.fcntl(last, 1036, one)
+assert fcntl.fcntl(last, 1035, bytes(8)) == one
+assert fcntl.fcntl(files[0], 1035, bytes(8)) == struct.pack("Q", 5)
+""")
+
+    def test_checkpoint_fork_write_hints(self):
+        self.checkpoint_guest(r"""
+import fcntl, struct
+def get(fd):
+    return struct.unpack("Q", fcntl.fcntl(fd, 1035, bytes(8)))[0]
+def set_hint(fd, value):
+    fcntl.fcntl(fd, 1036, struct.pack("Q", value))
+r, w = os.pipe()
+set_hint(w, 1)
+slot = os.memfd_create("first")
+set_hint(slot, 4)
+ready = os.eventfd(0)
+resume = os.eventfd(0)
+child = os.fork()
+if not child:
+    second = os.memfd_create("second")
+    os.dup2(second, slot)
+    os.close(second)
+    set_hint(slot, 2)
+    os.eventfd_write(ready, 1)
+    assert os.eventfd_read(resume) == 1
+    assert get(slot) == 2 and get(r) == 5
+    os._exit(0)
+assert os.eventfd_read(ready) == 1
+barrier()
+assert get(r) == get(w) == 1 and get(slot) == 4
+set_hint(w, 5)
+os.eventfd_write(resume, 1)
+assert os.waitpid(child, 0) == (child, 0)
+os.write(1, b"distinct\n")
+""")
+        image = self.dir / "hints"
+        self.call("checkpoint", "--image-path", image, "source")
+        self.call("delete", "-f", "source")
+        self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", image,
+                                   "back", stdin="r"), "distinct\n")
 
     def test_file_description_queries(self):
         helper = Path(__file__).with_name("outer_policy.py")
@@ -25869,6 +26033,19 @@ print("child unlocked", flush=True)
         self.call("delete", "-f", "source")
         self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", target,
                                    "back", stdin="r"), "child unlocked\n")
+
+    def test_filter_queries(self):
+        script = Path(shim_cases.__file__).with_name("filter_queries.py").read_text()
+        launch = self.cmd + ["--strace", "--strace-syscalls=seccomp", "do", "python3", "-ISB", "-c", script]
+        result = subprocess.run(launch, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count("syscall=317 name=seccomp"), 48)
+        config = self.configure("python3", "-ISB", "-c", script, "denied")
+        config["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
+            dict(names=["seccomp"], action="SCMP_ACT_ERRNO", errnoRet=40 + op,
+                 args=[dict(index=0, value=op, op="SCMP_CMP_EQ")]) for op in (2, 3)])
+        self.save(config)
+        self.call("run", "-b", self.bundle, "denied")
 
     def test_base_policy_under_oci_allow(self):
         script = """

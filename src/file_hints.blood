@@ -1,0 +1,87 @@
+namespace bvisor
+
+// The advisory write lifetime belongs to an inode. An O_PATH pin
+// prevents number reuse without holding a writer or a pipe end open.
+const WRITE_HINT_LIMIT: u64 = 128
+@derive(Copy)
+struct WriteHint { pin: i32, lifetime: u64 }
+
+struct HintChange { key: str, lifetime: u64, fresh: i32 = -1 }
+
+fn write_hint_key(st: [u64]) -> str { "${st[0]}/${st[1]}" }
+
+fn write_hint_command(command: u32) -> bool { command >= 1035 && command <= 1038 }
+
+priv fn prepare_hint(mut v: ApplicationVfs, tasks: Vec<Task>, r: Request, command: u32)
+    -> HintChange needs { Linux } fails { std.os.Errno } {
+    let held = v.tables.borrow(tasks, r)?
+    defer held.release()
+    let fd = held.fd
+    if (Linux.fcntl(fd, 3, 0)? & O_PATH) != 0 { fail std.os.Errno { code: 9 } }
+    // Linux 6.12 rejects the old per-open-file commands.
+    if command > 1036 { fail std.os.Errno { code: 22 } }
+    let st = stat_words(fd)?
+    let key = write_hint_key(st)
+    let prior = v.hints.lookup(key)
+    if command == 1035 {
+        let value = if prior is .Some(hint) { hint.lifetime } else { 0u64 }
+        return HintChange { key, lifetime: value }
+    }
+    let data = r.input(r.c, 8) ?? { fail std.os.Errno { code: 14 } }
+    let lifetime = std.bytes.load_u64_le(data, 0)
+    if lifetime > 5 { fail std.os.Errno { code: 22 } }
+    if lifetime == 0 || prior.is_some() { return HintChange { key, lifetime } }
+    // Do not key an anonymous kernel object by a shared pseudo-inode.
+    let mode = st[3] & 0xf000
+    if mode != 0x8000 && mode != 0x4000 && mode != 0x1000 && mode != 0xc000 {
+        fail std.os.Errno { code: 95 }
+    }
+    if v.hints.len() >= WRITE_HINT_LIMIT { fail std.os.Errno { code: 28 } }
+    let pin = open("/proc/self/fd/$fd", O_PATH | CLOEXEC, 0)?
+    errdefer close(pin)
+    let identity = stat_words(pin)?
+    if identity[0] != st[0] || identity[1] != st[1] { fail std.os.Errno { code: 116 } }
+    HintChange { key, lifetime, fresh: pin }
+}
+
+// Finish the import and release the transient open description before
+// replying. Only an accepted notification can change the virtual inode.
+fn application_hint(mut v: ApplicationVfs, tasks: Vec<Task>, r: Request, command: u32, mut window: InitMemory)
+    needs { Linux } fails { std.os.Errno } {
+    let change = prepare_hint(mut v, tasks, r, command)?
+    if command == 1035 {
+        let data = std.bytes.Bytes.new()
+        data.push_u64_le(change.lifetime)
+        r.respond(0, window.output(tasks, r, r.c, data))
+        return
+    }
+    if !r.complete(0, 0) {
+        if change.fresh >= 0 { close(change.fresh) }
+        return
+    }
+    if change.lifetime == 0 {
+        if v.hints.remove(change.key) is .Some(old) { close(old.pin) }
+        return
+    }
+    let pin = if v.hints.lookup(change.key) is .Some(old) { old.pin } else { change.fresh }
+    v.hints.insert(change.key, WriteHint { pin, lifetime: change.lifetime })
+}
+
+test "file write hints cannot reach the host on any application backend" {
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(0, 72)
+    data.put_u32_le(4, 0xc000003e)
+    let r = Request { fd: -1, id: 0, tid: 0, nr: 72, a: 0, b: 0, c: 0 }
+    for backend in [TrapPlatform.Systrap, TrapPlatform.Ptrace, TrapPlatform.Notify] {
+        for config in [FilterConfig { backend, file_worker: true, guest_fuse: true },
+            FilterConfig { backend, docker: true }, FilterConfig { backend, system_guest: true }] {
+            let program = workload_filter(config)
+            for command in 1035..1039 {
+                r.b = 0x100000000 | command
+                data.put_u64_le(24, r.b)
+                assert !native_resume(r)
+                assert evaluate(program, data)? == (if config.system_guest { EPERM } else { NOTIFY })
+            }
+        }
+    }
+}
