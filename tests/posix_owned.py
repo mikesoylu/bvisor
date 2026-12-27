@@ -9,7 +9,7 @@ import sys
 
 lib = c.CDLL(None, use_errno=True)
 attr = c.c_long * 8
-tracked = "--untracked" not in sys.argv
+notices = "--no-notices" not in sys.argv
 name = f"/queue-data-{os.getpid()}".encode()
 
 
@@ -31,7 +31,7 @@ def receive(fd, expected, priority, size=64):
 
 
 def arm(fd):
-    if tracked:
+    if notices:
         assert lib.syscall(244, fd, struct.pack("=Qii48x", 0, 0, 1)) == 0, c.get_errno()
 
 
@@ -40,7 +40,7 @@ def check(fd, flags, count, total, size=64, depth=4):
     assert lib.mq_getattr(fd, state) == 0
     assert state[:4] == [flags, depth, size, count], list(state)
     expected = b"QSIZE:%-10d NOTIFY:%-5d SIGNO:0     NOTIFY_PID:%-6d\n" % (
-        total, int(tracked), os.getpid() if tracked else 0)
+        total, int(notices), os.getpid() if notices else 0)
     assert os.pread(fd, 80, 0) == expected
 
 

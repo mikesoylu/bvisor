@@ -7945,14 +7945,27 @@ os.write(1,b'restored gaps\n')
         self.call("delete", "-f", "source")
         path = first / "state.img"
         self.assertEqual(self.call("statefile", "--get=threads", path), "4\n")
+        self.assertEqual(self.call("statefile", "--get=id_gaps", path), "29\n")
         args = ["restore", "-b", self.bundle, "--image-path", first]
         self.assertEqual(self.call(*args, "dst", stdin="r"), "restored gaps\n")
+        # The destination's filter controls temporary thread exits.
+        # Exercise both routes from the same image even in the default suite.
+        other = "notify" if TRACED else "systrap"
+        cross = [arg for arg in self.cmd if not arg.startswith("--platform=")]
+        cross.extend([f"--platform={other}", *args])
+        attempt = subprocess.run(cross + ["cross"], input="r", timeout=10, capture_output=True, text=True)
+        self.assertEqual(attempt.returncode, 0, attempt)
+        self.assertEqual(attempt.stdout, "restored gaps\n")
         config = json.loads((self.bundle / "config.json").read_text())
         config["linux"]["seccomp"] = dict(defaultAction="SCMP_ACT_ALLOW", syscalls=[
             dict(names=["exit"], action="SCMP_ACT_ERRNO", errnoRet=13)])
         self.save(config)
         self.assertEqual(self.call(*args, "noexit", stdin="r", code=1), "")
         self.assertFalse((self.root / "noexit").exists())
+        attempt = subprocess.run(cross + ["denied"], input="r", timeout=10, capture_output=True, text=True)
+        self.assertEqual(attempt.returncode, 1, attempt)
+        self.assertEqual(attempt.stdout, "")
+        self.assertFalse((self.root / "denied").exists())
 
     def test_checkpoint_large_id_gaps(self):
         proc = self.checkpoint_guest(r"""
@@ -11847,7 +11860,7 @@ os.write(1,b'timed out\n')
                                    "back"), "timed out\n")
 
     def test_checkpoint_fork_mqueue(self):
-        self.checkpoint_guest(f"pending = {TRACED}\n" + r"""
+        self.checkpoint_guest(r"""
 import ctypes as c
 lib = c.CDLL(None, use_errno=True)
 ready, go = os.eventfd(0), os.eventfd(0)
@@ -11864,12 +11877,10 @@ if not pid:
     for _ in range(2):
         # Only this child owns the unlinked queue. Its slot number
         # refers to a different object in the original file table.
-        if pending:
-            assert lib.mq_send(alias, b'held', 4, 7) == 0
+        assert lib.mq_send(alias, b'held', 4, 7) == 0
         os.eventfd_write(ready, 1)
         assert os.eventfd_read(go) == 1
-        if pending:
-            assert lib.mq_receive(rd, buf, 256, None) == 4 and buf.raw[:4] == b'held'
+        assert lib.mq_receive(rd, buf, 256, None) == 4 and buf.raw[:4] == b'held'
         assert lib.mq_send(alias, b'child', 5, 0) == 0
         assert lib.mq_receive(rd, buf, 256, None) == 5 and buf.raw[:5] == b'child'
     os._exit(19)
@@ -11885,6 +11896,7 @@ os.write(1,b'child queue\n')
         self.call("delete", "-f", "source")
         self.checkpoint_again(first, second)
         self.assertEqual(self.call("statefile", "--get=posix_queues", second / "state.img"), "1\n")
+        self.assertEqual(self.call("statefile", "--get=posix_messages", second / "state.img"), "1\n")
         self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second,
                                    "back", stdin="r"), "child queue\n")
 
@@ -12065,9 +12077,15 @@ os.write(1, b'unchanged\n')
         self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
         self.assertEqual(proc.stdout.readline(), "unchanged\n")
 
-    @unittest.skipUnless(TRACED, "requires tracked private message queues")
+    @unittest.skipUnless(TRACED, "requires tracked queue registrations")
     def test_checkpoint_pending_mqueue(self):
-        self.checkpoint_guest(r"""
+        self.check_pending_mqueue(True)
+
+    def test_checkpoint_private_messages(self):
+        self.check_pending_mqueue(False)
+
+    def check_pending_mqueue(self, register):
+        self.checkpoint_guest(f"registered = {register}\n" + r"""
 import ctypes as c, errno, select, struct
 lib = c.CDLL(None, use_errno=True)
 name = b'/shared-name'
@@ -12084,7 +12102,8 @@ assert lib.mq_send(live, b'new', 3, 42) == 0
 for value, priority in [(b'low', 0), (b'high\x00\xff', 32767), (b'', 32767), (b'lower', 0)]:
     assert lib.mq_send(alias, value, len(value), priority) == 0
 none = struct.pack("=Qii48x", 0, 0, 1)
-assert lib.syscall(244, original, none) == 0
+if registered:
+    assert lib.syscall(244, original, none) == 0
 def receive(fd, expected, rank):
     data, priority = c.create_string_buffer(32), c.c_uint()
     assert lib.mq_receive(fd, data, 32, c.byref(priority)) == len(expected)
@@ -12092,7 +12111,8 @@ def receive(fd, expected, rank):
 for count in [4, 3]:
     barrier()
     assert lib.mq_getattr(alias, attr) == 0 and list(attr)[1:4] == [5, 32, count]
-    assert lib.syscall(244, alias, none) == -1 and c.get_errno() == errno.EBUSY
+    if registered:
+        assert lib.syscall(244, alias, none) == -1 and c.get_errno() == errno.EBUSY
     assert select.select([original, live], [], [], 0)[0] == [original, live]
     if count == 4:
         receive(alias, b'high\x00\xff', 32767)
@@ -12102,7 +12122,8 @@ receive(alias, b'lower', 0)
 receive(live, b'new', 42)
 assert select.select([original, live], [], [], 0)[0] == []
 assert lib.mq_send(alias, b'x', 1, 17) == 0
-assert lib.syscall(244, original, none) == 0
+if registered:
+    assert lib.syscall(244, original, none) == 0
 receive(original, b'x', 17)
 os.write(1, b"pending queues restored\n")
 """)
@@ -12115,12 +12136,20 @@ os.write(1, b"pending queues restored\n")
         self.assertEqual(self.call("statefile", "--get=posix_messages", second / "state.img"), "4\n")
         self.assertEqual(self.call("restore", "-b", self.bundle, "--image-path", second,
                                    "back", stdin="r"), "pending queues restored\n")
-        attempt = subprocess.run([BIN, "--root", self.root, "--platform=notify", "restore", "-b",
-                                  self.bundle, "--image-path", second, "untracked"], input="r",
+        # Message history crosses the backend boundary. An active
+        # registration still needs a tracer to observe close and exec.
+        target = "notify" if TRACED else "systrap"
+        attempt = subprocess.run([BIN, "--root", self.root, f"--platform={target}", "restore", "-b",
+                                  self.bundle, "--image-path", second, "cross"], input="r",
                                  capture_output=True, timeout=10, text=True)
-        self.assertEqual(attempt.returncode, 1, attempt)
-        self.assertEqual(attempt.stdout, "")
-        self.assertIn("POSIX messages need private tracked queues", attempt.stderr)
+        if register:
+            self.assertEqual(attempt.returncode, 1, attempt)
+            self.assertEqual(attempt.stdout, "")
+            self.assertIn("POSIX registrations need private tracked file tables", attempt.stderr)
+        else:
+            self.assertEqual(attempt.returncode, 0, attempt)
+            self.assertEqual(attempt.stdout, "pending queues restored\n")
+            return
         raw = path.read_bytes()
         self.assertEqual(raw[:4], b"R179")
         path.write_bytes(b"R178" + raw[4:])
@@ -12141,7 +12170,6 @@ os.write(1, b"pending queues restored\n")
             path.write_bytes(raw[:8] + len(header).to_bytes(8, "little") + header + raw[16+n:])
             self.call("statefile", path, code=1)
 
-    @unittest.skipUnless(TRACED, "requires tracked private message queues")
     def test_checkpoint_refilled_mqueue(self):
         proc = self.checkpoint_guest(r"""
 import ctypes as c
@@ -12227,13 +12255,9 @@ os.write(1, b'released\n')
 """, sysctls={"fs.mqueue.msgsize_max": "1024"})
         for state in ("closed", "unlinked", "zero_length"):
             path = self.dir / state
-            if TRACED:
-                self.call("checkpoint", "--leave-running", "--image-path", path, "source")
-                self.assertEqual(self.call("statefile", "--get=posix_messages", path / "state.img"),
-                                 "1\n" if state == "zero_length" else "2\n")
-            else:
-                self.call("checkpoint", "--image-path", path, "source", code=1)
-                self.assertFalse((path / "state.img").exists())
+            self.call("checkpoint", "--leave-running", "--image-path", path, "source")
+            self.assertEqual(self.call("statefile", "--get=posix_messages", path / "state.img"),
+                             "1\n" if state == "zero_length" else "2\n")
             proc.stdin.write("r")
             proc.stdin.flush()
             self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
@@ -27999,12 +28023,12 @@ print(os.uname().nodename)
         self.call("--final-metrics-log", path, "run", "-b", self.bundle, "test")
         count = next(int(line.split()[-1]) for line in path.read_text().splitlines()
                      if line.startswith("bvisor_mqueue_wait_decisions_total"))
-        self.assertEqual(count, 49 if TRACED else 0)
+        self.assertEqual(count, 49)
 
     def test_posix_queue_ownership(self):
         path = self.dir / "payloads.log"
         program = Path(__file__).with_name("posix_owned.py").read_text()
-        config = self.configure("python3", "-ISB", "-c", program, *([] if TRACED else ["--untracked"]))
+        config = self.configure("python3", "-ISB", "-c", program, *([] if TRACED else ["--no-notices"]))
         self.save(config)
         self.assertEqual(self.call("--final-metrics-log", path, "run", "-b", self.bundle, "test"),
                          "POSIX data passed\n")
@@ -28012,7 +28036,7 @@ print(os.uname().nodename)
                      if line.startswith("bvisor_mqueue_owned_messages_total"))
         # Five local messages, none after descriptor export, and sixteen
         # from the two generations retained after reaching the data cap.
-        self.assertEqual(count, 21 if TRACED else 0)
+        self.assertEqual(count, 21)
         pinned = next(int(line.split()[-1]) for line in path.read_text().splitlines()
                       if line.startswith("bvisor_mqueue_pinned_attributes_total"))
         # Twelve lookups before the one-shot registration fires, one
@@ -28041,7 +28065,7 @@ print(os.uname().nodename)
                     private = waits["bvisor_mqueue_private_waiters"]
                     native = waits["bvisor_mqueue_native_waiters"]
                     if private + native == 6:
-                        self.assertEqual(private, 5 - step if TRACED else 0)
+                        self.assertEqual(private, 5 - step)
                         break
                 self.assertLess(time.monotonic(), end, calls)
                 time.sleep(.005)

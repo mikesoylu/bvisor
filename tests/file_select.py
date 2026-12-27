@@ -139,6 +139,28 @@ check([q, twin], [twin], [], ([], [twin], []))
 os.close(q)
 os.close(twin)
 
+# Reusing an alias cannot reuse its readiness. An O_PATH handle to the
+# same inode has the Linux exceptional result and POLLNVAL in ppoll.
+for memory in (file, os.memfd_create("select-noexec", 8)):
+    path = os.open(f"/proc/self/fd/{memory}", os.O_PATH)
+    assert os.fstat(path).st_ino == os.fstat(memory).st_ino
+    slot = os.dup(memory)
+    for _ in range(3):
+        check([slot], [slot], [slot], ([slot], [slot], []))
+        os.dup2(reader, slot)
+        check([slot], [], [], ([], [], []))
+        os.dup2(path, slot)
+        check([slot], [slot], [slot], ([slot], [slot], [slot]))
+        row = word(slot | (5 << 32))
+        assert lib.syscall(271, c.byref(row), 1, timeout(), 0, 8) == 1 and row.value >> 48 == 32
+        os.dup2(memory, slot)
+        assert lib.syscall(271, c.byref(row), 1, timeout(), 0, 8) == 1 and row.value >> 48 == 5
+        assert os.pwrite(slot, b"x", 0) == 1 and os.pread(memory, 1, 0) == b"x"
+    os.close(slot)
+    os.close(path)
+    if memory != file:
+        os.close(memory)
+
 # Slot 520 stays valid when the soft limit falls below it. Replace
 # the slot while keeping its number, and observe the new description.
 high = fcntl.fcntl(file, fcntl.F_DUPFD_CLOEXEC, 520)

@@ -38,6 +38,11 @@ struct StdioReplacement { tid: i32 = 0, source: u32 = 0, target: u32 = 0 }
 @derive(Copy)
 struct PipeIdentity { mount: u64, inode: u64, private_pair: bool = false }
 
+// A verified memfd has a constant poll mask. Transfer eligibility
+// additionally requires the private filesystem checks in file_position.
+@derive(Copy)
+enum MemoryPin { Ready, Private }
+
 struct FileTables {
     pipe_marks: Map<i32, PipeIdentity> = Map.new<i32, PipeIdentity>()
     pipe_flags: u64 = 0
@@ -68,9 +73,9 @@ struct FileTables {
     owners: Map<i32, u64> = Map.new<i32, u64>()
     tables: Map<u64, FileTable> = Map.new<u64, FileTable>()
     refs: Map<i32, u64> = Map.new<i32, u64>()
-    // Immutable regular-file type and private superblock only, indexed
-    // by the supervisor pin. No slot numbers or mutable status flags.
-    shmem: Set<i32> = Set.new<i32>()
+    // Immutable regular-file classification, indexed by the supervisor
+    // pin. No slot numbers or mutable status flags.
+    shmem: Map<i32, MemoryPin> = Map.new<i32, MemoryPin>()
 }
 
 // Bound both supervisor files and the cost of copying tables on fork.
@@ -171,6 +176,26 @@ priv fn FileTables.pin(t: FileTables, tid: i32, slot: u32) -> i32 {
 struct FileBorrow { fd: i32, temporary: bool = false }
 
 fn FileBorrow.release(b: FileBorrow) needs { Linux } { if b.temporary { close(b.fd) } }
+
+fn FileTables.transfer_memory(t: FileTables, pin: i32) -> bool {
+    let .Some(kind) = t.shmem.lookup(pin) else { return false }
+    kind is .Private
+}
+
+// A seccomp notification may outlive any guest slot change. Confirm
+// the current open description even on a hit and on every resample.
+fn Request.same_slot(r: Request, pin: i32, slot: u32) -> bool needs { Linux } {
+    if !r.valid() { return false }
+    let cmp = Linux.compare_files(312, Linux.pid().to_i64(), r.tid.to_i64(), 0,
+        pin.to_i64(), slot.to_i64()) ?? -1
+    cmp == 0 && r.valid()
+}
+
+fn FileTables.ready_memory(t: FileTables, r: Request, number: u32) -> bool needs { Linux } {
+    if t.shmem.is_empty() { return false }
+    let pin = t.pin(r.tid.to_i32(), number)
+    pin >= 0 && t.shmem.contains(pin) && r.same_slot(pin, number)
+}
 
 fn FileTables.verified_slot(mut t: FileTables, r: Request) -> i32 needs { Linux } fails { std.os.Errno } {
     let slot = (r.a & 0xffffffff).to_u32()
@@ -515,6 +540,7 @@ fn FileTables.created_memory(mut t: FileTables, tid: i32, result: u64, flags: u3
     if st[2] != 0 || (st[3] & 0xf000) != 0x8000 || (fs_type(fd) ?? 0) != 0x01021994 ||
         (Linux.fcntl(fd, 1034, 0) ?? -1) < 0 || !same_stopped_file(tid, result.to_u32(), fd) { return false }
     t.record(tid, result.to_u32(), fd, .Some(flags & 1))
+    t.shmem.insert(fd, .Ready)
     kept = true
     true
 }
@@ -848,7 +874,10 @@ test "sparse aliases share descriptions and invalidate independent range flags" 
             assert item.cloexec.is_none() == virtual_slot(slot)
         }
         assert t.refs.len() == 1 && t.used == 5
-        let _ = t.shmem.insert(pin)
+        t.shmem.insert(pin, .Ready)
+        assert t.shmem.contains(pin) && !t.transfer_memory(pin)
+        t.shmem.insert(pin, .Private)
+        assert t.transfer_memory(pin)
         t.born(12, 13, .CopySlots)
         t.born(12, 14, .OtherProcess)
         t.remove_slots(14, FUSE_FIRST, FUSE_END)

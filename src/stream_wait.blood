@@ -299,13 +299,10 @@ priv fn ip_interest(d: UdpDomain, cookie: u64, fd: i32, events: u32, mut live: S
 // substitutes an inode, a descriptor number or a previous pass's pin.
 priv fn constant_alias(r: Request, pin: i32, item: StreamInterest) -> bool needs { Linux } {
     if item.cookie != 0 || item.registration >= 0 || (item.wake != 0 && item.wake != WAIT_STATIC) { return false }
-    if !r.valid() { return false }
-    let match_fd = Linux.compare_files(312, Linux.pid().to_i64(), r.tid.to_i64(), 0,
-        pin.to_i64(), item.number.to_i64()) ?? -1
-    match_fd == 0 && r.valid()
+    r.same_slot(pin, item.number)
 }
 
-priv fn StreamWait.sample(mut w: StreamWait, d: UdpDomain, files: SyncDomain, queues: PosixQueues, access: InlineAccess)
+priv fn StreamWait.sample(mut w: StreamWait, d: UdpDomain, files: SyncDomain, queues: PosixQueues, tables: FileTables, access: InlineAccess)
     -> (bool, u64) needs { Linux } fails { Error, std.os.Errno } {
     if w.edge >= 0 {
         for _ in 0..w.interests.len() { if read_edge(w.edge)? == 0 { break } }
@@ -333,6 +330,14 @@ priv fn StreamWait.sample(mut w: StreamWait, d: UdpDomain, files: SyncDomain, qu
             close(constant)
             constant = -1
             compare = false
+        }
+        if item.cookie == 0 && item.registration < 0 && (item.wake == 0 || item.wake == WAIT_STATIC) &&
+            w.registrations.is_empty() && tables.ready_memory(w.request, item.number) {
+            let mask = item.events & 0x145
+            w.interests[j].wake = WAIT_STATIC
+            w.interests[j].mask = mask
+            if mask != 0 { count = count + 1 }
+            continue
         }
         let (fd, cookie, wake) = w.pin(item, task, d, files, queues)?
         if compare && wake == WAIT_STATIC { constant = fd }
@@ -478,7 +483,7 @@ priv fn StreamWait.interval(w: StreamWait) -> u64 {
 // wake and perform another complete sample after arming. A timeout or a
 // signal never restarts the wait using the user's mutable timeout buffer.
 fn threshold_wait(mut d: UdpDomain, r: Request, closer: i32, solo: bool,
-    files: SyncDomain, queues: PosixQueues, access: InlineAccess) -> bool needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
+    files: SyncDomain, queues: PosixQueues, tables: FileTables, access: InlineAccess) -> bool needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
     if !d.tcp.guarded_readiness() && !d.observe_errors(r, solo) { return false }
     let end = stream_deadline(r)?
     if end == 0 { return false }
@@ -491,7 +496,7 @@ fn threshold_wait(mut d: UdpDomain, r: Request, closer: i32, solo: bool,
     }
     if !supported { return false }
     end = w.deadline
-    let (active, count) = w.sample(d, files, queues, access)?
+    let (active, count) = w.sample(d, files, queues, tables, access)?
     if !active { return false }
     let now = std.sys.Clock.now()
     if count != 0 || now >= end { w.deliver(count, now, access); return true }
@@ -502,7 +507,7 @@ fn threshold_wait(mut d: UdpDomain, r: Request, closer: i32, solo: bool,
     errdefer close(edge)
     w.edge = edge
     w.arm(d, files, queues, access)?
-    let (_, ready) = w.sample(d, files, queues, access)?
+    let (_, ready) = w.sample(d, files, queues, tables, access)?
     let after = std.sys.Clock.now()
     if ready != 0 || after >= end { close(edge); w.deliver(ready, after, access); return true }
     w.check = after + w.interval()
@@ -520,7 +525,7 @@ fn file_select(k: Kernel, tasks: Vec<Task>, r: Request) -> bool needs { Linux, s
     let w = StreamWait { request: r, closer: k.completions, deadline: STREAM_UNTIMED }
     if !w.select_set()? { return false }
     let access = output_access(tasks, r)
-    let (_, count) = w.sample(k.routes.udp, k.filesystems, k.posix, access)?
+    let (_, count) = w.sample(k.routes.udp, k.filesystems, k.posix, k.vfs.tables, access)?
     let now = std.sys.Clock.now()
     if count == 0 && now < w.deadline { return false }
     w.deliver(count, now, access)
@@ -528,8 +533,8 @@ fn file_select(k: Kernel, tasks: Vec<Task>, r: Request) -> bool needs { Linux, s
 }
 
 fn stream_probe(mut d: UdpDomain, r: Request, closer: i32, solo: bool,
-    files: SyncDomain, queues: PosixQueues, access: InlineAccess) needs { Linux, std.sys.Clock } {
-    if !(threshold_wait(mut d, r, closer, solo, files, queues, access) ?? false) { r.direct() }
+    files: SyncDomain, queues: PosixQueues, tables: FileTables, access: InlineAccess) needs { Linux, std.sys.Clock } {
+    if !(threshold_wait(mut d, r, closer, solo, files, queues, tables, access) ?? false) { r.direct() }
 }
 
 fn LoopStreams.watch_readers(t: LoopStreams, mut fds: Vec<u64>, timeout: i32) -> i32 needs { std.sys.Clock } {
@@ -544,7 +549,7 @@ fn LoopStreams.watch_readers(t: LoopStreams, mut fds: Vec<u64>, timeout: i32) ->
 }
 
 fn UdpDomain.service_readers(mut d: UdpDomain, fds: Vec<u64>, start: u64,
-    files: SyncDomain, queues: PosixQueues, tasks: Vec<Task>) needs { Linux, std.sys.Clock } {
+    files: SyncDomain, queues: PosixQueues, tables: FileTables, tasks: Vec<Task>) needs { Linux, std.sys.Clock } {
     if d.tcp.readers.is_empty() { return }
     let now = std.sys.Clock.now()
     let j = d.tcp.readers.len()
@@ -557,7 +562,7 @@ fn UdpDomain.service_readers(mut d: UdpDomain, fds: Vec<u64>, start: u64,
             // interest set never borrows the pidfd or a memory handle.
             let access = output_access(tasks, w.request)
             try {
-                let (_, count) = w.sample(d, files, queues, access)?
+                let (_, count) = w.sample(d, files, queues, tables, access)?
                 if count == 0 && now < w.deadline {
                     w.check = now + w.interval()
                     d.tcp.readers.push(move w)
