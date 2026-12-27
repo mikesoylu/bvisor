@@ -71,6 +71,23 @@ def observe_guest(samples, include_differences=False):
                 elapsed.append((time.perf_counter_ns() - start) / (loops * 1000))
         timings[f"{name} {size:5d} B"] = elapsed
 
+    def bench_readv(sender, receiver, size, count):
+        if not samples:
+            return
+        payload = bytes(range(256)) * (size // 256)
+        output = bytearray(size)
+        parts = [memoryview(output)[i:i + size // count] for i in range(0, size, size // count)]
+        elapsed = []
+        for step in range(samples + 1):
+            start = time.perf_counter_ns()
+            for _ in range(128):
+                sender.sendall(payload)
+                if os.readv(receiver.fileno(), parts) != size or output != payload:
+                    raise ValueError("short TCP readv or payload mismatch")
+            if step:
+                elapsed.append((time.perf_counter_ns() - start) / 128000)
+        timings[f"readv {size // 1024}K/{count}"] = elapsed
+
     def bench_queries(sender, receiver):
         if not samples:
             return
@@ -560,12 +577,28 @@ def observe_guest(samples, include_differences=False):
                 body = b"".join(vector)
                 seen[name + " vector order"] = peer.recv(len(body), socket.MSG_WAITALL) == body
                 wide_messages(name, client, peer, socket.MSG_WAITALL)
+                if include_differences:
+                    with peer.dup() as alias:
+                        alias.setsockopt(socket.SOL_SOCKET, socket.SO_RCVLOWAT, 4)
+                        client.sendall(b"abcdefgh")
+                        out = bytearray(b"!" * 16)
+                        buffers = [memoryview(out)[2:6], bytearray(), memoryview(out)[4:]]
+                        seen[name + " overlapping readv"] = [os.readv(peer.fileno(), buffers), out.hex()]
+                        client.sendall(b"xy")
+                        seen[name + " short read request"] = os.read(alias.fileno(), 2).hex()
+                        client.sendall(b"A")
+                        seen[name + " nonblocking WAITALL"] = peer.recv(8, socket.MSG_WAITALL | socket.MSG_DONTWAIT).hex()
+                        client.sendall(b"prefix")
+                        seen[name + " ready WAITALL"] = peer.recv(6, socket.MSG_WAITALL).hex()
+                        alias.setsockopt(socket.SOL_SOCKET, socket.SO_RCVLOWAT, 1)
                 seen[name + " sendmsg"] = client.sendmsg([b"one", b"two"])
                 seen[name + " peek"] = peer.recv(3, socket.MSG_PEEK | socket.MSG_WAITALL).decode()
                 seen[name + " waitall"] = peer.recv(6, socket.MSG_WAITALL).decode()
                 if family == socket.AF_INET:
                     for size in (128, 4096, 32768):
                         bench("TCP", client, peer, size, True)
+                    bench_readv(client, peer, 4096, 64)
+                    bench_readv(client, peer, 32768, 16)
                     bench_epoll(client, peer)
                     bench_queries(client, peer)
                     bench_select(peer)

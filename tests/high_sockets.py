@@ -29,9 +29,10 @@ def check_stream(local, peer):
         assert n == len(data) and (first + rest)[:n] == data and not control and not bits
         peer.sendall(data)
         assert local.recvfrom(256)[0] == data
-        for flags in (0, socket.MSG_DONTWAIT):
+        for flags in (0, socket.MSG_DONTWAIT, socket.MSG_WAITALL, socket.MSG_WAITALL | socket.MSG_DONTWAIT):
             peer.sendall(data)
-            assert local.recv(256, flags) == data
+            length = len(data) if flags == socket.MSG_WAITALL else 256
+            assert local.recv(length, flags) == data
         peer.sendall(data)
         a, b = bytearray(3), bytearray(256)
         assert os.readv(fd, [a, b]) == len(data)

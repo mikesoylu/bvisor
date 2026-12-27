@@ -21,7 +21,7 @@ fn read_ip_vector(fd: i32, r: Request, t: AioTransfer, blocking: bool, tasks: Ve
     let pins = SubmissionPins { access: output_access(tasks, r) }
     defer release_pins(pins)
     if !sequential_outputs(r, t, mut pins, mut window, tasks[0].notify == r.file_listener()) { return .None }
-    if pins.access.use_vm && t.buffers.len() == 1 {
+    if pins.access.use_vm {
         return leader_ip_read(mut pins, fd, r, t, blocking)?
     }
     let data = std.bytes.Bytes.zeroed(t.size)
@@ -37,17 +37,18 @@ fn read_ip_vector(fd: i32, r: Request, t: AioTransfer, blocking: bool, tasks: Ve
     .Some(amount)
 }
 
-// recv(fd, p, n, 0) uses the same byte path as read. Keep the
-// original operation and flags for policy, diagnostics and fallback.
+// A bounded, unaddressed recv can use the byte path. A blocking
+// MSG_WAITALL must first prove that the whole request can complete.
+// Keep the original operation and flags for policy and fallback.
 fn scalar_stream_receive(r: Request) -> bool {
-    r.nr == 45 && r.e == 0 && r.c > 0 && r.c <= AIO_TRANSFER && (r.d & 0xffffbfbf) == 0
+    r.nr == 45 && r.e == 0 && r.c > 0 && r.c <= AIO_TRANSFER && (r.d & 0xffffbebf) == 0
 }
 
 test "private scalar receives preserve named and message-specific semantics" {
     let r = Request { fd: -3, id: 1, tid: 1, nr: 45, a: 512, b: 0x1000, c: AIO_TRANSFER }
-    for flags in [0u64, 1, 2, 32, 64, 128, 256, 0x2000, 0x4000, 0x4040, 0x100000040] {
+    for flags in [0u64, 1, 2, 32, 64, 128, 256, 258, 320, 0x2000, 0x4000, 0x4040, 0x100000040] {
         r.d = flags
-        assert scalar_stream_receive(r) == (flags == 0 || flags == 64 || flags == 0x4000 ||
+        assert scalar_stream_receive(r) == (flags == 0 || flags == 64 || flags == 256 || flags == 320 || flags == 0x4000 ||
             flags == 0x4040 || flags == 0x100000040)
     }
     r.d = 0
@@ -63,11 +64,38 @@ test "private scalar receives preserve named and message-specific semantics" {
     assert !scalar_stream_receive(r)
 }
 
-// Private TCP uses a Unix byte queue. Its POLLIN can precede the
-// requested TCP low water mark. A blocking read in that case keeps
-// Linux's deadline, signal and prefix semantics in the calling task.
+// A private TCP carrier cannot leave the guest through descriptor
+// passing. Only trust its byte count while the original init, with
+// no clone or other task, is stopped and no receive is outstanding.
+fn sole_stream_reader(tracer: CloneTracer, k: Kernel, tasks: Vec<Task>, r: Request) -> bool {
+    tracer.only_init && tasks.len() == 1 && tasks[0].pid == r.tid.to_i32() &&
+        k.routes.waiting.is_empty() && k.routes.udp.isolated()
+}
+
+priv fn stream_read_minimum(r: Request, size: u64, lowat: u64) -> u64 {
+    if r.nr == 45 && (r.d & 256) != 0 { return size }
+    std.num.min(size, std.num.max(1u64, lowat))
+}
+
+test "a private stream read uses the copied length and only recv has WAITALL flags" {
+    let r = Request { fd: -4, id: 1, tid: 1, nr: 45, a: 5, b: 2048, c: 64, d: 256 }
+    assert stream_read_minimum(r, 64, 3) == 64
+    assert stream_read_minimum(r, 64, 127) == 64
+    for nr in [0u32, 19, 45] {
+        r.nr = nr
+        if nr == 45 { r.d = 0x4000 }
+        assert stream_read_minimum(r, 17, 64) == 17
+        assert stream_read_minimum(r, 17, 3) == 3
+        assert stream_read_minimum(r, 17, 0) == 1
+    }
+}
+
+// POLLIN on the carrier can precede the TCP low water mark. Never
+// turn a short prefix into an early success. A reader that may have
+// competition, a short queue or a terminal event keeps the original
+// blocking call, timeout and signal handling in the issuing task.
 fn LoopStreams.read_vector(mut t: LoopStreams, fd: i32, r: Request, request: FileOperation,
-    tasks: Vec<Task>, mut window: InitMemory) -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    tasks: Vec<Task>, mut window: InitMemory, sole: bool) -> Option<u64> needs { Linux } fails { std.os.Errno } {
     if !request.current || request.count == 0 { return .None }
     let scalar = r.nr == 0 || scalar_stream_receive(r)
     if scalar {
@@ -76,9 +104,14 @@ fn LoopStreams.read_vector(mut t: LoopStreams, fd: i32, r: Request, request: Fil
     let flags = Linux.fcntl(fd, 3, 0)?
     if (flags & O_PATH) != 0 { return .None }
     let blocking = (flags & 0x800) == 0 && (r.nr != 45 || (r.d & 64) == 0)
-    if blocking && ((t.thresholds && socket_scalar(fd, 18)? > 1) || !ip_vector_ready(fd, r.nr)?) { return .None }
+    if blocking && !ip_vector_ready(fd, r.nr)? { return .None }
     let input = synchronous_transfer(r, request, false) ?? { return .None }
     if input.size == 0 { return .None }
+    if blocking && (t.thresholds || (r.nr == 45 && (r.d & 256) != 0)) {
+        let lowat = if t.thresholds { socket_scalar(fd, 18)?.to_u64() } else { 1u64 }
+        let need = stream_read_minimum(r, input.size, lowat)
+        if need > 1 && (!sole || (tcp_inq(fd) ?? 0) < need) { return .None }
+    }
     let amount = read_ip_vector(fd, r, input, blocking, tasks, mut window)? ?? { return .None }
     if scalar { t.scalar_reads = t.scalar_reads + 1 }
     else { t.vector_reads = t.vector_reads + 1 }
@@ -115,7 +148,7 @@ priv fn write_ip_vector(fd: i32, r: Request, request: FileOperation)
 // A low-numbered alias can be replaced by an unrelated socket.
 // Resolve it with the original file-table pin, not the remembered fd.
 fn local_vector(mut d: UdpDomain, fd: i32, r: Request, request: FileOperation, tasks: Vec<Task>,
-    mut window: InitMemory) -> Option<u64> needs { Linux } fails { std.os.Errno } {
+    mut window: InitMemory, sole: bool) -> Option<u64> needs { Linux } fails { std.os.Errno } {
     if !r.at_transfer_stop() || !d.isolated() || !request.current { return .None }
     let cookie = route_cookie(fd) ?? { return .None }
     let i = d.tcp.by_cookie.lookup(cookie) ?? { return .None }
@@ -127,7 +160,7 @@ fn local_vector(mut d: UdpDomain, fd: i32, r: Request, request: FileOperation, t
         else { d.tcp.scalar_writes = d.tcp.scalar_writes + 1 }
         return .Some(n)
     }
-    d.tcp.read_vector(fd, r, request, tasks, mut window)?
+    d.tcp.read_vector(fd, r, request, tasks, mut window, sole)?
 }
 
 // After the VMA check, one contiguous destination in a pinned
@@ -145,13 +178,14 @@ priv fn ip_read_targets(start: u64, size: u64) -> ReadDestinations fails { std.o
     out
 }
 
-// MSG_DONTWAIT and a private iovec only. No control data or peer
-// address can be copied out. Keep the payload until copyout finishes,
-// even if a host restriction requires the checked procfs path.
+// Read once into one private iovec, independent of the number of
+// output vectors. Scatter only the initialized prefix. A vector split
+// across pages can exceed the kernel's iovec count even though the
+// original request fits. Keep the payload until checked copyout ends.
 priv fn leader_ip_read(mut pins: SubmissionPins, fd: i32, r: Request, t: AioTransfer, blocking: bool)
     -> Option<u64> needs { Linux } fails { std.os.Errno } {
-    if t.size == 0 || t.size > AIO_TRANSFER || t.buffers.len() != 1 ||
-        t.buffers[0].size != t.size || !pins.access.use_vm { return .None }
+    if t.size == 0 || t.size > AIO_TRANSFER || t.buffers.is_empty() ||
+        t.buffers.len() > FILE_IOV_MAX || !pins.access.use_vm { return .None }
     let scratch = checked_alloc(t.size + 16)?
     defer Linux.free(scratch)
     let _ = Linux.put_words(scratch, [scratch + 16, t.size], 16)
@@ -164,13 +198,15 @@ priv fn leader_ip_read(mut pins: SubmissionPins, fd: i32, r: Request, t: AioTran
     }
     if n == 0 { return .Some(0) }
     if n > t.size { fail std.os.Errno { code: 5 } }
-    let dest = ip_read_targets(t.buffers[0].address, n)?
-    if !r.valid() { fail std.os.Errno { code: 2 } }
-    let moved = Linux.write_init(r.tid.to_i32(), [scratch + 16, n], 1, dest.remote, dest.remote.len() / 2, 0) ?? 0
-    if moved > 0 {
-        if moved.to_u64() > n { fail std.os.Errno { code: 5 } }
-        return .Some(moved.to_u64())
+    let target: Option<ReadDestinations> = if t.buffers.len() == 1 {
+        .Some(ip_read_targets(t.buffers[0].address, n)?)
+    } else { read_destinations(position_outputs(t.buffers), n) }
+    if target is .Some(dest) {
+        let moved = scatter_result(r, scratch + 16, dest)
+        if moved > n { fail std.os.Errno { code: 5 } }
+        if moved > 0 { return .Some(moved) }
     }
+    if !r.valid() { fail std.os.Errno { code: 2 } }
     let copy = std.bytes.Bytes.zeroed(n)
     let _ = Linux.get(mut copy.slice_mut(0, n), scratch + 16, n)
     .Some(copy_read(mut pins, r, copy, position_outputs(t.buffers))?)

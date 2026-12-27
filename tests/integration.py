@@ -27499,8 +27499,10 @@ print(os.getpid())
                 scalars = next(int(line.split()[-1]) for line in final.read_text().splitlines()
                                if line.startswith("bvisor_tcp_scalar_reads_total"))
                 if TRACED and "--fuse=compat" not in flags and resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1024:
-                    self.assertGreaterEqual(count, 24)
-                    self.assertGreaterEqual(scalars, 24)
+                    # Four directions, each with six ordinary reads
+                    # and sixteen ready reads under SO_RCVLOWAT.
+                    self.assertGreaterEqual(count, 88)
+                    self.assertGreaterEqual(scalars, 88)
                 else:
                     self.assertEqual((count, scalars), (0, 0))
 
@@ -27526,8 +27528,9 @@ print(os.getpid())
                 for kind in ("scalar", "vector"):
                     for operation in ("reads", "writes"):
                         key = f"bvisor_tcp_{kind}_{operation}_total"
-                        # Two high aliases also issue two scalar receives per iteration.
-                        minimum = 96 if kind == "scalar" and operation == "reads" else 32
+                        # Two aliases each issue four scalar receives per
+                        # iteration, including the two WAITALL forms.
+                        minimum = 160 if kind == "scalar" and operation == "reads" else 32
                         self.assertGreaterEqual(totals[key], minimum, key)
 
     def test_stream_writes(self):
@@ -28060,8 +28063,12 @@ print(os.uname().nodename)
                     self.save(config)
                     self.call(*flags, "--final-metrics-log", path, "run", "-b", self.bundle,
                               f"status-{mode}-{repeats}")
-                    totals.append(self.file_metrics(path)["positioned_total"])
-                self.assertGreaterEqual(totals[1] - totals[0], 24 * 4 - 2, totals)
+                    totals.append(self.file_metrics(path))
+                delta = {key: value - totals[0][key] for key, value in totals[1].items()}
+                self.assertGreaterEqual(delta["positioned_total"], 24 * 4 - 2, delta)
+                self.assertGreaterEqual(delta["stream_controls_total"], 24 * (6 if TRACED else 4) - 2, delta)
+                if self.transfer_stops(flags):
+                    self.assertGreaterEqual(delta["seeks_total"], 24 * 5 - 2, delta)
 
     def test_posix_queue_ownership(self):
         path = self.dir / "payloads.log"

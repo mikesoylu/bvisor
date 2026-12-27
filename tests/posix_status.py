@@ -1,9 +1,12 @@
 """Read an unregistered queue through live aliases on Linux and bVisor."""
 import ctypes as c
 import errno
+import fcntl
 import os
 import socket
+import struct
 import sys
+import termios
 
 
 lib = c.CDLL(None, use_errno=True)
@@ -18,6 +21,26 @@ def create():
 
 def record(size):
     return b"QSIZE:%-10d NOTIFY:0     SIGNO:0     NOTIFY_PID:0     \n" % size
+
+
+def remaining(fd):
+    return struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, bytes(4)))[0]
+
+
+def controls():
+    # The message payload is five bytes. The seekable status inode
+    # still has an 80-byte extent and each open has its own cursor.
+    assert os.lseek(alias, 0, os.SEEK_END) == 80 and remaining(fd) == 0
+    assert os.lseek(fd, 20, os.SEEK_CUR) == 100 and remaining(alias) == -20
+    assert os.lseek(alias, 0, os.SEEK_DATA) == 0
+    assert os.lseek(fd, 7, os.SEEK_HOLE) == 80
+    assert os.lseek(alias, 7, os.SEEK_SET) == 7
+    assert remaining(fd) == 73 and remaining(other) == 80
+    fcntl.ioctl(fd, termios.FIONBIO, struct.pack("i", 1))
+    assert not os.get_blocking(alias) and os.get_blocking(other)
+    attr = (c.c_long * 8)()
+    assert lib.mq_getattr(alias, attr) == 0 and attr[:4] == [os.O_NONBLOCK, 4, 32, 2]
+    assert fcntl.fcntl(alias, fcntl.F_SETFL, 0) == 0 and os.get_blocking(fd)
 
 
 def check(fd, expected):
@@ -54,6 +77,7 @@ after = os.fstat(fd)
 assert after.st_atime_ns > before.st_atime_ns and after.st_atime_ns == after.st_ctime_ns, (before, after)
 assert os.read(fd, 7) == record(5)[:7]
 for _ in range(int(sys.argv[1])):
+    controls()
     check(alias, record(5))
 a = bytearray(16)
 b = bytearray(512)

@@ -62,6 +62,31 @@ def exercise(writer, reader):
         finally:
             assert lib.munmap(ct.c_void_p(area), 73728) == 0
 
+        # An overlapping second vector replaces only the shared suffix.
+        # The result is shorter than the total capacity.
+        writer.sendall(b'abcdefgh')
+        out = bytearray(b'!' * 16)
+        views = [memoryview(out)[2:6], bytearray(), memoryview(out)[4:]]
+        assert os.readv(alias.fileno(), views) == 8
+        assert out == b'!!abefgh!!!!!!!!'
+
+        # A page split can take a valid 1024-entry array over the host
+        # scatter limit. It still consumes the payload exactly once.
+        area = lib.mmap(None, 8192, 3, 0x22, -1, 0)
+        assert area != ct.c_void_p(-1).value
+        try:
+            vectors = (ct.c_ulong * 2048)()
+            vectors[0:2] = area + 4095, 2
+            for i in range(1, 1024):
+                vectors[2*i:2*i+2] = area + (1023 - i), 1
+            payload = bytes(i % 251 for i in range(1025))
+            writer.sendall(payload)
+            assert lib.readv(alias.fileno(), vectors, 1024) == 1025
+            assert ct.string_at(area + 4095, 2) == payload[:2]
+            assert ct.string_at(area, 1023)[::-1] == payload[2:]
+        finally:
+            assert lib.munmap(ct.c_void_p(area), 8192) == 0
+
         # An empty blocking receive and a short prefix still observe
         # SO_RCVTIMEO on the shared open description.
         alias.setsockopt(1, socket.SO_RCVTIMEO, struct.pack('ll', 0, 70000))
@@ -72,6 +97,20 @@ def exercise(writer, reader):
         except BlockingIOError:
             assert .035 < time.monotonic() - start < 2
         alias.setsockopt(1, socket.SO_RCVLOWAT, 4)
+        # Both the configured minimum and the shorter user request
+        # can be the effective target. Exercise low and high aliases.
+        for fd in (reader.fileno(), alias.fileno()):
+            for width in (2, 4):
+                for i in range(4):
+                    payload = bytes([i + 1]) * width
+                    writer.sendall(payload)
+                    assert os.read(fd, 2 if width == 2 else 32) == payload
+                    writer.sendall(payload)
+                    out = bytearray(b'?' * 32)
+                    end = 2 if width == 2 else 32
+                    views = [memoryview(out)[:1], bytearray(), memoryview(out)[1:end]]
+                    assert os.readv(fd, views) == width
+                    assert out[:width] == payload and out[width:] == b'?' * (32 - width)
         writer.sendall(b'xy')
         start = time.monotonic()
         out = bytearray(b'----')
@@ -80,6 +119,14 @@ def exercise(writer, reader):
         writer.sendall(b'ab')
         start = time.monotonic()
         assert os.read(alias.fileno(), 4) == b'ab' and .035 < time.monotonic() - start < 2
+        # A ready low-water prefix need not satisfy WAITALL. A timeout
+        # returns the original prefix, and DONTWAIT never waits for more.
+        writer.sendall(b'four')
+        start = time.monotonic()
+        assert reader.recv(8, socket.MSG_WAITALL) == b'four'
+        assert .035 < time.monotonic() - start < 2
+        writer.sendall(b'x')
+        assert reader.recv(8, socket.MSG_WAITALL | socket.MSG_DONTWAIT) == b'x'
         alias.setsockopt(1, socket.SO_RCVLOWAT, 1)
         alias.setsockopt(1, socket.SO_RCVTIMEO, bytes(16))
 
