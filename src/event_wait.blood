@@ -1,11 +1,16 @@
 namespace bvisor
 
-// Anonymous counters and timers do not have a distinguishing stat inode.
-// Their type identifies an eligible wake source, never the owner of a
-// particular queued wait. Only KCMP_EPOLL_TFD can confirm that identity.
+// Wake types above the pipe inode range classify sources, never
+// identities. Check the private epoll registration on each fresh pin
+// for every auxiliary source that can be watched by the supervisor.
 const WAIT_COUNTER: u64 = 0x8000000000000000
 const WAIT_TIMER: u64 = 0x8000000000000001
 const WAIT_LOCAL: u64 = 0x8000000000000002
+const WAIT_STATIC: u64 = 0x8000000000000003
+const WAIT_INOTIFY: u64 = 0x8000000000000004
+const WAIT_QUEUE: u64 = 0x8000000000000005
+const WAIT_SIGNAL: u64 = 0x8000000000000006
+const WAIT_RANDOM: u64 = 0x8000000000000007
 
 // Event loops use a local socket pair for cross-thread wakeups. Only
 // poll the pinned description. Payloads and rights stay in the queue.
@@ -15,15 +20,161 @@ fn local_wakeup(fd: i32) -> bool needs { Linux } fails { std.os.Errno } {
     kind == 1 || kind == 2 || kind == 5
 }
 
+// Compare the kernel's device pair on live files with the connection
+// published by this supervisor. AT_STATX_DONT_SYNC asks for cached
+// inode type and device without a fresh lookup in the source tree.
+priv fn proxy_wait_key(fd: i32) -> (u64, u32) needs { Linux } fails { std.os.Errno } {
+    let buf = std.bytes.Bytes.zeroed(256)
+    let _ = Linux.statx(332, fd.to_i64(), c"", 0x5000, 1, mut buf.slice_mut(0, 256))?
+    if (std.bytes.load_u32_le(buf, 0) & 1) == 0 { fail std.os.Errno { code: 95 } }
+    (std.bytes.load_u64_le(buf, 136), std.bytes.load_u16_le(buf, 28).to_u32() & 0xf000)
+}
 
-fn auxiliary_source(fd: i32) -> u64 needs { Linux } fails { std.os.Errno } {
-    let kind = fs_type(fd)?
-    if kind == 0x50495045 { return anonymous_pipe_end(fd)? }
-    if kind == 0x09041934 {
-        if event_counter(fd)? { return WAIT_COUNTER }
-        if anonymous_kind(fd, "anon_inode:[timerfd]")? { return WAIT_TIMER }
+fn published_proxy_key(dir: str) -> u64 needs { Linux } fails { std.os.Errno } {
+    let root = open("$dir/published", O_PATH | NOFOLLOW | DIRECTORY, 0)?
+    defer close(root)
+    if fs_type(root)? != PROXY_FS { return 0 }
+    proxy_wait_key(root)?.0
+}
+
+priv fn proxy_wait_file(expected: u64, device: u64, kind: u32, flags: u64) -> bool {
+    expected != 0 && device == expected && (flags & 1) != 0 && (kind == 0x8000 || kind == 0x4000)
+}
+
+test "only regular read-only files from the supervisor proxy have constant readiness" {
+    for kind in [0x8000u32, 0x4000] {
+        assert proxy_wait_file(7, 7, kind, 0x1027)
+        assert !proxy_wait_file(7, 8, kind, 0x1027)
+        assert !proxy_wait_file(7, 7, kind, 0x1026)
+        assert !proxy_wait_file(0, 0, kind, 1)
+    }
+    for kind in [0x1000u32, 0x2000, 0x6000, 0xa000, 0xc000] {
+        assert !proxy_wait_file(7, 7, kind, 1)
+    }
+}
+
+// Only fixed, stateless device operations have the ordinary file
+// mask. The random device has a separate readiness method. Never
+// infer a device from its guest pathname or sample a terminal here.
+priv fn wait_device(number: u64) -> u64 {
+    match number {
+        0x103 | 0x105 | 0x107 | 0x109 => WAIT_STATIC,
+        0x108 => WAIT_RANDOM,
+        _ => 0,
+    }
+}
+
+fn auxiliary_source(fd: i32, info: [u64], files: SyncDomain, queues: PosixQueues) -> u64
+    needs { Linux } fails { std.os.Errno } {
+    let magic = info[0]
+    if magic == 0x50495045 { return anonymous_pipe_end(fd)? }
+    if magic == 0x09041934 {
+        let label = pinned_label(fd, magic)?
+        if label == "anon_inode:[eventfd]" { return WAIT_COUNTER }
+        if label == "anon_inode:[timerfd]" { return WAIT_TIMER }
+        if label == "anon_inode:inotify" { return WAIT_INOTIFY }
+        if label == "anon_inode:[signalfd]" { return WAIT_SIGNAL }
+    }
+    let overlay = magic == 0x794c7630 && ((info[10] & 1) != 0 || files.overlays.contains(info[7]))
+    if magic == 0x01021994 || local_read_mount(info) || overlay {
+        let st = stat_words(fd)?
+        let kind = st[3] & 0xf000
+        if kind == 0x2000 && magic == 0x01021994 {
+            let source = wait_device(st[5])
+            if source != 0 { return source }
+        }
+        if (kind == 0x8000 || kind == 0x4000) &&
+            (overlay || local_read_mount(info) || private_memory_file(files, fd, st, magic)) {
+            return WAIT_STATIC
+        }
+    }
+    // The read-only gofer has no dynamic POLL operation. Arbitrary
+    // FUSE servers can define one, even for regular files.
+    if magic == PROXY_FS && files.proxy_device != 0 {
+        let (device, kind) = proxy_wait_key(fd)?
+        if proxy_wait_file(files.proxy_device, device, kind, info[10]) { return WAIT_STATIC }
+    }
+    if magic == MQUEUE_FS && queues.wait_device != 0 {
+        let st = stat_words(fd)?
+        if st[0] == queues.wait_device && (st[3] & 0xf000) == 0x8000 && (Linux.fcntl(fd, 3, 0)? & O_PATH) == 0 {
+            return WAIT_QUEUE
+        }
     }
     fail std.os.Errno { code: 9 }
+}
+
+priv fn queue_events(current: u64, maximum: u64) -> u32 {
+    let read = if current > 0 { 0x41u32 } else { 0u32 }
+    if current < maximum { read | 0x104 } else { read }
+}
+
+// Only a live pin on this generation makes cached occupancy authoritative.
+// Otherwise ask the fixed description for its limits and depth without
+// changing flags, receiving a message or holding a reference over sleep.
+priv fn queue_readiness(fd: i32, store: QueueStore) -> u32 needs { Linux } fails { std.os.Errno } {
+    if !store.pinned.is_empty() {
+        let st = stat_words(fd)?
+        if store.eligible(st[0], st[1]) && store.pinned.lookup(st[1]) is .Some(shape) {
+            return queue_events(shape.current, shape.maximum)
+        }
+    }
+    let attr: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let _ = Linux.mq_info(245, fd.to_i64(), 0, mut attr)?
+    queue_events(attr[3], attr[1])
+}
+
+// Reuse one caller snapshot per scan. An arrival between aliases
+// becomes visible to the whole set on the next scan. Never cache a
+// selector, a guest handle or a pending mask across a sleep.
+struct ReadinessScan {
+    live: Set<u64> = Set.new<u64>()
+    pending: Option<u64> = .None
+}
+
+// Unlike an asynchronous submission, this is a synchronous observation
+// by the issuing thread. The selector belongs to the description, but
+// both pending queues belong to that thread. Sample them on both sides
+// of the selector read. Never register a signalfd on our own wait queue.
+priv fn signal_readiness(mut scan: ReadinessScan, r: Request, fd: i32, events: u32) -> u32
+    needs { Linux } fails { std.os.Errno } {
+    if (events & 1) == 0 { return 0 }
+    if scan.pending.is_none() {
+        if !r.valid() { fail std.os.Errno { code: 2 } }
+        scan.pending = .Some(live_pending(r.tid, false) ?? { fail std.os.Errno { code: 95 } })
+    }
+    let before = scan.pending ?? 0
+    if before == 0 { return 0 }
+    let info = proc_text("/proc/self/fdinfo/$fd")
+    let field = descriptor_info(info, "sigmask:") ?? { fail std.os.Errno { code: 95 } }
+    if field.len() != 16 { fail std.os.Errno { code: 95 } }
+    let selector = image_number(field) ?? { fail std.os.Errno { code: 95 } }
+    if (selector & ~MASKABLE_SIGNALS) != 0 { fail std.os.Errno { code: 95 } }
+    if (before & selector) == 0 { return 0 }
+    let after = live_pending(r.tid, false) ?? { fail std.os.Errno { code: 95 } }
+    if (before & selector & after) != 0 && r.valid() { 1 } else { 0 }
+}
+
+fn source_readiness(mut scan: ReadinessScan, r: Request, fd: i32, wake: u64, events: u32, queues: PosixQueues)
+    -> u32 needs { Linux } fails { std.os.Errno } {
+    if wake == WAIT_STATIC { return events & 0x145 }
+    if wake == WAIT_SIGNAL { return signal_readiness(mut scan, r, fd, events)? }
+    if wake == WAIT_QUEUE { return events & queue_readiness(fd, queues.contents)? }
+    auxiliary_readiness(fd, events)?
+}
+
+// Constant masks cannot change in place. A signalfd must be observed
+// in the waiting task's context, including after selector changes.
+fn watch_source(wake: u64) -> bool { wake != WAIT_STATIC && wake != WAIT_SIGNAL }
+
+test "constant and task-local wait masks never use supervisor epoll" {
+    assert !watch_source(WAIT_STATIC) && !watch_source(WAIT_SIGNAL)
+    for w in [WAIT_INOTIFY, WAIT_COUNTER, WAIT_TIMER, WAIT_LOCAL, WAIT_QUEUE, WAIT_RANDOM] { assert watch_source(w) }
+    for device in [0x103u64, 0x105, 0x107, 0x109] { assert wait_device(device) == WAIT_STATIC }
+    assert wait_device(0x108) == WAIT_RANDOM
+    for device in [0u64, 0x101, 0x500, 0x502, 0x8800, 0x100103] { assert wait_device(device) == 0 }
+    assert queue_events(0, 2) == 0x104
+    assert queue_events(1, 2) == 0x145
+    assert queue_events(2, 2) == 0x41
 }
 
 // The registration number is in this process's private epoll table.
@@ -46,9 +197,11 @@ test "private wake registration matches aliases after close but rejects descript
         defer close(counter)
         let other = Linux.event(0, CLOEXEC)?
         defer close(other)
-        assert auxiliary_source(timer)? == WAIT_TIMER
-        assert auxiliary_source(counter)? == WAIT_COUNTER
-        assert (try auxiliary_source(edge)).is_err()
+        let files = SyncDomain {}
+        let queues = PosixQueues {}
+        assert auxiliary_source(timer, mount_info(timer)?, files, queues)? == WAIT_TIMER
+        assert auxiliary_source(counter, mount_info(counter)?, files, queues)? == WAIT_COUNTER
+        assert (try auxiliary_source(edge, mount_info(edge)?, files, queues)).is_err()
         let record = std.bytes.Bytes.zeroed(12)
         record.put_u32_le(0, POLL_EDGE | 1)
         let first = Linux.fcntl(counter, 1030, 3)?

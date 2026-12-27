@@ -49,15 +49,15 @@ priv fn stream_deadline(r: Request) -> u64 needs { Linux, std.sys.Clock } fails 
 priv fn StreamWait.select_set(mut w: StreamWait) -> bool needs { Linux } fails { std.os.Errno } {
     let r = w.request
     let n = r.a & 0xffffffff
-    if n == 0 || n > 1024 || r.b == 0 { return false }
+    if n == 0 || n > 1024 || (r.b == 0 && r.c == 0 && r.d == 0) { return false }
     let width = ((n + 63) / 64) * 8
-    let read = r.input(r.b, width)?
+    let read = if r.b == 0 { std.bytes.Bytes.new() } else { r.input(r.b, width)? }
     let write = if r.c == 0 { std.bytes.Bytes.new() } else { r.input(r.c, width)? }
     let exceptional = if r.d == 0 { std.bytes.Bytes.new() } else { r.input(r.d, width)? }
     for i in 0..n {
         let bit = 1u8 << (i%8).to_u8()
         let events = 0u32
-        if (read.byte(i/8) & bit) != 0 { events = 0x59 }
+        if r.b != 0 && (read.byte(i/8) & bit) != 0 { events = 0x59 }
         if r.c != 0 && (write.byte(i/8) & bit) != 0 { events = events | 0x10c }
         if r.d != 0 && (exceptional.byte(i/8) & bit) != 0 { events = events | 2 }
         if events == 0 { continue }
@@ -69,7 +69,7 @@ priv fn StreamWait.select_set(mut w: StreamWait) -> bool needs { Linux } fails {
 
 priv fn StreamWait.poll_set(mut w: StreamWait) -> bool needs { Linux } fails { std.os.Errno } {
     let r = w.request
-    if r.b == 0 || r.b > UDP_POLL_FILES || (r.nr == 271 && r.d != 0) { return false }
+    if r.b == 0 || r.b > UDP_POLL_FILES { return false }
     let entries = r.input(r.a, r.b*8)?
     for i in 0..r.b {
         let number = std.bytes.load_u32_le(entries, 8*i)
@@ -108,18 +108,26 @@ priv fn StreamWait.epoll_set(mut w: StreamWait) -> bool needs { Linux } fails { 
     !w.interests.is_empty()
 }
 
-priv fn StreamWait.pin(w: StreamWait, item: StreamInterest, d: UdpDomain) -> (i32, u64, u64)
-    needs { Linux } fails { Error, std.os.Errno } {
+// Keep one task handle for a single pass over the set. Neither it
+// nor any sampled descriptor is retained across a wait. held_by
+// checks the notification before and after each descriptor lookup.
+priv fn StreamWait.owner(w: StreamWait) -> i64 needs { Linux } fails { std.os.Errno } {
+    if !w.request.valid() { fail std.os.Errno { code: 2 } }
+    Linux.pidfd(434, w.request.tid.to_i64(), 128)?
+}
+
+priv fn StreamWait.pin(w: StreamWait, item: StreamInterest, task: i64, d: UdpDomain,
+    files: SyncDomain, queues: PosixQueues) -> (i32, u64, u64) needs { Linux } fails { Error, std.os.Errno } {
     let r = w.request
     let lookup = r
     lookup.a = item.number.to_u64()
-    let fd = lookup.held_file()?
+    let fd = lookup.held_by(task)?
     errdefer { if (socket_scalar(fd, 38) ?? 0) == 6 { release_tcp(w.closer, fd) } else { close(fd) } }
     let cookie = try { route_cookie(fd)? } catch {
         std.os.Errno { code: 88 } => 0u64,
         _ => ?,
     }
-    let wake = if cookie == 0 { auxiliary_source(fd)? } else { 0u64 }
+    let wake = if cookie == 0 { auxiliary_source(fd, mount_info(fd)?, files, queues)? } else { 0u64 }
     if cookie != 0 && !d.tcp.by_cookie.contains(cookie) && d.index(cookie).is_none() {
         if !local_wakeup(fd)? { fail std.os.Errno { code: 9 } }
         wake = WAIT_LOCAL
@@ -130,6 +138,7 @@ priv fn StreamWait.pin(w: StreamWait, item: StreamInterest, d: UdpDomain) -> (i3
         fail std.os.Errno { code: 9 }
     }
     if !w.registrations.is_empty() {
+        if wake == WAIT_STATIC { fail std.os.Errno { code: 9 } }
         let slot = [(r.a & 0xffffffff).to_u32(), item.number, 0u32]
         if !r.valid() || Linux.compare_watch(312, r.tid.to_i64(), r.tid.to_i64(), 7, item.number.to_i64(), slot)? != 0 {
             fail std.os.Errno { code: 9 }
@@ -138,20 +147,23 @@ priv fn StreamWait.pin(w: StreamWait, item: StreamInterest, d: UdpDomain) -> (i3
     (fd, cookie, wake)
 }
 
-priv fn StreamWait.arm(mut w: StreamWait, d: UdpDomain) needs { Linux } fails { Error, std.os.Errno } {
+priv fn StreamWait.arm(mut w: StreamWait, d: UdpDomain, files: SyncDomain, queues: PosixQueues)
+    needs { Linux } fails { Error, std.os.Errno } {
     let record = std.bytes.Bytes.zeroed(12)
+    let task = w.owner()?
+    defer close(task.to_i32())
     let seen = Set.new<u64>()
     let writable = Set.new<u64>()
     let pipes = Set.new<u64>()
-    // Give each counter, timer or local socket a distinct watch slot.
+    // Give each anonymous device, queue or local socket a distinct slot.
     // Close these temporary pins before the first sample or sleep. The
     // kernel removes the watch when the last application alias closes.
     let pins = Vec.new<i32>()
     defer close_all(pins)
     for i in 0..w.interests.len() {
         let item = w.interests[i]
-        if item.events == 0 || item.wake < WAIT_COUNTER { continue }
-        let fd = w.pin(item, d)?.0
+        if item.events == 0 || item.wake < WAIT_COUNTER || !watch_source(item.wake) { continue }
+        let fd = w.pin(item, task, d, files, queues)?.0
         pins.push(fd)
         let events = if (item.events & 0x104) != 0 { 0x2147u32 } else { 0x2043u32 }
         record.put_u32_le(0, POLL_EDGE | events)
@@ -162,11 +174,11 @@ priv fn StreamWait.arm(mut w: StreamWait, d: UdpDomain) needs { Linux } fails { 
         if item.wake == 0 && (item.events & 0x104) != 0 { let _ = writable.insert(item.cookie) }
     }
     for item in w.interests {
-        if item.events == 0 || item.registration >= 0 { continue }
+        if item.events == 0 || item.registration >= 0 || !watch_source(item.wake) { continue }
         if item.wake != 0 {
             if !pipes.insert(item.wake) { continue }
         } else if !seen.insert(item.cookie) { continue }
-        let fd = w.pin(item, d)?.0
+        let fd = w.pin(item, task, d, files, queues)?.0
         defer close(fd)
         let output = if item.wake != 0 { (item.wake & 1) != 0 } else { writable.contains(item.cookie) }
         let events = if output { 0x2147u32 } else { 0x2043u32 }
@@ -223,22 +235,24 @@ priv fn ip_interest(d: UdpDomain, cookie: u64, fd: i32, events: u32, mut live: S
     (mask & events, (mask & 8) != 0 || d.endpoints[index].expects_errors())
 }
 
-priv fn StreamWait.sample(mut w: StreamWait, d: UdpDomain) -> (bool, u64) needs { Linux }
-    fails { Error, std.os.Errno } {
+priv fn StreamWait.sample(mut w: StreamWait, d: UdpDomain, files: SyncDomain, queues: PosixQueues)
+    -> (bool, u64) needs { Linux } fails { Error, std.os.Errno } {
     if w.edge >= 0 {
         for _ in 0..w.interests.len() { if read_edge(w.edge)? == 0 { break } }
         if !w.registrations.is_empty() && w.registrations != w.epoll_info()? { fail std.os.Errno { code: 4 } }
     }
+    let task = w.owner()?
+    defer close(task.to_i32())
     let active = false
     let count = 0u64
-    let live = Set.new<u64>()
+    let scan = ReadinessScan {}
     for j in 0..w.interests.len() {
         let item = w.interests[j]
         if item.events == 0 { continue }
-        let (fd, cookie, wake) = w.pin(item, d)?
+        let (fd, cookie, wake) = w.pin(item, task, d, files, queues)?
         defer close(fd)
-        let (mask, guarded) = if wake == 0 { ip_interest(d, cookie, fd, item.events, mut live)? }
-            else { (auxiliary_readiness(fd, item.events)?, false) }
+        let (mask, guarded) = if wake == 0 { ip_interest(d, cookie, fd, item.events, mut scan.live)? }
+            else { (source_readiness(mut scan, w.request, fd, wake, item.events, queues)?, false) }
         if guarded { active = true }
         if mask != 0 { count = count + 1 }
         w.interests[j].cookie = cookie
@@ -356,11 +370,23 @@ test "only private loopback with one lifetime owner can skip a future error watc
     assert d.observe_errors(r, true)
 }
 
+// A blocked signal has no edge on the supervisor's epoll instance.
+// Bound the resampling cost for large sets. All other waits keep the
+// ordinary close and timeout checks, with no extra periodic wakeup.
+priv fn StreamWait.interval(w: StreamWait) -> u64 {
+    for item in w.interests {
+        if item.wake == WAIT_SIGNAL && (item.events & 1) != 0 {
+            return std.num.min(50000000, w.interests.len() * 1000000)
+        }
+    }
+    50000000
+}
+
 // Readiness transitions can race a newly armed edge. Consume the initial
 // wake and perform another complete sample after arming. A timeout or a
 // signal never restarts the wait using the user's mutable timeout buffer.
-fn threshold_wait(mut d: UdpDomain, r: Request, closer: i32, solo: bool) -> bool needs { Linux, std.sys.Clock }
-    fails { Error, std.os.Errno } {
+fn threshold_wait(mut d: UdpDomain, r: Request, closer: i32, solo: bool,
+    files: SyncDomain, queues: PosixQueues) -> bool needs { Linux, std.sys.Clock } fails { Error, std.os.Errno } {
     if !d.tcp.guarded_readiness() && !d.observe_errors(r, solo) { return false }
     let end = stream_deadline(r)?
     if end == 0 { return false }
@@ -372,7 +398,7 @@ fn threshold_wait(mut d: UdpDomain, r: Request, closer: i32, solo: bool) -> bool
         _ => false,
     }
     if !supported { return false }
-    let (active, count) = w.sample(d)?
+    let (active, count) = w.sample(d, files, queues)?
     if !active { return false }
     let now = std.sys.Clock.now()
     if count != 0 || now >= end { w.deliver(count, now); return true }
@@ -382,17 +408,18 @@ fn threshold_wait(mut d: UdpDomain, r: Request, closer: i32, solo: bool) -> bool
     let edge = Linux.epoll_new(CLOEXEC)?
     errdefer close(edge)
     w.edge = edge
-    w.arm(d)?
-    let (_, ready) = w.sample(d)?
+    w.arm(d, files, queues)?
+    let (_, ready) = w.sample(d, files, queues)?
     let after = std.sys.Clock.now()
     if ready != 0 || after >= end { close(edge); w.deliver(ready, after); return true }
-    w.check = after + 50000000
+    w.check = after + w.interval()
     d.tcp.readers.push(move w)
     true
 }
 
-fn stream_probe(mut d: UdpDomain, r: Request, closer: i32, solo: bool) needs { Linux, std.sys.Clock } {
-    if !(threshold_wait(mut d, r, closer, solo) ?? false) { r.direct() }
+fn stream_probe(mut d: UdpDomain, r: Request, closer: i32, solo: bool,
+    files: SyncDomain, queues: PosixQueues) needs { Linux, std.sys.Clock } {
+    if !(threshold_wait(mut d, r, closer, solo, files, queues) ?? false) { r.direct() }
 }
 
 fn LoopStreams.watch_readers(t: LoopStreams, mut fds: Vec<u64>, timeout: i32) -> i32 needs { std.sys.Clock } {
@@ -406,7 +433,8 @@ fn LoopStreams.watch_readers(t: LoopStreams, mut fds: Vec<u64>, timeout: i32) ->
     limit
 }
 
-fn UdpDomain.service_readers(mut d: UdpDomain, fds: Vec<u64>, start: u64) needs { Linux, std.sys.Clock } {
+fn UdpDomain.service_readers(mut d: UdpDomain, fds: Vec<u64>, start: u64,
+    files: SyncDomain, queues: PosixQueues) needs { Linux, std.sys.Clock } {
     if d.tcp.readers.is_empty() { return }
     let now = std.sys.Clock.now()
     let j = d.tcp.readers.len()
@@ -416,9 +444,9 @@ fn UdpDomain.service_readers(mut d: UdpDomain, fds: Vec<u64>, start: u64) needs 
         let w = d.tcp.readers.swap_remove(j) ?? { continue }
         if w.request.valid() {
             try {
-                let (_, count) = w.sample(d)?
+                let (_, count) = w.sample(d, files, queues)?
                 if count == 0 && now < w.deadline {
-                    w.check = now + 50000000
+                    w.check = now + w.interval()
                     d.tcp.readers.push(move w)
                     continue
                 }

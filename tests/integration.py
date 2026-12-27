@@ -23201,6 +23201,21 @@ assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
                     else:
                         self.assertGreaterEqual(count, 10)
 
+    def test_socket_wait_masks(self):
+        program = Path(__file__).with_name("socket_wait_masks.py").read_text()
+        for flags in ([], ["--fuse=false"], ["--fuse=compat"]):
+            with self.subTest(flags=flags):
+                out = self.call(*flags, "do", "python3", "-ISB", "-", stdin=program)
+                self.assertEqual(out, "socket wait masks passed\n")
+
+    def test_mixed_socket_waits(self):
+        program = Path(__file__).with_name("socket_file_wait.py").read_text()
+        options = ["--snapshot"] + (["--tracked"] if TRACED else [])
+        for flags in ([], ["--fuse=false"], ["--fuse=compat"]):
+            with self.subTest(flags=flags):
+                out = self.call(*flags, "do", "python3", "-ISB", "-", *options, stdin=program)
+                self.assertEqual(out, "mixed socket waits passed\n")
+
     def test_mixed_file_polls(self):
         program = Path(__file__).with_name("mixed_file_poll.py").read_text()
         for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):

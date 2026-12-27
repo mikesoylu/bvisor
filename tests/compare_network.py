@@ -265,6 +265,67 @@ def observe_guest(samples, include_differences=False):
         finally:
             os.close(fd)
 
+    def mask_waits(name, peer):
+        lib = ctypes.CDLL(None, use_errno=True)
+        sigset = (ctypes.c_ulong * 16)()
+        if lib.sigprocmask(0, None, sigset):
+            raise ValueError("cannot read signal mask")
+        fd = peer.fileno()
+        for label, mask in (("null", None), ("same", sigset)):
+            bits = (ctypes.c_ulong * 16)()
+            bits[fd // 64] = 1 << (fd % 64)
+            timeout = (ctypes.c_long * 2)()
+            count = lib.pselect(fd + 1, bits, None, None, timeout, mask)
+            seen[name + " mask pselect " + label] = [count, any(bits)]
+        timeout = (ctypes.c_long * 2)()
+        row = ctypes.c_uint64(fd | (1 << 32))
+        ready = lib.ppoll(ctypes.byref(row), 1, timeout, sigset)
+        seen[name + " mask ppoll"] = [ready, row.value >> 48]
+        with select.epoll() as group:
+            group.register(peer, select.EPOLLIN)
+            for nr in (281, 441):
+                event = (ctypes.c_ubyte * 12)()
+                rc = lib.syscall(nr, group.fileno(), event, 1, timeout if nr == 441 else 0, sigset, ctypes.c_size_t(8))
+                seen[f"{name} mask epoll {nr}"] = [rc, event[0]]
+
+    def mixed_sources(name, peer):
+        # Keep the short TCP prefix queued for each timeout and wake.
+        # The Linux reference has a private IPC namespace as well.
+        lib = ctypes.CDLL(None, use_errno=True)
+
+        def tested(label, fd, mask):
+            if fd < 0:
+                seen[name + " mixed " + label] = errno.errorcode.get(ctypes.get_errno())
+                return
+            try:
+                group = select.poll()
+                group.register(fd, mask)
+                group.register(peer, select.POLLIN)
+                seen[name + " mixed " + label] = [
+                    ["peer" if n == peer.fileno() else "aux", m] for n, m in group.poll(5)]
+            finally:
+                os.close(fd)
+
+        fd = os.memfd_create("mixed")
+        try:
+            sets = select.select([peer, fd], [fd], [peer, fd], 0)
+            seen[name + " mixed select"] = [sets[0] == [fd], sets[1] == [fd], not sets[2]]
+            seen[name + " mixed except"] = not any(select.select([peer], [], [fd], .005))
+        finally:
+            os.close(fd)
+        tested("priority", os.memfd_create("priority"), select.POLLPRI)
+        tested("program", os.open("/usr/bin/python3", os.O_RDONLY), select.POLLPRI)
+        tested("null", os.open("/dev/null", os.O_RDONLY), select.POLLPRI)
+        tested("watch", lib.inotify_init1(os.O_NONBLOCK), select.POLLIN)
+        selector = ctypes.c_ulong(1 << 9)
+        tested("signal", lib.syscall(289, -1, ctypes.byref(selector), 8, os.O_NONBLOCK), select.POLLIN)
+        queue_name = b"/mixed-%d" % os.getpid()
+        attr = (ctypes.c_long * 8)(0, 1, 4, 0)
+        queue = lib.mq_open(queue_name, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NONBLOCK, 0o600, attr)
+        if queue >= 0 and lib.mq_unlink(queue_name):
+            raise ValueError("cannot unlink queue")
+        tested("queue", queue, select.POLLIN)
+
     def mixed_wait(name, family, ip):
         # Native Linux keeps the short prefix out of the readable set
         # when the other descriptor is an anonymous pipe.
@@ -285,6 +346,8 @@ def observe_guest(samples, include_differences=False):
                         poll.register(target, select.POLLIN)
                         ep.register(target, select.EPOLLIN)
                     file_poll(name + " lowat", peer)
+                    mixed_sources(name, peer)
+                    mask_waits(name, peer)
                     seen[name + " lowat poll"] = not poll.poll(0)
                     seen[name + " lowat epoll"] = not ep.poll(0)
                     os.write(writer, b"w")
@@ -597,7 +660,7 @@ def observe_guest(samples, include_differences=False):
 
 
 def linux_probe(nofile=1024, include_differences=True):
-    """Use only loopback in a fresh network namespace for the Linux baseline."""
+    """Use private IPC and loopback namespaces for the Linux baseline."""
     original = Path("/proc/self/ns/net").stat().st_ino
     program = f"""
 import os, resource, subprocess
@@ -609,7 +672,7 @@ resource.setrlimit(resource.RLIMIT_NOFILE, ({nofile}, 1024))
 observe_guest(0, {include_differences})
 """
     result = subprocess.check_output(
-        ["unshare", "--user", "--map-root-user", "--net", "--fork", "--kill-child=SIGKILL",
+        ["unshare", "--user", "--map-root-user", "--net", "--ipc", "--fork", "--kill-child=SIGKILL",
          "--", "/usr/bin/python3", "-ISB", "-c", program],
         stdin=subprocess.DEVNULL, text=True, timeout=25,
     )

@@ -13,7 +13,7 @@ priv fn file_poll_deadline(r: Request, network: bool) -> Option<u64>
         if !network { return .None }
         return if (r.c & 0xffffffff) == 0 { .Some(0) } else { .Some(STREAM_UNTIMED) }
     }
-    if r.nr != 271 || r.d != 0 { return .None }
+    if r.nr != 271 { return .None }
     if r.c == 0 { return if network { .Some(STREAM_UNTIMED) } else { .None } }
     let timeout = r.input(r.c, 16)?
     let sec = std.bytes.load_u64_le(timeout, 0)
@@ -26,8 +26,8 @@ priv fn file_poll_deadline(r: Request, network: bool) -> Option<u64>
 // Poll each slot through one live pin. No borrowed description can
 // extend the life of a pipe end through copyout or the next sample.
 // As in Linux, a disabled entry is distinct from a missing descriptor.
-priv fn file_revents(k: Kernel, actions: TaskActions, task: i64, r: Request, number: u32, events: u32,
-    mut live: Set<u64>)
+priv fn file_revents(k: Kernel, task: i64, r: Request, number: u32, events: u32,
+    mut scan: ReadinessScan)
     -> u32 needs { Linux } fails { std.os.Errno } {
     if number > 0x7fffffff { return 0 }
     let target = r
@@ -41,73 +41,48 @@ priv fn file_revents(k: Kernel, actions: TaskActions, task: i64, r: Request, num
         if socket && (socket_scalar(fd, 38) ?? 0) == 6 { release_tcp(k.completions, fd) }
         else { close(fd) }
     }
-    let magic = fs_type(fd)?
-    if magic == 0x534f434b {
+    let info = mount_info(fd)?
+    if info[0] == 0x534f434b {
         socket = true
         let cookie = route_cookie(fd)?
         if k.routes.udp.tcp.by_cookie.contains(cookie) || k.routes.udp.index(cookie).is_some() {
             // A byte queue alone cannot represent a TCP low-water
             // mark, an idle stream's hangup or a queued UDP error.
             socket = false // A verified marker never needs the native TCP closer.
-            return ip_interest(k.routes.udp, cookie, fd, events | 24, mut live)?.0
+            return ip_interest(k.routes.udp, cookie, fd, events | 24, mut scan.live)?.0
         }
         fail std.os.Errno { code: 95 }
     }
-    if magic == 0x01021994 {
-        let st = stat_words(fd)?
-        let kind = st[3] & 0xf000
-        if (kind == 0x8000 || kind == 0x4000) && private_memory_file(k.filesystems, fd, st, magic) {
-            return events & 0x145
-        }
-    }
-    if magic == 0x09041934 {
-        let label = pinned_label(fd, magic)?
-        if label == "anon_inode:[signalfd]" {
-            // The selector belongs to the pinned description. Both
-            // signal queues belong to the original caller. Never poll
-            // this file in the supervisor or consume a signal here.
-            if (events & 1) == 0 || no_queued_signals(r.tid) { return 0 }
-            if ready_signal_poll(r, fd, actions) { return 1 }
-            fail std.os.Errno { code: 95 }
-        }
-        if label != "anon_inode:[eventfd]" && label != "anon_inode:[timerfd]" {
-            fail std.os.Errno { code: 95 }
-        }
-    } else if magic == 0x50495045 {
-        // No registration or wake identifier survives this sample.
-        if (stat_words(fd)?[3] & 0xf000) != 0x1000 { fail std.os.Errno { code: 95 } }
-    } else { fail std.os.Errno { code: 95 } }
-    auxiliary_readiness(fd, events | 24)?
+    let wake = auxiliary_source(fd, info, k.filesystems, k.posix)?
+    source_readiness(mut scan, r, fd, wake, events | 24, k.posix)?
 }
 
-priv fn sample_files(k: Kernel, actions: TaskActions, r: Request, access: InlineAccess)
+priv fn sample_files(k: Kernel, r: Request, access: InlineAccess)
     -> Vec<u32> needs { Linux } fails { std.os.Errno } {
-    let limits: [u64; 2] = [0, 0]
-    let _ = Linux.read_limit(302, r.tid.to_i64(), 7, 0, mut limits)?
-    if r.b > limits[0] { fail std.os.Errno { code: 22 } }
     let entries = r.input(r.a, r.b * 8)?
     let task = if access.pidfd >= 0 { access.pidfd.to_i64() } else { Linux.pidfd(434, r.tid.to_i64(), 128)? }
     defer { if access.pidfd < 0 { close(task.to_i32()) } }
-    let live = Set.new<u64>()
+    let scan = ReadinessScan {}
     let results = Vec.with_capacity<u32>(r.b)
     for i in 0..r.b {
         let number = std.bytes.load_u32_le(entries, i * 8)
         let events = std.bytes.load_u16_le(entries, i * 8 + 4).to_u32()
-        results.push(file_revents(k, actions, task, r, number, events, mut live)?)
+        results.push(file_revents(k, task, r, number, events, mut scan)?)
     }
     results
 }
 
 // All rows must qualify before writing any output. A failure during
 // copyout is final, even if earlier entries have already been stored.
-fn poll_files(k: Kernel, actions: TaskActions, tasks: Vec<Task>, r: Request) -> bool needs { Linux, std.sys.Clock } {
+priv fn poll_files(k: Kernel, tasks: Vec<Task>, r: Request, network: bool) -> bool
+    needs { Linux, std.sys.Clock } {
     if !k.private_tcp_options || k.system_guest || k.restricted.contains(r.fd) ||
         !k.routes.udp.enabled || k.routes.udp.external { return false }
-    let network = !k.routes.udp.endpoints.is_empty() || !k.routes.udp.tcp.sockets.is_empty()
     let limit = file_poll_deadline(r, network) ?? { return false }
     let end = limit ?? { return false }
+    if !network && r.b > (r.open_files_limit() ?? 0) { return false }
     let access = output_access(tasks, r)
-    let results = sample_files(k, actions, r, access) ?? { return false }
+    let results = sample_files(k, r, access) ?? { return false }
     let ready = 0u64
     for mask in results { if mask != 0 { ready = ready + 1 } }
     if end != 0 && ready == 0 { return false }
@@ -136,4 +111,16 @@ fn poll_files(k: Kernel, actions: TaskActions, tasks: Vec<Task>, r: Request) -> 
     }
     r.respond(ready, 0)
     true
+}
+
+// All mediated poll paths share the same soft limit, even if the
+// first sampling strategy declines the request. Linux checks ppoll's
+// timespec before nfds, so keep native error ordering on rejection.
+fn application_poll(mut k: Kernel, tasks: Vec<Task>, request: Request, solo: bool) needs { Linux, std.sys.Clock } {
+    let r = request
+    r.b = r.b & 0xffffffff
+    let network = !k.routes.udp.endpoints.is_empty() || !k.routes.udp.tcp.sockets.is_empty()
+    if network && r.b > (r.open_files_limit() ?? 0) { r.direct(); return }
+    if poll_files(k, tasks, r, network) { k.vfs.file_polls = k.vfs.file_polls + 1 }
+    else { udp_poll(mut k.routes.udp, r, k.completions, solo, k.filesystems, k.posix) }
 }
