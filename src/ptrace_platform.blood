@@ -92,6 +92,44 @@ priv fn checked_seccomp_record(info: [u64], size: u64) -> bool {
         (info[0] >> 32) == 0xc000003e && info[3] <= 0xffff && (info[10] & 0xffffffff) == info[3]
 }
 
+// After the first pipe or fork, low slots need lifetime tracking even
+// when all the bytes still travel through ordinary Linux descriptions.
+// Only resume the original syscall. No descriptor or buffer is borrowed
+// and there is no worker operation to repeat if a signal interrupts it.
+fn plain_descriptors(k: Kernel) -> bool {
+    // An alias of a virtual socket or queue can occupy a low slot.
+    // Recheck these domains on every stop, including after descriptor reuse.
+    k.vfs.tables.deferred < 0 && !k.docker && !k.system_guest && k.restricted.is_empty() &&
+        k.routes.controls.is_empty() && k.routes.udp.tcp.sockets.is_empty() && k.routes.udp.endpoints.is_empty() &&
+        k.routes.waiting.is_empty() && k.routes.sockets.is_empty() &&
+        k.posix.notices.is_empty() && k.posix.contents.pinned.is_empty() &&
+        k.fuse.peer < 0 && k.fuse.detached == 0 && k.fuse.files.is_empty() && k.fuse.target.is_empty() &&
+        k.aio.is_empty() && k.io_rings.is_empty()
+}
+
+test "caller I/O requires a tracked table with no virtual descriptors" {
+    let k = Kernel { hostname: "", domain: "", boot_id: "", boot: 0, uts: std.bytes.Bytes.new() }
+    assert plain_descriptors(k)
+    k.vfs.tables.deferred = 42
+    assert !plain_descriptors(k)
+    k.vfs.tables.deferred = -1
+    k.fuse.detached = 12
+    assert !plain_descriptors(k)
+    k.fuse.detached = 0
+    k.fuse.peer = 7
+    assert !plain_descriptors(k)
+    k.fuse.peer = -1
+    k.fuse.target = "/mnt"
+    assert !plain_descriptors(k)
+    k.fuse.target = ""
+    k.docker = true
+    assert !plain_descriptors(k)
+    k.docker = false
+    let ip = UdpEndpoint { cookie: 2, inode: 3, writer: 5, uid: 0, family: 2, local: udp_any(2) }
+    k.routes.udp.tcp.insert(LoopStream { ip, listening: false })
+    assert !plain_descriptors(k)
+}
+
 // Most file table operations only need the entry arguments. Obtain
 // the full register image lazily for emulation or a pending return.
 priv fn descriptor_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Task>, tid: i32, info: [u64], move frame: std.bytes.Bytes)
@@ -346,6 +384,13 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
         }
     }
     if kernel.vfs.tables.stdio.tid == tid { kernel.vfs.tables.verify_stdio(tid, .None) }
+    if event[0] <= 1 && info[4] < FUSE_FIRST.to_u64() && tracer.staged_slots && !tracer.legacy_entry &&
+        tasks.len() == 1 && plain_descriptors(kernel) {
+        observe_call(mut kernel, transfer_request(info, tid, tasks[0].notify, -1), false)
+        kernel.vfs.fast_stops = kernel.vfs.fast_stops + 1
+        let _ = Linux.trace(101, 7, pid, 0, 0)?
+        return
+    }
     // A lone launch leader cannot race its own verified input slot.
     // Resume the original read under its credentials, with Linux doing
     // the copy and offset update together. Keep the complete transfer

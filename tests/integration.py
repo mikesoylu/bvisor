@@ -25647,7 +25647,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as base:
                          if line.startswith("Seccomp:"))
         staged = PLATFORM != "ptrace" and not inherited
         config = self.configure("python3", "-ISB", "-c", program, "pipe", str(int(staged)))
-        for mode in ("pipe", "fork", "thread", "aio", "queue"):
+        for mode in ("pipe", "pipeline", "fork", "thread", "aio", "queue"):
             with self.subTest(mode=mode):
                 config["process"]["args"][-2] = mode
                 self.save(config)
@@ -26287,6 +26287,10 @@ with tempfile.TemporaryDirectory(dir="/tmp") as base:
 
     def test_file_open_signals(self):
         program = Path(__file__).with_name("file_open_signals.py").read_text()
+        # Metrics require eager interception. Also exercise exclusive
+        # creates after the first pipe on a plain standalone launch.
+        staged = "import os\nfor fd in os.pipe(): os.close(fd)\n" + program
+        self.assertEqual(self.call("do", "python3", "-ISB", "-", stdin=staged), "exclusive creates passed\n")
         for n, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
             with self.subTest(flags=flags):
                 final = self.dir / f"opens{n}"

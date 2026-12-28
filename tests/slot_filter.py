@@ -3,7 +3,10 @@ import ctypes
 import errno
 import fcntl
 import os
+import select
+import stat
 import sys
+import tempfile
 import threading
 
 
@@ -48,6 +51,53 @@ def pipe():
     os.close(r)
 
 
+def pipeline():
+    # Stream from an exec'd writer to a newly created file. Exercise
+    # short reads, a non-page-aligned tail, EOF and reusing the slot.
+    data = bytes(range(256)) * 4096 + b"end"
+    r, w = os.pipe()
+    child = os.fork()
+    if child == 0:
+        os.close(r)
+        os.dup2(w, 1)
+        os.close(w)
+        os.execv(sys.executable, [sys.executable, "-ISB", "-c",
+                 "import sys; sys.stdout.buffer.write(bytes(range(256))*4096 + b'end')"])
+
+    os.close(w)
+    events = select.poll()
+    events.register(r, select.POLLIN)
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        path = directory + "/out"
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL
+        file = os.open(path, flags, 0o600)
+        assert not os.get_inheritable(file)
+        while True:
+            assert events.poll(2000)
+            part = os.read(r, 4096)
+            if not part:
+                break
+            assert os.write(file, part) == len(part)
+        assert os.waitpid(child, 0) == (child, 0)
+        os.close(r)
+        assert os.fstat(file).st_size == len(data)
+        assert os.lseek(file, 0, os.SEEK_SET) == 0
+        assert os.read(file, len(data)) == data
+        os.close(file)
+        os.symlink(path, path + ".link")
+        for target in (path, path + ".link"):
+            try:
+                os.open(target, flags | os.O_TRUNC, 0o600)
+            except FileExistsError:
+                pass
+            else:
+                raise AssertionError("exclusive create replaced an existing file")
+        assert os.stat(path).st_size == len(data)
+    fd = os.open("/dev/null", os.O_RDONLY)
+    assert fd == r and stat.S_ISCHR(os.fstat(fd).st_mode) and os.read(fd, 4096) == b""
+    os.close(fd)
+
+
 initial = filter_count()
 check_filter()
 for _ in range(16):
@@ -57,6 +107,8 @@ assert filter_count() == initial
 mode = sys.argv[1]
 if mode == "pipe":
     pipe()
+elif mode == "pipeline":
+    pipeline()
 elif mode == "fork":
     pid = os.fork()
     if pid == 0:

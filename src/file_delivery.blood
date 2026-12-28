@@ -43,9 +43,26 @@ fn write_open_filter(mut b: std.bytes.Bytes) {
 }
 
 @derive(Copy)
-priv struct HeldOpenMask { original: u64 = 0, changed: bool = false }
+priv struct HeldOpenMask { original: u64 = 0, changed: bool = false, caller: bool = false }
 
-priv fn prepare_delivery(mut k: Kernel, r: Request, mut held: HeldOpenMask)
+priv fn exclusive_create(nr: u32, flags: u64) -> bool {
+    // O_CREAT | O_EXCL must create a new entry or fail. Never reopen
+    // an existing file, follow a final symlink or use a mutable open_how.
+    (nr == 2 || nr == 257) && (flags & 0xc0) == 0xc0 &&
+        (flags & (CHANGE_REOPEN | 0x200c0).to_u64()) == flags && (flags & 3) != 3
+}
+
+test "only an immutable exclusive create can skip descriptor delivery" {
+    for nr in [2u32, 257] {
+        assert exclusive_create(nr, 0xc1) && exclusive_create(nr, 0x800c2)
+        for flags in [0u64, 0x41, 0x81, 0xc3, 0x241, 0x2000c1, 0x1000000c1] {
+            assert !exclusive_create(nr, flags)
+        }
+    }
+    assert !exclusive_create(85, 0xc1) && !exclusive_create(437, 0xc1)
+}
+
+priv fn prepare_delivery(mut k: Kernel, r: Request, mut held: HeldOpenMask, staged: bool)
     -> FileDelivery needs { Linux } fails { std.os.Errno } {
     let listener = r.file_listener()
     if listener < 0 || !r.at_transfer_stop() || !application_paths(k) || !k.vfs.can_change() ||
@@ -67,6 +84,13 @@ priv fn prepare_delivery(mut k: Kernel, r: Request, mut held: HeldOpenMask)
     if k.fuse.enabled {
         let name = path.to_str() ?? ""
         if name.ends_with("fuse") || name.ends_with("/") { return FileDelivery {} }
+    }
+    // The fixed-credential caller can perform this atomic create in
+    // its own mount view. No effect precedes the continuation, and
+    // no listener delivery, signal mask swap or retained pin is needed.
+    if staged && exclusive_create(r.nr, flags) && plain_descriptors(k) {
+        held.caller = true
+        return FileDelivery {}
     }
     // Verify the signal mask is available before committing a change.
     let mask = [0u64]
@@ -101,7 +125,7 @@ fn stopped_open(mut tracer: CloneTracer, mut kernel: Kernel, r: Request, move re
     needs { Linux, std.sys.Clock } fails { std.os.Errno } {
     let tid = r.tid.to_i32()
     let held = HeldOpenMask {}
-    let delivery = try { prepare_delivery(mut kernel, r, mut held)? } catch {
+    let delivery = try { prepare_delivery(mut kernel, r, mut held, tracer.staged_slots)? } catch {
         std.os.Errno { code } => {
             if held.changed { delivery_mask(tid, held.original)? }
             observe_call(mut kernel, r, exec)
@@ -111,6 +135,12 @@ fn stopped_open(mut tracer: CloneTracer, mut kernel: Kernel, r: Request, move re
             let _ = Linux.trace(101, 7, tid.to_i64(), 0, 0)?
             return
         },
+    }
+    if held.caller {
+        observe_call(mut kernel, r, exec)
+        kernel.vfs.create_caller = kernel.vfs.create_caller + 1
+        let _ = Linux.trace(101, 7, tid.to_i64(), 0, 0)?
+        return
     }
     if delivery.file >= 0 { observe_call(mut kernel, r, exec) }
     else if held.changed { delivery_mask(tid, held.original)? }
