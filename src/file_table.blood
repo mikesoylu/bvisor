@@ -38,10 +38,10 @@ struct StdioReplacement { tid: i32 = 0, source: u32 = 0, target: u32 = 0 }
 @derive(Copy)
 struct PipeIdentity { mount: u64, inode: u64, private_pair: bool = false }
 
-// A verified memfd has a constant poll mask. Transfer eligibility
-// additionally requires the private filesystem checks in file_position.
+// Ready and Private have constant poll masks. Input identifies a plain
+// O_RDONLY tmpfs description, never a source for private file writes.
 @derive(Copy)
-enum MemoryPin { Ready, Private }
+enum MemoryPin { Ready, Private, Input }
 
 @derive(Copy)
 struct WatchedFile { number: i32, socket: bool = false }
@@ -204,6 +204,21 @@ fn FileTables.transfer_memory(t: FileTables, pin: i32) -> bool {
     kind is .Private
 }
 
+// Only a read-only description acquired by our own regular tmpfs open
+// can have this mark. It says nothing about mount flags, file contents
+// or the current offset. Check the live slot even for the next byte.
+fn FileTables.input_slot(mut t: FileTables, r: Request) -> bool needs { Linux } {
+    if t.shmem.is_empty() || r.nr != 0 || !r.at_transfer_stop() || r.transfer_pin() >= 0 ||
+        r.c == 0 || r.c > FILE_TRANSFER_LIMIT || !t.exclusive.contains(r.tid.to_i32()) { return false }
+    let slot = (r.a & 0xffffffff).to_u32()
+    let fd = t.pin(r.tid.to_i32(), slot)
+    if fd < 0 || virtual_slot(slot) || !(t.shmem.lookup(fd) is .Some(.Input)) ||
+        !r.same_slot(fd, slot) { return false }
+    t.hits = t.hits + 1
+    if slot >= FUSE_FIRST { t.high_hits = t.high_hits + 1 }
+    true
+}
+
 // A seccomp notification may outlive any guest slot change. Confirm
 // the current open description even on a hit and on every resample.
 fn Request.same_slot(r: Request, pin: i32, slot: u32) -> bool needs { Linux } {
@@ -216,7 +231,8 @@ fn Request.same_slot(r: Request, pin: i32, slot: u32) -> bool needs { Linux } {
 fn FileTables.ready_memory(t: FileTables, r: Request, number: u32) -> bool needs { Linux } {
     if t.shmem.is_empty() { return false }
     let pin = t.pin(r.tid.to_i32(), number)
-    pin >= 0 && t.shmem.contains(pin) && r.same_slot(pin, number)
+    let kind = t.shmem.lookup(pin) ?? { return false }
+    pin >= 0 && !(kind is .Input) && r.same_slot(pin, number)
 }
 
 fn FileTables.verified_slot(mut t: FileTables, r: Request) -> i32 needs { Linux } fails { std.os.Errno } {
@@ -1063,6 +1079,42 @@ test "anonymous pipe records require both directions and the actual descriptor b
         assert !pipe_pair_flags(first ^ 0x80000, second, flags)
         assert !pipe_pair_flags(first, second ^ 0x80000, flags)
         assert !pipe_pair_flags(first, second, flags | 0x80)
+    }
+}
+
+test "an input pin proves only the original read description at a direct stop" {
+    provide { Linux } {
+        let t = FileTables { limit: 2 }
+        defer t.release()
+        let tid = Linux.pid()
+        let mem = Linux.memfd(c"input", 1)?
+        defer close(mem)
+        let pin = open("/proc/self/fd/$mem", CLOEXEC, 0)?
+        let number = Linux.fcntl(pin, 1030, 3)?
+        defer close(number)
+        let slot = number.to_u32()
+        let r = Request { fd: -4, id: tid.to_u64() << 32, tid: tid.to_u32(), nr: 0, a: slot.to_u64(), b: 8, c: 1 }
+        t.record(tid, slot, pin, .None)
+        t.shmem.insert(pin, .Input)
+        assert !t.input_slot(r) && !t.transfer_memory(pin) && !t.ready_memory(r, slot)
+        let _ = t.exclusive.insert(tid)
+        assert t.input_slot(r) == same_stopped_file(tid, slot, pin)
+        r.nr = 1
+        assert !t.input_slot(r)
+        r.nr = 0
+        r.c = FILE_TRANSFER_LIMIT + 1
+        assert !t.input_slot(r)
+        r.c = 1
+        r.id = r.id + 1
+        assert !t.input_slot(r)
+        r.id = tid.to_u64() << 32
+        // A second open of the very same inode has its own offset.
+        let other = open("/proc/self/fd/$mem", CLOEXEC, 0)?
+        defer close(other)
+        let _ = Linux.dup(other, number)?
+        assert !t.input_slot(r)
+        t.remove_slots(tid, slot, slot)
+        assert t.shmem.is_empty() && !t.input_slot(r)
     }
 }
 

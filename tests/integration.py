@@ -25842,16 +25842,26 @@ with tempfile.TemporaryDirectory(dir="/tmp") as base:
 
     def test_file_readonly(self):
         program = Path(__file__).with_name("file_readonly.py").read_text()
+        helper = Path(__file__).with_name("outer_policy.py")
         source = self.dir / "readonly"
         source.mkdir()
         data = bytes(range(256)) * 512
         (source / "data").write_bytes(data)
-        for i, flags in enumerate(([], ["--fuse=false"], ["--fuse=compat"])):
-            with self.subTest(flags=flags):
+        cases = [([], None), (["--fuse=false"], None), (["--fuse=compat"], None)]
+        if TRACED:
+            cases.extend([([], "compare-files"), ([], "syscall-info")])
+        for i, (flags, policy) in enumerate(cases):
+            with self.subTest(flags=flags, policy=policy):
                 report = self.dir / f"reads{i}"
-                result = self.call(*flags, "--final-metrics-log", report, "do", "-v", f"{source}:/input:ro",
-                                   "python3", "-ISB", "-", stdin=program)
-                label, files, disk = result.rstrip().rsplit(" ", 2)
+                base = self.cmd
+                if policy:
+                    self.cmd = ["python3", "-ISB", str(helper), policy, *base]
+                try:
+                    result = self.call(*flags, "--final-metrics-log", report, "do", "-v", f"{source}:/input:ro",
+                                       "python3", "-ISB", "-", stdin=program)
+                finally:
+                    self.cmd = base
+                label, files, disk, memory = result.rstrip().rsplit(" ", 3)
                 self.assertEqual(label, "read-only files passed")
                 counts = {row.partition("{")[0]: int(row.split()[-1]) for row in report.read_text().splitlines()
                           if row.startswith("bvisor_vfs_")}
@@ -25861,6 +25871,11 @@ with tempfile.TemporaryDirectory(dir="/tmp") as base:
                 self.assertGreaterEqual(counts["bvisor_vfs_readonly_reads_total"], n * int(files))
                 self.assertGreaterEqual(counts["bvisor_vfs_cached_reads_total"], n * int(disk))
                 self.assertGreaterEqual(counts["bvisor_vfs_nowait_reads_total"], int(disk))
+                if self.transfer_stops(flags) and memory == "1" and not PROXY:
+                    if policy or PLATFORM == "ptrace":
+                        self.assertGreaterEqual(counts["bvisor_vfs_stdio_transfers_total"], 256)
+                    else:
+                        self.assertGreaterEqual(counts["bvisor_vfs_fast_stops_total"], 256)
                 self.assertEqual((source / "data").read_bytes(), data)
 
     def test_file_spaces(self):
