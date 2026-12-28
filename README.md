@@ -13,16 +13,16 @@ Each time is the [median of 30 runs](ARCHITECTURE.md#three-way-runtime-compariso
 
 | Workload | bVisor | gVisor | runc |
 | --- | ---: | ---: | ---: |
-| Run `/bin/true` | **22.9 ms** | 56.7 ms | 56.3 ms |
-| Shell pipeline | **25.7 ms** | 66.3 ms | 49.2 ms |
-| Launch 16 processes | **53.8 ms** | 109.1 ms | 63.8 ms |
-| Open and read a file 4,096 times | 1.67 s | 0.34 s | **0.10 s** |
-| Read and hash 128 MiB on JuiceFS (host FUSE) | 0.73 s | 0.78 s | **0.56 s** |
-| Clone a 128 MiB Git repo locally | 11.34 s | 4.78 s | **1.88 s** |
+| Run `/bin/true` | **20.9 ms** | 50.0 ms | 46.7 ms |
+| Shell pipeline | **26.7 ms** | 66.4 ms | 51.4 ms |
+| Launch 16 processes | **53.8 ms** | 111.1 ms | 59.5 ms |
+| Open and read a file 4,096 times | 1.26 s | 0.33 s | **0.10 s** |
+| Read and hash 128 MiB on JuiceFS (host FUSE) | 0.73 s | 0.77 s | **0.56 s** |
+| Clone a 128 MiB Git repo locally | 11.20 s | 4.69 s | **1.87 s** |
 
 All three runtimes used the same host and OCI bundle. They offer different levels of isolation.
 
-With [JuiceFS running inside bVisor](ARCHITECTURE.md#guest-fuse), reading and hashing 128 MiB took a median of **944 ms** over five fresh mounts. This separate test excludes startup and mounting.
+With [JuiceFS running inside bVisor](ARCHITECTURE.md#guest-fuse), reading and hashing 128 MiB took a median of **963 ms** over five fresh mounts. This separate test excludes startup and mounting.
 
 ## Install
 

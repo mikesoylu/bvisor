@@ -134,7 +134,7 @@ python3 -B tests/fuse_overhead.py --mounted
 
 The [test](tests/juicefs.sh) uses a delegated cgroup parent from the user systemd manager or `RB_CGROUP_ROOT`. It creates private user, mount, network and PID namespaces. It hides the host FUSE device, serves S3 on isolated loopback and formats a temporary JuiceFS volume using SQLite metadata. Only the test network is available to `--network=host` here. JuiceFS runs inside the sandbox with its disk cache disabled. The first guest creates, syncs, renames and reads a file, verifies symlink handling, permissions, timestamps, append and concurrent positional reads, then unmounts. A second guest starts a fresh daemon and verifies the entire file. The default payload is 10 MiB plus three bytes. The benchmark uses 128 MiB and five additional fresh mounts. Each timed interval covers opening the file, reading it and computing SHA-256 inside the guest. Launch and mount time are excluded. To compare two builds against the same data, set `RUNB_BASELINE=/path/to/older/runb` for `--benchmark`. The benchmark alternates the order of five pairs. The [ordinary I/O benchmark](tests/fuse_overhead.py) also accepts `--baseline`. Add `--mounted` to include a third condition with an idle guest mount. The test completes a FUSE attribute request before timing ordinary I/O.
 
-On 2026-12-28, reading and hashing 128 MiB through bVisor’s guest FUSE device took a median of **944.317 ms** over five fresh mounts (926.522–964.676 ms). The test used the same build and host as the [three-way comparison](#three-way-runtime-comparison). JuiceFS 1.4.2 ran inside the sandbox with the host FUSE device hidden. SQLite stored metadata and rclone 1.76.1 served S3 over loopback. All five SHA-256 digests computed with Python’s `hashlib.file_digest` matched. The host-mounted comparison uses `sha256sum` and includes the container lifecycle.
+On 2026-12-28, reading and hashing 128 MiB through bVisor’s guest FUSE device took a median of **962.840 ms** over five fresh mounts (938.476–994.418 ms). The test used the same build and host as the [three-way comparison](#three-way-runtime-comparison). JuiceFS 1.4.2 ran inside the sandbox with the host FUSE device hidden. SQLite stored metadata and rclone 1.76.1 served S3 over loopback. All five SHA-256 digests computed with Python’s `hashlib.file_digest` matched. The host-mounted comparison uses `sha256sum` and includes the container lifecycle.
 
 An earlier comparison on 2026-12-25, before decoder isolation, measured a median of 0.895 s with FUSE enabled by default and 1.171 s for the previous build with `--fuse` enabled. That is a 23.6% reduction in elapsed time. Five alternating pairs used JuiceFS 1.4.2, the same SQLite volume and a loopback S3 server running rclone 1.76.1. Times ranged from 0.810 to 0.947 s for the new build and 0.955 to 1.292 s for the previous one. All ten SHA-256 digests matched. The host FUSE device was hidden. The local release binaries had SHA-256 prefixes `bb3a851d` (previous) and `43191d59` (new).
 
@@ -2096,7 +2096,7 @@ The `--split-gaps` option gives each child a different page in every interval. `
 
 ### Three-way runtime comparison
 
-The [benchmark](tests/benchmark.py) ran on 2026-12-28 under Linux 6.12.122 on four Intel Xeon Platinum 8259CL vCPUs (x86-64). It compared the [local bVisor release build at `7e68964`](https://github.com/mikesoylu/bvisor/commit/7e68964549a76fac95576fc6131ce23844247c86), gVisor `runsc release-20261222.0` and upstream `runc 1.6.1`. The benchmark invokes each OCI runtime directly, without a Docker daemon or VM.
+The [benchmark](tests/benchmark.py) ran on 2026-12-28 under Linux 6.12.122 on four Intel Xeon Platinum 8259CL vCPUs (x86-64). It compared the [local bVisor release build at `3911b36`](https://github.com/mikesoylu/bvisor/commit/3911b3682b8ff5d1aa0d379aeef480456c7fec48), gVisor `runsc release-20261222.0` and upstream `runc 1.6.1`. The benchmark invokes each OCI runtime directly, without a Docker daemon or VM.
 
 ```sh
 make build
@@ -2106,18 +2106,20 @@ TMPDIR=/tmp python3 tests/benchmark.py --runsc /path/to/runsc --runc /path/to/ru
 
 Each CLI ran as the same unprivileged user. They shared one OCI bundle on tmpfs with a read-only root, a private network namespace and explicit single-UID and single-GID mappings. bVisor and gVisor used `--network=none --ignore-cgroups`. Vanilla runc received only the state directory, command, bundle and container ID. The driver rotates the first runtime on each iteration, verifies output and exit status, and measures wall time from CLI invocation through teardown. Each entry gives the median and 95th percentile in milliseconds over 30 runs after three warmups.
 
+In the shell loop, each `read v </marker` reopens the file and redirects standard input. A separate trace on this host showed one `openat`, two `fcntl`, two `dup2`, three `close` and six one-byte `read` calls per iteration. At 4,096 iterations that adds up to 4,096 open notifications and 53,248 register stops. The [verified input path](src/ptrace_platform.blood) saves a buffer copy and register rewrite on each read. The task still stops for every call. [gVisor's systrap platform](https://github.com/google/gvisor/blob/master/pkg/sentry/platform/systrap/README.md) uses a signal handler and shared memory to communicate with its kernel.
+
 The Git case runs `git clone --quiet --no-local /source.git /tmp/checkout` inside each container using Git 2.47.3. Before timing, the driver generates a one-commit repository with 2,048 deterministic binary files of 64 KiB each (128 MiB checked out, 128.10 MiB packed). Each run uses Git's upload-pack protocol and a fresh 512 MiB tmpfs. This avoids hardlinks and internet variability. Timing includes the checkout and checks of the commit ID, file count and first and last files. Real projects vary in file sizes, compressibility and history.
 
 | Workload | bVisor | gVisor | runc |
 | --- | ---: | ---: | ---: |
-| `/bin/true` | 22.865 / 31.334 | 56.657 / 105.107 | 56.274 / 83.955 |
-| Shell pipeline | 25.666 / 28.577 | 66.251 / 94.580 | 49.172 / 65.500 |
-| 16 fork and exec operations | 53.841 / 73.941 | 109.119 / 134.386 | 63.808 / 75.174 |
-| 64 shell file reads | 48.055 / 55.863 | 57.617 / 74.258 | 50.464 / 71.552 |
-| 1,024 shell file reads | 449.749 / 510.749 | 127.135 / 166.456 | 61.055 / 81.946 |
-| 4,096 shell file reads | 1670.303 / 1938.160 | 339.852 / 410.847 | 102.013 / 131.984 |
-| Host-mounted JuiceFS read + SHA-256 (128 MiB) | 729.186 / 808.080 | 781.947 / 853.608 | 564.257 / 617.402 |
-| Local Git clone (128 MiB) | 11342.748 / 12791.823 | 4775.506 / 5138.687 | 1875.884 / 2075.656 |
+| `/bin/true` | 20.879 / 25.046 | 50.003 / 52.932 | 46.684 / 75.669 |
+| Shell pipeline | 26.695 / 31.536 | 66.365 / 79.665 | 51.378 / 74.795 |
+| 16 fork and exec operations | 53.774 / 70.589 | 111.076 / 134.076 | 59.535 / 71.854 |
+| 64 shell file reads | 43.893 / 45.829 | 56.851 / 63.646 | 48.825 / 62.450 |
+| 1,024 shell file reads | 354.924 / 422.281 | 130.967 / 142.086 | 64.787 / 81.020 |
+| 4,096 shell file reads | 1264.260 / 1361.822 | 334.721 / 375.182 | 104.168 / 122.958 |
+| Host-mounted JuiceFS read + SHA-256 (128 MiB) | 727.534 / 784.169 | 768.491 / 896.946 | 556.313 / 578.557 |
+| Local Git clone (128 MiB) | 11202.587 / 11707.132 | 4693.058 / 5404.986 | 1865.848 / 2005.508 |
 
 The JuiceFS case gives all three runtimes the same read-only file bind from a host-side JuiceFS 1.4.2 mount. A local rclone 1.76.1 S3 server and SQLite metadata backed the volume. The fixture contained 128 MiB of random data in 32 objects. The test remounted the volume with `--cache-size 0`, requested page-cache eviction before each run and verified every digest against a host reference. Kernel and server caches can still affect timing. These numbers measure local S3 and include container startup and teardown. The [guest daemon test](#guest-fuse) measures a separate path.
 
