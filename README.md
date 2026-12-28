@@ -21,7 +21,7 @@ Each time is the [median of 30 runs](ARCHITECTURE.md#three-way-runtime-compariso
 | Serve 1,024 Node.js HTTP requests over 16 connections | 0.86 s | 1.03 s | **0.43 s** |
 | Edit TypeScript and request completions 64 times | 3.20 s | 2.88 s | **1.71 s** |
 | Read and hash 128 MiB on JuiceFS (host FUSE) | **0.54 s** | 0.79 s | 0.57 s |
-| Clone a 128 MiB Git repo locally | 5.48 s | 4.91 s | **1.92 s** |
+| Clone a 128 MiB Git repo locally | 4.21 s | 4.80 s | **1.89 s** |
 
 All three runtimes used the same host and OCI bundle for each workload. They offer different levels of isolation. These are standalone runs. Docker starts with full descriptor tracking.
 

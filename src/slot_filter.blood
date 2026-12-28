@@ -10,11 +10,28 @@ fn FilterConfig.defer_slots(c: FilterConfig) -> bool {
         !c.user_log && !c.trace_io && c.trace_calls == 0 && !c.shared_ipc && c.setup == 0
 }
 
+// The descriptor argument is an unsigned int, but the entire size_t
+// must fit the selected transfer range. Reload the syscall on a miss.
+priv fn low_scalar_rule(mut b: std.bytes.Bytes, nr: u32, slots: u32, minimum: u32, limit: u64, action: u32) {
+    let block = std.bytes.Bytes.new()
+    insn(mut block, 0x20, 0, 0, 16)
+    insn(mut block, 0x35, 6, 0, slots)
+    insn(mut block, 0x20, 0, 0, 36)
+    insn(mut block, 0x15, 0, 4, 0)
+    insn(mut block, 0x20, 0, 0, 32)
+    insn(mut block, 0x35, 0, 2, minimum)
+    insn(mut block, 0x25, 1, 0, limit.to_u32())
+    ret(mut block, action)
+    insn(mut block, 0x20, 0, 0, 0)
+    guarded(mut b, nr, block)
+}
+
 // Use the same predicate in both filters. The second filter changes
 // only ALLOW to TRACE. An existing NOTIFY, errno or kill has priority.
 // Linux truncates descriptor numbers and fcntl commands to 32 bits.
 fn low_slot_rules(mut b: std.bytes.Bytes, trace: bool) {
-    for nr in [0u32, 3, 33, 72] {
+    low_scalar_rule(mut b, 0, FUSE_FIRST, 1, FILE_TRANSFER_LIMIT, if trace { TRACE_SCALAR } else { ALLOW })
+    for nr in [3u32, 33, 72] {
         let block = std.bytes.Bytes.new()
         let action = if trace { TRACE_SCALAR | nr } else { ALLOW }
         if nr == 33 {
@@ -22,16 +39,7 @@ fn low_slot_rules(mut b: std.bytes.Bytes, trace: bool) {
             insn(mut block, 0x35, 3, 0, FUSE_FIRST)
         }
         insn(mut block, 0x20, 0, 0, 16)
-        if nr == 0 {
-            // Preserve the existing zero and oversized read routes
-            // even after the second filter is installed.
-            insn(mut block, 0x35, 6, 0, FUSE_FIRST)
-            insn(mut block, 0x20, 0, 0, 36)
-            insn(mut block, 0x15, 0, 4, 0)
-            insn(mut block, 0x20, 0, 0, 32)
-            insn(mut block, 0x15, 2, 0, 0)
-            insn(mut block, 0x25, 1, 0, FILE_TRANSFER_LIMIT.to_u32())
-        } else if nr == 72 {
+        if nr == 72 {
             // A fixed replacement can displace a virtual description.
             // A nonzero F_DUPFD search can only fill an empty slot.
             // Keep zero-minimum searches on the FUSE-aware path.
@@ -52,7 +60,14 @@ fn low_slot_rules(mut b: std.bytes.Bytes, trace: bool) {
 // pipe, pipe2 and clone3 already stop at TRACE. Retain the normal
 // clone flag checks in the main filter. A listener marker is never
 // sufficient to start AIO or arm a queue before the transition.
-fn initial_slot_filter(mut b: std.bytes.Bytes) {
+fn initial_slot_filter(mut b: std.bytes.Bytes, config: FilterConfig) {
+    // The listener can resume a pipeline buffer without a register
+    // stop. NOTIFY takes precedence over the later TRACE rule, so this
+    // also costs a notification before the first pipe. Limit reads to
+    // one or two pages on stdin. Other files and large sequential reads
+    // keep their initial ALLOW. Writes already stop from the outset.
+    low_scalar_rule(mut b, 0, 1, PIPE_ATOMIC.to_u32(), 2 * PIPE_ATOMIC, NOTIFY)
+    low_scalar_rule(mut b, 1, FUSE_FIRST, PIPE_ATOMIC.to_u32(), worker_write_limit(config), NOTIFY)
     low_slot_rules(mut b, false)
     for nr in [57u32, 58] { rule(mut b, nr, TRACE_SCALAR | nr) }
     for nr in [206u32, 244] {
@@ -221,6 +236,38 @@ test "a staged filter restores low slot stops and preserves both virtual operand
     cfg.native_sockets = true
     cfg.fixed_ids = .None
     assert !cfg.defer_slots()
+}
+
+test "staged bulk I/O keeps the listener across the descriptor transition" {
+    let cfg = FilterConfig { backend: .Systrap, file_worker: true, guest_fuse: true, virtual_udp: true,
+        native_sockets: true, fixed_ids: .Some((0, 0)), install_flags: .Some(0) }
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    let next = slot_filter()
+    for shared in [false, true] {
+        cfg.file_sends = shared
+        let first = workload_filter(cfg, FileRecheck { deferred: true })
+        let full = workload_filter(cfg)
+        for nr in [0u32, 1] {
+            data.put_u32_le(0, nr)
+            let limit = if nr == 0 { 8192u64 } else if shared { FILE_TRANSFER_LIMIT } else { WRITE_PROBE }
+            for fd in [0u32, 1, 3, FUSE_FIRST - 1, FUSE_FIRST, FUSE_END, 0xffffffff] {
+                data.put_u64_le(16, 0xff00000000 | fd.to_u64())
+                for count in [0u64, 4095, 4096, 8192, 8193, FILE_TRANSFER_LIMIT, FILE_TRANSFER_LIMIT + 1, 0x100001000] {
+                    data.put_u64_le(32, count)
+                    let low_read = nr == 0 && fd < FUSE_FIRST && count != 0 && count <= FILE_TRANSFER_LIMIT
+                    let bulk = count >= 4096 && count <= limit && (fd == 0 || (nr == 1 && fd < FUSE_FIRST))
+                    let initial = evaluate(first, data)?
+                    if bulk {
+                        assert initial == NOTIFY
+                        assert evaluate(full, data)? == (TRACE_SCALAR | nr)
+                    } else if low_read { assert initial == ALLOW }
+                    else { assert initial == evaluate(full, data)? }
+                    assert evaluate(next, data)? == (if low_read { TRACE_SCALAR } else { ALLOW })
+                }
+            }
+        }
+    }
 }
 
 test "initial creation and asynchronous requests require tracking and the new filter seals itself" {

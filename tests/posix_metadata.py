@@ -58,6 +58,10 @@ assert os.lseek(reader, 0, os.SEEK_CUR) == len(expected)
 assert os.read(other, 8192) == expected
 assert os.pread(queue, 80, 0) == expected
 if sys.argv[1:] == ["dispatch"]:
+    saved = os.dup(0)
+    os.dup2(queue, 0)
+    assert os.read(0, 4096) == expected and os.read(0, 4096) == b""
+    assert os.lseek(queue, 0, os.SEEK_SET) == 0
     fixed = os.dup2(queue, 640, inheritable=False)
     assert fixed == 640 and os.read(fixed, 80) == expected
     assert os.lseek(queue, 0, os.SEEK_CUR) == len(expected)
@@ -68,6 +72,8 @@ assert lib.mq_send(queue, b"a", 1, 1) == 0
 assert signal.sigtimedwait([signo], 2).si_code == -3
 assert os.pread(other, 80, 0) == record(1, 0, 0, 0)
 if sys.argv[1:] == ["dispatch"]:
+    os.dup2(saved, 0)
+    os.close(saved)
     os.close(fixed)
 
 # SIGEV_SIGNAL with signo 0 and SIGEV_NONE differ in the visible type.

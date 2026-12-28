@@ -15,6 +15,11 @@ now = socket.MSG_DONTWAIT
 once = getattr(socket, "MSG_WAITFORONE", 0x10000)
 sentinel = 0xfeedface
 
+if globals().get("bulk_alias", False):
+    # Activate descriptor tracking before testing a low alias.
+    for pipe_end in os.pipe():
+        os.close(pipe_end)
+
 
 def batch(fd, count, flags, data, *, fault=-1, error=0, length=1, timed=False):
     width = max(1, length)
@@ -97,6 +102,17 @@ def pending_io(writer, reader, alias):
         for call in calls:
             error()
             consume(call)
+        if globals().get("bulk_alias", False):
+            # The listener must check the live socket even on stdin.
+            saved = os.dup(0)
+            os.dup2(fd, 0)
+            try:
+                for call in (lambda: os.read(0, 4096), lambda: os.write(0, bytes(8192))):
+                    error()
+                    consume(call)
+            finally:
+                os.dup2(saved, 0)
+                os.close(saved)
         error()
         assert os.read(fd, 0) == b"" and os.readv(fd, [bytearray()]) == 0
         assert os.writev(fd, [b""]) == 0

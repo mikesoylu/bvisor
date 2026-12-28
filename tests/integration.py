@@ -30096,6 +30096,10 @@ os.write(1, b"UDP cursors restored\n")
 
     def test_ip_receive_sequences(self):
         source = Path(__file__).with_name("ip_receive_sequences.py").read_text()
+        if self.transfer_stops([]):
+            # Metrics turn off the staged filter. Exercise it separately.
+            out = self.call("do", "python3", "-ISB", "-", stdin="bulk_alias = True\n" + source)
+            self.assertEqual(out, "TCP receive sequences passed\n")
         for i, flags in enumerate(([], ["--network=sandbox"], ["--fuse=compat"])):
             with self.subTest(flags=flags):
                 final = self.dir / f"recv-sequences-{i}"
