@@ -29,6 +29,8 @@ struct PendingTranslation {
 }
 
 struct CloneTracer {
+    staged_slots: bool = false
+    slot_install: Option<SlotInstall> = .None
     backend: TrapPlatform = .Notify
     // An unaccepted server half has no fd for SO_PEERCRED. A complete
     // creation history can still establish that only PID 1 could have
@@ -317,6 +319,32 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
         info[8] = std.bytes.load_u64_le(regs, 72)
         info[9] = std.bytes.load_u64_le(regs, 64)
     }
+    if tracer.staged_slots && !kernel.system_guest {
+        if event[0] == 317 {
+            // Direct filter installation is forbidden, even if the
+            // caller supplied the same arguments as our transition.
+            task_frame(tid, 317, mut regs)?
+            regs.put_u64_le(120, 0xffffffffffffffff)
+            regs.put_u64_le(80, 0xffffffffffffffff)
+            platform_set(tid, mut regs)?
+            let _ = Linux.trace(101, 7, pid, 0, 0)?
+            return
+        }
+        if kernel.vfs.tables.deferred == tid && slot_trigger(event[0]) {
+            task_frame(tid, event[0], mut regs)?
+            install_slots(mut tracer, kernel, tid, move regs)?
+            return
+        }
+        if event[0] == 206 || event[0] == 244 || (event[0] == 56 && (info[4] & 0x10100) != 0) {
+            lifetime_notification(mut tracer, tid, move regs)?
+            return
+        }
+        if event[0] == 56 || event[0] == 57 || event[0] == 58 {
+            if event[0] == 58 { kernel.shared_vm = true }
+            let _ = Linux.trace(101, 7, pid, 0, 0)?
+            return
+        }
+    }
     if kernel.vfs.tables.stdio.tid == tid { kernel.vfs.tables.verify_stdio(tid, .None) }
     // A lone launch leader cannot race its own verified input slot.
     // Resume the original read under its credentials, with Linux doing
@@ -547,7 +575,9 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
         ensure((options & ~PIPE_OPTIONS) == 0, "unexpected pipe mode")?
         observe_call(mut kernel, Request { fd: -1, id: 0, tid: tid.to_u32(), nr: event[0].to_u32(),
             a: std.bytes.load_u64_le(regs, 112), b: options.to_u64(), c: 0 }, false)
-        let track = kernel.vfs.tables.exclusive.contains(tid)
+        // After a table has been shared, a verified last member
+        // can establish fresh pipe identities at both register stops.
+        let track = kernel.vfs.tables.sole_stopped_task(tid)
         if track {
             let before: Option<(u32, u32)> = .None
             if kernel.aio.is_empty() && kernel.io_rings.is_empty() {
@@ -820,6 +850,9 @@ priv fn platform_syscall(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec
     regs.put_u64_le(96, op.parent)
     regs.put_u64_le(56, op.child)
     regs.put_u64_le(72, op.tls)
+    // Preserve the existing clone notification for a translated
+    // thread birth. The sixth word is unused on legacy amd64 clone.
+    if tracer.staged_slots { regs.put_u64_le(64, SLOT_LISTENER.to_u64()) }
     platform_set(tid, mut regs)?
     let _ = Linux.trace(101, 24, pid, 0, 0)?
 }
@@ -832,7 +865,7 @@ priv fn finish_translation(pid: i32, original: [u8], pids: SystemPids) needs { L
     let regs = platform_regs(pid)?
     ensure(std.bytes.load_u64_le(regs, 128) == std.bytes.load_u64_le(original, 128), "unexpected syscall return site")?
     pid_group_reply(pids, pid, original, mut regs)
-    for off in [120u64, 112u64, 104u64, 96u64, 56u64, 72u64] {
+    for off in [120u64, 112u64, 104u64, 96u64, 56u64, 72u64, 64u64] {
         regs.put_u64_le(off, std.bytes.load_u64_le(original, off))
     }
     platform_set(pid, mut regs)?
@@ -980,6 +1013,10 @@ priv fn platform_stop(mut tracer: CloneTracer, mut kernel: Kernel, tasks: Vec<Ta
     let pid = tid.to_i64()
     let event = status >> 8
     let sig = status & 255
+    if kernel.vfs.tables.deferred == tid && tracer.slot_install.is_some() {
+        finish_slots(mut tracer, mut kernel, tid, event, sig)?
+        return
+    }
     if kernel.system_guest && kernel.pids.gates.contains(tid) {
         nested_stop(mut kernel, tid, event, sig)?
         return

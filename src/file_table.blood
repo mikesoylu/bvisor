@@ -47,6 +47,9 @@ enum MemoryPin { Ready, Private, Input }
 struct WatchedFile { number: i32, socket: bool = false }
 
 struct FileTables {
+    // No pin, weak witness or cached flag for the initial leader until
+    // its second slot filter has taken effect. Exec jobs stay tracked.
+    deferred: i32 = -1
     epoll: EpollTables = EpollTables {}
     initial: Map<u32, InstalledFlag> = Map.new<u32, InstalledFlag>()
     initial_hits: u64 = 0
@@ -95,8 +98,12 @@ struct FileTables {
 }
 
 // Bound both supervisor files and the cost of copying tables on fork.
-// Constrained supervisors and overflow slots keep using one-shot pins.
 const FILE_SLOTS: u64 = 8192
+
+// Deferred tasks, constrained supervisors and overflow slots use one-shot pins.
+fn FileTables.capacity(t: FileTables, tid: i32) -> u64 {
+    if t.deferred == tid { 0 } else { t.limit }
+}
 
 fn FileTables.start(mut t: FileTables) needs { Linux } fails { std.os.Errno } {
     let bounds: Vec<u64> = [0, 0]
@@ -164,13 +171,13 @@ priv fn FileTables.record(mut t: FileTables, tid: i32, slot: u32, pin: i32, cloe
 fn FileTables.publish(mut t: FileTables, r: Request, file: i32, flags: u32)
     -> bool needs { Linux } fails { std.os.Errno } {
     let slot = r.place_file(file, flags)?
-    if t.refs.len() >= t.limit || t.used >= FILE_SLOTS { return false }
+    if t.refs.len() >= t.capacity(r.tid.to_i32()) || t.used >= FILE_SLOTS { return false }
     t.record(r.tid.to_i32(), slot, file, .Some((flags >> 19) & 1))
     true
 }
 
 fn FileTables.alias(mut t: FileTables, tid: i32, slot: u32, file: i32, flags: u32) needs { Linux } {
-    if t.used < FILE_SLOTS && t.refs.contains(file) {
+    if t.deferred != tid && t.used < FILE_SLOTS && t.refs.contains(file) {
         t.record(tid, slot, file, .Some((flags >> 19) & 1))
     }
 }
@@ -289,7 +296,7 @@ fn FileTables.adopt_file(mut t: FileTables, r: Request, file: i32) -> FileBorrow
     // Keep ordinary linked files and private directory streams.
     // Do not pin transport peers or anonymous descriptions.
     let temp = FileBorrow { fd: file, temporary: true }
-    if t.refs.len() >= t.limit || t.used >= FILE_SLOTS { return temp }
+    if t.refs.len() >= t.capacity(tid) || t.used >= FILE_SLOTS { return temp }
     let st = stat_words(file) ?? { return temp }
     if !t.importable_file(r, file, st) { return temp }
     t.keep_import(tid, slot, file, st)
@@ -340,7 +347,7 @@ fn FileTables.import_directory(mut t: FileTables, r: Request, slot: u64, file: i
     -> FileBorrow needs { Linux } {
     let tid = r.tid.to_i32()
     let temp = FileBorrow { fd: file, temporary: true }
-    if slot > 0x7fffffff || t.refs.len() >= t.limit || t.used >= FILE_SLOTS ||
+    if slot > 0x7fffffff || t.refs.len() >= t.capacity(tid) || t.used >= FILE_SLOTS ||
         !t.exclusive.contains(tid) || (t.private_tmpfs.is_empty() && t.overlay_ids.is_empty()) { return temp }
     let flags = Linux.fcntl(file, 3, 0) ?? { return temp }
     let st = stat_words(file) ?? { return temp }
@@ -374,7 +381,7 @@ priv fn FileTables.importable_file(mut t: FileTables, r: Request, file: i32, st:
 fn FileTables.remember_slot(mut t: FileTables, r: Request, flags: u64, tasks: Vec<Task>, closer: i32) needs { Linux } {
     let slot = (r.a & 0xffffffff).to_u32()
     let tid = r.tid.to_i32()
-    if t.refs.len() >= t.limit || t.used >= FILE_SLOTS || slot > 0x7fffffff ||
+    if t.refs.len() >= t.capacity(tid) || t.used >= FILE_SLOTS || slot > 0x7fffffff ||
         (flags & 0x200000) != 0 || !t.flag_reader(r) || !r.valid() { return }
     let (fd, mark) = slot_reference(tid, slot) ?? { return }
     let bit = ((flags >> 19) & 1).to_u32()
@@ -424,7 +431,7 @@ priv fn slot_reference(tid: i32, slot: u32) -> (i32, Option<PipeIdentity>)
 // against the stopped task before publishing a single reference.
 fn FileTables.created_pipe(mut t: FileTables, tid: i32, address: u64, options: u32,
     before: Option<(u32, u32)>) needs { Linux } {
-    if !t.exclusive.contains(tid) || t.refs.len() >= t.limit || t.used + 2 > FILE_SLOTS { return }
+    if !t.sole_stopped_task(tid) || t.refs.len() >= t.limit || t.used + 2 > FILE_SLOTS { return }
     let .Some(pair) = stopped_bytes(tid, address, 8) else { return }
     let read = std.bytes.load_u32_le(pair, 0)
     let write = std.bytes.load_u32_le(pair, 4)
@@ -531,6 +538,7 @@ fn FileTables.pipe_attributes(mut t: FileTables, r: Request) -> Option<std.bytes
 
 fn FileTables.flag_reader(t: FileTables, r: Request) -> bool {
     let tid = r.tid.to_i32()
+    if t.deferred == tid { return false }
     if t.exclusive.contains(tid) { return true }
     r.at_transfer_stop() && r.nr == 72 && (r.b & 0xffffffff) == 1 && t.sole_stopped_task(tid)
 }
@@ -618,7 +626,7 @@ fn FileTables.range_flags(mut t: FileTables, tid: i32, first: u32, last: u32, bi
 // slot. A peer can still replace the slot in a shared table. Take only
 // a verified anonymous shmem description and recheck it on every use.
 fn FileTables.created_memory(mut t: FileTables, tid: i32, result: u64, flags: u32) -> bool needs { Linux } {
-    if result > 0x7fffffff || t.refs.len() >= t.limit || t.used >= FILE_SLOTS { return false }
+    if result > 0x7fffffff || t.refs.len() >= t.capacity(tid) || t.used >= FILE_SLOTS { return false }
     let task = Linux.pidfd(434, tid.to_i64(), 128) ?? { return false }
     defer close(task.to_i32())
     let file = Linux.get_task_fd(438, task, result.to_i64(), 0) ?? { return false }
@@ -669,7 +677,7 @@ fn FileTables.born(mut t: FileTables, parent: i32, child: i32, mode: FileSharing
 // This is independent of the slot's flag epoch. Only a fresh
 // observation after the last departure can establish that bit.
 fn FileTables.sole_stopped_task(t: FileTables, tid: i32) -> bool {
-    if t.limit == 0 || tid <= 0 { return false }
+    if t.capacity(tid) == 0 || tid <= 0 { return false }
     if t.exclusive.contains(tid) { return true }
     let .Some(id) = t.owners.lookup(tid) else { return false }
     let .Some(table) = t.tables.get_view(id) else { return false }
@@ -679,7 +687,7 @@ fn FileTables.sole_stopped_task(t: FileTables, tid: i32) -> bool {
 // This test is specific to an unaddressed send in the issuing task.
 // A sibling may still change the slot right up to the kernel lookup.
 fn FileTables.thread_sender(t: FileTables, tid: i32) -> bool {
-    if t.limit == 0 || tid <= 0 { return false }
+    if t.capacity(tid) == 0 || tid <= 0 { return false }
     let .Some(id) = t.owners.lookup(tid) else { return false }
     let .Some(table) = t.tables.get_view(id) else { return false }
     table.tracked_sharing && table.threads_only && table.members > 1
@@ -736,7 +744,7 @@ fn FileTables.count_installed(mut t: FileTables, tid: i32, slot: u32) {
 // with a solitary table and compare the live slot before reuse.
 fn FileTables.observe_anonymous(mut t: FileTables, r: Request, slot: u32, fd: i32, flags: u32) needs { Linux } {
     let tid = r.tid.to_i32()
-    if t.refs.len() >= t.limit || t.used >= FILE_SLOTS || t.anonymous_watches.len() >= 64 ||
+    if t.refs.len() >= t.capacity(tid) || t.used >= FILE_SLOTS || t.anonymous_watches.len() >= 64 ||
         !t.sole_stopped_task(tid) { return }
     match r.nr {
         253 | 283 | 284 | 290 | 294 | 434 => {},
@@ -788,7 +796,7 @@ fn FileTables.queue_slot(t: FileTables, tid: i32, slot: u32) -> bool {
 // New opens always install FD_CLOEXEC. A restored descriptor can
 // supply the slot bit that the loader just installed.
 fn FileTables.observe_queue(mut t: FileTables, tid: i32, slot: u32, fd: i32, bit: u32 = 1) needs { Linux } {
-    if t.queue_watches.len() >= QUEUE_WATCH_LIMIT || t.refs.len() >= t.limit || t.used >= FILE_SLOTS { return }
+    if t.queue_watches.len() >= QUEUE_WATCH_LIMIT || t.refs.len() >= t.capacity(tid) || t.used >= FILE_SLOTS { return }
     if t.next_queue == 0xffffffffffffffff { return }
     let edge = identity_watch(fd) ?? { return }
     t.queue_watches.insert(edge, QueueWatch { watched: fd, serial: t.next_queue })
@@ -997,16 +1005,11 @@ fn table_close_filter(mut b: std.bytes.Bytes) {
 // tracer can run. Stack this rule immediately after closing the listener
 // in the guest, before any application code runs. CLOEXEC alone
 // invalidates flags. Never skip UNSHARE, even for high slots.
-// If an OCI filter follows, it seals SET_MODE_FILTER. Otherwise we do.
-fn table_range_policy(oci: bool) -> std.bytes.Bytes {
+// An OCI profile seals SET_MODE_FILTER itself. A deferred leader
+// routes it through an unconditional denial at the register stop.
+priv fn table_range_policy(oci: bool, deferred: bool = false) -> std.bytes.Bytes {
     let b = filter_header()
-    if !oci {
-        let seal = std.bytes.Bytes.new()
-        insn(mut seal, 0x20, 0, 0, 16)
-        rule(mut seal, 1, EPERM)
-        ret(mut seal, ALLOW)
-        guarded(mut b, 317, seal)
-    }
+    if !oci { seal_slot_filter(mut b, deferred) }
     rule(mut b, 436, TRACE_SCALAR | 436)
     ret(mut b, ALLOW)
     b

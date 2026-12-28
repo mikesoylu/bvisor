@@ -122,6 +122,13 @@ if tracked:
             if time.monotonic() >= deadline:
                 raise
             time.sleep(.002)
+    # The original pipe proved that the tracer saw the last peer go
+    # away. A fresh pair can now be verified at both creation stops.
+    new_r, new_w = os.pipe()
+    new_alias = fcntl.fcntl(new_w, fcntl.F_DUPFD, 10)
+    assert resize(new_alias, 4096) == 4096 and capacity(new_r) == 4096
+    for fd in (new_r, new_w, new_alias):
+        os.close(fd)
 os.close(w)
 os.close(r)
 print("pipe sizes passed")

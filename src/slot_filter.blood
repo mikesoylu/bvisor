@@ -1,0 +1,260 @@
+namespace bvisor
+
+// A fresh application leader cannot have created a second task, a
+// pipe or a queue registration yet. Leave the low, nonvirtual slots
+// in the caller until one of these operations needs lifetime events.
+// The launcher for separate exec jobs always gets the full filter.
+fn FilterConfig.defer_slots(c: FilterConfig) -> bool {
+    c.backend is .Systrap && c.file_tables() && c.native_sockets && c.fixed_ids.is_some() &&
+        !c.docker && !c.system_guest && !c.fuse_compat && !c.udp_compat && !c.iouring &&
+        !c.user_log && !c.trace_io && c.trace_calls == 0 && !c.shared_ipc && c.setup == 0
+}
+
+// Use the same predicate in both filters. The second filter changes
+// only ALLOW to TRACE. An existing NOTIFY, errno or kill has priority.
+// Linux truncates descriptor numbers and fcntl commands to 32 bits.
+fn low_slot_rules(mut b: std.bytes.Bytes, trace: bool) {
+    for nr in [0u32, 3, 33, 72] {
+        let block = std.bytes.Bytes.new()
+        let action = if trace { TRACE_SCALAR | nr } else { ALLOW }
+        if nr == 33 {
+            insn(mut block, 0x20, 0, 0, 24)
+            insn(mut block, 0x35, 3, 0, FUSE_FIRST)
+        }
+        insn(mut block, 0x20, 0, 0, 16)
+        if nr == 0 {
+            // Preserve the existing zero and oversized read routes
+            // even after the second filter is installed.
+            insn(mut block, 0x35, 6, 0, FUSE_FIRST)
+            insn(mut block, 0x20, 0, 0, 36)
+            insn(mut block, 0x15, 0, 4, 0)
+            insn(mut block, 0x20, 0, 0, 32)
+            insn(mut block, 0x15, 2, 0, 0)
+            insn(mut block, 0x25, 1, 0, FILE_TRANSFER_LIMIT.to_u32())
+        } else if nr == 72 {
+            // A fixed replacement can displace a virtual description.
+            // A nonzero F_DUPFD search can only fill an empty slot.
+            // Keep zero-minimum searches on the FUSE-aware path.
+            insn(mut block, 0x35, 8, 0, FUSE_FIRST)
+            insn(mut block, 0x20, 0, 0, 24)
+            rule(mut block, 2, action)
+            insn(mut block, 0x15, 1, 0, 0)
+            insn(mut block, 0x15, 0, 3, 1030)
+            insn(mut block, 0x20, 0, 0, 32)
+            insn(mut block, 0x15, 1, 0, 0)
+        } else { insn(mut block, 0x35, 1, 0, FUSE_FIRST) }
+        ret(mut block, action)
+        insn(mut block, 0x20, 0, 0, 0)
+        guarded(mut b, nr, block)
+    }
+}
+
+// pipe, pipe2 and clone3 already stop at TRACE. Retain the normal
+// clone flag checks in the main filter. A listener marker is never
+// sufficient to start AIO or arm a queue before the transition.
+fn initial_slot_filter(mut b: std.bytes.Bytes) {
+    low_slot_rules(mut b, false)
+    for nr in [57u32, 58] { rule(mut b, nr, TRACE_SCALAR | nr) }
+    for nr in [206u32, 244] {
+        let gate = std.bytes.Bytes.new()
+        lifetime_action(mut gate, nr)
+        guarded(mut b, nr, gate)
+    }
+}
+
+fn slot_filter() -> std.bytes.Bytes {
+    let b = filter_header()
+    seal_slot_filter(mut b, false)
+    low_slot_rules(mut b, true)
+    ret(mut b, ALLOW)
+    b
+}
+
+fn seal_slot_filter(mut b: std.bytes.Bytes, deferred: bool) {
+    let seal = std.bytes.Bytes.new()
+    insn(mut seal, 0x20, 0, 0, 16)
+    rule(mut seal, 1, if deferred { TRACE_SCALAR | 317 } else { EPERM })
+    ret(mut seal, ALLOW)
+    guarded(mut b, 317, seal)
+}
+
+fn slot_trigger(nr: u64) -> bool {
+    match nr {
+        22 | 56 | 57 | 58 | 206 | 244 | 293 | 435 => true,
+        _ => false,
+    }
+}
+
+// Only the initial thread can be here, and only before it can share
+// memory or issue asynchronous I/O. Never read a filter from a guest
+// pointer. Supply the whole sock_fprog and its body in one private,
+// writable anonymous VMA below the amd64 red zone. No user instruction
+// runs between the entry and exit stops.
+struct SlotInstall {
+    address: u64
+    saved: std.bytes.Bytes
+    original: std.bytes.Bytes
+}
+
+priv fn slot_data(tid: i32, address: u64, data: [u8]) needs { Linux } fails { Error, std.os.Errno } {
+    let src = copy_in(data)?
+    defer Linux.free(src)
+    ensure(Linux.write_init(tid, [src, data.len()], 1, [address, data.len()], 1, 0)? == data.len().to_i64(),
+        "short descriptor filter copy")?
+}
+
+priv fn slot_program(address: u64, code: [u8]) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    data.push_u64_le(code.len() / 8)
+    data.push_u64_le(address + 16)
+    data.push_bytes(code)
+    data
+}
+
+fn install_slots(mut tracer: CloneTracer, k: Kernel, tid: i32, move regs: std.bytes.Bytes)
+    needs { Linux } fails { Error, std.os.Errno } {
+    ensure(tracer.staged_slots && tid == k.init_pid && tracer.spaces.alone(tid) &&
+        k.vfs.tables.exclusive.contains(tid) && !k.vfs.tables.owners.contains(tid) &&
+        tracer.slot_install.is_none(), "descriptor transition needs a private leader")?
+    let ip = std.bytes.load_u64_le(regs, 128)
+    let sp = std.bytes.load_u64_le(regs, 152)
+    let maps = open("/proc/$tid/maps", CLOEXEC, 0)?
+    defer close(maps)
+    let address = if sp > 5120 { (sp - 1024) & 0xfffffffffffffff0 } else { 0u64 }
+    let code = slot_filter()
+    let size = code.len() + 16
+    ensure(size <= 880, "descriptor filter exceeds scratch space")?
+    // An application may switch to a tiny stack or one backed by a
+    // shared mapping. Try the original stack only after checking its
+    // current VMA too. Neither stack address is trusted.
+    if !private_task_input(maps, address, size) {
+        if dump_identity(proc_numeric("/proc/$tid/stat")) is .Some(image) && image.1 > 5120 {
+            address = (image.1 - 1024) & 0xfffffffffffffff0
+        }
+    }
+    let data = slot_program(address, code)
+    if ip < 2 || (stopped_bytes(tid, ip - 2, 2) ?? std.bytes.Bytes.new()).view_of() != b"\x0f\x05" ||
+        !private_task_input(maps, address, data.len()) {
+        // An unusual stack may be shared or read-only. Don't write to
+        // it or proceed to an operation requiring the missing events.
+        regs.put_u64_le(120, 0xffffffffffffffff)
+        regs.put_u64_le(80, 0xfffffffffffffff2)
+        platform_set(tid, mut regs)?
+        let _ = Linux.trace(101, 7, tid.to_i64(), 0, 0)?
+        return
+    }
+    let saved = stopped_bytes(tid, address, data.len()) ?? { fail Error { message: "descriptor stack unavailable" } }
+    slot_data(tid, address, data)?
+    let entry = regs.clone()
+    entry.put_u64_le(120, 317)
+    entry.put_u64_le(112, 1)
+    entry.put_u64_le(104, 0)
+    entry.put_u64_le(96, address)
+    tracer.slot_install = .Some(SlotInstall { address, saved, original: regs })
+    platform_set(tid, mut entry)?
+    let _ = Linux.trace(101, 24, tid.to_i64(), 0, 0)?
+}
+
+// Restore the exact bytes before signal delivery. Retry the original
+// instruction through the stacked filters. The guest cannot request
+// this transition by calling seccomp itself.
+fn finish_slots(mut tracer: CloneTracer, mut k: Kernel, tid: i32, event: u32, sig: u32)
+    needs { Linux } fails { Error, std.os.Errno } {
+    ensure(event == 0 && sig == 133 && tid == k.init_pid, "unexpected descriptor filter stop")?
+    let pending = std.mem.replace(mut tracer.slot_install, .None) ?? { fail Error { message: "missing descriptor filter" } }
+    let regs = platform_regs(tid)?
+    let original = pending.original
+    let ip = std.bytes.load_u64_le(original, 128)
+    ensure(std.bytes.load_u64_le(regs, 120) == 317 && std.bytes.load_u64_le(regs, 128) == ip &&
+        std.bytes.load_u64_le(regs, 112) == 1 && std.bytes.load_u64_le(regs, 104) == 0 &&
+        std.bytes.load_u64_le(regs, 96) == pending.address, "unexpected descriptor filter return")?
+    slot_data(tid, pending.address, pending.saved)?
+    if std.bytes.load_u64_le(regs, 80) == 0 {
+        k.vfs.tables.deferred = -1
+        original.put_u64_le(80, std.bytes.load_u64_le(original, 120))
+        original.put_u64_le(128, ip - 2)
+    } else { original.put_u64_le(80, std.bytes.load_u64_le(regs, 80)) }
+    original.put_u64_le(120, 0xffffffffffffffff)
+    platform_set(tid, mut original)?
+    let _ = Linux.trace(101, 7, tid.to_i64(), 0, 0)?
+}
+
+test "a staged filter restores low slot stops and preserves both virtual operands" {
+    let cfg = FilterConfig { backend: .Systrap, file_worker: true, guest_fuse: true, virtual_udp: true,
+        native_sockets: true, fixed_ids: .Some((0, 0)), install_flags: .Some(0) }
+    assert cfg.defer_slots()
+    let first = workload_filter(cfg, FileRecheck { deferred: true })
+    let next = slot_filter()
+    let full = workload_filter(cfg)
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [0u32, 3, 33, 72] {
+        data.put_u32_le(0, nr)
+        for src in [0u32, 7, FUSE_FIRST - 1, FUSE_FIRST, FUSE_END - 1, FUSE_END, 0xffffffff] {
+            data.put_u64_le(16, 0xff00000000 | src.to_u64())
+            for arg in [0u32, 1, 2, 4, FUSE_FIRST - 1, FUSE_FIRST, FUSE_END, 1030, 1031] {
+                data.put_u64_le(24, 0xff00000000 | arg.to_u64())
+                for count in [0u64, 1, 10, FILE_TRANSFER_LIMIT + 1, 0x100000001] {
+                    data.put_u64_le(32, count)
+                    let fast = src < FUSE_FIRST && (nr != 0 || (count != 0 && count <= FILE_TRANSFER_LIMIT)) &&
+                        (nr != 33 || arg < FUSE_FIRST) &&
+                        (nr != 72 || arg == 2 || ((arg == 0 || arg == 1030) && count != 0))
+                    if fast {
+                        assert evaluate(first, data)? == ALLOW
+                        assert evaluate(next, data)? == (TRACE_SCALAR | nr)
+                    } else {
+                        assert evaluate(first, data)? == evaluate(full, data)?
+                        assert evaluate(next, data)? == ALLOW
+                    }
+                }
+            }
+        }
+    }
+    cfg.udp_compat = true
+    assert !cfg.defer_slots()
+    cfg.udp_compat = false
+    cfg.fuse_compat = true
+    assert !cfg.defer_slots()
+    cfg.fuse_compat = false
+    cfg.native_sockets = false
+    assert !cfg.defer_slots()
+    cfg.native_sockets = true
+    cfg.fixed_ids = .None
+    assert !cfg.defer_slots()
+}
+
+test "initial creation and asynchronous requests require tracking and the new filter seals itself" {
+    let cfg = FilterConfig { backend: .Systrap, file_worker: true, guest_fuse: true,
+        native_sockets: true, fixed_ids: .Some((0, 0)), install_flags: .Some(0) }
+    let first = workload_filter(cfg, FileRecheck { deferred: true })
+    let late = table_range_policy(false, true)
+    let next = slot_filter()
+    let data = std.bytes.Bytes.zeroed(64)
+    data.put_u32_le(4, 0xc000003e)
+    for nr in [22u32, 56, 57, 58, 206, 244, 293, 435] {
+        assert slot_trigger(nr.to_u64())
+        data.put_u32_le(0, nr)
+        assert evaluate(first, data)? == (TRACE_SCALAR | nr)
+    }
+    data.put_u32_le(0, 56)
+    for marker in [0u32, SLOT_LISTENER] {
+        data.put_u32_le(56, marker)
+        for flags in [0x20000000u64, 0x800000, 0x100000011] {
+            data.put_u64_le(16, flags)
+            assert evaluate(first, data)? == EPERM
+        }
+        for flags in [0x100u64, 0x3d0f00, 0x7d0f00] {
+            data.put_u64_le(16, flags)
+            assert evaluate(first, data)? == (if marker == 0 { TRACE_SCALAR | 56 } else { NOTIFY })
+        }
+    }
+    data.put_u32_le(0, 317)
+    data.put_u64_le(16, 1)
+    assert evaluate(first, data)? == ALLOW
+    assert evaluate(late, data)? == (TRACE_SCALAR | 317)
+    assert evaluate(next, data)? == EPERM
+    data.put_u32_le(24, 8)
+    assert evaluate(first, data)? == EPERM
+    data.put_u32_le(0, 436)
+    assert evaluate(late, data)? == (TRACE_SCALAR | 436)
+}

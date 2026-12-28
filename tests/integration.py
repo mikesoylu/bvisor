@@ -25638,6 +25638,21 @@ with tempfile.TemporaryDirectory(dir="/tmp") as base:
                 # recognize the shmem superblock of their created file.
                 self.assertGreaterEqual(count, 92)
 
+    @unittest.skipUnless(TRACED, "requires tracked pipe sizes")
+    def test_file_slot_transition(self):
+        if not self.transfer_stops([]):
+            self.skipTest("requires tracked descriptors")
+        program = Path(__file__).with_name("slot_filter.py").read_text()
+        inherited = next(int(line.split()[1]) for line in Path("/proc/self/status").read_text().splitlines()
+                         if line.startswith("Seccomp:"))
+        staged = PLATFORM != "ptrace" and not inherited
+        config = self.configure("python3", "-ISB", "-c", program, "pipe", str(int(staged)))
+        for mode in ("pipe", "fork", "thread", "aio", "queue"):
+            with self.subTest(mode=mode):
+                config["process"]["args"][-2] = mode
+                self.save(config)
+                self.assertEqual(self.call("run", "-b", self.bundle, mode), "descriptor lifetime passed\n")
+
     def test_file_pipe_size(self):
         import fcntl
         program = Path(__file__).with_name("file_pipe_size.py").read_text()
