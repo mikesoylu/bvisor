@@ -51,7 +51,7 @@ runb --strace --strace-syscalls=uname do /bin/uname -r
 runb run --bundle ./my-oci-bundle demo
 ```
 
-`do` uses the host’s system tools read-only. `run` uses your own bundle. To build from source, install [Blood](https://github.com/anomalyco/blood#get-started) 0.0.19 and run `make` to produce `./runb`.
+`do` uses the host’s system tools read-only. `run` uses your own bundle. To build from source, install [Blood](https://github.com/anomalyco/blood#get-started) 0.0.25 and run `make` to produce `./runb`.
 
 ## Run Docker inside bVisor
 
