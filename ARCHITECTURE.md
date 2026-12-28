@@ -2133,6 +2133,49 @@ The JuiceFS case gives all three runtimes the same read-only file bind from a ho
 
 Point `--juicefs-file` at a 128 MiB file on an existing JuiceFS mount. The driver checks the filesystem type and file size before timing. Omit that option to run the other workloads without JuiceFS.
 
+#### Node.js and code completion
+
+These cases used the same host, runtime versions and timing method as the three-way comparison above, with the CI build of bVisor at `f08b709`. Each cell gives the median and p95 in milliseconds over 30 runs after three warmups.
+
+| Workload | bVisor | gVisor | runc |
+| --- | ---: | ---: | ---: |
+| Node.js, one HTTP request | 140.136 / 163.719 | 173.953 / 202.229 | 116.715 / 139.902 |
+| Node.js, 1,024 HTTP requests | 828.134 / 1046.224 | 960.260 / 1174.461 | 425.367 / 596.461 |
+| TypeScript, 64 edits and completions | 3331.995 / 4157.884 | 3052.654 / 3441.350 | 1747.540 / 1820.903 |
+
+The [Node.js server](tests/benchmark_http.cjs) binds an ephemeral TCP port on guest loopback. A client in the same Node.js process requests one JSON response in the first case. In the second, 16 clients each make 64 sequential requests over persistent connections. The test checks the status and contents of all 1,024 responses and verifies that the server accepted exactly 16 connections. Both cases include Node.js startup, client work and shutdown. They measure the whole job, including the sandbox, and exclude external networking.
+
+The [editor workload](tests/benchmark_completion.cjs) starts one TypeScript language service per container. A buffer imports 64 on-disk modules. Each edit changes the object before a dot and requests member completions through `getCompletionsAtPosition`. The driver checks all three suggested names, including a property unique to that object, so a stale reply fails. The measurement includes loading TypeScript, the first query and 63 incremental edits. It measures editor completions, with no model inference or remote API.
+
+Use a standalone Node.js binary on `PATH`. The benchmark resolves version-manager shims and copies the executable and its shared libraries. The measurements used Node.js 24.19.0 and TypeScript 5.9.3. Dependency installation and fixture generation happen outside the timer. Each flag can also run independently.
+
+```sh
+tools=$(mktemp -d)
+npm install --prefix "$tools" --ignore-scripts --no-save typescript@5.9.3
+TMPDIR=/tmp python3 tests/benchmark.py --runsc /path/to/runsc --runc /path/to/runc \
+    --skip-basic --node --typescript "$tools/node_modules/typescript" --warmup 3 --iterations 30
+```
+
+#### Blood compiler build
+
+On 2026-12-28 we ran one cold build per runtime on the same host and CI build as the Node.js tests. Each time includes startup, compilation, linking, the version check and teardown. All three compilers passed the check. A single run gives no measure of variability.
+
+| Workload | bVisor | gVisor | runc |
+| --- | ---: | ---: | ---: |
+| Blood 0.0.19 self-build, one run | 283.350 s | 332.164 s | 270.781 s |
+
+The compiler workload uses [Blood 0.0.19](https://github.com/anomalyco/blood/tree/2d107f137191b2c89b36998034017627a48fbf34) to build its own `blood.drive.main` executable in development mode. Blood's bootstrap script selects the compiler, standard library and required packages before timing. Each container gets the same read-only workspace, four build workers and an empty 3 GiB tmpfs for the home directory, compiler database, cache and output. The benchmark runs the new compiler with `--version` and checks its response. A cold build starts without cached compiler outputs. Host file pages can remain cached.
+
+The fixture targets Debian amd64 with `blood` on `PATH`, GCC, libc development files, Clang 19 and LLD 19. Use `--llvm-bin` to select a different directory containing the `clang-19` and `ld.lld-19` executables. Allow several minutes and multiple GiB of free memory per build. With `--blood-build`, the driver defaults to one run per runtime without warmups. Run this separately from the shorter cases.
+
+```sh
+tools=$(mktemp -d)
+git clone --depth 1 --branch v0.0.19 https://github.com/anomalyco/blood.git "$tools/blood"
+sh "$tools/blood/tools/stage-bootstrap-ws.sh" "$tools/workspace" "$tools/blood"
+TMPDIR=/tmp python3 tests/benchmark.py --runsc /path/to/runsc --runc /path/to/runc \
+    --skip-basic --blood-build "$tools/workspace" --warmup 0 --iterations 1
+```
+
 ### Measured wall time
 
 One run on 2026-12-23 compared the Blood release build with the upstream `runsc release-20261222.0` binary. The machine had four virtual CPUs on an Intel Xeon Platinum 8259CL. Both programs used the same temporary OCI bundle on tmpfs and the same `--rootless --ignore-cgroups --network=none` flags. Each row had three warmups and 30 measured runs per runtime, alternating which program went first. The driver checks exit status and output. All values are milliseconds from starting the CLI through container teardown.

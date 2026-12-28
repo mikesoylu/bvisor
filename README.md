@@ -17,10 +17,15 @@ Each time is the [median of 30 runs](ARCHITECTURE.md#three-way-runtime-compariso
 | Shell pipeline | **25.9 ms** | 65.9 ms | 50.7 ms |
 | Launch 16 processes | **53.1 ms** | 111.3 ms | 59.7 ms |
 | Open and read a file 4,096 times | 0.28 s | 0.35 s | **0.10 s** |
+| Start a Node.js server and serve one JSON response | 140.1 ms | 174.0 ms | **116.7 ms** |
+| Serve 1,024 Node.js HTTP requests over 16 connections | 0.83 s | 0.96 s | **0.43 s** |
+| Edit TypeScript and request completions 64 times | 3.33 s | 3.05 s | **1.75 s** |
 | Read and hash 128 MiB on JuiceFS (host FUSE) | **0.56 s** | 0.83 s | 0.58 s |
 | Clone a 128 MiB Git repo locally | 5.47 s | 4.88 s | **1.92 s** |
 
-All three runtimes used the same host and OCI bundle. They offer different levels of isolation. These are standalone runs. Docker starts with full descriptor tracking.
+All three runtimes used the same host and OCI bundle for each workload. They offer different levels of isolation. These are standalone runs. Docker starts with full descriptor tracking.
+
+In a separate [cold build of the Blood compiler](ARCHITECTURE.md#blood-compiler-build), bVisor took **4 min 43 s**, gVisor took 5 min 32 s and runc took 4 min 31 s. We ran this once per runtime.
 
 With [JuiceFS running inside bVisor](ARCHITECTURE.md#guest-fuse), reading and hashing 128 MiB took a median of **0.97 s** over five fresh mounts. This separate test excludes startup and mounting.
 

@@ -35,7 +35,7 @@ def erofs_root(bundle, config):
                              "dev.gvisor.spec.rootfs.source": str(path)}
 
 
-def install_binary(root, path, destination=None):
+def install_binary(root, path, destination=None, *, library_dir=None):
     """Copy a trusted system binary and its local ELF dependencies into rootfs."""
     def install(src, target=None):
         dest = root / (target or src).lstrip("/")
@@ -44,11 +44,18 @@ def install_binary(root, path, destination=None):
         shutil.copymode(src, dest)
 
     install(path, destination)
-    libs = subprocess.run(["ldd", path], capture_output=True, text=True)
+    env = dict(os.environ, LD_LIBRARY_PATH=str(library_dir)) if library_dir else None
+    libs = subprocess.run(["ldd", path], capture_output=True, text=True, env=env)
     for line in libs.stdout.splitlines():
         value = line.split("=>")[-1].strip().split(" ")[0]
         if value.startswith("/"):
-            install(value)
+            # A non-system LLVM installation has no host search path in the guest.
+            target = None
+            if Path(value).parent == library_dir:
+                target = "/lib/x86_64-linux-gnu/" + Path(value).name
+            install(value, target)
+        elif "=> not found" in line:
+            raise RuntimeError(f"{path}: missing shared library {line.strip()}")
 
 
 def bundle_at(bundle, argv):
@@ -124,9 +131,66 @@ def juicefs_case(root, path):
             f"{digest.hexdigest()}  /sample\n".encode())
 
 
-def sample(cmd, expected):
+def node_cases(root, http, typescript):
+    """Resolve version-manager shims before copying the standalone Node executable."""
+    node = subprocess.check_output(["node", "-p", "process.execPath"], text=True).strip()
+    install_binary(root, node, "/bin/node")
+    print("Node.js", subprocess.check_output([node, "--version"], text=True).strip())
+    if http:
+        shutil.copyfile(Path(__file__).with_name("benchmark_http.cjs"), root / "http.cjs")
+        for count, label in [(1, "1 request"), (1024, "1,024 requests")]:
+            yield f"Node.js HTTP JSON ({label})", ["/bin/node", "/http.cjs", str(count)], f"{count}\n".encode()
+    if typescript:
+        version = json.loads((typescript / "package.json").read_text())["version"]
+        print("TypeScript", version)
+        lib = typescript / "lib"
+        (root / "typescript").mkdir()
+        for file in [lib / "typescript.js", *lib.glob("lib*.d.ts")]:
+            shutil.copyfile(file, root / "typescript" / file.name)
+        shutil.copyfile(Path(__file__).with_name("benchmark_completion.cjs"), root / "completion.cjs")
+        project = root / "project"
+        project.mkdir()
+        for i in range(64):
+            (project / f"model{i}.ts").write_text(
+                f"export declare const model{i}: {{ id: number; name: string; value_model{i}: boolean }};\n")
+        yield "TypeScript (64 edits + completions)", ["/bin/node", "/completion.cjs"], b"64 completions\n"
+
+
+def blood_build_case(root, workspace, llvm_bin):
+    """Stage the compiler bootstrap workspace and the Debian amd64 linker inputs."""
+    seed = shutil.which("blood")
+    if not seed:
+        raise ValueError("--blood-build requires blood on PATH")
+    blood = Path(seed).resolve(strict=True)
+    print(subprocess.check_output([blood, "--version"], text=True).strip())
+    install_binary(root, str(blood), "/bin/blood")
+    shutil.copytree(blood.parent / "std-store", root / "bin/std-store")
+    shutil.copytree(workspace, root / "source", symlinks=True)
+    arch = "x86_64-linux-gnu"
+    for tool in ("clang-19", "ld.lld-19"):
+        install_binary(root, str(llvm_bin / tool), "/bin/" + tool, library_dir=llvm_bin.parent / "lib" / arch)
+    # The dynamic loader dependencies alone don't include startup objects,
+    # linker scripts or the non-shared parts of glibc and libgcc.
+    lib = Path("/lib") / arch
+    for name in ("Scrt1.o", "crti.o", "crtn.o", "crt1.o", "libdl.a", "libc.so", "libm.so",
+                 "libpthread.a", "libmvec.so.1", "librt.a"):
+        shutil.copy2(lib / name, root / "lib" / arch / name)
+    (root / "usr/lib" / arch).mkdir(parents=True, exist_ok=True)
+    shutil.copy2(lib / "libc_nonshared.a", root / "usr/lib" / arch / "libc_nonshared.a")
+    gcc = Path(subprocess.check_output(["gcc", "-print-libgcc-file-name"], text=True).strip()).parent
+    dest = root / gcc.relative_to("/")
+    dest.mkdir(parents=True)
+    for name in ("crtbeginS.o", "crtendS.o", "crtbegin.o", "crtend.o", "libgcc.a", "libgcc_s.so"):
+        shutil.copy2(gcc / name, dest / name)
+    script = ("export HOME=/tmp BLOOD_JOBS=4; cd /source; "
+              "blood --db /tmp/db build --dev blood.drive.main -o /tmp/compiler >&2; "
+              "version=$(/tmp/compiler --version); case \"$version\" in 'blood '*) echo built;; *) exit 1;; esac")
+    return "Blood compiler (cold dev build)", ["/bin/sh", "-ec", script], b"built\n"
+
+
+def sample(cmd, expected, timeout=30):
     start = time.perf_counter_ns()
-    result = subprocess.run(cmd, capture_output=True, timeout=30)
+    result = subprocess.run(cmd, capture_output=True, timeout=timeout)
     elapsed = (time.perf_counter_ns() - start) / 1e6
     if result.returncode or result.stdout != expected:
         raise RuntimeError((cmd, result.returncode, result.stderr, result.stdout))
@@ -140,13 +204,24 @@ def main():
     p.add_argument("--runc", help="include vanilla runc with a common OCI user namespace")
     p.add_argument("--git-clone", action="store_true", help="also clone a local 128 MiB Git repository")
     p.add_argument("--juicefs-file", type=Path, help="also read and hash a 128 MiB JuiceFS file")
-    p.add_argument("--iterations", type=int, default=30)
-    p.add_argument("--warmup", type=int, default=3)
+    p.add_argument("--node", action="store_true", help="serve 1 and 1,024 loopback HTTP requests using Node.js")
+    p.add_argument("--typescript", type=Path, metavar="DIR", help="run editor completions with a TypeScript package")
+    p.add_argument("--blood-build", type=Path, metavar="DIR", help="build a staged Blood compiler workspace")
+    p.add_argument("--llvm-bin", type=Path, default=Path("/usr/bin"), help="directory with clang-19 and ld.lld-19")
+    p.add_argument("--skip-basic", action="store_true", help="run only explicitly selected workloads")
+    p.add_argument("--iterations", type=int, help="measured runs (30, or 1 with --blood-build)")
+    p.add_argument("--warmup", type=int, help="warmup runs (3, or 0 with --blood-build)")
     p.add_argument("--erofs", action="store_true", help="prepare a shared read-only EROFS root image")
     add_filesystem_option(p)
     args = p.parse_args()
+    if args.iterations is None:
+        args.iterations = 1 if args.blood_build else 30
+    if args.warmup is None:
+        args.warmup = 0 if args.blood_build else 3
     if args.iterations <= 0 or args.warmup < 0:
         p.error("invalid iteration count")
+    if args.skip_basic and not any([args.node, args.typescript, args.blood_build, args.juicefs_file, args.git_clone]):
+        p.error("--skip-basic needs at least one selected workload")
     programs = [args.runtime, args.runsc]
     if args.runc:
         if args.erofs or args.proxy != "default":
@@ -181,6 +256,8 @@ def main():
                       'test "$v" = ready; i=$((i+1)); done; echo $i')
             cases.append((f"{count} file reads", ["/bin/sh", "-ec", script], f"{count}\n".encode()))
         bundle = bundle_at(base, cases[0][1])
+        if args.skip_basic:
+            cases.clear()
         if args.runc:
             linux = bundle["linux"]
             linux["namespaces"].append({"type": "user"})
@@ -195,6 +272,12 @@ def main():
         clone = git_clone_case(base / "rootfs") if args.git_clone else None
         if clone:
             cases.append(clone)
+        if args.node or args.typescript:
+            cases.extend(node_cases(base / "rootfs", args.node, args.typescript))
+        build = None
+        if args.blood_build:
+            build = blood_build_case(base / "rootfs", args.blood_build, args.llvm_bin.resolve())
+            cases.append(build)
         if args.erofs:
             erofs_root(base, bundle)
         mounts = bundle["mounts"]
@@ -204,9 +287,10 @@ def main():
             if case is juicefs:
                 bundle["mounts"].append(dict(type="bind", source=str(source), destination="/sample",
                                              options=["bind", "ro", "nodev", "nosuid"]))
-            elif case is clone:
+            elif case is clone or case is build:
+                size = "3072m" if case is build else "512m"
                 bundle["mounts"].append(dict(type="tmpfs", source="tmpfs", destination="/tmp",
-                                             options=["mode=1777", "size=512m"]))
+                                             options=["mode=1777", f"size={size}"]))
             bundle["process"]["args"] = cmd
             (base / "config.json").write_text(json.dumps(bundle))
             results = [[] for _ in programs]
@@ -217,13 +301,21 @@ def main():
                         # Best effort for the Linux page cache. Configure JuiceFS caching separately.
                         with source.open("rb") as f:
                             os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-                    value = sample(commands[pos], output)
+                    if case is build:
+                        print(f"  {label} starting {programs[pos]}", flush=True)
+                    value = sample(commands[pos], output, timeout=1200 if case is build else 30)
+                    if case is build:
+                        print(f"  {programs[pos]} verified in {value:.3f} ms", flush=True)
                     if n >= 0:
                         results[pos].append(value)
-                if (case is clone or case is juicefs) and n >= 0 and (n + 1) % 5 == 0:
+                if (case is clone or case is juicefs or cmd[0] == "/bin/node") and n >= 0 and (n + 1) % 5 == 0:
                     print(f"  {label} verified {n + 1}/{args.iterations} runs per runtime", flush=True)
-            medians = list(map(statistics.median, results))
             print(f"{label} (n={args.iterations}, ms, including create and teardown)")
+            if args.iterations == 1:
+                for program, data in zip(programs, results):
+                    print(f"  {program} elapsed={data[0]:.3f}")
+                continue
+            medians = list(map(statistics.median, results))
             for program, data, median in zip(programs, results, medians):
                 p95 = sorted(data)[(len(data) * 95 - 1) // 100]
                 print(f"  {program} median={median:.3f} p95={p95:.3f}")
