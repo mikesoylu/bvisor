@@ -255,6 +255,25 @@ CHECKS = r"""
             /bin/busybox nc -w 1 10.2.0.54 53 2>&1 | /bin/busybox grep -i "permission denied"
         '
         echo 'Docker bridge, resolver, host and private route checks passed'
+        if [ "$(id -u)" = 0 ]; then
+            # Force the bridge to resolve the container again while the
+            # container still knows its gateway. A fresh launch hides this.
+            task=$(timeout 45 docker run -d --dns 10.2.0.53 local/busybox:demo /bin/busybox sleep 120)
+            pid=$(docker inspect --format '{{.State.Pid}}' "$task")
+            addr=$(docker inspect --format '{{.NetworkSettings.IPAddress}}' "$task")
+            /usr/bin/nsenter -t "$pid" -n sh -ec 'echo 2 >/proc/sys/net/ipv4/conf/all/rp_filter'
+            fetch_marker() {
+                timeout 20 docker exec "$task" /bin/busybox wget -T 5 -qO- "http://$1:18083/marker" |
+                    grep -qx private-test-origin
+            }
+            fetch_marker origin.test
+            /usr/bin/ip neigh del "$addr" dev docker0
+            fetch_marker 198.51.100.42
+            /usr/bin/ip neigh del "$addr" dev docker0
+            fetch_marker origin.test
+            docker rm -f "$task"
+            echo 'Docker DNS and HTTP after bridge neighbor expiry passed'
+        fi
         sender_mode=unix-credentials
         if [ -f /etc/notify-credentials ]; then sender_mode=unix-credentials-notify; fi
         timeout 45 docker run --rm --user 123:456 local/busybox:demo /bin/credentials "$sender_mode"
@@ -762,7 +781,7 @@ def build_image(args, tmp):
     shutil.copy(args.runtime, root / "bin/runb")
     binaries = ["docker", "dockerd", "containerd", "containerd-shim-runc-v2", "runc", "script"]
     if args.bridge_modules:
-        binaries += ["dnsmasq", "ip"]
+        binaries += ["dnsmasq", "ip", "nsenter"]
     if args.rootless:
         binaries += ["rootlesskit", "rootlesskit-docker-proxy", "docker-proxy", "newuidmap", "newgidmap"]
     if args.user_systemd:

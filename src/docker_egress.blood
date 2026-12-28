@@ -98,21 +98,132 @@ fn docker_ranges(fd: i32, v6: bool) needs { Linux } fails { std.os.Errno, Error 
     }
 }
 
+// Learn only the on-link next hop of an IPv4 default route in Docker's
+// main table. The dump comes from our private route socket after the
+// engine hook. Image files and resolver entries cannot select a gateway.
+priv fn bridge_gateway(msg: [u8]) -> Option<u32> fails { std.os.Errno } {
+    if msg.len() < 28 || msg[16] != 2 || msg[17] != 0 || msg[18] != 0 ||
+        msg[20] != 254 || msg[23] != 1 { return .None }
+    let via = route_attribute(msg, 28, 5)? // RTA_GATEWAY
+    if via.len() != 4 || !bridge_subnet(via, 32) { return .None }
+    let link = route_attribute(msg, 28, 4)? // RTA_OIF
+    if link.len() != 4 || std.bytes.load_u32_le(link, 0) <= 1 { return .None }
+    .Some(std.bytes.load_u32_be(via, 0))
+}
+
+priv fn bridge_gateways(fd: i32) -> Vec<u32> needs { Linux } fails { Error, std.os.Errno } {
+    let query = std.bytes.Bytes.new()
+    let start = route_start(mut query, 26, 0x301, 1, 0) // RTM_GETROUTE
+    query.push_u32_le(2)
+    query.push_u64_le(0)
+    route_end(mut query, start)
+    let _ = Linux.send(fd, query, 0)?
+    let found = Vec.new<u32>()
+    let data = std.bytes.Bytes.zeroed(65536)
+    for _ in 0..64 {
+        ensure(readable(fd, 1000), "timeout reading Docker routes")?
+        let n = Linux.recv(fd, mut data.slice_mut(0, 65536), 32)?
+        ensure(n > 0 && n <= 65536, "truncated Docker routes")?
+        let at = 0u64
+        while at < n.to_u64() {
+            ensure(n.to_u64() - at >= 16, "short Docker route")?
+            let size = std.bytes.load_u32_le(data, at).to_u64()
+            let kind = std.bytes.load_u16_le(data, at + 4)
+            ensure(size >= 16 && size <= n.to_u64() - at && std.bytes.load_u32_le(data, at + 8) == 1 &&
+                (std.bytes.load_u16_le(data, at + 6) & 16) == 0, "incomplete Docker routes")?
+            if kind == 3 {
+                ensure(size >= 20 && std.bytes.load_u32_le(data, at + 16) == 0 &&
+                    at + size == n.to_u64(), "failed Docker route dump")?
+                return found
+            }
+            ensure(kind == 24, "unexpected Docker route")?
+            if bridge_gateway(data.view_range(at, at + size))? is .Some(ip) && !found.contains(ip) {
+                ensure(found.len() < 16, "too many Docker gateways")?
+                found.push(ip)
+            }
+            at = at + (size + 3) / 4 * 4
+        }
+    }
+    fail Error { message: "oversize Docker route dump" }
+}
+
+// Linux validates the sender of an ARP request through the IPv4 routing
+// policy, with no IP protocol. Keep reverse-path filtering enabled. Before
+// the exact sender lookup, prohibit every IPv4 protocol admitted by
+// internet_family, including ping sockets. The DNS rules still come first.
+priv fn arp_rule(ip: u32, protocol: u8, priority: u32, connected: bool) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.new()
+    let start = route_start(mut m, 32, 0x605, priority, 0)
+    m.push_u32_le(0x2002) // AF_INET, destination /32
+    m.push_u32_le(if protocol == 0 { 0x010000fe } else { 0x08000000 }) // main or FR_ACT_PROHIBIT
+    m.push_u32_le(0)
+    route_number(mut m, 6, priority)
+    let address = std.bytes.Bytes.zeroed(4)
+    address.put_u32_be(0, ip)
+    route_attr(mut m, 1, address)
+    if protocol != 0 { route_attr(mut m, 22, [protocol]) }
+    else if connected { route_number(mut m, 14, 0) } // suppress default route
+    route_end(mut m, start)
+    m
+}
+
 fn docker_egress(root: str, mounts: Vec<Mount>, refreshed: Set<str>) needs { Linux } fails { Error, std.os.Errno } {
     let fd = routing_socket()?
     defer close(fd)
     let v6 = ipv6_available()?
     docker_ranges(fd, v6)?
     let priority = 100u32
-    for dns in engine_resolvers(root, mounts, refreshed)? {
+    let resolvers = engine_resolvers(root, mounts, refreshed)?
+    for dns in resolvers {
         if dns.ip == 0 && !v6 { continue }
         for protocol in [6u8, 17] {
             route_change(fd, egress_rule(if dns.ip == 0 { 10 } else { 2 }, dns, protocol, priority))?
             priority = priority + 1
         }
     }
+    let senders = bridge_gateways(fd)?
+    let connected = senders.len()
+    // A host-local resolver can announce its own address in ARP for a
+    // DNS reply, even when that address lives on another interface.
+    for dns in resolvers {
+        if dns.ip != 0 && !senders.contains(dns.ip) { senders.push(dns.ip) }
+    }
+    for i in 0..senders.len() {
+        for protocol in [1u8, 6, 17, 0] {
+            route_change(fd, arp_rule(senders[i], protocol, priority, i < connected))?
+            priority = priority + 1
+        }
+    }
     route_change(fd, egress_rule(2, PrivateAddress {}, 0, 200))?
     if v6 { route_change(fd, egress_rule(10, PrivateAddress {}, 0, 200))? }
+}
+
+test "Docker ARP lookup requires a private default gateway and a connected route" {
+    let m = std.bytes.Bytes.zeroed(28)
+    m.set(16, 2)
+    m.set(20, 254)
+    m.set(23, 1)
+    route_attr(mut m, 5, [172, 17, 0, 1])
+    assert bridge_gateway(m)?.is_none()
+    route_number(mut m, 4, 2)
+    assert bridge_gateway(m)? == .Some(0xac110001)
+    for offset in [16u64, 17, 18, 20, 23, 32, 40] {
+        let changed = m.clone()
+        let value = if offset == 40 { 1u8 } else { changed.byte(offset) + 1 }
+        changed.set(offset, value)
+        assert bridge_gateway(changed)?.is_none()
+    }
+    for p in [1u8, 6, 17, 0] {
+        let rule = arp_rule(0xac110001, p, 112, true)
+        assert rule.byte(16) == 2 && rule.byte(17) == 32 && std.bytes.load_u32_be(rule, 40) == 0xac110001
+        if p == 0 {
+            assert rule.byte(20) == 254 && rule.byte(23) == 1 && std.bytes.load_u16_le(rule, 46) == 14
+            let remote = arp_rule(0x0a020035, p, 113, false)
+            assert remote.len() == 44 && remote.byte(20) == 254 && remote.byte(23) == 1
+        } else {
+            assert rule.byte(23) == 8 && std.bytes.load_u16_le(rule, 46) == 22 && rule.byte(48) == p
+        }
+    }
 }
 
 test "engine nameservers produce only narrow routing exceptions" {
