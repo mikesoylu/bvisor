@@ -189,6 +189,24 @@ fn sequential_outputs(r: Request, t: AioTransfer, mut pins: SubmissionPins, mut 
     r.valid()
 }
 
+// sequential_outputs has pinned this descendant's address space and
+// checked the entire buffer in one private, writable VMA. Revalidate
+// the range on copyout, but don't issue a separate write per page.
+// A short write is final. The read has already advanced the stream.
+priv fn sequential_copy(mut pins: SubmissionPins, r: Request, data: [u8], t: AioTransfer)
+    -> u64 needs { Linux } fails { std.os.Errno } {
+    if data.len() == 0 { return 0 }
+    if t.current && t.buffers.len() == 1 && pins.memory >= 0 && pins.maps >= 0 && r.at_transfer_stop() {
+        let part = t.buffers[0]
+        if data.len() > part.size || !r.valid() || !writable_region(pins.maps, part.address, data.len()) ||
+            !r.valid() { fail std.os.Errno { code: 14 } }
+        let n = Linux.pwrite(pins.memory, data, part.address.to_i64()) ?? 0
+        if n <= 0 { fail std.os.Errno { code: 14 } }
+        return n.to_u64()
+    }
+    copy_read(mut pins, r, data, position_outputs(t.buffers))?
+}
+
 fn application_position(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: TaskSpaces, mut window: InitMemory)
     needs { Linux } fails { std.os.Errno } {
     let plan = DeferredTransfer {}
@@ -323,6 +341,10 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
         else if borrowed is .None { holder.release() }
     }
     let fd = holder.fd
+    // These regular files already use the caller's I/O path. Repeating
+    // fstatfs on every read can issue an RPC to a host FUSE daemon.
+    // Only a verified open description can retain this negative result.
+    if !holder.temporary && k.vfs.tables.host_fuse.contains(fd) { return .None }
     let pipe = false
     let status = false
     let readonly = false
@@ -381,6 +403,10 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
         pipe = kind == 0x1000 && request.current
         if kind != 0x8000 && !pipe { return .None }
         let info = mount_info(fd)?
+        if !holder.temporary && kind == 0x8000 && info[0] == PROXY_FS {
+            let _ = k.vfs.tables.host_fuse.insert(fd)
+            return .None
+        }
         readonly = !pipe && !write && local_read_mount(info)
         if pipe {
             // Only stream reads with no hints or exactly RWF_NOWAIT.
@@ -464,8 +490,6 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
         let pins = SubmissionPins { access: output_access(tasks, r) }
         defer release_pins(pins)
         if t.current && !sequential_outputs(r, t, mut pins, mut window, tasks[0].notify == r.file_listener()) { return .None }
-        let parts = position_outputs(t.buffers)
-        if t.size > AIO_TRANSFER && (!pins.access.use_vm || parts.len() > FILE_IOV_MAX) { return .None }
         if nowait {
             let reply = file_reply(k.vfs.worker, fd, packet, t.size + 1, false)?
             if reply.len() == 5 && reply.byte(4) == READ_RETRY { return .None }
@@ -487,12 +511,13 @@ priv fn private_transfer(mut k: Kernel, r: Request, tasks: Vec<Task>, spaces: Ta
                 fail std.os.Errno { code: 11 }
             }
             if reply.len() < 5 || reply.byte(4) != 0 { fail std.os.Errno { code: 5 } }
-            copy_read(mut pins, r, reply.view_range(5, reply.len()), parts)?
+            sequential_copy(mut pins, r, reply.view_range(5, reply.len()), t)?
         } else if k.docker {
             let reply = file_reply(k.vfs.worker, fd, packet, t.size, false)?
-            copy_read(mut pins, r, reply.view_range(4, reply.len()), parts)?
+            sequential_copy(mut pins, r, reply.view_range(4, reply.len()), t)?
         } else {
-            t.buffers = parts
+            t.buffers = position_outputs(t.buffers)
+            if t.size > AIO_TRANSFER && (!pins.access.use_vm || t.buffers.len() > FILE_IOV_MAX) { return .None }
             aio_read(mut pins, r, fd, t)?
         }
     }

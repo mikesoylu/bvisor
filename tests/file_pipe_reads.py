@@ -1,6 +1,7 @@
 """One read per anonymous pipe transfer, including packet truncation."""
 import ctypes as c
 import errno
+import mmap
 import os
 import time
 
@@ -54,6 +55,24 @@ assert os.waitpid(pid, 0) == (pid, 0)
 assert take(rd, 32) == b""
 assert os.get_blocking(rd)
 os.close(rd)
+
+# A descendant uses pinned memory for copyout. A short pipe read into a
+# single buffer spanning pages must leave both surrounding regions alone.
+rd, wr = os.pipe()
+payload = bytes(range(256)) * 16
+assert os.write(wr, payload) == len(payload)
+os.close(wr)
+pid = os.fork()
+if not pid:
+    with mmap.mmap(-1, 12288, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as area:
+        area[:] = b"!" * len(area)
+        with memoryview(area)[4093:12285] as target:
+            assert os.readv(rd, [target]) == len(payload)
+            assert os.readv(rd, [target]) == 0
+        assert area[:] == b"!" * 4093 + payload + b"!" * 4099
+    os._exit(0)
+os.close(rd)
+assert os.waitpid(pid, 0) == (pid, 0)
 
 # A fault before the first byte must not drain the next packet.
 class IOV(c.Structure):

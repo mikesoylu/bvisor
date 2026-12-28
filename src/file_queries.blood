@@ -36,6 +36,46 @@ fn file_reply(channel: i32, pin: i32, packet: [u8], size: u64, exact: bool)
     file_pins_reply(channel, [pin], packet, size, exact)?
 }
 
+// Data replies never carry handles. Supplying no control buffer makes
+// Linux discard unexpected rights without installing them. Reject both
+// ancillary and payload truncation before examining the reply.
+priv fn file_data_reply(channel: i32, limit: u64) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
+    if limit < 4 || limit > AIO_TRANSFER + 5 { fail std.os.Errno { code: 22 } }
+    let vector = checked_alloc(16 + limit)?
+    defer Linux.free(vector)
+    let data = vector + 16
+    let _ = Linux.put_words(vector, [data, limit], 16)
+    let header: [u64; 7] = [0, 0, vector, 1, 0, 0, 0]
+    if !readable(channel, 10000) { fail std.os.Errno { code: 110 } }
+    let n = Linux.recvmsg(channel, mut header, 0x40000000)?.to_u64()
+    if (header[6] & 0x28) != 0 || n < 4 || n > limit { fail std.os.Errno { code: 5 } }
+    let body = std.bytes.Bytes.zeroed(n)
+    let _ = Linux.get(mut body.slice_mut(0, n), data, n)
+    body
+}
+
+test "file data replies reject descriptors and truncated payloads" {
+    provide { Linux } {
+        let pair = socket_pair()?
+        defer close(pair.0)
+        defer close(pair.1)
+        let file = open("/dev/null", CLOEXEC, 0)?
+        defer close(file)
+        send_binary_rights(pair.0, b"1234", [file])?
+        send(pair.0, "12345")?
+        send(pair.0, "123")?
+        send(pair.0, "1234")?
+        for _ in 0..3 {
+            let invalid = try { let _ = file_data_reply(pair.1, 4)?; false } catch {
+                std.os.Errno { code: 5 } => true,
+                _ => ?,
+            }
+            assert invalid
+        }
+        assert file_data_reply(pair.1, 4)?.view_of() == b"1234"
+    }
+}
+
 fn file_pins_reply(channel: i32, pins: Vec<i32>, packet: [u8], size: u64, exact: bool)
     -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
     // A cache probe prefixes the bounded payload with a completion tag.
@@ -47,19 +87,16 @@ fn file_pins_reply(channel: i32, pins: Vec<i32>, packet: [u8], size: u64, exact:
     send_binary_rights(channel, packet, pins)?
     let received = false
     errdefer { if !received { let _ = Linux.shutdown(channel, 2) } }
-    if !readable(channel, 10000) { fail std.os.Errno { code: 110 } }
-    let msg = receive_binary_fds(channel, 4 + size)?
-    defer close_all(msg.fds)
-    if msg.body.len() < 4 || !msg.fds.is_empty() { fail std.os.Errno { code: 5 } }
-    let err = std.bytes.load_u32_le(msg.body, 0)
-    let count = msg.body.len() - 4
+    let body = file_data_reply(channel, 4 + size)?
+    let err = std.bytes.load_u32_le(body, 0)
+    let count = body.len() - 4
     if err > 4095 || (err != 0 && count != 0) ||
         (err == 0 && exact && count != size) {
         fail std.os.Errno { code: 5 }
     }
     received = true
     if err != 0 { fail std.os.Errno { code: err.to_i32() } }
-    msg.body
+    body
 }
 
 fn worker_query(data: [u8], pins: Vec<i32>) -> std.bytes.Bytes needs { Linux } fails { std.os.Errno } {
