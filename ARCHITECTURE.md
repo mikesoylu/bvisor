@@ -134,7 +134,7 @@ python3 -B tests/fuse_overhead.py --mounted
 
 The [test](tests/juicefs.sh) uses a delegated cgroup parent from the user systemd manager or `RB_CGROUP_ROOT`. It creates private user, mount, network and PID namespaces. It hides the host FUSE device, serves S3 on isolated loopback and formats a temporary JuiceFS volume using SQLite metadata. Only the test network is available to `--network=host` here. JuiceFS runs inside the sandbox with its disk cache disabled. The first guest creates, syncs, renames and reads a file, verifies symlink handling, permissions, timestamps, append and concurrent positional reads, then unmounts. A second guest starts a fresh daemon and verifies the entire file. The default payload is 10 MiB plus three bytes. The benchmark uses 128 MiB and five additional fresh mounts. Each timed interval covers opening the file, reading it and computing SHA-256 inside the guest. Launch and mount time are excluded. To compare two builds against the same data, set `RUNB_BASELINE=/path/to/older/runb` for `--benchmark`. The benchmark alternates the order of five pairs. The [ordinary I/O benchmark](tests/fuse_overhead.py) also accepts `--baseline`. Add `--mounted` to include a third condition with an idle guest mount. The test completes a FUSE attribute request before timing ordinary I/O.
 
-On 2026-12-28, reading and hashing 128 MiB through bVisor’s guest FUSE device took a median of **1029.666 ms** over five fresh mounts (991.828–1085.620 ms). The test used the same build and host as the [three-way comparison](#three-way-runtime-comparison). JuiceFS 1.4.2 ran inside the sandbox with the host FUSE device hidden. SQLite stored metadata and rclone 1.76.1 served S3 over loopback. All five SHA-256 digests computed with Python’s `hashlib.file_digest` matched. The host-mounted comparison uses `sha256sum` and includes the container lifecycle.
+On 2026-12-28, reading and hashing 128 MiB through bVisor’s guest FUSE device took a median of **965.556 ms** over five fresh mounts (953.970–989.470 ms). The test used the same build and host as the [three-way comparison](#three-way-runtime-comparison). JuiceFS 1.4.2 ran inside the sandbox with the host FUSE device hidden. SQLite stored metadata and rclone 1.76.1 served S3 over loopback. All five SHA-256 digests computed with Python’s `hashlib.file_digest` matched. The host-mounted comparison uses `sha256sum` and includes the container lifecycle.
 
 An earlier comparison on 2026-12-25, before decoder isolation, measured a median of 0.895 s with FUSE enabled by default and 1.171 s for the previous build with `--fuse` enabled. That is a 23.6% reduction in elapsed time. Five alternating pairs used JuiceFS 1.4.2, the same SQLite volume and a loopback S3 server running rclone 1.76.1. Times ranged from 0.810 to 0.947 s for the new build and 0.955 to 1.292 s for the previous one. All ten SHA-256 digests matched. The host FUSE device was hidden. The local release binaries had SHA-256 prefixes `bb3a851d` (previous) and `43191d59` (new).
 
@@ -2104,7 +2104,7 @@ The `--split-gaps` option gives each child a different page in every interval. `
 
 ### Three-way runtime comparison
 
-The [benchmark](tests/benchmark.py) ran on 2026-12-28 under Linux 6.12.122 on four Intel Xeon Platinum 8259CL vCPUs (x86-64). It compared the [local bVisor release build at `dd7881b`](https://github.com/mikesoylu/bvisor/commit/dd7881bca2b18cb2e348837d9294d11b8cd10d22), gVisor `runsc release-20261222.0` and upstream `runc 1.6.1`. The benchmark invokes each OCI runtime directly, without a Docker daemon or VM.
+The [benchmark](tests/benchmark.py) ran on 2026-12-28 under Linux 6.12.122 on four Intel Xeon Platinum 8259CL vCPUs (x86-64). It compared the [local bVisor release build at `f08b709`](https://github.com/mikesoylu/bvisor/commit/f08b709af310a0199a6fec9d308ead1caf2ffb7e), gVisor `runsc release-20261222.0` and upstream `runc 1.6.1`. The benchmark invokes each OCI runtime directly, without a Docker daemon or VM.
 
 ```sh
 make build
@@ -2120,14 +2120,14 @@ The Git case runs `git clone --quiet --no-local /source.git /tmp/checkout` insid
 
 | Workload | bVisor | gVisor | runc |
 | --- | ---: | ---: | ---: |
-| `/bin/true` | 22.053 / 27.279 | 55.316 / 64.799 | 45.522 / 57.680 |
-| Shell pipeline | 28.305 / 34.428 | 76.042 / 82.114 | 55.940 / 70.871 |
-| 16 fork and exec operations | 56.740 / 71.109 | 114.988 / 133.631 | 60.163 / 74.645 |
-| 64 shell file reads | 30.419 / 39.708 | 66.890 / 93.617 | 58.177 / 83.853 |
-| 1,024 shell file reads | 94.122 / 131.692 | 138.916 / 178.198 | 64.535 / 85.726 |
-| 4,096 shell file reads | 314.355 / 406.029 | 386.592 / 516.163 | 108.782 / 130.865 |
-| Host-mounted JuiceFS read + SHA-256 (128 MiB) | 554.827 / 606.990 | 864.571 / 1254.976 | 584.465 / 652.867 |
-| Local Git clone (128 MiB) | 11747.350 / 13011.857 | 5024.422 / 5936.003 | 1944.220 / 2000.016 |
+| `/bin/true` | 20.909 / 21.759 | 51.435 / 56.269 | 47.839 / 63.720 |
+| Shell pipeline | 25.942 / 29.255 | 65.857 / 83.141 | 50.741 / 66.830 |
+| 16 fork and exec operations | 53.139 / 71.452 | 111.288 / 146.796 | 59.663 / 78.565 |
+| 64 shell file reads | 26.796 / 29.647 | 59.511 / 67.345 | 48.060 / 62.599 |
+| 1,024 shell file reads | 87.207 / 106.272 | 129.064 / 164.463 | 65.028 / 85.937 |
+| 4,096 shell file reads | 280.965 / 316.078 | 345.927 / 429.777 | 101.359 / 116.374 |
+| Host-mounted JuiceFS read + SHA-256 (128 MiB) | 562.276 / 581.041 | 826.768 / 995.793 | 578.175 / 622.453 |
+| Local Git clone (128 MiB) | 5470.399 / 5863.048 | 4881.825 / 5603.738 | 1923.899 / 2095.310 |
 
 The JuiceFS case gives all three runtimes the same read-only file bind from a host-side JuiceFS 1.4.2 mount. A local rclone 1.76.1 S3 server and SQLite metadata backed the volume. The fixture contained 128 MiB of random data in 32 objects. The test remounted the volume with `--cache-size 0`, requested page-cache eviction before each run and verified every digest against a host reference. Kernel and server caches can still affect timing. These numbers measure local S3 and include container startup and teardown. The [guest daemon test](#guest-fuse) measures a separate path.
 
