@@ -9,17 +9,20 @@ bVisor is an experimental Linux/amd64 runtime written in [Blood](https://github.
 
 ## Performance
 
-Median time from launch through teardown. Lower is better.
+Each time is the [median of 30 runs](ARCHITECTURE.md#three-way-runtime-comparison) from launch through teardown, measured December 28, 2026. Lower is better.
 
 | Workload | bVisor | gVisor | runc |
 | --- | ---: | ---: | ---: |
-| Run `/bin/true` | **12.8 ms** | 49.7 ms | 47.9 ms |
-| Shell pipeline | **14.8 ms** | 65.3 ms | 51.6 ms |
-| Launch 16 processes | **30.5 ms** | 110.1 ms | 61.0 ms |
-| Read a file 4,096 times | 119.0 ms | 339.4 ms | **104.4 ms** |
-| Clone a 128 MiB Git repo locally | 2.11 s | 6.44 s | **2.00 s** |
+| Run `/bin/true` | **22.9 ms** | 56.7 ms | 56.3 ms |
+| Shell pipeline | **25.7 ms** | 66.3 ms | 49.2 ms |
+| Launch 16 processes | **53.8 ms** | 109.1 ms | 63.8 ms |
+| Open and read a file 4,096 times | 1.67 s | 0.34 s | **0.10 s** |
+| Read and hash 128 MiB on JuiceFS (host FUSE) | 0.73 s | 0.78 s | **0.56 s** |
+| Clone a 128 MiB Git repo locally | 11.34 s | 4.78 s | **1.88 s** |
 
-[30 runs per workload](ARCHITECTURE.md#three-way-runtime-comparison) on the same host and OCI bundle. The runtimes offer different levels of isolation.
+All three runtimes used the same host and OCI bundle. They offer different levels of isolation.
+
+With [JuiceFS running inside bVisor](ARCHITECTURE.md#guest-fuse), reading and hashing 128 MiB took a median of **944 ms** over five fresh mounts. This separate test excludes startup and mounting.
 
 ## Install
 

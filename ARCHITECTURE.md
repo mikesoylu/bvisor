@@ -134,7 +134,9 @@ python3 -B tests/fuse_overhead.py --mounted
 
 The [test](tests/juicefs.sh) uses a delegated cgroup parent from the user systemd manager or `RB_CGROUP_ROOT`. It creates private user, mount, network and PID namespaces. It hides the host FUSE device, serves S3 on isolated loopback and formats a temporary JuiceFS volume using SQLite metadata. Only the test network is available to `--network=host` here. JuiceFS runs inside the sandbox with its disk cache disabled. The first guest creates, syncs, renames and reads a file, verifies symlink handling, permissions, timestamps, append and concurrent positional reads, then unmounts. A second guest starts a fresh daemon and verifies the entire file. The default payload is 10 MiB plus three bytes. The benchmark uses 128 MiB and five additional fresh mounts. Each timed interval covers opening the file, reading it and computing SHA-256 inside the guest. Launch and mount time are excluded. To compare two builds against the same data, set `RUNB_BASELINE=/path/to/older/runb` for `--benchmark`. The benchmark alternates the order of five pairs. The [ordinary I/O benchmark](tests/fuse_overhead.py) also accepts `--baseline`. Add `--mounted` to include a third condition with an idle guest mount. The test completes a FUSE attribute request before timing ordinary I/O.
 
-On 2026-12-25, before decoder isolation, reading and hashing **128 MiB on guest JuiceFS** took **0.895 s** at the median with the new default, compared with 1.171 s for the previous build with `--fuse` enabled. That is a 23.6% reduction in elapsed time. Five alternating pairs used JuiceFS 1.4.2, the same SQLite volume and a loopback S3 server running rclone 1.76.1. Times ranged from 0.810 to 0.947 s for the new build and 0.955 to 1.292 s for the previous one. All ten SHA-256 digests matched. The host FUSE device was hidden. The local release binaries had SHA-256 prefixes `bb3a851d` (previous) and `43191d59` (new).
+On 2026-12-28, reading and hashing 128 MiB through bVisor’s guest FUSE device took a median of **944.317 ms** over five fresh mounts (926.522–964.676 ms). The test used the same build and host as the [three-way comparison](#three-way-runtime-comparison). JuiceFS 1.4.2 ran inside the sandbox with the host FUSE device hidden. SQLite stored metadata and rclone 1.76.1 served S3 over loopback. All five SHA-256 digests computed with Python’s `hashlib.file_digest` matched. The host-mounted comparison uses `sha256sum` and includes the container lifecycle.
+
+An earlier comparison on 2026-12-25, before decoder isolation, measured a median of 0.895 s with FUSE enabled by default and 1.171 s for the previous build with `--fuse` enabled. That is a 23.6% reduction in elapsed time. Five alternating pairs used JuiceFS 1.4.2, the same SQLite volume and a loopback S3 server running rclone 1.76.1. Times ranged from 0.810 to 0.947 s for the new build and 0.955 to 1.292 s for the previous one. All ten SHA-256 digests matched. The host FUSE device was hidden. The local release binaries had SHA-256 prefixes `bb3a851d` (previous) and `43191d59` (new).
 
 The [ordinary I/O benchmark](tests/fuse_overhead.py) compared two historical Linux/amd64 releases when the FUSE fast path shipped. These measurements predate the application file worker. Each cell shows the median time per iteration over 15 runs of 4,096 iterations in Python, excluding interpreter startup. Reads use `/dev/zero`, writes and open/close use `/dev/null`, and stat uses `/bin/sh`. The previous build required `--fuse` to enable the device. The mounted columns use an idle guest daemon. None of the timed files lives on the mount.
 
@@ -831,7 +833,7 @@ For [repeated polls](tests/poll_descriptions.py) of up to eight pipes, counters,
 
 On the same private network, Blood handles [file selects](tests/file_select.py) with up to 64 selected descriptors among the first 1,024 slots. The runtime counts read and write readiness separately for a descriptor present in both sets. The metric `bvisor_vfs_file_selects_total` counts file-only `select` and `pselect6` calls.
 
-When a [file wait is already ready](tests/file_ready_stops.py), a traced application running alone can finish at the first register stop. This applies to `select`, mask-free `pselect6` and `ppoll`, infinite `poll` and repeated [epoll waits](src/file_epoll.blood) on a tracked level-triggered set. Blood takes a bounded snapshot of the requested interests and timeout, checks the current open descriptions and returns through the stopped thread’s registers. The metric `bvisor_vfs_ready_stops_total` counts these replies, including copy faults. A lone caller can also finish verified descriptor flag and private shared memory ID queries in the same batch. After two such replies less than 250 µs apart, the supervisor can check for the next stop up to 24 times without blocking. Each attempt consumes part of the existing 128-event budget. [Repeated misses](src/readiness_burst.blood) increase the number of replies between attempts, up to 63. Use `python3 tests/compare_vfs.py --poll-cost --nofile 512` or `--nofile 1024` to measure the same workload with different descriptor limits.
+When a [file wait is already ready](tests/file_ready_stops.py), a traced application running alone can finish at the first register stop. This applies to `select`, mask-free `pselect6` and `ppoll`, infinite `poll` and repeated [epoll waits](src/file_epoll.blood) on a tracked level-triggered set. Blood takes a bounded snapshot of the requested interests and timeout, checks the current open descriptions and returns through the stopped thread’s registers. The metric `bvisor_vfs_ready_stops_total` counts these replies, including copy faults. File transfers and descriptor operations can also share a batch, including after a fork. Private shared memory ID queries need a lone caller. After two eligible replies less than 250 µs apart, the supervisor can check for the next stop up to 48 times without blocking. Each attempt counts toward the same 128-iteration limit. A [miss](src/readiness_burst.blood) reduces the next budget to 24 checks. Repeated misses increase the number of replies between attempts, up to 63. Use `python3 tests/compare_vfs.py --poll-cost --nofile 512` or `--nofile 1024` to measure the same workload with different descriptor limits.
 
 Standalone [file epoll](tests/epoll_rotation.py) can return an immediate level-triggered result through Blood on a private network without live IP endpoints. This includes zero timeouts, ready files with a positive or infinite timeout, and an alias that outlives its registered slot. Edge delivery and one-shot watches keep the original Linux epoll. For the [four most recently tracked instances](tests/epoll_tables.py), the original slot can reuse its own verified registration list. Evicting an instance only drops the private monitor. The guest can continue using the same descriptor. The counters `bvisor_vfs_file_epolls_total` and `bvisor_vfs_level_hits_total` report completed calls and the subset that reused a [private watch set](src/file_epoll.blood). The `bvisor_vfs_owned_epolls_total` counter measures how often a tracked epoll avoided rereading its registration list. The [replacement tests](tests/epoll_rotation.py) change event data through an alias and reuse an epoll slot with an identical target but different data.
 
@@ -860,6 +862,10 @@ The [pipe tests](tests/file_pipes.py) check shared positions, packet boundaries,
 [Byte count tests](tests/file_available.py) cover ordinary files, sparse files, memory files and read-only volumes. For `FIONREAD`, Blood uses [Linux’s signed 32-bit result](https://github.com/torvalds/linux/blob/v6.12/fs/ioctl.c#L811-L816) from the file size minus the shared position. Seeking beyond EOF can produce a negative count. A pipe still reports its queued byte count.
 
 For current-offset reads and multi-range mapping checks, [address-space membership](src/application_spaces.blood) follows the actual [clone flags](https://man7.org/linux/man-pages/man2/clone.2.html). An ordinary fork can share a file position while keeping separate memory. A process created with `CLONE_VM` shares memory even outside a thread group. An [exec stop](https://man7.org/linux/man-pages/man2/ptrace.2.html) starts a fresh address space. Restored tasks initially count as sharing until they exit or exec. [The tests](tests/file_spaces.py) check process, thread and exec listeners separately.
+
+For a regular file on [host FUSE](src/file_position.blood), a filesystem query can require a round trip to the host daemon. Blood remembers that this file is ineligible for its memory and disk workers. Every reuse requires a match against the live open description. The [file table](src/file_table.blood) forgets the result when its last reference closes. Guest FUSE device requests still use the isolated parser.
+
+The [file worker](src/file_queries.blood) sends data replies without descriptors. Blood rejects truncated replies and unexpected handles. For a stopped descendant with a single private, writable anonymous buffer, the supervisor pins memory before advancing the stream, checks the mapping again on return and copies the initialized bytes in one write. A positive short write is final. [The pipe test](tests/file_pipe_reads.py) checks a short read that crosses a page boundary.
 
 [Scalar reads and writes](tests/file_scalar.py) on ordinary descriptors use the same file service as vectors. For standalone applications the filter selects reads and shared-accounting writes from one byte through 1 MiB. With separate memory accounting the traced write limit is 8 KiB. The Docker file filter selects up to 64 KiB for reads and shared-accounting writes. Its IP sender can still select writes for socket checks under separate accounting. Current-offset reads need a traced task with exclusive use of its address space and a verified destination. Writes require a shared memory charging domain. Each transfer still checks the description, filesystem, identity and operation limits. The supervisor releases temporary pins before resuming a pipe or socket call. The `vfs_scalar_files_total` counter counts completed scalar file transfers outside standard I/O. These also contribute to `vfs_sequential_total`.
 
@@ -2088,11 +2094,12 @@ The `--split-gaps` option gives each child a different page in every interval. `
 
 ### Three-way runtime comparison
 
-The following [benchmark](tests/benchmark.py) ran on 2026-12-25 under Linux 6.12.113, x86-64, with four virtual CPUs. The runtimes were a local release build of bVisor 0.1.0, gVisor `runsc release-20261222.0` and upstream `runc 1.6.1`. The benchmark invokes each OCI runtime directly, without a Docker daemon or VM.
+The [benchmark](tests/benchmark.py) ran on 2026-12-28 under Linux 6.12.122 on four Intel Xeon Platinum 8259CL vCPUs (x86-64). It compared the [local bVisor release build at `7e68964`](https://github.com/mikesoylu/bvisor/commit/7e68964549a76fac95576fc6131ce23844247c86), gVisor `runsc release-20261222.0` and upstream `runc 1.6.1`. The benchmark invokes each OCI runtime directly, without a Docker daemon or VM.
 
 ```sh
 make build
-TMPDIR=/tmp python3 tests/benchmark.py --runsc /path/to/runsc --runc /path/to/runc --git-clone --warmup 3 --iterations 30
+TMPDIR=/tmp python3 tests/benchmark.py --runsc /path/to/runsc --runc /path/to/runc \
+    --git-clone --juicefs-file /mnt/juicefs/sample --warmup 3 --iterations 30
 ```
 
 Each CLI ran as the same unprivileged user. They shared one OCI bundle on tmpfs with a read-only root, a private network namespace and explicit single-UID and single-GID mappings. bVisor and gVisor used `--network=none --ignore-cgroups`. Vanilla runc received only the state directory, command, bundle and container ID. The driver rotates the first runtime on each iteration, verifies output and exit status, and measures wall time from CLI invocation through teardown. Each entry gives the median and 95th percentile in milliseconds over 30 runs after three warmups.
@@ -2101,18 +2108,18 @@ The Git case runs `git clone --quiet --no-local /source.git /tmp/checkout` insid
 
 | Workload | bVisor | gVisor | runc |
 | --- | ---: | ---: | ---: |
-| `/bin/true` | 12.823 / 14.164 | 49.704 / 57.176 | 47.852 / 66.128 |
-| Shell pipeline | 14.825 / 16.299 | 65.272 / 79.224 | 51.558 / 81.446 |
-| 16 fork and exec operations | 30.495 / 40.909 | 110.081 / 169.595 | 61.043 / 72.315 |
-| 64 shell file reads | 14.973 / 16.558 | 57.472 / 61.478 | 53.711 / 65.401 |
-| 1,024 shell file reads | 42.210 / 79.622 | 127.330 / 159.251 | 66.928 / 83.178 |
-| 4,096 shell file reads | 119.002 / 130.558 | 339.351 / 386.237 | 104.438 / 134.967 |
-| Local Git clone (128 MiB) | 2111.077 / 2498.064 | 6437.450 / 7925.456 | 2002.544 / 2413.786 |
-| Host-mounted JuiceFS read + SHA-256 (128 MiB) | 578.133 / 699.694 | 953.714 / 1316.492 | 599.832 / 753.217 |
+| `/bin/true` | 22.865 / 31.334 | 56.657 / 105.107 | 56.274 / 83.955 |
+| Shell pipeline | 25.666 / 28.577 | 66.251 / 94.580 | 49.172 / 65.500 |
+| 16 fork and exec operations | 53.841 / 73.941 | 109.119 / 134.386 | 63.808 / 75.174 |
+| 64 shell file reads | 48.055 / 55.863 | 57.617 / 74.258 | 50.464 / 71.552 |
+| 1,024 shell file reads | 449.749 / 510.749 | 127.135 / 166.456 | 61.055 / 81.946 |
+| 4,096 shell file reads | 1670.303 / 1938.160 | 339.852 / 410.847 | 102.013 / 131.984 |
+| Host-mounted JuiceFS read + SHA-256 (128 MiB) | 729.186 / 808.080 | 781.947 / 853.608 | 564.257 / 617.402 |
+| Local Git clone (128 MiB) | 11342.748 / 12791.823 | 4775.506 / 5138.687 | 1875.884 / 2075.656 |
 
 The JuiceFS case gives all three runtimes the same read-only file bind from a host-side JuiceFS 1.4.2 mount. A local rclone 1.76.1 S3 server and SQLite metadata backed the volume. The fixture contained 128 MiB of random data in 32 objects. The test remounted the volume with `--cache-size 0`, requested page-cache eviction before each run and verified every digest against a host reference. Kernel and server caches can still affect timing. These numbers measure local S3 and include container startup and teardown. The [guest daemon test](#guest-fuse) measures a separate path.
 
-To repeat the comparison with a 128 MiB file on an existing JuiceFS mount, add `--juicefs-file /mnt/juicefs/sample` to the benchmark command above. The driver checks the filesystem type and file size before timing.
+Point `--juicefs-file` at a 128 MiB file on an existing JuiceFS mount. The driver checks the filesystem type and file size before timing. Omit that option to run the other workloads without JuiceFS.
 
 ### Measured wall time
 
