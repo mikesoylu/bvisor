@@ -13,21 +13,21 @@ Each time is the [median of 30 runs](ARCHITECTURE.md#three-way-runtime-compariso
 
 | Workload | bVisor | gVisor | runc |
 | --- | ---: | ---: | ---: |
-| Run `/bin/true` | **20.9 ms** | 51.4 ms | 47.8 ms |
-| Shell pipeline | **25.9 ms** | 65.9 ms | 50.7 ms |
-| Launch 16 processes | **53.1 ms** | 111.3 ms | 59.7 ms |
-| Open and read a file 4,096 times | 0.28 s | 0.35 s | **0.10 s** |
-| Start a Node.js server and serve one JSON response | 140.1 ms | 174.0 ms | **116.7 ms** |
-| Serve 1,024 Node.js HTTP requests over 16 connections | 0.83 s | 0.96 s | **0.43 s** |
-| Edit TypeScript and request completions 64 times | 3.33 s | 3.05 s | **1.75 s** |
-| Read and hash 128 MiB on JuiceFS (host FUSE) | **0.56 s** | 0.83 s | 0.58 s |
-| Clone a 128 MiB Git repo locally | 5.47 s | 4.88 s | **1.92 s** |
+| Run `/bin/true` | **20.7 ms** | 51.9 ms | 48.6 ms |
+| Shell pipeline | **24.6 ms** | 63.7 ms | 51.5 ms |
+| Launch 16 processes | **51.5 ms** | 106.3 ms | 58.8 ms |
+| Open and read a file 4,096 times | 0.26 s | 0.34 s | **0.10 s** |
+| Start a Node.js server and serve one JSON response | 139.6 ms | 169.2 ms | **115.4 ms** |
+| Serve 1,024 Node.js HTTP requests over 16 connections | 0.86 s | 1.03 s | **0.43 s** |
+| Edit TypeScript and request completions 64 times | 3.20 s | 2.88 s | **1.71 s** |
+| Read and hash 128 MiB on JuiceFS (host FUSE) | **0.54 s** | 0.79 s | 0.57 s |
+| Clone a 128 MiB Git repo locally | 5.48 s | 4.91 s | **1.92 s** |
 
 All three runtimes used the same host and OCI bundle for each workload. They offer different levels of isolation. These are standalone runs. Docker starts with full descriptor tracking.
 
-In a separate [cold build of the Blood compiler](ARCHITECTURE.md#blood-compiler-build), bVisor took **4 min 43 s**, gVisor took 5 min 32 s and runc took 4 min 31 s. We ran this once per runtime.
+In a separate [cold build of the Blood 0.0.25 compiler](ARCHITECTURE.md#blood-compiler-build), bVisor took **5 min 37 s**, gVisor took 6 min 40 s and runc took 5 min 10 s. Each time reflects one verified build.
 
-With [JuiceFS running inside bVisor](ARCHITECTURE.md#guest-fuse), reading and hashing 128 MiB took a median of **0.97 s** over five fresh mounts. This separate test excludes startup and mounting.
+With [JuiceFS running inside bVisor](ARCHITECTURE.md#guest-fuse), reading and hashing 128 MiB took a median of **0.95 s** over five fresh mounts. This separate test excludes startup and mounting.
 
 ## Install
 

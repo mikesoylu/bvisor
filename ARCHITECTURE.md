@@ -134,7 +134,7 @@ python3 -B tests/fuse_overhead.py --mounted
 
 The [test](tests/juicefs.sh) uses a delegated cgroup parent from the user systemd manager or `RB_CGROUP_ROOT`. It creates private user, mount, network and PID namespaces. It hides the host FUSE device, serves S3 on isolated loopback and formats a temporary JuiceFS volume using SQLite metadata. Only the test network is available to `--network=host` here. JuiceFS runs inside the sandbox with its disk cache disabled. The first guest creates, syncs, renames and reads a file, verifies symlink handling, permissions, timestamps, append and concurrent positional reads, then unmounts. A second guest starts a fresh daemon and verifies the entire file. The default payload is 10 MiB plus three bytes. The benchmark uses 128 MiB and five additional fresh mounts. Each timed interval covers opening the file, reading it and computing SHA-256 inside the guest. Launch and mount time are excluded. To compare two builds against the same data, set `RUNB_BASELINE=/path/to/older/runb` for `--benchmark`. The benchmark alternates the order of five pairs. The [ordinary I/O benchmark](tests/fuse_overhead.py) also accepts `--baseline`. Add `--mounted` to include a third condition with an idle guest mount. The test completes a FUSE attribute request before timing ordinary I/O.
 
-On 2026-12-28, reading and hashing 128 MiB through bVisor’s guest FUSE device took a median of **965.556 ms** over five fresh mounts (953.970–989.470 ms). The test used the same build and host as the [three-way comparison](#three-way-runtime-comparison). JuiceFS 1.4.2 ran inside the sandbox with the host FUSE device hidden. SQLite stored metadata and rclone 1.76.1 served S3 over loopback. All five SHA-256 digests computed with Python’s `hashlib.file_digest` matched. The host-mounted comparison uses `sha256sum` and includes the container lifecycle.
+On 2026-12-28, reading and hashing 128 MiB through bVisor’s guest FUSE device took a median of **945.548 ms** over five fresh mounts (940.158–971.622 ms). The test used the same build and host as the [three-way comparison](#three-way-runtime-comparison). JuiceFS 1.4.2 ran inside the sandbox with the host FUSE device hidden. SQLite stored metadata and rclone 1.76.1 served S3 over loopback. All five SHA-256 digests computed with Python’s `hashlib.file_digest` matched. The host-mounted comparison uses `sha256sum` and includes the container lifecycle.
 
 An earlier comparison on 2026-12-25, before decoder isolation, measured a median of 0.895 s with FUSE enabled by default and 1.171 s for the previous build with `--fuse` enabled. That is a 23.6% reduction in elapsed time. Five alternating pairs used JuiceFS 1.4.2, the same SQLite volume and a loopback S3 server running rclone 1.76.1. Times ranged from 0.810 to 0.947 s for the new build and 0.955 to 1.292 s for the previous one. All ten SHA-256 digests matched. The host FUSE device was hidden. The local release binaries had SHA-256 prefixes `bb3a851d` (previous) and `43191d59` (new).
 
@@ -1887,20 +1887,20 @@ Against Linux, the [private IPC probe](tests/compare_ipc.py) matched 70 of 70 ob
 
 Run `python3 tests/message_benchmark.py --runsc /path/to/runsc` to time FIFO receives against Linux and gVisor. Use `--baseline /path/to/earlier/runb` to include a previous build. The [benchmark](tests/message_benchmark.py) fills a private System V queue with zero-length messages and times the drain at four depths up to 16,384. The median includes Python and syscall overhead. It excludes startup, sends and queue removal.
 
-The table shows median microseconds per receive over four runs. Lower is faster. The [previous build](https://github.com/mikesoylu/bvisor/commit/3c1c770a535929de24396baab8ffc284ee3500fc) moved the remaining entries on each FIFO removal. The [linked slots](src/message_inbox.blood) keep the per-message cost nearly flat as the queue grows. Native Linux and gVisor were faster at every depth.
+On 2026-12-28 we measured median microseconds per receive over four runs on the same host and bVisor build as the [three-way comparison](#three-way-runtime-comparison). The runtimes used their default platforms. The driver alternated the order on each run. Lower is faster.
 
-| Initial queue depth | Linux | gVisor | Previous runb | runb with linked slots |
-| ---: | ---: | ---: | ---: | ---: |
-| 32 | 1.54 | 6.42 | 13.18 | 13.16 |
-| 1,024 | 1.40 | 5.69 | 16.51 | 12.62 |
-| 4,096 | 1.42 | 5.86 | 28.34 | 12.55 |
-| 16,384 | 1.44 | 5.90 | 79.40 | 12.60 |
+| Initial queue depth | Linux | gVisor | bVisor |
+| ---: | ---: | ---: | ---: |
+| 32 | 1.58 | 6.96 | 13.21 |
+| 1,024 | 1.41 | 5.14 | 12.51 |
+| 4,096 | 1.43 | 5.05 | 12.57 |
+| 16,384 | 1.45 | 5.11 | 12.46 |
 
-The test used an Intel Xeon Platinum 8259CL, Linux `6.12.122+deb13-cloud-amd64`, gVisor `release-20261222.0` and optimized Blood 0.0.19 builds. The runtimes used their default platforms. The driver alternated the order on each run.
+The [previous implementation](https://github.com/mikesoylu/bvisor/commit/3c1c770a535929de24396baab8ffc284ee3500fc) moved the remaining entries on each removal. In the [original comparison](https://github.com/mikesoylu/bvisor/blob/8d06ffcbbf02d62f73dd30c5ac72a0d1de7ecb8e/ARCHITECTURE.md#L1888-L1904), [linked slots](src/message_inbox.blood) reduced the median at depth 16,384 from 79.40 to 12.60 microseconds.
 
 ```sh
 taskset -c 1-3 python3 tests/message_benchmark.py --runs 4 \
-    --runtime ./runb --baseline /path/to/earlier/runb --runsc /path/to/runsc
+    --runtime ./runb --runsc /path/to/runsc
 ```
 
 The separate [System V probe](tests/compare_sysv.py) matched Linux on **205 of 205 observations** for guest root and for UID 123 on systrap, ptrace and notify. It checks message selection and consumption, semaphore limits and error codes, shared memory permissions and legacy control flags. It runs the Linux side in a private IPC namespace with capabilities dropped.
@@ -2104,7 +2104,7 @@ The `--split-gaps` option gives each child a different page in every interval. `
 
 ### Three-way runtime comparison
 
-The [benchmark](tests/benchmark.py) ran on 2026-12-28 under Linux 6.12.122 on four Intel Xeon Platinum 8259CL vCPUs (x86-64). It compared the [local bVisor release build at `f08b709`](https://github.com/mikesoylu/bvisor/commit/f08b709af310a0199a6fec9d308ead1caf2ffb7e), gVisor `runsc release-20261222.0` and upstream `runc 1.6.1`. The benchmark invokes each OCI runtime directly, without a Docker daemon or VM.
+The [benchmark](tests/benchmark.py) ran on 2026-12-28 under Linux 6.12.122 on four Intel Xeon Platinum 8259CL vCPUs (x86-64). We compared [bVisor at `27be94b`](https://github.com/mikesoylu/bvisor/commit/27be94b17a59c0be87a44dac6ee550e2cfc031f2) (local release build with Blood 0.0.25), gVisor `runsc release-20261222.0` and upstream `runc 1.6.1`. The benchmark invokes each OCI runtime directly, without a Docker daemon or VM.
 
 ```sh
 make build
@@ -2120,14 +2120,14 @@ The Git case runs `git clone --quiet --no-local /source.git /tmp/checkout` insid
 
 | Workload | bVisor | gVisor | runc |
 | --- | ---: | ---: | ---: |
-| `/bin/true` | 20.909 / 21.759 | 51.435 / 56.269 | 47.839 / 63.720 |
-| Shell pipeline | 25.942 / 29.255 | 65.857 / 83.141 | 50.741 / 66.830 |
-| 16 fork and exec operations | 53.139 / 71.452 | 111.288 / 146.796 | 59.663 / 78.565 |
-| 64 shell file reads | 26.796 / 29.647 | 59.511 / 67.345 | 48.060 / 62.599 |
-| 1,024 shell file reads | 87.207 / 106.272 | 129.064 / 164.463 | 65.028 / 85.937 |
-| 4,096 shell file reads | 280.965 / 316.078 | 345.927 / 429.777 | 101.359 / 116.374 |
-| Host-mounted JuiceFS read + SHA-256 (128 MiB) | 562.276 / 581.041 | 826.768 / 995.793 | 578.175 / 622.453 |
-| Local Git clone (128 MiB) | 5470.399 / 5863.048 | 4881.825 / 5603.738 | 1923.899 / 2095.310 |
+| `/bin/true` | 20.718 / 25.481 | 51.883 / 68.648 | 48.624 / 62.325 |
+| Shell pipeline | 24.611 / 26.830 | 63.746 / 66.596 | 51.493 / 70.658 |
+| 16 fork and exec operations | 51.525 / 55.092 | 106.273 / 127.169 | 58.832 / 69.839 |
+| 64 shell file reads | 26.315 / 31.107 | 60.174 / 79.390 | 53.959 / 72.898 |
+| 1,024 shell file reads | 80.595 / 103.649 | 125.847 / 157.837 | 61.711 / 87.448 |
+| 4,096 shell file reads | 260.935 / 359.903 | 342.902 / 416.054 | 104.457 / 124.999 |
+| Host-mounted JuiceFS read + SHA-256 (128 MiB) | 542.967 / 619.495 | 792.083 / 912.300 | 570.394 / 606.404 |
+| Local Git clone (128 MiB) | 5476.945 / 6175.833 | 4907.292 / 5736.000 | 1917.595 / 2279.680 |
 
 The JuiceFS case gives all three runtimes the same read-only file bind from a host-side JuiceFS 1.4.2 mount. A local rclone 1.76.1 S3 server and SQLite metadata backed the volume. The fixture contained 128 MiB of random data in 32 objects. The test remounted the volume with `--cache-size 0`, requested page-cache eviction before each run and verified every digest against a host reference. Kernel and server caches can still affect timing. These numbers measure local S3 and include container startup and teardown. The [guest daemon test](#guest-fuse) measures a separate path.
 
@@ -2135,13 +2135,13 @@ Point `--juicefs-file` at a 128 MiB file on an existing JuiceFS mount. The drive
 
 #### Node.js and code completion
 
-These cases used the same host, runtime versions and timing method as the three-way comparison above, with the CI build of bVisor at `f08b709`. Each cell gives the median and p95 in milliseconds over 30 runs after three warmups.
+These cases used the same host, runtime builds and timing method as the three-way comparison above. Each cell gives the median and p95 in milliseconds over 30 runs after three warmups.
 
 | Workload | bVisor | gVisor | runc |
 | --- | ---: | ---: | ---: |
-| Node.js, one HTTP request | 140.136 / 163.719 | 173.953 / 202.229 | 116.715 / 139.902 |
-| Node.js, 1,024 HTTP requests | 828.134 / 1046.224 | 960.260 / 1174.461 | 425.367 / 596.461 |
-| TypeScript, 64 edits and completions | 3331.995 / 4157.884 | 3052.654 / 3441.350 | 1747.540 / 1820.903 |
+| Node.js, one HTTP request | 139.587 / 158.593 | 169.150 / 187.691 | 115.427 / 152.344 |
+| Node.js, 1,024 HTTP requests | 862.737 / 1148.207 | 1030.418 / 1526.280 | 426.709 / 485.460 |
+| TypeScript, 64 edits and completions | 3195.101 / 3469.534 | 2881.006 / 3232.977 | 1712.141 / 1831.686 |
 
 The [Node.js server](tests/benchmark_http.cjs) binds an ephemeral TCP port on guest loopback. A client in the same Node.js process requests one JSON response in the first case. In the second, 16 clients each make 64 sequential requests over persistent connections. The test checks the status and contents of all 1,024 responses and verifies that the server accepted exactly 16 connections. Both cases include Node.js startup, client work and shutdown. They measure the whole job, including the sandbox, and exclude external networking.
 
@@ -2158,19 +2158,22 @@ TMPDIR=/tmp python3 tests/benchmark.py --runsc /path/to/runsc --runc /path/to/ru
 
 #### Blood compiler build
 
-On 2026-12-28 we ran one cold build per runtime on the same host and CI build as the Node.js tests. Each time includes startup, compilation, linking, the version check and teardown. All three compilers passed the check. A single run gives no measure of variability.
+Each result is one verified cold build on 2026-12-28, using the same host and runtime builds as the Node.js tests. Each time includes startup, compilation, linking, the version check and teardown. All three compilers passed the check. A single run gives no measure of variability.
 
 | Workload | bVisor | gVisor | runc |
 | --- | ---: | ---: | ---: |
-| Blood 0.0.19 self-build, one run | 283.350 s | 332.164 s | 270.781 s |
+| Blood 0.0.25 self-build, one run | 336.951 s | 400.262 s | 310.175 s |
 
-The compiler workload uses [Blood 0.0.19](https://github.com/anomalyco/blood/tree/2d107f137191b2c89b36998034017627a48fbf34) to build its own `blood.drive.main` executable in development mode. Blood's bootstrap script selects the compiler, standard library and required packages before timing. Each container gets the same read-only workspace, four build workers and an empty 3 GiB tmpfs for the home directory, compiler database, cache and output. The benchmark runs the new compiler with `--version` and checks its response. A cold build starts without cached compiler outputs. Host file pages can remain cached.
+The compiler workload uses [Blood 0.0.25](https://github.com/anomalyco/blood/tree/427981f4d5a53da52eaa1f70b75170bd23c2de46) to build its own `blood.drive.main` executable in development mode. Blood's bootstrap script selects the compiler, standard library and required packages before timing. Each container gets the same read-only workspace, four build workers and an empty 3 GiB tmpfs for the home directory, compiler database, cache and output. The benchmark runs the new compiler with `--version` and checks its response. A cold build starts without cached compiler outputs. Host file pages can remain cached.
 
-The fixture targets Debian amd64 with `blood` on `PATH`, GCC, libc development files, Clang 19 and LLD 19. Use `--llvm-bin` to select a different directory containing the `clang-19` and `ld.lld-19` executables. Allow several minutes and multiple GiB of free memory per build. With `--blood-build`, the driver defaults to one run per runtime without warmups. Run this separately from the shorter cases.
+We limited the benchmark driver and each workload to 9,600 MiB in total. To reproduce that limit, run the command in a dedicated systemd slice with `MemoryMax=9600M` on the slice. On this host runc created a sibling cgroup outside the driver’s service. We repeated its build with the limit on their common parent and excluded the earlier uncapped result.
+
+The fixture targets Debian amd64 with Blood 0.0.25 on `PATH`, GCC, libc development files, Clang 19 and LLD 19. Use `--llvm-bin` to select a different directory containing the `clang-19` and `ld.lld-19` executables. Allow several minutes and multiple GiB of free memory per build. With `--blood-build`, the driver defaults to one run per runtime without warmups. Run this separately from the shorter cases.
 
 ```sh
 tools=$(mktemp -d)
-git clone --depth 1 --branch v0.0.19 https://github.com/anomalyco/blood.git "$tools/blood"
+blood --version
+git clone --depth 1 --branch v0.0.25 https://github.com/anomalyco/blood.git "$tools/blood"
 sh "$tools/blood/tools/stage-bootstrap-ws.sh" "$tools/workspace" "$tools/blood"
 TMPDIR=/tmp python3 tests/benchmark.py --runsc /path/to/runsc --runc /path/to/runc \
     --skip-basic --blood-build "$tools/workspace" --warmup 0 --iterations 1
