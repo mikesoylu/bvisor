@@ -13,16 +13,16 @@ Each time is the [median of 30 runs](ARCHITECTURE.md#three-way-runtime-compariso
 
 | Workload | bVisor | gVisor | runc |
 | --- | ---: | ---: | ---: |
-| Run `/bin/true` | **20.9 ms** | 50.0 ms | 46.7 ms |
-| Shell pipeline | **26.7 ms** | 66.4 ms | 51.4 ms |
-| Launch 16 processes | **53.8 ms** | 111.1 ms | 59.5 ms |
-| Open and read a file 4,096 times | 1.26 s | 0.33 s | **0.10 s** |
-| Read and hash 128 MiB on JuiceFS (host FUSE) | 0.73 s | 0.77 s | **0.56 s** |
-| Clone a 128 MiB Git repo locally | 11.20 s | 4.69 s | **1.87 s** |
+| Run `/bin/true` | **22.1 ms** | 55.3 ms | 45.5 ms |
+| Shell pipeline | **28.3 ms** | 76.0 ms | 55.9 ms |
+| Launch 16 processes | **56.7 ms** | 115.0 ms | 60.2 ms |
+| Open and read a file 4,096 times | 0.31 s | 0.39 s | **0.11 s** |
+| Read and hash 128 MiB on JuiceFS (host FUSE) | **0.55 s** | 0.86 s | 0.58 s |
+| Clone a 128 MiB Git repo locally | 11.75 s | 5.02 s | **1.94 s** |
 
-All three runtimes used the same host and OCI bundle. They offer different levels of isolation.
+All three runtimes used the same host and OCI bundle. They offer different levels of isolation. These are standalone runs. Docker starts with full descriptor tracking.
 
-With [JuiceFS running inside bVisor](ARCHITECTURE.md#guest-fuse), reading and hashing 128 MiB took a median of **963 ms** over five fresh mounts. This separate test excludes startup and mounting.
+With [JuiceFS running inside bVisor](ARCHITECTURE.md#guest-fuse), reading and hashing 128 MiB took a median of **1.03 s** over five fresh mounts. This separate test excludes startup and mounting.
 
 ## Install
 
